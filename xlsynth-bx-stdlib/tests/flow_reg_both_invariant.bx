@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_reg_both::{State, Output};
+use flow_reg_both_block::{br_flow_reg_both, flow_reg_both_core};
+
+// Ready and valid are always observable. The head is observable whenever valid,
+// including while stalled. A full buffer's hidden skid word must already match
+// the tail that will become observable when the head pops.
+fn represents_queue<W: u32>(state: State<W>, ports: Output<W>, count: u2,
+                            head: bits[W], tail: bits[W]) -> bool {
+    ports.push_ready == (count < 2) && ports.pop_valid == (count != 0) &&
+    (count == 0 || ports.pop_data == head) && (count != 2 || state.skid_data == tail)
+}
+
+// The copies start with independent, arbitrary contents in their unreset
+// payload registers and receive independent payloads when push_valid is low.
+// Both must implement the same ordered queue across repeated resets.
+block queue_contract<W: u32>(clk, push_valid: bool, push_data: bits[W], idle_data: bits[W],
+                             pop_ready: bool) -> bool {
+    let (a_state, a_out) = flow_reg_both_core<W>(push_valid, push_data, pop_ready);
+    let other_data = if push_valid { push_data } else { idle_data };
+    let (b_state, b_out) = flow_reg_both_core<W>(push_valid, other_data, pop_ready);
+
+    reg count: u2 = 0;
+    reg head: bits[W];
+    reg tail: bits[W];
+    let push = count < 2 && push_valid;
+    let pop = count != 0 && pop_ready;
+    // Remove the old head, then append the accepted push. A full queue can
+    // pop but regains its push slot only on the next cycle.
+    let kept = count - (pop as u2);
+    count := kept + (push as u2);
+    head := if pop && count == 2 { tail } else if push && kept == 0 { push_data } else { head };
+    tail := if push && kept == 1 { push_data } else { tail };
+
+    count <= 2 && represents_queue<W>(a_state, a_out, count, head, tail) &&
+    represents_queue<W>(b_state, b_out, count, head, tail)
+}
+
+#[invariant]
+block one_bit_queue(clk, rst, push_valid: bool, push_data: u1, idle_data: u1, pop_ready: bool) -> bool {
+    let ok = queue_contract<1>(push_valid, push_data, idle_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block byte_queue(clk, rst, push_valid: bool, push_data: u8, idle_data: u8, pop_ready: bool) -> bool {
+    let ok = queue_contract<8>(push_valid, push_data, idle_data, pop_ready);
+    ok
+}
+
+// Check Bedrock's one-cycle progress assertions at the default public ports.
+// Between reset edges, push_valid guarantees pop_valid on the following cycle,
+// and pop_ready guarantees push_ready on the following cycle. Reset restores
+// push_ready and cancels any stalled word.
+#[invariant]
+block registered_handshake(clk, rst, push_valid: bool, push_data: u1, pop_ready: bool) -> bool {
+    let ports = br_flow_reg_both(push_valid, push_data, pop_ready);
+    reg was_push_valid: bool = false;
+    reg was_pop_ready: bool = true;
+    reg was_stalled: bool = false;
+    reg previous_head: u1;
+    was_push_valid := push_valid;
+    was_pop_ready := pop_ready;
+    was_stalled := ports.pop_valid && !pop_ready;
+    previous_head := ports.pop_data;
+    (!was_push_valid || ports.pop_valid) && (!was_pop_ready || ports.push_ready) &&
+    (!was_stalled || (ports.pop_valid && ports.pop_data == previous_head))
+}

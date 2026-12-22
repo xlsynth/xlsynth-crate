@@ -3,14 +3,14 @@
 use clap::ArgMatches;
 
 use crate::common::{
-    CodegenFlags, PipelineSpec, enforce_extern_verilog_codegen_policy, extract_codegen_flags,
-    extract_pipeline_spec, parse_aug_opt_options, parse_bool_flag_or, pipeline_codegen_flags_proto,
+    CodegenFlags, PipelineSpec, enforce_extern_verilog_codegen_policy, extract_pipeline_spec,
+    parse_aug_opt_options, parse_bool_flag_or, pipeline_codegen_flags_proto, run_aug_opt,
     scheduling_options_proto,
 };
 use crate::report_cli_error::report_cli_error_and_exit;
 use crate::toolchain_config::ToolchainConfig;
-use crate::tools::{run_codegen_pipeline, run_opt_main};
-use xlsynth_aug_opt::{AugOptOptions, run_aug_opt_over_ir_text};
+use crate::tools::{emit_codegen, run_codegen_pipeline, run_opt_main};
+use xlsynth_pir_opt::AugOptOptions;
 
 pub fn handle_ir2pipeline(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
     let input_file = matches.get_one::<String>("ir_input_file").unwrap();
@@ -19,8 +19,6 @@ pub fn handle_ir2pipeline(matches: &ArgMatches, config: &Option<ToolchainConfig>
 
     // See which of pipeline_stages or clock_period_ps we're using.
     let pipeline_spec = extract_pipeline_spec(matches);
-
-    let codegen_flags = extract_codegen_flags(matches, config.as_ref());
 
     let keep_temps = matches.get_one::<String>("keep_temps").map(|s| s == "true");
 
@@ -34,18 +32,20 @@ pub fn handle_ir2pipeline(matches: &ArgMatches, config: &Option<ToolchainConfig>
 
     let ir_top_opt = matches.get_one::<String>("ir_top");
 
-    ir2pipeline(
-        input_path,
-        delay_model,
-        &pipeline_spec,
-        &codegen_flags,
-        optimize,
-        aug_options,
-        allow_extern_verilog,
-        ir_top_opt.map(|s| s.as_str()),
-        &keep_temps,
-        config,
-    );
+    emit_codegen(matches, config.as_ref(), |codegen_flags| {
+        ir2pipeline(
+            input_path,
+            delay_model,
+            &pipeline_spec,
+            codegen_flags,
+            optimize,
+            aug_options,
+            allow_extern_verilog,
+            ir_top_opt.map(|s| s.as_str()),
+            &keep_temps,
+            config,
+        )
+    });
 }
 
 /// To convert an IR file to a pipeline we run the codegen_main command and give
@@ -61,7 +61,7 @@ fn ir2pipeline(
     ir_top: Option<&str>,
     keep_temps: &Option<bool>,
     config: &Option<ToolchainConfig>,
-) {
+) -> String {
     log::info!("ir2pipeline");
     if aug_options.enable && !optimize {
         eprintln!("error: ir2pipeline: --aug-opt=true requires --opt=true");
@@ -81,8 +81,7 @@ fn ir2pipeline(
             let opt_ir = if aug_options.enable {
                 let input_text =
                     std::fs::read_to_string(input_file).expect("IR input file should be readable");
-                run_aug_opt_over_ir_text(&input_text, Some(top_name), aug_options)
-                    .expect("aug_opt should succeed")
+                run_aug_opt(&input_text, top_name, aug_options).expect("aug_opt should succeed")
             } else {
                 run_opt_main(input_file, Some(top_name), tool_path)
             };
@@ -121,7 +120,7 @@ fn ir2pipeline(
             );
         }
 
-        println!("{}", sv);
+        sv
     } else {
         log::info!("ir2pipeline: using runtime API");
         // -- Runtime API implementation (no external toolchain path) --
@@ -139,8 +138,8 @@ fn ir2pipeline(
         if optimize {
             let top_name = ir_top.expect("--opt requires --top to be specified");
             if aug_options.enable {
-                let out_text = run_aug_opt_over_ir_text(&ir_text, Some(top_name), aug_options)
-                    .expect("aug_opt should succeed");
+                let out_text =
+                    run_aug_opt(&ir_text, top_name, aug_options).expect("aug_opt should succeed");
                 ir_package = xlsynth::IrPackage::parse_ir(
                     &out_text,
                     input_file.file_name().and_then(|s| s.to_str()),
@@ -165,7 +164,6 @@ fn ir2pipeline(
         )
         .expect("schedule and codegen should succeed");
 
-        let sv = codegen_result.get_verilog_text().unwrap();
-        println!("{}", sv);
+        codegen_result.get_verilog_text().unwrap()
     }
 }

@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use counter_incr_block::br_counter_incr;
+
+// A qualified one-bit increment toggles the selected base in the default
+// wrapping counter, including when reinit selects the initial value.
+#[invariant]
+block default_increment(clk, rst, reinit: bool, initial_value: u1, incr_valid: bool, incr: u1) -> bool {
+    reg count: u1;
+    let base = if reinit { initial_value } else { count };
+    let projected = base ^ (incr_valid && incr);
+    count := if rst { initial_value } else { projected };
+    let out = br_counter_incr(reinit, initial_value, incr_valid, incr);
+    out.value == count && out.value_next == projected
+}
+
+// Select saturation and leave WRAP at its dependent default. Reinit replaces
+// the count even on a valid increment. Reset still only overrides storage.
+#[invariant]
+block saturating_load_only(clk, rst, reinit: bool, initial_value: u3, incr_valid: bool, incr: u2) -> bool {
+    reg count: u3;
+    // Leave unused initial values and disabled increment payloads unrestricted.
+    let initial = if (rst || reinit) && initial_value > 6 { u3:6 } else { initial_value };
+    let amount = if incr_valid && incr > 2 { u2:2 } else { incr };
+    let sum = (count as u4) + (if incr_valid { amount as u4 } else { u4:0 });
+    let projected = if reinit { initial } else if sum > 6 { u3:6 } else { sum as u3 };
+    count := if rst { initial } else { projected };
+    let out = br_counter_incr<3, 2, 6, 2, false, true>(reinit, initial, incr_valid, amount);
+    out.value == count && out.value_next == projected && count <= 6
+}

@@ -2,9 +2,9 @@
 
 //! Helpers for computing structural hashes of XLS IR nodes.
 
-use crate::dce::get_dead_nodes;
 use crate::ir::{self, Fn, NodePayload, NodeRef, Type};
 use crate::ir_utils::{get_topological, is_observable_effect_root, operands};
+use crate::live_graph::live_function_nodes;
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
 pub struct FwdHash(pub blake3::Hash);
@@ -516,10 +516,7 @@ pub fn compute_node_backward_structural_hash(
 /// a distinct implicit user, so otherwise identical non-return nodes cannot
 /// share its hash. Observable effects remain live even outside the return cone.
 pub fn compute_live_backward_structural_hashes(f: &Fn) -> Vec<Option<BwdHash>> {
-    let mut live = vec![true; f.nodes.len()];
-    for node in get_dead_nodes(f) {
-        live[node.index] = false;
-    }
+    let live = live_function_nodes(f, is_observable_effect_root);
     let mut users = vec![Vec::new(); f.nodes.len()];
     for (index, node) in f.nodes.iter().enumerate() {
         if !live[index] {
@@ -751,7 +748,7 @@ top fn f(p: bits[1] id=1, tok: token id=2, unused: bits[1] id=3) -> bits[1] {
         assert_eq!(hashes[index("trace0")], hashes[index("trace1")]);
         assert_ne!(hashes[index("result")], hashes[index("other")]);
 
-        let dce = crate::dce::remove_dead_nodes(&f);
+        let dce = crate::live_graph::compact_function(&f, is_observable_effect_root);
         let dce_hashes = compute_live_backward_structural_hashes(&dce);
         assert_eq!(
             hashes[f.ret_node_ref.unwrap().index],

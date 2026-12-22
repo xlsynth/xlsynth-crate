@@ -1,72 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[path = "common/block_equiv.rs"]
+mod block_equiv;
+
+use rand::{RngCore, SeedableRng, rngs::StdRng};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{BlockEvalError, BlockEvaluator, RegisterInit, test_fixtures};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir_compiler::ExecutionOptions;
 use xlsynth_pir_compiler::block::{CompiledBlock, CompiledBlockError};
 
-/// Compare structured errors, including all observations made on a failed edge.
-fn check_error(expected: &BlockEvalError, actual: &CompiledBlockError) {
-    let CompiledBlockError::Evaluation(actual) = actual else {
-        panic!("expected an evaluation failure: {actual:?}");
-    };
-    assert_eq!(
-        std::mem::discriminant(expected),
-        std::mem::discriminant(actual)
-    );
-    assert_eq!(expected.to_string(), actual.to_string());
-    if let (BlockEvalError::Runtime(expected), BlockEvalError::Runtime(actual)) = (expected, actual)
-    {
-        assert_eq!(actual.assertion_failures, expected.assertion_failures);
-        assert_eq!(actual.assumption_failures, expected.assumption_failures);
-        assert_eq!(actual.trace_messages, expected.trace_messages);
-        assert_eq!(actual.cover_counts, expected.cover_counts);
-    }
-}
-
-/// Advance independent states along the same stimulus, retrying failures at the
-/// same edge.
+/// Hand-written clocks include invalid inputs and conflicting writes.
 fn compare_clocks(source: &str, top: &str, init: RegisterInit, clocks: &[Vec<IrValue>]) {
     let package = Parser::new(source).parse_package().unwrap();
-    let interpreter = BlockEvaluator::prepare(&package, top).unwrap();
-    let compiled = CompiledBlock::compile(&package, top).unwrap();
-    assert_eq!(compiled.inputs(), interpreter.inputs());
-    assert_eq!(compiled.outputs(), interpreter.outputs());
-    assert_eq!(compiled.registers(), interpreter.registers());
-    let mut oracle_state = interpreter.initial_state(init.clone()).unwrap();
-    let mut compiled_state = compiled.initial_state(init.clone()).unwrap();
-    let mut instance = compiled.prepare_instance(init).unwrap();
-    let mut last_outputs = Vec::new();
-    assert_eq!(compiled_state.values(), oracle_state.values());
-    assert_eq!(instance.snapshot().unwrap().values(), oracle_state.values());
-    for inputs in clocks {
-        let typed = compiled.step(&compiled_state, inputs);
-        let prepared = instance.tick(inputs);
-        match interpreter.step(&oracle_state, inputs) {
-            Ok(expected) => {
-                let typed = typed.unwrap();
-                let events = prepared.unwrap();
-                assert_eq!(typed.outputs, expected.outputs);
-                assert_eq!(typed.trace_messages, expected.trace_messages);
-                assert_eq!(typed.cover_counts, expected.cover_counts);
-                assert_eq!(events.trace_messages, expected.trace_messages);
-                assert_eq!(events.cover_counts, expected.cover_counts);
-                last_outputs = expected.outputs;
-                compiled_state = typed.next_state;
-                oracle_state = expected.next_state;
-            }
-            Err(error) => {
-                check_error(&error, &typed.unwrap_err());
-                check_error(&error, &prepared.unwrap_err());
-            }
-        }
-        // A failed tick keeps every output from the last successful edge.
-        for (index, output) in last_outputs.iter().enumerate() {
-            assert_eq!(&instance.output(index).unwrap(), output);
-        }
-        assert_eq!(compiled_state.values(), oracle_state.values());
-        assert_eq!(instance.snapshot().unwrap().values(), oracle_state.values());
+    block_equiv::compare_block(&package, top, init, clocks, |_| true);
+}
+
+#[test]
+fn random_blocks_match_interpreter_across_ticks() {
+    let mut rng = StdRng::seed_from_u64(0);
+    let mut data = [0; 8192];
+    for _ in 0..32 {
+        rng.fill_bytes(&mut data);
+        block_equiv::compare_random_block(&data);
     }
 }
 
@@ -114,6 +70,7 @@ fn aggregate_registers_and_invalid_input_retry() {
         "store",
         RegisterInit::Random { seed: 42 },
         &[
+            vec![], // A failed first tick must leave outputs unavailable.
             vec![value.clone()],
             vec![],
             vec![IrValue::bool(true)],
@@ -204,7 +161,7 @@ fn stateless_function_call_uses_header_port_order() {
 }
 
 #[test]
-fn child_bounds_failure_and_valid_retry() {
+fn child_index_clamps_even_with_assumed_in_bounds() {
     let data = IrValue::parse_typed("[bits[8]:11, bits[8]:22]").unwrap();
     let clocks =
         [1, 2, 0, 3, 1].map(|index| vec![data.clone(), IrValue::make_ubits(2, index).unwrap()]);
@@ -230,6 +187,9 @@ block leaf(x: bits[1]) {
   called: bits[1] = invoke(x, to_apply=helper, id=34)
   checked: token = assert(t, called, message="missing pulse", label="pulse", id=35)
   tr: token = trace(checked, called, format="pulse={}", data_operands=[x], verbosity=1, id=36)
+  last: token = trace(tr, called, format="done", data_operands=[], verbosity=1, id=38)
+  missing: bits[1] = not(called, id=39)
+  missed: () = cover(missing, label="missing", id=47)
   second: () = cover(called, label="after", id=32)
 }
 top block pair(clk: clock, a: bits[1], b: bits[1], q: bits[1]) {
@@ -264,8 +224,80 @@ fn diagnostics_from_children_and_calls_clear_each_cycle() {
     );
 }
 
+/// Only one child emits traces. Their token chain fixes the order even
+/// when the independent sibling fails and its assertion is masked.
 #[test]
-fn disabling_observations_keeps_assertions_and_bounds_checks() {
+fn outputless_children_preserve_token_order_and_shared_function_counts() {
+    let package = Parser::new(CHILD_EVENTS).parse_package().unwrap();
+    let compiled = CompiledBlock::compile(&package, "pair").unwrap();
+    let mut sim = compiled.new_continuation(RegisterInit::AllZeros).unwrap();
+    let inputs = [IrValue::bool(true), IrValue::bool(false)];
+    for _ in 0..2 {
+        let events = sim.tick_without_assertions(&inputs).unwrap();
+        assert!(matches!(&events.trace_messages[..], [first, last]
+            if first.message == "pulse=1" && last.message == "done"));
+    }
+    let CompiledBlockError::Evaluation(BlockEvalError::Runtime(failure)) =
+        sim.tick(&inputs).unwrap_err()
+    else {
+        panic!("expected the right child to fail")
+    };
+    assert!(matches!(&failure.assertion_failures[..], [a] if a.label == "right.pulse"));
+    sim.settle(&[IrValue::bool(true), IrValue::bool(true)])
+        .unwrap();
+    let events = sim.commit().unwrap();
+    let calls: Vec<_> = events
+        .cover_counts
+        .iter()
+        .filter(|c| c.site.node_text_id == 22)
+        .collect();
+    assert!(matches!(&calls[..], [hit] if hit.site.instance.is_empty() && hit.count == 2));
+    assert_eq!(events.trace_messages.len(), 4);
+}
+
+/// The checked ABI always needs the execution context here. Only the
+/// version with a block-local cover needs a per-instance event base.
+#[test]
+fn shared_loop_events_in_outputless_children() -> Result<(), Box<dyn std::error::Error>> {
+    for local in ["", r#"hit: () = cover(observed, label="local", id=17)"#] {
+        let source = format!(
+            r#"package loops
+fn tap(x: bits[1] id=1) -> bits[1] {{
+  hit: () = cover(x, label="shared", id=2)
+  ret result: bits[1] = identity(x, id=3)
+}}
+fn visit(i: bits[2] id=4, v: bits[1] id=5) -> bits[1] {{
+  ret result: bits[1] = invoke(v, to_apply=tap, id=6)
+}}
+top block worker(x: bits[1]) {{
+  x: bits[1] = input_port(name=x, id=7)
+  data: bits[1][2] = array(x, x, id=8)
+  mapped: bits[1][2] = map(data, to_apply=tap, id=9)
+  other: bits[1] = not(x, id=10)
+  a: bits[1] = array_index(mapped, indices=[x], id=11)
+  b: bits[1] = array_index(mapped, indices=[other], id=12)
+  both: bits[1] = and(a, b, id=13)
+  carry: bits[1] = counted_for(both, trip_count=2, stride=1, body=visit, id=14)
+  value: bits[1] = invoke(carry, to_apply=tap, id=15)
+  observed: bits[1] = invoke(value, to_apply=tap, id=16)
+  {local}
+}}"#
+        );
+        let mut package = Parser::new(&source)
+            .parse_package()
+            .map_err(|e| e.to_string())?;
+        block_equiv::replicate_block(&mut package)?;
+        let clocks = [[true, false], [false, true], [true, true]]
+            .map(|bits| bits.map(IrValue::bool).to_vec());
+        block_equiv::compare_block(&package, "parent", RegisterInit::AllZeros, &clocks, |_| {
+            false
+        });
+    }
+    Ok(())
+}
+
+#[test]
+fn disabling_observations_keeps_assertions() {
     let package = Parser::new(CHILD_EVENTS).parse_package().unwrap();
     let compiled = CompiledBlock::compile(&package, "pair").unwrap();
     let state = compiled.initial_state(RegisterInit::AllZeros).unwrap();
@@ -291,22 +323,6 @@ fn disabling_observations_keeps_assertions_and_bounds_checks() {
         .unwrap();
     assert_eq!(retry.outputs, [IrValue::bool(false)]);
     assert!(retry.cover_counts.is_empty());
-    let package = Parser::new(test_fixtures::CHILD_BOUNDS)
-        .parse_package()
-        .unwrap();
-    let compiled = CompiledBlock::compile(&package, "parent").unwrap();
-    let state = compiled.initial_state(RegisterInit::AllZeros).unwrap();
-    let inputs = [
-        IrValue::parse_typed("[bits[8]:1, bits[8]:2]").unwrap(),
-        IrValue::make_ubits(2, 3).unwrap(),
-    ];
-    let error = compiled
-        .step_with_options(&state, &inputs, ExecutionOptions::NO_EVENTS)
-        .unwrap_err();
-    let CompiledBlockError::Evaluation(BlockEvalError::Runtime(failed)) = error else {
-        panic!("expected a bounds failure");
-    };
-    assert_eq!(failed.assumption_failures.len(), 1);
 }
 
 #[test]
@@ -317,9 +333,9 @@ fn instances_restore_typed_snapshots_and_reject_foreign_states() {
     let compiled = CompiledBlock::compile(&package, "pair").unwrap();
     let other = CompiledBlock::compile(&package, "pair").unwrap();
     let mut first = compiled
-        .prepare_instance(RegisterInit::Random { seed: 4 })
+        .new_continuation(RegisterInit::Random { seed: 4 })
         .unwrap();
-    let mut second = compiled.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let mut second = compiled.new_continuation(RegisterInit::AllZeros).unwrap();
     let initial = first.snapshot().unwrap();
     let sibling_initial = second.snapshot().unwrap();
     let clocks = [
@@ -355,7 +371,7 @@ fn instances_restore_typed_snapshots_and_reject_foreign_states() {
     );
     assert!(
         compiled
-            .prepare_instance(RegisterInit::Supplied(vec![IrValue::bool(true); 2]))
+            .new_continuation(RegisterInit::Supplied(vec![IrValue::bool(true); 2]))
             .is_err()
     );
 }
@@ -376,7 +392,7 @@ fn preparation_preserves_reachable_unsupported_block_errors() {
         let package = Parser::new(source).parse_package().unwrap();
         let expected = BlockEvaluator::prepare(&package, top).err().unwrap();
         let actual = CompiledBlock::compile(&package, top).err().unwrap();
-        check_error(&expected, &actual);
+        block_equiv::check_error(&expected, &actual, false, source);
     }
     compare_clocks(
         test_fixtures::OPAQUE_EXTERNAL,
@@ -470,4 +486,81 @@ top block flip(x: bits[1], y: bits[1]) {
 }"#;
     let clocks = [true, false].map(|x| vec![IrValue::bool(x)]);
     compare_clocks(ir, "flip", RegisterInit::AllZeros, &clocks);
+}
+
+#[test]
+fn nested_ram_samples_old_data_and_rolls_back_on_late_conflict() {
+    let ir = r#"package nested
+top block dut(clk: clock, i: bits[2], j: bits[2], data: bits[8], mask: bits[8], a: bits[1], b: bits[1], clear: bits[1], q: bits[8][3][2]) {
+  reg mem(bits[8][3][2])
+  reg guard(bits[8])
+  i: bits[2] = input_port(name=i, id=1)
+  j: bits[2] = input_port(name=j, id=2)
+  data: bits[8] = input_port(name=data, id=3)
+  mask: bits[8] = input_port(name=mask, id=4)
+  a: bits[1] = input_port(name=a, id=5)
+  b: bits[1] = input_port(name=b, id=6)
+  clear: bits[1] = input_port(name=clear, id=7)
+  old: bits[8][3][2] = register_read(register=mem, id=8)
+  guard_old: bits[8] = register_read(register=guard, id=24)
+  rd: bits[8] = array_index(old, indices=[i, j], id=9)
+  inverse: bits[8] = not(mask, id=10)
+  keep: bits[8] = and(rd, inverse, id=11)
+  set_bits: bits[8] = and(data, mask, id=12)
+  merged: bits[8] = or(keep, set_bits, id=13)
+  first: bits[8][3][2] = array_update(old, merged, indices=[i, j], id=14)
+  one: bits[2] = literal(value=1, id=15)
+  second: bits[8][3][2] = array_update(first, data, indices=[one, j], id=16)
+  enabled: bits[8][3][2] = sel(a, cases=[old, second], id=17)
+  image: bits[8][3][2] = literal(value=[[1, 2, 3], [4, 5, 6]], id=18)
+  next: bits[8][3][2] = sel(clear, cases=[enabled, image], id=19)
+  wm: () = register_write(next, register=mem, id=20)
+  wa: () = register_write(data, register=guard, load_enable=a, id=21)
+  wb: () = register_write(rd, register=guard, load_enable=b, id=22)
+  q: () = output_port(old, name=q, id=23)
+}"#;
+    let clocks = (0u64..128)
+        .map(|i| {
+            vec![
+                IrValue::make_ubits(2, i & 3).unwrap(),
+                IrValue::make_ubits(2, (i >> 2) & 3).unwrap(),
+                IrValue::make_ubits(8, (i * 43) & 255).unwrap(),
+                IrValue::make_ubits(8, (i * 71) & 255).unwrap(),
+                IrValue::bool(i & 16 != 0),
+                IrValue::bool(i & 32 != 0),
+                IrValue::bool(i % 23 == 0),
+            ]
+        })
+        // A repeated read must observe the preceding edge's writes.
+        .flat_map(|inputs| [inputs.clone(), inputs])
+        .collect::<Vec<_>>();
+    compare_clocks(ir, "dut", RegisterInit::Random { seed: 13 }, &clocks);
+}
+
+#[test]
+fn independent_ram_write_ports_obey_reset_and_native_enable() {
+    let ir = r#"package ports
+top block dut(clk: clock, rst_n: bits[1], a: bits[1], b: bits[1], q: bits[7][2]) {
+  #![reset(port="rst_n", asynchronous=false, active_low=true)]
+  reg mem(bits[7][2], reset_value=[3, 7])
+  reg mirror(bits[7][2])
+  rst_n: bits[1] = input_port(name=rst_n, id=1)
+  a: bits[1] = input_port(name=a, id=2)
+  b: bits[1] = input_port(name=b, id=3)
+  old: bits[7][2] = register_read(register=mem, id=4)
+  data: bits[7] = literal(value=111, id=5)
+  u: bits[7][2] = array_update(old, data, indices=[a], id=6)
+  v: bits[7][2] = array_update(old, data, indices=[a], id=7)
+  wa: () = register_write(u, register=mem, load_enable=a, reset=rst_n, id=8)
+  wb: () = register_write(v, register=mem, load_enable=b, reset=rst_n, id=9)
+  q: () = output_port(old, name=q, id=10)
+  // Copying mem into mirror forces fallback after the first arm was projected.
+  before: bits[7][2] = register_read(register=mirror, id=11)
+  row: bits[7][2] = array_update(before, data, indices=[a], id=12)
+  next: bits[7][2] = sel(b, cases=[row, old], id=13)
+  wm: () = register_write(next, register=mirror, id=14)
+}"#;
+    let clocks =
+        [0, 5, 6, 4, 7, 3, 4, 6].map(|i| [4, 2, 1].map(|m| IrValue::bool(i & m != 0)).to_vec());
+    compare_clocks(ir, "dut", RegisterInit::AllZeros, &clocks);
 }

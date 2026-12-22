@@ -26,6 +26,8 @@ fn check_spdx_identifier(file_path: &Path) -> bool {
         || filename.ends_with(".py")
         || filename.ends_with(".sh")
         || filename.ends_with(".textproto")
+        || filename.ends_with(".lef")
+        || filename.ends_with(".def")
         || filename == "requirements.txt"
     {
         "#"
@@ -74,11 +76,18 @@ fn check_spdx_identifier(file_path: &Path) -> bool {
 fn find_missing_spdx_files(root: &Path) -> Vec<PathBuf> {
     let mut missing_spdx_files = Vec::new();
     let mut dir_worklist: Vec<PathBuf> = vec![root.into()];
+    let lake_artifacts = root.join("xlsynth-lean/lean/.lake");
+    let lake_manifest = root.join("xlsynth-lean/lean/lake-manifest.json");
 
     while let Some(dir) = dir_worklist.pop() {
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
+
+            // Lake generates both paths when building the tactic library.
+            if path == lake_artifacts || path == lake_manifest {
+                continue;
+            }
 
             if path.is_dir() {
                 // Exclude directories that should not be checked
@@ -195,6 +204,22 @@ fn test_finds_rust_file_missing_spdx_in_tempdir() {
 }
 
 #[test]
+fn test_checks_lean_sources_after_a_lake_build() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let package = temp_dir.path().join("xlsynth-lean/lean");
+    fs::create_dir_all(package.join(".lake/build")).unwrap();
+    fs::write(package.join(".lake/build/Module.olean"), b"").unwrap();
+    fs::write(package.join("lake-manifest.json"), "{}").unwrap();
+    let missing_source = package.join("Module.lean");
+    fs::write(&missing_source, "def value := 0\n").unwrap();
+
+    assert_eq!(
+        find_missing_spdx_files(temp_dir.path()),
+        vec![missing_source]
+    );
+}
+
+#[test]
 fn test_exempts_plain_sha256_data_but_checks_ordinary_source() {
     let temp_dir = tempfile::tempdir().unwrap();
     let checksum_file = temp_dir.path().join("artifact.sha256");
@@ -240,6 +265,23 @@ fn test_accepts_textproto_spdx_comment() {
         "unexpected missing SPDX files: {:?}",
         missing_spdx_files
     );
+}
+
+#[test]
+fn test_checks_lef_and_def_spdx_comments() -> io::Result<()> {
+    for name in ["cells.lef", "floorplan.def"] {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join(name);
+        fs::write(
+            &file,
+            "# SPDX-License-Identifier: Apache-2.0\nVERSION 5.8 ;\n",
+        )?;
+        assert!(find_missing_spdx_files(dir.path()).is_empty());
+
+        fs::write(&file, "VERSION 5.8 ;\n")?;
+        assert_eq!(find_missing_spdx_files(dir.path()), vec![file]);
+    }
+    Ok(())
 }
 
 #[test]

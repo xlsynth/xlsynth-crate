@@ -73,12 +73,13 @@ jobs:
           echo "LDFLAGS=-L/usr/local/lib $LDFLAGS" >> "$GITHUB_ENV"
 
       - name: Install protobuf compiler
+        working-directory: ${{ runner.temp }}
         run: |
-          python3 scripts/download_and_verify.py zip protoc-29.1-osx-aarch_64.zip https://github.com/protocolbuffers/protobuf/releases/download/v29.1/protoc-29.1-osx-aarch_64.zip
-          unzip protoc-29.1-osx-aarch_64.zip -d protoc
+          archive=protoc-29.1-osx-aarch_64.zip
+          python3 "$GITHUB_WORKSPACE/scripts/download_and_verify.py" zip "$archive" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v29.1/$archive"
+          unzip "$archive" -d protoc
           sudo mv protoc/bin/protoc /usr/local/bin/protoc
-          sudo mv protoc /tmp/
-          sudo mv protoc-*.zip /tmp/
           protoc --version
 
       - name: Install Icarus Verilog

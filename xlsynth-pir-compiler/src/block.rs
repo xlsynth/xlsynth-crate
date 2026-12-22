@@ -7,27 +7,41 @@
 //! explicit, and reset pins are ordinary required inputs. A failed step leaves
 //! the original state usable. Traces and covers are collected by default.
 //!
-//! [`PreparedBlockInstance`] reuses native storage across edges. Both paths
-//! support assertion, trace, cover and bounds-assumption events. Per-node
-//! observers are available through the PIR interpreter.
+//! [`BlockContinuation`] reuses native storage across edges. Both paths
+//! support assertion, trace and cover events. Per-node observers are
+//! available through the PIR interpreter.
+//!
+//! # Event ordering
+//!
+//! Within an edge, token and data dependencies determine the required
+//! event order. Subject to collection and masking options, execution
+//! preserves which events fire and how many times each fires. Independent
+//! events can appear in a different order from the flat interpreter. For
+//! example, if two independent assertions fail on one edge, both failures
+//! are reported, but either can appear first.
 
+mod block_inlining;
 mod prepared;
-pub use prepared::{BlockInputBinding, BlockOutputPort, PreparedBlockInstance};
+mod registers;
+mod rows;
+pub use prepared::{BlockContinuation, BlockInputBinding, BlockOutputPort};
 
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
-    BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockState, PreparedBlock,
-    RegisterInit,
+    BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockEvalGraph,
+    BlockEvalPlan, BlockEventLayout, BlockState, RegisterInit,
 };
-use xlsynth_pir::ir::Package;
+use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
+use xlsynth_pir::ir::{self, NodeRef, Package};
 use xlsynth_pir::ir_eval;
-use xlsynth_pir::ir_inline::package_with_reachable_callees;
-use xlsynth_pir::ir_verify::verify_package;
+use xlsynth_pir::ir_utils::direct_function_references;
 
+use crate::optimize::optimize_block_graphs_for_jit;
 use crate::{
-    AssumptionFailureKind, CompilerError, ExecutionContext, ExecutionOptions, ExecutionResult,
-    NodeSchedule, PirFunctionCompiler,
+    AssumptionFailureKind, Body, CompilerError, ExecutionOptions, ExecutionResult,
+    NativeValueLayout, NodeSchedule, PirFunctionCompiler,
 };
 
 /// An error preparing or evaluating a block, or compiling or calling native
@@ -40,43 +54,171 @@ pub enum CompiledBlockError {
     Compiler(#[from] CompilerError),
 }
 
+/// One block graph with native input locations and output and next-state
+/// stores.
+pub(super) struct LoweredBlock {
+    /// Only the entry owns the set of shared definitions.
+    pub(super) children: HashMap<String, LoweredBlock>,
+    pub(super) stateful: bool,
+    pub(super) param_layouts: Vec<NativeValueLayout>,
+    /// Argument index and byte offset for each port and register read.
+    pub(super) sources: Vec<(usize, usize)>,
+    pub(super) next: Vec<NodeRef>,
+    pub(super) graph: BlockEvalGraph,
+    pub(super) events: BlockEventLayout,
+    pub(super) result_layout: NativeValueLayout,
+    pub(super) stores: HashMap<NodeRef, Vec<Store>>,
+}
+
+/// Byte offset into one of the block's private output allocations.
+#[derive(Clone, Copy)]
+pub(super) enum Store {
+    Result(usize),
+    Register(usize),
+}
+
+/// Retain the ordinary PIR functions needed by this graph in dependency order.
+fn callees(
+    package: &Package,
+    graph: &BlockEvalGraph,
+    retained: &[BlockEvalGraph],
+) -> Result<Package, CompilerError> {
+    let blocks: HashSet<_> = retained.iter().map(|g| g.name.as_str()).collect();
+    let names = std::iter::once(graph)
+        .chain(retained)
+        .flat_map(|g| direct_function_references(&g.graph))
+        .filter(|name| !blocks.contains(name))
+        .collect::<Vec<_>>();
+    let functions = reachable_functions_in_dependency_order(package, &names)
+        .map_err(CompilerError::InvalidFunction)?;
+    Ok(Package {
+        name: package.name.clone(),
+        file_table: package.file_table.clone(),
+        members: functions
+            .into_iter()
+            .map(|f| ir::PackageMember::Function(f.clone()))
+            .collect(),
+        top: None,
+    })
+}
+
+/// Lowered block hierarchy and the storage and RAM writes needed at runtime.
+struct LoweredBlockProgram {
+    top: LoweredBlock,
+    storage: registers::Storage,
+    deferred_ram_writes: Vec<Option<Box<rows::Write>>>,
+}
+
 /// A validated cycle plan and its reachable functions, ready for JIT
 /// compilation.
 pub struct BlockCompilation {
-    plan: PreparedBlock,
+    plan: BlockEvalPlan<BlockEvalGraph>,
     package: Package,
+    retained: Vec<BlockEvalGraph>,
 }
 
 impl BlockCompilation {
-    /// Projects the named block and packages the functions called during a
-    /// clock.
+    /// Resolve hierarchy wiring while preserving independent block sinks.
     pub fn prepare(package: &Package, top: &str) -> Result<Self, CompiledBlockError> {
-        let plan = PreparedBlock::prepare(package, top)?;
-        let package = package_with_reachable_callees(package, plan.function())
-            .map_err(CompilerError::InvalidFunction)?;
-        verify_package(&package).map_err(|e| CompilerError::InvalidFunction(e.to_string()))?;
-        Ok(Self { plan, package })
+        let (plan, retained) =
+            BlockEvalPlan::prepare_program(package, top, block_inlining::plan_block_inlining)?;
+        let package = callees(package, plan.graph(), &retained)?;
+        Ok(Self {
+            plan,
+            package,
+            retained,
+        })
     }
 
     /// Generates executable code for the previously prepared block and its
     /// callees.
-    pub fn compile(self) -> Result<CompiledBlock, CompiledBlockError> {
-        let compiler = PirFunctionCompiler::compile_functions(
+    pub fn compile(mut self) -> Result<CompiledBlock, CompiledBlockError> {
+        let LoweredBlockProgram {
+            top,
+            storage,
+            deferred_ram_writes,
+        } = self.lower_blocks()?;
+        let compiler = PirFunctionCompiler::compile_body(
             Some(&self.package),
-            self.plan.function(),
+            Body::Block(&top),
             NodeSchedule::Interpreter,
         )?;
         Ok(CompiledBlock {
+            storage,
             plan: self.plan,
+            deferred_ram_writes,
             compiler,
+        })
+    }
+
+    /// Bind child layouts before scheduling the caller that owns their state.
+    fn lower_blocks(&mut self) -> Result<LoweredBlockProgram, CompilerError> {
+        let mut graph = self.plan.graph().clone();
+        let deferred_ram_writes = rows::project(&self.plan, &mut graph);
+        optimize_block_graphs_for_jit(&mut self.package, &mut graph, &mut self.retained)?;
+        let mut ids = (1..=usize::MAX).filter({
+            let used: HashSet<_> = std::iter::once(&graph)
+                .chain(&self.retained)
+                .flat_map(|g| &g.nodes)
+                .map(|n| n.text_id)
+                .chain(
+                    self.package
+                        .members
+                        .iter()
+                        .flat_map(|m| m.graph().nodes.iter().map(|n| n.text_id)),
+                )
+                .collect();
+            move |id| !used.contains(id)
+        });
+        let mut id = || {
+            ids.next()
+                .ok_or_else(|| CompilerError::InvalidFunction("exhausted PIR node IDs".into()))
+        };
+        let mut children = HashMap::new();
+        let mut states = HashMap::new();
+        for child in self.retained.drain(..) {
+            let name = child.name.clone();
+            let updates = self
+                .plan
+                .callee_register_updates(&name)
+                .expect("retained definition");
+            let (lowered, state) = registers::plan_register_storage(
+                child,
+                self.plan.event_layout(&name),
+                updates,
+                &[],
+                &mut id,
+                &states,
+            )?;
+            children.insert(name.clone(), lowered);
+            if !updates.is_empty() {
+                states.insert(name, state);
+            }
+        }
+        let events = self.plan.event_layout(&graph.name);
+        let (mut top, state) = registers::plan_register_storage(
+            graph,
+            events,
+            self.plan.register_updates(),
+            &deferred_ram_writes,
+            &mut id,
+            &states,
+        )?;
+        top.children = children;
+        Ok(LoweredBlockProgram {
+            top,
+            storage: state.into_storage(),
+            deferred_ram_writes,
         })
     }
 }
 
 /// Native code and interface shared by independent simulations of one block.
 pub struct CompiledBlock {
-    plan: PreparedBlock,
+    plan: BlockEvalPlan<BlockEvalGraph>,
     compiler: PirFunctionCompiler,
+    deferred_ram_writes: Vec<Option<Box<rows::Write>>>,
+    storage: registers::Storage,
 }
 
 impl CompiledBlock {
@@ -84,6 +226,20 @@ impl CompiledBlock {
     /// instances.
     pub fn compile(package: &Package, top: &str) -> Result<Self, CompiledBlockError> {
         BlockCompilation::prepare(package, top)?.compile()
+    }
+
+    /// Number of map elements assigned to bit-sliced kernels at compile time.
+    /// The differential fuzzer checks this to catch a silent scalar fallback.
+    #[doc(hidden)]
+    pub fn batched_elements(&self) -> Option<usize> {
+        crate::batch::SUPPORTED.then_some(self.compiler.batched_sites)
+    }
+
+    /// Number of call sites guarded by a previous-input comparison. The
+    /// differential fuzzer checks that it actually exercises memoization.
+    #[doc(hidden)]
+    pub fn memoized_sites(&self) -> Option<usize> {
+        crate::batch::SUPPORTED.then_some(self.compiler.memoized_sites)
     }
 
     /// Data inputs in port order, including wired reset pins. The clock is
@@ -107,7 +263,9 @@ impl CompiledBlock {
         Ok(self.plan.initial_state(init)?)
     }
 
-    /// Executes one edge, collecting all traces and covers.
+    /// Executes one edge, collecting all traces and covers. Events respect
+    /// token and data dependencies. The relative order of independent
+    /// events, including assertion failures, is unspecified.
     pub fn step(
         &self,
         state: &BlockState,
@@ -116,8 +274,9 @@ impl CompiledBlock {
         self.step_with_options(state, inputs, ExecutionOptions::collect_all())
     }
 
-    /// Executes one edge with configurable observations. Assertion and bounds
-    /// failures are always checked before register writes are resolved.
+    /// Executes one edge with configurable observations and the event
+    /// ordering of [`Self::step`]. Assertion failures are always checked
+    /// before register writes are resolved.
     pub fn step_with_options(
         &self,
         state: &BlockState,
@@ -125,15 +284,16 @@ impl CompiledBlock {
         options: ExecutionOptions,
     ) -> Result<BlockCycleResult, CompiledBlockError> {
         self.plan.validate_state(state)?;
-        self.plan.validate_inputs(inputs)?;
-        let args = inputs.iter().chain(state.values());
-        let mut context =
-            ExecutionContext::new_in_execution_order(self.compiler.metadata(), options);
-        let result = self
-            .compiler
-            .run_ir_values_with_context(args, &mut context)?;
-        let events = self.decode_events(result.events)?;
-        Ok(self.plan.finish_cycle(state, result.value, events)?)
+        let mut continuation = self.continuation_from_state(state, options)?;
+        let events = continuation.tick(inputs)?;
+        Ok(BlockCycleResult {
+            outputs: (0..self.outputs().len())
+                .map(|i| continuation.output(i))
+                .collect::<Result<_, _>>()?,
+            next_state: continuation.snapshot()?,
+            trace_messages: events.trace_messages,
+            cover_counts: events.cover_counts,
+        })
     }
 
     /// Translates native diagnostics into the shared PIR block result.
@@ -186,3 +346,15 @@ impl CompiledBlock {
             .check_events(assertions, assumptions, traces, covers)?)
     }
 }
+
+#[cfg(test)]
+mod optimization_tests;
+
+#[cfg(test)]
+mod packed_tests;
+
+#[cfg(test)]
+mod hybrid_tests;
+
+#[cfg(test)]
+mod selective_tests;

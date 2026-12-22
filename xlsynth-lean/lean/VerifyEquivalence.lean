@@ -38,8 +38,8 @@ private def replayProof (env : Environment) (proofModules : List Name) : IO Envi
   let checked ← trusted.toKernelEnv.replay constants
   return Environment.ofKernelEnv checked
 
-/-- Apply the IR checker's axiom policy to the exact, kernel-checked declaration. -/
-private def auditIr (checked : Environment) (name : Name) (rejectNativeChecks : Bool) : MetaM Nat := do
+/-- Check the assumptions of the replayed theorem, including its statement. -/
+private def auditProof (checked : Environment) (name : Name) (rejectNativeChecks : Bool) : MetaM Nat := do
   let mut verified := 0
   -- Read dependencies and axiom types from the replayed kernel declarations.
   -- The original environment is used only to execute native Boolean checks.
@@ -54,7 +54,7 @@ private def auditIr (checked : Environment) (name : Name) (rejectNativeChecks : 
       throwError "unverified axiom in {name}: {ax}"
     if rejectNativeChecks then
       throwError "native Boolean check rejected in {name}: {ax}"
-    match ← Meta.nativeEqTrue `xlsynth_ir_check computation with
+    match ← Meta.nativeEqTrue `xlsynth_check computation with
     | .success _ => verified := verified + 1
     | .notTrue => throwError "native Boolean check failed for {ax}"
   return verified
@@ -81,9 +81,11 @@ def main (args : List String) : IO Unit := do
   let checked ← replayProof env (`UserProof :: imported)
   let some (.thmInfo thm) := checked.toKernelEnv.find? theoremName
     | throw <| IO.userError s!"expected a theorem named {theoremName}"
-  unless Kernel.isDefEqGuarded checked {} thm.type (mkConst targetName) do
+  -- We generate this wrapper. Require its literal reference to the original
+  -- target so the audit reaches dependencies that reduction could erase.
+  unless thm.type.consumeMData.isConstOf targetName do
     throw <| IO.userError s!"{theoremName} has the wrong type; expected {targetName}"
-  if let some (entry, moduleName, rejectNativeChecks) := selected then
+  let rejectNativeChecks ← if let some (entry, moduleName, strict) := selected then
     requireOrigin env entry moduleName
     let some (.thmInfo decl) := checked.toKernelEnv.find? entry
       | throw <| IO.userError s!"expected a theorem named {entry}"
@@ -91,8 +93,11 @@ def main (args : List String) : IO Unit := do
       throw <| IO.userError s!"{entry} has the wrong type; expected {targetName}"
     unless thm.value.consumeMData.isConstOf entry do
       throw <| IO.userError s!"{theoremName} must reference the selected theorem {entry}"
-    let verified ← (auditIr checked entry rejectNativeChecks).run' |>.toIO'
-      { fileName := "<proof audit>", fileMap := default } { env }
-    IO.FS.writeFile "native-checks-replayed.json" (toJson verified).compress
-    IO.println s!"{entry}: checked axiom dependencies and replayed {verified} native Boolean checks"
+    pure strict
+  else
+    pure false
+  let verified ← (auditProof checked theoremName rejectNativeChecks).run' |>.toIO'
+    { fileName := "<proof audit>", fileMap := default } { env }
+  IO.FS.writeFile "native-checks-replayed.json" (toJson verified).compress
+  IO.println s!"{theoremName}: checked axiom dependencies and replayed {verified} native Boolean checks"
   IO.println "xlsynth: verified UserProof.equivalent"

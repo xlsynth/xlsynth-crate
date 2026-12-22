@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_grant_hold::Output;
+use arb_grant_hold_block::br_arb_grant_hold;
+
+// Prove the production assertions for every upstream bit pattern.
+pub block grant_holder_3(clk, mask: u3, enable: bool, arb: u3) -> Output<3> {
+    let holder = br_arb_grant_hold<3>(mask, enable, arb);
+    holder
+}
+
+// Lane 3 requests no grant. The mask and update enable are unrestricted.
+// Keep the history register in this monitor, outside the production arbiter.
+pub block checked_grant_holder(clk, mask: u3, enable: bool, lane: u2) -> u3 {
+    let arb = u3:1 << lane;
+    let holder = grant_holder_3(mask, enable, arb);
+    let grant = holder.grant;
+    assert!((grant & (grant - u3:1)) == 0, "grant_one_hot_or_zero");
+
+    // An enabled capture must be visible on the following cycle, even if
+    // the upstream grant changes or updates are disabled on that cycle.
+    reg captured: u3 = 0;
+    captured := if enable { grant & mask } else { u3:0 };
+    if captured != 0 {
+        assert!(grant == captured, "captured_grant_is_held");
+    }
+    grant
+}

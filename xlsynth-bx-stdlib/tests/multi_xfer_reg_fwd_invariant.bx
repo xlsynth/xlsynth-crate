@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use multi_xfer_reg_fwd::{State, count_width};
+use multi_xfer_reg_fwd_block::br_multi_xfer_reg_fwd;
+use multi_xfer_reg_fwd_contract::{model, well_formed};
+
+// Compare all ports with an independent queue on every cycle after the
+// first reset edge. Even during a stall or a later reset, pop_data shows
+// the whole registered queue and its zero tail. At a reset edge the
+// initializer discards all symbols, including any same-cycle replacements.
+block ordered_queue<N: u32, W: u32>
+    (clk, offered: bits[count_width(N)], data: bits[W][N], budget: bits[count_width(N)]) -> bool {
+    let stage = br_multi_xfer_reg_fwd<N, W>(offered, data, budget);
+    reg queue: State<N, W> = zero!<State<N, W>>();
+    let (space, next) = model<N, W>(queue, offered, data, budget);
+    queue := next;
+    well_formed<N, W>(queue) && stage.push_receivable == space &&
+    stage.pop_sendable == queue.count && stage.pop_data == queue.data
+}
+
+#[invariant]
+block two_symbols(clk, rst, offered: u2, data: u1[2], budget: u2) -> bool {
+    let ok = ordered_queue<2, 1>(offered, data, budget);
+    ok
+}
+
+#[invariant]
+block three_symbols(clk, rst, offered: u2, data: u8[3], budget: u2) -> bool {
+    let ok = ordered_queue<3, 8>(offered, data, budget);
+    ok
+}
+
+#[invariant]
+block four_symbols(clk, rst, offered: u3, data: u3[4], budget: u3) -> bool {
+    let ok = ordered_queue<4, 3>(offered, data, budget);
+    ok
+}

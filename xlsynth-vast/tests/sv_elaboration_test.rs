@@ -6,7 +6,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use xlsynth_vast::{
-    ParameterKind, SvArgument, TimeScaleMagnitude, TimeScaleValue, TimeUnit, VastFile, VastFileType,
+    LiteralFormat, ParameterKind, SvArgument, TimeScaleMagnitude, TimeScaleValue, TimeUnit,
+    VastFile, VastFileType,
 };
 
 /// Elaborates emitted SV and verifies that a false semantic assertion is
@@ -49,6 +50,87 @@ fn parameterized_sv_preserves_types_values_and_widths() {
     }
 }
 
+/// Checks signed arithmetic, width boundaries, and preservation of X and Z.
+#[test]
+fn signing_casts_preserve_self_determined_width_and_bits() {
+    let mut f = VastFile::new(VastFileType::SystemVerilog);
+    let a = f.make_four_state_binary_literal("0111").unwrap();
+    let b = f.make_four_state_binary_literal("0101").unwrap();
+    let sum = f.make_add(&a, &b);
+    let signed = f.make_signed_cast(&sum);
+    let one = f.make_unsized_decimal_literal(1);
+    let shifted = f.make_shra(&signed, &one);
+    let unsigned = f.make_unsigned_cast(&shifted);
+    let extended = f.make_width_cast_i64(8, &signed);
+    let raw = f.make_four_state_binary_literal("1xz0").unwrap();
+    let signed_raw = f.make_signed_cast(&raw);
+    let round_trip = f.make_unsigned_cast(&signed_raw);
+    let source = format!(
+        r#"module Top;
+  localparam logic [7:0] SHIFTED = {shifted};
+  localparam logic [7:0] UNSIGNED_SHIFTED = {unsigned};
+  localparam logic [7:0] EXTENDED = {extended};
+  if ($bits({signed}) != 4 || $bits({unsigned}) != 4) BAD_WIDTH fail_width();
+  if (SHIFTED !== 8'hfe || UNSIGNED_SHIFTED !== 8'h0e || EXTENDED !== 8'hfc) BAD_SIGN fail_sign();
+  if ({round_trip} !== 4'b1xz0) BAD_BITS fail_bits();
+endmodule"#,
+        shifted = f.emit_expression(&shifted),
+        unsigned = f.emit_expression(&unsigned),
+        extended = f.emit_expression(&extended),
+        signed = f.emit_expression(&signed),
+        round_trip = f.emit_expression(&round_trip),
+    );
+    check_elaboration(&source);
+}
+
+/// Checks the value of negative literals in signed and unsigned contexts.
+#[test]
+fn negative_literals_keep_their_declared_value_when_widened() {
+    let mut f = VastFile::new(VastFileType::SystemVerilog);
+    let min = f
+        .make_literal("bits[8]:-128", &LiteralFormat::SignedDecimal)
+        .unwrap();
+    let minus_one = f
+        .make_literal("bits[8]:-1", &LiteralFormat::SignedDecimal)
+        .unwrap();
+    let zero = f.make_literal("bits[16]:0", &LiteralFormat::Hex).unwrap();
+    let mixed = f.make_add(&zero, &minus_one);
+    let unsized_min = f.make_unsized_decimal_literal(i32::MIN);
+    let negated = f.make_negate(&minus_one);
+    let source = format!(
+        r#"module Top;
+  localparam logic signed [15:0] MINIMUM = {min};
+  localparam logic [15:0] MIXED = {mixed};
+  localparam logic signed [63:0] UNSIZED_MIN = {unsized_min};
+  if (MINIMUM !== 16'hff80 || MIXED !== 16'h00ff || UNSIZED_MIN !== 64'hffffffff80000000) BAD_VALUE fail_value();
+  if ($bits({min}) != 8 || {negated} !== 8'd1) BAD_LITERAL fail_literal();
+endmodule"#,
+        min = f.emit_expression(&min),
+        mixed = f.emit_expression(&mixed),
+        unsized_min = f.emit_expression(&unsized_min),
+        negated = f.emit_expression(&negated),
+    );
+    check_elaboration(&source);
+}
+
+/// Elaborates a self-checking module when Slang is configured.
+#[track_caller]
+fn check_elaboration(source: &str) {
+    let Some(slang) = std::env::var_os("SLANG_PATH") else {
+        eprintln!("Skipping SV elaboration: set SLANG_PATH to a Slang executable");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("top.sv");
+    std::fs::write(&path, source).unwrap();
+    let output = elaborate(Path::new(&slang), &path);
+    assert!(
+        output.status.success(),
+        "{source}\n{}",
+        diagnostics(&output)
+    );
+}
+
 /// Runs the configured compiler against the generated top.
 fn elaborate(slang: &Path, source: &Path) -> Output {
     Command::new(slang)
@@ -71,14 +153,14 @@ fn diagnostics(output: &Output) -> String {
 /// checks.
 fn representative_design() -> String {
     let mut f = VastFile::new(VastFileType::SystemVerilog);
-    let leaf = f.add_module("Leaf");
+    let leaf = f.add_module("Leaf").unwrap();
     f.add_module_import(leaf, "p", "*").unwrap();
     let int = f.make_int_type(true);
     let logic = f.make_scalar_type();
     let bit = f.make_bit_type();
     let string = f.make_string_type();
     let time = f.make_time_type(false);
-    let cfg_t = f.make_extern_type("cfg_t");
+    let cfg_t = f.make_extern_type("cfg_t").unwrap();
     let eight = f.make_unsized_decimal_literal(8);
     let zero = f.make_unsized_decimal_literal(0);
     let one = f.make_unsized_decimal_literal(1);
@@ -196,14 +278,14 @@ fn representative_design() -> String {
     let has_x = f.make_function_call("$isunknown", &[&cast_raw]).unwrap();
     f.add_localparam(leaf, "CAST_HAS_X", &has_x).unwrap();
 
-    let top = f.add_module("Top");
+    let top = f.add_module("Top").unwrap();
     let q8 = f.make_bit_vector_type(8, false).unwrap();
     let q12 = f.make_bit_vector_type(12, false).unwrap();
     let qa = f.add_wire(top, "qa", &q8).unwrap();
     let qb = f.add_wire(top, "qb", &q12).unwrap();
     let required = f.make_unsized_decimal_literal(42);
     let twelve = f.make_unsized_decimal_literal(12);
-    let qualified_cfg = f.make_extern_package_type("p", "wide_cfg_t");
+    let qualified_cfg = f.make_extern_package_type("p", "wide_cfg_t").unwrap();
     let a = f
         .make_instantiation(
             "Leaf",

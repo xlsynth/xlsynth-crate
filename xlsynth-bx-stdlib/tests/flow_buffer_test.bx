@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_buffer_block::br_flow_buffer;
+
+// All defaults select a one-bit forward stage. Reset clears valid even
+// when the ordinary write enable captures a replacement on that edge.
+#[test]
+block default_stage() {
+    reg word: u1;
+    reg ready: bool;
+    let q = br_flow_buffer(true, word, ready);
+    tick!(rst: true);
+    word := 1;
+    ready := false;
+    assert_eq((q.push_ready, q.pop_valid), (true, false));
+    tick!();
+    word := 0;
+    assert_eq((q.push_ready, q.pop_valid, q.pop_data), (false, true, 1));
+    ready := true;
+    assert_eq(q.push_ready, true);
+    tick!(rst: true);
+    assert_eq((q.push_ready, q.pop_valid, q.pop_data), (true, false, 0));
+}
+
+#[test]
+block one_entry_bypass() {
+    reg push: bool;
+    reg word: u3;
+    reg ready: bool;
+    let none = br_flow_buffer<1, 3, false, false>(push, word, ready);
+    let rev = br_flow_buffer<1, 3, true, false>(push, word, ready);
+    tick!(rst: true);
+    push := true;
+    word := 5;
+    ready := false;
+    assert_eq((none.push_ready, none.pop_valid, none.pop_data), (true, true, 5));
+    assert_eq(rev, none);
+    tick!();
+
+    // Only the combinational ready path accepts a replacement when full.
+    word := 6;
+    ready := true;
+    assert_eq((none.push_ready, none.pop_valid, none.pop_data), (true, true, 5));
+    assert_eq((rev.push_ready, rev.pop_valid, rev.pop_data), (false, true, 5));
+    tick!();
+    push := false;
+    assert_eq((none.pop_valid, none.pop_data, rev.pop_valid), (true, 6, false));
+}
+
+#[test]
+block two_entry_modes() {
+    reg push: bool;
+    reg word: u3;
+    reg ready: bool;
+    let none = br_flow_buffer<2, 3, false, false>(push, word, ready);
+    let fwd = br_flow_buffer<2, 3, false, true>(push, word, ready);
+    let rev = br_flow_buffer<2, 3, true, false>(push, word, ready);
+    let both = br_flow_buffer<2, 3>(push, word, ready);
+    let valid = (none.pop_valid, fwd.pop_valid, rev.pop_valid, both.pop_valid);
+    let can_push = (none.push_ready, fwd.push_ready, rev.push_ready, both.push_ready);
+    let heads = (none.pop_data, fwd.pop_data, rev.pop_data, both.pop_data);
+    tick!(rst: true);
+    push := true;
+    ready := false;
+    word := 1;
+    assert_eq(valid, (true, false, true, false));
+    assert_eq((none.pop_data, rev.pop_data), (1, 1));
+    tick!();
+    word := 2;
+    assert_eq(can_push, (true, true, true, true));
+    tick!();
+
+    // All heads hold through a stall. On the full pop, only two modes
+    // take the third word, and it must follow the previously hidden tail.
+    word := 3;
+    assert_eq(can_push, (false, false, false, false));
+    tick!();
+    ready := true;
+    assert_eq(valid, (true, true, true, true));
+    assert_eq(heads, (1, 1, 1, 1));
+    assert_eq(can_push, (true, true, false, false));
+    tick!();
+    push := false;
+    assert_eq(valid, (true, true, true, true));
+    assert_eq(heads, (2, 2, 2, 2));
+    tick!();
+    assert_eq(valid, (true, true, false, false));
+    assert_eq((none.pop_data, fwd.pop_data), (3, 3));
+    tick!(rst: true);
+    assert_eq(valid, (false, false, false, false));
+}
+
+#[test]
+block fifo_modes() {
+    reg push: bool;
+    reg word: u3;
+    reg ready: bool;
+    let bypass = br_flow_buffer<3, 3, true, false>(push, word, ready);
+    let registered = br_flow_buffer<3, 3>(push, word, ready);
+    let offer = (bypass.push_ready, bypass.pop_valid, bypass.pop_data);
+    tick!(rst: true);
+    push := true;
+    ready := false;
+    word := 1;
+    assert_eq(offer, (true, true, 1));
+    assert_eq((registered.push_ready, registered.pop_valid), (true, false));
+    tick!();
+    word := 2;
+    tick!();
+    word := 3;
+    tick!();
+
+    // Both reject the fourth word on a full pop. Retry it as the
+    // backing ring wraps and check it reaches the head in order.
+    word := 4;
+    ready := true;
+    assert_eq(offer, (false, true, 1));
+    assert_eq(registered, bypass);
+    tick!();
+    assert_eq(offer, (true, true, 2));
+    assert_eq(registered, bypass);
+    tick!();
+    push := false;
+    assert_eq(offer, (true, true, 3));
+    assert_eq(registered, bypass);
+    tick!();
+    ready := false;
+    assert_eq(offer, (true, true, 4));
+    assert_eq(registered, bypass);
+    tick!(rst: true);
+    assert_eq((bypass.pop_valid, registered.pop_valid), (false, false));
+}

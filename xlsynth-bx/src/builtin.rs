@@ -2,20 +2,32 @@
 
 //! Pure DSLX builtin operations shared by IR lowering and constexpr evaluation.
 
+use std::sync::Arc;
 use xlsynth_pir::ir::{self, Type};
 use xlsynth_pir::ir_builder::{BValue, Builder, BuilderError, BuilderState, FnBuilder};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn};
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize_in_range;
 use xlsynth_pir::{IrBits, IrValue};
 
+use crate::typed::constant_work;
+
 /// An operation with all type arguments and constexpr controls resolved.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum BuiltinOp {
     Rev,
     /// Pack a derived struct in declaration order. The checker counts the
     /// projections so constexpr evaluation can charge the same expansion.
     ToBits {
         work: usize,
+    },
+    /// Unpack into the concrete struct layout. Constant evaluation runs
+    /// without a struct table, so it shares this layout with IR lowering.
+    FromBits {
+        layout: Arc<Type>,
+        /// Type nodes owned by the slices and aggregate constructors.
+        work: usize,
+        /// Materialization units for the unpacked result.
+        value_work: usize,
     },
     Clz,
     Ctz,
@@ -47,25 +59,34 @@ pub enum BuiltinOp {
         target_signed: bool,
         width: usize,
     },
-    ArrayRev,
+    ArrayRev {
+        work: usize,
+    },
     ArraySlice {
         width: usize,
+        /// Materialization units for the checked result type.
+        value_work: usize,
     },
     /// Update at the tuple of indices in the second operand.
     ArrayUpdate {
         index_count: usize,
     },
-    Zip,
+    Zip {
+        /// Type nodes owned by the IR operations that construct the pairs.
+        work: usize,
+        /// Materialization units for the checked array of pairs.
+        value_work: usize,
+    },
 }
 
 impl BuiltinOp {
     /// Emit the hardware operation for a checked builtin in either builder.
     pub(crate) fn emit<S: BuilderState>(
-        self,
+        &self,
         builder: &mut Builder<S>,
         args: &[BValue],
     ) -> Result<BValue, BuilderError> {
-        match self {
+        match *self {
             Self::ToBits { .. } => {
                 let layout = builder.get_type(args[0])?.clone();
                 let mut leaves = Vec::new();
@@ -75,6 +96,12 @@ impl BuiltinOp {
                     [leaf] => Ok(*leaf),
                     _ => builder.concat(&leaves),
                 }
+            }
+            Self::FromBits { ref layout, .. } => {
+                let mut remaining = builder.get_type(args[0])?.bit_count();
+                let result = unpack_bits(builder, args[0], layout, &mut remaining)?;
+                debug_assert_eq!(remaining, 0);
+                Ok(result)
             }
             Self::Rev => builder.rev(args[0]),
             Self::Clz => builder.clz(args[0]),
@@ -124,17 +151,17 @@ impl BuiltinOp {
                 width,
                 ..
             } => resize(builder, args[0], source_signed, width),
-            Self::ArrayRev => {
+            Self::ArrayRev { .. } => {
                 let element = *array_type(builder, args[0])?.element_type;
                 let mut values = array_elements(builder, args[0])?;
                 values.reverse();
                 builder.array(element, &values)
             }
-            Self::ArraySlice { width: 0 } => {
+            Self::ArraySlice { width: 0, .. } => {
                 let element = *array_type(builder, args[0])?.element_type;
                 builder.array(element, &[])
             }
-            Self::ArraySlice { width } => builder.array_slice(args[0], args[1], width),
+            Self::ArraySlice { width, .. } => builder.array_slice(args[0], args[1], width),
             Self::ArrayUpdate { index_count: 0 } => Ok(args[2]),
             Self::ArrayUpdate { index_count } => {
                 let indices = (0..index_count)
@@ -142,7 +169,7 @@ impl BuiltinOp {
                     .collect::<Result<Vec<_>, _>>()?;
                 builder.array_update(args[0], args[2], &indices)
             }
-            Self::Zip => {
+            Self::Zip { .. } => {
                 let lhs = array_type(builder, args[0])?;
                 let rhs = array_type(builder, args[1])?;
                 let element = Type::Tuple(vec![lhs.element_type, rhs.element_type]);
@@ -158,26 +185,59 @@ impl BuiltinOp {
         }
     }
 
-    /// Account for temporary IR used to evaluate builtins that expand arrays.
-    pub(crate) fn evaluation_work(self, args: &[IrValue]) -> usize {
-        let (array, nodes_per_element) = match self {
-            Self::ToBits { work } => return work,
-            Self::ArrayRev => (&args[0], 2),
-            Self::Zip => (&args[0], 4),
-            Self::OneHotSel | Self::PrioritySel => (&args[1], 2),
-            _ => return 1,
-        };
-        array
-            .get_element_count()
-            .unwrap_or_default()
-            .saturating_mul(nodes_per_element)
-            .saturating_add(1)
+    /// Account for temporary IR used to evaluate builtins that expand
+    /// aggregates.
+    pub(crate) fn evaluation_work(&self, args: &[IrValue]) -> usize {
+        match *self {
+            Self::ToBits { work }
+            | Self::FromBits { work, .. }
+            | Self::ArrayRev { work }
+            | Self::Zip { work, .. } => work,
+            // Selector cases are scalar. Each lane emits an index and a
+            // projection, followed by a single scalar selection result.
+            Self::OneHotSel | Self::PrioritySel => args[1]
+                .get_element_count()
+                .unwrap_or_default()
+                .saturating_mul(2)
+                .saturating_add(1),
+            _ => 1,
+        }
+    }
+
+    /// Measure concrete aggregate results before constructing temporary IR
+    /// or copying any values. Array dimensions remain compact during costing.
+    pub(crate) fn aggregate_result_work(
+        &self,
+        args: &[IrValue],
+        charge_all: bool,
+    ) -> Option<usize> {
+        match (self, args) {
+            (
+                Self::ArraySlice { value_work, .. }
+                | Self::FromBits { value_work, .. }
+                | Self::Zip { value_work, .. },
+                _,
+            ) => Some(*value_work),
+            // Ordinary straight-line folding keeps its existing allowance
+            // for the remaining operations on bounded operands.
+            _ if !charge_all => None,
+            (Self::ArrayRev { .. } | Self::ArrayUpdate { .. }, [array, ..]) => {
+                Some(constant_work(array))
+            }
+            (Self::Gate, [_, value @ (IrValue::Tuple(_) | IrValue::Array(_))]) => {
+                Some(constant_work(value))
+            }
+            (Self::Umulp { width } | Self::Smulp { width }, _) => {
+                Some(1 + 2 * width.div_ceil(64).max(1))
+            }
+            _ => None,
+        }
     }
 
     /// Evaluate the same checked operations at compile time. DSLX constexpr
     /// update and cast reject inputs for which hardware still has a value.
-    pub(crate) fn evaluate(self, args: &[IrValue]) -> Option<IrValue> {
-        match self {
+    pub(crate) fn evaluate(&self, args: &[IrValue]) -> Option<IrValue> {
+        match *self {
             Self::ArrayUpdate { index_count } => {
                 let mut indexed = &args[0];
                 for index in args[1].as_elements().ok()?.iter().take(index_count) {
@@ -208,6 +268,38 @@ impl BuiltinOp {
             FnEvalResult::Success(result) => Some(result.value),
             FnEvalResult::Failure(_) => None,
         }
+    }
+}
+
+/// Consume the most significant remaining bits first, mirroring the traversal
+/// of `collect_bit_leaves`. Empty fields still need their own typed IR values.
+fn unpack_bits<S: BuilderState>(
+    builder: &mut Builder<S>,
+    input: BValue,
+    ty: &Type,
+    remaining: &mut usize,
+) -> Result<BValue, BuilderError> {
+    match ty {
+        Type::Bits(width) => {
+            *remaining -= width;
+            builder.bit_slice(input, *remaining, *width)
+        }
+        Type::Tuple(fields) => {
+            let values = fields
+                .iter()
+                .map(|field| unpack_bits(builder, input, field, remaining))
+                .collect::<Result<Vec<_>, _>>()?;
+            builder.tuple(&values)
+        }
+        Type::Array(array) => {
+            let values = (0..array.element_count)
+                .map(|_| unpack_bits(builder, input, &array.element_type, remaining))
+                .collect::<Result<Vec<_>, _>>()?;
+            builder.array((*array.element_type).clone(), &values)
+        }
+        Type::Token => Err(BuilderError::InvalidOperation(
+            "cannot unpack a token".into(),
+        )),
     }
 }
 

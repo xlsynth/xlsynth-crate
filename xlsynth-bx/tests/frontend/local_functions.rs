@@ -1677,6 +1677,32 @@ fn constexpr_selectors_recover_scoped_and_destructured_binding_values() -> Resul
         "let (on, _) = (true, false);",
         "let (_, (.., on)) = (runtime, (runtime, true));",
         "let pair = (true, false); let (on, _) = pair;",
+        "let Flags { on, .. } = Flags { pad: runtime, on: true };",
+        "let Flags { on: off, .. } = zero!(); let on = !off;",
+        "let Flags { on: off, .. } = zero!<Flags>(); let on = !off;",
+        "let flags = Flags { pad: false, on: true }; let Flags { on, .. } = flags;",
+        "let flags: Flags = Flags { pad: false, on: true }; let Flags { on, .. } = flags;",
+        "let flags = Flags { pad: false, on: true }; let Flags { on, .. }: Flags = flags;",
+        "let flags = Flags { pad: false, on: true }; let Flags { on, .. } = Flags { pad: false, ..flags };",
+        "let flags = Flags { pad: false, on: true }; let Flags { pad: flags, on } = Flags { pad: runtime, ..flags };",
+        "let flags = Flags { pad: false, on: false }; let Flags { on, .. } = Flags { on: true, ..flags };",
+        "let Word { n } = Word { n: 1 + 2 }; let on = n == u8:3;",
+        "let Bundle { pair } = Bundle { pair: (!0, true) }; let (n, _) = pair; let on = n == u8:255;",
+        "let word = Word { n: 1 + 2 }; let Word { n } = word; let on = n == u8:3;",
+        "let flags = SizedFlags<8> { pad: 0, on: true }; let SizedFlags { pad, .. } = SizedFlags { pad: !0, ..flags }; let on = pad == u8:255;",
+        "let flags = SizedFlags<8> { pad: 0, on: true }; let SizedFlags<8> { on, .. } = flags;",
+        "let SizedFlags<8> { on, .. } = { let flag = true; SizedFlags<8> { on: flag, pad: u8:0 } };",
+        "let flags = if true { SizedFlags<8> { on: true, pad: 0 } } else { zero!<SizedFlags<8>>() }; let SizedFlags { on, .. } = flags;",
+        "let SizedFlags<8> { on: off, .. } = zero!(); let on = !off;",
+        "let SizedFlags<8> { on: off, .. } = if true { zero!() } else { zero!() }; let on = !off;",
+        "let SizedFlags<8> { on: off, .. } = { let t = true; zero!() }; let on = !off;",
+        "let flags: SizedFlags<8> = SizedFlags<8> { pad: 0, on: true }; let SizedFlags { on, .. } = flags;",
+        "let flags = SizedFlags<8> { pad: 0, on: true }; let SizedFlags { on, .. }: SizedFlags<8> = flags;",
+        "let n: u32 = 8; let flags: SizedFlags<n> = SizedFlags { pad: !0, on: true }; let SizedFlags { pad, .. } = flags; let on = pad == u8:255;",
+        "let flags = SizedFlags<8> { pad: 0, on: true }; let other = SizedFlags<4> { pad: 0, on: runtime }; let SizedFlags { on, .. } = flags;",
+        "let flags = F { pad: false, on: true }; let F { on, .. } = flags;",
+        "let flags: F = F { pad: false, on: true }; let F { on, .. } = flags;",
+        "let flags = F { pad: false, on: true }; let F { on, .. }: F = flags;",
         "let earlier = true; let (earlier, on) = (false, earlier);",
         "let on = if true { true } else { false };",
         "let on: bool = { let t = true; t };",
@@ -1696,6 +1722,11 @@ fn constexpr_selectors_recover_scoped_and_destructured_binding_values() -> Resul
         };
         let source = format!(
             r#"
+struct Flags {{ on: bool, pad: bool }}
+type F = Flags;
+struct Word {{ n: u8 }}
+struct Bundle {{ pair: (u8, bool) }}
+struct SizedFlags<N: u32> {{ on: bool, pad: uN[N] }}
 fn use8(x: u8) -> () {{ () }}
 {helper}
 fn probe(runtime: bool) -> u16 {{ {body} }}
@@ -1725,10 +1756,14 @@ block dut(runtime: bool) -> u16 {{ {body} }}
             "{setup}"
         );
     }
-    let source = r#"fn use8(x: u8) -> () { () }
+    let source = r#"struct Flags { on: bool }
+fn use8(x: u8) -> () { () }
 fn local_alias() -> u16 {
     let x = 1;
     let on: bool = { type Flag = bool; let t: Flag = true; t };
+    type F = Flags;
+    let flags: F = F { on };
+    let F { on }: F = flags;
     let _ = const if on { use8(x) } else { () };
     (!x) as u16
 }"#;

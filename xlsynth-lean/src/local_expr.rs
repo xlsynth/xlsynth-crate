@@ -11,6 +11,8 @@ use std::fmt::Write as _;
 use xlsynth_pir::ir::{Binop, NaryOp, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::{IrFormatPreference, IrValue};
 
+const VECTOR_LITERAL_LIMIT: usize = 64;
+
 /// A Lean operand with the grouping needed for a projection or operator.
 ///
 /// Function nodes refer to local bindings by name. A block equation can inline
@@ -41,6 +43,12 @@ pub(crate) fn bit_width(ty: &Type) -> Result<usize, String> {
         .ok_or_else(|| format!("bit width overflows for {ty}"))
 }
 
+/// The lookup needs a fallback even when the cases cover every selector.
+/// The planner must retain the same wire that the renderer reads.
+pub(crate) fn select_fallback(default: Option<NodeRef>, cases: &[NodeRef]) -> Option<NodeRef> {
+    default.or_else(|| cases.last().copied())
+}
+
 fn packed_instance_size(ty: &Type) -> usize {
     match ty {
         Type::Token | Type::Bits(_) => 1,
@@ -66,9 +74,10 @@ pub(crate) fn write_elaboration_limits<'a>(
 /// Size Lean's recursion and instance-search limits for the generated
 /// definitions.
 ///
-/// Pair each graph with the size of its largest generated body. Splitting a
-/// graph bounds its local let depth, but any nested aggregate type in that
-/// graph can still require a large `Packed` instance.
+/// Pair each graph with a bound on the number of bindings Lean elaborates
+/// together. The function exporter can split definitions or group local lets
+/// into separate steps. Wide signatures and nested aggregate types can still
+/// require higher limits.
 pub(crate) fn write_body_elaboration_limits<'a>(
     source: &mut String,
     graphs: impl IntoIterator<Item = (&'a NodeGraph, usize)>,
@@ -182,8 +191,7 @@ impl LocalRenderer {
     /// `Array.toVector` avoids unfolding computed elements to prove a literal's
     /// size. Balanced appends with explicit lengths keep those proofs small.
     pub(crate) fn vector_literal(self, fields: &[String]) -> String {
-        let root = self.root();
-        if fields.len() <= 64 {
+        if fields.len() <= VECTOR_LITERAL_LIMIT {
             let fields = fields.join(", ");
             return match self {
                 Self::Function => format!("#[{fields}].toVector"),
@@ -191,8 +199,14 @@ impl LocalRenderer {
             };
         }
         let (left, right) = fields.split_at(fields.len() / 2);
+        // The explicit application requires a declaration name. A source
+        // parameter named L could shadow an alias such as L.Vector.append.
+        let append = match self {
+            Self::Function => "Vector.append",
+            Self::Block => "_root_.Vector.append",
+        };
         format!(
-            "(@{root}Vector.append _ {} {} {} {})",
+            "(@{append} _ {} {} {} {})",
             left.len(),
             right.len(),
             self.vector_literal(left),
@@ -214,6 +228,28 @@ impl LocalRenderer {
             IrValue::Tuple(xs) => tuple(&fields(xs)),
             IrValue::Array(xs) => self.vector_literal(&fields(xs.elements())),
             IrValue::Token => "()".into(),
+        }
+    }
+
+    /// Render register resets without expanding identical aggregate rows.
+    /// Ordinary literals and nonuniform entries retain their element order.
+    pub(crate) fn block_reset_literal(value: &IrValue) -> String {
+        let fields = |xs: &[IrValue]| xs.iter().map(Self::block_reset_literal).collect::<Vec<_>>();
+        match value {
+            IrValue::Bits(_) | IrValue::Token => Self::Block.literal(value),
+            IrValue::Tuple(xs) => tuple(&fields(xs)),
+            IrValue::Array(xs) => {
+                let rows = xs.elements();
+                if let [row @ (IrValue::Array(_) | IrValue::Tuple(_)), rest @ ..] = rows
+                    && !rest.is_empty()
+                    && rest.iter().all(|other| other == row)
+                {
+                    let row = Self::block_reset_literal(row);
+                    format!("(_root_.Vector.replicate {} ({row}))", rows.len())
+                } else {
+                    Self::Block.vector_literal(&fields(rows))
+                }
+            }
         }
     }
 
@@ -249,6 +285,30 @@ impl LocalRenderer {
         match self {
             Self::Function => format!("~~~{a}"),
             Self::Block => format!("L.BitVec.not {a}"),
+        }
+    }
+
+    /// A short function can still have thousands of cases in one select.
+    /// Bound the depth of the literal Lean compiles for a local lookup.
+    fn selection_cases(self, items: &[String]) -> String {
+        const CHUNK_SIZE: usize = 32;
+        let literal = |items: &[String]| format!("#[{}]", items.join(", "));
+        match self {
+            Self::Function if items.len() > CHUNK_SIZE => {
+                let pieces = items.chunks(CHUNK_SIZE).map(literal).collect::<Vec<_>>();
+                balanced(&pieces, "_root_.Array.append ", " ")
+            }
+            Self::Function | Self::Block => literal(items),
+        }
+    }
+
+    /// Select an array element, using the fallback when the index is out of
+    /// range.
+    fn lookup(self, cases: &str, selector: &str, fallback: &str) -> String {
+        let index = self.to_nat(selector);
+        match self {
+            Self::Function => format!("{cases}.getD {index} {fallback}"),
+            Self::Block => format!("L.Array.getD {cases} {index} {fallback}"),
         }
     }
 
@@ -322,6 +382,8 @@ impl LocalRenderer {
 
     /// Render a local node, resolving each operand through the caller.
     ///
+    /// A partition may supply the complete selection table instead of the
+    /// individual case wires. Only resolve those wires for a local table.
     /// An unsupported node may need graph-specific handling for bindings,
     /// effects or calls. Invalid payloads and operand errors carry separate
     /// diagnostics that the caller can report with source context.
@@ -329,6 +391,7 @@ impl LocalRenderer {
         self,
         graph: &NodeGraph,
         at: NodeRef,
+        table: Option<String>,
         operand: impl Fn(NodeRef) -> Result<LeanOperand, E>,
     ) -> Result<String, RenderError<E>> {
         let n = graph.get_node(at);
@@ -338,16 +401,19 @@ impl LocalRenderer {
                 .map_err(RenderError::Operand)
         };
         let names = |rs: &[NodeRef]| rs.iter().copied().map(name).collect::<Result<Vec<_>, _>>();
+        let case_array = |rs: &[NodeRef]| match table {
+            Some(array) => Ok(array),
+            None => names(rs).map(|items| self.selection_cases(&items)),
+        };
         let width = |ty: &Type| bit_width(ty).map_err(RenderError::Invalid);
         let root = self.root();
         Ok(match &n.payload {
             P::Literal(v) => self.literal(v),
             P::Tuple(rs) => tuple(&names(rs)?),
             P::Array(rs) => self.vector_literal(&names(rs)?),
-            P::ArrayConcat(rs) => match self {
-                Self::Function => balanced(&names(rs)?, "", " ++ "),
-                Self::Block => balanced(&names(rs)?, "L.Vector.append ", " "),
-            },
+            // Let proofs unfold Vector.append directly, without first
+            // reducing the HAppend and Append instances behind ++.
+            P::ArrayConcat(rs) => balanced(&names(rs)?, "_root_.Vector.append ", " "),
             P::TupleIndex { tuple, index } => format!("{}{}.1", name(*tuple)?, ".2".repeat(*index)),
             P::ArrayIndex { array, indices, .. } => {
                 indices.iter().try_fold(name(*array)?, |base, i| {
@@ -471,19 +537,17 @@ impl LocalRenderer {
             P::OneHot { arg, lsb_prio } => {
                 format!("{IR}.oneHot {lsb_prio} {}", name(*arg)?)
             }
-            P::OneHotSel { selector, cases } => format!(
-                "{IR}.oneHotSel {} #[{}]",
-                name(*selector)?,
-                names(cases)?.join(", ")
-            ),
+            P::OneHotSel { selector, cases } => {
+                format!("{IR}.oneHotSel {} {}", name(*selector)?, case_array(cases)?)
+            }
             P::PrioritySel {
                 selector,
                 cases,
                 default,
             } => format!(
-                "{IR}.prioritySel {} #[{}] {}",
+                "{IR}.prioritySel {} {} {}",
                 name(*selector)?,
-                names(cases)?.join(", "),
+                case_array(cases)?,
                 name(default.ok_or_else(|| RenderError::Invalid(
                     "priority_sel requires a default".into()
                 ))?)?
@@ -493,16 +557,10 @@ impl LocalRenderer {
                 cases,
                 default,
             } => {
-                let fallback = default
-                    .or_else(|| cases.last().copied())
+                let fallback = select_fallback(*default, cases)
                     .ok_or_else(|| RenderError::Invalid("sel has no cases or default".into()))?;
-                let cases = names(cases)?.join(", ");
-                let index = self.to_nat(&name(*selector)?);
-                let fallback = name(fallback)?;
-                match self {
-                    Self::Function => format!("#[{cases}].getD {index} {fallback}"),
-                    Self::Block => format!("L.Array.getD #[{cases}] {index} {fallback}"),
-                }
+                let cases = case_array(cases)?;
+                self.lookup(&cases, &name(*selector)?, &name(fallback)?)
             }
             _ => return Err(RenderError::Unsupported),
         })

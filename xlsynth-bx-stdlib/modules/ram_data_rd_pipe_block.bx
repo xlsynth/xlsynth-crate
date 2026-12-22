@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay_valid_block::delay_tiles;
+use ram_data_rd_pipe::{Output, join_width_tiles, select_depth_tile};
+
+// The selected row reaches the output after WIDTH_STAGES + DEPTH_STAGES
+// cycles. Synchronous reset flushes the registered valid bits. When both
+// stage counts are zero, the output is the live combinational join.
+#[allow(combinational_block)]
+pub block br_ram_data_rd_pipe<W: u32 = {1}, D: u32 = {1}, C: u32 = {1},
+                              DEPTH_STAGES: u32 = {0}, WIDTH_STAGES: u32 = {0}>
+    (clk, tile_valid: bits[C][D], tile_data: bits[W / C][C][D]) -> Output<W> {
+    let (row_valid, row_data) =
+        unroll_for! (d, (valids, words)): (u32, (bits[D], bits[W][D])) in 0..D {
+            let (slice_valid, slice_data) = const if WIDTH_STAGES > 0 {
+                delay_tiles<C, WIDTH_STAGES, {W / C}>(tile_valid[d], tile_data[d])
+            } else { (tile_valid[d], tile_data[d]) };
+            let row = join_width_tiles<W, C>(slice_valid, slice_data);
+            (bit_slice_update(valids, d, row.valid), update(words, d, row.data))
+        }((0, zero!<bits[W][D]>()));
+    let (valid, data) = const if DEPTH_STAGES > 0 {
+        delay_tiles<D, DEPTH_STAGES, W>(row_valid, row_data)
+    } else { (row_valid, row_data) };
+    select_depth_tile<W, D>(valid, data)
+}

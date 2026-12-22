@@ -10,6 +10,7 @@ fuzz = true
 cargo-fuzz = true
 
 [dependencies]
+xlsynth-fuzz-deps = { path = "../../scripts/fuzz/deps" }
 libfuzzer-sys = { version = "0.4" }
 log = "0.4"
 env_logger = "0.11"
@@ -19,6 +20,7 @@ rand = "0.8"
 pretty_assertions = "1.4.1"
 # Local crates
 xlsynth-pir = { path = ".." }
+xlsynth-pir-opt = { path = "../../xlsynth-pir-opt" }
 # Match the other fuzz packages' xlsynth features for shared build reuse.
 xlsynth = { path = "../../xlsynth" }
 xlsynth-autocov = { path = "../../xlsynth-autocov" }

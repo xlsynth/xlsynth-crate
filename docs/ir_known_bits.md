@@ -2,7 +2,7 @@
 
 # Known-bits analysis
 
-The `xlsynth_pir::known_bits` module provides standalone, forward three-state
+The `xlsynth_pir_opt::analysis::known_bits` module provides standalone, forward three-state
 analysis for PIR functions and blocks. It computes bits that are always zero or
 always one, together with bounds on the number of set bits, without invoking
 XLS, a solver, or an external executable. It does
@@ -156,9 +156,9 @@ In-tree tests cover:
 Run the focused tests with:
 
 ```bash
-cargo test -p xlsynth-pir --lib known_bits
-cargo test -p xlsynth-pir --test known_bits_test --test known_bits_extensions_test --test known_bits_work_limits_test
-cargo test -p xlsynth-pir --doc
+cargo test -p xlsynth-pir-opt --lib known_bits
+cargo test -p xlsynth-pir-opt --test known_bits_test --test known_bits_extensions_test --test known_bits_work_limits_test
+cargo test -p xlsynth-pir-opt --doc
 ```
 
 The in-tree [libFuzzer target](../xlsynth-pir/fuzz/fuzz_targets/fuzz_known_bits_soundness.rs)

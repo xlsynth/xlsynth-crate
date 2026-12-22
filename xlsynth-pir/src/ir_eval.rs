@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Concrete evaluation of PIR functions. Out-of-range array reads clamp to
+//! the last element of each affected dimension and updates leave the array
+//! unchanged, regardless of `assumed_in_bounds`.
+
 use crate::corners::bucket_xor_popcount;
 use crate::corners::{
     AddCornerTag, ArrayIndexCornerTag, CompareDistanceCornerTag, CornerEvent, CornerKind,
@@ -8,7 +12,7 @@ use crate::corners::{
 };
 use crate::ir;
 use crate::ir::NodePayload as P;
-use crate::ir_utils::{get_topological, operands};
+use crate::ir_utils::{get_topological, is_observable_effect_root, operands};
 use crate::ir_value_utils::{
     deep_or_ir_values_for_type, ir_bits_to_usize, ir_bits_to_usize_in_range, zero_ir_value_for_type,
 };
@@ -243,7 +247,7 @@ enum EvalOrderPolicy {
     AssumeNodeIndexTopological,
 }
 
-fn is_node_index_topological(f: &ir::Fn) -> bool {
+fn is_node_index_topological(f: &ir::NodeGraph) -> bool {
     let node_count = f.nodes.len();
     for (index, node) in f.nodes.iter().enumerate() {
         for dep in operands(&node.payload) {
@@ -255,7 +259,7 @@ fn is_node_index_topological(f: &ir::Fn) -> bool {
     true
 }
 
-fn eval_order(f: &ir::Fn, order_policy: EvalOrderPolicy) -> EvalOrder {
+fn eval_order(f: &ir::NodeGraph, order_policy: EvalOrderPolicy) -> EvalOrder {
     match order_policy {
         EvalOrderPolicy::AssumeNodeIndexTopological => EvalOrder::NodeIndex(0..f.nodes.len()),
         EvalOrderPolicy::Checked => {
@@ -268,9 +272,9 @@ fn eval_order(f: &ir::Fn, order_policy: EvalOrderPolicy) -> EvalOrder {
     }
 }
 
-/// Returns the order in which the interpreter evaluates a verified function,
+/// Returns the evaluation order of a verified operation graph,
 /// including unused calls that can emit events.
-pub fn evaluation_order(f: &ir::Fn) -> impl Iterator<Item = ir::NodeRef> {
+pub fn evaluation_order(f: &ir::NodeGraph) -> impl Iterator<Item = ir::NodeRef> {
     eval_order(f, EvalOrderPolicy::Checked)
 }
 
@@ -876,42 +880,15 @@ fn eval_pure(n: &ir::Node, operand_values: &[&IrValue]) -> IrValue {
             }
             IrValue::make_array_typed(n.ty.get_array_element_type().clone(), &out_elems).unwrap()
         }
-        ir::NodePayload::ArrayUpdate {
-            ref indices,
-            assumed_in_bounds: _,
-            ..
-        } => {
-            // Recursively updates the array `base` at the multi-index `idxs`
-            // with `new_value`, returning a freshly constructed value.
-            fn update_at_indices(base: &IrValue, idxs: &[usize], new_value: &IrValue) -> IrValue {
-                if idxs.is_empty() {
-                    return new_value.clone();
-                }
-                let idx = idxs[0];
-                let children = base.as_elements().unwrap();
-                let mut elems: Vec<IrValue> = Vec::with_capacity(children.len());
-                for (i, elem_i) in children.iter().enumerate() {
-                    if i == idx {
-                        elems.push(update_at_indices(elem_i, &idxs[1..], new_value));
-                    } else {
-                        elems.push(elem_i.clone());
-                    }
-                }
-                IrValue::make_array_typed(base.type_().get_array_element_type().clone(), &elems)
-                    .unwrap()
-            }
-
-            let base = operand_values[0];
-            let new_value = operand_values[1];
-            let idxs: Vec<usize> = indices
+        ir::NodePayload::ArrayUpdate { .. } => {
+            let mut base = operand_values[0].clone();
+            let indices: SmallVec<[usize; 2]> = operand_values[2..]
                 .iter()
-                .zip(operand_values[2..].iter())
-                .map(|(_r, value)| {
-                    let bits = value.as_bits().unwrap();
-                    ir_bits_to_usize(bits).unwrap_or(usize::MAX)
-                })
+                .map(|v| ir_bits_to_usize(v.as_bits().unwrap()).unwrap_or(usize::MAX))
                 .collect();
-            update_at_indices(base, &idxs, new_value)
+            base.update_array(&indices, operand_values[1].clone())
+                .expect("verified array update");
+            base
         }
         ir::NodePayload::ArrayIndex {
             ref indices,
@@ -919,10 +896,7 @@ fn eval_pure(n: &ir::Node, operand_values: &[&IrValue]) -> IrValue {
             ..
         } => {
             // XLS semantics: out-of-bounds indices are clamped to the maximum
-            // in-bounds index for the respective dimension. Note:
-            // this helper does not surface `assumed_in_bounds`
-            // errors (those are handled in `eval_fn_with_observer`,
-            // which can return Failure).
+            // in-bounds index for the respective dimension.
             let mut value = operand_values[0];
             for (_idx_ref, idx_value) in indices.iter().zip(operand_values[1..].iter()) {
                 let idx_bits = idx_value.as_bits().unwrap();
@@ -991,7 +965,7 @@ fn eval_pure(n: &ir::Node, operand_values: &[&IrValue]) -> IrValue {
             }
         }
         ir::NodePayload::BitSlice { start, width, .. } => {
-            let arg_bits: IrBits = operand_values[0].to_bits().unwrap();
+            let arg_bits = operand_values[0].as_bits().unwrap();
             let bit_count = arg_bits.get_bit_count();
             assert!(
                 start.checked_add(width).is_some_and(|end| end <= bit_count),
@@ -1177,37 +1151,65 @@ fn eval_pure(n: &ir::Node, operand_values: &[&IrValue]) -> IrValue {
     }
 }
 
-/// Applies the annotated result width for operations whose internal pure
-/// computation can produce a different width.
-fn coerce_pure_value_to_node_type(node: &ir::Node, value: IrValue) -> IrValue {
-    match &node.payload {
-        ir::NodePayload::Binop(binop @ (ir::Binop::Smul | ir::Binop::Umul), _, _) => {
-            match (&node.ty, value.as_bits()) {
-                (ir::Type::Bits(width), Ok(bits)) if matches!(binop, ir::Binop::Smul) => {
-                    IrValue::from_bits(&eval_sign_resize_bits(bits, *width))
-                }
-                (ir::Type::Bits(width), Ok(bits)) => {
-                    IrValue::from_bits(&eval_zero_resize_bits(bits, *width))
-                }
-                _ => value,
-            }
+/// Apply the declared result width to the operations for which PIR permits a
+/// different intermediate width. Literal folding and evaluation must agree.
+fn coerce_result(node: &ir::Node, value: IrValue) -> IrValue {
+    let (ir::Type::Bits(width), IrValue::Bits(bits)) = (&node.ty, &value) else {
+        return value;
+    };
+    match node.payload {
+        P::Binop(ir::Binop::Smul, ..) => IrValue::Bits(eval_sign_resize_bits(bits, *width)),
+        P::Binop(ir::Binop::Umul, ..) => IrValue::Bits(eval_zero_resize_bits(bits, *width)),
+        P::Decode { .. } if bits.get_bit_count() > *width => {
+            IrValue::Bits(bits.width_slice(0, *width as i64))
         }
-        ir::NodePayload::Decode { .. } => match (&node.ty, value.as_bits()) {
-            (ir::Type::Bits(width), Ok(bits)) if bits.get_bit_count() > *width => {
-                IrValue::from_bits(&bits.width_slice(0, *width as i64))
-            }
-            _ => value,
-        },
         _ => value,
     }
+}
+
+/// Evaluate a pure operation in a verified graph when every operand is a
+/// literal. Skip unsupported operations and results whose type would change.
+pub fn fold_literal_node(graph: &ir::NodeGraph, node: &ir::Node) -> Option<IrValue> {
+    if !matches!(
+        node.payload,
+        P::Unop(..)
+            | P::Binop(..)
+            | P::Nary(..)
+            | P::Sel { .. }
+            | P::OneHot { .. }
+            | P::OneHotSel { .. }
+            | P::PrioritySel {
+                default: Some(_),
+                ..
+            }
+            | P::Tuple(..)
+            | P::Array(..)
+            | P::TupleIndex { .. }
+            | P::ArrayIndex { .. }
+            | P::ArrayUpdate { .. }
+            | P::BitSliceUpdate { .. }
+            | P::SignExt { .. }
+            | P::ZeroExt { .. }
+            | P::BitSlice { .. }
+            | P::DynamicBitSlice { .. }
+    ) {
+        return None;
+    }
+    let values = operands(&node.payload)
+        .into_iter()
+        .map(|arg| match &graph.get_node(arg).payload {
+            P::Literal(v) => Some(v),
+            _ => None,
+        })
+        .collect::<Option<OperandValues<'_>>>()?;
+    let value = coerce_result(node, eval_pure_if_supported(node, &values)?);
+    (value.type_() == node.ty).then_some(value)
 }
 
 pub(crate) fn eval_pure_if_supported(n: &ir::Node, operand_values: &[&IrValue]) -> Option<IrValue> {
     match n.payload {
         ir::NodePayload::Nil
         | ir::NodePayload::Param
-        | ir::NodePayload::Assert { .. }
-        | ir::NodePayload::Trace { .. }
         | ir::NodePayload::ExtInstantiationInout { .. }
         | ir::NodePayload::ExtInoutPort { .. }
         | ir::NodePayload::ExtInoutRead { .. }
@@ -1216,15 +1218,9 @@ pub(crate) fn eval_pure_if_supported(n: &ir::Node, operand_values: &[&IrValue]) 
         | ir::NodePayload::InstantiationOutput { .. }
         | ir::NodePayload::RegisterRead { .. }
         | ir::NodePayload::RegisterWrite { .. }
-        | ir::NodePayload::AfterAll(_)
-        | ir::NodePayload::Invoke { .. }
-        | ir::NodePayload::Map { .. }
-        | ir::NodePayload::Cover { .. }
-        | ir::NodePayload::CountedFor { .. } => None,
-        _ => Some(coerce_pure_value_to_node_type(
-            n,
-            eval_pure(n, operand_values),
-        )),
+        | ir::NodePayload::AfterAll(_) => None,
+        ref payload if is_observable_effect_root(payload) => None,
+        _ => Some(eval_pure(n, operand_values)),
     }
 }
 
@@ -1382,7 +1378,6 @@ fn accumulate_cover_count(
 fn absorb_nested_eval_result(
     nested_result: FnEvalResult,
     assertion_failures: &mut Vec<AssertionFailure>,
-    assumption_failures: &mut Vec<AssumptionFailure>,
     trace_messages: &mut Vec<TraceMessage>,
     cover_counts: &mut Vec<CoverCount>,
     cover_index_by_text_id: &mut HashMap<usize, usize>,
@@ -1393,7 +1388,6 @@ fn absorb_nested_eval_result(
         }
         FnEvalResult::Failure(failure) => {
             assertion_failures.extend(failure.assertion_failures);
-            assumption_failures.extend(failure.assumption_failures);
             (failure.value, failure.trace_messages, failure.cover_counts)
         }
     };
@@ -2126,7 +2120,6 @@ fn eval_fn_impl<'a, 'ir>(
     let mut env = DenseEvalEnv::new(f.nodes.len());
     let mut trace_messages: Vec<TraceMessage> = Vec::new();
     let mut assertion_failures: Vec<AssertionFailure> = Vec::new();
-    let mut assumption_failures: Vec<AssumptionFailure> = Vec::new();
     let mut cover_counts: Vec<CoverCount> = Vec::new();
     let mut cover_index_by_text_id: HashMap<usize, usize> = HashMap::new();
     for nr in eval_order(f, order_policy) {
@@ -2245,7 +2238,6 @@ fn eval_fn_impl<'a, 'ir>(
                                 call_values.as_deref_mut(),
                             ),
                             &mut assertion_failures,
-                            &mut assumption_failures,
                             &mut trace_messages,
                             &mut cover_counts,
                             &mut cover_index_by_text_id,
@@ -2282,7 +2274,6 @@ fn eval_fn_impl<'a, 'ir>(
                         call_values.as_deref_mut(),
                     ),
                     &mut assertion_failures,
-                    &mut assumption_failures,
                     &mut trace_messages,
                     &mut cover_counts,
                     &mut cover_index_by_text_id,
@@ -2341,7 +2332,6 @@ fn eval_fn_impl<'a, 'ir>(
                             call_values.as_deref_mut(),
                         ),
                         &mut assertion_failures,
-                        &mut assumption_failures,
                         &mut trace_messages,
                         &mut cover_counts,
                         &mut cover_index_by_text_id,
@@ -2466,15 +2456,9 @@ fn eval_fn_impl<'a, 'ir>(
                     IrValue::make_ubits(expected_w, encoded).expect("make encoded ubits")
                 }
             }
-            P::ArrayIndex {
-                array,
-                indices,
-                assumed_in_bounds,
-            } => {
+            P::ArrayIndex { array, indices, .. } => {
                 // XLS semantics: out-of-bounds indices are clamped to the
-                // maximum in-bounds index for the respective
-                // dimension. `assumed_in_bounds` makes
-                // an OOB access observable without changing that safe value.
+                // maximum in-bounds index for the respective dimension.
                 let mut value = env.get(array).expect("array must be evaluated");
                 let mut clamped_any = false;
                 for idx_ref in indices.iter() {
@@ -2493,22 +2477,6 @@ fn eval_fn_impl<'a, 'ir>(
                         value = &elements[count - 1];
                     }
                 }
-                if clamped_any && *assumed_in_bounds && call_values.is_none() {
-                    if let Some(observer) = observer {
-                        unsafe {
-                            (&mut *observer).on_failure_event(FailureEvent {
-                                node_ref: nr,
-                                node_text_id: node.text_id,
-                                kind: FailureKind::ArrayIndexOobAssumedInBounds,
-                                tag: 0,
-                            });
-                        }
-                    }
-                    assumption_failures.push(AssumptionFailure {
-                        node_text_id: node.text_id,
-                        kind: AssumptionFailureKind::ArrayIndexOutOfBounds,
-                    });
-                }
                 if let Some(observer) = observer {
                     unsafe {
                         (&mut *observer).on_corner_event(CornerEvent {
@@ -2525,82 +2493,6 @@ fn eval_fn_impl<'a, 'ir>(
                 }
                 value.clone()
             }
-            P::ArrayUpdate {
-                array,
-                value,
-                indices,
-                assumed_in_bounds,
-            } => {
-                // XLS semantics: if any index is out of bounds, the result is
-                // identical to the input array.
-                // `assumed_in_bounds` additionally reports an
-                // observable contract violation.
-                let arr = env.get(array).expect("array must be evaluated");
-                let val = env.get(value).expect("value must be evaluated");
-                // Gather concrete indices, preserving values that exceed host
-                // width as OOB.
-                let mut idxs: Vec<Option<usize>> = Vec::with_capacity(indices.len());
-                for r in indices.iter() {
-                    let u = env
-                        .get(r)
-                        .expect("index must be evaluated")
-                        .to_bits()
-                        .unwrap();
-                    let u = ir_bits_to_usize(&u);
-                    idxs.push(u);
-                }
-
-                // Recursively update nested arrays; returns None on OOB.
-                fn set_at_path(
-                    cur: &IrValue,
-                    path: &[Option<usize>],
-                    new_val: &IrValue,
-                ) -> Option<IrValue> {
-                    if path.is_empty() {
-                        return Some(new_val.clone());
-                    }
-                    let children = cur.as_elements().ok()?;
-                    let count = children.len();
-                    let idx = path[0]?;
-                    if idx >= count {
-                        return None;
-                    }
-                    let mut elems: Vec<IrValue> = Vec::with_capacity(count);
-                    for (i, child) in children.iter().enumerate() {
-                        if i == idx {
-                            let updated = set_at_path(child, &path[1..], new_val)?;
-                            elems.push(updated);
-                        } else {
-                            elems.push(child.clone());
-                        }
-                    }
-                    IrValue::make_array(&elems).ok()
-                }
-
-                match set_at_path(arr, &idxs, val) {
-                    Some(updated) => updated,
-                    None => {
-                        if *assumed_in_bounds && call_values.is_none() {
-                            if let Some(observer) = observer {
-                                unsafe {
-                                    (&mut *observer).on_failure_event(FailureEvent {
-                                        node_ref: nr,
-                                        node_text_id: node.text_id,
-                                        kind: FailureKind::ArrayUpdateOobAssumedInBounds,
-                                        tag: 0,
-                                    });
-                                }
-                            }
-                            assumption_failures.push(AssumptionFailure {
-                                node_text_id: node.text_id,
-                                kind: AssumptionFailureKind::ArrayUpdateOutOfBounds,
-                            });
-                        }
-                        // An OOB update leaves the original array unchanged.
-                        arr.clone()
-                    }
-                }
-            }
             _ => {
                 if let Some(observer) = observer {
                     unsafe {
@@ -2611,7 +2503,7 @@ fn eval_fn_impl<'a, 'ir>(
                 eval_pure_from_env(node, &env)
             }
         };
-        let coerced = coerce_pure_value_to_node_type(node, value);
+        let coerced = coerce_result(node, value);
         // Verify the computed value conforms to the node's annotated type,
         // include node context.
         assert_value_conforms_to_type(&node.ty, &coerced, node);
@@ -2647,7 +2539,7 @@ fn eval_fn_impl<'a, 'ir>(
     if let Some(calls) = call_values {
         calls.insert(&f.name, args.to_vec(), ret_value.clone());
     }
-    if assertion_failures.is_empty() && assumption_failures.is_empty() {
+    if assertion_failures.is_empty() {
         FnEvalResult::Success(FnEvalSuccess {
             value: ret_value,
             trace_messages,
@@ -2657,7 +2549,7 @@ fn eval_fn_impl<'a, 'ir>(
         FnEvalResult::Failure(FnEvalFailure {
             value: ret_value,
             assertion_failures,
-            assumption_failures,
+            assumption_failures: Vec::new(),
             trace_messages,
             cover_counts,
         })
@@ -4303,49 +4195,6 @@ fn f() -> bits[1] {
     }
 
     #[test]
-    fn test_eval_fn_in_package_accumulates_repeated_callee_assumption_failures() {
-        let ir_text = r#"package test
-
-fn g(a: bits[8][2] id=1, i: bits[2] id=2) -> bits[8] {
-  ret selected: bits[8] = array_index(a, indices=[i], assumed_in_bounds=true, id=3)
-}
-
-fn f(a: bits[8][2] id=10, i: bits[2] id=11) -> bits[8] {
-  first: bits[8] = invoke(a, i, to_apply=g, id=12)
-  ret second: bits[8] = invoke(a, i, to_apply=g, id=13)
-}
-"#;
-        let pkg = Parser::new(ir_text).parse_and_validate_package().unwrap();
-        let f = pkg.get_fn("f").unwrap();
-        let args = vec![
-            IrValue::make_array(&[
-                IrValue::make_ubits(8, 10).unwrap(),
-                IrValue::make_ubits(8, 11).unwrap(),
-            ])
-            .unwrap(),
-            IrValue::make_ubits(2, 3).unwrap(),
-        ];
-        let FnEvalResult::Failure(failure) = eval_fn_in_package(&pkg, f, &args) else {
-            panic!("out-of-bounds assumptions should fail");
-        };
-        assert_eq!(failure.value, IrValue::make_ubits(8, 11).unwrap());
-        assert_eq!(eval_fn_in_package_value(&pkg, f, &args), failure.value);
-        assert_eq!(
-            failure.assumption_failures,
-            vec![
-                AssumptionFailure {
-                    node_text_id: 3,
-                    kind: AssumptionFailureKind::ArrayIndexOutOfBounds,
-                },
-                AssumptionFailure {
-                    node_text_id: 3,
-                    kind: AssumptionFailureKind::ArrayIndexOutOfBounds,
-                },
-            ]
-        );
-    }
-
-    #[test]
     fn test_eval_fn_with_observer_none_matches_eval_fn() {
         let ir_text = r#"package test
 
@@ -5132,75 +4981,29 @@ fn f(a: bits[5][4] id=1, v: bits[5] id=2, i: bits[32] id=3) -> bits[5][4] {
     }
 
     #[test]
-    fn test_eval_fn_array_update_oob_returns_original_when_not_assumed() {
-        let ir_text = r#"package test
-
-fn f(a: bits[5][4] id=1, v: bits[5] id=2, i: bits[32] id=3) -> bits[5][4] {
-  ret array_update.4: bits[5][4] = array_update(a, v, indices=[i], id=4)
-}
-"#;
-        let mut p = Parser::new(ir_text);
-        let pkg = p.parse_and_validate_package().expect("parse ok");
-        let f = match &pkg.members[0] {
-            ir::PackageMember::Function(f) => f.clone(),
-            _ => unreachable!(),
-        };
-
-        // a = [1,2,3,4], v = 9, i = 5 (OOB) => unchanged when not
-        // assumed_in_bounds
-        let a = IrValue::make_array(&[
-            IrValue::make_ubits(5, 1).unwrap(),
-            IrValue::make_ubits(5, 2).unwrap(),
-            IrValue::make_ubits(5, 3).unwrap(),
-            IrValue::make_ubits(5, 4).unwrap(),
-        ])
-        .unwrap();
-        let v = IrValue::make_ubits(5, 9).unwrap();
-        let i = IrValue::make_ubits(32, 5).unwrap();
-
-        match eval_fn(&f, &[a.clone(), v, i]) {
-            FnEvalResult::Success(s) => {
-                assert_eq!(s.value, a);
-            }
-            other => panic!("unexpected result: {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_eval_fn_array_update_oob_failure_when_assumed() {
-        let ir_text = r#"package test
-
-fn f(a: bits[5][4] id=1, v: bits[5] id=2, i: bits[32] id=3) -> bits[5][4] {
-  ret array_update.4: bits[5][4] = array_update(a, v, indices=[i], assumed_in_bounds=true, id=4)
-}
-"#;
-        let mut p = Parser::new(ir_text);
-        let pkg = p.parse_and_validate_package().expect("parse ok");
-        let f = match &pkg.members[0] {
-            ir::PackageMember::Function(f) => f.clone(),
-            _ => unreachable!(),
-        };
-
-        // OOB index with assumed_in_bounds=true => recorded failure.
-        let a = IrValue::make_array(&[
-            IrValue::make_ubits(5, 1).unwrap(),
-            IrValue::make_ubits(5, 2).unwrap(),
-            IrValue::make_ubits(5, 3).unwrap(),
-            IrValue::make_ubits(5, 4).unwrap(),
-        ])
-        .unwrap();
-        let v = IrValue::make_ubits(5, 9).unwrap();
-        let i = IrValue::make_ubits(32, 7).unwrap();
-
-        match eval_fn(&f, &[a, v, i]) {
-            FnEvalResult::Failure(fail) => assert_eq!(
-                fail.assumption_failures,
-                vec![AssumptionFailure {
-                    node_text_id: 4,
-                    kind: AssumptionFailureKind::ArrayUpdateOutOfBounds,
-                }]
-            ),
-            other => panic!("unexpected result: {:?}", other),
+    fn test_oob_array_update_leaves_input_unchanged_regardless_of_annotation() {
+        let args = [
+            IrValue::parse_typed("[bits[5]:1, bits[5]:2, bits[5]:3, bits[5]:4]").unwrap(),
+            IrValue::make_ubits(5, 9).unwrap(),
+            IrValue::make_ubits(32, 7).unwrap(),
+        ];
+        for assumed in [false, true] {
+            let ir_text = format!(
+                r#"package test
+fn f(a: bits[5][4] id=1, v: bits[5] id=2, i: bits[32] id=3) -> bits[5][4] {{
+  ret updated: bits[5][4] = array_update(a, v, indices=[i], assumed_in_bounds={assumed}, id=4)
+}}
+"#
+            );
+            let pkg = Parser::new(&ir_text).parse_and_validate_package().unwrap();
+            let mut obs = RecordingCornerFailureObserver::default();
+            let FnEvalResult::Success(result) =
+                eval_fn_with_observer(pkg.get_fn("f").unwrap(), &args, Some(&mut obs))
+            else {
+                panic!("out-of-bounds update failed with assumed_in_bounds={assumed}");
+            };
+            assert_eq!(result.value, args[0]);
+            assert!(obs.failure_events.is_empty());
         }
     }
 
@@ -5256,67 +5059,40 @@ fn f(a: bits[3][2][2] id=1, v: bits[3] id=2, i: bits[32] id=3, j: bits[32] id=4)
     }
 
     #[test]
-    fn test_eval_fn_array_index_clamps_oob_when_not_assumed() {
-        let ir_text = r#"package test
-
-fn f(a: bits[8][4] id=1, i: bits[3] id=2) -> bits[8] {
-  ret out: bits[8] = array_index(a, indices=[i], assumed_in_bounds=false, id=3)
-}
-"#;
-        let mut parser = Parser::new(ir_text);
-        let pkg = parser.parse_and_validate_package().unwrap();
-        let f = pkg.get_fn("f").unwrap().clone();
-        let arr = IrValue::make_array(&[
-            IrValue::make_ubits(8, 10).unwrap(),
-            IrValue::make_ubits(8, 11).unwrap(),
-            IrValue::make_ubits(8, 12).unwrap(),
-            IrValue::make_ubits(8, 13).unwrap(),
-        ])
-        .unwrap();
-        let args = vec![arr, IrValue::make_ubits(3, 7).unwrap()];
-        let r = eval_fn_with_observer(&f, &args, None);
-        match r {
-            FnEvalResult::Success(s) => {
-                assert_eq!(s.value, IrValue::make_ubits(8, 13).unwrap());
-            }
-            FnEvalResult::Failure(_) => panic!("expected success"),
+    fn test_oob_array_index_clamps_regardless_of_annotation() {
+        let args = [
+            IrValue::parse_typed("[bits[8]:10, bits[8]:11, bits[8]:12, bits[8]:13]").unwrap(),
+            IrValue::make_ubits(3, 7).unwrap(),
+        ];
+        for assumed in [false, true] {
+            let ir_text = format!(
+                r#"package test
+fn lookup(a: bits[8][4] id=1, i: bits[3] id=2) -> bits[8] {{
+  ret out: bits[8] = array_index(a, indices=[i], assumed_in_bounds={assumed}, id=3)
+}}
+fn f(a: bits[8][4] id=4, i: bits[3] id=5) -> bits[8] {{
+  ret out: bits[8] = invoke(a, i, to_apply=lookup, id=6)
+}}
+"#
+            );
+            let pkg = Parser::new(&ir_text).parse_and_validate_package().unwrap();
+            let f = pkg.get_fn("f").unwrap();
+            let mut obs = RecordingCornerFailureObserver::default();
+            let FnEvalResult::Success(result) =
+                eval_fn_in_package_with_observer(&pkg, f, &args, Some(&mut obs))
+            else {
+                panic!("out-of-bounds read failed with assumed_in_bounds={assumed}");
+            };
+            assert_eq!(result.value, IrValue::make_ubits(8, 13).unwrap());
+            assert_eq!(eval_fn_in_package_value(&pkg, f, &args), result.value);
+            let clamped = u8::from(ArrayIndexCornerTag::Clamped);
+            assert_eq!(obs.corner_events, [(3, CornerKind::ArrayIndex, clamped)]);
+            assert!(obs.failure_events.is_empty());
         }
     }
 
     #[test]
-    fn test_eval_fn_array_index_oob_failure_when_assumed() {
-        let ir_text = r#"package test
-
-fn f(a: bits[8][4] id=1, i: bits[3] id=2) -> bits[8] {
-  ret out: bits[8] = array_index(a, indices=[i], assumed_in_bounds=true, id=3)
-}
-"#;
-        let mut parser = Parser::new(ir_text);
-        let pkg = parser.parse_and_validate_package().unwrap();
-        let f = pkg.get_fn("f").unwrap().clone();
-        let arr = IrValue::make_array(&[
-            IrValue::make_ubits(8, 10).unwrap(),
-            IrValue::make_ubits(8, 11).unwrap(),
-            IrValue::make_ubits(8, 12).unwrap(),
-            IrValue::make_ubits(8, 13).unwrap(),
-        ])
-        .unwrap();
-        let args = vec![arr, IrValue::make_ubits(3, 7).unwrap()];
-        let r = eval_fn_with_observer(&f, &args, None);
-        match r {
-            FnEvalResult::Success(_) => panic!("expected failure"),
-            FnEvalResult::Failure(fail) => assert_eq!(
-                fail.assumption_failures,
-                vec![AssumptionFailure {
-                    node_text_id: 3,
-                    kind: AssumptionFailureKind::ArrayIndexOutOfBounds,
-                }]
-            ),
-        }
-    }
-
-    #[test]
-    fn test_eval_fn_accumulates_dead_assumed_in_bounds_array_violations() {
+    fn test_dead_marked_array_accesses_do_not_fail_evaluation() {
         let ir_text = r#"package test
 
 fn f(a: bits[8][2] id=1, v: bits[8] id=2, i: bits[2] id=3) -> bits[8] {
@@ -5336,22 +5112,10 @@ fn f(a: bits[8][2] id=1, v: bits[8] id=2, i: bits[2] id=3) -> bits[8] {
             IrValue::make_ubits(8, 99).unwrap(),
             IrValue::make_ubits(2, 3).unwrap(),
         ];
-        match eval_fn(f, &args) {
-            FnEvalResult::Failure(fail) => assert_eq!(
-                fail.assumption_failures,
-                vec![
-                    AssumptionFailure {
-                        node_text_id: 4,
-                        kind: AssumptionFailureKind::ArrayIndexOutOfBounds,
-                    },
-                    AssumptionFailure {
-                        node_text_id: 5,
-                        kind: AssumptionFailureKind::ArrayUpdateOutOfBounds,
-                    },
-                ]
-            ),
-            other => panic!("unexpected result: {other:?}"),
-        }
+        let FnEvalResult::Success(result) = eval_fn(f, &args) else {
+            panic!("dead array operations should not fail ordinary evaluation");
+        };
+        assert_eq!(result.value, args[1]);
     }
 
     #[test]
@@ -5582,50 +5346,5 @@ fn f(x: bits[8] id=1, s: bits[3] id=2) -> bits[4] {
             vec![(10, CornerKind::DynamicBitSlice, 1)]
         );
         assert!(obs_oob.failure_events.is_empty());
-    }
-
-    #[test]
-    fn test_corner_array_index_clamped_and_failure_when_assumed() {
-        let ir_text = r#"package test
-
-fn f(a: bits[8][4] id=1, i: bits[3] id=2) -> bits[8] {
-  ret out: bits[8] = array_index(a, indices=[i], assumed_in_bounds=false, id=10)
-}
-"#;
-        let mut parser = Parser::new(ir_text);
-        let pkg = parser.parse_and_validate_package().unwrap();
-        let f = pkg.get_fn("f").unwrap().clone();
-        let arr = IrValue::make_array(&[
-            IrValue::make_ubits(8, 10).unwrap(),
-            IrValue::make_ubits(8, 11).unwrap(),
-            IrValue::make_ubits(8, 12).unwrap(),
-            IrValue::make_ubits(8, 13).unwrap(),
-        ])
-        .unwrap();
-        let args = vec![arr.clone(), IrValue::make_ubits(3, 7).unwrap()];
-        let mut obs = RecordingCornerFailureObserver::default();
-        let r = eval_fn_with_observer(&f, &args, Some(&mut obs));
-        assert!(matches!(r, FnEvalResult::Success(_)));
-        assert_eq!(obs.corner_events, vec![(10, CornerKind::ArrayIndex, 1)]);
-        assert!(obs.failure_events.is_empty());
-
-        let ir_text_assumed = r#"package test
-
-fn f(a: bits[8][4] id=1, i: bits[3] id=2) -> bits[8] {
-  ret out: bits[8] = array_index(a, indices=[i], assumed_in_bounds=true, id=10)
-}
-"#;
-        let mut parser = Parser::new(ir_text_assumed);
-        let pkg = parser.parse_and_validate_package().unwrap();
-        let f = pkg.get_fn("f").unwrap().clone();
-        let args = vec![arr, IrValue::make_ubits(3, 7).unwrap()];
-        let mut obs = RecordingCornerFailureObserver::default();
-        let r = eval_fn_with_observer(&f, &args, Some(&mut obs));
-        assert!(matches!(r, FnEvalResult::Failure(_)));
-        assert_eq!(obs.corner_events, vec![(10, CornerKind::ArrayIndex, 1)]);
-        assert_eq!(
-            obs.failure_events,
-            vec![(10, FailureKind::ArrayIndexOobAssumedInBounds)]
-        );
     }
 }

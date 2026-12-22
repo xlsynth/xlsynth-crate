@@ -3,13 +3,13 @@
 #![cfg(all(unix, feature = "has-easy-smt"))]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
 use test_case::test_case;
 use xlsynth_prover::proof_phases::ProofPhases;
+use xlsynth_test_helpers::write_executable_fixture;
 
 /// The stage at which the second solver invocation fails.
 enum Failure {
@@ -24,7 +24,7 @@ enum Failure {
 /// independently controlled by the test.
 fn write_model_solver(dir: &Path) -> std::io::Result<PathBuf> {
     let solver = dir.join("z3");
-    fs::write(
+    write_executable_fixture(
         &solver,
         r#"#!/bin/sh
 while IFS= read -r command; do
@@ -44,7 +44,6 @@ while IFS= read -r command; do
 done
 "#,
     )?;
-    fs::set_permissions(&solver, fs::Permissions::from_mode(0o755))?;
     Ok(solver)
 }
 
@@ -212,7 +211,7 @@ fn quickcheck_reports_model_failure_for_the_property() {
 fn input_split_counterexample_survives_failed_partition(first_response: &str) {
     let dir = tempfile::tempdir().unwrap();
     let solver = dir.path().join("z3");
-    fs::write(
+    write_executable_fixture(
         &solver,
         r#"#!/bin/sh
 while IFS= read -r command; do
@@ -235,7 +234,6 @@ done
 "#,
     )
     .unwrap();
-    fs::set_permissions(&solver, fs::Permissions::from_mode(0o755)).unwrap();
     for (file, result) in [
         ("lhs.ir", "identity(x, id=2)"),
         ("rhs.ir", "literal(value=0, id=2)"),

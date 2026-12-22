@@ -1,6 +1,6 @@
 [package]
 name = "xlsynth-g8r-fuzz"
-version = "0.88.0"
+version = "0.96.0"
 publish = false
 edition = "2024"
 
@@ -8,6 +8,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+xlsynth-fuzz-deps = { path = "../../scripts/fuzz/deps" }
 anyhow = "1.0"
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1.3", features = ["derive"] }
@@ -15,11 +16,12 @@ log = "0.4"
 env_logger = "0.11"
 blake3 = "1"
 # Match the other fuzz packages' xlsynth features for shared build reuse.
-xlsynth = { path = "../../xlsynth", version = "0.88.0" }
+xlsynth = { path = "../../xlsynth", version = "0.96.0" }
 rand = "0.8"
 tempfile = "3.20"
 xlsynth-test-helpers = { path = "../../xlsynth-test-helpers" }
 xlsynth-pir = { path = "../../xlsynth-pir" }
+xlsynth-pir-opt = { path = "../../xlsynth-pir-opt" }
 xlsynth-g8r = { path = "../../xlsynth-g8r" }
 xlsynth-prover = { path = "../../xlsynth-prover" }
 xlsynth-vastly = { path = "../../xlsynth-vastly", package = "xlsynth-vastly" }
@@ -93,6 +95,12 @@ doc = false
 [[bin]]
 name = "fuzz_sequential_cleanup_equiv"
 path = "fuzz_targets/fuzz_sequential_cleanup_equiv.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_source_location_projection"
+path = "fuzz_targets/fuzz_source_location_projection.rs"
 test = false
 doc = false
 

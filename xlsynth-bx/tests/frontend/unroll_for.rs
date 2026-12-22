@@ -201,6 +201,16 @@ block sample(clk, value:Tree17)->bool {
         let error = check_module(&parse_module(&large)?).unwrap_err();
         assert!(error.contains("expansion limit"), "{error}");
     }
+    // A specialized body charges the return type of each invoke as it copies
+    // the body. Three Tree16 results (196,607 nodes each) fit in that budget.
+    let specialized = r#"
+extern fn make() -> Tree16;
+block repeat<T>(clk, x: T) -> T {
+    unroll_for! (_, acc) in u32:0..u32:3 { let tmp = make(); acc }(x)
+}
+pub block top(clk, x: u8) -> u8 { let result = repeat(x); result }
+"#;
+    check_module(&parse_module(&format!("{types}{specialized}"))?)?;
     Ok(())
 }
 

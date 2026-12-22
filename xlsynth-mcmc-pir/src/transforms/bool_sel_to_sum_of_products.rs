@@ -2,7 +2,7 @@
 
 use super::macro_utils as mu;
 use super::*;
-use xlsynth_pir::ir_match as m;
+use xlsynth_pir_opt::ir_match as m;
 
 /// Rewrites 1-bit selects into boolean sum-of-products form and back.
 #[derive(Debug)]

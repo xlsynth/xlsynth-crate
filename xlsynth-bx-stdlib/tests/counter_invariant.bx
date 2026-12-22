@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use counter_block::br_counter;
+use counter_contract::projected_value;
+
+// Keep an independent count across reset edges, reinitializations, and net
+// changes. Limit the caller's initial value and qualified changes to their
+// configured maxima. Inactive change payloads remain unconstrained.
+block tracks_count<V: u32, C: u32, MAX_VALUE: bits[V], MAX_CHANGE: bits[C], WRAP: bool,
+                   REINIT_AND_CHANGE: bool, SATURATE: bool>
+    (clk, rst, reinit: bool, initial_value: bits[V], incr_valid: bool, incr: bits[C],
+     decr_valid: bool, decr: bits[C]) -> bool {
+    reg count: bits[V];
+    let initial = if initial_value <= MAX_VALUE { initial_value } else { MAX_VALUE };
+    let add = if incr_valid && incr > MAX_CHANGE { MAX_CHANGE } else { incr };
+    let sub = if decr_valid && decr > MAX_CHANGE { MAX_CHANGE } else { decr };
+    let next = projected_value<V, C, WRAP, REINIT_AND_CHANGE, SATURATE>(
+        count, MAX_VALUE, reinit, initial, incr_valid, add, decr_valid, sub);
+    count := if rst { initial } else { next };
+    let out = br_counter<V, C, MAX_VALUE, MAX_CHANGE, WRAP, REINIT_AND_CHANGE, SATURATE>(
+        reinit, initial, incr_valid, add, decr_valid, sub);
+    // Also exercise raw overflow/underflow in the uncorrected mode. Its
+    // caller must keep changes in range to guarantee a bounded count.
+    out.value == count && out.value_next == next && (!(WRAP || SATURATE) || count <= MAX_VALUE)
+}
+
+block modes<V: u32, C: u32, MAX_VALUE: bits[V], MAX_CHANGE: bits[C]>
+    (clk, reinit: bool, initial_value: bits[V], iv: bool, incr: bits[C], dv: bool, decr: bits[C]) -> bool {
+    let wrap_change = tracks_count<V, C, MAX_VALUE, MAX_CHANGE, true, true, false>(
+        reinit, initial_value, iv, incr, dv, decr);
+    let wrap_load = tracks_count<V, C, MAX_VALUE, MAX_CHANGE, true, false, false>(
+        reinit, initial_value, iv, incr, dv, decr);
+    let saturate_change = tracks_count<V, C, MAX_VALUE, MAX_CHANGE, false, true, true>(
+        reinit, initial_value, iv, incr, dv, decr);
+    let saturate_load = tracks_count<V, C, MAX_VALUE, MAX_CHANGE, false, false, true>(
+        reinit, initial_value, iv, incr, dv, decr);
+    let raw_change = tracks_count<V, C, MAX_VALUE, MAX_CHANGE, false, true, false>(
+        reinit, initial_value, iv, incr, dv, decr);
+    let raw_load = tracks_count<V, C, MAX_VALUE, MAX_CHANGE, false, false, false>(
+        reinit, initial_value, iv, incr, dv, decr);
+    wrap_change && wrap_load && saturate_change && saturate_load && raw_change && raw_load
+}
+
+#[invariant]
+block default_counter(clk, rst, reinit: bool, initial_value: u1, iv: bool, incr: u1, dv: bool, decr: u1) -> bool {
+    reg count: u1;
+    let base = if reinit { initial_value } else { count };
+    let projected = base ^ (iv && incr) ^ (dv && decr);
+    count := if rst { initial_value } else { projected };
+    let out = br_counter(reinit, initial_value, iv, incr, dv, decr);
+    out.value == count && out.value_next == projected
+}
+
+#[invariant]
+block six_values(clk, rst, reinit: bool, initial_value: u3, iv: bool, incr: u2, dv: bool, decr: u2) -> bool {
+    let holds = modes<3, 2, 5, 3>(reinit, initial_value, iv, incr, dv, decr);
+    holds
+}
+
+#[invariant]
+block nine_values(clk, rst, reinit: bool, initial_value: u4, iv: bool, incr: u3, dv: bool, decr: u3) -> bool {
+    let holds = modes<4, 3, 8, 4>(reinit, initial_value, iv, incr, dv, decr);
+    holds
+}

@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use multi_xfer_reg_fwd::{State, count_width, transfer};
+
+pub struct Output<N: u32, W: u32> {
+    push_receivable: bits[count_width(N)],
+    pop_sendable: bits[count_width(N)],
+    pop_data: bits[W][N],
+}
+
+// The pop count and symbols are registered. Push capacity includes this cycle's
+// pops. Synchronous reset clears the count and every symbol, even during a stall.
+pub block br_multi_xfer_reg_fwd<N: u32 = {2}, W: u32 = {1}>
+    (clk, push_sendable: bits[count_width(N)], push_data: bits[W][N],
+     pop_receivable: bits[count_width(N)]) -> Output<N, W> {
+    reg count: bits[count_width(N)] = 0;
+    reg data: bits[W][N] = zero!<bits[W][N]>();
+    let state = State<N, W> { count, data };
+    let (push_receivable, next) = transfer<N, W>(state, push_sendable, push_data, pop_receivable);
+    count := next.count;
+    data := next.data;
+    Output<N, W> { push_receivable, pop_sendable: count, pop_data: data }
+}

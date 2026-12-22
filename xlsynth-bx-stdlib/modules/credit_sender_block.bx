@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use arb_rr::arb_rr_init;
+use credit_receiver::credit_width;
+use credit_sender::{State, transfer};
+use delay_valid_block::delay_tiles;
+
+// pop_valid[i] qualifies pop_data[i]. The balance and available count are live.
+pub struct Output<N: u32, W: u32, MAX_CREDIT: u32> {
+    push_ready: bits[N],
+    pop_sender_in_reset: bool,
+    pop_valid: bits[N],
+    pop_data: bits[W][N],
+    credit_count: bits[credit_width(MAX_CREDIT)],
+    credit_available: bits[credit_width(MAX_CREDIT)],
+}
+
+// Either reset blocks new handshakes immediately, then reloads the live
+// credit_initial and restores lane zero's priority. Only local rst is reported
+// to the receiver. Registered pop outputs still show the previous cycle's
+// handshakes and local reset until the edge. Expose priority for induction.
+pub block credit_sender_core
+    <N: u32, W: u32, MAX_CREDIT: u32, POP_MAX: u32, REGISTER_POP: bool, WITHHOLD: bool>
+    (clk, rst, push_valid: bits[N], push_data: bits[W][N], pop_receiver_in_reset: bool,
+     pop_credit: bits[credit_width(POP_MAX)], credit_initial: bits[credit_width(MAX_CREDIT)],
+     credit_withhold: bits[credit_width(MAX_CREDIT)]) -> (bits[N], Output<N, W, MAX_CREDIT>) {
+    const_assert!(W >= 1);
+    reg credit_count: bits[credit_width(MAX_CREDIT)];
+    reg lowest_prio: bits[N];
+    reg previous_reset: bool;
+    previous_reset := rst;
+    let flush = rst || pop_receiver_in_reset;
+    let (admission, next) = transfer<N, MAX_CREDIT, POP_MAX, WITHHOLD>(
+        State<N, MAX_CREDIT> { credit_count, lowest_prio }, push_valid, pop_credit, credit_withhold);
+    credit_count := if flush { credit_initial } else { next.credit_count };
+    lowest_prio := if flush { arb_rr_init<N>() } else { next.lowest_prio };
+    let push_ready = if flush { 0 } else { admission.push_ready };
+    let (pop_valid, pop_data) = delay_tiles<N, {REGISTER_POP as u32}, W>(
+        push_valid & push_ready, push_data);
+    let ports = Output<N, W, MAX_CREDIT> {
+        push_ready, pop_sender_in_reset: if REGISTER_POP { previous_reset } else { rst },
+        pop_valid, pop_data, credit_count, credit_available: admission.credit_available,
+    };
+    (lowest_prio, ports)
+}
+
+// Ready/valid pushes spend shared credits at acceptance. REGISTER_POP delays
+// each accepted word and the local reset indication by one cycle.
+pub block br_credit_sender
+    <N: u32 = {1}, W: u32 = {1}, MAX_CREDIT: u32 = {1}, POP_MAX: u32 = {1},
+     REGISTER_POP: bool = {false}, WITHHOLD: bool = {true}>
+    (clk, push_valid: bits[N], push_data: bits[W][N], pop_receiver_in_reset: bool,
+     pop_credit: bits[credit_width(POP_MAX)], credit_initial: bits[credit_width(MAX_CREDIT)],
+     credit_withhold: bits[credit_width(MAX_CREDIT)]) -> Output<N, W, MAX_CREDIT> {
+    let (_, ports) = credit_sender_core<N, W, MAX_CREDIT, POP_MAX, REGISTER_POP, WITHHOLD>(
+        push_valid, push_data, pop_receiver_in_reset, pop_credit, credit_initial, credit_withhold);
+    ports
+}

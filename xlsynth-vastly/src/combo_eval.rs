@@ -30,6 +30,7 @@ use crate::eval::eval_unary_op;
 use crate::eval::merged_signedness;
 use crate::eval::operand_with_own_sign_ctx;
 use crate::eval::replication_count_to_u32;
+use crate::eval::slice_bounds;
 use crate::eval::unary_operand_expected_width;
 use crate::packed::packed_index_selection;
 use crate::packed::packed_index_selection_if_in_bounds;
@@ -420,12 +421,9 @@ fn eval_spanned_expr_with_funcs(
                 eval_spanned_expr_with_funcs(msb, env, funcs, None, None, cov, src, fn_meta)?;
             let lsb_v =
                 eval_spanned_expr_with_funcs(lsb, env, funcs, None, None, cov, src, fn_meta)?;
-            match (
-                msb_v.to_u32_saturating_if_known(),
-                lsb_v.to_u32_saturating_if_known(),
-            ) {
-                (Some(msb_u), Some(lsb_u)) => Ok(v.slice(msb_u, lsb_u)),
-                _ => {
+            match slice_bounds(&msb_v, &lsb_v)? {
+                Some((msb_u, lsb_u)) => Ok(v.slice(msb_u, lsb_u)),
+                None => {
                     let width = expected_width.unwrap_or(1);
                     Ok(Value4::new(
                         width,
@@ -886,13 +884,10 @@ fn apply_lhs_to_env(
             write_partial_lhs(base, info, rhs, offset, width, env);
             Ok(())
         }
-        Lhs::Slice { base, msb, lsb } => {
+        Lhs::Slice { base, msb, lsb, .. } => {
             let msb_v = eval_ast_with_calls(msb, env, None, None)?;
             let lsb_v = eval_ast_with_calls(lsb, env, None, None)?;
-            let (Some(msb_u), Some(lsb_u)) = (
-                msb_v.to_u32_saturating_if_known(),
-                lsb_v.to_u32_saturating_if_known(),
-            ) else {
+            let Some((msb_u, lsb_u)) = slice_bounds(&msb_v, &lsb_v)? else {
                 clobber_lhs_base_to_x(base, info, env);
                 return Ok(());
             };
@@ -977,20 +972,19 @@ fn static_written_bits(
                 .collect())
         }
         Lhs::Slice { msb, lsb, .. } => {
-            let Some(msb_u) = eval_static_u32(msb, consts)? else {
+            let msb_v = eval_ast_with_calls(msb, consts, None, None)?;
+            let lsb_v = eval_ast_with_calls(lsb, consts, None, None)?;
+            let Some((msb_u, lsb_u)) = slice_bounds(&msb_v, &lsb_v)? else {
                 return Err(Error::Parse(
-                    "slice msb expression is not statically known".to_string(),
-                ));
-            };
-            let Some(lsb_u) = eval_static_u32(lsb, consts)? else {
-                return Err(Error::Parse(
-                    "slice lsb expression is not statically known".to_string(),
+                    "slice bounds are not statically known".to_string(),
                 ));
             };
             if msb_u < lsb_u {
                 return Ok(Vec::new());
             }
-            Ok((lsb_u..=msb_u).filter(|bit| *bit < info.width).collect())
+            Ok((lsb_u..=msb_u)
+                .take_while(|bit| *bit < info.width)
+                .collect())
         }
     }
 }

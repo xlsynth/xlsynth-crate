@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::conditions::ScalarConstant;
-use super::{BindingInference, InferredLiteral, Member, Term};
+use super::{BindingInference, InferredLiteral, Member, StructUse, Term};
 use crate::ast::{
-    BinaryOp, BindingPattern, Expr, ForIterable, LetBinding, MatchPattern, ScopeStatement, Stmt,
-    Type, UnaryOp, WidthSliceType,
+    BinaryOp, BindingPattern, Expr, ForIterable, ForLoop, ForSyntax, LetBinding, MatchPattern,
+    ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
 };
 use crate::infer_literal::has_common_bit_type;
 use crate::typed::{TypedExpr, TypedExprKind};
+use std::collections::BTreeMap;
+use std::ops::Range;
 use xlsynth_pir::{IrValue, ir_value_utils::ir_bits_to_usize};
+
+/// A fold's unified carry and the literal constraints contributed by its seed.
+pub(super) struct CountedResult {
+    pub(super) carry: Term,
+    pub(super) seed_literals: Range<usize>,
+}
 
 /// One lexical value and the constexpr evidence available at its declaration.
 pub(super) struct Local {
@@ -67,7 +75,7 @@ impl BindingInference<'_, '_> {
     fn lexical_local(&mut self, ty: Term, initializer: Option<(&Expr, Option<&Type>)>) -> Local {
         let constant = if self.uses_scalar_context {
             initializer
-                .and_then(|(expr, annotation)| self.scalar_initializer(expr, annotation))
+                .and_then(|(expr, annotation)| self.scalar_initializer(ty, expr, annotation))
                 .map(Box::new)
         } else {
             None
@@ -180,6 +188,71 @@ impl BindingInference<'_, '_> {
         output
     }
 
+    /// Resolve selected fields before installing any names. Explicit updates
+    /// take precedence over the folded base, even when an update is runtime.
+    fn struct_pattern(
+        &mut self,
+        fields: &[(String, String)],
+        ty: Term,
+        source: Option<(&Expr, Option<&Type>)>,
+    ) {
+        let mut pending = BTreeMap::new();
+        for (field, name) in fields {
+            if name != "_" {
+                let term = self.member(ty, Member::Field(field.clone()));
+                pending.insert(field, (name, term));
+            }
+        }
+        let mut bindings = Vec::with_capacity(pending.len());
+        // When the checker retains constexpr prerequisites, every
+        // projection requires the entire initializer to be constant.
+        let inherited = if let Some((expr, annotation)) = source
+            && !self.decls.needs_constexpr_operands
+            && let Some(literal) = expr.struct_literal()
+        {
+            let mut remaining = crate::check::MAX_TYPE_SIZE;
+            for (field, value) in literal.fields {
+                if let Some((name, term)) = pending.remove(field) {
+                    // A member gives `!0` its width even inside a tuple.
+                    let ty = if self.uses_scalar_context {
+                        self.known_type(term, &mut remaining)
+                    } else {
+                        None
+                    };
+                    bindings.push((name, self.lexical_local(term, Some((value, ty.as_ref())))));
+                }
+            }
+            literal.base.map(|base| (&base.value, annotation))
+        } else {
+            source
+        };
+        if !pending.is_empty()
+            && self.uses_scalar_context
+            && let Some((expr, annotation)) = inherited
+            && let Some(ScalarConstant::Known(TypedExpr {
+                ty: Type::Named(name),
+                kind: TypedExprKind::Literal(IrValue::Tuple(values)),
+            })) = self.scalar_initializer(ty, expr, annotation)
+            && let Some(def) = self
+                .structs
+                .definition(&name)
+                .ok()
+                .or_else(|| self.type_probe.as_ref()?.structs.definition(&name).ok())
+        {
+            for (member, value) in def.fields.iter().zip(values.iter()) {
+                if let Some((name, term)) = pending.remove(&member.name) {
+                    bindings.push((name, Local::from_constant(term, &member.ty, value)));
+                }
+            }
+        }
+        for (name, term) in pending.into_values() {
+            self.bind(name, term, None);
+        }
+        for (name, local) in bindings {
+            self.install_local(name, local);
+        }
+    }
+
     fn pattern(
         &mut self,
         pattern: &BindingPattern,
@@ -192,6 +265,10 @@ impl BindingInference<'_, '_> {
             }
             return;
         }
+        if let BindingPattern::Struct { fields, .. } = pattern {
+            self.struct_pattern(fields, ty, source);
+            return;
+        }
         // Resolve every initializer in the enclosing scope before any name in
         // this pattern can shadow an operand of a sibling. A tuple constructor
         // also preserves constant fields alongside runtime fields.
@@ -199,7 +276,7 @@ impl BindingInference<'_, '_> {
             if self.uses_scalar_context
                 && (self.decls.needs_constexpr_operands || !matches!(expr, Expr::Tuple(_)))
             {
-                self.scalar_initializer(expr, annotation)
+                self.scalar_initializer(ty, expr, annotation)
             } else {
                 None
             }
@@ -274,6 +351,63 @@ impl BindingInference<'_, '_> {
         }
     }
 
+    /// Link the seed and step to the element, using its elaborated type when
+    /// available.
+    pub(super) fn counted_result(
+        &mut self,
+        fold: &ForLoop,
+        seed: &Expr,
+        element: Option<Term>,
+        binding: Option<&str>,
+    ) -> CountedResult {
+        let enclosing_bounds = self.bounds.len();
+        let element = element.unwrap_or_else(|| {
+            let (array, _) = self.iterable(&fold.iterable);
+            self.member(array, Member::Element)
+        });
+        if self.fold_literal_defaults {
+            if fold.callback().is_some() {
+                self.fold_iterable_literals.extend(
+                    self.bounds
+                        .drain(enclosing_bounds..)
+                        .map(|(term, text, _)| (term, text)),
+                );
+            } else {
+                self.bounds.truncate(enclosing_bounds);
+            }
+        }
+        let start = self.bounds.len();
+        let carry = self.expr(seed, binding);
+        let seed_literals = start..self.bounds.len();
+        self.scoped(|this| {
+            if let ForSyntax::Counted(Some((element_ty, carry_ty))) = &fold.syntax {
+                this.require(element, element_ty);
+                this.require(carry, carry_ty);
+            }
+            let callback = fold.callback();
+            if let Some(ty) = callback.and_then(|c| c.accumulator_type.as_ref()) {
+                this.require(carry, ty);
+            }
+            this.pattern(&fold.accumulator, carry, None);
+            if let Some(ty) = callback.and_then(|c| c.element_type.as_ref()) {
+                this.require(element, ty);
+            }
+            this.pattern(&fold.element, element, None);
+            if let Some(ty) = callback.and_then(|c| c.result_type.as_ref()) {
+                this.require(carry, ty);
+            }
+            let body = this.expr(&fold.body, binding);
+            this.same(carry, body);
+        });
+        if self.fold_literal_defaults {
+            self.bounds.truncate(seed_literals.end);
+        }
+        CountedResult {
+            carry,
+            seed_literals,
+        }
+    }
+
     /// A literal whose type is already fixed by its initializer has no open
     /// type variable for later uses to refine.
     fn initializer(&mut self, expr: &Expr, name: Option<&str>) -> Term {
@@ -301,11 +435,23 @@ impl BindingInference<'_, '_> {
     fn let_binding(&mut self, binding: &LetBinding) {
         let label = match &binding.pattern {
             BindingPattern::Name(name) => name.as_str(),
+            BindingPattern::Struct { .. } => "struct pattern",
             _ => "tuple pattern",
         };
         let value = self.initializer(&binding.value, binding.ty.is_none().then_some(label));
         if let Some(ty) = &binding.ty {
             self.require(value, ty);
+        }
+        if let BindingPattern::Struct { ty, .. } = &binding.pattern {
+            // The pattern constrains the whole initializer, including
+            // earlier bindings used to construct fields that it discards.
+            if let Some((name, args)) = ty.struct_application() {
+                if let Some(prefix) = self.lexical_struct(name, args, StructUse::Pattern) {
+                    self.same(value, prefix);
+                }
+            } else {
+                self.require(value, ty);
+            }
         }
         self.pattern(
             &binding.pattern,
@@ -317,7 +463,9 @@ impl BindingInference<'_, '_> {
     pub(super) fn statements(&mut self, statements: &[Stmt]) {
         for stmt in statements {
             match stmt {
-                Stmt::Let { name, ty, value } => {
+                Stmt::Let {
+                    name, ty, value, ..
+                } => {
                     let term = self.initializer(value, ty.is_none().then_some(name));
                     if let Some(ty) = ty {
                         self.require(term, ty);
@@ -404,7 +552,7 @@ impl BindingInference<'_, '_> {
     pub(super) fn expr(&mut self, expr: &Expr, binding: Option<&str>) -> Term {
         if let Some(literal) = expr.struct_literal() {
             let result = self
-                .lexical_struct(literal.name, literal.args, /* is_annotation= */ false)
+                .lexical_struct(literal.name, literal.args, StructUse::Constructor)
                 .unwrap_or_else(|| self.concrete(&Type::Named(literal.name.into())));
             if let Some(base) = literal.base {
                 let base = self.expr(&base.value, binding);
@@ -704,22 +852,7 @@ impl BindingInference<'_, '_> {
                 });
                 self.mapped_array(array, result)
             }
-            Expr::For(fold) => {
-                let (array, _) = self.iterable(&fold.iterable);
-                let elem = self.member(array, Member::Element);
-                let acc = self.expr(&fold.seed, binding);
-                self.scoped(|this| {
-                    if let Some((elem_ty, acc_ty)) = &fold.annotation {
-                        this.require(elem, elem_ty);
-                        this.require(acc, acc_ty);
-                    }
-                    this.pattern(&fold.element, elem, None);
-                    this.pattern(&fold.accumulator, acc, None);
-                    let body = this.expr(&fold.body, binding);
-                    this.same(acc, body);
-                });
-                acc
-            }
+            Expr::For(fold) => self.counted_result(fold, &fold.seed, None, binding).carry,
             Expr::UnrollFor(fold) => {
                 let (array, nonempty) = self.iterable(&fold.iterable);
                 let acc = self.expr(&fold.seed, binding);

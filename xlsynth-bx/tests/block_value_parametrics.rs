@@ -207,10 +207,10 @@ fn dslx_struct_parametrics_resolve_formal_names_in_their_lexical_scope()
     let templates = r#"
 const N = u32:8;
 struct Dims { N: u32 }
-pub struct Local<N: u32, W: u32 = {{ let N = u32:8; N }}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
+pub struct Local<K: u32, W: u32 = {{ let N = u32:7; N + u32:1 }}, X: uN[W] = {uN[W]:0}> { data: uN[K] }
 pub struct Field<N: u32, W: u32 = {(Dims { N: u32:8 }).N}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
 pub struct FieldType<N: u32, V: uN[(Dims { N: u32:8 }).N]> { data: uN[N] }
-pub struct ShadowDependent<N: u32, M: uN[N], W: u32 = {{ let M = u32:8; M }}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
+pub struct FieldDependent<K: u32, N: uN[K], W: u32 = {(Dims { N: u32:8 }).N}, X: uN[W] = {uN[W]:0}> { data: uN[K] }
 pub struct Forward<N: u32, W: u32 = {N}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
 pub struct Shorthand<N: u32, W: u32 = {(Dims { N }).N}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
 pub struct Select<N: u32, W: u32 = {const if N == u32:32 { u32:32 } else { u32:8 }}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
@@ -225,7 +225,7 @@ pub struct Select<N: u32, W: u32 = {const if N == u32:32 { u32:32 } else { u32:8
             ("Local", "N", "X"),
             ("Field", "N", "X"),
             ("FieldType", "N, true", "V"),
-            ("ShadowDependent", "N, 0", "X"),
+            ("FieldDependent", "N, 0", "X"),
         ] {
             let source = format!(
                 "use words; block stage<N: u32>(clk, x: words::{name}<{arguments}>) -> bool {{ true }}"
@@ -1948,13 +1948,38 @@ pub block circuit(x: u8) -> (s16, u16) {
 }
 
 #[test]
-fn unused_block_with_dependent_signedness_checks_its_known_layout_size() -> Result<(), String> {
+fn unused_block_with_dependent_signedness_checks_its_known_bit_width() -> Result<(), String> {
     let source = r#"
-block oversized<S: bool>(clk, x: xN[S][600000][2]) -> bool { true }
+block oversized<S: bool>(clk, x: xN[S][1000001][2]) -> bool { true }
 pub block top(clk, x: bool) -> bool { x }
 "#;
     let err = check_module(&parse_module(source)?).unwrap_err();
-    assert!(err.contains("exceeds maximum concrete type size"), "{err}");
+    assert!(
+        err.contains("bit width 1000001 exceeds DSLX maximum of 1000000"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn zero_width_and_empty_block_specializations_have_zero_packed_width() -> Result<(), String> {
+    for (formal, actual) in [("uN[N]", "uN[0]"), ("u8[N]", "u8[0]"), ("T", "uN[0]")] {
+        let source = format!(
+            r#"
+block stage<T, N: u32>(clk, tag: T, size: uN[N], x: {formal}[2147483647][2147483647][5]) -> bool {{ true }}
+pub block top(clk, x: {actual}[2147483647][2147483647][5]) -> bool {{
+    let result = stage<0>(uN[0]:0, uN[0]:0, x);
+    result
+}}
+"#
+        );
+        check_module(&parse_module(&source)?)?;
+        if formal != "T" {
+            let error =
+                check_module(&parse_module(&source.replace("stage<0>", "stage<1>"))?).unwrap_err();
+            assert!(error.contains("packed type width overflow"), "{error}");
+        }
+    }
     Ok(())
 }
 
@@ -2055,20 +2080,16 @@ pub block top(clk, x: u8) -> u8 { x }
 }
 
 #[test]
-fn specializing_a_struct_port_checks_its_expanded_array_layout() -> Result<(), String> {
+fn specializing_a_struct_port_accepts_a_large_array_layout() -> Result<(), String> {
     let source = r#"
 struct Word<Tag: u32> { payload: u32 }
 block stage<N: u32>(clk, words: Word<N>[33000]) -> bool { true }
-pub block top(clk) -> bool {
-    let result = stage<1>(zero!());
+pub block top(clk, words: Word<1>[33000]) -> bool {
+    let result = stage<1>(words);
     result
 }
 "#;
-    let error = check_module(&parse_module(source)?).unwrap_err();
-    assert!(
-        error.contains("exceeds maximum concrete type size"),
-        "{error}"
-    );
+    check_module(&parse_module(source)?)?;
     Ok(())
 }
 
@@ -2425,13 +2446,15 @@ struct Bank<T, Tag: u32> { words: T }
 block make<N: u32>(clk, x: bool) -> Bank<Lane[N + u32:1], 7> {
     Bank { words: zero!<Lane[N + u32:1]>() }
 }
-pub block circuit(clk, x: bool) -> bool { let q = make<65535>(x); x }
+pub block circuit(clk, x: bool) -> bool { let q = make<2147483647>(x); x }
 "#;
-    check_module(&parse_module(&source.replace("make<65535>", "make<7>"))?)?;
+    check_module(&parse_module(
+        &source.replace("make<2147483647>", "make<7>"),
+    )?)?;
     let error = check_module(&parse_module(source)?).unwrap_err();
     assert_eq!(
         error,
-        "block 'circuit': let 'q': call to block 'make': type u16[65536] exceeds maximum concrete type size 1048576"
+        "block 'circuit': let 'q': call to block 'make': array length 2147483648 exceeds BX maximum of 2147483647"
     );
     Ok(())
 }

@@ -3,6 +3,7 @@
 //! Inference of concrete BX types for generic block input ports.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
@@ -119,20 +120,20 @@ pub(super) struct BlockPortTypes {
 /// a name with a block type formal.
 fn minimum_type(source: &Type, ty: &Type, formals: &Bindings) -> Type {
     match (source, ty) {
-        (Type::Named(name), _) if formals.declares(name) => Type::unsigned(1),
+        (Type::Named(name), _) if formals.declares(name) => Type::unsigned(0),
         (_, Type::ParametricBits { width, .. }) => {
             // A symbolic sign does not change the cost of a known
             // width.
             let width = match width.as_ref() {
                 Expr::Literal { ty: None, text } => text.parse().expect("resolved decimal width"),
-                _ => 1,
+                _ => 0,
             };
             Type::unsigned(width)
         }
         (
             Type::Array { element: src, .. } | Type::ParametricArray { element: src, .. },
             Type::ParametricArray { element, .. },
-        ) => Type::array(minimum_type(src, element, formals), 1),
+        ) => Type::array(minimum_type(src, element, formals), 0),
         (
             Type::Array { element: src, .. } | Type::ParametricArray { element: src, .. },
             Type::Array { element, size },
@@ -814,6 +815,9 @@ pub(super) struct Bindings {
     /// Defaulted formals wait for their declaration-scope type. A data
     /// operand cannot override that choice while its dependencies are inferred.
     pub(super) pending_defaults: BTreeSet<String>,
+    /// A function call can supply a literal witness when evaluating a concrete
+    /// annotation first reaches an unresolved parameter in its definition.
+    pub(super) missing_type: Option<Rc<Cell<Option<String>>>>,
     types: BTreeMap<String, Option<TypeArgument>>,
 }
 
@@ -887,6 +891,7 @@ impl Bindings {
     pub(super) fn new(type_params: &[String]) -> Self {
         Self {
             pending_defaults: BTreeSet::new(),
+            missing_type: None,
             types: type_params
                 .iter()
                 .map(|name| (name.clone(), None))
@@ -942,6 +947,22 @@ impl Bindings {
             self.types.get(name).is_some_and(Option::is_none)
                 && !self.pending_defaults.contains(name)
         })
+    }
+
+    /// A tuple or array field whose type is known can contextualize its own
+    /// operand while sibling fields supply omitted type arguments.
+    pub(super) fn has_contextual_field(&self, pattern: &Type) -> bool {
+        match pattern {
+            Type::Tuple(fields) => fields.iter().any(|field| self.has_contextual_field(field)),
+            Type::Array { element, .. } | Type::ParametricArray { element, .. } => {
+                self.has_contextual_field(element)
+            }
+            field => !self.needs_input_type(field),
+        }
+    }
+
+    pub(super) fn references_type_parameter(&self, pattern: &Type) -> bool {
+        Self::contains_type_variable(pattern, |name| self.declares(name))
     }
 
     fn contains_type_variable(pattern: &Type, select: impl Fn(&str) -> bool + Copy) -> bool {
@@ -1379,7 +1400,12 @@ pub block circuit(clk, x: bool, xs: u8[3]) -> (bool, u32) {
         // The two tuple members cost two nodes in each of the explicit
         // argument, its overridden default, and the subsequent default U.
         let mut call = |ty: &Expr, allowance| {
-            caller.specializations.as_mut().unwrap().expansion_work = MAX_TYPE_SIZE - allowance;
+            caller
+                .specializations
+                .as_mut()
+                .unwrap()
+                .expansion_budget
+                .elaboration = MAX_TYPE_SIZE - allowance;
             caller
                 .generic_inputs(
                     &template,
@@ -1475,7 +1501,7 @@ pub block circuit(clk, x: bool, xs: u8[3]) -> (bool, u32) {
         let repeated = Type::Tuple(vec![formal.clone(); 1024]);
         assert_eq!(
             bindings.concrete_type(&repeated).unwrap_err(),
-            format!("aggregate exceeds maximum concrete type size {MAX_TYPE_SIZE}"),
+            format!("expanded IR type exceeds the limit of {MAX_TYPE_SIZE} nodes"),
         );
 
         let nested = (0..MAX_ELABORATION_DEPTH).fold(formal, |element, _| Type::Array {

@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use ecc_secded_decoder::{correct, ecc_secded_decode, receive};
+use ecc_secded_decoder_block::br_ecc_secded_decoder;
+use ecc_secded_encoder::ecc_secded_encode;
+use ecc_secded_encoder_block::br_ecc_secded_encoder;
+
+// Every port tracks the live input, including during bubbles and reset.
+#[invariant]
+block default_bypass(clk, rst, valid: bool, data: u4, parity: u4) -> bool {
+    let out = br_ecc_secded_decoder(valid, data, parity);
+    let expected = ecc_secded_decode(data, parity);
+    out.dec_valid == valid && out.dec_codeword == expected.codeword &&
+    out.dec_data == expected.data && out.dec_error_ce == expected.ce &&
+    out.dec_error_due == expected.due && out.dec_error_syndrome == expected.syndrome
+}
+
+// Check all six pins using the received word from N cycles ago. A bubble
+// at the last stage must hold its previously visible payload. Width five
+// exercises the three bits of internal padding omitted from the public word.
+block registered<I: bool, S: bool, O: bool, N: u32>
+    (clk, valid: bool, data: u5, parity: u5) -> bool {
+    let out = br_ecc_secded_decoder<5, I, S, O>(valid, data, parity);
+    reg valid_history: bits[N] = 0;
+    reg word_history: bits[(N - 1) * 10];
+    let valids = valid_history ++ valid;
+    let words = word_history ++ parity ++ data;
+    valid_history := valids as bits[N];
+    word_history := words as bits[(N - 1) * 10];
+    let pending = words[((N - 1) * 10)+:u10];
+    let expected = ecc_secded_decode(pending as u5, pending[5+:u5]);
+    let observed = out.dec_codeword ++ out.dec_error_ce ++ out.dec_error_due ++ out.dec_error_syndrome;
+    reg expected_payload: u17;
+    expected_payload := if valids[(N - 1)+:u1] {
+        expected.codeword ++ expected.ce ++ expected.due ++ expected.syndrome
+    } else { observed };
+    // Skip the raw payload comparison immediately after each reset for N > 1.
+    // On the initial reset edge an upstream stage can supply an uninitialized
+    // pre-reset transaction. Validity is checked even on that first sample.
+    reg after_reset: bool = false;
+    after_reset := true;
+    let payload_matches = (N > 1 && !after_reset) || observed == expected_payload;
+
+    // Before any transaction initializes a payload, each enabled stage
+    // has a different raw shape. A syndrome register can contain any
+    // codeword/syndrome pair, but its live decoder still derives the flags
+    // from that syndrome. An input register also feeds syndrome generation:
+    // undoing its indicated correction must recover the reported syndrome.
+    let correction = correct<5>(u13:0, out.dec_error_syndrome);
+    let reconstructed = out.dec_codeword ^ correction.codeword;
+    let input_syndrome = receive(reconstructed as u5, reconstructed[5+:u5]).syndrome;
+    let flags_match = out.dec_error_ce == correction.ce && out.dec_error_due == correction.due;
+    out.dec_valid == valid_history[(N - 1)+:u1] && out.dec_data == (out.dec_codeword as u5) &&
+    payload_matches && (O || flags_match) && (O || S || out.dec_error_syndrome == input_syndrome)
+}
+
+#[invariant]
+block input_register(clk, rst, valid: bool, data: u5, parity: u5) -> bool {
+    let matches = registered<true, false, false, 1>(valid, data, parity);
+    matches
+}
+
+#[invariant]
+block syndrome_register(clk, rst, valid: bool, data: u5, parity: u5) -> bool {
+    let matches = registered<false, true, false, 1>(valid, data, parity);
+    matches
+}
+
+#[invariant]
+block output_register(clk, rst, valid: bool, data: u5, parity: u5) -> bool {
+    let matches = registered<false, false, true, 1>(valid, data, parity);
+    matches
+}
+
+#[invariant]
+block input_and_syndrome_registers(clk, rst, valid: bool, data: u5, parity: u5) -> bool {
+    let matches = registered<true, true, false, 2>(valid, data, parity);
+    matches
+}
+
+#[invariant]
+block input_and_output_registers(clk, rst, valid: bool, data: u5, parity: u5) -> bool {
+    let matches = registered<true, false, true, 2>(valid, data, parity);
+    matches
+}
+
+#[invariant]
+block syndrome_and_output_registers(clk, rst, valid: bool, data: u5, parity: u5) -> bool {
+    let matches = registered<false, true, true, 2>(valid, data, parity);
+    matches
+}
+
+#[invariant]
+block all_registers(clk, rst, valid: bool, data: u5, parity: u5) -> bool {
+    let matches = registered<true, true, true, 3>(valid, data, parity);
+    matches
+}
+
+// Connect the encoder's registered data and parity pins to a decoder with
+// a syndrome register. The channel can flip up to two transmitted bits per
+// cycle. Equal positions cancel and out-of-range positions flip nothing.
+#[invariant]
+block registered_channel(clk, rst, valid: bool, data: u5, first: u4, second: u4) -> bool {
+    let sent = br_ecc_secded_encoder<5, false, true>(valid, data);
+    let flips = (u10:1 << first) ^ (u10:1 << second);
+    let out = br_ecc_secded_decoder<5, false, true, false>(
+        sent.enc_valid, sent.enc_data ^ (flips as u5), sent.enc_parity ^ flips[5+:u5]);
+
+    reg valid_history: u2 = 0;
+    reg data_history: u10;
+    reg channel_flips: u10;
+    valid_history := valid_history[0+:u1] ++ valid;
+    data_history := data_history[0+:u5] ++ data;
+    channel_flips := flips;
+    let expected = ecc_secded_encode(data_history[5+:u5]);
+    let single = xor_reduce(channel_flips);
+    let double = channel_flips != 0 && !single;
+    let word = (expected.parity ++ expected.data) ^ if double { channel_flips } else { u10:0 };
+    out.dec_valid == valid_history[1+:u1] &&
+    (!out.dec_valid || (out.dec_data == (word as u5) && out.dec_codeword == word &&
+                        out.dec_error_ce == single && out.dec_error_due == double &&
+                        (out.dec_error_syndrome != 0) == (channel_flips != 0)))
+}

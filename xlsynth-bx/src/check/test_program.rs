@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use super::unroll::Shadowed;
 use super::{
-    BodyChecker, CheckedBinding, CheckedBlock, CheckedFunction, CheckedStmt, K, TypedExpr,
-    TypedIterable,
+    BodyChecker, CheckedBinding, CheckedBlock, CheckedFunction, CheckedStmt, CheckedStmtKind, K,
+    TypedExpr, TypedIterable,
 };
 use crate::ast::{
     BindingPattern, Param, QuickCheckSignature, TestDecl, TestKind, TestStmt, TestStmtKind, Type,
@@ -61,7 +61,7 @@ impl TestPorts {
         let bindings: Vec<_> = bindings
             .iter()
             .filter_map(|binding| {
-                let CheckedStmt::Let { name, value } = binding else {
+                let CheckedStmtKind::Let { name, value } = &binding.kind else {
                     unreachable!("pure test expressions cannot elaborate hardware");
                 };
                 if is_constexpr_only_name(name)
@@ -147,12 +147,18 @@ impl<'m> BodyChecker<'_, 'm> {
             TestKind::Function => {
                 let bindings = statements
                     .into_iter()
-                    .map(|stmt| match stmt {
-                        CheckedStmt::Let { name, value } => CheckedBinding { name, value },
+                    .map(|stmt| match stmt.kind {
+                        CheckedStmtKind::Let { name, value } => CheckedBinding {
+                            origin: stmt.origin,
+                            name,
+                            value,
+                        },
                         _ => unreachable!("pure test expressions cannot elaborate hardware"),
                     })
                     .collect();
                 functions.push(CheckedFunction {
+                    output_origin: None,
+                    source: None,
                     name: harness.clone(),
                     public: false,
                     params: ports.inputs,
@@ -162,6 +168,8 @@ impl<'m> BodyChecker<'_, 'm> {
                 });
             }
             TestKind::Block => blocks.push(CheckedBlock {
+                param_origins: Vec::new(),
+                output_origin: None,
                 name: harness.clone(),
                 source_name: test.name.clone(),
                 source: None,
@@ -173,6 +181,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 output_ports: super::output_ports(&result, &self.structs.definitions)?,
                 result,
                 output_cycles: None,
+                validity: Vec::new(),
                 timing_error: None,
                 statements,
                 output,
@@ -257,7 +266,7 @@ impl<'m> BodyChecker<'_, 'm> {
                     body,
                 } => {
                     ports.check_pattern(pattern).map_err(at_stmt)?;
-                    self.validate_source_pattern(pattern).map_err(at_stmt)?;
+                    self.validate_loop_pattern(pattern).map_err(at_stmt)?;
                     let iteration = self.counted_iteration(iterable, None).map_err(at_stmt)?;
                     let iterable = match iteration.iterable {
                         TypedIterable::Range { start } => TestIterable::Range(start),
@@ -371,9 +380,9 @@ impl<'m> BodyChecker<'_, 'm> {
                 if kind == TestKind::Function
                     || init.value.has_constant_inputs(&self.constexpr_names)
                 {
-                    // Destructuring a tuple constructor preserves the constexpr
+                    // Destructuring a constructor preserves the constexpr
                     // status of each field, even when another field varies.
-                    let value = if matches!(&binding.pattern, BindingPattern::Tuple(_))
+                    let value = if binding.pattern.is_destructuring()
                         && matches!(&init.value.kind, K::Tuple(_))
                     {
                         init.value
@@ -385,7 +394,7 @@ impl<'m> BodyChecker<'_, 'm> {
                     return Ok(Some(TestAction::Evaluate(output)));
                 }
                 let (port, input) = ports.input(init.value.ty.clone());
-                let value = if matches!(&binding.pattern, BindingPattern::Tuple(_)) {
+                let value = if binding.pattern.is_destructuring() {
                     self.snapshot_pattern_value(&mut init.value, input)
                 } else {
                     input

@@ -192,8 +192,12 @@ fn phase<P:Phase>(x:Phase) -> bool { match x { P => true, _ => false } }
 "#;
     let body = "(number<2>(x), phase<{Phase::Hot}>(x as Phase))";
     let bx = format!("{declarations}\n{}", bx_source("x:u8", "(bool,bool)", body));
+    // Only BX permits the nested let to shadow the parametric. Its scope
+    // ends before the match, so both programs should still match against N.
+    let nested = "let _ = { let N = x; N + u8:1 };";
     let native = format!(
-        "{declarations}\n{}",
+        "{}\n{}",
+        declarations.replace(nested, "let _ = { let local = x; local + u8:1 };"),
         dslx_source("x:u8", "(bool,bool)", body)
     );
     let reference = compile_dslx_module(&native, &[])?;
@@ -205,7 +209,7 @@ fn phase<P:Phase>(x:Phase) -> bool { match x { P => true, _ => false } }
             IrValue::parse_typed(expected)?
         );
     }
-    let shadowed = bx.replace("let _ = { let N = x; N + u8:1 };", "let N = x;");
+    let shadowed = bx.replace(nested, "let N = x;");
     assert!(check_module(&parse_module(&shadowed)?).is_err());
     Ok(())
 }
@@ -527,7 +531,7 @@ fn parametric_matches_require_constant_inputs_in_every_arm() -> Result<(), Box<d
     let checked = check_module(&parse_module(&bx)?)?;
     let expected = IrValue::make_ubits(32, 2)?;
     assert!(checked.blocks()[0].statements.iter().any(|stmt| {
-        matches!(stmt, xlsynth_bx::check::CheckedStmt::Reg { reset: Some(value), .. } if value == &expected)
+        matches!(&stmt.kind, xlsynth_bx::check::CheckedStmtKind::Reg { reset: Some(value), .. } if value == &expected)
     }));
     Ok(())
 }

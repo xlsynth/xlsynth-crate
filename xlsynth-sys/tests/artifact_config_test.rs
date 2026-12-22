@@ -229,6 +229,9 @@ fn run_nested_cargo_with_artifact_config(
         .arg("--offline")
         .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_TARGET_DIR", target_dir)
+        // This throwaway crate only runs once.
+        .env("CARGO_PROFILE_DEV_DEBUG", "0")
+        .env("CARGO_INCREMENTAL", "0")
         .env("XLSYNTH_ARTIFACT_CONFIG", artifact_config_path)
         .env("XLS_DSO_PATH", "/definitely/not/the/configured/libxls.so")
         .env("DSLX_STDLIB_PATH", "/definitely/not/the/configured/stdlib/")

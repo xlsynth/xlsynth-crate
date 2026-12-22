@@ -1,0 +1,33 @@
+package singleton_updates_package
+
+top block singleton_updates(data: bits[1][1], value: bits[1], other: bits[1], index: bits[1], out: bits[1][1]) {
+  data: bits[1][1] = input_port(name=data, id=1)
+  value: bits[1] = input_port(name=value, id=2)
+  other: bits[1] = input_port(name=other, id=3)
+  index: bits[1] = input_port(name=index, id=4)
+  literal.5: bits[1] = literal(value=0, id=5)
+  literal.6: bits[129] = literal(value=0x100000000000000000000000000000000, id=6)
+  replaced: bits[1][1] = array_update(data, value, indices=[literal.5], id=7)
+  unchanged: bits[1][1] = array_update(replaced, other, indices=[literal.6], assumed_in_bounds=true, id=8)
+  dynamic: bits[1][1] = array_update(unchanged, other, indices=[index], id=9)
+  out: () = output_port(dynamic, name=out, id=10)
+}
+
+// OPTIONS: # BlockCodegenOptions defaults
+// EXPECT-SV: module singleton_updates(
+// EXPECT-SV:   input logic [0:0] data,
+// EXPECT-SV:   input logic value,
+// EXPECT-SV:   input logic other,
+// EXPECT-SV:   input logic index,
+// EXPECT-SV:   output logic [0:0] out
+// EXPECT-SV: );
+// EXPECT-SV:   logic [0:0] replaced;
+// EXPECT-SV:   logic [0:0] unchanged;
+// EXPECT-SV:   logic [0:0] dynamic;
+// EXPECT-SV:   assign replaced[0] = value;
+// EXPECT-SV:   assign unchanged = replaced;
+// EXPECT-SV:   for (genvar __i0 = 0; __i0 < 1; __i0 = __i0 + 1) begin : gen__dynamic_0
+// EXPECT-SV:     assign dynamic[__i0] = index == __i0 ? other : unchanged[__i0];
+// EXPECT-SV:   end
+// EXPECT-SV:   assign out = dynamic;
+// EXPECT-SV: endmodule

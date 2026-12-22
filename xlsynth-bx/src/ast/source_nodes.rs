@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Traverse source annotations and expressions with optional lexical scope
+//! tracking.
+
 use std::collections::BTreeSet;
 
 use super::{
-    BindingPattern, Expr, ForIterable, LetBinding, ScopeStatement, Stmt, StructArgument, TestStmt,
-    TestStmtKind, Type, WidthSliceType,
+    BindingPattern, Expr, ForIterable, ForSyntax, LetBinding, ScopeStatement, Stmt, StructArgument,
+    TestStmt, TestStmtKind, Type, WidthSliceType,
 };
 use SourceNode::{Annotation, Expression, Iterable, Statement, TestStatement};
 
@@ -92,10 +95,7 @@ impl<'a> SourceNode<'a> {
                     pending.push(Annotation(ty));
                     pending.extend(init.iter().map(Expression));
                 }
-                TestStmtKind::Let(binding) => {
-                    pending.push(Expression(&binding.value));
-                    pending.extend(binding.ty.iter().map(Annotation));
-                }
+                TestStmtKind::Let(binding) => pending.push_let(binding),
                 TestStmtKind::Property(expr)
                 | TestStmtKind::Assign { value: expr, .. }
                 | TestStmtKind::Assert {
@@ -126,7 +126,9 @@ impl<'a> SourceNode<'a> {
                     pending.bind_name(name);
                     pending.push(Annotation(ty));
                 }
-                Stmt::Let { name, value, ty } => {
+                Stmt::Let {
+                    name, value, ty, ..
+                } => {
                     pending.bind_name(name);
                     pending.push(Expression(value));
                     pending.extend(ty.iter().map(Annotation));
@@ -226,13 +228,24 @@ impl<'a> SourceNode<'a> {
                 Expr::For(fold) => {
                     pending.leave_scope();
                     pending.push(Expression(&fold.body));
-                    pending.push_loop_inputs(
-                        &fold.element,
-                        &fold.accumulator,
-                        &fold.annotation,
-                        &fold.iterable,
-                        &fold.seed,
-                    );
+                    match &fold.syntax {
+                        ForSyntax::Counted(annotation) => pending.push_loop_inputs(
+                            &fold.element,
+                            &fold.accumulator,
+                            annotation,
+                            &fold.iterable,
+                            &fold.seed,
+                        ),
+                        ForSyntax::Callback(callback) => {
+                            pending.extend(callback.result_type.iter().map(Annotation));
+                            pending.bind_pattern(&fold.element);
+                            pending.extend(callback.element_type.iter().map(Annotation));
+                            pending.bind_pattern(&fold.accumulator);
+                            pending.extend(callback.accumulator_type.iter().map(Annotation));
+                            pending.push(Expression(&fold.seed));
+                            pending.push(Iterable(&fold.iterable));
+                        }
+                    }
                 }
                 Expr::Map(map) => {
                     pending.leave_scope();
@@ -429,6 +442,9 @@ trait SourceQueue<'a>: Extend<SourceNode<'a>> {
         self.bind_pattern(&binding.pattern);
         self.push(Expression(&binding.value));
         self.extend(binding.ty.iter().map(Annotation));
+        if let BindingPattern::Struct { ty, .. } = &binding.pattern {
+            self.push(Annotation(ty));
+        }
     }
 
     /// Visit the iterable and seed in the enclosing scope before binding the

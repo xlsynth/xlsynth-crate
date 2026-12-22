@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_grant_hold_block::br_arb_grant_hold;
+
+#[test]
+block releases_after_last_beat() {
+    reg mask: u3;
+    reg enable: bool;
+    reg arb: u3;
+    let output = br_arb_grant_hold<3>(mask, enable, arb);
+
+    tick!(rst: true);
+    enable := true;
+    arb := u3:1;
+    mask := u3:1;
+    assert_eq(output.grant, u3:1);
+    assert!(output.enable_priority_update_to_arb);
+    tick!();
+    arb := u3:2;
+    assert_eq(output.grant, u3:1);
+    assert!(!output.enable_priority_update_to_arb);
+    tick!();
+    mask := u3:0;
+    assert_eq(output.grant, u3:1);
+    assert!(!output.enable_priority_update_to_arb);
+    tick!();
+    assert_eq(output.grant, u3:2);
+    assert!(output.enable_priority_update_to_arb);
+}
+
+#[test]
+block disabled_update_preserves_hold_and_reset_clears_it() {
+    reg mask: u3;
+    reg enable: bool;
+    reg arb: u3;
+    let output = br_arb_grant_hold<3>(mask, enable, arb);
+
+    tick!(rst: true);
+    enable := true;
+    arb := u3:1;
+    mask := u3:1;
+    tick!();
+
+    enable := false;
+    arb := u3:2;
+    mask := u3:0;
+    tick!();
+    assert_eq(output.grant, u3:1);
+    assert!(!output.enable_priority_update_to_arb);
+
+    tick!(rst: true);
+    assert_eq(output.grant, u3:2);
+    assert!(!output.enable_priority_update_to_arb);
+    enable := true;
+    assert_eq(output.grant, u3:2);
+    assert!(output.enable_priority_update_to_arb);
+}

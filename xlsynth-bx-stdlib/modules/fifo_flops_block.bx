@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use fifo_flops::{Output, State, ram_depth, reset_control, transfer};
+
+// Reset empties the control state at the edge. Read rst to preserve enabled
+// writes to the flop array and pop payload that a whole-state reset would
+// discard. Handshakes and status projections stay live during reset.
+// Expose before-state so induction can relate every live word to the queue.
+pub block fifo_flops_core<D: u32, W: u32, BYPASS: bool, REGISTER_POP: bool = {false}>
+    (clk, rst, push_valid: bool, push_data: bits[W], pop_ready: bool)
+    -> (State<D, W, {ram_depth(D, BYPASS, REGISTER_POP)}, REGISTER_POP>, Output<D, W>) {
+    reg state: State<D, W, {ram_depth(D, BYPASS, REGISTER_POP)}, REGISTER_POP>;
+    let (output, proposed) = transfer<D, W, BYPASS, REGISTER_POP>(
+        state, push_valid, push_data, pop_ready);
+    state := if rst { reset_control(proposed) } else { proposed };
+    (state, output)
+}
+
+// One clock, one flop array and no RAM pipeline stages. Bypass and pop
+// registration independently select empty-push latency. Capacity stays D.
+pub block br_fifo_flops<D: u32 = {2}, W: u32 = {1}, BYPASS: bool = {true},
+                        REGISTER_POP: bool = {false}>
+    (clk, push_valid: bool, push_data: bits[W], pop_ready: bool) -> Output<D, W> {
+    let (_, output) = fifo_flops_core<D, W, BYPASS, REGISTER_POP>(push_valid, push_data, pop_ready);
+    output
+}

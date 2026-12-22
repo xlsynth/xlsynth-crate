@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::block_inline::inline_all_blocks_in_package;
-use crate::block_legalize::{
-    check_flatten_budget, legalize_after_inline_failure,
-    legalize_after_inline_failure_with_preprocess, legalize_node_graph,
-};
-use crate::dce::remove_dead_nodes;
-use crate::ir::{self, Block, BlockPort, MemberType, NodePayload, NodeRef, PackageMember, Type};
-use crate::ir_builder::{BuilderError, verify_block_combinational_cycles};
+use crate::block_inline::flatten_block_hierarchy;
+use crate::block_invoke_inline::BlockInvokeInliner;
+use crate::call_graph::package_with_reachable_callees;
+use crate::ir::{self, Block, BlockPort, NodePayload, NodeRef, Type};
 use crate::ir_eval::eval_pure_if_supported;
 use crate::ir_parser::Parser;
 use crate::ir_rebase_ids::package_max_emitted_node_id;
-use crate::ir_utils::{compact_and_toposort_in_place, compute_users, operands, verify_no_cycle};
+use crate::ir_utils::{
+    callees_in_node_order, compute_users, is_observable_effect_root, operands, verify_no_cycle,
+};
+use crate::live_graph::compact_function;
 use crate::{IrBits, IrValue};
 
 #[derive(Debug, Clone, Default)]
@@ -23,38 +21,25 @@ pub struct Block2FnOptions {
     pub drop_output_ports: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct Block2FnResult {
-    pub package_name: String,
-    pub function: ir::Fn,
-}
-
-/// Projects the top block of a verified package, optionally tying inputs and
-/// dropping outputs. Valid structural feedback is legalized when ordinary
-/// inlining or register collapse cannot schedule it. The function can retain
-/// calls to other package members; use [`block_package_to_fn_package`] for a
-/// standalone result.
-pub fn block_package_to_fn(
-    pkg: &ir::Package,
-    options: &Block2FnOptions,
-) -> Result<Block2FnResult, String> {
-    let pkg = inline_for_function(pkg, options).map_err(|error| {
-        if error.starts_with("block2fn: ") {
-            error
-        } else {
-            format!("block2fn: {error}")
-        }
-    })?;
-    let package_name = pkg.name.clone();
+/// Converts the top block into a function, optionally tying inputs and dropping
+/// outputs.
+pub fn block_package_to_fn(pkg: &ir::Package, options: &Block2FnOptions) -> Result<ir::Fn, String> {
     let top_block = pkg
         .get_top_block()
         .ok_or_else(|| "block2fn: package has no block members".to_string())?;
-    let mut block = top_block.clone();
+    let pkg = flatten_block_hierarchy(pkg, &top_block.name)
+        .map_err(|error| format!("block2fn: {error}"))?;
+    // An unused argument or tuple field can appear to feed a register back
+    // into itself. Expose the actual dependencies before collapsing registers.
+    let mut block = BlockInvokeInliner::new(&pkg)?
+        .inline_block(&top_block.name)?
+        .into_owned();
     if !block.instantiations.is_empty() {
         return Err(
             "block2fn: block contains instantiations; run block_inlining first".to_string(),
         );
     }
+    tie_input_ports(&mut block, options)?;
     drop_output_ports(&mut block, options)?;
     let output_count = block.output_ports().count();
     if output_count != 1 {
@@ -62,148 +47,92 @@ pub fn block_package_to_fn(
             "block2fn: expected exactly one output port after dropping outputs; got {output_count}"
         ));
     }
-    let mut f = project_block_interface(&block)?;
+    let mut f = project_block_interface(&block, None)?;
     simplify_and_const_prop(&mut f)?;
 
     collapse_registers(&mut f)?;
 
-    if let Err(cycle) = verify_no_cycle(&f) {
-        let last_id = package_max_emitted_node_id(&pkg)
-            .max(f.nodes.iter().map(|node| node.text_id).max().unwrap_or(0));
-        legalize_node_graph(&mut f.graph, last_id).map_err(|_| format!("block2fn: {cycle}"))?;
-    }
-    let mut f = remove_dead_nodes(&f);
-    compact_and_toposort_in_place(&mut f).map_err(|e| format!("block2fn: compact failed: {e}"))?;
-
-    Ok(Block2FnResult {
-        package_name,
-        function: f,
-    })
+    verify_no_cycle(&f).map_err(|e| format!("block2fn: {e}"))?;
+    Ok(compact_function(&f, is_observable_effect_root))
 }
 
-/// Uses ordinary inlining unless a whole-node cycle requires structural
-/// legalization. Input ties can then simplify a private proof graph.
-fn inline_for_function(
-    package: &ir::Package,
+/// Converts the selected block and retains just the functions its result calls.
+pub fn block_package_to_fn_package(
+    pkg: &ir::Package,
     options: &Block2FnOptions,
 ) -> Result<ir::Package, String> {
-    let selected = select_inline_top(package)?;
-    let package = selected.as_ref();
-    let top = package
-        .get_top_block()
-        .ok_or("block_inline: package has no selected block")?;
-    check_flatten_budget(package, &top.name)?;
-    let mut inlined = package.clone();
-    let original = match inline_all_blocks_in_package(&mut inlined) {
-        Ok(()) => return tie_inlined_top(inlined, options),
-        Err(error) => error,
-    };
-    if options.tie_input_ports.is_empty() {
-        return legalize_after_inline_failure(package, &top.name, original);
+    let entry = block_package_to_fn(pkg, options)?;
+    let mut package = package_with_block_entry(pkg, entry)?;
+    if package.members.len() == 1 {
+        return Ok(package);
     }
 
-    if !matches!(
-        verify_block_combinational_cycles(top, package),
-        Err(BuilderError::CombinationalCycle { .. })
-    ) {
-        return Err(original);
-    }
-
-    // Reuse the hierarchy-preserving pass on a private copy so native invokes
-    // and local constants are exposed before ties simplify the flat graph.
-    let prepared = crate::block_simplify::simplify_block_hierarchy(package, &top.name)?;
-    check_flatten_budget(&prepared, &top.name)?;
-    let prepared_top = prepared
-        .get_block(&top.name)
-        .ok_or("simplified top block missing")?;
-    match verify_block_combinational_cycles(prepared_top, &prepared) {
-        Ok(()) => {
-            let mut inlined = prepared;
-            inline_all_blocks_in_package(&mut inlined)?;
-            tie_inlined_top(inlined, options)
+    // Maps and counted loops stay compact. Inline ordinary calls inside
+    // their bodies too, following only references that survive expansion.
+    let entry = package.get_top_or_sole_fn()?;
+    let entry_name = entry.name.clone();
+    let mut pending: Vec<_> = callees_in_node_order(entry).map(str::to_owned).collect();
+    let mut inliner = BlockInvokeInliner::new(&package)?;
+    let mut bodies = BTreeMap::new();
+    while let Some(name) = pending.pop() {
+        if bodies.contains_key(&name) {
+            continue;
         }
-        Err(BuilderError::CombinationalCycle { .. }) => {
-            legalize_after_inline_failure_with_preprocess(
-                &prepared,
-                &top.name,
-                original,
-                |block, last_id| {
-                    tie_input_ports(block, options)?;
-                    crate::block_simplify::simplify_unordered_block(block, last_id)
-                },
-            )
-        }
-        Err(error) => Err(error.to_string()),
+        let body = inliner.inline_function(&name, None)?;
+        pending.extend(callees_in_node_order(&body).map(str::to_owned));
+        bodies.insert(name, body.into_owned());
     }
-}
-
-/// Selects the same first-block default as the legacy inliner without
-/// expanding unrelated block definitions.
-fn select_inline_top(package: &ir::Package) -> Result<Cow<'_, ir::Package>, String> {
-    match &package.top {
-        Some((_, MemberType::Function)) => Err("block_inline: package top is a function".into()),
-        Some((_, MemberType::Block)) => Ok(Cow::Borrowed(package)),
-        None => {
-            let first = package
-                .members
-                .iter()
-                .find_map(|member| match member {
-                    PackageMember::Block(block) => Some(block.name.clone()),
-                    PackageMember::Function(_) => None,
-                })
-                .ok_or("block_inline: no block members to keep")?;
-            let mut selected = package.clone();
-            selected.top = Some((first, MemberType::Block));
-            Ok(Cow::Owned(selected))
+    // Keep the original definition order and drop helpers used only by invokes.
+    package.members.retain_mut(|member| {
+        if member.graph().name == entry_name {
+            return true;
         }
-    }
-}
-
-/// Applies requested ties after ordinary inlining without changing the source.
-fn tie_inlined_top(
-    mut package: ir::Package,
-    options: &Block2FnOptions,
-) -> Result<ir::Package, String> {
-    let top = package
-        .get_top_block_mut()
-        .ok_or("block2fn: package has no block members")?;
-    tie_input_ports(top, options)?;
+        let Some(body) = bodies.remove(&member.graph().name) else {
+            return false;
+        };
+        *member = ir::PackageMember::Function(body);
+        true
+    });
     Ok(package)
 }
 
-/// Projects the top block of a verified package into a standalone function
-/// package containing its reachable callees. The top keeps its block name.
-/// A callee with the same name gets a fresh name in the output package.
-pub fn block_package_to_fn_package(
-    package: &ir::Package,
-    options: &Block2FnOptions,
-) -> Result<ir::Package, String> {
-    let projected = block_package_to_fn(package, options)?;
-    crate::ir_inline::package_with_projected_block_entry(package, &projected.function)
+/// PIR has separate function and block namespaces. Preserve a same-named
+/// helper when the projected block becomes a function in its package.
+fn package_with_block_entry(pkg: &ir::Package, mut entry: ir::Fn) -> Result<ir::Package, String> {
+    if pkg.get_fn(&entry.name).is_some() && callees_in_node_order(&entry).next().is_some() {
+        let names: BTreeSet<_> = pkg
+            .members
+            .iter()
+            .map(|member| member.graph().name.as_str())
+            .collect();
+        let mut suffix = 0usize;
+        loop {
+            let candidate = format!("{}_block_{suffix}", entry.name);
+            if !names.contains(candidate.as_str()) {
+                entry.name = candidate;
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    package_with_reachable_callees(pkg, &entry)
 }
 
-/// Parses block IR and projects its top with [`block_package_to_fn`].
-pub fn block_ir_to_fn(
-    block_ir_text: &str,
-    options: &Block2FnOptions,
-) -> Result<Block2FnResult, String> {
-    block_package_to_fn(&parse_block_package(block_ir_text)?, options)
+fn parse_block_ir(block_ir_text: &str) -> Result<ir::Package, String> {
+    Parser::new(block_ir_text)
+        .parse_and_validate_package()
+        .map_err(|e| format!("parse block IR: {e}"))
 }
 
-/// Parses block IR and builds a standalone package with
-/// [`block_package_to_fn_package`].
+pub fn block_ir_to_fn(block_ir_text: &str, options: &Block2FnOptions) -> Result<ir::Fn, String> {
+    block_package_to_fn(&parse_block_ir(block_ir_text)?, options)
+}
+
 pub fn block_ir_to_fn_package(
     block_ir_text: &str,
     options: &Block2FnOptions,
 ) -> Result<ir::Package, String> {
-    block_package_to_fn_package(&parse_block_package(block_ir_text)?, options)
-}
-
-/// Parses the package used for block projection and local call resolution.
-fn parse_block_package(source: &str) -> Result<ir::Package, String> {
-    Parser::new(source)
-        .parse_and_verify_package()
-        .map_err(|e| format!("parse block IR: {e}"))
+    block_package_to_fn_package(&parse_block_ir(block_ir_text)?, options)
 }
 
 /// Projects a combinational block's ordered interface into a function
@@ -213,7 +142,17 @@ fn parse_block_package(source: &str) -> Result<ir::Package, String> {
 /// return a tuple in port order. Stateful blocks require a separate lowering.
 pub fn combinational_block_to_fn(block: &Block) -> Result<ir::Fn, String> {
     require_combinational_block(block)?;
-    project_block_interface(block)
+    project_block_interface(block, None)
+}
+
+/// Projects the selected block without inlining its calls. Keep each callee
+/// in the package that supplied it, including transitive dependencies.
+pub fn combinational_block_to_fn_package(
+    pkg: &ir::Package,
+    block: &Block,
+) -> Result<ir::Package, String> {
+    require_combinational_block(block)?;
+    package_with_block_entry(pkg, project_block_interface(block, Some(pkg))?)
 }
 
 /// Rejects stateful interfaces before using the explicit combinational adapter.
@@ -326,7 +265,9 @@ pub fn replace_combinational_block_logic(
             last_id = last_id
                 .checked_add(1)
                 .ok_or("replacement node IDs overflow usize")?;
-            if node.assigned_name().is_none() {
+            if node.name.as_deref()
+                == Some(format!("{}.{}", node.payload.get_operator(), node.text_id).as_str())
+            {
                 node.name = None;
             }
             node.text_id = last_id;
@@ -378,6 +319,7 @@ pub fn replace_combinational_block_logic(
     block.name = template.name.clone();
     block.outer_attrs = template.outer_attrs.clone();
     block.inner_attrs = template.inner_attrs.clone();
+    block.validity = template.validity.clone();
     Ok(block)
 }
 
@@ -431,7 +373,7 @@ fn rename_logic_conflicting_with_ports(
 
 /// Converts only the interface; the historical register-collapse flow follows
 /// this with explicit state elimination before returning a function.
-fn project_block_interface(block: &Block) -> Result<ir::Fn, String> {
+fn project_block_interface(block: &Block, package: Option<&ir::Package>) -> Result<ir::Fn, String> {
     let outputs = block
         .output_ports()
         .map(|port| block.output_value(port))
@@ -460,12 +402,17 @@ fn project_block_interface(block: &Block) -> Result<ir::Fn, String> {
     let result = if outputs.len() == 1 {
         outputs[0]
     } else {
-        let text_id = graph
-            .nodes
-            .iter()
-            .map(|node| node.text_id)
-            .max()
-            .unwrap_or(0)
+        // A synthetic output tuple must not reuse an ID from a retained helper.
+        let max_id = match package {
+            Some(pkg) => package_max_emitted_node_id(pkg),
+            None => graph
+                .nodes
+                .iter()
+                .map(|node| node.text_id)
+                .max()
+                .unwrap_or(0),
+        };
+        let text_id = max_id
             .checked_add(1)
             .ok_or("block2fn: node IDs overflow usize")?;
         let ty = Type::Tuple(
@@ -512,18 +459,7 @@ fn tie_input_ports(block: &mut Block, options: &Block2FnOptions) -> Result<(), S
         block.get_node_mut(port).name = None;
         block.ports.retain(|entry| *entry != BlockPort::Input(port));
         if block.reset.as_ref().is_some_and(|reset| reset.port == port) {
-            // Register collapse ignores reset control. Remove the matching
-            // declaration and write metadata together so the temporary block
-            // remains valid before function projection.
             block.reset = None;
-            for register in &mut block.registers {
-                register.reset_value = None;
-            }
-            for node in &mut block.nodes {
-                if let NodePayload::RegisterWrite { reset, .. } = &mut node.payload {
-                    *reset = None;
-                }
-            }
         }
     }
     Ok(())
@@ -779,7 +715,78 @@ mod tests {
     use super::*;
     use crate::ir::{MemberType, PackageMember};
     use crate::ir_parser::Parser;
-    use crate::ir_query::{find_matching_nodes, matches_node, parse_query};
+
+    #[test]
+    fn combinational_projection_preserves_calls_and_unique_ids() -> Result<(), String> {
+        // The block and helper share a name. The next ID after the output ports
+        // already belongs to the helper, so it cannot name the result tuple.
+        let source = r#"package design
+fn pipe(x: bits[8] id=5) -> bits[8] {
+  ret flipped: bits[8] = not(x, id=6)
+}
+top block pipe(x: bits[8], a: bits[8], b: bits[8]) {
+  x: bits[8] = input_port(name=x, id=1)
+  y: bits[8] = invoke(x, to_apply=pipe, id=2)
+  a: () = output_port(x, name=a, id=3)
+  b: () = output_port(y, name=b, id=4)
+}
+"#;
+        let pkg = Parser::new(source)
+            .parse_and_verify_package()
+            .map_err(|e| e.to_string())?;
+        let projected = combinational_block_to_fn_package(&pkg, pkg.get_top_block().unwrap())?;
+        crate::ir_verify::verify_package(&projected).map_err(|e| e.to_string())?;
+        let top = projected.get_top_fn().unwrap();
+        assert_ne!(top.name, "pipe");
+        assert_eq!(
+            crate::ir_utils::direct_function_references(top),
+            BTreeSet::from(["pipe"])
+        );
+        assert_eq!(projected.members.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn projected_package_inlines_invokes_and_keeps_the_map_body() -> Result<(), String> {
+        let ir = r#"package design
+fn invert(x: bits[8] id=1) -> bits[8] {
+  ret flipped: bits[8] = not(x, id=2)
+}
+fn helper(x: bits[8] id=3) -> bits[8] {
+  ret y: bits[8] = invoke(x, to_apply=invert, id=4)
+}
+fn unused(x: bits[8] id=5) -> bits[8] {
+  ret y: bits[8] = identity(x, id=6)
+}
+top block design_top(x: bits[8], out: bits[8][1]) {
+  x: bits[8] = input_port(name=x, id=7)
+  y: bits[8] = invoke(x, to_apply=helper, id=8)
+  elements: bits[8][1] = array(y, id=9)
+  mapped: bits[8][1] = map(elements, to_apply=helper, id=10)
+  out: () = output_port(mapped, name=out, id=11)
+}
+"#;
+        let package = block_ir_to_fn_package(ir, &Block2FnOptions::default())?;
+        crate::ir_verify::verify_package(&package).map_err(|e| e.to_string())?;
+        assert_eq!(package.name, "design");
+        assert_eq!(
+            package.top,
+            Some(("design_top".into(), MemberType::Function))
+        );
+        for member in &package.members {
+            assert!(
+                !member
+                    .graph()
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.payload, NodePayload::Invoke { .. }))
+            );
+        }
+        assert!(package.get_fn("helper").is_some());
+        assert!(package.get_fn("invert").is_none());
+        assert!(package.get_fn("unused").is_none());
+        Ok(())
+    }
 
     #[test]
     fn no_op_eco_roundtrip_preserves_ordinary_blocks_exactly() {
@@ -1035,32 +1042,10 @@ top block sample(x: bits[8], y: bits[8], z: (())) {
         block.get_output_port(name).is_some()
     }
 
-    fn assert_output_matches(block: &Block, name: &str, query_text: &str) {
-        let node_ref = output_node_ref(block, name);
-        let query = parse_query(query_text).expect("valid query");
-        assert!(
-            matches_node(block, &query, node_ref),
-            "output '{name}' did not match '{query_text}'"
-        );
-    }
-
-    fn assert_return_matches(function: &ir::Fn, query_text: &str) {
-        let query = parse_query(query_text).expect("valid query");
-        assert!(matches_node(
-            function,
-            &query,
-            function.ret_node_ref.unwrap()
-        ));
-    }
-
-    fn assert_no_matches(f: &ir::NodeGraph, query_text: &str) {
-        let query = parse_query(query_text)
-            .unwrap_or_else(|e| panic!("invalid query '{}': {e}", query_text));
-        let matches = find_matching_nodes(f, &query);
-        assert!(
-            matches.is_empty(),
-            "expected no matches for query '{}'",
-            query_text
+    fn assert_literal(graph: &ir::NodeGraph, value: NodeRef, expected: bool) {
+        assert_eq!(
+            graph.get_node(value).payload,
+            NodePayload::Literal(IrValue::bool(expected))
         );
     }
 
@@ -1101,8 +1086,7 @@ top block top(out0: bits[1], out1: bits[1], out2: bits[1]) {
             tie_input_ports: tie_map,
             drop_output_ports: drop_set,
         };
-        let result = block_ir_to_fn(block_ir, &opts).expect("block2fn should succeed");
-        result.function
+        block_ir_to_fn(block_ir, &opts).expect("block2fn should succeed")
     }
 
     fn parse_top_block(block_ir: &str) -> Block {
@@ -1124,8 +1108,8 @@ top block top(out0: bits[1], out1: bits[1], out2: bits[1]) {
         };
         tie_input_ports(&mut f, &opts).expect("tie_input_ports succeeds");
 
-        assert_output_matches(&f, "out0", "literal(0)");
-        assert_output_matches(&f, "out1", "input_port(name=\"b\")");
+        assert_literal(&f, output_node_ref(&f, "out0"), false);
+        assert_eq!(output_node_ref(&f, "out1"), f.get_input_port("b").unwrap());
     }
 
     #[test]
@@ -1141,8 +1125,8 @@ top block top(out0: bits[1], out1: bits[1], out2: bits[1]) {
         };
         tie_input_ports(&mut f, &opts).expect("tie_input_ports succeeds");
 
-        assert_output_matches(&f, "out0", "literal(0)");
-        assert_output_matches(&f, "out1", "literal(1)");
+        assert_literal(&f, output_node_ref(&f, "out0"), false);
+        assert_literal(&f, output_node_ref(&f, "out1"), true);
     }
 
     #[test]
@@ -1163,7 +1147,7 @@ top block top(out0: bits[1], out1: bits[1], out2: bits[1]) {
             f.port_type(f.get_output_port("out1").unwrap()),
             &Type::Bits(1)
         );
-        assert_output_matches(&f, "out1", "literal(1)");
+        assert_literal(&f, output_node_ref(&f, "out1"), true);
     }
 
     #[test]
@@ -1219,8 +1203,12 @@ top block top(a: bits[1], out: bits[1]) {
 "#;
         let f = run_block2fn(block_ir, &[("a", "1")], &[]);
         assert_eq!(f.params.len(), 0, "tied input should be removed");
-        assert_no_matches(&f, "param(name=\"a\")");
-        assert_return_matches(&f, "literal(1)");
+        assert!(
+            !f.nodes
+                .iter()
+                .any(|n| matches!(n.payload, NodePayload::Param))
+        );
+        assert_literal(&f, f.ret_node_ref.unwrap(), true);
     }
 
     #[test]
@@ -1244,9 +1232,18 @@ top block top(a: bits[1], b: bits[1], out: (bits[1], bits[1])) {
         };
         tie_input_ports(&mut f, &opts).expect("tie_input_ports succeeds");
         assert_eq!(f.input_ports().count(), 0, "tied inputs should be removed");
-        assert_no_matches(&f, "param(name=\"a\")");
-        assert_no_matches(&f, "param(name=\"b\")");
-        assert_output_matches(&f, "out", "tuple(literal(0), literal(1))");
+        assert!(
+            !f.nodes
+                .iter()
+                .any(|n| matches!(n.payload, NodePayload::Param))
+        );
+        let tuple = f.get_node(output_node_ref(&f, "out"));
+        let NodePayload::Tuple(args) = &tuple.payload else {
+            panic!("expected tuple, got {tuple:?}");
+        };
+        assert_eq!(args.len(), 2);
+        assert_literal(&f, args[0], false);
+        assert_literal(&f, args[1], true);
     }
 
     #[test]
@@ -1268,6 +1265,6 @@ top block top(a: bits[1], b: bits[1], out0: bits[1], out1: bits[1]) {
         drop_output_ports(&mut f, &opts).expect("drop_output_ports succeeds");
         assert!(has_output_port(&f, "out0"));
         assert!(!has_output_port(&f, "out1"));
-        assert_output_matches(&f, "out0", "input_port(name=\"a\")");
+        assert_eq!(output_node_ref(&f, "out0"), f.get_input_port("a").unwrap());
     }
 }

@@ -83,9 +83,7 @@ pub mod bar {
                 ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
                 xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
                 xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-                xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-                xlsynth_pir_runtime_wide_unary_op,
+                xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
             };
 
             unsafe extern "C" {
@@ -98,8 +96,8 @@ pub mod bar {
                 ) -> i32;
             }
 
-            const SCRATCH_BYTE_COUNT: usize = 41;
-            const SCRATCH_ALIGNMENT: usize = 8;
+            const SCRATCH_BYTE_COUNT: usize = 2;
+            const SCRATCH_ALIGNMENT: usize = 1;
             static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
                 LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -110,9 +108,6 @@ pub mod bar {
                     xlsynth_pir_record_cover_predicate as *const () as usize,
                     xlsynth_pir_record_trace as *const () as usize,
                     xlsynth_pir_runtime_wide_binop as *const () as usize,
-                    xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
-                    xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
-                    xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                     xlsynth_pir_runtime_wide_mulp as *const () as usize,
                 ]);
             }
@@ -251,9 +246,7 @@ pub mod events {
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
         };
 
         unsafe extern "C" {
@@ -266,7 +259,7 @@ pub mod events {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 97;
+        const SCRATCH_BYTE_COUNT: usize = 41;
         const SCRATCH_ALIGNMENT: usize = 8;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![EventSiteMetadata { node_text_id: 88, kind: EventKind::Trace, label: None, message: None, format: Some("accepted x={}".to_string()), verbosity: 0, operand_layouts: vec![TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }] }, EventSiteMetadata { node_text_id: 94, kind: EventKind::Cover, label: Some("accepted".to_string()), message: None, format: None, verbosity: 0, operand_layouts: vec![] }, EventSiteMetadata { node_text_id: 92, kind: EventKind::Assert, label: Some("bad_condition".to_string()), message: Some("Assertion failure via assert! @ src/events.x:6:12-6:33".to_string()), format: None, verbosity: 0, operand_layouts: vec![] }, EventSiteMetadata { node_text_id: 87, kind: EventKind::Trace, label: None, message: None, format: Some("x={} y={:x}".to_string()), verbosity: 0, operand_layouts: vec![TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }, TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }] }, EventSiteMetadata { node_text_id: 93, kind: EventKind::Cover, label: Some("covered".to_string()), message: None, format: None, verbosity: 0, operand_layouts: vec![] }] });
@@ -278,9 +271,6 @@ pub mod events {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
-                xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
-                xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
             ]);
         }
@@ -419,9 +409,7 @@ pub mod foo {
                 ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
                 xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
                 xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-                xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-                xlsynth_pir_runtime_wide_unary_op,
+                xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
             };
 
             unsafe extern "C" {
@@ -434,8 +422,8 @@ pub mod foo {
                 ) -> i32;
             }
 
-            const SCRATCH_BYTE_COUNT: usize = 33;
-            const SCRATCH_ALIGNMENT: usize = 8;
+            const SCRATCH_BYTE_COUNT: usize = 1;
+            const SCRATCH_ALIGNMENT: usize = 1;
             static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
                 LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -446,9 +434,6 @@ pub mod foo {
                     xlsynth_pir_record_cover_predicate as *const () as usize,
                     xlsynth_pir_record_trace as *const () as usize,
                     xlsynth_pir_runtime_wide_binop as *const () as usize,
-                    xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
-                    xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
-                    xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                     xlsynth_pir_runtime_wide_mulp as *const () as usize,
                 ]);
             }
@@ -612,9 +597,7 @@ pub mod frobber {
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
         };
 
         unsafe extern "C" {
@@ -627,8 +610,8 @@ pub mod frobber {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 41;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 2;
+        const SCRATCH_ALIGNMENT: usize = 1;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -639,9 +622,6 @@ pub mod frobber {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
-                xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
-                xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
             ]);
         }
@@ -900,9 +880,7 @@ pub mod gizmo_types {
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
         };
 
         unsafe extern "C" {
@@ -915,8 +893,8 @@ pub mod gizmo_types {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 53;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 10;
+        const SCRATCH_ALIGNMENT: usize = 1;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -927,9 +905,6 @@ pub mod gizmo_types {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
-                xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
-                xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
             ]);
         }
@@ -1067,9 +1042,7 @@ pub mod invokes_and_loop {
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
         };
 
         unsafe extern "C" {
@@ -1082,8 +1055,8 @@ pub mod invokes_and_loop {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 41;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 1;
+        const SCRATCH_ALIGNMENT: usize = 1;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -1094,9 +1067,6 @@ pub mod invokes_and_loop {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
-                xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
-                xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
             ]);
         }
@@ -1439,9 +1409,7 @@ pub mod parametric_forms {
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
         };
 
         unsafe extern "C" {
@@ -1454,7 +1422,7 @@ pub mod parametric_forms {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 208;
+        const SCRATCH_BYTE_COUNT: usize = 112;
         const SCRATCH_ALIGNMENT: usize = 8;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
@@ -1466,9 +1434,6 @@ pub mod parametric_forms {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
-                xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
-                xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
             ]);
         }
@@ -1629,9 +1594,7 @@ pub mod parametric_imports {
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
         };
 
         unsafe extern "C" {
@@ -1644,8 +1607,8 @@ pub mod parametric_imports {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 76;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 24;
+        const SCRATCH_ALIGNMENT: usize = 4;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -1656,9 +1619,6 @@ pub mod parametric_imports {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
-                xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
-                xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
             ]);
         }
@@ -1861,9 +1821,7 @@ pub mod tuple_shapes {
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
         };
 
         unsafe extern "C" {
@@ -1876,8 +1834,8 @@ pub mod tuple_shapes {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 52;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 8;
+        const SCRATCH_ALIGNMENT: usize = 2;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -1888,9 +1846,6 @@ pub mod tuple_shapes {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
-                xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
-                xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
             ]);
         }

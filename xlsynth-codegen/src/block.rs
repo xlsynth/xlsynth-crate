@@ -1,21 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+//! Emits block interfaces, state and combinational logic in flat or pipeline
+//! order.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use xlsynth::vast_helpers::{RegisterDefinition, RegisterScope, Reset};
+use xlsynth_pir::block_inline::{
+    HierarchySchedule, extract_modeled_block_hierarchy, inline_all_blocks_with_scheduling,
+};
+use xlsynth_pir::block_invoke_inline::{
+    inline_block_calls_with_unrolling, inline_block_invokes_in_blocks,
+};
+use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{
-    Binop, Block, BlockPort, InstantiationKind, MemberType, NodePayload, NodeRef,
+    Binop, Block, BlockPort, InstantiationKind, MemberType, NodeGraph, NodePayload, NodeRef,
     OpaqueExternPortKind, Package, PackageMember, Register, Type, Unop,
 };
-use xlsynth_pir::ir_utils::{get_topological, operands};
+use xlsynth_pir::ir_utils::{direct_function_references, get_topological, operands};
+use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 use xlsynth_pir::ir_verify::verify_package;
+use xlsynth_pir::source_map::SourceIndex;
 use xlsynth_pir::{IrFormatPreference, IrValue};
+use xlsynth_pir_opt::analysis::known_bits::analyze_scalar_cones;
 use xlsynth_vast::{
     Expr, IndexableExpr, LiteralFormat, LogicRef, VastDataType, VastFile, VastFileType, VastModule,
 };
 
 use crate::stages::{ChildTimings, Stage, reconstruct_stages};
-use crate::{BlockCodegenError, BlockCodegenOptions, BlockCodegenOutput, Layout};
+use crate::{BlockCodegenError, BlockCodegenOptions, BlockCodegenOutput, Layout, SignalSource};
 
 /// Holds a packed SystemVerilog value and its expression-inlining information.
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +87,17 @@ impl Value {
         }
     }
 
+    /// Returns the indexable signal with this IR array's packed dimensions.
+    pub(crate) fn packed_array(&self) -> Result<IndexableExpr, BlockCodegenError> {
+        self.indexable
+            .filter(|_| self.array_rank != 0)
+            .ok_or_else(|| {
+                BlockCodegenError::InvalidBlock(
+                    "expected a materialized packed-array signal".to_owned(),
+                )
+            })
+    }
+
     /// Records a known packed width for scalar-index and slice legalization.
     pub(crate) fn with_width(mut self, bit_width: usize) -> Self {
         self.bit_width = Some(bit_width);
@@ -96,6 +120,12 @@ impl Value {
     }
 }
 
+/// Extra emitter bookkeeping used only when a source map was requested.
+pub(crate) struct SourceEmission {
+    pub(crate) emitted: Vec<bool>,
+    pub(crate) auxiliary: Vec<(NodeRef, LogicRef)>,
+}
+
 /// Builds one module while preserving the source block's interfaces and state.
 pub(crate) struct BlockEmitter<'a, 'file> {
     pub(crate) package: &'a Package,
@@ -105,10 +135,12 @@ pub(crate) struct BlockEmitter<'a, 'file> {
     pub(crate) file: &'file mut VastFile,
     pub(crate) module: VastModule,
     pub(crate) values: Vec<Option<Value>>,
+    pub(crate) sources: Option<SourceEmission>,
     pub(crate) ports: BTreeMap<String, LogicRef>,
     pub(crate) inout_nets: BTreeMap<&'a str, Value>,
     pub(crate) register_refs: BTreeMap<String, LogicRef>,
     pub(crate) users: Vec<Vec<NodeRef>>,
+    pub(crate) constant_update_indices: HashMap<NodeRef, usize>,
     pub(crate) names: BTreeSet<String>,
     pub(crate) genvar_names: BTreeMap<usize, String>,
     pub(crate) priority_helpers: BTreeMap<crate::priority::PriorityHelper, String>,
@@ -124,7 +156,9 @@ pub(crate) fn emit_package(
     package: &Package,
     options: &BlockCodegenOptions,
     mut top_register_names: Option<&mut BTreeMap<String, String>>,
+    source_map: Option<&mut crate::SourceMap>,
 ) -> Result<BlockCodegenOutput, BlockCodegenError> {
+    let mut source_map = source_map.map(|map| (SourceIndex::new(&map.sources), &mut map.signals));
     let top = select_top(package, options.top.as_deref())?;
     let ordered = blocks_in_dependency_order(package, top)?;
     let blocks: BTreeMap<_, _> = ordered.iter().map(|&b| (b.name.as_str(), b)).collect();
@@ -153,22 +187,8 @@ pub(crate) fn emit_package(
         if emitted.contains(block.name.as_str()) {
             validate_single_register_writes(block)?;
         }
-        if block.clock_port_name().is_none() {
-            for instance in &block.instantiations {
-                if let Some(child_name) = instance.referenced_block()
-                    && let Some(clock_name) = blocks[child_name].clock_port_name()
-                {
-                    return Err(BlockCodegenError::InvalidBlock(format!(
-                        "instance `{}` of block `{}` requires clock port \
-                         `{clock_name}`, but parent block `{}` has no clock",
-                        instance.name, instance.block, block.name
-                    )));
-                }
-            }
-        }
     }
-    let source_top = package.get_block(top).expect("selected top block");
-    crate::hierarchy::verify_hierarchy(source_top, package, options.array_index_bounds_checking)?;
+    crate::hierarchy::verify_hierarchy(package, blocks[top])?;
     validate_module_names(&ordered, &emitted, top, top_module_name)?;
 
     let mut file = VastFile::new(VastFileType::SystemVerilog);
@@ -191,9 +211,20 @@ pub(crate) fn emit_package(
             &block.name
         };
         validate_external_identifier(module_name, "module")?;
-        let module = file.add_module(module_name);
+        let module = file.add_module(module_name)?;
         let mut emitter = BlockEmitter::new(package, &blocks, options, block, &mut file, module);
+        if source_map.is_some() {
+            emitter.sources = Some(SourceEmission {
+                emitted: vec![false; block.nodes.len()],
+                auxiliary: Vec::new(),
+            });
+        }
         emitter.emit(stages.as_deref())?;
+        if let Some((index, signals)) = &mut source_map
+            && let Some(sources) = &emitter.sources
+        {
+            emitter.record_sources(module_name, index, signals, sources);
+        }
         if block.name == top
             && let Some(names) = top_register_names.take()
         {
@@ -348,18 +379,136 @@ pub(crate) fn unsupported_invoke(block: &Block, callee: &str) -> BlockCodegenErr
     ))
 }
 
-/// Inlines function calls in the selected top, child blocks, and behavioral
-/// models.
+/// Default number of additional IR nodes allowed when preparing a hierarchy
+/// with maps or loops.
+pub const DEFAULT_MAX_RTL_EXPANSION_NODES: usize = 1 << 24;
+
+/// Checks whether a selected block or a helper it calls contains a loop or map.
+fn hierarchy_needs_unrolling<'a>(
+    package: &Package,
+    blocks: impl IntoIterator<Item = &'a Block>,
+) -> Result<bool, BlockCodegenError> {
+    let needs_unrolling = |graph: &NodeGraph| {
+        graph.nodes.iter().any(|node| {
+            matches!(
+                node.payload,
+                NodePayload::CountedFor { .. } | NodePayload::Map { .. }
+            )
+        })
+    };
+    let mut roots = Vec::new();
+    for block in blocks {
+        if needs_unrolling(block) {
+            return Ok(true);
+        }
+        roots.extend(direct_function_references(block));
+    }
+    if roots.is_empty() {
+        return Ok(false);
+    }
+    let helpers = reachable_functions_in_dependency_order(package, &roots)
+        .map_err(BlockCodegenError::InvalidBlock)?;
+    Ok(helpers
+        .into_iter()
+        .any(|function| needs_unrolling(function)))
+}
+
+/// Inlines invokes throughout the selected hierarchy and unrolls maps and
+/// counted loops in emitted modules, sharing one node budget.
 pub fn inline_invokes_for_codegen(
     package: Package,
     explicit_top: Option<&str>,
 ) -> Result<Package, BlockCodegenError> {
+    inline_invokes_for_codegen_with_limit(package, explicit_top, DEFAULT_MAX_RTL_EXPANSION_NODES)
+}
+
+/// Prepares hierarchical RTL with a caller-supplied limit on additional IR
+/// nodes.
+pub fn inline_invokes_for_codegen_with_limit(
+    package: Package,
+    explicit_top: Option<&str>,
+    max_added_nodes: usize,
+) -> Result<Package, BlockCodegenError> {
+    prepare_calls_for_codegen(package, explicit_top, false, max_added_nodes)
+}
+
+/// Prepares a single flat RTL block, using behavioral models for external
+/// blocks.
+pub fn flatten_block_for_codegen(
+    package: &Package,
+    top: &str,
+) -> Result<Package, BlockCodegenError> {
+    flatten_block_for_codegen_with_limit(package, top, DEFAULT_MAX_RTL_EXPANSION_NODES)
+}
+
+/// Prepares flat RTL with a caller-supplied limit that accounts for every
+/// expanded instance.
+pub fn flatten_block_for_codegen_with_limit(
+    package: &Package,
+    top: &str,
+    max_added_nodes: usize,
+) -> Result<Package, BlockCodegenError> {
+    let hierarchy =
+        extract_modeled_block_hierarchy(package, top).map_err(BlockCodegenError::InvalidBlock)?;
+    let mut expanded = prepare_calls_for_codegen(hierarchy, Some(top), true, max_added_nodes)?;
+    // Resolve helper return fields before connecting ports between instances.
+    inline_all_blocks_with_scheduling(&mut expanded, HierarchySchedule::TupleFields)
+        .map_err(BlockCodegenError::InvalidBlock)?;
+    Ok(expanded)
+}
+
+/// Charges each expanded definition for the copies it contributes to the RTL.
+fn prepare_calls_for_codegen(
+    package: Package,
+    explicit_top: Option<&str>,
+    flatten_instances: bool,
+    max_added_nodes: usize,
+) -> Result<Package, BlockCodegenError> {
     let top = select_top(&package, explicit_top)?;
-    let names = blocks_in_dependency_order(&package, top)?
+    let blocks = blocks_in_dependency_order(&package, top)?;
+    let copies = if flatten_instances {
+        let mut copies = BTreeMap::from([(top, 1usize)]);
+        // Visit parents first so each child inherits the full multiplicity of
+        // every enclosing instance. Saturation still exceeds the node budget.
+        for block in blocks.iter().rev() {
+            let parent_copies = copies[block.name.as_str()];
+            for child in block
+                .instantiations
+                .iter()
+                .filter_map(|i| i.referenced_block())
+            {
+                let count = copies.entry(child).or_default();
+                *count = count.saturating_add(parent_copies);
+            }
+        }
+        copies
+    } else {
+        collect_emitted_blocks(&blocks, top)
+            .into_iter()
+            .map(|name| (name, 1))
+            .collect()
+    };
+    if !hierarchy_needs_unrolling(
+        &package,
+        blocks
+            .iter()
+            .copied()
+            .filter(|b| copies.contains_key(b.name.as_str())),
+    )? {
+        let names = blocks.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        return inline_block_invokes_in_blocks(package, &names)
+            .map_err(BlockCodegenError::InvalidBlock);
+    }
+    let block_copies = blocks
         .into_iter()
-        .map(|block| block.name.clone())
+        .map(|b| {
+            (
+                b.name.clone(),
+                copies.get(b.name.as_str()).copied().unwrap_or(0),
+            )
+        })
         .collect::<Vec<_>>();
-    xlsynth_pir::block_invoke_inline::inline_block_invokes_in_blocks(package, &names)
+    inline_block_calls_with_unrolling(package, &block_copies, max_added_nodes)
         .map_err(BlockCodegenError::InvalidBlock)
 }
 
@@ -479,7 +628,11 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         module: VastModule,
     ) -> Self {
         let mut users = vec![Vec::new(); block.nodes.len()];
+        let mut update_indices = Vec::new();
         for (index, node) in block.nodes.iter().enumerate() {
+            if let NodePayload::ArrayUpdate { indices, .. } = &node.payload {
+                update_indices.extend_from_slice(indices);
+            }
             for operand in operands(&node.payload) {
                 users[operand.index].push(NodeRef { index });
             }
@@ -492,10 +645,12 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             file,
             module,
             values: vec![None; block.nodes.len()],
+            sources: None,
             ports: BTreeMap::new(),
             inout_nets: BTreeMap::new(),
             register_refs: BTreeMap::new(),
             users,
+            constant_update_indices: constant_update_indices(block, &update_indices),
             names: BTreeSet::new(),
             genvar_names: BTreeMap::new(),
             priority_helpers: BTreeMap::new(),
@@ -520,6 +675,59 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         self.emit_outputs()?;
         self.emit_instantiations()?;
         Ok(())
+    }
+
+    /// Record a declaration or side effect when it is actually emitted. Inline
+    /// operands count only once some emitted RTL consumes them.
+    pub(crate) fn mark_emitted(&mut self, node: NodeRef) {
+        let Some(sources) = &mut self.sources else {
+            return;
+        };
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if std::mem::replace(&mut sources.emitted[node.index], true) {
+                continue;
+            }
+            pending.extend(operands(&self.block.get_node(node).payload));
+        }
+    }
+
+    /// Record the SV names chosen for this module and their BX sources.
+    fn record_sources(
+        &self,
+        module: &str,
+        index: &SourceIndex<'_>,
+        signals: &mut Vec<SignalSource>,
+        sources: &SourceEmission,
+    ) {
+        let record = |node: &xlsynth_pir::ir::Node, expression| SignalSource {
+            module: module.to_owned(),
+            node_id: node.text_id,
+            expression,
+            positions: node.pos.clone().unwrap_or_default(),
+            source_ids: index.resolve(&self.package.file_table, node),
+        };
+        for (i, node) in self.block.nodes.iter().enumerate() {
+            let expression = match &node.payload {
+                NodePayload::Nil => continue,
+                NodePayload::OutputPort { name, .. } => {
+                    self.ports.get(name).map(|r| self.file.logic_ref_name(*r))
+                }
+                NodePayload::RegisterWrite { register, .. } => self
+                    .register_refs
+                    .get(register)
+                    .map(|r| self.file.logic_ref_name(*r)),
+                _ if sources.emitted[i] => self.values[i]
+                    .as_ref()
+                    .map(|v| self.file.emit_expression(&v.expr)),
+                _ => None,
+            };
+            signals.push(record(node, expression));
+        }
+        for &(node_ref, signal) in &sources.auxiliary {
+            let node = self.block.get_node(node_ref);
+            signals.push(record(node, Some(self.file.logic_ref_name(signal))));
+        }
     }
 
     /// Rejects conflicting fixed identifiers and protects them from generated
@@ -567,6 +775,43 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             }
         }
         self.names.extend(fixed_names.into_keys());
+        for instance in &self.block.instantiations {
+            match &instance.kind {
+                InstantiationKind::BehavioralExternBlock { input_casts, .. }
+                | InstantiationKind::OpaqueExternBlock { input_casts, .. } => {
+                    for root in input_casts.values().filter_map(|ty| named_type_root(ty)) {
+                        self.names.insert(root.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.options.emit_sv_types {
+            let blocks = std::iter::once(self.block).chain(
+                self.block
+                    .instantiations
+                    .iter()
+                    .filter(|instance| instance.kind == InstantiationKind::Block)
+                    .map(|instance| self.blocks[instance.block.as_str()]),
+            );
+            for block in blocks {
+                for port in block
+                    .input_ports()
+                    .chain(block.output_ports())
+                    .chain(block.inout_ports())
+                {
+                    let sv_type = match &block.get_node(port).payload {
+                        NodePayload::InputPort { sv_type, .. }
+                        | NodePayload::OutputPort { sv_type, .. }
+                        | NodePayload::ExtInoutPort { sv_type, .. } => sv_type.as_deref(),
+                        _ => unreachable!("verified block data port"),
+                    };
+                    if let Some(root) = sv_type.and_then(named_type_root) {
+                        self.names.insert(root.to_owned());
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -608,6 +853,12 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 }
             };
             self.ports.insert(name.to_owned(), signal);
+            match port {
+                BlockPort::Input(node) | BlockPort::Output(node) | BlockPort::Inout(node) => {
+                    self.mark_emitted(*node)
+                }
+                BlockPort::Clock(_) => { /* The clock has no IR value node. */ }
+            }
         }
 
         self.emit_inout_nets()?;
@@ -626,6 +877,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 }
                 NodePayload::ExtInoutRead { net } => {
                     self.values[index] = Some(self.inout_nets[net.as_str()]);
+                    self.mark_emitted(NodeRef { index });
                 }
                 _ => {
                     // Other values are computed in topological order.
@@ -645,25 +897,50 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         if self.options.emit_sv_types
             && let Some(sv_type) = sv_type
         {
-            Ok(self.external_data_type(sv_type))
+            self.external_data_type(sv_type)
         } else {
             self.value_type(ty)
         }
     }
 
-    /// References a SystemVerilog typedef provided by the caller's RTL.
-    fn external_data_type(&mut self, sv_type: &str) -> VastDataType {
-        if let Some((package, ty)) = sv_type.rsplit_once("::") {
-            self.file.make_extern_package_type(package, ty)
-        } else {
-            self.file.make_extern_type(sv_type)
+    /// Represents an SV type named or declared by a port annotation.
+    fn external_data_type(&mut self, name: &str) -> Result<VastDataType, BlockCodegenError> {
+        let text = skip_sv_type_trivia(name);
+        if is_inline_type(text) {
+            return Ok(self.file.make_inline_type(text));
         }
+        let parts = named_type_parts(text).ok_or_else(|| {
+            BlockCodegenError::InvalidBlock(format!("invalid SystemVerilog type `{name}`"))
+        })?;
+        let (ty, scope) = parts.split_last().expect("named type has an identifier");
+        if scope.is_empty() {
+            Ok(self.file.make_extern_type(ty)?)
+        } else {
+            Ok(self.file.make_extern_package_type(&scope.join("::"), ty)?)
+        }
+    }
+
+    /// Casts to a named destination type when SV requires an explicit
+    /// conversion.
+    fn cast_port_value(
+        &mut self,
+        value: Expr,
+        sv_type: Option<&str>,
+    ) -> Result<Expr, BlockCodegenError> {
+        let Some(name) = sv_type.filter(|_| self.options.emit_sv_types) else {
+            return Ok(value);
+        };
+        if named_type_root(name).is_none() {
+            return Ok(value);
+        }
+        let ty = self.external_data_type(name)?;
+        Ok(self.file.make_type_cast(&ty, &value)?)
     }
 
     /// Emits existing register state and ordinary dependency-ordered logic.
     fn emit_flat(&mut self) -> Result<(), BlockCodegenError> {
         let start = self.file.module_member_count(self.module);
-        self.emit_input_array_views()?;
+        self.bind_input_ports()?;
         for register in &self.block.registers {
             self.declare_register(register)?;
         }
@@ -682,6 +959,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                     if let Some(signal) = self.register_refs.get(register).copied() {
                         self.values[node_ref.index] =
                             Some(Value::signal(signal).with_type(self.block.get_node_ty(node_ref)));
+                        self.mark_emitted(node_ref);
                     }
                 }
                 NodePayload::RegisterWrite { .. } => writes.push(node_ref),
@@ -724,12 +1002,13 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 if let Some(signal) = self.register_refs.get(register).copied() {
                     self.values[node_ref.index] =
                         Some(Value::signal(signal).with_type(self.block.get_node_ty(node_ref)));
+                    self.mark_emitted(node_ref);
                 }
             }
         }
         let start = self.file.module_member_count(self.module);
         if stage_index == 0 {
-            self.emit_input_array_views()?;
+            self.bind_input_ports()?;
         }
         for &node_ref in &stage.combinational_nodes {
             self.emit_node(node_ref)?;
@@ -794,6 +1073,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             let Some(&signal) = self.register_refs.get(register) else {
                 continue;
             };
+            self.mark_emitted(node_ref);
             let definition = self
                 .block
                 .registers
@@ -969,9 +1249,21 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 continue;
             };
             let value = self.required_value(node_ref)?;
-            let assignment = self
-                .file
-                .make_continuous_assignment(&signal.to_expr(), &value.expr);
+            let NodePayload::OutputPort { sv_type, .. } = &self.block.get_node(port).payload else {
+                unreachable!("verified block output")
+            };
+            let expr = self.cast_port_value(value.expr, sv_type.as_deref())?;
+            let target = signal.to_expr();
+            let target = if self.options.emit_sv_types
+                && sv_type.as_deref().is_some_and(is_inline_enum_type)
+            {
+                // An anonymous enum has no name available for a cast; a packed
+                // concatenation assignment writes its bits without conversion.
+                self.file.make_concat(&[&target])
+            } else {
+                target
+            };
+            let assignment = self.file.make_continuous_assignment(&target, &expr);
             self.file
                 .add_member_continuous_assignment(self.module, assignment);
         }
@@ -993,10 +1285,31 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         let empty_bindings = BTreeMap::new();
         for instance in &self.block.instantiations {
             validate_external_identifier(&instance.name, "instance")?;
-            let mut connections = self
+            let mut instance_connections = self
                 .instance_connections
                 .remove(&instance.name)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if self.options.emit_sv_types && instance.kind == InstantiationKind::Block {
+                let child = self.blocks[instance.block.as_str()];
+                for input in child.input_ports() {
+                    let NodePayload::InputPort { name, sv_type } = &child.get_node(input).payload
+                    else {
+                        unreachable!("verified child input")
+                    };
+                    if let Some(sv_type) = sv_type.as_deref() {
+                        if is_inline_enum_type(sv_type) {
+                            return Err(BlockCodegenError::InvalidBlock(format!(
+                                "input `{name}` of instance `{}` uses an anonymous SystemVerilog enum; use a named typedef so the parent can cast its connection",
+                                instance.name
+                            )));
+                        }
+                        if let Some(value) = instance_connections.get_mut(name) {
+                            value.expr = self.cast_port_value(value.expr, Some(sv_type))?;
+                        }
+                    }
+                }
+            }
+            let mut connections = instance_connections
                 .into_iter()
                 .map(|(port, value)| (port, value.expr))
                 .collect::<Vec<_>>();
@@ -1069,7 +1382,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                     for component in sv_type.split("::") {
                         validate_external_identifier(component, "input cast type")?;
                     }
-                    let data_type = self.external_data_type(sv_type);
+                    let data_type = self.external_data_type(sv_type)?;
                     *expr = self.file.make_type_cast(&data_type, expr)?;
                 }
             }
@@ -1169,17 +1482,36 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         }
     }
 
-    /// Gives custom-typed array input ports shaped views without changing
-    /// their explicitly requested SystemVerilog types.
-    fn emit_input_array_views(&mut self) -> Result<(), BlockCodegenError> {
+    /// Converts annotated inputs and electrical reads to their XLS types before
+    /// use.
+    fn bind_input_ports(&mut self) -> Result<(), BlockCodegenError> {
+        let typed_inout_ports: HashSet<_> = self
+            .block
+            .inout_ports()
+            .filter_map(|port| match &self.block.get_node(port).payload {
+                NodePayload::ExtInoutPort {
+                    name,
+                    sv_type: Some(_),
+                    ..
+                } if self.options.emit_sv_types => self.ports.get(name).map(LogicRef::to_expr),
+                _ => None,
+            })
+            .collect();
         for (index, node) in self.block.nodes.iter().enumerate() {
-            if matches!(
-                node.payload,
-                NodePayload::InputPort { .. } | NodePayload::ExtInoutRead { .. }
-            ) && matches!(node.ty, Type::Array(_))
-                && let Some(value) = self.values[index]
-                && value.array_rank == 0
-            {
+            let Some(value) = self.values[index] else {
+                continue;
+            };
+            let normalize = match &node.payload {
+                NodePayload::InputPort { sv_type, .. } => {
+                    self.options.emit_sv_types && sv_type.is_some()
+                }
+                NodePayload::ExtInoutRead { .. } => {
+                    typed_inout_ports.contains(&value.expr)
+                        || matches!(node.ty, Type::Array(_)) && value.array_rank == 0
+                }
+                _ => false,
+            };
+            if normalize {
                 let view = self.assign_node(NodeRef { index }, value.expr)?;
                 self.values[index] = Some(view);
             }
@@ -1285,7 +1617,9 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         let name = self.node_name(node_ref);
         let unique = self.unique_name(&name);
         let ty = self.value_type(self.block.get_node_ty(node_ref))?;
-        Ok(self.file.add_logic(self.module, &unique, &ty)?)
+        let signal = self.file.add_logic(self.module, &unique, &ty)?;
+        self.mark_emitted(node_ref);
+        Ok(signal)
     }
 
     /// Builds the requested node name in the current source-layout scope.
@@ -1357,6 +1691,13 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 .any(|user| self.operand_must_be_named_reference(*user, node_ref))
     }
 
+    /// A fixed update path needs no genvar comparisons or sized index wires.
+    pub(crate) fn update_indices_are_constant(&self, indices: &[NodeRef]) -> bool {
+        indices
+            .iter()
+            .all(|i| self.constant_update_indices.contains_key(i))
+    }
+
     /// Identifies operand roles whose lowering requires a declared signal.
     fn operand_must_be_named_reference(&self, user: NodeRef, operand: NodeRef) -> bool {
         match &self.block.get_node(user).payload {
@@ -1391,11 +1732,47 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             } => *width > 1 && (*array == operand || *start == operand),
             NodePayload::ArrayUpdate { indices, .. } => {
                 // Genvar comparisons must not widen an inline index expression.
-                indices.contains(&operand)
+                indices.contains(&operand) && !self.update_indices_are_constant(indices)
             }
             _ => false,
         }
     }
+}
+
+/// Analyze all computed indices together, without propagating facts through
+/// the (potentially quadratic in total size) chain of updated arrays.
+fn constant_update_indices(block: &Block, indices: &[NodeRef]) -> HashMap<NodeRef, usize> {
+    let mut constants = HashMap::new();
+    let mut computed = Vec::new();
+    for &index in indices {
+        let node = block.get_node(index);
+        match &node.payload {
+            _ if node.ty == Type::Bits(0) => {
+                constants.insert(index, 0);
+            }
+            NodePayload::Literal(IrValue::Bits(bits)) => {
+                // An unrepresentable unsigned index is beyond every array.
+                constants.insert(index, ir_bits_to_usize(bits).unwrap_or(usize::MAX));
+            }
+            NodePayload::InputPort { .. }
+            | NodePayload::RegisterRead { .. }
+            | NodePayload::InstantiationOutput { .. }
+            | NodePayload::ExtInoutRead { .. } => {
+                // Nonempty external values are dynamic.
+            }
+            _ => computed.push(index),
+        }
+    }
+    if !computed.is_empty()
+        && let Ok(facts) = analyze_scalar_cones(block, &computed)
+    {
+        for index in computed {
+            if let Some(bits) = facts.bits(index).filter(|bits| bits.is_fully_known()) {
+                constants.insert(index, ir_bits_to_usize(bits.value()).unwrap_or(usize::MAX));
+            }
+        }
+    }
+    constants
 }
 
 /// Substitutes named FFI expressions while unescaping doubled literal braces.
@@ -1472,6 +1849,86 @@ fn substitute_external_template(
     Ok(output)
 }
 
+/// Returns the first identifier of a simple or scope-qualified SV type name.
+fn named_type_root(name: &str) -> Option<&str> {
+    if is_inline_type(skip_sv_type_trivia(name)) {
+        return None;
+    }
+    named_type_parts(name)?.first().copied()
+}
+
+/// Only explicit built-in type syntax can bypass named type validation.
+fn is_inline_type(text: &str) -> bool {
+    let (head, rest) = split_type_token(text);
+    let rest = skip_sv_type_trivia(rest);
+    match head {
+        "enum" | "struct" | "union" => rest.contains('{') && rest.contains('}'),
+        "logic" | "reg" | "bit" | "byte" | "shortint" | "int" | "longint" | "integer" | "time"
+        | "real" | "shortreal" | "realtime" | "string" | "chandle" | "event" => {
+            let rest = match split_type_token(rest) {
+                ("signed" | "unsigned", tail) => skip_sv_type_trivia(tail),
+                _ => rest,
+            };
+            rest.is_empty() || rest.starts_with('[')
+        }
+        _ => false,
+    }
+}
+
+fn split_type_token(text: &str) -> (&str, &str) {
+    let end = text
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+        .unwrap_or(text.len());
+    text.split_at(end)
+}
+
+/// Parses a scope-qualified SV type reference, allowing trivia between tokens.
+fn named_type_parts(mut text: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    loop {
+        let (identifier, rest) = split_type_token(skip_sv_type_trivia(text));
+        if identifier.is_empty() {
+            return None;
+        }
+        parts.push(identifier);
+        text = skip_sv_type_trivia(rest);
+        if text.is_empty() {
+            return Some(parts);
+        }
+        text = text.strip_prefix("::")?;
+    }
+}
+
+/// Recognizes an anonymous enum declaration at a port annotation boundary.
+fn is_inline_enum_type(name: &str) -> bool {
+    skip_sv_type_trivia(name)
+        .strip_prefix("enum")
+        .is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+        })
+}
+
+/// Skips whitespace and comments before the first token of an SV type.
+fn skip_sv_type_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if let Some(rest) = text.strip_prefix("/*") {
+            if let Some((_, remaining)) = rest.split_once("*/") {
+                text = remaining;
+                continue;
+            }
+        } else if let Some(rest) = text.strip_prefix("//") {
+            if let Some((_, remaining)) = rest.split_once('\n') {
+                text = remaining;
+                continue;
+            }
+        }
+        return text;
+    }
+}
+
 /// Rejects public interface names that SystemVerilog cannot represent safely.
 pub(crate) fn validate_external_identifier(
     name: &str,
@@ -1523,5 +1980,71 @@ fn strip_pipeline_prefix(name: &str) -> &str {
         &rest[digit_count + 1..]
     } else {
         name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xlsynth_pir::ir_parser::Parser;
+
+    #[test]
+    fn only_loops_reachable_from_the_selected_block_need_unrolling() {
+        let source = r#"package reachable_loops
+
+fn increment(x: bits[8] id=1) -> bits[8] {
+  one: bits[8] = literal(value=1, id=2)
+  ret result: bits[8] = add(x, one, id=3)
+}
+fn body(i: bits[2] id=4, carry: bits[8] id=5) -> bits[8] {
+  ret next: bits[8] = invoke(carry, to_apply=increment, id=6)
+}
+fn fold(seed: bits[8] id=7) -> bits[8] {
+  ret result: bits[8] = counted_for(seed, trip_count=3, stride=1, body=body, id=8)
+}
+fn delegate(seed: bits[8] id=9) -> bits[8] {
+  ret result: bits[8] = invoke(seed, to_apply=fold, id=10)
+}
+block plain() {
+  seed: bits[8] = literal(value=0, id=11)
+  result: bits[8] = invoke(seed, to_apply=increment, id=12)
+}
+block loop_caller() {
+  seed: bits[8] = literal(value=0, id=13)
+  result: bits[8] = invoke(seed, to_apply=delegate, id=14)
+}
+block with_external_model() {
+  instantiation external(block=loop_caller, kind=behavioral_extern_block)
+  seed: bits[8] = literal(value=0, id=15)
+  result: bits[8] = invoke(seed, to_apply=fold, id=16)
+}
+"#;
+        let package = Parser::new(source).parse_and_verify_package().unwrap();
+        for (top, expected) in [("plain", false), ("loop_caller", true)] {
+            let blocks = blocks_in_dependency_order(&package, top).unwrap();
+            assert_eq!(
+                hierarchy_needs_unrolling(&package, blocks).unwrap(),
+                expected,
+                "{top}"
+            );
+        }
+        let prepared = inline_invokes_for_codegen(package, Some("with_external_model")).unwrap();
+        for (name, has_loop) in [("with_external_model", false), ("loop_caller", true)] {
+            let block = prepared.get_block(name).unwrap();
+            assert!(
+                !block
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.payload, NodePayload::Invoke { .. }))
+            );
+            assert_eq!(
+                block
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.payload, NodePayload::CountedFor { .. })),
+                has_loop,
+                "{name}"
+            );
+        }
     }
 }

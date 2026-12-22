@@ -12,18 +12,21 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use xlsynth_pir::{IrBits, IrValue};
+use xlsynth_pir::{IrBits, IrValue, validity::SignalKind};
 
 use crate::BxWarningKind;
 use crate::ast::{
-    BinaryOp, BindingPattern, Block, BlockSource, BodySpans, CallbackParam, ConstDef, EnumDef,
-    EnumMember, Expr, ExternBlock, ExternFn, ForIterable, ForLoop, Function, InvariantDecl,
-    InvariantLemma, LetBinding, MapExpr, MatchArm, MatchPattern, Module, OutputCycles, Param,
-    ParametricBinding, SourceFile, SourcePosition, SourceSpan, StageAnnotation, Stmt,
-    StructArgument, StructDef, StructParametricKind, StructSplat, Type, TypeAlias,
-    TypeParametricDeclaration, UnaryOp, UnrollFor, UnrollMap, UsePath, WidthSliceType,
+    BinaryOp, BindingPattern, Block, BlockSource, BodyOrigins, BodySpans, CallbackParam, ConstDef,
+    EnumDef, EnumMember, Expr, ExternBlock, ExternFn, FoldCallback, ForIterable, ForLoop,
+    ForSyntax, Function, InvariantDecl, InvariantLemma, LetBinding, MapExpr, MatchArm,
+    MatchPattern, Module, OutputCycles, Param, ParametricBinding, SourceFile, SourcePosition,
+    SourceSpan, StageAnnotation, StatementOrigin, Stmt, StructArgument, StructDef,
+    StructParametricKind, StructSplat, Type, TypeAlias, TypeParametricDeclaration, UnaryOp,
+    UnrollFor, UnrollMap, UnrollSpans, UsePath, ValidityPath, ValidityRule, WidthSliceType,
 };
-use crate::ast::{ConstAssert, ScopeStatement};
+use crate::ast::{
+    ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, MAP_BITS_ELEMENT_NAME, ScopeStatement,
+};
 
 /// Bound recursive syntax, including DSLX use trees generated from a BX AST.
 pub(crate) const MAX_SYNTAX_DEPTH: usize = 64;
@@ -37,15 +40,6 @@ pub(crate) struct Token<'s> {
 }
 
 const SOURCE_START: SourcePosition = SourcePosition { line: 1, column: 1 };
-
-/// Keep the source file for deferred wire diagnostics and assertion locations.
-fn needs_block_source(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Wire { .. } | Stmt::Assert { .. } => true,
-        Stmt::If { body, .. } => body.iter().any(needs_block_source),
-        _ => false,
-    }
-}
 
 /// Advance a diagnostic position across UTF-8 source text.
 fn advance_position(start: SourcePosition, text: &str) -> SourcePosition {
@@ -457,8 +451,21 @@ enum DeclarationAttributes {
     Invariant,
     Ordinary {
         allowed_warnings: BTreeSet<BxWarningKind>,
-        derives_to_bits: bool,
+        derives: BitMethods,
     },
+}
+
+/// Packing and unpacking are independent methods on a struct.
+#[derive(Clone, Copy, Default)]
+struct BitMethods {
+    to_bits: bool,
+    from_bits: bool,
+}
+
+impl BitMethods {
+    fn any(self) -> bool {
+        self.to_bits || self.from_bits
+    }
 }
 
 /// Decode one DSLX byte character and return its value and token length.
@@ -495,15 +502,13 @@ fn scan_byte_escape(bytes: &[u8]) -> Option<(u8, usize)> {
 }
 
 /// Decode the UTF-8 bytes and escape sequences inside a DSLX string literal.
-fn decode_byte_string(text: &str) -> Result<Vec<u8>, &'static str> {
+fn decode_byte_string(text: &str) -> Result<Vec<u8>, String> {
     let mut remaining = &text.as_bytes()[1..text.len() - 1];
     let mut value = Vec::new();
-    // The concrete layout charges eight bits per byte plus the array node.
-    let max_bytes = (crate::check::MAX_TYPE_SIZE - 1) / 8;
     while let [first, tail @ ..] = remaining {
-        remaining = if *first != b'\\' {
-            value.push(*first);
-            tail
+        let mut buffer = [0; 4];
+        let (decoded, next): (&[u8], &[u8]) = if *first != b'\\' {
+            (std::slice::from_ref(first), tail)
         } else if let Some(unicode) = tail.strip_prefix(b"u{") {
             let close = unicode
                 .iter()
@@ -516,16 +521,18 @@ fn decode_byte_string(text: &str) -> Result<Vec<u8>, &'static str> {
                 .and_then(|digits| u32::from_str_radix(digits, 16).ok())
                 .and_then(char::from_u32)
                 .ok_or("invalid Unicode escape in DSLX string")?;
-            value.extend_from_slice(codepoint.encode_utf8(&mut [0; 4]).as_bytes());
-            &unicode[close + 1..]
+            (
+                codepoint.encode_utf8(&mut buffer).as_bytes(),
+                &unicode[close + 1..],
+            )
         } else {
             let (byte, len) = scan_byte_escape(tail).ok_or("invalid escape in DSLX string")?;
-            value.push(byte);
-            &tail[len..]
+            buffer[0] = byte;
+            (&buffer[..1], &tail[len..])
         };
-        if value.len() > max_bytes {
-            return Err("DSLX string exceeds the maximum concrete type size");
-        }
+        crate::check::validate_array_length(value.len().saturating_add(decoded.len()))?;
+        value.extend_from_slice(decoded);
+        remaining = next;
     }
     Ok(value)
 }
@@ -535,11 +542,17 @@ fn decode_byte_string(text: &str) -> Result<Vec<u8>, &'static str> {
 /// distinguish these calls from tuples of comparisons on imported constants,
 /// distinguish an imported `zero!<callback>()` from the intrinsic
 /// `zero!<Type>()`, resolve an imported type name in a block call, parse type
-/// arguments to imported BX structs, or distinguish `map(xs, head::to_bits)`
-/// on a directly imported type from a module function.
+/// arguments to imported BX structs, or distinguish `head::from_bits` and
+/// `head::to_bits` on a directly imported type from module functions.
 /// Syntax diagnostics carry one-based line and column.
 pub fn parse_module(source: &str) -> Result<Module, String> {
-    Parser::new(source, false)?.module_with_imports(None)
+    parse_module_tracking(source, false)
+}
+
+pub(crate) fn parse_module_tracking(source: &str, retain_sources: bool) -> Result<Module, String> {
+    let mut parser = Parser::new(source, false)?;
+    parser.retain_sources = retain_sources;
+    parser.module_with_imports(None)
 }
 
 /// A parsed file and its optional editor-only locations, in its local
@@ -563,9 +576,16 @@ pub(crate) fn parse_with_imports(
     type_structs: &BTreeMap<String, Vec<StructParametricKind>>,
     native_map_import: bool,
 ) -> Result<Module, String> {
-    parse_with_imports_diagnostic(source, templates, type_structs, native_map_import, false)
-        .map(|parsed| parsed.module)
-        .map_err(String::from)
+    parse_with_imports_diagnostic(
+        source,
+        templates,
+        type_structs,
+        native_map_import,
+        false,
+        false,
+    )
+    .map(|parsed| parsed.module)
+    .map_err(String::from)
 }
 
 pub(crate) fn parse_with_imports_diagnostic(
@@ -574,8 +594,10 @@ pub(crate) fn parse_with_imports_diagnostic(
     type_structs: &BTreeMap<String, Vec<StructParametricKind>>,
     native_map_import: bool,
     editor: bool,
+    retain_sources: bool,
 ) -> Result<ParsedModule, SyntaxError> {
     let mut parser = Parser::new(source, false)?;
+    parser.retain_sources = retain_sources;
     parser.editor_spans = editor.then(BTreeMap::new);
     parser.native_map_import = native_map_import;
     for (name, kinds) in type_structs {
@@ -613,12 +635,72 @@ pub(crate) fn parse_value_type(source: &str) -> Result<Type, String> {
     Ok(ty)
 }
 
+/// Read the structural DSLX subset with literal dimensions. Other
+/// expressions and parametric applications require the native checker.
+pub(crate) fn parse_written_concrete_type(source: &str) -> Option<Type> {
+    // DSLX's kApproximateExpressionDepthLimit is exclusive. A leaf annotation
+    // with a typed literal dimension adds five levels, counting the annotation
+    // and both pairs of ParseTerm / ParseTermLhs for a literal such as u32:8.
+    // Let DSLX decide near the limit, including for leaves with simpler syntax.
+    const DSLX_EXPRESSION_DEPTH_LIMIT: usize = 64;
+    const TYPED_DIMENSION_DEPTH: usize = 5;
+
+    let mut parser = Parser::new(source, false).ok()?;
+    let original = std::mem::take(&mut parser.tokens);
+    let mut tuple_depth = 0usize;
+    let mut i = 0;
+    while i < original.len() {
+        let token = original[i];
+        parser.tokens.push(token);
+        i += 1;
+        if token.text == "(" {
+            tuple_depth += 1;
+            if tuple_depth + TYPED_DIMENSION_DEPTH >= DSLX_EXPRESSION_DEPTH_LIMIT {
+                return None;
+            }
+        } else if token.text == ")" {
+            tuple_depth = tuple_depth.checked_sub(1)?;
+        } else if token.text == "[" {
+            // Both a dimension inferred as u32 and an explicitly typed u32
+            // literal have the same value. Keep the number for the type parser.
+            if original.get(i)?.text == "u32" && original.get(i + 1)?.text == ":" {
+                i += 2;
+            }
+            let literal = original.get(i)?.text;
+            if original.get(i + 1)?.text != "]" {
+                return None;
+            }
+            if !matches!(literal, "true" | "false") {
+                let magnitude = normalized_integer(literal)?;
+                let (digits, radix) = radix_digits(&magnitude);
+                u32::from_str_radix(digits, radix).ok()?;
+            } else if original[i - 1].text == ":" {
+                return None;
+            }
+        }
+    }
+    if !parser.tokens.iter().all(|t| {
+        matches!(t.text, "" | "(" | ")" | "," | "[" | "]" | "::")
+            || is_dslx_member_name(t.text)
+            || number_token(t.text)
+    }) {
+        return None;
+    }
+    parser.value_context = ValueContext::DslxItem;
+    let ty = parser.ty().ok()?;
+    parser.peek(0).is_empty().then_some(ty)
+}
+
 /// Cursor over the token stream, whose final element always represents EOF.
 struct Parser<'s> {
     source: &'s str,
     /// Structured companion to an error traveling through legacy String APIs.
     last_error: RefCell<Option<SyntaxError>>,
     editor_spans: Option<BTreeMap<String, BodySpans>>,
+    retain_sources: bool,
+    /// Wires (including in unrolled expressions) and assertions need a source
+    /// snapshot even when the caller did not request IR source positions.
+    needs_block_source: bool,
     diagnostic_source: Option<Arc<str>>,
     /// Last byte offset and line/column recorded for a diagnostic.
     position_cursor: (usize, SourcePosition),
@@ -633,6 +715,8 @@ struct Parser<'s> {
     /// A design block body or clocked test can call declarations later in
     /// the module. Other declaration scopes use source order.
     forward_callables: bool,
+    /// Shared by all lexical scopes within one design block.
+    instance_names: Option<HashSet<String>>,
     /// A function body and its nested scopes accept compile-time declarations.
     in_function_body: bool,
     /// Pure operands such as counted-loop iterables and map inputs permit
@@ -660,7 +744,7 @@ struct Parser<'s> {
     callable_templates: BTreeMap<String, TemplateBinding>,
     /// Local and imported structs that accept at least one type argument.
     type_structs: BTreeMap<String, StructArgumentGrammar>,
-    /// Names that can supply a type argument or a `Head::to_bits` callback.
+    /// Names that can supply a type argument or a derived bit conversion.
     qualified_heads: BTreeMap<String, QualifiedHead>,
     /// Module aliases and use bindings that can start a named literal
     /// annotation.
@@ -825,6 +909,7 @@ struct ParsedAngleArguments {
 /// Contents of braces before determining whether they form a guard or a value.
 struct Body {
     statements: Vec<Stmt>,
+    origins: Vec<StatementOrigin>,
     statement_spans: Vec<SourceSpan>,
     /// Narrow let diagnostics to their initializer while preserving the full
     /// statement ranges consumed by deferred-wire and timing diagnostics.
@@ -839,8 +924,8 @@ struct LetHead {
     names: BTreeSet<String>,
 }
 
-/// A parsed block binding or deferred wire and its optional initializer range.
-struct ParsedLetStatement {
+/// A block binding or wire driver and its optional value expression range.
+struct ParsedBindingStatement {
     statement: Stmt,
     height: usize,
     initializer: Option<SourceSpan>,
@@ -859,6 +944,7 @@ struct LoopHead {
 /// iteration.
 struct UnrolledBody {
     statements: Vec<Stmt>,
+    spans: UnrollSpans,
     result: Expr,
     height: usize,
 }
@@ -888,6 +974,12 @@ struct ParsedExpr {
     spelling: ExprSpelling,
 }
 
+/// A lambda's value binder and optional type written at its declaration.
+struct LambdaParameter {
+    name: String,
+    ty: Option<Type>,
+}
+
 /// Canonical spellings of patterns checked for duplicates in one match.
 #[derive(Default)]
 struct MatchPatternSpellings {
@@ -909,14 +1001,21 @@ enum MapOperandSyntax {
 enum MapCallbackSyntax {
     Ordinary,
     SpecializedFunction,
-    ToBits { separator: usize },
+    BitMethod { separator: usize },
+}
+
+/// Both conversions can be map callbacks. Only unpacking has associated call
+/// syntax.
+enum BitMethodUse {
+    Call,
+    MapCallback,
 }
 
 /// Distinguishes type names and qualified extern callbacks during parsing.
 #[derive(Clone, Copy, Default)]
 struct QualifiedHead {
     is_type: bool,
-    has_extern_to_bits: bool,
+    extern_methods: BitMethods,
 }
 
 /// Source distinctions needed for DSLX postfix and comparison precedence.
@@ -1060,6 +1159,8 @@ impl<'s> Parser<'s> {
             source,
             last_error: RefCell::default(),
             editor_spans: None,
+            retain_sources: false,
+            needs_block_source: false,
             diagnostic_source: None,
             position_cursor: (0, SOURCE_START),
             dialect: Dialect::Bx,
@@ -1070,6 +1171,7 @@ impl<'s> Parser<'s> {
             dslx_type_display,
             value_context: ValueContext::Block,
             forward_callables: false,
+            instance_names: None,
             in_function_body: false,
             expression_grammar: ExpressionGrammar::Block,
             block_map_shadowed: false,
@@ -1119,6 +1221,12 @@ impl<'s> Parser<'s> {
         self.tokens.get(self.pos + n).map_or("", |t| t.text)
     }
 
+    /// Leave the quoted token in place for diagnostics while validating its
+    /// contents.
+    fn peek_quoted_string(&self) -> Option<&'s str> {
+        self.peek(0).strip_prefix('"')?.strip_suffix('"')
+    }
+
     fn eat(&mut self, text: &str) -> bool {
         if self.peek(0) == text {
             self.pos += 1;
@@ -1132,6 +1240,17 @@ impl<'s> Parser<'s> {
             }
             token.text = &token.text[1..];
             token.start += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Consume the attribute prefix through its name, leaving arguments and the
+    /// closing bracket.
+    fn eat_attribute_start(&mut self, name: &str) -> bool {
+        if self.peek(0) == "#" && self.peek(1) == "[" && self.peek(2) == name {
+            self.pos += 3;
             true
         } else {
             false
@@ -1232,6 +1351,16 @@ impl<'s> Parser<'s> {
         } else {
             self.visible_name("map").is_some() || self.has_type_parameter("map")
         }
+    }
+
+    /// Block bodies see forward declarations and imported names. Function
+    /// bodies use the bindings visible at their declaration.
+    fn fold_shadowed(&self, name: &str) -> bool {
+        self.visible_name(name).is_some()
+            || self.has_type_parameter(name)
+            || (self.forward_callables
+                && (self.match_module_names.contains(name)
+                    || self.callable_templates.contains_key(name)))
     }
 
     /// Restore callable names used to disambiguate syntax when leaving this
@@ -1369,7 +1498,8 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Find imports and module names visible to map calls and match patterns.
+    /// Find imports and module names visible to callback builtins and match
+    /// patterns.
     fn scan_module_bindings(
         &mut self,
         mut visit: impl FnMut(UsePath, usize),
@@ -1406,12 +1536,16 @@ impl<'s> Parser<'s> {
                             .is_type = true;
                     } else if token.text == "fn"
                         && self.peek(1) == "::"
-                        && self.peek(2) == "to_bits"
+                        && matches!(self.peek(2), "to_bits" | "from_bits")
                     {
-                        self.qualified_heads
+                        let method = self.peek(2);
+                        let methods = &mut self
+                            .qualified_heads
                             .entry(self.peek(0).to_owned())
                             .or_default()
-                            .has_extern_to_bits = true;
+                            .extern_methods;
+                        methods.to_bits |= method == "to_bits";
+                        methods.from_bits |= method == "from_bits";
                     }
                     if self.peek(0) == "map"
                         && matches!(
@@ -1463,11 +1597,12 @@ impl<'s> Parser<'s> {
         &mut self,
         templates: Option<&BTreeMap<String, CallArgumentGrammar>>,
     ) -> Result<Module, String> {
-        if self
-            .tokens
-            .iter()
-            .any(|token| matches!(token.text, "<" | "map" | "use" | "match"))
-        {
+        if self.tokens.iter().any(|token| {
+            matches!(
+                token.text,
+                "<" | "map" | "fold" | "rfold" | "use" | "match" | "from_bits"
+            )
+        }) {
             let mut imports = BTreeMap::new();
             self.scan_module_bindings(|mut path, start| {
                 let name = path.components.pop().expect("parsed use leaf");
@@ -1497,9 +1632,10 @@ impl<'s> Parser<'s> {
     fn module(&mut self) -> Result<Module, String> {
         let mut module = Module::default();
         let mut use_bindings = BTreeSet::new();
+        let mut validity = BTreeMap::new();
         while !self.peek(0).is_empty() {
             let first_declaration = module.declaration_order.len();
-            let (mut allowed_warnings, derives_to_bits) = match self.attributes(&mut module)? {
+            let (mut allowed_warnings, derives) = match self.attributes(&mut module)? {
                 DeclarationAttributes::Test { quickcheck } => {
                     let test = self.with_name_scope(|p| p.test_declaration(quickcheck))?;
                     module.declaration_order.push(test.name.clone());
@@ -1537,15 +1673,15 @@ impl<'s> Parser<'s> {
                 }
                 DeclarationAttributes::Ordinary {
                     allowed_warnings,
-                    derives_to_bits,
-                } => (allowed_warnings, derives_to_bits),
+                    derives,
+                } => (allowed_warnings, derives),
             };
-            if self.peek(0).is_empty() && allowed_warnings.is_empty() && !derives_to_bits {
+            if self.peek(0).is_empty() && allowed_warnings.is_empty() && !derives.any() {
                 break;
             }
             let public = self.eat("pub");
-            if derives_to_bits && self.peek(0) != "struct" {
-                return Err(self.error("#[derive(ToBits)] requires a struct declaration"));
+            if derives.any() && self.peek(0) != "struct" {
+                return Err(self.error("#[derive(...)] requires a struct declaration"));
             }
             let declares_type = matches!(self.peek(0), "enum" | "struct" | "type");
             let is_const_assert = self.peek(0) == "const_assert!";
@@ -1587,7 +1723,7 @@ impl<'s> Parser<'s> {
                 module.declaration_order.push(def.name.clone());
                 module.type_aliases.push(def);
             } else if self.eat("struct") {
-                let def = self.with_name_scope(|p| p.struct_def(public, derives_to_bits))?;
+                let def = self.with_name_scope(|p| p.struct_def(public, derives))?;
                 // A parametric struct shadows the map builtin from its
                 // declaration.
                 self.block_map_shadowed |= def.name == "map";
@@ -1604,6 +1740,34 @@ impl<'s> Parser<'s> {
                 return Err(
                     self.error("expected block, const, enum, fn, struct, or type after pub")
                 );
+            } else if self.eat("prove_validity!") {
+                if !allowed_warnings.is_empty() {
+                    return Err(
+                        self.error("a prove_validity! declaration cannot have an attribute")
+                    );
+                }
+                self.expect("(")?;
+                let position = self.position_at(self.tokens[self.pos].start);
+                let name = self.ident()?;
+                self.expect(",")?;
+                self.expect("{")?;
+                let rules = self.list("}", Self::validity_rule)?;
+                if !rules.iter().any(|rule| rule.kind != SignalKind::Register) {
+                    return Err(self.error_at_position(
+                        position,
+                        "prove_validity! requires at least one input or output rule",
+                    ));
+                }
+                self.eat(",");
+                self.expect(")")?;
+                self.expect(";")?;
+                if validity.insert(name.clone(), (position, rules)).is_some() {
+                    return Err(self.error_at_position(
+                        position,
+                        &format!("duplicate prove_validity! declaration for block '{name}'"),
+                    ));
+                }
+                continue;
             } else if is_const_assert {
                 if !allowed_warnings.is_empty() {
                     return Err(self.error("a const_assert! declaration cannot have an attribute"));
@@ -1654,7 +1818,7 @@ impl<'s> Parser<'s> {
                 }
             } else {
                 return Err(self.error(
-                    "expected a block, const, const_assert!, enum, fn, struct, type, extern, or use declaration",
+                    "expected a block, const, const_assert!, enum, fn, struct, type, extern, use, or prove_validity! declaration",
                 ));
             }
             if !allowed_warnings.is_empty() {
@@ -1683,6 +1847,32 @@ impl<'s> Parser<'s> {
                     .map(|name| (name.clone(), kind)),
             );
         }
+        // Attach rules to the block so imports and specializations carry them
+        // without introducing a new module binding.
+        if !validity.is_empty() {
+            for block in &mut module.blocks {
+                if let Some((position, rules)) = validity.remove(&block.name) {
+                    if module.require_define_before_use
+                        && block.name_position.is_some_and(|p| p > position)
+                    {
+                        return Err(self.error_at_position(
+                            position,
+                            &format!(
+                                "define block '{}' before its prove_validity! declaration",
+                                block.name
+                            ),
+                        ));
+                    }
+                    block.validity = rules;
+                }
+            }
+            if let Some((name, (position, _))) = validity.into_iter().min_by_key(|(_, (p, _))| *p) {
+                return Err(self.error_at_position(
+                    position,
+                    &format!("prove_validity! requires a local block definition for '{name}'"),
+                ));
+            }
+        }
         if !module.tests.is_empty() || !module.invariants.is_empty() {
             let test_positions: BTreeMap<_, _> = module
                 .tests
@@ -1710,11 +1900,60 @@ impl<'s> Parser<'s> {
         Ok(module)
     }
 
+    /// The payload determines the port direction. Only register lemmas
+    /// carry a prefix, and `state` and `when` remain legal signal names.
+    fn validity_rule(&mut self) -> Result<ValidityRule, String> {
+        let position = self.position_at(self.tokens[self.pos].start);
+        // `state when v` names an input. In `state when.0 when v` and
+        // `state when when v`, the register is named `when`.
+        let has_prefix = match self.peek(1) {
+            "when" => self.peek(2) == "." || self.peek(2) == "when" && is_identifier(self.peek(3)),
+            next => is_identifier(next),
+        };
+        let kind = match self.peek(0) {
+            "state" if has_prefix => {
+                self.pos += 1;
+                SignalKind::Register
+            }
+            "input" | "output" if has_prefix => {
+                return Err(
+                    self.error("write port rules as 'payload when guard' without a direction")
+                );
+            }
+            "out" => SignalKind::Output,
+            _ => SignalKind::Input,
+        };
+        let data = self.validity_path()?;
+        self.expect("when")?;
+        let guard = self.validity_path()?;
+        Ok(ValidityRule {
+            kind,
+            position,
+            data,
+            guard,
+        })
+    }
+
+    fn validity_path(&mut self) -> Result<ValidityPath, String> {
+        let start = self.tokens[self.pos].start;
+        let root = self.ident()?;
+        let mut fields = Vec::new();
+        while self.eat(".") {
+            fields.push(self.field_selector()?);
+        }
+        Ok(ValidityPath {
+            root,
+            fields,
+            span: self.span_since(start),
+        })
+    }
+
     /// Record file-wide attributes and identify warning allowances or a test
     /// declaration.
     fn attributes(&mut self, module: &mut Module) -> Result<DeclarationAttributes, String> {
+        let first_item = self.pos == 0;
         let mut allowed = BTreeSet::new();
-        let mut derives_to_bits = false;
+        let mut derives = BitMethods::default();
         while self.eat("#") {
             let module_attribute = self.eat("!");
             self.expect("[")?;
@@ -1722,7 +1961,7 @@ impl<'s> Parser<'s> {
             if module_attribute {
                 match name {
                     "allow" => {
-                        if !module.declaration_order.is_empty() {
+                        if !first_item {
                             return Err(self.error(
                                 "place #![allow(block_reset_signal)] before the first declaration",
                             ));
@@ -1739,7 +1978,7 @@ impl<'s> Parser<'s> {
                         module.require_block_timing = true;
                     }
                     "require_define_before_use" => {
-                        if !module.declaration_order.is_empty() {
+                        if !first_item {
                             return Err(self.error(
                                 "place #![require_define_before_use] before the first declaration",
                             ));
@@ -1756,22 +1995,28 @@ impl<'s> Parser<'s> {
                 return Err(self.error(&format!("use #![{name}] at module scope")));
             }
             if self.eat("derive") {
-                if derives_to_bits {
+                if derives.any() {
                     return Err(self.error("duplicate #[derive(...)] attribute"));
                 }
                 self.expect("(")?;
-                self.expect("ToBits")?;
-                while self.eat(",") {
-                    self.expect("ToBits")?;
+                loop {
+                    match self.peek(0) {
+                        "ToBits" => derives.to_bits = true,
+                        "FromBits" => derives.from_bits = true,
+                        _ => return Err(self.error("expected 'ToBits' or 'FromBits'")),
+                    }
+                    self.pos += 1;
+                    if !self.eat(",") {
+                        break;
+                    }
                 }
                 self.expect(")")?;
                 self.expect("]")?;
-                derives_to_bits = true;
                 continue;
             }
             if matches!(name, "test" | "quickcheck" | "invariant") {
-                if derives_to_bits {
-                    return Err(self.error("#[derive(ToBits)] requires a struct declaration"));
+                if derives.any() {
+                    return Err(self.error("#[derive(...)] requires a struct declaration"));
                 }
                 self.pos += 1;
                 if !allowed.is_empty() {
@@ -1808,7 +2053,7 @@ impl<'s> Parser<'s> {
         }
         Ok(DeclarationAttributes::Ordinary {
             allowed_warnings: allowed,
-            derives_to_bits,
+            derives,
         })
     }
 
@@ -1936,7 +2181,7 @@ impl<'s> Parser<'s> {
 
     /// Parse an aggregate declaration and its interleaved type and value
     /// formals.
-    fn struct_def(&mut self, public: bool, derives_to_bits: bool) -> Result<StructDef, String> {
+    fn struct_def(&mut self, public: bool, derives: BitMethods) -> Result<StructDef, String> {
         let name = self.ident()?;
         let mut type_params = Vec::new();
         let mut value_parametrics = Vec::new();
@@ -1985,7 +2230,8 @@ impl<'s> Parser<'s> {
         Ok(StructDef {
             name,
             public,
-            derives_to_bits,
+            derives_to_bits: derives.to_bits,
+            derives_from_bits: derives.from_bits,
             type_params,
             value_parametrics,
             fields,
@@ -2003,9 +2249,7 @@ impl<'s> Parser<'s> {
         let result = self.ty()?;
         let symbol = if self.eat("=") {
             let s = self
-                .peek(0)
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
+                .peek_quoted_string()
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| self.error("expected a quoted IR symbol"))?;
             self.pos += 1;
@@ -2146,19 +2390,39 @@ impl<'s> Parser<'s> {
             self.shadow_callable(&param.name);
         }
         self.in_function_body = true;
-        let mut locations = self.editor_spans.as_ref().map(|_| Vec::new());
+        let mut locations = (self.retain_sources || self.editor_spans.is_some()).then(Vec::new);
         let body = self.with_name_scope(|p| p.value_scope_contents(false, locations.as_mut()));
         self.in_function_body = false;
         let body = body?.value;
-        if let (Some(spans), Some(mut statements)) = (&mut self.editor_spans, locations) {
-            let output = statements
+        let body_spans = locations.map(|mut locations| {
+            let output = locations
                 .pop()
                 .expect("a function scope has a trailing value");
-            spans.insert(name.clone(), BodySpans { statements, output });
+            BodySpans {
+                statements: locations,
+                output,
+            }
+        });
+        if let (Some(spans), Some(body_spans)) = (&mut self.editor_spans, &body_spans) {
+            spans.insert(name.clone(), body_spans.clone());
         }
         self.type_params.clear();
         self.dependent_types = false;
         Ok(Function {
+            source: body_spans
+                .filter(|_| self.retain_sources)
+                .map(|body_spans| {
+                    (
+                        SourceFile {
+                            text: self
+                                .diagnostic_source
+                                .get_or_insert_with(|| Arc::from(self.source))
+                                .clone(),
+                            path: None,
+                        },
+                        body_spans,
+                    )
+                }),
             name,
             public,
             type_params,
@@ -2271,7 +2535,7 @@ impl<'s> Parser<'s> {
             if self.eat("let") {
                 let head = self.let_head(dslx_tuple_patterns)?;
                 let equals = self.pos;
-                let (binding, initializer_height) = self.let_initializer(head)?;
+                let (binding, initializer_height) = self.let_initializer(head, None)?;
                 height = height.max(initializer_height);
                 statements.push(ScopeStatement::Let(binding));
                 if let Some(spans) = spans.as_deref_mut() {
@@ -2358,7 +2622,7 @@ impl<'s> Parser<'s> {
             if !literal.starts_with('"') {
                 return Err(self.error("expected a string literal for the assertion label"));
             }
-            let bytes = decode_byte_string(literal).map_err(|e| self.error(e))?;
+            let bytes = decode_byte_string(literal).map_err(|e| self.error(&e))?;
             // An escaped byte outside UTF-8 retains its written spelling in
             // diagnostics.
             let label = String::from_utf8(bytes)
@@ -2413,6 +2677,50 @@ impl<'s> Parser<'s> {
             });
         }
         Ok(BindingPattern::Name(name))
+    }
+
+    /// Field labels are independent of the names introduced by the pattern.
+    fn struct_pattern(
+        &mut self,
+        ty: Type,
+        names: &mut BTreeSet<String>,
+    ) -> Result<BindingPattern, String> {
+        let mut fields = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut rest = false;
+        while !self.eat("}") {
+            if self.eat("..") {
+                if !self.eat("}") {
+                    return Err(self.error("rest marker must be last in struct pattern"));
+                }
+                rest = true;
+                break;
+            }
+            // A renamed field is only a label; shorthand also introduces
+            // a lexical binding and must be a legal local name.
+            let field = self.take_identifier(if self.peek(1) == ":" {
+                is_dslx_member_name
+            } else {
+                is_function_identifier
+            })?;
+            if !seen.insert(field.clone()) {
+                return Err(self.error(&format!("duplicate field '{field}' in struct pattern")));
+            }
+            let name = if self.eat(":") {
+                self.take_identifier(is_function_identifier)?
+            } else {
+                field.clone()
+            };
+            if name != "_" && !names.insert(name.clone()) {
+                return Err(self.error(&format!("duplicate name '{name}' in binding pattern")));
+            }
+            fields.push((field, name));
+            if self.eat("}") {
+                break;
+            }
+            self.expect(",")?;
+        }
+        Ok(BindingPattern::Struct { ty, fields, rest })
     }
 
     /// Parse the common port list and result of a defined or external block.
@@ -2568,8 +2876,13 @@ impl<'s> Parser<'s> {
         }
         let params = self.block_parametrics()?;
         let mut input_cycles = BTreeMap::new();
+        let mut param_spans = Vec::new();
         let signature = self.block_signature(name, |parser| {
+            let start = parser.tokens[parser.pos].start;
             let param = parser.param()?;
+            if parser.retain_sources {
+                param_spans.push(parser.span_since(start));
+            }
             if parser.eat("@") {
                 input_cycles.insert(param.name.clone(), parser.stage_annotation("input")?);
             }
@@ -2614,9 +2927,11 @@ impl<'s> Parser<'s> {
         }
         self.dependent_types = !params.value_parametrics.is_empty();
         self.forward_callables = true;
+        self.instance_names = lemmas.is_none().then(HashSet::new);
         let body = self.with_name_scope(|p| {
             p.block_body_contents(lemmas, /* guarded= */ false, &mut HashSet::new())
         })?;
+        self.instance_names = None;
         self.forward_callables = false;
         self.dependent_types = false;
         self.type_params.clear();
@@ -2636,18 +2951,25 @@ impl<'s> Parser<'s> {
                 },
             );
         }
-        let source = (signature.clock.is_none() || body.statements.iter().any(needs_block_source))
-            .then(|| BlockSource {
-                file: SourceFile {
-                    text: self
-                        .diagnostic_source
-                        .get_or_insert_with(|| Arc::from(self.source))
-                        .clone(),
-                    path: None,
-                },
-                statements: body.statement_spans,
+        let needs_source = std::mem::take(&mut self.needs_block_source)
+            || self.retain_sources
+            || signature.clock.is_none();
+        let source = needs_source.then(|| BlockSource {
+            origins: self.retain_sources.then_some(BodyOrigins {
+                params: param_spans,
+                statements: body.origins,
                 output: output_span,
-            });
+            }),
+            file: SourceFile {
+                text: self
+                    .diagnostic_source
+                    .get_or_insert_with(|| Arc::from(self.source))
+                    .clone(),
+                path: None,
+            },
+            statements: body.statement_spans,
+            output: output_span,
+        });
         Ok(Block {
             name: signature.name,
             name_position: Some(name_position),
@@ -2664,6 +2986,7 @@ impl<'s> Parser<'s> {
             input_cycles,
             result: signature.result,
             output_cycles,
+            validity: Vec::new(),
             statements: body.statements,
             output: output.value,
         })
@@ -2783,6 +3106,7 @@ impl<'s> Parser<'s> {
             || self.has_type_parameter(head)
             || self.is_visible_value(name)
             || crate::check::is_dslx_builtin_value(head)
+            || (matches!(name, "fold" | "rfold") && self.peek(0) == "(")
         {
             return Ok(());
         }
@@ -2822,6 +3146,20 @@ impl<'s> Parser<'s> {
     /// bracket.
     fn plain_dimension(&self, offset: usize) -> bool {
         number_token(self.peek(offset)) && self.peek(offset + 1) == "]"
+    }
+
+    /// Read a named field or a tuple index following a dot.
+    fn field_selector(&mut self) -> Result<String, String> {
+        if number_token(self.peek(0)) {
+            let offset = self.tokens[self.pos].start;
+            let index = u32::try_from(self.dimension()?)
+                .map_err(|_| self.error_at(offset, "tuple index must fit in u32"))?;
+            Ok(index.to_string())
+        } else if self.value_context == ValueContext::BlockLambda && self.eat("out") {
+            Ok("out".to_owned())
+        } else {
+            self.take_identifier(is_dslx_member_name)
+        }
     }
 
     /// Read a concrete bit width or array dimension without truncation.
@@ -3091,9 +3429,13 @@ impl<'s> Parser<'s> {
     ) -> Result<Body, String> {
         let mut statements = Vec::new();
         let mut statement_spans = Vec::new();
+        let mut origins = Vec::new();
         let mut editor_initializers = Vec::new();
         while !self.eat("}") {
             let start = self.tokens[self.pos].start;
+            let mut origin_start = start;
+            let mut origin = None;
+            let mut nested = Vec::new();
             // A DSLX use leaf can be named reg. A following name distinguishes
             // a register declaration from a call or constructor.
             if self.peek(0) == "reg" && is_identifier(self.peek(1)) {
@@ -3110,20 +3452,21 @@ impl<'s> Parser<'s> {
                     ty: param.ty,
                     reset,
                 });
-            } else if self.peek(0) == "#" && self.peek(1) == "[" && self.peek(2) == "lemma" {
-                self.pos += 3;
+            } else if self.eat_attribute_start("lemma") {
                 self.expect("]")?;
                 let lemmas = lemmas.as_deref_mut().ok_or_else(|| {
                     self.error("#[lemma] requires the top level of an #[invariant] block")
                 })?;
                 self.expect("let")?;
                 let position = self.position_at(self.tokens[self.pos].start);
-                let mut statement = self.let_stmt(false)?.statement;
+                let head = self.let_head(true)?;
+                let mut statement = self.let_stmt(head, None)?.statement;
                 let Stmt::Let { name, ty, .. } = &mut statement else {
                     return Err(self.error("#[lemma] requires a single named let binding"));
                 };
                 ty.get_or_insert(Type::Bool);
                 let observation = Stmt::Let {
+                    instance_name: None,
                     name: InvariantLemma::observation_name(lemmas.len()),
                     ty: Some(Type::Bool),
                     value: Expr::Name(name.clone()),
@@ -3134,9 +3477,12 @@ impl<'s> Parser<'s> {
                 });
                 statements.push(statement);
                 statement_spans.push(self.span_since(start));
+                if self.retain_sources {
+                    origins.push(StatementOrigin::leaf(self.span_since(start)));
+                }
                 statements.push(observation);
-            } else if self.eat("let") {
-                let parsed = self.let_stmt(/* allow_wire= */ true)?;
+            } else if let Some(parsed) = self.try_parse_block_let()? {
+                origin = parsed.initializer;
                 if !guarded && let Some(span) = parsed.initializer {
                     editor_initializers.push((statements.len(), span));
                 }
@@ -3157,6 +3503,7 @@ impl<'s> Parser<'s> {
                 self.pos += 1;
                 let position = self.position_at(start);
                 let (predicate, label) = self.assert_arguments(Some(assertion_labels))?;
+                self.needs_block_source = true;
                 statements.push(Stmt::Assert {
                     predicate,
                     label,
@@ -3167,23 +3514,24 @@ impl<'s> Parser<'s> {
             } else if self.peek(1) == ":=" {
                 let name = self.ident()?;
                 self.expect(":=")?;
+                origin_start = self.tokens.get(self.pos).map_or(start, |t| t.start);
                 statements.push(Stmt::Write {
                     name,
                     value: self.expr()?.value,
                 });
             } else if self.peek(1) == "=" {
-                let name = self.ident()?;
-                self.expect("=")?;
-                statements.push(Stmt::DriveWire {
-                    name,
-                    value: self.expr()?.value,
-                });
+                let driver = self.wire_driver()?;
+                origin = driver.initializer;
+                statements.push(driver.statement);
             } else if self.peek(1) == "." && self.peek(3) == ":=" {
                 return Err(self.error(
                     "pass child inputs as call arguments; use a deferred let for feedback",
                 ));
             } else if self.eat("if") {
-                let condition = self.condition()?;
+                origin_start = self.tokens.get(self.pos).map_or(start, |t| t.start);
+                let condition = self.full_expr(Braces::Body)?;
+                origin = Some(self.span_since(origin_start));
+                self.expect("{")?;
                 if self.delimited_followed_by(0, "{", "}", "else") {
                     let then_value = self.nested(Self::expression_scope)?;
                     let expr = self.if_tail(condition, then_value, ConditionalKind::Runtime)?;
@@ -3192,6 +3540,7 @@ impl<'s> Parser<'s> {
                     self.expect("}")?;
                     return Ok(Body {
                         statements,
+                        origins,
                         statement_spans,
                         editor_initializers,
                         output: Some((output, span)),
@@ -3205,6 +3554,7 @@ impl<'s> Parser<'s> {
                 if then_body.output.is_some() {
                     return Err(self.error("value-producing if requires an else arm"));
                 }
+                nested = then_body.origins;
                 statements.push(Stmt::If {
                     condition: condition.value,
                     body: then_body.statements,
@@ -3215,9 +3565,16 @@ impl<'s> Parser<'s> {
                 self.expect("}")?;
                 return Ok(Body {
                     statements,
+                    origins,
                     statement_spans,
                     editor_initializers,
                     output: Some((output, span)),
+                });
+            }
+            if self.retain_sources {
+                origins.push(StatementOrigin {
+                    location: origin.unwrap_or_else(|| self.span_since(origin_start)),
+                    body: nested,
                 });
             }
             if !matches!(statements.last(), Some(Stmt::If { .. })) {
@@ -3227,6 +3584,7 @@ impl<'s> Parser<'s> {
         }
         Ok(Body {
             statements,
+            origins,
             statement_spans,
             editor_initializers,
             output: None,
@@ -3259,37 +3617,109 @@ impl<'s> Parser<'s> {
         false
     }
 
-    /// Keep the named block statement representation for a simple binding.
-    fn let_stmt(&mut self, allow_wire: bool) -> Result<ParsedLetStatement, String> {
+    /// Parse a driver in a block or structural unroll, preserving the height
+    /// of its expression for the enclosing unroll's syntax depth check.
+    fn wire_driver(&mut self) -> Result<ParsedBindingStatement, String> {
+        let name = self.ident()?;
+        self.expect("=")?;
+        let start = self.tokens[self.pos].start;
+        let value = self.expr()?;
+        Ok(ParsedBindingStatement {
+            statement: Stmt::DriveWire {
+                name,
+                value: value.value,
+            },
+            height: value.height,
+            initializer: self.retain_sources.then(|| self.span_since(start)),
+        })
+    }
+
+    /// Parse a plain or annotated let in a block or structural unroll.
+    fn try_parse_block_let(&mut self) -> Result<Option<ParsedBindingStatement>, String> {
+        let instance_name = if self.eat("let") {
+            None
+        } else if self.eat_attribute_start("instance_name") {
+            let name = self.instance_name_argument()?;
+            self.expect("]")?;
+            self.expect("let")?;
+            Some(name)
+        } else {
+            return Ok(None);
+        };
         let head = self.let_head(true)?;
-        if allow_wire && self.peek(0) == ";" {
-            return match (head.pattern, head.ty) {
-                (BindingPattern::Name(name), Some(ty)) if name != "_" => {
-                    self.shadow_callable(&name);
-                    Ok(ParsedLetStatement {
-                        statement: Stmt::Wire { name, ty },
-                        height: 0,
-                        initializer: None,
-                    })
+        if instance_name.is_none() && self.peek(0) == ";" {
+            let (name, ty) = match (head.pattern, head.ty) {
+                (BindingPattern::Name(name), Some(ty)) if name != "_" => (name, ty),
+                _ => {
+                    return Err(
+                        self.error("deferred let requires a single name and an explicit type")
+                    );
                 }
-                _ => Err(self.error("deferred let requires a single name and an explicit type")),
             };
+            self.shadow_callable(&name);
+            self.needs_block_source = true;
+            return Ok(Some(ParsedBindingStatement {
+                statement: Stmt::Wire { name, ty },
+                height: 0,
+                initializer: None,
+            }));
         }
+        self.let_stmt(head, instance_name).map(Some)
+    }
+
+    /// Name the source site once, before unrolling or specialization.
+    fn instance_name_argument(&mut self) -> Result<String, String> {
+        self.expect("(")?;
+        let name = self
+            .peek_quoted_string()
+            .filter(|s| is_identifier_word(s))
+            .ok_or_else(|| {
+                self.error("expected a quoted instance name matching [A-Za-z_][A-Za-z0-9_]*")
+            })?
+            .to_owned();
+        if !xlsynth_pir::ir_builder::is_valid_identifier(&name)
+            || xlsynth_vast::is_system_verilog_keyword(&name)
+        {
+            return Err(self.error(&format!(
+                "reserved instance name '{name}' in XLS IR or SystemVerilog"
+            )));
+        }
+        let Some(names) = &mut self.instance_names else {
+            return Err(self.error("#[instance_name] requires a design block"));
+        };
+        if !names.insert(name.clone()) {
+            return Err(self.error(&format!("duplicate instance name '{name}' in block")));
+        }
+        self.pos += 1;
+        self.expect(")")?;
+        Ok(name)
+    }
+
+    /// Keep the named block statement representation for a simple binding.
+    fn let_stmt(
+        &mut self,
+        head: LetHead,
+        instance_name: Option<String>,
+    ) -> Result<ParsedBindingStatement, String> {
         let equals = self.pos;
-        let (binding, height) = self.let_initializer(head)?;
-        let initializer = self
-            .editor_spans
-            .as_ref()
-            .map(|_| self.span_since(self.tokens[equals + 1].start));
+        let (binding, height) = self.let_initializer(head, instance_name)?;
+        let initializer = (self.retain_sources || self.editor_spans.is_some())
+            .then(|| self.span_since(self.tokens[equals + 1].start));
         let statement = match binding {
             LetBinding {
                 pattern: BindingPattern::Name(name),
                 ty,
                 value,
-            } if name != "_" => Stmt::Let { name, ty, value },
+                instance_name,
+            } if name != "_" => Stmt::Let {
+                name,
+                ty,
+                value,
+                instance_name,
+            },
             binding => Stmt::LetPattern(binding),
         };
-        Ok(ParsedLetStatement {
+        Ok(ParsedBindingStatement {
             statement,
             height,
             initializer,
@@ -3300,15 +3730,28 @@ impl<'s> Parser<'s> {
     /// after the entire initializer, including its annotation.
     fn let_binding(&mut self, dslx_tuple_patterns: bool) -> Result<(LetBinding, usize), String> {
         let head = self.let_head(dslx_tuple_patterns)?;
-        self.let_initializer(head)
+        self.let_initializer(head, None)
     }
 
     /// Parse a let pattern and its optional type without binding its names.
     fn let_head(&mut self, dslx_tuple_patterns: bool) -> Result<LetHead, String> {
         let mut names = BTreeSet::new();
         let tuple_pattern = self.peek(0) == "(";
-        let valid_name = self.pattern_identifier_predicate(dslx_tuple_patterns);
-        let pattern = self.binding_pattern(&mut names, valid_name, PatternSite::Binding)?;
+        // DSLX accepts a struct pattern only as the whole left-hand side.
+        let pattern = if self.dialect == Dialect::Bx
+            && !tuple_pattern
+            && matches!(self.peek(1), "{" | "<" | "::")
+        {
+            let ty = self.type_atom(self.dslx_value_grammar())?.value;
+            self.expect("{")?;
+            self.struct_pattern(ty, &mut names)?
+        } else {
+            self.binding_pattern(
+                &mut names,
+                self.pattern_identifier_predicate(dslx_tuple_patterns),
+                PatternSite::Binding,
+            )?
+        };
         let ty = if self.eat(":") {
             // DSLX treats `(T)` as a singleton tuple at every nesting level.
             // Ordinary BX annotations retain their parenthesized type grammar.
@@ -3324,7 +3767,11 @@ impl<'s> Parser<'s> {
     }
 
     /// Parse the initializer in the enclosing scope and introduce the names.
-    fn let_initializer(&mut self, head: LetHead) -> Result<(LetBinding, usize), String> {
+    fn let_initializer(
+        &mut self,
+        head: LetHead,
+        instance_name: Option<String>,
+    ) -> Result<(LetBinding, usize), String> {
         self.expect("=")?;
         let value = self.expr()?;
         // DSLX's single-name let hides a type named '_'. A wildcard inside a
@@ -3339,6 +3786,7 @@ impl<'s> Parser<'s> {
         }
         Ok((
             LetBinding {
+                instance_name,
                 pattern: head.pattern,
                 ty: head.ty,
                 value: value.value,
@@ -3771,7 +4219,7 @@ impl<'s> Parser<'s> {
             Expr::For(Box::new(ForLoop {
                 element: head.element,
                 accumulator: head.accumulator,
-                annotation: head.annotation,
+                syntax: ForSyntax::Counted(head.annotation),
                 iterable,
                 body: body.value,
                 seed: seed.value,
@@ -3887,6 +4335,7 @@ impl<'s> Parser<'s> {
                 annotation: head.annotation,
                 iterable,
                 body: body.statements,
+                body_spans: body.spans,
                 result: body.result,
                 seed: seed.value,
             })),
@@ -3921,13 +4370,14 @@ impl<'s> Parser<'s> {
                 element,
                 iterable,
                 body: body.statements,
+                body_spans: body.spans,
                 result: body.result,
             })),
         )
     }
 
-    /// Parse lexical declarations in a value scope, or structural lets in a
-    /// block.
+    /// Parse lexical declarations in a value scope, or lets and wire drivers
+    /// in a structural block iteration.
     fn unrolled_body(&mut self, names: BTreeSet<String>) -> Result<UnrolledBody, String> {
         self.expect("{")?;
         self.with_name_scope(|p| {
@@ -3936,21 +4386,40 @@ impl<'s> Parser<'s> {
             }
             let mut statements = Vec::new();
             let mut height = 0;
+            let mut spans = None;
             let result = if p.in_value_body() {
                 p.expression_scope()?
             } else {
-                while p.eat("let") {
-                    let parsed = p.let_stmt(/* allow_wire= */ false)?;
+                let mut statement_spans = Vec::new();
+                loop {
+                    let start = p.tokens[p.pos].start;
+                    let parsed = if let Some(parsed) = p.try_parse_block_let()? {
+                        parsed
+                    } else if p.peek(1) == "=" {
+                        p.wire_driver()?
+                    } else {
+                        break;
+                    };
                     p.expect(";")?;
                     height = height.max(parsed.height);
                     statements.push(parsed.statement);
+                    statement_spans.push(p.span_since(start));
                 }
+                let start = p.tokens[p.pos].start;
                 let result = p.expr()?;
+                // Nested child calls may consume a wire from an outer scope.
+                spans = p.needs_block_source.then(|| {
+                    Box::new(BodySpans {
+                        statements: statement_spans,
+                        output: p.span_since(start),
+                    })
+                });
                 p.expect("}")?;
                 result
             };
             Ok(UnrolledBody {
                 statements,
+                spans: UnrollSpans(spans),
                 result: result.value,
                 height: height.max(result.height),
             })
@@ -4058,16 +4527,7 @@ impl<'s> Parser<'s> {
                 );
             }
             if self.eat(".") {
-                let name = if number_token(self.peek(0)) {
-                    let offset = self.tokens[self.pos].start;
-                    let index = u32::try_from(self.dimension()?)
-                        .map_err(|_| self.error_at(offset, "tuple index must fit in u32"))?;
-                    index.to_string()
-                } else if self.value_context == ValueContext::BlockLambda && self.eat("out") {
-                    "out".to_owned()
-                } else {
-                    self.take_identifier(is_dslx_member_name)?
-                };
+                let name = self.field_selector()?;
                 let projection = if name == "to_bits" && self.eat("(") {
                     self.expect(")")?;
                     Expr::TypeBuiltin {
@@ -4240,7 +4700,7 @@ impl<'s> Parser<'s> {
         }
         if text.starts_with('"') {
             let bytes = decode_byte_string(text)
-                .map_err(|error| self.error_at(self.tokens[self.pos].start, error))?;
+                .map_err(|error| self.error_at(self.tokens[self.pos].start, &error))?;
             if bytes.is_empty() {
                 return Err(self.error_at(
                     self.tokens[self.pos].start,
@@ -4249,6 +4709,16 @@ impl<'s> Parser<'s> {
             }
             self.pos += 1;
             return Ok(ParsedExpr::leaf(Expr::ByteString(bytes)));
+        }
+        if let Some(separator) = self.bit_method_separator(0, BitMethodUse::Call) {
+            let owner = self.bit_method_owner(separator)?;
+            self.expect("::")?;
+            self.expect("from_bits")?;
+            return self.type_builtin_arguments(
+                "from_bits".to_owned(),
+                vec![owner.value],
+                owner.depth,
+            );
         }
         let name = if fixed_width_qualifier {
             self.pos += 2;
@@ -4273,6 +4743,9 @@ impl<'s> Parser<'s> {
             .then(|| self.parsed_angle_arguments())
             .transpose()?;
         if typed_struct_args.is_none() && explicit.is_none() && self.eat("(") {
+            if matches!(name.as_str(), "fold" | "rfold") && !self.fold_shadowed(&name) {
+                return self.fold_call(name == "rfold");
+            }
             if name == "map" && self.peek(0) != ")" {
                 let lambda = self.has_lambda_argument();
                 if lambda || self.dslx_value_grammar() {
@@ -4501,6 +4974,16 @@ impl<'s> Parser<'s> {
             height = height.max(ty.depth);
             Ok(ty.value)
         })?;
+        self.type_builtin_arguments(name, types, height)
+    }
+
+    /// Parse value arguments after the explicit types or associated type.
+    fn type_builtin_arguments(
+        &mut self,
+        name: String,
+        types: Vec<Type>,
+        mut height: usize,
+    ) -> Result<ParsedExpr, String> {
         self.expect("(")?;
         let args = self.list(")", |parser| {
             let arg = parser.expr()?;
@@ -4754,6 +5237,11 @@ impl<'s> Parser<'s> {
         };
         let close = self.tokens[end].text;
         let next = self.tokens[end + 1].text;
+        if next == "::" && matches!(self.tokens[end + 2].text, "to_bits" | "from_bits") {
+            // Commas inside the receiver type belong to the specialization,
+            // even in a tuple or another call's argument list.
+            return Some(end);
+        }
         if next == "[" && self.dimensions_before_colon(end + 1) {
             // An annotated array can start with a struct application whose
             // arguments have their own commas, e.g. Pair<A, B>[2]:[p, ...].
@@ -5043,10 +5531,10 @@ impl<'s> Parser<'s> {
             return self.aggregate(args, |args| Expr::Call { name: target, args });
         }
         self.expect(",")?;
-        let mapped = if let MapCallbackSyntax::ToBits { separator } = callback {
-            self.map_to_bits(target, iterable, separator)?
+        let mapped = if let MapCallbackSyntax::BitMethod { separator } = callback {
+            self.grouped_callback(|p| p.map_bit_method(target, iterable, separator))?
         } else if matches!(callback, MapCallbackSyntax::SpecializedFunction) {
-            self.specialized_named_map(target, iterable)?
+            self.grouped_callback(|p| p.specialized_named_map(target, iterable))?
         } else if !lambda {
             let offset = self.tokens[self.pos].start;
             let callback = self.expr()?;
@@ -5054,10 +5542,8 @@ impl<'s> Parser<'s> {
                 return Err(self.error_at(offset, "expected a named map function"));
             };
             self.named_map(target, iterable, callback)?
-        } else if self.value_context == ValueContext::Block {
-            self.block_map_lambda(iterable)?
         } else {
-            self.map_lambda(iterable)?
+            self.callback_operand("map", |p| p.map_lambda(iterable))?
         };
         self.eat(",");
         self.expect(")")?;
@@ -5094,92 +5580,125 @@ impl<'s> Parser<'s> {
         while self.peek(offset) == "(" {
             offset += 1;
         }
-        let head = self.peek(offset);
-        if !is_value_identifier(head) {
+        if !is_value_identifier(self.peek(offset)) {
             return MapCallbackSyntax::Ordinary;
         }
-        offset += 1;
-        let to_bits = |separator| {
-            self.peek(separator) == "::"
-                && self.peek(separator + 1) == "to_bits"
-                && matches!(self.peek(separator + 2), "," | ")")
-                // A user function can receive an enum member spelled Type::to_bits.
-                && !self.map_shadowed()
-        };
-        let bindings = self.qualified_heads.get(head).copied().unwrap_or_default();
-        let visible_extern = bindings.has_extern_to_bits
-            && (self.forward_callables
-                || self.visible_names.contains_key(&format!("{head}::to_bits")));
-        let associated = !visible_extern
-            && (bindings.is_type
-                || self.has_type_parameter(head)
-                || self.visible_name(head) == Some(NameKind::LocalType));
-        if to_bits(offset) && associated {
-            return MapCallbackSyntax::ToBits {
-                separator: self.pos + offset,
-            };
+        // A user function can receive an enum member spelled Type::to_bits.
+        if !self.map_shadowed()
+            && let Some(separator) = self.bit_method_separator(offset, BitMethodUse::MapCallback)
+        {
+            return MapCallbackSyntax::BitMethod { separator };
         }
-        if self.peek(offset) == "::" && self.peek(offset + 1) != "<" {
-            offset += 2;
-            if to_bits(offset) {
-                return MapCallbackSyntax::ToBits {
-                    separator: self.pos + offset,
-                };
-            }
-        }
-        if self.peek(offset) == "::" && self.peek(offset + 1) == "<" {
-            offset += 1;
-        }
-        if self.peek(offset) == "<" {
-            let angle = self.pos + offset;
-            if self.parametric_arguments_end(angle, &[",", ")"]).is_some() {
-                return MapCallbackSyntax::SpecializedFunction;
-            }
-            if let Some(end) = self.type_arguments_end(angle)
-                && to_bits(end + 1 - self.pos)
-            {
-                return MapCallbackSyntax::ToBits { separator: end + 1 };
-            }
+        let offset = self.qualified_tail_offset(offset);
+        if self.peek(offset) == "<"
+            && self
+                .parametric_arguments_end(self.pos + offset, &[",", ")"])
+                .is_some()
+        {
+            return MapCallbackSyntax::SpecializedFunction;
         }
         MapCallbackSyntax::Ordinary
     }
 
+    /// Skip an optional module qualifier and the separator in `Name::<...>`.
+    fn qualified_tail_offset(&self, start: usize) -> usize {
+        let mut offset = start + 1;
+        if self.peek(offset) == "::" && self.peek(offset + 1) != "<" {
+            offset += 2;
+        }
+        if self.peek(offset) == "::" && self.peek(offset + 1) == "<" {
+            offset += 1;
+        }
+        offset
+    }
+
+    /// Locate the final path separator in a derived call or callback.
+    /// A bare head must resolve to a type, whereas an explicit specialization
+    /// or a module-qualified type is already unambiguous.
+    fn bit_method_separator(&self, start: usize, usage: BitMethodUse) -> Option<usize> {
+        let method_at = |offset| {
+            self.peek(offset) == "::"
+                && match usage {
+                    BitMethodUse::Call => {
+                        self.peek(offset + 1) == "from_bits" && self.peek(offset + 2) == "("
+                    }
+                    BitMethodUse::MapCallback => {
+                        matches!(self.peek(offset + 1), "to_bits" | "from_bits")
+                            && matches!(self.peek(offset + 2), "," | ")")
+                    }
+                }
+        };
+        let offset = start + 1;
+        if method_at(offset) {
+            let head = self.peek(start);
+            let method = self.peek(offset + 1);
+            let bindings = self.qualified_heads.get(head).copied().unwrap_or_default();
+            let has_extern = if method == "to_bits" {
+                bindings.extern_methods.to_bits
+            } else {
+                bindings.extern_methods.from_bits
+            };
+            let visible_extern = has_extern
+                && (self.forward_callables
+                    || self
+                        .visible_names
+                        .contains_key(&format!("{head}::{method}")));
+            let associated = !visible_extern
+                && (bindings.is_type
+                    || self.has_type_parameter(head)
+                    || self.visible_name(head) == Some(NameKind::LocalType));
+            return associated.then_some(self.pos + offset);
+        }
+        let mut offset = self.qualified_tail_offset(start);
+        if self.peek(offset) == "<" {
+            offset = self.struct_arguments_end(self.pos + offset)? + 1 - self.pos;
+        }
+        method_at(offset).then_some(self.pos + offset)
+    }
+
+    /// A simple head must leave the method's separator unconsumed.
+    fn bit_method_owner(&mut self, separator: usize) -> Result<ParsedType, String> {
+        if self.pos + 1 == separator {
+            let name = self.take_identifier(is_value_identifier)?;
+            if self.in_discarded_function_dimension() {
+                self.record_overwritten_type(&name)?;
+            }
+            Ok(ParsedType {
+                value: Type::Named(name),
+                depth: 0,
+            })
+        } else {
+            self.type_atom(self.dslx_value_grammar())
+        }
+    }
+
     /// Elaborate an associated method reference as a typed unary map lambda.
-    fn map_to_bits(
+    fn map_bit_method(
         &mut self,
         target: String,
         iterable: ParsedExpr,
         separator: usize,
     ) -> Result<ParsedExpr, String> {
-        if self.eat("(") {
-            let mapped = self.nested(|p| p.map_to_bits(target, iterable, separator))?;
-            self.expect(")")?;
-            return Ok(mapped);
-        }
-        let receiver = if self.pos + 1 == separator {
-            ParsedType {
-                value: Type::Named(self.take_identifier(is_value_identifier)?),
-                depth: 0,
-            }
-        } else {
-            self.type_atom(self.dslx_value_grammar())?
-        };
+        let owner = self.bit_method_owner(separator)?;
         self.expect("::")?;
-        self.expect("to_bits")?;
+        let name = self.take_identifier(is_function_identifier)?;
         let (iterable, height) = iterable.into_iterable();
-        // Only the generated body sees this binder. The receiver type and
-        // iterable still resolve in the surrounding scope.
-        let parameter = "receiver".to_owned();
+        let (parameter_type, types) = if name == "to_bits" {
+            (Some(owner.value), Vec::new())
+        } else {
+            (None, vec![owner.value])
+        };
+        let parameter = MAP_BITS_ELEMENT_NAME.to_owned();
         self.compose(
-            height.max(receiver.depth).max(2),
+            height.max(owner.depth).max(2),
             Expr::Map(Box::new(MapExpr {
                 target,
                 iterable,
-                parameter_type: Some(receiver.value),
+                parameter_type,
                 result_type: None,
                 body: Expr::TypeBuiltin {
-                    name: "to_bits".to_owned(),
-                    types: Vec::new(),
+                    name,
+                    types,
                     args: vec![Expr::Name(parameter.clone())],
                 },
                 parameter,
@@ -5187,17 +5706,12 @@ impl<'s> Parser<'s> {
         )
     }
 
-    /// Parse a grouped or bare specialization of a map callback.
+    /// Parse a named map callback with explicit parametric arguments.
     fn specialized_named_map(
         &mut self,
         target: String,
         iterable: ParsedExpr,
     ) -> Result<ParsedExpr, String> {
-        if self.eat("(") {
-            let map = self.nested(|p| p.specialized_named_map(target, iterable))?;
-            self.expect(")")?;
-            return Ok(map);
-        }
         let callback = self.name_or_qualified_member()?;
         self.eat_turbofish();
         self.expect("<")?;
@@ -5214,10 +5728,35 @@ impl<'s> Parser<'s> {
         )
     }
 
-    /// The module lexer used BX rules here. Re-lex the callback once using
-    /// function rules, including any nested map lambdas, then resume the BX
-    /// token stream at the call's closing parenthesis or trailing comma.
-    fn block_map_lambda(&mut self, iterable: ParsedExpr) -> Result<ParsedExpr, String> {
+    /// Each pair of parentheses consumes one level of the parser's nesting
+    /// budget.
+    fn grouped_callback<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self.eat("(") {
+            return parse(self);
+        }
+        let callback = self.nested(|p| p.grouped_callback(parse))?;
+        self.expect(")")?;
+        Ok(callback)
+    }
+
+    /// Parse a callback operand, re-lexing inline block lambdas with function
+    /// tokens.
+    fn callback_operand<T>(
+        &mut self,
+        builtin: &str,
+        parse: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.value_context != ValueContext::Block
+            || !self.tokens[self.pos..]
+                .iter()
+                .find(|t| t.text != "(")
+                .is_some_and(|t| matches!(t.text, "|" | "||"))
+        {
+            return self.grouped_callback(parse);
+        }
         let mut depth = 0usize;
         let end = self.tokens[self.pos..]
             .iter()
@@ -5248,18 +5787,18 @@ impl<'s> Parser<'s> {
         let outer_angles = self.saved_angle_tokens.take();
         self.pos = 0;
         self.value_context = ValueContext::BlockLambda;
-        let mapped = self.map_lambda(iterable).and_then(|value| {
+        let parsed = self.grouped_callback(parse).and_then(|value| {
             if self.peek(0).is_empty() {
                 Ok(value)
             } else {
-                Err(self.error("expected end of map lambda"))
+                Err(self.error(&format!("expected end of {builtin} lambda")))
             }
         });
         self.value_context = ValueContext::Block;
         self.tokens = outer_tokens;
         self.saved_angle_tokens = outer_angles;
         self.pos = callback_end;
-        mapped
+        parsed
     }
 
     /// Find the separator after the array without interpreting commas in
@@ -5283,31 +5822,102 @@ impl<'s> Parser<'s> {
         false
     }
 
+    /// Parse the iterable and initial accumulator before entering the callback
+    /// scope.
+    fn fold_call(&mut self, reverse: bool) -> Result<ParsedExpr, String> {
+        let iterable = self.with_value_grammar(|p| p.for_iterable(Braces::Struct))?;
+        self.expect(",")?;
+        let seed = self.with_value_grammar(Self::expr)?;
+        self.expect(",")?;
+        let fold = self.callback_operand(if reverse { "rfold" } else { "fold" }, |p| {
+            p.fold_callback(iterable, seed, reverse)
+        })?;
+        self.eat(",");
+        self.expect(")")?;
+        Ok(fold)
+    }
+
+    /// Lower a binary callback to a counted-loop body with carry-first
+    /// arguments.
+    fn fold_callback(
+        &mut self,
+        iterable: ParsedExpr,
+        seed: ParsedExpr,
+        reverse: bool,
+    ) -> Result<ParsedExpr, String> {
+        let (accumulator, element, result_type, body) = if self.eat("|") {
+            self.with_name_scope(|p| {
+                let accumulator = p.lambda_parameter()?;
+                p.hide_pattern_name(&accumulator.name);
+                p.expect(",")?;
+                let element = p.lambda_parameter()?;
+                if element.name != "_" && element.name == accumulator.name {
+                    return Err(p.error(&format!("duplicate lambda parameter '{}'", element.name)));
+                }
+                p.hide_pattern_name(&element.name);
+                let (result_type, body) = p.lambda_body(None)?;
+                Ok((accumulator, element, result_type, body))
+            })?
+        } else {
+            let name = self.name_or_qualified_member()?;
+            let turbofish = self.eat_turbofish();
+            // These binders cannot be spelled in BX, so explicit parametric
+            // arguments continue to refer to the surrounding lexical scope.
+            let accumulator = LambdaParameter {
+                name: FOLD_ACCUMULATOR_NAME.into(),
+                ty: None,
+            };
+            let element = LambdaParameter {
+                name: FOLD_ELEMENT_NAME.into(),
+                ty: None,
+            };
+            let args = vec![
+                Expr::Name(accumulator.name.clone()),
+                Expr::Name(element.name.clone()),
+            ];
+            let mut height = 0;
+            let call = if turbofish || self.peek(0) == "<" {
+                self.expect("<")?;
+                let parametrics = self.parametric_arguments(&name, &mut height)?;
+                Expr::ParametricCall {
+                    name,
+                    parametrics,
+                    args,
+                }
+            } else {
+                Expr::Call { name, args }
+            };
+            (accumulator, element, None, self.compose(height, call)?)
+        };
+        let (iterable, height) = iterable.into_iterable();
+        self.compose(
+            height.max(seed.height).max(body.height),
+            Expr::For(Box::new(ForLoop {
+                element: BindingPattern::Name(element.name),
+                accumulator: BindingPattern::Name(accumulator.name),
+                syntax: ForSyntax::Callback(FoldCallback {
+                    reverse,
+                    accumulator_type: accumulator.ty,
+                    element_type: element.ty,
+                    result_type,
+                }),
+                iterable,
+                body: body.value,
+                seed: seed.value,
+            })),
+        )
+    }
+
     /// Parse a unary map lambda in DSLX's pure expression grammar. An
     /// explicit return annotation requires a braced body.
     fn map_lambda(&mut self, iterable: ParsedExpr) -> Result<ParsedExpr, String> {
-        if self.eat("(") {
-            let mapped = self.nested(|parser| parser.map_lambda(iterable))?;
-            self.expect(")")?;
-            return Ok(mapped);
-        }
         self.expect("|")?;
-        let parameter = self.take_identifier(is_use_identifier)?;
-        let (parameter_type, result_type, body) = self.with_name_scope(|p| {
-            p.bind_local_name(&parameter);
-            let parameter_type = if p.eat(":") { Some(p.ty()?) } else { None };
-            p.eat(",");
-            p.expect("|")?;
-            let result_type = if p.eat("->") { Some(p.ty()?) } else { None };
-            p.hide_pattern_name(&parameter);
-            let body = if p.eat("{") {
-                p.value_scope()?
-            } else if result_type.is_some() {
-                return Err(p.error("lambda with an explicit result type requires a braced body"));
-            } else {
-                p.expr()?
-            };
-            Ok((parameter_type, result_type, body))
+        let (parameter, result_type, body) = self.with_name_scope(|p| {
+            // DSLX's map parameter is visible in its own annotation.
+            p.bind_local_name(p.peek(0));
+            let parameter = p.lambda_parameter()?;
+            let (result_type, body) = p.lambda_body(Some(&parameter.name))?;
+            Ok((parameter, result_type, body))
         })?;
         let (iterable, height) = iterable.into_iterable();
         self.compose(
@@ -5315,12 +5925,48 @@ impl<'s> Parser<'s> {
             Expr::Map(Box::new(MapExpr {
                 target: "map".into(),
                 iterable,
-                parameter,
-                parameter_type,
+                parameter: parameter.name,
+                parameter_type: parameter.ty,
                 result_type,
                 body: body.value,
             })),
         )
+    }
+
+    /// Read a lambda parameter's name and annotation in the supplied scope.
+    fn lambda_parameter(&mut self) -> Result<LambdaParameter, String> {
+        let name = self.take_identifier(is_use_identifier)?;
+        let ty = if self.eat(":") {
+            Some(self.ty()?)
+        } else {
+            None
+        };
+        Ok(LambdaParameter { name, ty })
+    }
+
+    /// Parse a pure lambda body with every parameter shadowing outer callables.
+    fn lambda_body(
+        &mut self,
+        map_parameter: Option<&str>,
+    ) -> Result<(Option<Type>, ParsedExpr), String> {
+        self.eat(",");
+        self.expect("|")?;
+        let result_type = if self.eat("->") {
+            Some(self.ty()?)
+        } else {
+            None
+        };
+        if let Some(parameter) = map_parameter {
+            self.hide_pattern_name(parameter);
+        }
+        let body = if self.eat("{") {
+            self.value_scope()?
+        } else if result_type.is_some() {
+            return Err(self.error("lambda with an explicit result type requires a braced body"));
+        } else {
+            self.expr()?
+        };
+        Ok((result_type, body))
     }
 
     /// Recognize a type formal, module alias or imported name before a literal
@@ -5445,15 +6091,7 @@ impl<'s> Parser<'s> {
             };
             index = after;
         } else if is_value_identifier(self.peek(0)) {
-            index += 1;
-            if self.tokens[index].text == "::" && self.tokens[index + 1].text != "<" {
-                index += 2;
-            }
-            if self.tokens.get(index).is_some_and(|t| t.text == "::")
-                && self.tokens[index + 1].text == "<"
-            {
-                index += 1;
-            }
+            index = self.pos + self.qualified_tail_offset(0);
             if self.tokens.get(index).is_some_and(|t| t.text == "<") {
                 let Some(end) = self.struct_arguments_end(index) else {
                     return false;
@@ -8186,12 +8824,16 @@ block i(clk, x: u8) -> u8 { inst(x) }
                 width: 8
             }
         );
+        assert_eq!(
+            parse_value_type("uN[8][2147483647]").unwrap(),
+            Type::array(Type::unsigned(8), 2_147_483_647),
+        );
         for invalid in [
             "(uN[8], Ordering)[3]",
             "(u84, uN[8])",
             "uN[8] extra",
             "uN[10000000]",
-            "uN[8][10000000]",
+            "uN[8][2147483648]",
             "uN[WIDTH]",
             "uN[8][WORDS]",
         ] {
@@ -9000,6 +9642,76 @@ block b(clk, xs: u8[2], x: u8) -> u8[2] {
     }
 
     #[test]
+    fn fold_callbacks_preserve_block_and_function_grammars() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+block wrapper(clk, xs: u8[2], x: u16) -> u16 {
+    rfold(xs, if x!=u16:0 { /* BX */ x } else { u16:0 }, ((|a:u16, e,| -> u16 {
+        let v!=e;
+        a | (v! as u16)
+    })),)
+}
+"#,
+        )?;
+        let Expr::For(fold) = &module.blocks[0].output else {
+            panic!("expected a counted loop");
+        };
+        assert_eq!(fold.accumulator, BindingPattern::Name("a".into()));
+        assert_eq!(fold.element, BindingPattern::Name("e".into()));
+        let carry = Type::Bits {
+            signed: false,
+            width: 16,
+        };
+        assert_eq!(
+            fold.syntax,
+            ForSyntax::Callback(FoldCallback {
+                reverse: true,
+                accumulator_type: Some(carry.clone()),
+                element_type: None,
+                result_type: Some(carry),
+            })
+        );
+        assert!(matches!(fold.seed, Expr::If { .. }));
+        assert!(matches!(fold.body, Expr::Scope { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn function_and_forward_block_declarations_can_shadow_fold() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+fn before(xs:u8[2]) -> u8 { fold(xs, u8:0, |a, x| a + x) }
+block wrapper(clk, a:u8, b:u8) -> u8 { fold(a, b, (a | b)) }
+fn fold(a:u8, b:u8, c:u8) -> u8 { a + b + c }
+fn after(a:u8, b:u8) -> u8 { fold(a, b, (a | b)) }
+"#,
+        )?;
+        assert!(matches!(&module.functions[0].body, Expr::For(fold) if fold.callback().is_some()));
+        for call in [&module.blocks[0].output, &module.functions[2].body] {
+            assert!(matches!(call, Expr::Call { name, args } if name == "fold"
+                && matches!(args.as_slice(), [Expr::Name(_), Expr::Name(_), Expr::Binary { .. }])));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fold_lambda_parameters_shadow_names_after_their_own_annotations() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+fn step(a: u32, x: u32) -> u32 { a + x }
+fn sum(xs: u8[1]) -> u8 {
+    fold(xs, u8:0,
+        |fold: uN[fold([u32:8], u32:0, step)],
+         rfold: uN[rfold([u32:8], u32:0, step)]| fold + rfold)
+}
+const_assert!(sum([u8:7]) == u8:7);
+"#,
+        )?;
+        crate::check_module(&module)?;
+        Ok(())
+    }
+
+    #[test]
     fn ordinary_calls_named_map_and_bitwise_or_remain_unambiguous() -> Result<(), String> {
         let module = parse_module(
             r#"
@@ -9182,6 +9894,85 @@ fn pack(x: Sample) -> (u8, u8) { (x.to_bits(), to_bits(x)) }
     }
 
     #[test]
+    fn derived_from_bits_preserves_fields_and_ordinary_calls() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+#[derive(FromBits, ToBits)]
+struct S { from_bits: u8 }
+#[derive(FromBits)] struct Decode { v: u8 }
+fn from_bits(x: u8) -> u8 { x }
+fn unpack(x: u8) -> (u8, u8, u8) {
+    (S::from_bits(x).from_bits, from_bits(x), helpers::from_bits(x))
+}
+fn generic<T: type>(x: u8) -> T { T::from_bits(x) }
+extern fn S::from_bits(x: u8) -> u8;
+block ordinary(clk, x: u8) -> u8 { S::from_bits(x) }
+"#,
+        )?;
+        assert!(module.structs[0].derives_to_bits && module.structs[0].derives_from_bits);
+        assert!(!module.structs[1].derives_to_bits && module.structs[1].derives_from_bits);
+        let Expr::Tuple(values) = &module.functions[1].body else {
+            panic!("expected three calls");
+        };
+        let Expr::Field { value, name } = &values[0] else {
+            panic!("expected a field projection");
+        };
+        assert_eq!(name, "from_bits");
+        for (call, target) in [(value.as_ref(), "S"), (&module.functions[2].body, "T")] {
+            assert!(matches!(call, Expr::TypeBuiltin { name, types, args }
+                if name == "from_bits" && types == &[Type::Named(target.into())]
+                && args == &names(["x"])));
+        }
+        assert!(matches!(&values[1], Expr::Call { name, .. } if name == "from_bits"));
+        assert!(matches!(&values[2], Expr::Call { name, .. } if name == "helpers::from_bits"));
+        assert!(
+            matches!(&module.blocks[0].output, Expr::Call { name, .. } if name == "S::from_bits")
+        );
+        for source in [
+            "#[derive(FromBits)] type Alias = u8;",
+            "#[derive(FromBits,)] struct S {}",
+            "#[derive(FromBits)] #[derive(ToBits)] struct S {}",
+            "#[derive(ToBits, Other)] struct S {}",
+        ] {
+            assert!(parse_module(source).is_err(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn associated_from_bits_call_and_map_keep_the_same_specialization() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+use lib;
+fn decode(x: u8) -> lib::Pair<3, 5> { lib::Pair<3, 5>::from_bits(x) }
+fn many(xs: u8[2]) -> lib::Pair<3, 5>[2] { map(xs, ((lib::Pair::<3, 5>::from_bits))) }
+"#,
+        )?;
+        let Expr::Map(map) = &module.functions[1].body else {
+            panic!("expected associated function");
+        };
+        assert!(map.parameter_type.is_none());
+        for (call, argument) in [
+            (&module.functions[0].body, "x"),
+            (&map.body, map.parameter.as_str()),
+        ] {
+            let Expr::TypeBuiltin { name, types, args } = call else {
+                panic!("expected a typed decoder");
+            };
+            assert_eq!(name, "from_bits");
+            assert_eq!(
+                types,
+                &[Type::Applied {
+                    name: "lib::Pair".into(),
+                    args: vec![3, 5]
+                }]
+            );
+            assert_eq!(args, &names([argument]));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn associated_to_bits_map_callbacks_keep_the_receiver_type() -> Result<(), String> {
         let module = parse_module(
             r#"
@@ -9305,7 +10096,7 @@ block wrapper(clk, xs: u8[2]) -> u8 {
         );
         assert!(matches!(&fold.accumulator, BindingPattern::Tuple(fields) if fields.len() == 2));
         assert!(
-            matches!(&fold.annotation, Some((Type::Tuple(items), Type::Tuple(carry))) if items.len() == 3 && carry.len() == 2)
+            matches!(&fold.syntax, ForSyntax::Counted(Some((Type::Tuple(items), Type::Tuple(carry)))) if items.len() == 3 && carry.len() == 2)
         );
         assert!(
             matches!(&fold.iterable, ForIterable::Array(Expr::Field { name, .. }) if name == "1")
@@ -9403,6 +10194,7 @@ block wrapper(clk, xs: u8[2]) -> u8 {
                 name,
                 ty,
                 value: Expr::UnrollFor(inner),
+                ..
             },
         ] = &fold.body[..]
         else {
@@ -9493,16 +10285,64 @@ block wrapper(clk, xs: u8[2]) -> u8 {
     }
 
     #[test]
-    fn unroll_height_includes_each_let_initializer() {
+    fn unroll_height_includes_let_initializers_and_wire_drivers() {
+        for binding in ["let x", "let x: u32; x"] {
+            let source = format!(
+                "block b(clk) -> u32 {{ unroll_for! (i, a) in 0..1 {{ {binding} = {}i; a }}(0) }}",
+                "i + ".repeat(MAX_SYNTAX_DEPTH - 1),
+            );
+            assert!(
+                parse_module(&source)
+                    .unwrap_err()
+                    .contains("expression tree exceeds")
+            );
+        }
+    }
+
+    #[test]
+    fn unroll_wire_spans_do_not_change_expression_identity() -> Result<(), String> {
+        let expr = "unroll_map! x in xs { let w: u8; w = x; w }";
         let source = format!(
-            "block b(clk) -> u32 {{ unroll_for! (i, a) in 0..1 {{ let x = {}i; a }}(0) }}",
-            "i + ".repeat(MAX_SYNTAX_DEPTH - 1),
+            r#"
+block a(clk, xs: u8[2]) -> u8[2] {{ {expr} }}
+block b(clk, xs: u8[2]) -> u8[2] {{ {expr} }}
+"#
         );
-        assert!(
-            parse_module(&source)
-                .unwrap_err()
-                .contains("expression tree exceeds")
-        );
+        let module = parse_module(&source)?;
+        for block in &module.blocks {
+            let Expr::UnrollMap(map) = &block.output else {
+                panic!("expected a map");
+            };
+            let spans = map.body_spans.as_deref().unwrap();
+            let driver = spans.statements[1];
+            assert_eq!(&source[driver.start..driver.end], "w = x;");
+            assert_eq!(&source[spans.output.start..spans.output.end], "w");
+        }
+        assert_eq!(module.blocks[0].output, module.blocks[1].output);
+        Ok(())
+    }
+
+    #[test]
+    fn test_loop_wire_does_not_retain_source_for_the_next_block() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+#[test] block example() {
+    let xs = unroll_map! x in u8:0..u8:1 { let w: u8; w = x; w };
+    assert_eq(xs, [u8:0]);
+}
+block delay(clk, x: u8) -> u8 { reg q: u8; q := x; q }
+"#,
+        )?;
+        assert!(module.blocks[0].source.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pure_unroll_bodies_reject_wire_declarations_and_drivers() {
+        for body in ["let w: u8; w = x; w", "x = x; x"] {
+            let source = format!("fn f(xs: u8[2]) -> u8[2] {{ unroll_map! x in xs {{ {body} }} }}");
+            assert!(parse_module(&source).is_err(), "{source}");
+        }
     }
 
     #[test]
@@ -9781,6 +10621,8 @@ block wrapper(clk, xs: u8[2]) -> u8 {
             "block b(clk) -> () { if true { () } }",
             "block b(clk) -> u8 { /* missing close",
             "extern fn f() -> u8 = \"missing close",
+            r#"extern fn f() -> u8 = "";"#,
+            "extern fn f() -> u8 = unquoted;",
             "pub extern fn f() -> u8;",
             "block b(clk, x: u8[2]) -> u8 { x[] }",
             "block b(clk, x: u8) -> u4 { x[+:u4] }",
@@ -9802,6 +10644,14 @@ block wrapper(clk, xs: u8[2]) -> u8 {
         let source = format!("block b(clk) -> bool {{ {}true }}", "!".repeat(10_000));
         assert!(
             parse_module(&source)
+                .unwrap_err()
+                .contains("syntax nesting exceeds")
+        );
+        let open = "(".repeat(MAX_SYNTAX_DEPTH + 1);
+        let close = ")".repeat(MAX_SYNTAX_DEPTH + 1);
+        let fold = format!("fn f(xs:u8[1]) -> u8 {{ fold(xs, u8:0, {open}|a, x| a + x{close}) }}");
+        assert!(
+            parse_module(&fold)
                 .unwrap_err()
                 .contains("syntax nesting exceeds")
         );

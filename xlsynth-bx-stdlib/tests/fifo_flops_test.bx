@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_flops_block::br_fifo_flops;
+
+// The three-parameter interface leaves pop unregistered. Reset keeps an
+// enabled array write, but the word cannot pop from the emptied FIFO.
+#[test]
+block unregistered_reset_write() {
+    reg word: u3;
+    let q = br_fifo_flops<2, 3, false>(true, word, true);
+    tick!(rst: true);
+    word := 5;
+    tick!(rst: true);
+    assert_eq((q.empty, q.pop_valid, q.pop_data), (true, false, 5));
+    word := 6;
+    tick!();
+    assert_eq((q.pop_valid, q.pop_data), (true, 6));
+}
+
+// The pop register holds the head. Only the stalled second word needs
+// the single backing row. Full rejects a push even on a simultaneous pop.
+#[test]
+block registered_bypass_one_row() {
+    reg push: bool;
+    reg word: u3;
+    reg ready: bool;
+    let q = br_fifo_flops<2, 3, true, true>(push, word, ready);
+    push := false;
+    word := 0;
+    ready := true;
+    tick!(rst: true);
+
+    push := true;
+    word := 1;
+    assert_eq((q.empty, q.pop_valid, q.items_next), (true, false, 1));
+    tick!();
+    ready := false;
+    word := 2;
+    assert_eq((q.pop_valid, q.pop_data, q.full_next), (true, 1, true));
+    tick!();
+    word := 3;
+    ready := true;
+    assert_eq((q.push_ready, q.pop_valid, q.pop_data, q.items_next), (false, true, 1, 1));
+    tick!();
+    word := 4;
+    assert_eq((q.push_ready, q.pop_valid, q.pop_data, q.items_next), (true, true, 2, 1));
+    tick!();
+
+    // A simultaneous pop and bypass replaces the head without a bubble.
+    // Reset with that head stalled and a younger word writing the row.
+    ready := false;
+    word := 5;
+    assert_eq((q.pop_valid, q.pop_data, q.full_next), (true, 4, true));
+    tick!(rst: true);
+    word := 6;
+    assert_eq((q.empty, q.pop_valid, q.slots), (true, false, 2));
+    tick!();
+    push := false;
+    ready := true;
+    assert_eq((q.pop_valid, q.pop_data, q.empty_next), (true, 6, true));
+    tick!();
+    assert_eq((q.empty, q.pop_valid), (true, false));
+}
+
+// Without bypass, a push must spend a cycle in RAM before the pop
+// register can present it, even when replacing the only word on a pop.
+#[test]
+block registered_buffered_latency() {
+    reg push: bool;
+    reg word: u3;
+    reg ready: bool;
+    let q = br_fifo_flops<3, 3, false, true>(push, word, ready);
+    push := false;
+    word := 0;
+    ready := true;
+    tick!(rst: true);
+
+    push := true;
+    word := 1;
+    assert_eq((q.empty, q.pop_valid, q.items_next), (true, false, 1));
+    tick!();
+    word := 2;
+    assert_eq((q.empty, q.pop_valid, q.items_next), (false, false, 2));
+    tick!();
+    ready := false;
+    push := false;
+    assert_eq((q.pop_valid, q.pop_data), (true, 1));
+    tick!();
+    ready := true;
+    assert_eq((q.pop_valid, q.pop_data), (true, 1));
+    tick!();
+    push := true;
+    word := 3;
+    assert_eq((q.pop_valid, q.pop_data, q.items_next), (true, 2, 1));
+    tick!();
+    push := false;
+    assert_eq((q.empty, q.pop_valid), (false, false));
+    tick!();
+    assert_eq((q.pop_valid, q.pop_data, q.empty_next), (true, 3, true));
+    tick!();
+
+    // Reset on the edge that would load the new head from RAM.
+    push := true;
+    word := 4;
+    tick!();
+    push := false;
+    assert_eq((q.empty, q.pop_valid), (false, false));
+    tick!(rst: true);
+    assert_eq((q.empty, q.pop_valid, q.slots), (true, false, 3));
+    assert_eq(q.pop_data, 4);
+    tick!();
+    assert_eq((q.empty, q.pop_valid), (true, false));
+}

@@ -3,13 +3,14 @@
 //! Connect a call's argument and result variables through its declared
 //! signature.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use super::conditions::ScalarConstant;
 use super::dimensions::BuiltinWidthConstraint;
 use super::expressions::Local;
-use super::{BindingInference, BodyChecker, ImportResolver, Member, StructTable, Term};
+use super::{BindingInference, BodyChecker, ImportResolver, Member, StructTable, StructUse, Term};
 use crate::ast::{
     CallParametricRef, CallbackParam, Expr, Param, ParametricBinding, SourceNode,
     StructArgumentRef, StructDef, StructLiteralArgs, StructParametricRef, Type,
@@ -96,14 +97,20 @@ pub(super) struct RecordField<'m> {
     bindings: Rc<CallBindings<'m>>,
 }
 
-/// Fully bound arguments of a native record whose nominal type may be needed by
-/// a factory.
+/// The known argument prefix of a native record whose nominal type may be
+/// needed by a factory or fold.
 pub(super) struct RecordApplication<'m> {
-    declaration: &'m StructDef,
-    arguments: Vec<BoundStructArgument>,
+    pub(super) declaration: &'m StructDef,
+    pub(super) arguments: Vec<BoundStructArgument>,
+    pub(super) argument_dependencies: DeferredApplications,
 }
 
 impl<'m> RecordApplication<'m> {
+    pub(super) fn is_bound(&self) -> bool {
+        self.arguments.len()
+            == self.declaration.type_params.len() + self.declaration.value_parametrics.len()
+    }
+
     /// Intern the fully bound BX record in the supplied checker's type table.
     pub(super) fn resolve_in(&self, checker: &mut BodyChecker<'_, 'm>) -> Result<Type, String> {
         checker.specialize_struct(
@@ -143,9 +150,127 @@ enum NominalSource {
         arguments: Vec<BoundStructArgument>,
         dependencies: DeferredApplications,
     },
+    FoldRecord {
+        fields: FoldRecordFields,
+        dependencies: DeferredApplications,
+    },
+}
+
+/// Solved field types that specialize a BX constructor in the fold's checker.
+pub(super) struct FoldRecordFields {
+    pub(super) name: String,
+    pub(super) arguments: Vec<BoundStructArgument>,
+    pub(super) fields: Vec<(usize, Type)>,
+}
+
+impl FoldRecordFields {
+    pub(super) fn resolve_in(
+        &self,
+        checker: &mut BodyChecker<'_, '_>,
+        dependencies: &DeferredApplications,
+        resolved: &mut BTreeMap<String, Type>,
+        depth: usize,
+    ) -> Result<Type, String> {
+        let template = checker
+            .structs
+            .template(&self.name)
+            .ok_or_else(|| format!("unknown struct template '{}'", self.name))?;
+        let mut types = Bindings::new(&template.type_params);
+        let arguments =
+            resolve_record_arguments(&self.arguments, dependencies, checker, resolved, depth)?;
+        for (formal, actual) in template.parametric_bindings().zip(arguments.iter()) {
+            if let (StructParametricRef::Type(name), BoundStructArgument::Type(ty)) =
+                (formal, actual)
+            {
+                types.match_input(&Type::Named(name.into()), ty, checker.structs)?;
+            }
+        }
+        let mut values =
+            InferredBindings::for_struct(&template.value_parametrics, self.arguments.len());
+        for (i, ty) in &self.fields {
+            let mut ty = ty.clone();
+            resolve_nominal_leaves(&mut ty, dependencies, checker, resolved, depth)?;
+            let formal = &template.fields[*i].ty;
+            types.infer_source_type(
+                formal,
+                &ty,
+                checker.structs,
+                /* contextual_projection= */ false,
+            )?;
+            values.infer(formal, &ty, checker.structs, checker.resolver)?;
+            values.finish_argument();
+        }
+        checker.specialize_struct(
+            template,
+            StructArguments {
+                explicit: &arguments,
+                inferred_types: Some(&types),
+                inferred_values: Some(&values),
+            },
+            depth,
+        )
+    }
+}
+
+/// Interpret the type arguments of a captured prefix in the same registry as
+/// the record's field types.
+fn resolve_record_arguments<'a>(
+    arguments: &'a [BoundStructArgument],
+    dependencies: &DeferredApplications,
+    checker: &mut BodyChecker<'_, '_>,
+    resolved: &mut BTreeMap<String, Type>,
+    depth: usize,
+) -> Result<Cow<'a, [BoundStructArgument]>, String> {
+    if dependencies.is_empty() {
+        return Ok(Cow::Borrowed(arguments));
+    }
+    let mut arguments = arguments.to_vec();
+    for argument in &mut arguments {
+        if let BoundStructArgument::Type(ty) = argument {
+            resolve_nominal_leaves(ty, dependencies, checker, resolved, depth)?;
+        }
+    }
+    Ok(Cow::Owned(arguments))
+}
+
+/// Replace captured nominal leaves with identities from the checker consuming
+/// the complete inferred type.
+pub(super) fn resolve_nominal_leaves(
+    ty: &mut Type,
+    dependencies: &DeferredApplications,
+    checker: &mut BodyChecker<'_, '_>,
+    resolved: &mut BTreeMap<String, Type>,
+    depth: usize,
+) -> Result<(), String> {
+    let mut pending = vec![ty];
+    while let Some(ty) = pending.pop() {
+        match ty {
+            Type::Named(name) if let Some(app) = dependencies.get(name) => {
+                *ty = app.resolve_in(checker, resolved, depth)?;
+            }
+            Type::Array { element, .. } => pending.push(element),
+            Type::Tuple(fields) => pending.extend(fields),
+            _ => { /* Other leaves already have their concrete identity. */ }
+        }
+    }
+    Ok(())
 }
 
 impl DeferredApplication {
+    pub(super) fn fold_record(
+        alias: String,
+        fields: FoldRecordFields,
+        dependencies: DeferredApplications,
+    ) -> Self {
+        Self {
+            alias,
+            source: NominalSource::FoldRecord {
+                fields,
+                dependencies,
+            },
+        }
+    }
+
     /// Resolve dependencies once in the same checker that interns the
     /// containing record.
     pub(super) fn resolve_in(
@@ -167,30 +292,22 @@ impl DeferredApplication {
             NominalSource::Imported(application) => {
                 application.resolve_in(checker.resolver, checker.structs)?
             }
+            NominalSource::FoldRecord {
+                fields,
+                dependencies,
+            } => fields.resolve_in(checker, dependencies, resolved, remaining)?,
             NominalSource::Record {
                 name,
                 arguments,
                 dependencies,
             } => {
-                for dependency in dependencies.values() {
-                    dependency.resolve_in(checker, resolved, remaining)?;
-                }
-                let mut arguments = arguments.clone();
-                for argument in &mut arguments {
-                    if let BoundStructArgument::Type(ty) = argument {
-                        let mut pending = vec![ty];
-                        while let Some(ty) = pending.pop() {
-                            match ty {
-                                Type::Named(name) if dependencies.contains_key(name) => {
-                                    *ty = resolved[name].clone()
-                                }
-                                Type::Array { element, .. } => pending.push(element),
-                                Type::Tuple(fields) => pending.extend(fields),
-                                _ => { /* Other argument types are already concrete. */ }
-                            }
-                        }
-                    }
-                }
+                let arguments = resolve_record_arguments(
+                    arguments,
+                    dependencies,
+                    checker,
+                    resolved,
+                    remaining,
+                )?;
                 let template = checker
                     .structs
                     .template(name)
@@ -739,11 +856,8 @@ impl<'m> BindingInference<'_, 'm> {
             );
         } else if let Ok(Some((subject, member))) = self.resolver.lookup(name) {
             let arguments = self.native_parametric_arguments(&subject, &member, parametrics);
-            if let Some((arguments, _)) = &arguments
-                && arguments
-                    .iter()
-                    .flatten()
-                    .any(|arg| matches!(arg, BoundParametricArgument::Type(_)))
+            if self.resolver.function_has_parametrics(&subject, &member)
+                && let Some((arguments, _)) = &arguments
                 && let Some(signature) = self.private_type_probe().and_then(|probe| {
                     probe
                         .resolver
@@ -1182,6 +1296,26 @@ impl<'m> BindingInference<'_, 'm> {
     ) -> Term {
         match (name, types, args) {
             ("all_ones!", [ty], []) => self.concrete(ty),
+            ("from_bits", [target], [input]) => {
+                let result = self.concrete(target);
+                // A literal bound earlier in the function receives the same
+                // width as a literal written directly in the decoder call.
+                let mut remaining = crate::check::MAX_TYPE_SIZE;
+                let mut private = false;
+                let width = self
+                    .scalar_probe_type(result, &mut remaining, &mut private)
+                    .and_then(|ty| {
+                        let Type::Named(name) = ty else { return None };
+                        let structs = if private {
+                            &self.type_probe.as_ref()?.structs
+                        } else {
+                            &*self.structs
+                        };
+                        Some(structs.named_shape(&name).ok()?.flat_bits)
+                    });
+                self.require_bits(*input, Some(false), width);
+                result
+            }
             ("bit_count" | "element_count", [ty], []) => {
                 self.concrete(ty);
                 self.canonical(&Type::unsigned(32))
@@ -1297,17 +1431,17 @@ impl<'m> BindingInference<'_, 'm> {
         value
     }
 
-    /// Build a constructor or annotated struct in the current lexical scope.
+    /// Build struct constraints in the current lexical scope.
     pub(super) fn lexical_struct(
         &mut self,
         name: &str,
         args: StructLiteralArgs<'_>,
-        is_annotation: bool,
+        usage: StructUse,
     ) -> Option<Term> {
         if self.aliases.contains_key(name) || self.types.is_some_and(|types| types.declares(name)) {
             return None;
         }
-        self.applied_struct(name, args, None, is_annotation)
+        self.applied_struct(name, args, None, usage)
     }
 
     /// Resolve an imported nominal type once its explicit constexpr arguments
@@ -1379,10 +1513,10 @@ impl<'m> BindingInference<'_, 'm> {
         name: &str,
         args: StructLiteralArgs<'_>,
         outer: Option<&CallBindings>,
-        is_annotation: bool,
+        usage: StructUse,
     ) -> Option<Term> {
         let Some(declaration) = self.structs.template(name) else {
-            return self.imported_record(name, args, outer, is_annotation);
+            return self.imported_record(name, args, outer, usage == StructUse::Annotation);
         };
         let mut formals = CallBindings {
             zero_binding: self.decls.zero_binding(name),
@@ -1425,6 +1559,9 @@ impl<'m> BindingInference<'_, 'm> {
                             }
                             self.dimension(Some(expr), formal, outer)
                         }
+                        None if usage == StructUse::Pattern => {
+                            self.dimension(None, formal, Some(&formals))
+                        }
                         _ => self.dimension(parameter.default.as_ref(), formal, Some(&formals)),
                     };
                     self.partial_bits.push((
@@ -1447,7 +1584,7 @@ impl<'m> BindingInference<'_, 'm> {
             let mut dependencies = DeferredApplications::new();
             let arguments = declaration
                 .parametric_bindings()
-                .map(|parameter| match parameter {
+                .map_while(|parameter| match parameter {
                     StructParametricRef::Type(name) => self
                         .record_argument_type(
                             formals.types[name],
@@ -1461,29 +1598,26 @@ impl<'m> BindingInference<'_, 'm> {
                         .cloned()
                         .map(BoundStructArgument::Value),
                 })
-                .collect::<Option<Vec<_>>>();
-            if let Some(arguments) = arguments {
-                if dependencies.is_empty() {
-                    self.record_applications.insert(
-                        record.0,
-                        RecordApplication {
-                            declaration,
-                            arguments,
+                .collect::<Vec<_>>();
+            let application = RecordApplication {
+                declaration,
+                arguments,
+                argument_dependencies: dependencies,
+            };
+            if application.argument_dependencies.is_empty() || !application.is_bound() {
+                self.record_applications.insert(record.0, application);
+            } else {
+                self.deferred_applications.insert(
+                    record.0,
+                    Rc::new(DeferredApplication {
+                        alias: format!("$inferred_record_{}", record.0),
+                        source: NominalSource::Record {
+                            name: declaration.name.clone(),
+                            arguments: application.arguments,
+                            dependencies: application.argument_dependencies,
                         },
-                    );
-                } else {
-                    self.deferred_applications.insert(
-                        record.0,
-                        Rc::new(DeferredApplication {
-                            alias: format!("$inferred_record_{}", record.0),
-                            source: NominalSource::Record {
-                                name: declaration.name.clone(),
-                                arguments,
-                                dependencies,
-                            },
-                        }),
-                    );
-                }
+                    }),
+                );
             }
             let bindings = Rc::new(formals);
             let fields = self.record_fields.entry(record.0).or_default();
@@ -1503,6 +1637,9 @@ impl<'m> BindingInference<'_, 'm> {
     /// Intern a concrete record on demand using the normal specialization and
     /// layout checks.
     pub(super) fn materialize_record(&mut self, root: usize) -> Option<Type> {
+        if !self.record_applications.get(&root)?.is_bound() {
+            return None;
+        }
         let application = self.record_applications.remove(&root)?;
         let mut checker = crate::check::BodyChecker::new(
             self.decls,
@@ -1524,6 +1661,44 @@ impl<'m> BindingInference<'_, 'm> {
         }
         self.nodes[root].nominal = Some(ty.clone());
         Some(ty)
+    }
+
+    /// Add an enclosing struct update's checked arguments to the carry class.
+    /// A constructor in the seed or callback supplies its remaining fields.
+    pub(super) fn constrain_record_prefix(
+        &mut self,
+        carry: Term,
+        name: &str,
+        arguments: &[BoundStructArgument],
+    ) {
+        let Some(declaration) = self.structs.template(name) else {
+            // Imported constructors retain their resolver's nominal identity.
+            return;
+        };
+        let record = self.fresh();
+        for (index, argument) in arguments.iter().enumerate() {
+            let term = self.member(record, Member::RecordArgument(name.into(), index));
+            match argument {
+                BoundStructArgument::Type(ty) => {
+                    let ty = self.canonical(ty);
+                    self.same(term, ty);
+                }
+                BoundStructArgument::Value(value) => self.partial_bits.push((
+                    term,
+                    value.value.to_bool().ok(),
+                    value.value.as_bits().ok().and_then(ir_bits_to_usize),
+                )),
+            }
+        }
+        self.record_applications.insert(
+            record.0,
+            RecordApplication {
+                declaration,
+                arguments: arguments.to_vec(),
+                argument_dependencies: DeferredApplications::new(),
+            },
+        );
+        self.same(carry, record);
     }
 
     /// Expand the requested field for each declaration that supplied its type.
@@ -1562,7 +1737,7 @@ impl<'m> BindingInference<'_, 'm> {
     fn formal(&mut self, ty: &Type, bindings: &CallBindings) -> Term {
         if let Some((name, args)) = ty.struct_application() {
             return self
-                .applied_struct(name, args, Some(bindings), /* is_annotation= */ true)
+                .applied_struct(name, args, Some(bindings), StructUse::Annotation)
                 .unwrap_or_else(|| self.fresh());
         }
         match ty {

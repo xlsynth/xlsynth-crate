@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Set up Boolector on Linux x86-64
+description: Install the pinned Boolector shared library for Ubuntu CI.
+runs:
+  using: composite
+  steps:
+    - name: Read the Boolector release checksum
+      id: release
+      shell: bash
+      run: echo "sha256=$(cat scripts/libboolector-rocky8.so.sha256)" >> "$GITHUB_OUTPUT"
+
+    - name: Restore Boolector shared library
+      id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/libboolector-rocky8.so
+        key: boolector-linux-x64-${{ steps.release.outputs.sha256 }}
+
+    - name: Verify and install Boolector
+      shell: bash
+      env:
+        BOOLECTOR_SHA256: ${{ steps.release.outputs.sha256 }}
+      run: |
+        library="$RUNNER_TEMP/libboolector-rocky8.so"
+        python3 scripts/download_and_verify.py elf "$library" \
+          https://github.com/xlsynth/boolector-build/releases/download/boolector-binaries-3.2.2/libboolector-rocky8.so \
+          --sha256 "$BOOLECTOR_SHA256" --reuse-valid-existing
+        sudo install -m 0644 "$library" /usr/lib/libboolector.so
+        sudo ldconfig
+        ldconfig -p | grep libboolector
+
+    - name: Save verified Boolector shared library
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/libboolector-rocky8.so
+        key: ${{ steps.cache.outputs.cache-primary-key }}

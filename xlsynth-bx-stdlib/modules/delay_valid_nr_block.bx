@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay_valid::{State, transfer};
+use delay_valid_block::Output;
+
+// No register has a reset value. A bubble advances even when its payload holds.
+block gated_stage<W: u32>(clk, valid: bool, data: bits[W]) -> (bool, bits[W]) {
+    reg valid_q: bool;
+    reg data_q: bits[W];
+    valid_q := valid;
+    if valid {
+        data_q := data;
+    }
+    (valid_q, data_q)
+}
+
+// Keep valid off the first payload register's input path when requested.
+block ungated_stage<W: u32>(clk, valid: bool, data: bits[W]) -> (bool, bits[W]) {
+    reg valid_q: bool;
+    reg data_q: bits[W];
+    valid_q := valid;
+    data_q := data;
+    (valid_q, data_q)
+}
+
+// Bedrock br_delay_valid_nr. Tap zero is live and occupies the low word.
+// With no stages the loop creates no registers and the input drives every port.
+#[allow(combinational_block)]
+pub block br_delay_valid_nr<N: u32 = {0}, W: u32, FIRST_STAGE_UNGATED: bool = {false}>
+    (clk, in_valid: bool, in: bits[W]) -> Output<W, N> {
+    const_assert!(W >= 1);
+    let live = Output<W, N> {
+        out_valid: in_valid, out: in,
+        out_valid_stages: in_valid as bits[N + 1],
+        out_stages: in as bits[W * (N + 1)],
+    };
+    let taps = unroll_for! (i, prev): (u32, Output<W, N>) in 0..N {
+        let (valid, data) = const if FIRST_STAGE_UNGATED && i == 0 {
+            ungated_stage(prev.out_valid, prev.out)
+        } else {
+            gated_stage(prev.out_valid, prev.out)
+        };
+        Output<W, N> {
+            out_valid: valid, out: data,
+            out_valid_stages: bit_slice_update(prev.out_valid_stages, i + 1, valid),
+            out_stages: bit_slice_update(prev.out_stages, (i + 1) * W, data),
+        }
+    }(live);
+
+    assert!(taps.out_valid_stages[0+:u1] == in_valid && taps.out_stages[0+:bits[W]] == in,
+            "live_input_tap");
+    assert!(taps.out_valid_stages[N+:u1] == taps.out_valid &&
+            taps.out_stages[(N * W)+:bits[W]] == taps.out, "last_tap_drives_output");
+    taps
+}
+
+#[test]
+block bubbles_hold_only_gated_payloads() {
+    reg valid: bool;
+    reg data: u8;
+    let gated = br_delay_valid_nr<2>(valid, data);
+    let ungated = br_delay_valid_nr<2, 8, true>(valid, data);
+
+    // Fill both stages before observing them; neither has a reset value.
+    valid := true;
+    data := u8:0x12;
+    tick!();
+    valid := false;
+    data := u8:0x34;
+    tick!();
+    assert_eq(gated.out_valid_stages, u3:0b100);
+    assert_eq(ungated.out_valid_stages, u3:0b100);
+    assert_eq(gated.out_stages, u24:0x12_12_34);
+    assert_eq(ungated.out_stages, u24:0x12_34_34);
+
+    // Both final stages hold the last word even as validity drops.
+    data := u8:0x56;
+    tick!();
+    assert_eq(gated.out_valid_stages, u3:0);
+    assert_eq(ungated.out_valid_stages, u3:0);
+    assert_eq(gated.out_stages, u24:0x12_12_56);
+    assert_eq(ungated.out_stages, u24:0x12_56_56);
+}
+
+// Use the reset-free DSLX transfer as an independent
+// reference. Predict from the actual taps, not an assumed initial value.
+// Only the proof harness takes an initial edge before the first comparison.
+block two_stage_contract<UNGATED: bool>(clk, in_valid: bool, in: u8) -> bool {
+    let taps = br_delay_valid_nr<2, 8, UNGATED>(in_valid, in);
+    let state = State<8, 2> {
+        valid: taps.out_valid_stages[1+:u2],
+        data: taps.out_stages[8+:u16],
+    };
+    let (_, next) = transfer<8, 2, UNGATED>(state, in_valid, in);
+    reg expected: State<8, 2>;
+    expected := next;
+    state == expected
+}
+
+#[invariant]
+block zero_stage_bypass(clk, in_valid: bool, in: u8) -> bool {
+    let taps = br_delay_valid_nr<0>(in_valid, in);
+    taps.out_valid == in_valid && taps.out == in
+}
+
+#[invariant]
+block gated_first_stage(clk, rst, in_valid: bool, in: u8) -> bool {
+    let matches = two_stage_contract<false>(in_valid, in);
+    matches
+}
+
+#[invariant]
+block ungated_first_stage(clk, rst, in_valid: bool, in: u8) -> bool {
+    let matches = two_stage_contract<true>(in_valid, in);
+    matches
+}

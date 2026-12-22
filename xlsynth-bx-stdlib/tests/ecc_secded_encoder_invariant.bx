@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use ecc_secded_encoder::ecc_secded_encode;
+use ecc_secded_encoder_block::{Output, br_ecc_secded_encoder};
+
+// The bypass tracks both input ports on every cycle, including reset and idle.
+#[invariant]
+block default_bypass(clk, rst, valid: bool, data: u4) -> bool {
+    let out = br_ecc_secded_encoder(valid, data);
+    let expected = ecc_secded_encode(data);
+    out.enc_valid == valid && out.enc_data == data &&
+    out.enc_parity == expected.parity && out.enc_codeword == expected.codeword
+}
+
+// With five data bits the codeword has three intervening pad bits. Both
+// public slices must track the raw codeword even on idle or reset cycles.
+fn slices_match(ports: Output<5>) -> bool {
+    ports.enc_data == ports.enc_codeword[0+:u5] && ports.enc_parity == ports.enc_codeword[8+:u5]
+}
+
+block one_stage<INPUT_STAGE: bool>(clk, valid: bool, data: u5) -> bool {
+    let out = br_ecc_secded_encoder<5, INPUT_STAGE, {!INPUT_STAGE}>(valid, data);
+    reg expected_valid: bool = false;
+    reg expected_word: u13;
+    expected_valid := valid;
+    expected_word := if valid { ecc_secded_encode(data).codeword } else { out.enc_codeword };
+    // The input register always feeds the encoder, even before the first
+    // transaction. An uninitialized output register may contain any 13 bits.
+    let input_encoded = !INPUT_STAGE || out.enc_codeword == ecc_secded_encode(out.enc_data).codeword;
+    out.enc_valid == expected_valid && out.enc_codeword == expected_word &&
+    slices_match(out) && input_encoded
+}
+
+#[invariant]
+block input_register(clk, rst, valid: bool, data: u5) -> bool {
+    let matches = one_stage<true>(valid, data);
+    matches
+}
+
+#[invariant]
+block output_register(clk, rst, valid: bool, data: u5) -> bool {
+    let matches = one_stage<false>(valid, data);
+    matches
+}
+
+#[invariant]
+block both_registers(clk, rst, valid: bool, data: u5) -> bool {
+    let out = br_ecc_secded_encoder<5, true, true>(valid, data);
+    reg valids: u2 = 0;
+    reg pending: u5;
+    reg expected_word: u13;
+    reg after_reset: bool = false;
+    valids := valids[0+:u1] ++ valid;
+    pending := data;
+    expected_word := if valids[0+:u1] {
+        ecc_secded_encode(pending).codeword
+    } else { out.enc_codeword };
+    // On the initial reset edge the DUT's pre-reset input stage is arbitrary.
+    // The directed reset test checks capture from a known pending transaction.
+    after_reset := true;
+    out.enc_valid == valids[1+:u1] && slices_match(out) &&
+    (!after_reset || out.enc_codeword == expected_word)
+}

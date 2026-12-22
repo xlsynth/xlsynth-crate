@@ -392,6 +392,16 @@ impl<'a> TypedDslxAotPackageBuilder<'a> {
         &self,
         out_dir: &Path,
     ) -> Result<GeneratedTypedDslxAotPackage, CompilerError> {
+        self.build_with_out_dir_and_metadata(out_dir)
+            .map(|(generated, _)| generated)
+    }
+
+    /// Emits the package into `out_dir` and returns the metadata used for its
+    /// wrapper.
+    pub fn build_with_out_dir_and_metadata(
+        &self,
+        out_dir: &Path,
+    ) -> Result<(GeneratedTypedDslxAotPackage, PirAotPackageMetadata), CompilerError> {
         if self.name.is_empty() {
             return Err(CompilerError::InvalidArgument(
                 "AOT package name must not be empty".into(),
@@ -466,14 +476,15 @@ impl<'a> TypedDslxAotPackageBuilder<'a> {
             .cargo_metadata(true)
             .object(&object_file)
             .compile(&package_object_name);
-        Ok(GeneratedTypedDslxAotPackage {
+        let generated = GeneratedTypedDslxAotPackage {
             rust_file,
             object_file,
             entrypoints: ordered_entrypoints
                 .into_iter()
                 .map(|(_, entrypoint_artifact)| entrypoint_artifact)
                 .collect(),
-        })
+        };
+        Ok((generated, metadata))
     }
 }
 
@@ -1828,9 +1839,7 @@ use xlsynth_pir_compiler_runtime::{{
     ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
     xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
     xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-    xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-    xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-    xlsynth_pir_runtime_wide_unary_op,
+    xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
 }};
 
 unsafe extern "C" {{
@@ -1855,9 +1864,6 @@ static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
         xlsynth_pir_record_cover_predicate as *const () as usize,
         xlsynth_pir_record_trace as *const () as usize,
         xlsynth_pir_runtime_wide_binop as *const () as usize,
-        xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
-        xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
-        xlsynth_pir_runtime_wide_unary_op as *const () as usize,
         xlsynth_pir_runtime_wide_mulp as *const () as usize,
     ]);
 }}

@@ -2,10 +2,12 @@
 
 //! Faithful lowering of standard XLS scalar and aggregate operations.
 
-use xlsynth_pir::ir::{Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
+use xlsynth_pir::ir::{ArrayTypeData, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
 use xlsynth_pir::math::ceil_log2;
 use xlsynth_pir::{IrBits, IrValue};
-use xlsynth_vast::{Expr, GenerateLoop, LiteralFormat, LogicRef, VastError};
+use xlsynth_vast::{
+    Expr, GenerateLoop, IndexableExpr, LiteralFormat, LogicRef, VastError, VastStatementBlock,
+};
 
 use crate::BlockCodegenError;
 use crate::block::{BlockEmitter, Value, unsupported_invoke, validate_external_identifier};
@@ -22,7 +24,7 @@ impl BlockEmitter<'_, '_> {
                     indices,
                     ..
                 } if !indices.is_empty() => {
-                    self.emit_generated_array_update(node_ref, *array, *value, indices)?;
+                    self.emit_array_update(node_ref, *array, *value, indices)?;
                     return Ok(());
                 }
                 NodePayload::ArraySlice {
@@ -45,6 +47,7 @@ impl BlockEmitter<'_, '_> {
                 output_enable,
             } => {
                 self.emit_pin_drive(self.inout_nets[net.as_str()].expr, *drive, *output_enable)?;
+                self.mark_emitted(node_ref);
                 None
             }
             NodePayload::ExtInstantiationInout {
@@ -54,6 +57,7 @@ impl BlockEmitter<'_, '_> {
             } => {
                 let value = self.instance_inout(net);
                 self.connect_instance_port(instantiation, port_name, value);
+                self.mark_emitted(node_ref);
                 None
             }
             NodePayload::InstantiationInput {
@@ -63,6 +67,7 @@ impl BlockEmitter<'_, '_> {
             } => {
                 if let Some(value) = self.values[arg.index] {
                     self.connect_instance_port(instantiation, port_name, value);
+                    self.mark_emitted(node_ref);
                 }
                 None
             }
@@ -80,6 +85,7 @@ impl BlockEmitter<'_, '_> {
                 let value = Value::signal(signal).with_type(&node.ty);
                 self.connect_instance_port(instantiation, port_name, value);
                 self.values[node_ref.index] = Some(value);
+                self.mark_emitted(node_ref);
                 return Ok(());
             }
             NodePayload::Assert {
@@ -90,11 +96,13 @@ impl BlockEmitter<'_, '_> {
             } => {
                 if self.options.emit_asserts {
                     self.emit_assertion(*activate, message, label)?;
+                    self.mark_emitted(node_ref);
                 }
                 None
             }
             NodePayload::Cover { predicate, label } => {
                 self.emit_cover(*predicate, label)?;
+                self.mark_emitted(node_ref);
                 None
             }
             NodePayload::Trace {
@@ -104,6 +112,7 @@ impl BlockEmitter<'_, '_> {
                 ..
             } => {
                 self.emit_trace(*activated, format, operands)?;
+                self.mark_emitted(node_ref);
                 None
             }
             NodePayload::Nil
@@ -426,8 +435,8 @@ impl BlockEmitter<'_, '_> {
 
     /// Casts an expression to its precisely required packed width.
     fn width_cast(&mut self, width: usize, expression: Expr) -> Expr {
-        let size = self.file.make_unsized_decimal_literal(width as i32);
-        self.file.make_width_cast(&size, &expression)
+        let width = i64::try_from(width).expect("packed width must fit in i64");
+        self.file.make_width_cast_i64(width, &expression)
     }
 
     /// Extracts one statically located packed slice from a value expression.
@@ -560,49 +569,28 @@ impl BlockEmitter<'_, '_> {
         Ok(expression)
     }
 
-    /// Preserves XLS division-by-zero semantics for signed and unsigned values.
+    /// Emits a division or remainder helper with XLS overflow and zero-divisor
+    /// semantics.
     pub(crate) fn emit_division(
         &mut self,
+        body: VastStatementBlock,
+        result: Expr,
         op: Binop,
         lhs: Value,
         rhs: Value,
-        lhs_width: usize,
-        rhs_width: usize,
-        result_width: usize,
-    ) -> Result<Expr, BlockCodegenError> {
-        let rhs_zero = self.zero(rhs_width)?;
-        let is_zero = self.file.make_eq(&rhs.expr, &rhs_zero);
-        let left = if matches!(op, Binop::Sdiv | Binop::Smod) {
-            let resized = self.resize_signed(lhs, lhs_width, result_width)?;
-            self.signed(resized)?
-        } else {
-            self.resize_unsigned(lhs, lhs_width, result_width)?
-        };
-        let right = if matches!(op, Binop::Sdiv | Binop::Smod) {
-            let resized = self.resize_signed(rhs, rhs_width, result_width)?;
-            self.signed(resized)?
-        } else {
-            self.resize_unsigned(rhs, rhs_width, result_width)?
-        };
-        let mut arithmetic = if matches!(op, Binop::Umod | Binop::Smod) {
-            self.file.make_mod(&left, &right)
-        } else {
-            self.file.make_div(&left, &right)
-        };
-        if matches!(op, Binop::Sdiv | Binop::Smod) {
-            arithmetic = self.file.make_function_call("$unsigned", &[&arithmetic])?;
-        }
-        if op == Binop::Sdiv {
+        width: usize,
+    ) -> Result<(), BlockCodegenError> {
+        let zero = self.zero(width)?;
+        let is_zero = self.file.make_eq(&rhs.expr, &zero);
+        let signed = matches!(op, Binop::Sdiv | Binop::Smod);
+        let (body, on_zero) = if signed {
             let minimum = self
-                .literal(
-                    &IrValue::signed_min_bits(result_width),
-                    &Type::Bits(result_width),
-                )?
+                .literal(&IrValue::signed_min_bits(width), &Type::Bits(width))?
                 .expect("signed division has nonzero result width");
             let negative_one = self
                 .literal(
-                    &IrValue::from_bits(&IrBits::all_ones(result_width)),
-                    &Type::Bits(result_width),
+                    &IrValue::from_bits(&IrBits::all_ones(width)),
+                    &Type::Bits(width),
                 )?
                 .expect("signed division has nonzero result width");
             let numerator_is_minimum = self.file.make_eq(&lhs.expr, &minimum);
@@ -610,30 +598,46 @@ impl BlockEmitter<'_, '_> {
             let overflow = self
                 .file
                 .make_logical_and(&numerator_is_minimum, &denominator_is_negative_one);
-            arithmetic = self.file.make_ternary(&overflow, &minimum, &arithmetic);
-        }
-        let on_zero = match op {
-            Binop::Udiv => self.file.make_unsized_one_literal(),
-            Binop::Umod | Binop::Smod => self.zero(result_width)?,
-            Binop::Sdiv => {
-                let sign = self.static_slice(lhs, lhs_width - 1, 1);
-                let min = self
-                    .literal(
-                        &IrValue::signed_min_bits(result_width),
-                        &Type::Bits(result_width),
-                    )?
-                    .expect("signed minimum has nonzero width");
+            // Some simulators evaluate both arms of a ternary and trap
+            // on MIN / -1 or MIN % -1. Keep the operator in the else block.
+            let guard = self.file.block_add_cond(body, &overflow);
+            let exceptional = self.file.conditional_then_block(guard);
+            let wrapped = if op == Binop::Sdiv { minimum } else { zero };
+            self.file
+                .block_add_blocking_assignment(exceptional, &result, &wrapped);
+            let on_zero = if op == Binop::Sdiv {
+                let sign = self.static_slice(lhs, width - 1, 1);
                 let max = self
-                    .literal(
-                        &IrValue::signed_max_bits(result_width),
-                        &Type::Bits(result_width),
-                    )?
+                    .literal(&IrValue::signed_max_bits(width), &Type::Bits(width))?
                     .expect("signed maximum has nonzero width");
-                self.file.make_ternary(&sign, &min, &max)
-            }
-            _ => unreachable!("division helper receives only division or modulo"),
+                self.file.make_ternary(&sign, &minimum, &max)
+            } else {
+                zero
+            };
+            (self.file.conditional_add_else(guard), on_zero)
+        } else if op == Binop::Udiv {
+            (body, self.file.make_unsized_one_literal())
+        } else {
+            (body, zero)
         };
-        Ok(self.file.make_ternary(&is_zero, &on_zero, &arithmetic))
+
+        let (left, right) = if signed {
+            (self.signed(lhs.expr)?, self.signed(rhs.expr)?)
+        } else {
+            (lhs.expr, rhs.expr)
+        };
+        let mut arithmetic = if matches!(op, Binop::Umod | Binop::Smod) {
+            self.file.make_mod(&left, &right)
+        } else {
+            self.file.make_div(&left, &right)
+        };
+        if signed {
+            arithmetic = self.file.make_function_call("$unsigned", &[&arithmetic])?;
+        }
+        let value = self.file.make_ternary(&is_zero, &on_zero, &arithmetic);
+        self.file
+            .block_add_blocking_assignment(body, &result, &value);
+        Ok(())
     }
 
     /// Constructs the public XLS simulation offset at the partial-product
@@ -748,6 +752,9 @@ impl BlockEmitter<'_, '_> {
                 let name = self.unique_name(&format!("{name}__dim{dimension}"));
                 let data_type = self.value_type(ty)?;
                 let signal = self.file.add_logic(self.module, &name, &data_type)?;
+                if let Some(sources) = &mut self.sources {
+                    sources.auxiliary.push((node_ref, signal));
+                }
                 let assignment = self
                     .file
                     .make_continuous_assignment(&signal.to_expr(), &value.expr);
@@ -810,14 +817,7 @@ impl BlockEmitter<'_, '_> {
         index: Expr,
         element_type: &Type,
     ) -> Result<Value, BlockCodegenError> {
-        let source = value
-            .indexable
-            .filter(|_| value.array_rank != 0)
-            .ok_or_else(|| {
-                BlockCodegenError::InvalidBlock(
-                    "array elements require a materialized packed-array signal".to_owned(),
-                )
-            })?;
+        let source = value.packed_array()?;
         let selected = self.file.make_index_expr(&source, &index);
         let indexable = selected.to_indexable_expr();
         Ok(Value {
@@ -829,8 +829,9 @@ impl BlockEmitter<'_, '_> {
         .with_type(element_type))
     }
 
-    /// Emits nested generate loops for one- or multi-dimensional array updates.
-    fn emit_generated_array_update(
+    /// Use packed assignments for a fixed path, or generate loops for a dynamic
+    /// one.
+    fn emit_array_update(
         &mut self,
         node_ref: NodeRef,
         array: NodeRef,
@@ -847,24 +848,39 @@ impl BlockEmitter<'_, '_> {
                     "array_update has too many indices".to_owned(),
                 ));
             };
-            dimensions.push((
-                array_type.element_count,
-                array_type.element_type.as_ref(),
-                index,
-            ));
+            if let Some(&position) = self.constant_update_indices.get(&index)
+                && position >= array_type.element_count
+            {
+                // One invalid dimension makes the entire update a no-op,
+                // even if other indices are dynamic or assumed in bounds.
+                self.values[node_ref.index] = Some(self.assign_node(node_ref, source.expr)?);
+                return Ok(());
+            }
+            dimensions.push((array_type, index));
             current = &array_type.element_type;
         }
         let signal = self.declare_node(node_ref)?;
         let target = Value::signal(signal).with_type(self.block.get_node_ty(node_ref));
+        self.values[node_ref.index] = Some(target);
+        if self.update_indices_are_constant(indices) {
+            self.emit_constant_array_update(
+                target.packed_array()?,
+                source.packed_array()?,
+                replacement.expr,
+                &dimensions,
+            );
+            return Ok(());
+        }
+
         let mut destination = target;
         let mut parent = None;
         let mut index_matches = None;
-
-        for (dimension, (count, element_type, index_ref)) in dimensions.into_iter().enumerate() {
-            let generated = self.make_array_generate_loop(signal, parent, dimension, count)?;
+        for (dimension, (array_type, index_ref)) in dimensions.into_iter().enumerate() {
+            let generated =
+                self.make_array_generate_loop(signal, parent, dimension, array_type.element_count)?;
             let variable = self.file.generate_genvar(generated).to_expr();
-            destination = self.array_element(destination, variable, element_type)?;
-            source = self.array_element(source, variable, element_type)?;
+            destination = self.array_element(destination, variable, &array_type.element_type)?;
+            source = self.array_element(source, variable, &array_type.element_type)?;
             let index = self.numeric_value(index_ref)?;
             let matched = self.file.make_eq(&index.expr, &variable);
             index_matches = Some(if let Some(previous) = index_matches {
@@ -882,8 +898,69 @@ impl BlockEmitter<'_, '_> {
             .make_ternary(&matched, &replacement.expr, &source.expr);
         self.file
             .generate_add_continuous_assignment(generated, &destination.expr, &selected);
-        self.values[node_ref.index] = Some(target);
         Ok(())
+    }
+
+    /// Copy the untouched packed ranges and recurse only into the selected
+    /// element. Each `path` entry pairs an array dimension with its index node.
+    ///
+    /// After loop expansion, `constant_update_indices` maps index nodes to
+    /// unsigned positions. Literals and zero-width indices are constant;
+    /// computed indices qualify only if PIR proves every bit known (e.g. a
+    /// zero-extended `counted_for` induction variable).
+    ///
+    /// `emit_array_update` calls this only after checking that every node is
+    /// in the map and its position is in bounds. A known out-of-bounds index
+    /// makes the update a no-op; otherwise any unknown index requires a loop.
+    fn emit_constant_array_update(
+        &mut self,
+        target: IndexableExpr,
+        source: IndexableExpr,
+        replacement: Expr,
+        path: &[(&ArrayTypeData, NodeRef)],
+    ) {
+        let Some((&(dimension, index_ref), rest)) = path.split_first() else {
+            let assignment = self
+                .file
+                .make_continuous_assignment(&target.to_expr(), &replacement);
+            self.file
+                .add_member_continuous_assignment(self.module, assignment);
+            return;
+        };
+        let index = self.constant_update_indices[&index_ref];
+        let count = dimension.element_count;
+        if index + 1 < count {
+            self.copy_array_range(target, source, count - 1, index + 1);
+        }
+        // value_type has already checked that each packed dimension fits i64.
+        let element = self.file.make_index(&target, index as i64);
+        let original = self.file.make_index(&source, index as i64);
+        self.emit_constant_array_update(
+            element.to_indexable_expr(),
+            original.to_indexable_expr(),
+            replacement,
+            rest,
+        );
+        if index > 0 {
+            self.copy_array_range(target, source, index - 1, 0);
+        }
+    }
+
+    /// Copy one nonempty range of complete packed elements.
+    fn copy_array_range(
+        &mut self,
+        target: IndexableExpr,
+        source: IndexableExpr,
+        hi: usize,
+        lo: usize,
+    ) {
+        let target = self.file.make_slice(&target, hi as i64, lo as i64);
+        let source = self.file.make_slice(&source, hi as i64, lo as i64);
+        let assignment = self
+            .file
+            .make_continuous_assignment(&target.to_expr(), &source.to_expr());
+        self.file
+            .add_member_continuous_assignment(self.module, assignment);
     }
 
     /// Emits a generated array slice while preserving saturating XLS indexing.
@@ -953,7 +1030,7 @@ impl BlockEmitter<'_, '_> {
         let limit = self.generate_index_literal(count)?;
         Ok(if let Some(parent) = parent {
             self.file
-                .generate_add_generate_loop(parent, &variable, &zero, &limit, Some(&label))
+                .generate_add_generate_loop(parent, &variable, &zero, &limit, Some(&label))?
         } else {
             self.file
                 .add_generate_loop(self.module, &variable, &zero, &limit, Some(&label))?
@@ -1025,14 +1102,13 @@ impl BlockEmitter<'_, '_> {
     ) -> Result<Expr, BlockCodegenError> {
         let selected = self.numeric_value(selector)?;
         let selector_width = self.block.get_node_ty(selector).bit_count();
-        let mut result = if let Some(default) = default {
-            self.required_value(default)?.expr
-        } else {
-            self.required_value(*cases.last().ok_or_else(|| {
+        let (fallback, cases) = match &default {
+            Some(default) => (default, cases),
+            None => cases.split_last().ok_or_else(|| {
                 BlockCodegenError::InvalidBlock("sel requires a case or default".to_owned())
-            })?)?
-            .expr
+            })?,
         };
+        let mut result = self.required_value(*fallback)?.expr;
         for (index, &case) in cases.iter().enumerate().rev() {
             let index_value = self.sized_usize(selector_width, index)?;
             let condition = self.file.make_eq(&selected.expr, &index_value);

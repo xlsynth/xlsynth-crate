@@ -7,6 +7,91 @@ use xlsynth_bx::{
 };
 
 #[test]
+fn unrolled_aggregate_operations_charge_generated_layouts_and_reuse_existing_wires()
+-> Result<(), String> {
+    let mut types = vec!["struct S0 { a: bool, b: bool }".to_owned()];
+    for index in 1..=8 {
+        let child = index - 1;
+        types.push(format!("struct S{index} {{ a: S{child}, b: S{child} }}"));
+    }
+    let types = types.join("\n");
+    let source = |result, body| {
+        format!("{types}\nfn sample(flag: bool, left: S8, right: S8) -> {result} {{ {body} }}")
+    };
+    for (result, body) in [
+        (
+            "S8[512]",
+            "unroll_map! _ in u32:0..u32:512 { if flag { left } else { right } }",
+        ),
+        (
+            "S8",
+            "unroll_for! (_, acc) in u32:0..u32:512 { match flag { true => acc, _ => right } }(left)",
+        ),
+        (
+            "bool[512]",
+            "unroll_map! _ in u32:0..u32:512 { let chose = if flag { left } else { right }; chose == left }",
+        ),
+    ] {
+        let error = check_module(&parse_module(&source(result, body))?).unwrap_err();
+        assert!(
+            error.contains("unrolled expression exceeds the function expansion limit"),
+            "{body}: {error}"
+        );
+    }
+    for body in [
+        "unroll_map! _ in u32:0..u32:512 { left }",
+        "unroll_map! _ in u32:0..u32:512 { if flag { left } else { left } }",
+    ] {
+        compile(
+            &source("S8[512]", body),
+            empty_package("reuse"),
+            ResetBehavior::default(),
+        )?;
+    }
+    // The dimension witness comes from the tuples' first field. Rebuilding
+    // the generic argument also selects every projected field of S8.
+    for argument in [
+        "if flag { (u8:1, left) } else { (u8:2, right) }",
+        "match flag { true => (u8:1, left), _ => (u8:2, right) }",
+    ] {
+        let sample = |count| {
+            format!(
+                "{types}\nfn take<W: u32>(pair: (uN[W], S8)) -> bool {{ true }}
+             fn sample(flag: bool, left: S8, right: S8) -> bool[{count}] {{
+                 unroll_map! _ in u32:0..u32:{count} {{ take({argument}) }}
+             }}"
+            )
+        };
+        check_module(&parse_module(&sample(16))?)?;
+        let error = check_module(&parse_module(&sample(64))?).unwrap_err();
+        assert!(
+            error.contains("unrolled expression exceeds the function expansion limit"),
+            "{argument}: {error}"
+        );
+    }
+    // A constexpr dependency on the type witness still leaves a fresh slice
+    // in each iteration. S8[1] has 1,024 IR descriptor nodes.
+    let slices = |count| {
+        format!(
+            r#"{types}
+        const_assert!(true);
+        fn sample(xs: S8[1], start: u8, witness: S8[1]) -> u32 {{
+            unroll_for! (_, a) in u32:0..u32:{count} {{
+                array_size(array_slice(xs, start, witness))
+            }}(u32:1)
+        }}"#
+        )
+    };
+    check_module(&parse_module(&slices(1024))?)?;
+    let error = check_module(&parse_module(&slices(1025))?).unwrap_err();
+    assert!(
+        error.contains("unrolled expression exceeds the function expansion limit"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn nested_map_inputs_and_bodies_compile_on_a_small_stack() -> Result<(), String> {
     thread::Builder::new()
         .stack_size(1 << 20)

@@ -4,8 +4,15 @@
 
 use crate::IrValue;
 use crate::ir::{self, Binop, Fn, NaryOp, Node, NodeGraph, NodePayload, NodeRef, Package, Type};
+use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// Content address used by the cone and MFFC manifests. Hash the final text
+/// because each output format can produce a different graph.
+pub fn ir_text_sha256(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
 
 /// Bitwise operations recognized when classifying trivial function bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,17 +168,15 @@ pub fn external_function_references(f: &Fn) -> BTreeSet<String> {
 /// Names referenced by call, map, and loop nodes in this function or block.
 /// Includes all stored nodes and keeps self-references for cycle validation.
 pub fn direct_function_references(graph: &NodeGraph) -> BTreeSet<&str> {
+    callees_in_node_order(graph).collect()
+}
+
+/// Enumerates call sites in storage order, independent of linker renaming.
+pub(crate) fn callees_in_node_order(graph: &NodeGraph) -> impl DoubleEndedIterator<Item = &str> {
     graph
         .nodes
         .iter()
-        .filter_map(|node| match &node.payload {
-            NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
-                Some(to_apply.as_str())
-            }
-            NodePayload::CountedFor { body, .. } => Some(body.as_str()),
-            _ => None,
-        })
-        .collect()
+        .filter_map(|node| node.payload.callee_name())
 }
 
 /// Returns true when `f` references another function via `invoke`, `map`, or
@@ -395,15 +400,7 @@ pub fn operands(payload: &NodePayload) -> Vec<NodeRef> {
 /// Block state and instantiation nodes are intentionally excluded:
 /// reachability of those nodes is determined by block-to-function conversion.
 pub fn is_observable_effect_root(payload: &NodePayload) -> bool {
-    matches!(
-        payload,
-        NodePayload::Assert { .. }
-            | NodePayload::Trace { .. }
-            | NodePayload::Cover { .. }
-            | NodePayload::Invoke { .. }
-            | NodePayload::Map { .. }
-            | NodePayload::CountedFor { .. }
-    )
+    payload.is_side_effecting() || payload.callee_name().is_some()
 }
 
 /// Orders every stored node after its operands using iterative DFS.
@@ -471,6 +468,127 @@ pub fn get_topological(f: &NodeGraph) -> Vec<NodeRef> {
     topo_from_nodes(&f.nodes)
 }
 
+/// A strongly connected group of IR nodes. Members have no dependency order
+/// within the group.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Scc {
+    /// The IR nodes in this component.
+    pub nodes: Vec<NodeRef>,
+    /// True for a multi-node cycle or a single node that depends on itself.
+    pub cyclic: bool,
+}
+
+/// A graph dependency refers to a node outside the graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidDependency {
+    pub node: NodeRef,
+    pub dependency: NodeRef,
+}
+
+impl std::fmt::Display for InvalidDependency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "node {} references missing node {}",
+            self.node.index, self.dependency.index
+        )
+    }
+}
+
+impl std::error::Error for InvalidDependency {}
+
+/// Finds strongly connected components using IR operands and caller-supplied
+/// dependencies. Components are returned in dependency order, including Nil
+/// and unreachable nodes. The callback is called once for each stored node.
+/// Cycles are valid; only an invalid dependency is an error.
+pub fn get_sccs<I>(
+    graph: &NodeGraph,
+    mut extra_dependencies: impl FnMut(NodeRef) -> I,
+) -> Result<Vec<Scc>, InvalidDependency>
+where
+    I: IntoIterator<Item = NodeRef>,
+{
+    let n = graph.nodes.len();
+    let mut dependencies = vec![Vec::new(); n];
+    for (index, node) in graph.nodes.iter().enumerate() {
+        let node_ref = NodeRef { index };
+        for dependency in operands(&node.payload)
+            .into_iter()
+            .chain(extra_dependencies(node_ref))
+        {
+            if dependency.index >= n {
+                return Err(InvalidDependency {
+                    node: node_ref,
+                    dependency,
+                });
+            }
+            dependencies[index].push(dependency.index);
+        }
+    }
+    Ok(sccs_from_dependencies(&dependencies))
+}
+
+/// Kosaraju's algorithm on validated edges, including implicit block wiring.
+pub(crate) fn sccs_from_dependencies(dependencies: &[Vec<usize>]) -> Vec<Scc> {
+    let n = dependencies.len();
+    let mut users = vec![Vec::new(); n];
+    for (index, inputs) in dependencies.iter().enumerate() {
+        for &input in inputs {
+            users[input].push(index);
+        }
+    }
+
+    // Compute DFS finishing order without using the Rust call stack.
+    let mut visited = vec![false; n];
+    let mut finished = Vec::with_capacity(n);
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut stack = vec![(start, 0)];
+        while let Some((node, next)) = stack.last_mut() {
+            if let Some(&dependency) = dependencies[*node].get(*next) {
+                *next += 1;
+                if !visited[dependency] {
+                    visited[dependency] = true;
+                    stack.push((dependency, 0));
+                }
+            } else {
+                finished.push(*node);
+                stack.pop();
+            }
+        }
+    }
+
+    // Reverse edges make each remaining DFS visit exactly one component.
+    visited.fill(false);
+    let mut components = Vec::new();
+    for start in finished.into_iter().rev() {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut stack = vec![start];
+        let mut nodes = Vec::new();
+        while let Some(node) = stack.pop() {
+            nodes.push(NodeRef { index: node });
+            for &user in &users[node] {
+                if !visited[user] {
+                    visited[user] = true;
+                    stack.push(user);
+                }
+            }
+        }
+        let cyclic = nodes.len() > 1 || dependencies[start].contains(&start);
+        components.push(Scc { nodes, cyclic });
+    }
+
+    // The reverse-graph walk discovers users before dependencies.
+    components.reverse();
+    components
+}
+
 /// Applies [`get_topological`]'s ordering to a standalone node list.
 pub fn get_topological_nodes(nodes: &[Node]) -> Vec<NodeRef> {
     topo_from_nodes(nodes)
@@ -515,6 +633,10 @@ pub fn param_type_by_name(f: &Fn, param_name: &str) -> Option<Type> {
         .find(|param| param.param_name() == param_name)
         .map(|param| param.ty.clone())
 }
+
+/// Identifies cycle errors from graph compaction, which also returns layout
+/// and operand-reference errors.
+pub(crate) const CYCLE_ERROR_PREFIX: &str = "cycle detected:";
 
 /// Checks operand references for cycles and out-of-range node indices.
 pub fn verify_no_cycle(f: &NodeGraph) -> Result<(), String> {
@@ -563,7 +685,7 @@ pub fn verify_no_cycle(f: &NodeGraph) -> Result<(), String> {
                         .map(|nr| ir::node_textual_id(f, *nr))
                         .collect::<Vec<String>>()
                         .join(" -> ");
-                    return Err(format!("cycle detected: {cycle_desc}"));
+                    return Err(format!("{CYCLE_ERROR_PREFIX} {cycle_desc}"));
                 }
                 continue;
             }
@@ -784,18 +906,23 @@ pub fn compute_users(f: &NodeGraph) -> Users {
     Users { users }
 }
 
+/// Returns the next function-local text ID, saturating at the largest ID.
+/// Callers that must detect exhaustion should use checked addition instead.
+pub fn next_node_text_id(nodes: &[Node]) -> usize {
+    nodes
+        .iter()
+        .map(|n| n.text_id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
 /// Appends an unnamed IR node with a fresh function-local text ID.
 ///
 /// The node has no source location. Existing node references remain valid;
 /// callers update the function's parameter list or return value when needed.
 pub fn push_node(f: &mut ir::Fn, ty: Type, payload: NodePayload) -> NodeRef {
-    let text_id = f
-        .nodes
-        .iter()
-        .map(|node| node.text_id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+    let text_id = next_node_text_id(&f.nodes);
     let index = f.nodes.len();
     f.nodes.push(ir::Node {
         text_id,
@@ -934,8 +1061,7 @@ pub fn make_constant_shrl_bit_slice_expr(
 
 /// Replaces the payload (and optionally the type) of `target` in `f`.
 ///
-/// The node index and references from its users are unchanged. Assigned names
-/// are retained, while operator-ID names follow the new opcode. To redirect
+/// The node index and references from its users are unchanged. To redirect
 /// users to another node, use [`replace_node_with_ref`].
 pub fn replace_node_payload(
     f: &mut NodeGraph,
@@ -962,7 +1088,7 @@ pub fn replace_node_payload(
     new_payload
         .validate(f)
         .map_err(|e| format!("replace_node_payload: {e}"))?;
-    f.nodes[target.index].replace_payload(new_payload);
+    f.nodes[target.index].payload = new_payload;
     if let Some(ty) = new_type {
         f.nodes[target.index].ty = ty;
     }
@@ -1685,6 +1811,72 @@ fn main(x: bits[8] id=1) -> bits[8] {
         let order = get_topological(&f);
         assert_eq!(order.len(), f.nodes.len());
         verify_topo_property(&f, &order);
+    }
+
+    #[test]
+    fn sccs_group_feedback_in_dependency_order() {
+        let f = parse_fn(
+            r#"fn f(x: bits[8] id=1) -> bits[8] {
+  sum: bits[8] = add(x, x, id=2)
+  ret result: bits[8] = identity(sum, id=3)
+}"#,
+        );
+        let sum = NodeRef { index: 2 };
+        let result = NodeRef { index: 3 };
+        let mut calls = 0;
+        let groups = get_sccs(&f, |node| {
+            calls += 1;
+            (node == sum).then_some(result)
+        })
+        .unwrap();
+
+        assert_eq!(calls, f.nodes.len());
+        assert_eq!(
+            groups,
+            vec![
+                Scc {
+                    nodes: vec![NodeRef { index: 0 }],
+                    cyclic: false,
+                },
+                Scc {
+                    nodes: vec![NodeRef { index: 1 }],
+                    cyclic: false,
+                },
+                Scc {
+                    nodes: vec![sum, result],
+                    cyclic: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sccs_distinguish_self_loops_and_invalid_dependencies() {
+        let f = parse_fn(
+            r#"fn f() -> bits[1] {
+  ret x: bits[1] = literal(value=0, id=1)
+}"#,
+        );
+        let x = NodeRef { index: 1 };
+        let groups = get_sccs(&f, |node| (node == x).then_some(x)).unwrap();
+        assert_eq!(
+            groups.last(),
+            Some(&Scc {
+                nodes: vec![x],
+                cyclic: true,
+            })
+        );
+
+        let missing = NodeRef {
+            index: f.nodes.len(),
+        };
+        assert_eq!(
+            get_sccs(&f, |node| (node == x).then_some(missing)),
+            Err(InvalidDependency {
+                node: x,
+                dependency: missing,
+            })
+        );
     }
 
     #[test]

@@ -301,6 +301,47 @@ fn bounds_block_instance_expansion_before_flattening_only_the_selected_hierarchy
 }
 
 #[test]
+fn inline_assertions_sample_only_on_enabled_nonreset_ticks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"block check(clk, valid: bool, good: bool) -> bool {
+    if valid { assert!(good, "valid_needs_good"); }
+    good
+}
+#[quickcheck] block safe(reset: bool) -> bool {
+    reg valid: bool;
+    reg good: bool;
+    let out = check(valid, good);
+    valid := true;
+    good := false;
+    assert!(!out);
+    valid := reset;
+    tick!(rst: reset);
+    valid := true;
+    good := true;
+    tick!();
+    out
+}
+#[quickcheck] block unsafe_edge(reset: bool) -> bool {
+    let out = check(true, false);
+    tick!(rst: reset);
+    !out
+}"#;
+    for polarity in ["--reset-active-low=false", "--reset-active-low=true"] {
+        let (report, trace) = prove(dir.path(), source, &[polarity], false)?;
+        assert_eq!(
+            report,
+            "quickcheck safe ... proved\nquickcheck unsafe_edge ... DISPROVED\n1 proved; 1 disproved; 0 inconclusive; 0 errors\n"
+        );
+        assert!(
+            trace.contains("at tick 0: IR assertion 'valid_needs_good' failed"),
+            "{trace}"
+        );
+        assert!(trace.contains("inputs: [reset=bits[1]:0]"), "{trace}");
+    }
+    Ok(())
+}
+
+#[test]
 fn checks_linked_array_bounds_and_rejects_hardware_assertions_in_loop_bodies() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
@@ -331,7 +372,7 @@ block guarded_lookup(i: u2) -> bool {
 }
 #[quickcheck]
 block lookup_contract(i: u2) -> bool {
-    lookup(DATA, i) == lookup(DATA, i)
+    lookup(DATA, i) == DATA[i]
 }
 "#;
     let (report, diagnostics) = prove(dir.path(), source, &["--link-ir=linked.ir"], false)?;
@@ -340,13 +381,31 @@ block lookup_contract(i: u2) -> bool {
         "quickcheck guarded_lookup ... proved\nquickcheck lookup_contract ... DISPROVED\n1 proved; 1 disproved; 0 inconclusive; 0 errors\n"
     );
     assert!(
-        diagnostics
-            .contains("IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"),
+        diagnostics.contains("observable assumed_in_bounds violation")
+            && diagnostics.contains("arbitrary values: [frame 0 node 3="),
         "{diagnostics}"
     );
     assert!(
         diagnostics.contains("inputs: [i=bits[2]:3]"),
         "{diagnostics}"
+    );
+    assert!(!diagnostics.contains("stimulus trace:"), "{diagnostics}");
+
+    // At the same out-of-range index, the reference itself fails this
+    // assertion. Preserve the original test's source location and tick trace.
+    let broken = source.replace(
+        "lookup(DATA, i) == DATA[i]",
+        "tick!();\n    if i == u2:3 { assert_eq(lookup(DATA, i), u8:0); }\n    true",
+    );
+    let (_, diagnostics) = prove(dir.path(), &broken, &["--link-ir=linked.ir"], false)?;
+    assert_eq!(
+        diagnostics,
+        r#"suite.bx:11:20: test 'lookup_contract' at tick 1: assert_eq failed: actual bits[8]:3, expected bits[8]:0
+  inputs: [i=bits[2]:3]
+  concrete initial registers: []
+  stimulus trace: [tick!()]
+xlsynth-driver: bx-prove-quickcheck: BX QuickCheck proof suite did not pass
+"#
     );
 
     let loop_property = r#"extern block through_loop(clk, x: u8) -> u8;
@@ -373,7 +432,75 @@ block loop_contract(x: u8) -> bool {
 }
 
 #[test]
-fn checks_each_mapped_loop_iteration_and_each_dimension_of_a_discarded_update() -> Result<()> {
+fn discarded_tuple_fields_are_unobservable_even_across_feedback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"extern block leaf(clk, i: u8, feedback: bool) -> bool;
+
+block loopback(clk, i: u8) -> bool {
+    let wire: bool;
+    let result = leaf(i, wire);
+    wire = result;
+    result
+}
+
+#[quickcheck] block direct() -> bool { let result = leaf(u8:2, false); result }
+#[quickcheck] block connected() -> bool { let result = loopback(u8:2); result }
+"#;
+    fs::write(
+        dir.path().join("checked.ir"),
+        r#"package checked
+block leaf(clk: clock, i: bits[8], feedback: bits[1], out: bits[1]) {
+  i: bits[8] = input_port(name=i)
+  feedback: bits[1] = input_port(name=feedback)
+  xs: bits[8][2] = literal(value=[17, 29])
+  checked: bits[8] = array_index(xs, indices=[i], assumed_in_bounds=true)
+  visible: bits[1] = literal(value=1)
+  joined: (bits[1], bits[8], bits[1]) = tuple(visible, checked, feedback)
+  projected: bits[1] = tuple_index(joined, index=0)
+  out: () = output_port(projected, name=out)
+}
+"#,
+    )?;
+    let (report, diagnostics) = prove(dir.path(), source, &["--link-ir=checked.ir"], true)?;
+    assert_eq!(
+        report,
+        concat!(
+            "quickcheck direct ... proved\n",
+            "quickcheck connected ... proved\n",
+            "2 proved; 0 disproved; 0 inconclusive; 0 errors\n"
+        )
+    );
+    assert_eq!(diagnostics, "");
+    // Clocked simulation uses ordinary array semantics, so the discarded
+    // access also permits scheduling the feedback through separate tuple
+    // fields.
+    let (report, diagnostics) = run(
+        dir.path(),
+        &[
+            "bx-test",
+            "suite.bx",
+            "--link-ir=checked.ir",
+            "--quickcheck-trials=1",
+            "--seed=38",
+        ],
+        true,
+    )?;
+    assert_eq!(
+        report,
+        concat!(
+            "quickcheck direct: 1 concrete trials (seed 38)\n",
+            "test direct ... ok\n",
+            "quickcheck connected: 1 concrete trials (seed 38)\n",
+            "test connected ... ok\n",
+            "2 passed; 0 failed\n"
+        )
+    );
+    assert_eq!(diagnostics, "");
+    Ok(())
+}
+
+#[test]
+fn mapped_loop_updates_matter_only_when_the_result_reaches_a_sample() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
         dir.path().join("updates.ir"),
@@ -409,14 +536,29 @@ extern fn zero_trip(key: u2) -> u2;
     sweep(keys) == keys
 }
 "#;
+    let (discarded, _) = prove(dir.path(), source, &["--link-ir=updates.ir"], true)?;
+    assert_eq!(
+        discarded.lines().last(),
+        Some("3 proved; 0 disproved; 0 inconclusive; 0 errors")
+    );
+    // A valid update to row 1 leaves row 0 unchanged. An arbitrary result
+    // of the out-of-range update can change bit [0][0] and the loop carry.
+    let file = dir.path().join("updates.ir");
+    let live = fs::read_to_string(&file)?.replace(
+        "ret result: bits[2] = identity(acc, id=9)",
+        r#"zero: bits[1] = literal(value=0, id=16)
+  bit: bits[1] = array_index(unused, indices=[zero, zero], id=17)
+  mask: bits[2] = zero_ext(bit, new_bit_count=2, id=18)
+  ret result: bits[2] = xor(acc, mask, id=9)"#,
+    );
+    fs::write(file, live)?;
     let (report, witness) = prove(dir.path(), source, &["--link-ir=updates.ir"], false)?;
     assert_eq!(
         report,
         "quickcheck bounded ... proved\nquickcheck empty_loop ... proved\nquickcheck last_iteration ... DISPROVED\n2 proved; 1 disproved; 0 inconclusive; 0 errors\n"
     );
     assert!(
-        witness
-            .contains("IR array_update at node 8 was out of bounds despite assumed_in_bounds=true"),
+        witness.contains("observable assumed_in_bounds violation") && witness.contains("node 8="),
         "{witness}"
     );
     Ok(())

@@ -122,14 +122,17 @@ where
     deduce_result_type_with_registers(payload, operand_types, resolve_callee_ret_ty, |_| None)
 }
 
-/// Deduce from graph operands, borrowing a sole operand's type so projecting
-/// each field of a wide tuple only copies the selected field.
+/// Deduce from graph operands, borrowing types for array construction and
+/// single-operand operations such as tuple projections.
 pub(crate) fn deduce_graph_result_type(
     graph: &NodeGraph,
     payload: &NodePayload,
     resolve_callee_ret_ty: impl FnMut(&str) -> Option<Type>,
     resolve_register_ty: impl FnMut(&str) -> Option<Type>,
 ) -> Result<Option<Type>, DeduceError> {
+    if let NodePayload::Array(elements) = payload {
+        return deduce_array_type(elements.iter().map(|&r| graph.get_node_ty(r)));
+    }
     let refs = operands(payload);
     let gathered;
     let types = match refs.as_slice() {
@@ -143,6 +146,22 @@ pub(crate) fn deduce_graph_result_type(
         }
     };
     deduce_result_type_with_registers(payload, types, resolve_callee_ret_ty, resolve_register_ty)
+}
+
+/// A homogeneous array owns one element type even when many operands repeat
+/// the same graph node.
+fn deduce_array_type<'a>(
+    mut elements: impl ExactSizeIterator<Item = &'a Type>,
+) -> Result<Option<Type>, DeduceError> {
+    let count = elements.len();
+    let Some(first) = elements.next() else {
+        // An empty array's declared type supplies its element type.
+        return Ok(None);
+    };
+    if elements.any(|ty| !std::ptr::eq(ty, first) && ty != first) {
+        return Err(DeduceError::ArrayElementsNotSameType);
+    }
+    Ok(Some(Type::new_array(first.clone(), count)))
 }
 
 /// Like `deduce_result_type_with` but also allows resolving register types
@@ -173,21 +192,7 @@ where
             }
             Ok(Some(Type::Tuple(elems)))
         }
-        NodePayload::Array(_) => {
-            let Some(first) = operand_types.first() else {
-                // An empty array's declared type supplies its element type.
-                return Ok(None);
-            };
-            for t in operand_types.iter() {
-                if t != first {
-                    return Err(DeduceError::ArrayElementsNotSameType);
-                }
-            }
-            Ok(Some(Type::Array(ArrayTypeData {
-                element_type: Box::new(first.clone()),
-                element_count: operand_types.len(),
-            })))
-        }
+        NodePayload::Array(_) => deduce_array_type(operand_types.iter()),
         NodePayload::TupleIndex { tuple: _, index } => {
             let tuple_ty = operand_types
                 .get(0)

@@ -439,6 +439,11 @@ impl FixtureRunner {
         }
     }
 
+    /// Inspects a committed register without advancing the clock.
+    pub fn register_value(&self, name: &str) -> Option<&Value4> {
+        self.state.get(name)
+    }
+
     /// Restarts at cycle zero with unknown values in every state register.
     pub fn reset_state_x(&mut self) {
         self.replace_state(self.module.initial_state_x());

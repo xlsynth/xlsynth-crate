@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use tracker_reorder_buffer_ctrl_1r1w_block::tracker_reorder_buffer_ctrl_1r1w_core;
+use tracker_reorder_buffer_ctrl_1r1w_model::{Queue, legal, matches, represents, reset_queue, step};
+
+// Reset suppresses read issues and FIFO pushes immediately. Allocation,
+// RAM writes and previously buffered pops remain observable. Discard the
+// reference queue and outstanding reads at the edge, retaining RAM writes.
+block queue_contract<N: u32, I: u32, W: u32, L: u32, REGISTER_POP: bool>
+    (clk, rst, alloc_ready: bool, valid: bool, id: bits[I], data: bits[W],
+     ready: bool, idle: bits[W]) -> bool {
+    reg q: Queue<N, W, L>;
+    // Only the unissued suffix owns IDs. In particular, a completion can
+    // overwrite a row backing an older, already sampled read of the same ID.
+    let complete = valid && legal<N, I, W, L>(q, id);
+    let (next, expected, returning, response) = step<N, I, W, L, REGISTER_POP>(
+        q, !rst, alloc_ready, complete, id, data, ready, idle);
+    q := if rst { reset_queue<N, W, L>(next) } else { next };
+    let (state, previous_reset, ports) = tracker_reorder_buffer_ctrl_1r1w_core<
+        N, I, W, L, REGISTER_POP>(alloc_ready, complete, id, data, ready, response, returning);
+
+    // Each pop replenishes the pool. A credit released now can fund a
+    // read only from the next cycle onward. Conservation in represents()
+    // then determines the sender balance, including the startup period.
+    reg after_reset: bool = true;
+    reg pool: u32 = L + 2;
+    reg delivered: bool = false;
+    let pop = expected.reordered_resp_pop_valid && ready;
+    let release = pool != 0 || pop;
+    pool := pool + (pop as u32) - (release as u32);
+    delivered := release;
+    after_reset := false;
+    let credits = previous_reset == after_reset &&
+                  (!after_reset || (q.count == 0 && pool == L + 2 && !delivered)) &&
+                  (state.fifo.receiver.credit_count as u32) == pool &&
+                  state.fifo.receiver.push_credit == delivered;
+
+    reg alloc_stalled: bool = false;
+    reg pop_stalled: bool = false;
+    reg held_id: bits[I];
+    reg held_data: bits[W];
+    alloc_stalled := ports.alloc_valid && !alloc_ready;
+    pop_stalled := ports.reordered_resp_pop_valid && !ready;
+    held_id := ports.alloc_entry_id;
+    held_data := ports.reordered_resp_pop_data;
+    let stable = (!alloc_stalled || (ports.alloc_valid && ports.alloc_entry_id == held_id)) &&
+                 (!pop_stalled || (ports.reordered_resp_pop_valid &&
+                                   ports.reordered_resp_pop_data == held_data));
+    represents<N, W, L, REGISTER_POP>(q, state) && matches<N, I, W>(expected, ports) && credits && stable
+}
+
+#[invariant]
+block default_bypass
+    (clk, rst, alloc: bool, valid: bool, id: u1, data: u1, ready: bool, idle: u1) -> bool {
+    let ok = queue_contract<2, 1, 1, 0, false>(alloc, valid, id, data, ready, idle);
+    ok
+}
+
+#[invariant]
+block direct_registered
+    (clk, rst, alloc: bool, valid: bool, id: u2, data: u2, ready: bool, idle: u2) -> bool {
+    let ok = queue_contract<3, 2, 2, 0, true>(alloc, valid, id, data, ready, idle);
+    ok
+}
+
+#[invariant]
+block one_cycle_bypass
+    (clk, rst, alloc: bool, valid: bool, id: u4, data: u2, ready: bool, idle: u2) -> bool {
+    let ok = queue_contract<3, 4, 2, 1, false>(alloc, valid, id, data, ready, idle);
+    ok
+}
+
+#[invariant]
+block one_cycle_registered
+    (clk, rst, alloc: bool, valid: bool, id: u1, data: u2, ready: bool, idle: u2) -> bool {
+    let ok = queue_contract<2, 1, 2, 1, true>(alloc, valid, id, data, ready, idle);
+    ok
+}
+
+#[invariant]
+block two_cycle_bypass
+    (clk, rst, alloc: bool, valid: bool, id: u1, data: u2, ready: bool, idle: u2) -> bool {
+    let ok = queue_contract<2, 1, 2, 2, false>(alloc, valid, id, data, ready, idle);
+    ok
+}
+
+#[invariant]
+block two_cycle_registered
+    (clk, rst, alloc: bool, valid: bool, id: u4, data: u2, ready: bool, idle: u2) -> bool {
+    let ok = queue_contract<3, 4, 2, 2, true>(alloc, valid, id, data, ready, idle);
+    ok
+}
+
+// With both IDs allocated, reallocate the retired ID one cycle after
+// issue and overwrite its row the next cycle, before the old response.
+#[invariant]
+block early_reuse
+    (clk, rst, alloc: bool, valid: bool, id: u1, data: u2, ready: bool, idle: u2) -> bool {
+    let ok = queue_contract<2, 1, 2, 3, false>(alloc, valid, id, data, ready, idle);
+    ok
+}

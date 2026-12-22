@@ -792,6 +792,178 @@ fn swap_first<A:type,B:type,N:u32>(x:(A,B[N]))->(B,A) {
 }
 
 #[test]
+fn omitted_function_types_use_let_literals_and_tuple_fields() -> Result<(), Box<dyn Error>> {
+    let helpers = r#"
+fn width<T: type, W: u32 = {bit_count<T>()}>(x: T) -> u32 { W }
+fn widths<A: type, B: type>(p: (A, B)) -> (u32, u32) { (bit_count<A>(), bit_count<B>()) }
+struct Record { data: u8 }
+fn element_width<T: type>(v: T[2]) -> u32 { bit_count<T>() }
+const_assert!(width((Record { data: u8:0 }, 7)) == u32:11);
+const_assert!(element_width([-1, 7]) == u32:4);
+fn sum_width() -> u32 { let v = 5; width(v + 1) }
+const_assert!(sum_width() == u32:3);
+fn conditional(flag: bool, x: u8) -> (u32, u32) {
+    widths(if flag { (x, 1) } else { (x, 3) })
+}
+const_assert!(conditional(true, u8:0) == (u32:8, u32:2));
+fn probe(x: u8) -> (u32, (u32, u32), (u32, u32)) {
+    let v = 5;
+    (width(v), widths((x, 7)), widths((1, 15)))
+}
+"#;
+    let result = "(u32, (u32, u32), (u32, u32))";
+    let bx = format!("{helpers}{}", bx_source("x: u8", result, "probe(x)"));
+    let dslx = format!(
+        "#![feature(generics)]\n{helpers}{}",
+        dslx_source("x: u8", result, "probe(x)")
+    );
+    let checked = check_module(&parse_module(&bx)?)?;
+    let evaluator = BlockEvaluator::lower(&checked, &bx)?;
+    let args = [IrValue::parse_typed("bits[8]:0")?];
+    assert_eq!(
+        evaluator.compare_ir(&compile_dslx_module(&dslx, &[])?, &args)?,
+        IrValue::parse_typed("(bits[32]:3, (bits[32]:8, bits[32]:3), (bits[32]:1, bits[32]:4))")?
+    );
+
+    // An inline scalar expression alone supplies no type for T.
+    for scalar in ["5", "1 + 3", "if true { 1 } else { 3 }"] {
+        let bare = format!("{helpers}\nfn sample() -> u32 {{ width({scalar}) }}");
+        assert!(check_module(&parse_module(&bare)?).is_err(), "{scalar}");
+        assert!(
+            compile_dslx_module(&format!("#![feature(generics)]\n{bare}"), &[]).is_err(),
+            "{scalar}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn partially_bound_tuple_fields_keep_their_context_across_rows_and_branches()
+-> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn widths<A: type, B: type>(p: (A, B)) -> u32 { bit_count<A>() + bit_count<B>() }
+fn row_widths<A: type, B: type>(p: (A, B)[2]) -> u32 { widths(p[u32:0]) }
+fn probe(flag: bool) -> (u32, u32, u32, u32) {
+    let rows = row_widths<u8>([(zero!(), 1), (zero!(), 7)]);
+    let choice = widths<u8>(if flag { (zero!(), 1) } else { (zero!(), 7) });
+    let matched = widths<u8>(match flag { true => (zero!(), 1), _ => (zero!(), 7) });
+    let selected = row_widths<u8>(const if true { [(zero!(), 1), (zero!(), 7)] } else { () });
+    (rows, choice, matched, selected)
+}
+const WIDTHS = probe(true);
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[32]:11, bits[32]:11, bits[32]:11, bits[32]:11)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn callback_result_precedence_follows_the_scope_of_type_defaults() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+type R = u16;
+fn word() -> u8 { 7 }
+fn three() -> u3 { 7 }
+fn alias_width<Q: type = R, R, F: fn() -> R>(p: (R,u8)) -> (u32,u32) {
+    (bit_count<Q>(), bit_count<R>())
+}
+fn supplied<R, V: T, F: fn() -> R, U: type = R, T: type = U>(p: (R,u8)) -> u32 {
+    bit_count<T>()
+}
+const WIDTHS = (alias_width<word>((7,u8:0)), supplied<u3:1,three>((7,u8:0)));
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("((bits[32]:16, bits[32]:8), bits[32]:3)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn unselected_constexpr_arms_leave_the_callback_result_type_unconstrained()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("oracle.x"),
+        r#"
+pub fn echo<N: u32>(x: uN[N]) -> uN[N] { x }
+pub fn widen<N: u32>(x: uN[N]) -> uN[N + u32:5] { x as uN[N + u32:5] }
+"#,
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let source = r#"
+use oracle;
+fn word(x: u3) -> u8 { x as u8 }
+fn callback_dim<R, DEP: bool, F: fn(uN[const if DEP { bit_count<R>() } else { u32:3 }]) -> R>(
+    p: (R,R)
+) -> u32 { bit_count<R>() }
+fn type_default<R, T: type = uN[const if false { bit_count<R>() } else { u32:3 }], F: fn(T) -> R>(
+    p: (R,u1)
+) -> u32 { bit_count<R>() }
+fn value_annotation<R, V: uN[const if false { bit_count<R>() } else { u32:3 }], F: fn(u3) -> R>(
+    p: (R,u1)
+) -> u32 { bit_count<R>() }
+const WIDTHS = (
+    callback_dim<false,word>((1,7)),
+    callback_dim<false,oracle::widen>((1,7)),
+    callback_dim<true,oracle::echo>((7,7)),
+    callback_dim<true,oracle::echo>((15,15)),
+    type_default<word>((7,u1:0)),
+    value_annotation<u3:1,word>((7,u1:0)),
+);
+"#;
+    let checked = check_source_with_options(source, &options)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed(
+            "(bits[32]:8, bits[32]:8, bits[32]:3, bits[32]:4, bits[32]:8, bits[32]:8)"
+        )?
+    );
+    let mismatch = source.replace("callback_dim<true,oracle::echo>", "callback_dim<true,word>");
+    assert!(check_source_with_options(&mismatch, &options).is_err());
+    Ok(())
+}
+
+#[test]
+fn omitted_function_types_prefer_concrete_witnesses_over_literal_widths()
+-> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn width<A: type, B: type>(p: (A, B), other: B) -> u32 { bit_count<B>() }
+fn id<T: type>(x: T) -> T { x }
+fn signed_word() -> s9 { 7 }
+fn callback_width<R, F: fn() -> R>(p: (R, u8)) -> u32 { bit_count<R>() }
+struct Tag<T, N: u32> { data: T }
+fn tag8() -> Tag<u8,8> { Tag { data: u8:0 } }
+fn tagged_width<R, F: fn() -> Tag<R,{bit_count<R>()}>>(p: (R,u8)) -> u32 { bit_count<R>() }
+fn three() -> u3 { 3 }
+fn supplied_width<R, V: R, F: fn() -> R>(p: (R,u8)) -> u32 { bit_count<R>() }
+fn word() -> u8 { 7 }
+fn word_pair() -> (u8,u8) { (7,7) }
+fn pair_width<R, F:fn()->(R,uN[bit_count<R>()])>(p:(R,u8)) -> u32 { bit_count<R>() }
+fn overridable_width<R, V:u32={bit_count<R>()}, F:fn()->R>(p:(R,u8)) -> (u32,u32) { (bit_count<R>(),V) }
+const_assert!(tagged_width<tag8>((7,u8:0)) == u32:8);
+const_assert!(supplied_width<u3:5, three>((7,u8:0)) == u32:3);
+const_assert!(overridable_width<u32:9, word>((7,u8:0)) == (u32:8,u32:9));
+const_assert!(pair_width<word_pair>((7,u8:0)) == u32:8);
+fn probe(x: u8) -> (u32, u8, u32) {
+    let v = 7;
+    let extended: u8 = id(v);
+    (width((x, 7), x), !extended, callback_width<signed_word>((7, x)))
+}
+const VALUES = probe(u8:0);
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[32]:8, bits[8]:248, bits[32]:9)")?
+    );
+    Ok(())
+}
+
+#[test]
 fn let_bound_aggregate_literals_use_the_preceding_type_witness() -> Result<(), Box<dyn Error>> {
     let params = "xs:s8[1], pair:(s8[1],u8), matrix:s8[1][1], cond:bool";
     let result = "(s8[1],(s8[1],u8),s8[1][1],(s8[1],u8),s8[1],s8[1],(s8[1],u8))";

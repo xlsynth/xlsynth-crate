@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use arb_rr::arb_rr_init;
+use flow_mux_rr::{Output, transfer};
+
+// Expose the one-hot before-state for induction. Synchronous reset puts
+// lane zero first without suppressing the current handshake or payload.
+pub block flow_mux_rr_core<N: u32, W: u32>
+    (clk, push_valid: bits[N], push_data: bits[W][N], pop_ready: bool) -> (bits[N], Output<N, W>) {
+    const_assert!(N >= 2);
+    reg last_grant: bits[N] = arb_rr_init<N>();
+    let (output, next) = transfer<N, W>(last_grant, push_valid, push_data, pop_ready);
+    last_grant := next;
+    (last_grant, output)
+}
+
+// Keep the reset port for the register-free singleton so the interface
+// is uniform. Its data passes straight through even when invalid.
+#[allow(combinational_block)]
+pub block br_flow_mux_rr<N: u32 = {1}, W: u32 = {1}>
+    (clk, rst, push_valid: bits[N], push_data: bits[W][N], pop_ready: bool) -> Output<N, W> {
+    const_assert!(N >= 1 && W >= 1);
+    let (_, output) = const if N == 1 {
+        (arb_rr_init<N>(), Output<N, W> {
+            push_ready: pop_ready, pop_valid_unstable: push_valid, pop_data_unstable: push_data[0]
+        })
+    } else {
+        flow_mux_rr_core<N, W>(push_valid, push_data, pop_ready)
+    };
+    output
+}

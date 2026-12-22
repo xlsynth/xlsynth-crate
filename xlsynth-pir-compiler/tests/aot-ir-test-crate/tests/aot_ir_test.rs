@@ -5,7 +5,7 @@ use std::{fs, path::Path, process::Command};
 use xlsynth_pir_compiler_aot_ir_test_crate::native_aot_tests_aot;
 use xlsynth_pir_compiler_aot_ir_test_crate::native_aot_tests_aot::native_aot_tests;
 use xlsynth_pir_compiler_runtime::{
-    AssumptionFailureKind, ExecutionOptions, ExecutionResult, SignedWideBits, UnsignedWideBits,
+    ExecutionOptions, ExecutionResult, SignedWideBits, UnsignedWideBits,
 };
 
 fn generated_package_golden_cases() -> Vec<(&'static str, &'static str)> {
@@ -161,6 +161,13 @@ fn generated_runner_accepts_native_aggregates_and_wide_bits()
         8
     );
     assert_eq!(std::mem::size_of::<native_aot_tests::CompoundInput>(), 40);
+
+    // A zero increment selects the nested literal in the linked object.
+    // The wrapper golden checks that the runner still needs no scratch space.
+    runner.run(&input, &native_aot_tests_aot::U42::all_zeros(), &mut output)?;
+    assert_eq!(output.sum.to_u64(), 0x0001_2345_6789);
+    assert_unsigned_wide_limbs(&output.limbs[0], [0xaabb_ccdd_eeff_0011, 1]);
+    assert_unsigned_wide_limbs(&output.limbs[1], [0x1122_3344_5566_7788, 0]);
     Ok(())
 }
 
@@ -301,10 +308,8 @@ fn generated_runner_collects_events() -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-// Verifies: retained assumed-in-bounds array nodes record failures through
-// generated AOT wrappers while preserving safe compiled execution.
 #[test]
-fn generated_runner_reports_assumed_in_bounds_failures() -> Result<(), Box<dyn std::error::Error>> {
+fn generated_runner_ignores_assumed_in_bounds() -> Result<(), Box<dyn std::error::Error>> {
     let values = [
         native_aot_tests_aot::U8::new(10),
         native_aot_tests_aot::U8::new(11),
@@ -314,60 +319,20 @@ fn generated_runner_reports_assumed_in_bounds_failures() -> Result<(), Box<dyn s
     let out_of_bounds = native_aot_tests_aot::U2::new(3);
     let mut runner = native_aot_tests::aot_assumed_in_bounds::new_runner()?;
 
-    let mut safe_output = native_aot_tests_aot::U8::all_zeros();
-    let safe = runner.run_with_events(
-        &values,
-        &value,
-        &in_bounds,
-        &mut safe_output,
-        ExecutionOptions::collect_all(),
-    )?;
-    assert_eq!(safe_output.to_u8(), 99);
-    assert!(safe.assumption_failures.is_empty());
-
-    let mut failed_output = native_aot_tests_aot::U8::all_zeros();
-    let failed = runner.run_with_events(
-        &values,
-        &value,
-        &out_of_bounds,
-        &mut failed_output,
-        ExecutionOptions::collect_all(),
-    )?;
-    assert_eq!(failed_output.to_u8(), 99);
-    let mut failures = failed
-        .assumption_failures
-        .iter()
-        .map(|failure| (failure.node_text_id, failure.kind))
-        .collect::<Vec<_>>();
-    failures.sort();
-    assert_eq!(
-        failures,
-        vec![
-            (4, AssumptionFailureKind::ArrayIndexOutOfBounds),
-            (5, AssumptionFailureKind::ArrayUpdateOutOfBounds),
-        ]
-    );
-
-    let mut caller_owned_output = native_aot_tests_aot::U8::all_zeros();
-    let events = runner.run_with_events(
-        &values,
-        &value,
-        &out_of_bounds,
-        &mut caller_owned_output,
-        ExecutionOptions::collect_all(),
-    )?;
-    assert_eq!(caller_owned_output.to_u8(), 99);
-    assert_eq!(events.assumption_failures.len(), 2);
-    let mut rejected_output = native_aot_tests_aot::U8::all_zeros();
-    assert!(
-        runner
-            .run(&values, &value, &out_of_bounds, &mut rejected_output)
-            .unwrap_err()
-            .to_string()
-            .contains(
-                "compiled assumed-in-bounds condition failed at node 5: ArrayUpdateOutOfBounds"
-            )
-    );
+    let mut output = native_aot_tests_aot::U8::all_zeros();
+    for (i, expected) in [(in_bounds, 99), (out_of_bounds, 11)] {
+        let events = runner.run_with_events(
+            &values,
+            &value,
+            &i,
+            &mut output,
+            ExecutionOptions::collect_all(),
+        )?;
+        assert_eq!(output.to_u8(), expected);
+        assert!(events.assumption_failures.is_empty());
+        runner.run(&values, &value, &i, &mut output)?;
+        assert_eq!(output.to_u8(), expected);
+    }
     Ok(())
 }
 

@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     Dialect, ExpressionGrammar, MAX_SYNTAX_DEPTH, Parser, Token, ValueContext, fixed_width,
-    is_dslx_member_name, is_use_identifier, lex,
+    is_dslx_member_name, is_use_identifier, lex, parse_written_concrete_type,
 };
+use crate::ast::{Param, SourcePosition, Type};
+use crate::check::is_dslx_builtin_type;
 
 /// Names, types, and import bindings written in one DSLX source module.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -126,12 +128,100 @@ pub fn parse_dslx_outline(source: &str) -> Result<DslxOutline, String> {
 /// Declaration metadata used to resolve imported constructors and patterns.
 #[derive(Default)]
 pub(crate) struct ImportedTypeDeclarations {
+    /// Attributes, items, or import spellings that the Rust import
+    /// checker does not validate. This includes private and skipped items.
+    pub(crate) needs_native_items: bool,
+    /// Written imports and concrete types, in lexical binding order.
+    pub(crate) items: Vec<ConcreteTypeItem>,
+    /// First namespace collision, for use once the whole graph's syntax is
+    /// supported.
+    pub(crate) duplicate_binding: Option<(String, SourcePosition)>,
     pub(crate) sums: BTreeSet<String>,
     pub(crate) struct_parametrics: BTreeMap<String, WrittenStructTemplate>,
     pub(crate) function_signatures: BTreeMap<String, WrittenFunctionSignature>,
-    /// Structs whose derive list names ToBits and whose impl permits the
-    /// method.
-    pub(crate) derives_to_bits: BTreeMap<String, ToBitsDerive>,
+    /// Bit conversions available from each struct's derive list.
+    pub(crate) bit_derives: BTreeMap<String, BitDerives>,
+}
+
+impl ImportedTypeDeclarations {
+    /// Record the binding before the public outline updates its name index.
+    fn record_item(&mut self, outline: &DslxOutline, item: ConcreteTypeItem) {
+        if self.duplicate_binding.is_none()
+            && (outline.imports.contains_key(&item.name)
+                || outline.declarations.contains_key(&item.name))
+        {
+            self.duplicate_binding = Some((item.name.clone(), item.position));
+        }
+        self.items.push(item);
+    }
+
+    /// Include every dependency even when two ordinary imports bind the same
+    /// name.
+    pub(crate) fn import_subjects(&self) -> impl Iterator<Item = &str> {
+        self.items.iter().filter_map(|item| match &item.binding {
+            ConcreteTypeBinding::Import(subject) => Some(subject.as_str()),
+            _ => None,
+        })
+    }
+}
+
+/// One binding introduced by a concrete DSLX module. Unsupported declarations
+/// mark the whole module for native checking.
+pub(crate) struct ConcreteTypeItem {
+    pub(crate) name: String,
+    pub(crate) position: SourcePosition,
+    pub(crate) public: bool,
+    pub(crate) binding: ConcreteTypeBinding,
+}
+
+/// Written imports and value types whose syntax the Rust checker understands.
+pub(crate) enum ConcreteTypeBinding {
+    Import(String),
+    Alias(Type),
+    Struct(Vec<Param>),
+}
+
+impl ConcreteTypeBinding {
+    fn parse(kind: &OutlineKind) -> Option<Self> {
+        let parse = |annotation: &OutlineType| {
+            parse_written_concrete_type(&annotation.syntax).filter(supported_type)
+        };
+        match kind {
+            OutlineKind::Alias(annotation) => Some(Self::Alias(parse(annotation)?)),
+            OutlineKind::Struct { fields } => {
+                let mut names = BTreeSet::new();
+                let mut params = Vec::with_capacity(fields.len());
+                for (name, annotation) in fields {
+                    // DSLX accepts multiple members with the same name. Use
+                    // its checker for such declarations and their projections.
+                    if !(is_use_identifier(name) || name == "self") || !names.insert(name) {
+                        return None;
+                    }
+                    params.push(Param {
+                        name: name.clone(),
+                        ty: parse(annotation)?,
+                    });
+                }
+                Some(Self::Struct(params))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Only concrete structural types and ordinary DSLX names belong to this
+/// checker. The native frontend owns its implicit types and their feature
+/// gates.
+fn supported_type(ty: &Type) -> bool {
+    match ty {
+        Type::Bits { .. } | Type::Bool => true,
+        Type::Array { element, .. } => supported_type(element),
+        Type::Tuple(fields) => fields.iter().all(supported_type),
+        // Modules with feature attributes already require native checking.
+        // In ordinary modules, names such as Source resolve lexically.
+        Type::Named(name) => !is_dslx_builtin_type(name) && name.split("::").all(is_use_identifier),
+        _ => false,
+    }
 }
 
 /// Whether the builtin alone supplies a struct's conversion or DSLX must
@@ -140,6 +230,52 @@ pub(crate) struct ImportedTypeDeclarations {
 pub(crate) enum ToBitsDerive {
     Builtin,
     CheckNative,
+}
+
+/// Bit conversions that BX can supply for a reflected DSLX declaration.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BitDerives {
+    pub(crate) to_bits: Option<ToBitsDerive>,
+    pub(crate) from_bits: bool,
+}
+
+impl BitDerives {
+    /// The pinned compiler accepts FromBits in declarations but cannot
+    /// instantiate it. BX can decode layouts when all traits are known.
+    fn from_list(args: &[Token<'_>]) -> Option<Self> {
+        let builtin = args
+            .iter()
+            .all(|t| matches!(t.text, "," | "ToBits" | "FromBits"));
+        let to_bits = args
+            .iter()
+            .any(|t| t.text == "ToBits")
+            .then_some(if builtin {
+                ToBitsDerive::Builtin
+            } else {
+                // DSLX can resolve other traits such as module-local markers.
+                ToBitsDerive::CheckNative
+            });
+        let from_bits = builtin && args.iter().any(|t| t.text == "FromBits");
+        (to_bits.is_some() || from_bits).then_some(Self { to_bits, from_bits })
+    }
+
+    /// A handwritten function conflicts with the whole derive list. Ignore
+    /// names in nested scopes such as function-local type aliases.
+    fn conflicts(self, tokens: &[Token<'_>]) -> bool {
+        let mut braces = 0;
+        tokens.windows(2).any(|pair| {
+            match pair[0].text {
+                "{" => braces += 1,
+                "}" => braces -= 1,
+                "fn" | "type" | "const" if braces == 1 => {
+                    return self.to_bits.is_some() && pair[1].text == "to_bits"
+                        || self.from_bits && pair[1].text == "from_bits";
+                }
+                _ => { /* Other tokens neither open scopes nor declare members. */ }
+            }
+            false
+        })
+    }
 }
 
 pub(crate) fn outline_import(
@@ -240,6 +376,8 @@ pub(crate) fn argument_identity(
 
 fn outline_parser(source: &str) -> Result<Parser<'_>, String> {
     Ok(Parser {
+        retain_sources: false,
+        needs_block_source: false,
         source,
         last_error: Default::default(),
         editor_spans: None,
@@ -253,6 +391,7 @@ fn outline_parser(source: &str) -> Result<Parser<'_>, String> {
         dslx_type_display: false,
         value_context: ValueContext::Block,
         forward_callables: false,
+        instance_names: None,
         in_function_body: false,
         expression_grammar: ExpressionGrammar::Block,
         type_params: BTreeSet::new(),
@@ -283,10 +422,14 @@ fn parse_outline_with_functions<'s>(
     let mut module = DslxOutline::default();
     let mut uses = Vec::new();
     let mut pending_domain = None;
-    let mut pending_to_bits = None;
+    let mut pending_derives = None;
     let mut local_to_bits_trait = false;
+    let mut local_from_bits_trait = false;
     while !parser.peek(0).is_empty() {
         if parser.eat("#") {
+            if let Some(imported) = &mut imported {
+                imported.needs_native_items = true;
+            }
             let inner = parser.eat("!");
             let start = parser.pos;
             if !inner
@@ -304,22 +447,18 @@ fn parse_outline_with_functions<'s>(
                 && open.text == "("
                 && close.text == ")"
             {
-                // DSLX validates every trait in a derive list when the method
-                // is used. Other traits may be valid module-local markers.
-                if args.iter().any(|t| t.text == "ToBits") {
-                    pending_to_bits =
-                        Some(if args.iter().all(|t| matches!(t.text, "," | "ToBits")) {
-                            ToBitsDerive::Builtin
-                        } else {
-                            ToBitsDerive::CheckNative
-                        });
-                }
+                pending_derives = BitDerives::from_list(args);
             }
             continue;
         }
         let domain = pending_domain.take();
-        let derives_to_bits = pending_to_bits.take();
+        let derives = pending_derives.take();
         let public = parser.eat("pub");
+        let declaration_position = parser.position_at(parser.tokens[parser.pos].start);
+        if let Some(imported) = &mut imported {
+            imported.needs_native_items |= !matches!(parser.peek(0), "type" | "struct" | "import")
+                || (public && parser.peek(0) == "import");
+        }
         match parser.peek(0) {
             "import" => {
                 parser.pos += 1;
@@ -333,7 +472,21 @@ fn parse_outline_with_functions<'s>(
                     parts.last().unwrap().clone()
                 };
                 parser.expect(";")?;
-                module.imports.insert(binding, parts.join("."));
+                let subject = parts.join(".");
+                if let Some(imported) = &mut imported {
+                    imported.needs_native_items |= !is_use_identifier(&binding)
+                        || !parts.iter().all(|part| is_use_identifier(part));
+                    imported.record_item(
+                        &module,
+                        ConcreteTypeItem {
+                            name: binding.clone(),
+                            position: declaration_position,
+                            public,
+                            binding: ConcreteTypeBinding::Import(subject.clone()),
+                        },
+                    );
+                }
+                module.imports.insert(binding, subject);
             }
             "use" => {
                 parser.pos += 1;
@@ -345,6 +498,12 @@ fn parse_outline_with_functions<'s>(
                 parser.pos += 1;
                 let name = parser.outline_identifier()?;
                 let bindings_start = parser.pos;
+                if matches!(keyword, "type" | "struct")
+                    && parser.peek(0) == "<"
+                    && let Some(imported) = &mut imported
+                {
+                    imported.needs_native_items = true;
+                }
                 let mut formals = Vec::new();
                 let bindings = parser.outline_bindings(
                     (public && (keyword == "fn" || (keyword == "struct" && imported.is_some())))
@@ -358,8 +517,8 @@ fn parse_outline_with_functions<'s>(
                         OutlineKind::Alias(ty)
                     }
                     "struct" => {
-                        if let (Some(derive), Some(imported)) = (derives_to_bits, &mut imported) {
-                            imported.derives_to_bits.insert(name.clone(), derive);
+                        if let (Some(derives), Some(imported)) = (derives, &mut imported) {
+                            imported.bit_derives.insert(name.clone(), derives);
                         }
                         parser.expect("{")?;
                         let fields = parser.list("}", |p| {
@@ -466,6 +625,25 @@ fn parse_outline_with_functions<'s>(
                         },
                     );
                 }
+                if let Some(imported) = &mut imported
+                    && !imported.needs_native_items
+                {
+                    if is_use_identifier(&name)
+                        && let Some(binding) = ConcreteTypeBinding::parse(&declaration.kind)
+                    {
+                        imported.record_item(
+                            &module,
+                            ConcreteTypeItem {
+                                name: name.clone(),
+                                position: declaration_position,
+                                public,
+                                binding,
+                            },
+                        );
+                    } else {
+                        imported.needs_native_items = true;
+                    }
+                }
                 module.declarations.insert(name, declaration);
             }
             "impl" => {
@@ -476,17 +654,16 @@ fn parse_outline_with_functions<'s>(
                 }
                 let start = parser.pos;
                 parser.skip_outline_item(true)?;
-                // Only direct impl members can conflict with the generated
-                // method. A nested function-local type or constant is harmless.
                 if let Some(imported) = &mut imported
-                    && imported.derives_to_bits.contains_key(&owner)
-                    && impl_declares_to_bits(&parser.tokens[start..parser.pos])
+                    && let Some(derives) = imported.bit_derives.get(&owner)
+                    && derives.conflicts(&parser.tokens[start..parser.pos])
                 {
-                    imported.derives_to_bits.remove(&owner);
+                    imported.bit_derives.remove(&owner);
                 }
             }
             "trait" => {
                 local_to_bits_trait |= parser.peek(1) == "ToBits";
+                local_from_bits_trait |= parser.peek(1) == "FromBits";
                 parser.skip_outline_item(true)?;
             }
             "const" => {
@@ -504,28 +681,18 @@ fn parse_outline_with_functions<'s>(
     // Native trait lookup checks named traits of the declaring module before
     // builtin stubs, independent of source order. A use or import alias does
     // not declare a trait.
-    if local_to_bits_trait && let Some(imported) = imported {
-        imported
-            .derives_to_bits
-            .values_mut()
-            .for_each(|derive| *derive = ToBitsDerive::CheckNative);
+    if let Some(imported) = imported {
+        for derives in imported.bit_derives.values_mut() {
+            if local_to_bits_trait && derives.to_bits.is_some()
+                || local_from_bits_trait && derives.from_bits
+            {
+                derives.to_bits = derives.to_bits.map(|_| ToBitsDerive::CheckNative);
+                derives.from_bits = false;
+            }
+        }
     }
     module.uses = uses.into_iter().map(|path| path.components).collect();
     Ok(module)
-}
-
-/// An impl's value and type members share the generated method's name.
-fn impl_declares_to_bits(tokens: &[Token<'_>]) -> bool {
-    let mut braces = 0;
-    tokens.windows(2).any(|pair| {
-        match pair[0].text {
-            "{" => braces += 1,
-            "}" => braces -= 1,
-            "fn" | "type" | "const" if braces == 1 => return pair[1].text == "to_bits",
-            _ => { /* Other tokens do not open a scope or declare a member. */ }
-        }
-        false
-    })
 }
 
 /// DSLX accepts arbitrary strings for derived fuzz-domain names. Keep the

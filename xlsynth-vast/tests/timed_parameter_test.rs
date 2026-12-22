@@ -7,7 +7,7 @@ use xlsynth_vast::{
 #[test]
 fn timed_and_string_parameters_keep_native_types_and_module_time_scale() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let leaf = file.add_module("Leaf");
+    let leaf = file.add_module("Leaf").unwrap();
     let string = file.make_string_type();
     let time = file.make_time_type(false);
     let longint = file.make_longint_type(true);
@@ -138,7 +138,7 @@ fn time_literal_magnitudes_are_validated_without_reformatting() {
 #[test]
 fn string_cannot_be_an_inout_net() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let leaf = file.add_module("Leaf");
+    let leaf = file.add_module("Leaf").unwrap();
     let string = file.make_string_type();
     let error = file.add_inout(leaf, "invalid", &string).unwrap_err();
     assert!(error.to_string().contains("cannot be used as an inout net"));
@@ -147,7 +147,7 @@ fn string_cannot_be_an_inout_net() {
 #[test]
 fn precision_cannot_be_coarser_than_the_local_unit() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let leaf = file.add_module("Leaf");
+    let leaf = file.add_module("Leaf").unwrap();
     file.add_timeunit(
         leaf,
         TimeScaleValue {
@@ -184,7 +184,7 @@ fn precision_cannot_be_coarser_than_the_local_unit() {
 #[test]
 fn time_scale_cannot_follow_a_body_declaration() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let leaf = file.add_module("Leaf");
+    let leaf = file.add_module("Leaf").unwrap();
     let one = file.make_unsized_decimal_literal(1);
     file.add_parameter(leaf, "N", &one).unwrap();
     let before = file.emit();
@@ -209,7 +209,7 @@ fn time_scale_cannot_follow_a_body_declaration() {
 #[test]
 fn repeated_time_scales_can_follow_members_but_new_or_conflicting_scales_cannot() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let leaf = file.add_module("Leaf");
+    let leaf = file.add_module("Leaf").unwrap();
     let unit = TimeScaleValue {
         magnitude: TimeScaleMagnitude::One,
         unit: TimeUnit::Nanoseconds,
@@ -236,7 +236,7 @@ fn repeated_time_scales_can_follow_members_but_new_or_conflicting_scales_cannot(
     assert!(file.add_timeunit(leaf, conflicting).is_err());
     assert_eq!(file.emit(), before);
 
-    let late = file.add_module("LatePrecision");
+    let late = file.add_module("LatePrecision").unwrap();
     file.add_timeunit(late, unit).unwrap();
     file.add_wire(late, "w", &scalar).unwrap();
     let before = file.emit();
@@ -247,7 +247,7 @@ fn repeated_time_scales_can_follow_members_but_new_or_conflicting_scales_cannot(
 #[test]
 fn hoisting_signal_declarations_keeps_time_scale_first() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let leaf = file.add_module("Leaf");
+    let leaf = file.add_module("Leaf").unwrap();
     file.add_timeunit(
         leaf,
         TimeScaleValue {
@@ -269,7 +269,7 @@ fn hoisting_signal_declarations_keeps_time_scale_first() {
 #[test]
 fn int_and_integer_ports_preserve_atom_types() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Integral");
+    let module = file.add_module("Integral").unwrap();
     let int = file.make_int_type(true);
     let integer = file.make_integer_type(true);
     let unsigned_integer = file.make_integer_type(false);

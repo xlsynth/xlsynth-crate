@@ -9,7 +9,7 @@ use xlsynth_vast::{
 #[test]
 fn invalid_net_types_do_not_mutate_the_module_or_reserve_the_name() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Recovered");
+    let module = file.add_module("Recovered").unwrap();
     let bit = file.make_bit_type();
     let logic = file.make_scalar_type();
     let before = file.emit();
@@ -74,7 +74,7 @@ fn all_port_builders_report_name_collisions_without_mutation() {
     ];
     for (builder, kind) in cases {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("Ports");
+        let module = file.add_module("Ports").unwrap();
         let logic = file.make_scalar_type();
         file.add_wire(module, "pin", &logic).unwrap();
         let before = file.emit();
@@ -93,7 +93,7 @@ fn all_port_builders_report_name_collisions_without_mutation() {
 fn instantiation_builders_reject_duplicate_named_arguments_separately() {
     for typed_arguments in [false, true] {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("Assembly");
+        let module = file.add_module("Assembly").unwrap();
         let one = file.make_unsized_decimal_literal(1);
         let bit = file.make_bit_type();
         let before = file.emit();

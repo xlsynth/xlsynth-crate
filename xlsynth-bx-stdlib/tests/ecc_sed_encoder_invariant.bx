@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use ecc_sed_encoder_block::br_ecc_sed_encoder;
+
+// The default is live even during reset or a bubble. For one data bit, the
+// parity bit is a copy of the data bit.
+#[invariant]
+block default_bypass(clk, rst, valid: bool, data: u1) -> bool {
+    let out = br_ecc_sed_encoder(valid, data);
+    out.enc_valid == valid && out.enc_codeword == (data ++ data)
+}
+
+// Either single-stage placement captures on valid and holds the visible
+// codeword on a bubble, including on reset edges. An input register always
+// feeds a parity generator. An uninitialized output register can hold any word.
+block one_stage<INPUT_STAGE: bool>(clk, valid: bool, data: u3) -> bool {
+    let out = br_ecc_sed_encoder<3, INPUT_STAGE, {!INPUT_STAGE}>(valid, data);
+    reg expected_valid: bool = false;
+    reg expected_codeword: u4;
+    expected_valid := valid;
+    let parity = data[0+:u1] ^ data[1+:u1] ^ data[2+:u1];
+    expected_codeword := if valid { parity ++ data } else { out.enc_codeword };
+    out.enc_valid == expected_valid && out.enc_codeword == expected_codeword &&
+    (!INPUT_STAGE || !xor_reduce(out.enc_codeword))
+}
+
+#[invariant]
+block input_register(clk, rst, valid: bool, data: u3) -> bool {
+    let matches = one_stage<true>(valid, data);
+    matches
+}
+
+#[invariant]
+block output_register(clk, rst, valid: bool, data: u3) -> bool {
+    let matches = one_stage<false>(valid, data);
+    matches
+}
+
+// Two pipeline stages delay the transaction by two cycles. The output stage
+// holds its last codeword when the preceding stage is idle. Immediately after
+// reset its valid is clear and its raw payload can depend on pre-reset state.
+#[invariant]
+block both_registers(clk, rst, valid: bool, data: u3) -> bool {
+    let out = br_ecc_sed_encoder<3, true, true>(valid, data);
+    reg valids: u2 = 0;
+    reg pending: u3;
+    reg expected_codeword: u4;
+    reg after_reset: bool = false;
+    valids := valids[0+:u1] ++ valid;
+    pending := data;
+    let parity = pending[0+:u1] ^ pending[1+:u1] ^ pending[2+:u1];
+    expected_codeword := if valids[0+:u1] { parity ++ pending } else { out.enc_codeword };
+    after_reset := true;
+    out.enc_valid == valids[1+:u1] && (!after_reset || out.enc_codeword == expected_codeword)
+}

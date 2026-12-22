@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use ram_addr_decoder_block::br_ram_addr_decoder;
+
+// Delay the input transaction as a whole, then decode the historical address
+// to identify the expected tile. This checks consecutive accesses to different
+// tiles and bubbles. Reset flushes every valid bit. Payload history can advance
+// unconditionally because only qualified addresses and data are observed.
+block delayed_transaction<D: u32, T: u32, S: u32, DATA: bool>
+    (clk, request: bool, addr: bits[ceillog2(D)], write: bool, data: u2) -> bool {
+    let valid = request && (addr as u32) < D;
+    let data_valid = valid && write && DATA;
+    let out = br_ram_addr_decoder<D, T, 2, S, DATA>(valid, addr, data_valid, data);
+
+    reg valids: bits[S] = 0;
+    reg data_valids: bits[S] = 0;
+    reg addrs: bits[S * ceillog2(D)];
+    reg words: bits[S * 2];
+    valids := (valids ++ valid) as bits[S];
+    data_valids := (data_valids ++ data_valid) as bits[S];
+    addrs := (addrs ++ addr) as bits[S * ceillog2(D)];
+    words := (words ++ data) as bits[S * 2];
+
+    let index = addrs[((S - 1) * ceillog2(D))+:bits[ceillog2(D)]] as u32;
+    let word = words[((S - 1) * 2)+:u2];
+    let tile_depth = D / T;
+    for (tile, ok): (u32, bool) in 0..T {
+        let selected = index / tile_depth == tile;
+        let expect_addr = valids[(S - 1)+:u1] && selected;
+        let expect_data = data_valids[(S - 1)+:u1] && selected;
+        ok && out.out_valid[tile+:u1] == expect_addr &&
+        out.out_data_valid[tile+:u1] == expect_data &&
+        (!expect_addr || (out.out_addr[tile] as u32) == index % tile_depth) &&
+        (!expect_data || out.out_data[tile] == word) && (DATA || out.out_data[tile] == 0)
+    }(true)
+}
+
+#[invariant]
+block one_stage_address_only(clk, rst, request: bool, addr: u4, data: u2) -> bool {
+    let matches = delayed_transaction<10, 5, 1, false>(request, addr, false, data);
+    matches
+}
+
+#[invariant]
+block three_stage_address_and_data(clk, rst, request: bool, addr: u3, write: bool, data: u2) -> bool {
+    let matches = delayed_transaction<6, 2, 3, true>(request, addr, write, data);
+    matches
+}

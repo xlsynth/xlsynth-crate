@@ -4,7 +4,7 @@ use super::directed_expr_eval::{
     assert_expr_matches_dslx, assert_expr_rejected_by_both, compile_dslx, compile_dslx_module,
 };
 use super::expr_eval::{BlockEvaluator, ExpressionEvaluator, bx_source, dslx_source};
-use xlsynth_bx::check::CheckedStmt;
+use xlsynth_bx::check::CheckedStmtKind;
 use xlsynth_bx::{ImportOptions, check_module, parse_module};
 use xlsynth_pir::IrValue;
 
@@ -151,7 +151,7 @@ fn array_update_in_constant_contexts_requires_an_in_bounds_index() {
         q
     }"#;
     let checked = check_module(&parse_module(source).unwrap()).unwrap();
-    let CheckedStmt::Reg { reset, .. } = &checked.blocks()[0].statements[0] else {
+    let CheckedStmtKind::Reg { reset, .. } = &checked.blocks()[0].statements[0].kind else {
         panic!("expected q register");
     };
     assert_eq!(
@@ -209,6 +209,31 @@ fn tuple_indices_update_nested_arrays_without_wrapping_wide_indices()
         })
         .collect::<Result<Vec<_>, xlsynth_pir::ValueError>>()?,
     );
+    Ok(())
+}
+
+#[test]
+fn array_builtin_expansion_accounts_for_every_projected_type() -> Result<(), String> {
+    for (builtin, count, result, body) in [
+        ("array_rev", 220000, "Rows", "array_rev(x)"),
+        ("zip", 65536, "(Row, Row)[65536]", "zip(x, x)"),
+    ] {
+        let declarations = format!(
+            r#"
+struct Row {{ a: bool, b: bool, c: bool }}
+type Rows = Row[{count}];
+fn identity(x: Rows) -> Rows {{ x }}
+"#
+        );
+        check_module(&parse_module(&declarations)?)?;
+        let source = format!("{declarations} fn expanded(x: Rows) -> {result} {{ {body} }}");
+        assert_eq!(
+            check_module(&parse_module(&source)?).unwrap_err(),
+            format!(
+                "fn 'expanded': result: {builtin} exceeds the function expansion limit of 1048576"
+            )
+        );
+    }
     Ok(())
 }
 

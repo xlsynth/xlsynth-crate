@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay_valid_block::br_delay_valid;
+use ecc_secded_decoder::{correct, receive};
+use ecc_secded_encoder::{codeword_width, parity_width};
+
+pub struct Output<W: u32> {
+    dec_valid: bool,
+    dec_codeword: bits[W + parity_width(W)],
+    dec_error_ce: bool,
+    dec_error_due: bool,
+    dec_error_syndrome: bits[parity_width(W)],
+    dec_data: bits[W],
+}
+
+// Each enabled register adds one cycle. Input and output payloads omit the
+// padding. The syndrome stage retains the full padded codeword and syndrome
+// together for correction. Reset flushes valid bits while each payload still
+// samples on its incoming valid, including on the reset edge.
+#[allow(combinational_block)]
+pub block br_ecc_secded_decoder<W: u32 = {4}, REGISTER_INPUTS: bool = {false},
+                                REGISTER_SYNDROME: bool = {false}, REGISTER_OUTPUTS: bool = {false}>
+    (clk, rcv_valid: bool, rcv_data: bits[W], rcv_parity: bits[parity_width(W)]) -> Output<W> {
+    let input_stage = br_delay_valid<{REGISTER_INPUTS as u32}, {W + parity_width(W)}>(
+        rcv_valid, rcv_parity ++ rcv_data);
+    let received = receive<W>(input_stage.out as bits[W], input_stage.out[W+:bits[parity_width(W)]]);
+    let internal = br_delay_valid<{REGISTER_SYNDROME as u32}, {codeword_width(W) + parity_width(W)}>(
+        input_stage.out_valid, received.codeword ++ received.syndrome);
+    let decoded = correct<W>(internal.out[parity_width(W)+:bits[codeword_width(W)]],
+                             internal.out as bits[parity_width(W)]);
+    let result = br_delay_valid<{REGISTER_OUTPUTS as u32}, {W + 2 * parity_width(W) + 2}>(
+        internal.out_valid, decoded.codeword ++ decoded.ce ++ decoded.due ++ decoded.syndrome);
+    let codeword = result.out[(parity_width(W) + 2)+:bits[W + parity_width(W)]];
+    Output<W> {
+        dec_valid: result.out_valid, dec_codeword: codeword,
+        dec_error_ce: result.out[(parity_width(W) + 1)+:u1], dec_error_due: result.out[parity_width(W)+:u1],
+        dec_error_syndrome: result.out as bits[parity_width(W)], dec_data: codeword as bits[W],
+    }
+}

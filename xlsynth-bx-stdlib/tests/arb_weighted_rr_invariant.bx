@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_weighted_rr_block::{arb_weighted_rr_core, br_arb_weighted_rr};
+
+fn successor(lane: u3) -> u3 { (lane << 1) | (lane >> 2) }
+
+#[invariant]
+block single_requester(clk, rst, enable: bool, request: u1, weights: u1[1]) -> bool {
+    let arbiter = br_arb_weighted_rr(enable, request, weights);
+    arbiter.grant == request
+}
+
+// Track the first lane to consider and each lane's earned credits from reset.
+// Requests, enable, and all two-bit weights (including zero) may change every
+// cycle. An enabled winner with no credit starts an epoch, crediting idle
+// lanes as well. Otherwise only the winning lane spends a credit.
+block grant_and_credits<PAIRWISE: bool>(clk, enable: bool, request: u3, weights: u2[3]) -> bool {
+    let arbiter = arb_weighted_rr_core<3, 3, 4, PAIRWISE>(enable, request, weights);
+    let (state, grant) = arbiter;
+    reg first: u3 = 1;
+    reg credit: u3[3] = zero!<u3[3]>();
+    let funded = (credit[2] != 0) ++ (credit[1] != 0) ++ (credit[0] != 0);
+    let funded_requests = request & funded;
+    let eligible = if funded_requests != 0 { funded_requests } else { request };
+    let second = successor(first);
+    let winner = if (eligible & first) != 0 { first }
+                 else if (eligible & second) != 0 { second }
+                 else { eligible & successor(second) };
+
+    if enable && winner != 0 { first := successor(winner); }
+    let refill = winner != 0 && (winner & funded) == 0;
+    if enable {
+        credit := map(0..3, |i| {
+            let deposit = if refill { weights[i] as u4 } else { 0 };
+            let available = (credit[i] as u4) + deposit;
+            let capped = if available > 4 { u4:4 } else { available };
+            let spend = winner[i+:u1] && capped != 0;
+            (capped - (spend as u4)) as u3
+        });
+    }
+    let in_range = credit[0] <= 4 && credit[1] <= 4 && credit[2] <= 4;
+    let valid_first = first == 1 || first == 2 || first == 4;
+    valid_first && first == successor(state.last_grant) && in_range &&
+    credit == state.accumulated_weight && grant == winner
+}
+
+#[invariant]
+block unrolled_grant_and_credits(clk, rst, enable: bool, request: u3, weights: u2[3]) -> bool {
+    let matches = grant_and_credits<false>(enable, request, weights);
+    matches
+}
+
+#[invariant]
+block pairwise_grant_and_credits(clk, rst, enable: bool, request: u3, weights: u2[3]) -> bool {
+    let matches = grant_and_credits<true>(enable, request, weights);
+    matches
+}
+
+// Bedrock's waiting bound counts competing grants on enabled edges. For three
+// lanes and a credit cap of four it is (4 + 1) * (3 - 1) = 10. Track each
+// lane while it continuously requests, including across disabled edges.
+// Weights range independently over 1..=3 on every edge, so a waiting lane
+// earns credit on a refill. The other lanes can assert or drop freely.
+block service_bound<PAIRWISE: bool>(clk, enable: bool, request: u3, raw_weights: u2[3]) -> bool {
+    let weights = map(raw_weights, |w| if w == 0 { 1 } else { w });
+    let arbiter = arb_weighted_rr_core<3, 3, 4, PAIRWISE>(enable, request, weights);
+    let (state, grant) = arbiter;
+    reg waited: u4[3] = zero!<u4[3]>();
+    waited := map(0..3, |i| {
+        if !request[i+:u1] || (enable && grant[i+:u1]) { 0 }
+        else if enable { waited[i] + 1 } else { waited[i] }
+    });
+
+    // Until a lane has credit, each competing grant either spends one rival
+    // credit or starts a new epoch. On a losing refill the lane has positive
+    // credit and at most one rival ahead of it. Once funded, each competing
+    // grant strictly reduces the circular distance to the lane.
+    let last = state.last_grant;
+    let credit = state.accumulated_weight;
+    let valid_last = last == 1 || last == 2 || last == 4;
+    for (i, ok): (u32, bool) in 0..3 {
+        let following = (i + 1) % 3;
+        let preceding = (i + 2) % 3;
+        let distance = if last[preceding+:u1] { u5:0 }
+                       else if last[following+:u1] { u5:1 } else { u5:2 };
+        let rivals = (credit[following] as u5) + (credit[preceding] as u5);
+        let remaining = if credit[i] == 0 { rivals + 2 } else { distance };
+        let within_budget = (waited[i] as u5) + remaining <= 10;
+        let served = waited[i] != 10 || !request[i+:u1] || grant[i+:u1];
+        ok && credit[i] <= 4 && within_budget && served
+    }(valid_last)
+}
+
+#[invariant]
+block unrolled_bounded_service(clk, rst, enable: bool, request: u3, weights: u2[3]) -> bool {
+    let bounded = service_bound<false>(enable, request, weights);
+    bounded
+}
+
+#[invariant]
+block pairwise_bounded_service(clk, rst, enable: bool, request: u3, weights: u2[3]) -> bool {
+    let bounded = service_bound<true>(enable, request, weights);
+    bounded
+}

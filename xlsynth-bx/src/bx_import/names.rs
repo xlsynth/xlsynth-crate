@@ -7,14 +7,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{BUILTIN_MAP, Binding, Names, ReferenceKind, ZeroBinding};
 use crate::ast::{
     BindingPattern, BitTypeAttribute, Block, CallParametricKind, CallParametricRef, CallbackParam,
-    ConstDef, EnumDef, EnumMember, Expr, ExternBlock, ExternFn, ForIterable, ForLoop, Function,
-    FunctionParametricRef, InvariantDecl, LetBinding, MapExpr, MatchArm, MatchPattern, Module,
-    Param, ParametricBinding, QuickCheckSignature, StageAnnotation, Stmt, StructArgument,
-    StructDef, StructParametricRef, StructSplat, TestDecl, TestKind, TestStmt, TestStmtKind, Type,
-    TypeAlias, TypeParametricDeclaration, UnrollFor, UnrollMap, WidthSliceType,
+    ConstDef, EnumDef, EnumMember, Expr, ExternBlock, ExternFn, FoldCallback, ForIterable, ForLoop,
+    ForSyntax, Function, FunctionParametricRef, InvariantDecl, LetBinding, MapExpr, MatchArm,
+    MatchPattern, Module, Param, ParametricBinding, QuickCheckSignature, StageAnnotation, Stmt,
+    StructArgument, StructDef, StructParametricRef, StructSplat, TestDecl, TestKind, TestStmt,
+    TestStmtKind, Type, TypeAlias, TypeParametricDeclaration, UnrollFor, UnrollMap, WidthSliceType,
     align_call_parametrics,
 };
-use crate::ast::{ConstAssert, ScopeStatement};
+use crate::ast::{
+    ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, MAP_BITS_ELEMENT_NAME, ScopeStatement,
+};
 use crate::check::{BUILTIN_PREFIX, is_call_builtin};
 use crate::parser::MAX_SYNTAX_DEPTH;
 
@@ -89,6 +91,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             name: names.declared(&def.name),
             public: def.public,
             derives_to_bits: def.derives_to_bits,
+            derives_from_bits: def.derives_from_bits,
             type_params: def.type_params.clone(),
             value_parametrics,
             fields: scope.fields(&def.fields)?,
@@ -201,6 +204,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         let params = scope.params(&def.params, Local::Lexical)?;
         let result = scope.ty(&def.result)?;
         out.functions.push(Function {
+            source: def.source.clone(),
             name: names.declared(&def.name),
             public: def.public,
             type_params: def.type_params.clone(),
@@ -449,6 +453,14 @@ impl<'a> Scope<'a> {
         at: Option<usize>,
         kind: ReferenceKind<'_>,
     ) -> Result<String, String> {
+        // The parser binds these private names in generated fold and map calls.
+        if matches!(
+            name,
+            FOLD_ACCUMULATOR_NAME | FOLD_ELEMENT_NAME | MAP_BITS_ELEMENT_NAME
+        ) && self.locals.get(name) == Some(&Local::Lexical)
+        {
+            return Ok(name.to_owned());
+        }
         if name.contains('$') {
             return self
                 .names
@@ -755,8 +767,17 @@ impl<'a> Scope<'a> {
     }
 
     fn binding(&mut self, binding: &LetBinding) -> Result<LetBinding, String> {
+        let pattern = match &binding.pattern {
+            BindingPattern::Struct { ty, fields, rest } => BindingPattern::Struct {
+                ty: self.ty(ty)?,
+                fields: fields.clone(),
+                rest: *rest,
+            },
+            pattern => copy_pattern(pattern, 0)?,
+        };
         let result = LetBinding {
-            pattern: copy_pattern(&binding.pattern, 0)?,
+            instance_name: binding.instance_name.clone(),
+            pattern,
             ty: self.optional_type(&binding.ty)?,
             value: self.expr(&binding.value)?,
         };
@@ -913,6 +934,7 @@ impl<'a> Scope<'a> {
             input_cycles: stages.inputs,
             result,
             output_cycles: stages.output,
+            validity: def.validity.clone(),
             statements,
             output: self.expr(&def.output)?,
         })
@@ -939,7 +961,12 @@ impl<'a> Scope<'a> {
                     reset: reset.as_ref().map(|v| self.expr(v)).transpose()?,
                 }
             }
-            Stmt::Let { name, ty, value } => {
+            Stmt::Let {
+                name,
+                ty,
+                value,
+                instance_name,
+            } => {
                 let ty = self.optional_type(ty)?;
                 let value = self.expr(value)?;
                 // After the initializer, a rebound data name also hides a
@@ -953,6 +980,7 @@ impl<'a> Scope<'a> {
                     self.bind_as(name, local);
                 }
                 Stmt::Let {
+                    instance_name: instance_name.clone(),
                     name: name.clone(),
                     ty,
                     value,
@@ -1540,6 +1568,7 @@ impl<'a> Scope<'a> {
                     element,
                     iterable,
                     body,
+                    body_spans: map.body_spans.clone(),
                     result,
                 }))
             }
@@ -1570,29 +1599,54 @@ impl<'a> Scope<'a> {
         })
     }
 
-    /// Only the loop body sees its element and accumulator binders.
+    /// Resolve loop inputs outside the body and callback annotations in binder
+    /// order.
     fn fold(&mut self, fold: &ForLoop) -> Result<ForLoop, String> {
-        let annotation = self.loop_annotation(&fold.annotation)?;
+        let counted_annotation = match &fold.syntax {
+            ForSyntax::Counted(annotation) => self.loop_annotation(annotation)?,
+            ForSyntax::Callback(_) => None,
+        };
         let iterable = self.iterable(&fold.iterable)?;
         let seed = self.expr(&fold.seed)?;
         let element = copy_pattern(&fold.element, 0)?;
         let accumulator = copy_pattern(&fold.accumulator, 0)?;
-        let body = self.nested(|scope| {
-            scope.bind_pattern(&element);
-            scope.bind_pattern(&accumulator);
-            scope.expr(&fold.body)
-        })?;
+        let outer_hardware = self.hardware_callees;
+        let qualified = self.nested(|scope| {
+            let syntax = match &fold.syntax {
+                ForSyntax::Counted(_) => {
+                    scope.bind_pattern(&element);
+                    scope.bind_pattern(&accumulator);
+                    ForSyntax::Counted(counted_annotation)
+                }
+                ForSyntax::Callback(cb) => {
+                    scope.hardware_callees = None;
+                    let accumulator_type = scope.optional_type(&cb.accumulator_type)?;
+                    scope.bind_pattern(&accumulator);
+                    let element_type = scope.optional_type(&cb.element_type)?;
+                    scope.bind_pattern(&element);
+                    ForSyntax::Callback(FoldCallback {
+                        reverse: cb.reverse,
+                        accumulator_type,
+                        element_type,
+                        result_type: scope.optional_type(&cb.result_type)?,
+                    })
+                }
+            };
+            Ok((syntax, scope.expr(&fold.body)?))
+        });
+        self.hardware_callees = outer_hardware;
+        let (syntax, body) = qualified?;
         Ok(ForLoop {
             element,
             accumulator,
-            annotation,
+            syntax,
             iterable,
             body,
             seed,
         })
     }
 
-    /// Resolve an unrolled body's lets in iteration order before its result.
+    /// Resolve an unrolled body's statements in source order before its result.
     fn unrolled_fold(&mut self, fold: &UnrollFor) -> Result<UnrollFor, String> {
         let annotation = self.loop_annotation(&fold.annotation)?;
         let iterable = self.iterable(&fold.iterable)?;
@@ -1610,6 +1664,7 @@ impl<'a> Scope<'a> {
             annotation,
             iterable,
             body,
+            body_spans: fold.body_spans.clone(),
             result,
             seed,
         })
@@ -1635,6 +1690,9 @@ fn copy_pattern(pattern: &BindingPattern, depth: usize) -> Result<BindingPattern
     Ok(match pattern {
         BindingPattern::Name(name) => BindingPattern::Name(name.clone()),
         BindingPattern::Rest => BindingPattern::Rest,
+        BindingPattern::Struct { .. } => {
+            return Err("struct pattern requires a top-level let binding".into());
+        }
         BindingPattern::Tuple(fields) => BindingPattern::Tuple(
             fields
                 .iter()

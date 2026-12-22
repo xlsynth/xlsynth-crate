@@ -10,6 +10,9 @@ use std::process::Command;
 
 use anyhow::Result;
 
+#[path = "bx_invariant/composition.rs"]
+mod composition;
+
 const PARITY: &str = r#"#[invariant]
 block parity_equivalent(clk, rst, toggle: bool) -> bool {
     reg lhs: u2 = u2:0;
@@ -43,6 +46,362 @@ fn run(
     let stderr = String::from_utf8(output.stderr)?;
     assert_eq!(output.status.success(), success, "{stdout}\n{stderr}");
     Ok((stdout, stderr))
+}
+
+const TACTIC_SUITE: &str = r#"enum Drive : u2 { Hold = 0, Swap = 3 }
+#[invariant]
+block registers_stay_clear_other(clk, rst) -> bool {
+    #[lemma] let decoy = true;
+    false
+}
+#[invariant]
+block registers_stay_clear(clk, rst, drive: Drive) -> bool {
+    reg a: bool = false;
+    reg b: bool = false;
+    if drive == Drive::Swap {
+        a := b;
+        b := a;
+    }
+    #[lemma] let a_clear = !a;
+    #[lemma] let b_clear = !b;
+    #[lemma] let a_set = a;
+    !(a || b) && (drive == Drive::Hold || drive == Drive::Swap)
+}
+"#;
+
+#[test]
+fn inline_assertion_needs_three_induction_steps() -> Result<()> {
+    // Reset reaches only zero. The unreachable sequence 1, 2, 3 defeats
+    // induction at k=2, but has no legal predecessor at k=3.
+    let source = r#"pub block counter(clk) -> u2 {
+    reg q: u2 = 0;
+    q := if q == 0 { u2:0 } else { q + u2:1 };
+    assert!(q != u2:3);
+    q
+}"#;
+    let dir = tempfile::tempdir()?;
+    for polarity in ["--reset-active-low=false", "--reset-active-low=true"] {
+        let (open, _) = run(
+            dir.path(),
+            source,
+            "bx-prove-invariant",
+            &["--top=counter", "--max-depth=2", polarity],
+            false,
+        )?;
+        assert_eq!(
+            open,
+            "block assertions counter ... INCONCLUSIVE\n0 proved; 0 bounded; 0 disproved; 1 inconclusive; 0 errors\n"
+        );
+        let (proved, _) = run(
+            dir.path(),
+            source,
+            "bx-prove-invariant",
+            &["--top=counter", "--max-depth=3", polarity],
+            true,
+        )?;
+        assert_eq!(
+            proved,
+            "block assertions counter ... proved at k=3\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_assertions_replay_the_first_bad_edge_in_both_modes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("child.bx"),
+        r#"pub block count(clk, enable: bool) -> u2 {
+    reg q: u2 = 0;
+    q := q + u2:1;
+    assert!(q <= u2:3, "early");
+    if enable { assert!(q != u2:2, "late"); }
+    q
+}"#,
+    )?;
+    let source = r#"use child::count;
+pub block wrapper(clk, enable: bool) -> u2 {
+    let value = count(enable);
+    value
+}
+#[invariant]
+block observe(clk, rst, enable: bool) -> bool {
+    let value = wrapper(enable);
+    value <= u2:3
+}"#;
+    let (bounded, _) = run(
+        dir.path(),
+        source,
+        "bx-prove-invariant",
+        &["--top=wrapper", "--mode=bmc", "--max-depth=2"],
+        true,
+    )?;
+    assert_eq!(
+        bounded,
+        "block assertions wrapper ... passed 2 bounded cycles\n0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
+    );
+    for selection in ["--top=wrapper", "--invariant=observe"] {
+        for mode in ["--mode=bmc", "--mode=induction"] {
+            let (report, trace) = run(
+                dir.path(),
+                source,
+                "bx-prove-invariant",
+                &[selection, mode, "--max-depth=3", "--reset-active-low"],
+                false,
+            )?;
+            assert!(
+                report.contains("1 disproved; 0 inconclusive; 0 errors"),
+                "{report}"
+            );
+            assert!(
+                trace.contains(
+                    "at cycle 2: IR assertion 'late' failed: assertion failed at child.bx:5:17"
+                ),
+                "{trace}"
+            );
+            assert!(
+                trace.contains("cycle 2: [enable=bits[1]:1, rst=false]"),
+                "{trace}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_proofs_check_only_the_selected_assertions_over_legal_inputs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"enum Op : u2 { Idle = 0, Run = 3 }
+block valid(op: Op) -> bool {
+    if op != Op::Idle { assert!(op == Op::Run); }
+    false
+}
+block invalid(x: bool) -> bool { assert!(x); x }
+block empty(clk, x: bool) -> bool { reg q: bool; q := x; q }
+#[invariant] block other(clk) -> bool { false }"#;
+    run(
+        dir.path(),
+        source,
+        "bx-prove-invariant",
+        &["--top=valid"],
+        true,
+    )?;
+    for (flags, expected) in [
+        (
+            vec!["--top=invalid"],
+            "IR assertion failed: assertion failed at suite.bx:6:",
+        ),
+        (vec!["--top=empty"], "has no reachable inline assertions"),
+        (vec!["--top=missing"], "no block named 'missing'"),
+        (
+            vec!["--top=valid", "--invariant=other"],
+            "cannot be used with",
+        ),
+    ] {
+        let (_, diagnostic) = run(dir.path(), source, "bx-prove-invariant", &flags, false)?;
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+    }
+    Ok(())
+}
+
+#[test]
+fn induct_checks_the_selected_relation_and_exact_property() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let flags = [
+        "--invariant=registers_stay_clear",
+        "--tactic_json=tactic.json",
+    ];
+    let tactic_path = dir.path().join("tactic.json");
+    fs::write(
+        &tactic_path,
+        r#"{"tactic":"Induct","lemmas":["a_clear","b_clear"]}"#,
+    )?;
+    let (status, _) = run(dir.path(), TACTIC_SUITE, "bx-prove-invariant", &flags, true)?;
+    assert_eq!(
+        status,
+        "invariant registers_stay_clear ... proved at k=1\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
+    );
+
+    // Reset clears a. Either bit can feed the other, so both clear bits are
+    // needed for the relation to be closed under a clock. The empty relation
+    // cannot imply the property on an arbitrary state, even though the
+    // property itself is inductive.
+    for (lemmas, obligation) in [
+        (vec!["a_set"], "Induct reset establishment"),
+        (vec!["a_clear"], "Induct clock preservation"),
+        (vec![], "Induct property implication"),
+    ] {
+        let tactic = serde_json::json!({"tactic": "Induct", "lemmas": lemmas});
+        fs::write(&tactic_path, serde_json::to_vec(&tactic)?)?;
+        let (status, diagnostic) = run(
+            dir.path(),
+            TACTIC_SUITE,
+            "bx-prove-invariant",
+            &flags,
+            false,
+        )?;
+        assert_eq!(
+            status,
+            "invariant registers_stay_clear ... INCONCLUSIVE\n0 proved; 0 bounded; 0 disproved; 1 inconclusive; 0 errors\n"
+        );
+        let expected = format!("{obligation}: failed for lemmas {lemmas:?}");
+        assert!(
+            diagnostic.lines().any(|line| line == expected),
+            "{diagnostic}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn induct_resolves_lemmas_only_on_the_selected_invariant() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("tactic.json"),
+        r#"{"tactic":"Induct","lemmas":["decoy"]}"#,
+    )?;
+    for (selector, expected) in [
+        (
+            "--invariant=registers_stay_clear",
+            "unknown lemma 'decoy' in invariant 'registers_stay_clear'",
+        ),
+        (
+            "--invariant=registers_stay",
+            "no #[invariant] block named 'registers_stay'",
+        ),
+    ] {
+        let (_, diagnostic) = run(
+            dir.path(),
+            TACTIC_SUITE,
+            "bx-prove-invariant",
+            &[selector, "--tactic_json=tactic.json"],
+            false,
+        )?;
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tactic_json_requires_a_named_induction_goal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("tactic.json");
+    fs::write(&path, r#"{"tactic":"Induct","lemmas":[]}"#)?;
+    let tactic = "--tactic_json=tactic.json";
+    let goal = "--invariant=registers_stay_clear";
+    for (flags, expected) in [
+        (vec![tactic], "--invariant"),
+        (
+            vec![tactic, goal, "--mode=bmc"],
+            "Induct requires --mode induction",
+        ),
+    ] {
+        let (_, diagnostic) = run(
+            dir.path(),
+            TACTIC_SUITE,
+            "bx-prove-invariant",
+            &flags,
+            false,
+        )?;
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+    }
+    fs::write(
+        &path,
+        r#"{"tactic":"Induct","lemmas":[],"property":"registers_stay_clear_other"}"#,
+    )?;
+    let (_, diagnostic) = run(
+        dir.path(),
+        TACTIC_SUITE,
+        "bx-prove-invariant",
+        &[tactic, goal],
+        false,
+    )?;
+    assert!(
+        diagnostic.contains("unknown field `property`"),
+        "{diagnostic}"
+    );
+
+    let (status, _) = run(
+        dir.path(),
+        TACTIC_SUITE,
+        "bx-prove-invariant",
+        &["--invariant=registers_stay_clear_other"],
+        false,
+    )?;
+    assert_eq!(
+        status,
+        "invariant registers_stay_clear_other ... DISPROVED\n0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn induct_checks_reachable_operations_after_lemma_selection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tactic_path = dir.path().join("tactic.json");
+    let flags = [
+        "--invariant=chosen",
+        "--tactic_json=tactic.json",
+        "--warnings-as-errors=false",
+    ];
+    let source = r#"#[invariant]
+block chosen(clk, x: u4) -> bool {
+    let (p, q) = umulp(x, x);
+    #[lemma] let unused = p == q;
+    true
+}
+"#;
+    let nested = r#"fn pair(x: u4) -> bool {
+    let (p, q) = umulp(x, x);
+    p == q
+}
+fn compare_parts(x: u4) -> bool { pair(x) }
+#[invariant] block chosen(clk, x: u4) -> bool {
+    #[lemma] let unused = compare_parts(x);
+    true
+}
+"#;
+    let empty = r#"{"tactic":"Induct","lemmas":[]}"#;
+    let selected = r#"{"tactic":"Induct","lemmas":["unused"]}"#;
+    fs::write(&tactic_path, empty)?;
+    for bx in [source, nested] {
+        let (status, _) = run(dir.path(), bx, "bx-prove-invariant", &flags, true)?;
+        assert_eq!(
+            status,
+            "invariant chosen ... proved at k=1\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
+        );
+    }
+
+    let property_uses_lemma = source.replace("    true\n", "    unused\n");
+    let effectful = r#"block monitored(clk, x: u4) -> bool {
+    assert!(x == u4:0, "zero_input");
+    x == u4:0
+}
+#[invariant] block chosen(clk, x: u4) -> bool {
+    #[lemma] let unused = monitored(x);
+    true
+}
+"#;
+    for (tactic, bx, expected) in [
+        (selected, source, "reachable partial-product multiply"),
+        (selected, nested, "reachable partial-product multiply"),
+        (
+            empty,
+            property_uses_lemma.as_str(),
+            "reachable partial-product multiply",
+        ),
+        (
+            empty,
+            effectful,
+            "Induct property implication: failed for lemmas []",
+        ),
+    ] {
+        fs::write(&tactic_path, tactic)?;
+        let (_, diagnostic) = run(dir.path(), bx, "bx-prove-invariant", &flags, false)?;
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -98,7 +457,41 @@ fn independently_proved_lemma_closes_equivalence() -> Result<()> {
 }
 
 #[test]
-fn proves_bounds_inductively_and_replays_a_violation_on_the_last_bounded_edge() -> Result<()> {
+fn a_marked_lookup_can_affect_an_assertion_only_off_reset() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("lookup.ir"),
+        r#"package linked
+fn lookup(i: bits[1] id=1) -> bits[1] {
+  table: bits[1][1] = literal(value=[1], id=2)
+  ret value: bits[1] = array_index(table, indices=[i], assumed_in_bounds=true, id=3)
+}
+"#,
+    )?;
+    // The reference lookup always returns true. Only the arbitrary
+    // out-of-range result can falsify the active hardware assertion.
+    let source = r#"#![allow(block_reset_signal)]
+extern fn lookup(i: bool) -> bool;
+block monitored(clk, rst) -> bool {
+    assert!(lookup(rst), "in_bounds");
+    true
+}"#;
+    for polarity in ["--reset-active-low=false", "--reset-active-low=true"] {
+        let flags = ["--top=monitored", "--link-ir=lookup.ir", polarity];
+        run(dir.path(), source, "bx-prove-invariant", &flags, true)?;
+        let broken = source.replace("lookup(rst)", "lookup(!rst)");
+        let (_, trace) = run(dir.path(), &broken, "bx-prove-invariant", &flags, false)?;
+        assert!(
+            trace.contains("observable assumed_in_bounds violation"),
+            "{trace}"
+        );
+        assert!(trace.contains("frame 1 node 3=bits[1]:0"), "{trace}");
+    }
+    Ok(())
+}
+
+#[test]
+fn proves_bounds_inductively_and_detects_a_changed_final_register() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
         dir.path().join("lookup.ir"),
@@ -151,14 +544,17 @@ fn lookup(i: bits[2] id=1) -> bits[1] {
         "invariant wrapping ... DISPROVED\n0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors\n"
     );
     assert!(
-        trace.contains("IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"),
+        trace.contains("observable assumed_in_bounds violation"),
         "{trace}"
     );
+    assert!(trace.contains("power-up registers: ["), "{trace}");
+    assert!(trace.contains("cycle 3: [rst=false]"), "{trace}");
+    assert!(trace.contains("frame 4 node 3=bits[1]:1"), "{trace}");
     Ok(())
 }
 
 #[test]
-fn reports_the_helper_lemma_that_sampled_an_out_of_bounds_lookup() -> Result<()> {
+fn reports_the_solver_model_when_a_marked_lookup_can_change_a_lemma() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
         dir.path().join("lookup.ir"),
@@ -188,12 +584,12 @@ fn lookup(i: bits[2] id=1) -> bits[1] {
         report,
         "invariant reads ... DISPROVED\n0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors\n"
     );
-    assert_eq!(
-        trace.lines().next(),
-        Some(
-            "suite.bx:5:9: invariant 'reads' at cycle 0: lemma 'selected': IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"
-        )
+    assert!(
+        trace.contains("observable assumed_in_bounds violation"),
+        "{trace}"
     );
+    assert!(trace.contains("i=bits[2]:3"), "{trace}");
+    assert!(trace.contains("frame 0 node 3=bits[1]:0"), "{trace}");
     Ok(())
 }
 
@@ -412,5 +808,179 @@ invariant parity ... INCONCLUSIVE
         diagnostic.contains("invariant 'widened_accumulator' at cycle 0:"),
         "{diagnostic}"
     );
+    Ok(())
+}
+
+#[test]
+fn selected_assertions_filter_proof_and_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block child(clk, x: bool) -> bool {
+    assert!(x, "first");
+    assert!(x == x, "safe");
+    assert!(x, "second");
+    x
+}
+pub block wrapper(clk, x: bool) -> bool {
+    let value = child(x);
+    value
+}"#;
+    for mode in ["--mode=bmc", "--mode=induction"] {
+        let check = |selection: &str, success| {
+            run(
+                dir.path(),
+                source,
+                "bx-prove-invariant",
+                &["--top=wrapper", mode, selection],
+                success,
+            )
+        };
+        let (report, _) = check("--assertions=safe", true)?;
+        assert!(report.contains("wrapper [safe]"), "{report}");
+        let (_, trace) = check("--assertions=safe,second", false)?;
+        assert!(trace.contains("IR assertion 'second' failed"), "{trace}");
+    }
+    for (flag, expected) in [
+        (
+            "--assertions=safe,missing",
+            "unknown assertion label 'missing'",
+        ),
+        ("--assertions=safe,", "nonempty assertion label"),
+    ] {
+        let (_, err) = run(
+            dir.path(),
+            source,
+            "bx-prove-invariant",
+            &["--top=wrapper", flag],
+            false,
+        )?;
+        assert!(err.contains(expected), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_subset_checks_each_selected_label_and_ignores_the_rest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for mode in ["--mode=bmc", "--mode=induction"] {
+        for (left, right, failure) in [
+            (true, true, None),
+            (false, true, Some("left")),
+            (true, false, Some("right")),
+        ] {
+            let source = format!(
+                r#"pub block subset(clk, x: bool) -> bool {{
+    assert!(false, "excluded");
+    assert!({left}, "left");
+    assert!({right}, "right");
+    x
+}}"#
+            );
+            let (_, trace) = run(
+                dir.path(),
+                &source,
+                "bx-prove-invariant",
+                &["--top=subset", mode, "--assertions=right,left"],
+                failure.is_none(),
+            )?;
+            if let Some(label) = failure {
+                assert!(
+                    trace.contains(&format!("IR assertion '{label}' failed")),
+                    "{trace}"
+                );
+            }
+            assert!(!trace.contains("excluded"), "{trace}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn selected_label_checks_every_child_instance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block child(clk, x: bool) -> bool {
+    assert!(x, "selected");
+    x
+}
+pub block wrapper(clk, x: bool) -> bool {
+    let a = child(true);
+    let b = child(false);
+    a || b || x
+}"#;
+    for mode in ["--mode=bmc", "--mode=induction"] {
+        let (_, trace) = run(
+            dir.path(),
+            source,
+            "bx-prove-invariant",
+            &["--top=wrapper", mode, "--assertions=selected"],
+            false,
+        )?;
+        assert!(
+            trace.contains("IR assertion 'b__selected' failed"),
+            "{trace}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn selection_requires_reachable_source_labels() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block other(clk, x: bool) -> bool {
+    assert!(x, "unreachable");
+    x
+}
+pub block root(clk, x: bool) -> bool {
+    assert!(false);
+    assert!(true, "safe");
+    x
+}"#;
+    let check =
+        |flags: &[&str], success| run(dir.path(), source, "bx-prove-invariant", flags, success);
+    check(&["--top=root", "--assertions=safe"], true)?;
+    let (_, err) = check(&["--top=root", "--assertions=safe,unreachable"], false)?;
+    assert!(
+        err.contains("unknown assertion label 'unreachable'"),
+        "{err}"
+    );
+    let (_, err) = check(&["--assertions=safe"], false)?;
+    assert!(err.contains("--top <BLOCK>"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn direct_block_proof_compares_data_outputs_and_only_committed_registers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("lookup.ir"),
+        r#"package linked
+fn lookup(i: bits[2] id=1) -> bits[8] {
+  a: bits[8][2] = literal(value=[17, 29], id=2)
+  ret value: bits[8] = array_index(a, indices=[i], assumed_in_bounds=true, id=3)
+}"#,
+    )?;
+    let source = r#"extern fn lookup(i: u2) -> u8;
+block guarded(clk, i: u2) -> u8 {
+    reg saved: u8 = u8:0;
+    let bad = lookup(i);
+    if i < u2:2 { saved := bad; }
+    let result = if i < u2:2 { bad } else { bad ^ bad };
+    result ^ saved
+}"#;
+    let flags = ["--top=guarded", "--link-ir=lookup.ir", "--max-depth=1"];
+    // The out-of-range result cancels at the output and the write is disabled.
+    let (report, _) = run(dir.path(), source, "bx-prove-invariant", &flags, true)?;
+    assert!(report.contains("proved at k=1"), "{report}");
+    for (from, to) in [
+        ("bad ^ bad", "bad"),
+        ("if i < u2:2 { saved := bad; }", "saved := bad;"),
+    ] {
+        let broken = source.replace(from, to);
+        let (_, trace) = run(dir.path(), &broken, "bx-prove-invariant", &flags, false)?;
+        assert!(
+            trace.contains("observable assumed_in_bounds violation"),
+            "{trace}"
+        );
+        assert!(trace.contains("node 3=bits[8]:"), "{trace}");
+    }
     Ok(())
 }

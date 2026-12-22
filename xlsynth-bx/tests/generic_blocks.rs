@@ -270,8 +270,8 @@ fn unused_generic_signatures_validate_nominal_types_and_fixed_dimensions() {
             "block 'unused': result: unknown struct 'Missing'",
         ),
         (
-            "block unused<T>(clk, data: T[1048576]) -> T { data[0] }",
-            "block 'unused': input 'data': type T[1048576] exceeds maximum concrete type size 1048576",
+            "block unused<T>(clk, data: T[2147483648]) -> T { data[0] }",
+            "block 'unused': input 'data': array length 2147483648 exceeds BX maximum of 2147483647",
         ),
         (
             "block unused<T>(clk, out_0: T) -> (T, u8) { (out_0, 0) }",
@@ -661,7 +661,7 @@ block wrapper(clk, x: u8) -> u8 {{ let p = capture(x); p }}
 fn generated_blocks_share_the_unroll_work_budget() {
     let helper = r#"
 block fold<T>(clk, x: T) -> T {
-    let y = unroll_for! (i, acc): (uN[1048576], T) in uN[1048576]:0..uN[1048576]:33 { acc }(x);
+    let y = unroll_for! (i, acc): (uN[1000000], T) in uN[1000000]:0..uN[1000000]:34 { acc }(x);
     y
 }
 "#;

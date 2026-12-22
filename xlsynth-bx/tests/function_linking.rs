@@ -470,7 +470,7 @@ block b(clk, x: (u32, u32)) -> (u32, u32) {{
 fn deferred_let_without_helpers_stays_available_after_a_register_reset()
 -> Result<(), Box<dyn Error>> {
     let source = r#"block b(clk, x: u32) -> (u32, u32) {
-    let spent = for (i, a) in uN[1048576]:0..uN[1048576]:128 { a + (i as u32) }(u32:0);
+    let spent = for (i, a) in uN[1000000]:0..uN[1000000]:128 { a + (i as u32) }(u32:0);
     let k = for (_, a) in u32:0..u32:170000 { a + u32:1 }(u32:0);
     reg r: u32 = k; reg s: u32 = k;
     r := x; s := x; (r, s)

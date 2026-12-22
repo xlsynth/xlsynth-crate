@@ -117,3 +117,14 @@ example : [
 -- Tuple field zero is most significant; array element zero is least significant.
 example : XlsynthLean.IR.Packed.pack ((1 : BitVec 4), (2 : BitVec 4), ()) = 0x12 := by decide
 example : XlsynthLean.IR.Packed.pack (#v[1, 2] : Vector (BitVec 4) 2) = 0x21 := by native_decide
+
+-- The two nonzero values straddle the split in an odd-length vector.
+-- A custom encoder need not fit its width. Overlapping bits must be ORed.
+private def packOverlap (w : Nat) : Nat :=
+  let _ : XlsynthLean.IR.Packed Nat := ⟨w, id, id⟩
+  let xs := Vector.ofFn fun i : Fin 257 =>
+    if i.val == 127 then 6 else if i.val == 128 then 1 else 0
+  XlsynthLean.IR.Packed.pack xs
+
+#guard packOverlap 1 == (6 <<< 127)
+#guard packOverlap 0 == 7

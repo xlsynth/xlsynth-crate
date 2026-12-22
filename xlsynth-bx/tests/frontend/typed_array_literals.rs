@@ -258,6 +258,32 @@ pub block sample(clk, x: u8) -> u8[4] {
 }
 
 #[test]
+fn ellipsis_lowers_a_large_record_array_using_one_operand() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+struct Pair { lo: uN[128], hi: uN[128] }
+#[allow(combinational_block)]
+pub block repeat(clk, value: Pair) -> Pair[8192] { [value, ...] }
+"#;
+    let package = compile(source, empty_package("example"), ResetBehavior::default())?;
+    let block = package.get_top_block().ok_or("missing block")?;
+    let (ty, elements) = block
+        .nodes
+        .iter()
+        .find_map(|node| match &node.payload {
+            NodePayload::Array(elements) => Some((&node.ty, elements)),
+            _ => None,
+        })
+        .ok_or("missing array construction")?;
+    assert_eq!(elements.len(), 8192);
+    assert!(elements.iter().all(|&element| element == elements[0]));
+    assert_eq!(
+        *ty,
+        Type::new_array(block.get_node_ty(elements[0]).clone(), 8192)
+    );
+    Ok(())
+}
+
+#[test]
 fn annotated_lengths_and_element_types_are_checked() {
     for body in [
         "u8[2]:[x]",

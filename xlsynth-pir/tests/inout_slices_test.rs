@@ -138,7 +138,7 @@ top block host(pad: bits[2]) {
 }
 
 #[test]
-fn ordinary_feedback_is_refined_in_an_inout_hierarchy() {
+fn ordinary_feedback_tracks_the_returned_bit_in_an_inout_hierarchy() {
     let ir = r#"package feedback
 block route(d: bits[2], o: bits[2]) {
   d: bits[2] = input_port(name=d, id=1)
@@ -158,8 +158,7 @@ top block parent(pad: bits[1]) {
   write: () = instantiation_input(data, instantiation=u, port_name=d, id=11)
 }
 "#;
-    // obs[1] comes from the tied-off input bit; obs[0] comes from the bit fed
-    // back.
+    // obs[1] comes from the tied-off bit. Only obs[0] depends on the feedback.
     Parser::new(ir).parse_and_verify_package().unwrap();
     let cyclic = ir.replace("bit_slice(obs, start=1", "bit_slice(obs, start=0");
     let error = Parser::new(&cyclic).parse_and_verify_package().unwrap_err();

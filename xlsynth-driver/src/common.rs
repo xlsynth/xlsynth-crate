@@ -1,15 +1,120 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use clap::ArgMatches;
+use anyhow::Context;
+use clap::{Arg, ArgMatches};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::process;
 use std::process::Command;
-use xlsynth_aug_opt::AugOptOptions;
+use xlsynth_pir::ir::{IrFormat, MemberType, Package, PackageMember};
+use xlsynth_pir::ir_emit::{GeneratedIr, format_generated_ir};
 use xlsynth_pir::ir_parser;
+use xlsynth_pir_opt::AugOptOptions;
 
 // By default in the driver we treat warnings as errors.
 pub const DEFAULT_WARNINGS_AS_ERRORS: bool = true;
+
+/// Selects the declared block top or the only block when there is no block top.
+pub fn select_block_top<'a>(
+    package: &'a Package,
+    explicit: Option<&'a String>,
+) -> anyhow::Result<&'a str> {
+    if let Some(name) = explicit {
+        return Ok(name);
+    }
+    if let Some((name, MemberType::Block)) = &package.top {
+        return Ok(name);
+    }
+    let mut blocks = package.members.iter().filter_map(|member| match member {
+        PackageMember::Block(block) => Some(block.name.as_str()),
+        PackageMember::Function(_) => None,
+    });
+    let first = blocks.next().context("package contains no blocks")?;
+    if blocks.next().is_some() {
+        anyhow::bail!("package has multiple blocks and no block top; specify --top");
+    }
+    Ok(first)
+}
+
+/// Shared by commands that write IR on stdout or as a file.
+pub fn ir_output_args() -> [Arg; 2] {
+    [
+        Arg::new("ir-format")
+            .long("ir-format")
+            .value_parser(["xls-compatible", "pir"])
+            .default_value("pir")
+            .help("Preserve PIR extensions and metadata or emit IR for upstream XLS"),
+        Arg::new("extension-lowering")
+            .long("extension-lowering")
+            .value_parser(["desugar", "as-ffi"])
+            .help("Lower PIR extensions to ordinary nodes (default) or FFI helpers. Requires --ir-format=xls-compatible. Native XLS output passes through unchanged."),
+    ]
+}
+
+/// Resolve the shared IR flags, including the implicit PIR default.
+pub fn parse_ir_format(matches: &ArgMatches) -> IrFormat {
+    let format = matches.get_one::<String>("ir-format").unwrap().as_str();
+    let lowering = matches
+        .get_one::<String>("extension-lowering")
+        .map(String::as_str);
+    match (format, lowering) {
+        ("pir", None) => IrFormat::Pir,
+        ("pir", Some(_)) => clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--extension-lowering requires --ir-format=xls-compatible\n",
+        )
+        .exit(),
+        ("xls-compatible", None | Some("desugar")) => IrFormat::XLS_COMPATIBLE,
+        ("xls-compatible", Some("as-ffi")) => IrFormat::XLS_COMPATIBLE_WITH_FFI,
+        _ => unreachable!("clap validates format and lowering spellings"),
+    }
+}
+
+pub fn emit_ir(matches: &ArgMatches, package: Package) -> String {
+    package
+        .into_ir(parse_ir_format(matches))
+        .unwrap_or_else(|e| ir_output_error(e))
+}
+
+pub fn emit_ir_text(input: GeneratedIr<'_>, format: IrFormat) -> Cow<'_, str> {
+    format_generated_ir(input, format).unwrap_or_else(|e| ir_output_error(e))
+}
+
+/// Keep native XLS dumps byte-for-byte intact when exporting to upstream tools.
+pub fn write_generated_ir(matches: &ArgMatches, input: GeneratedIr<'_>) {
+    let format = parse_ir_format(matches);
+    let text = emit_ir_text(input, format);
+    if matches!(
+        (input, format),
+        (GeneratedIr::NativeXls(_), IrFormat::XlsCompatible { .. })
+    ) {
+        write_stdout(&text);
+    } else {
+        write_stdout_line(&text);
+    }
+}
+
+pub fn ir_output_error(error: impl std::fmt::Display) -> ! {
+    crate::report_cli_error::report_cli_error_and_exit(
+        &format!("IR emission failed: {error}"),
+        None,
+        vec![],
+    )
+}
+
+/// Defines the shared node budget for commands that expand maps and loops for
+/// RTL.
+pub fn max_rtl_expansion_nodes_arg(default: Option<usize>) -> Arg {
+    let default = default.map_or_else(|| "unlimited".to_owned(), |nodes| nodes.to_string());
+    Arg::new("max-rtl-expansion-nodes")
+        .long("max-rtl-expansion-nodes")
+        .value_name("COUNT")
+        .value_parser(clap::value_parser!(usize))
+        .help(format!(
+            "Maximum additional IR nodes when expanding maps or counted loops for RTL (default {default})"
+        ))
+}
 
 // Specification for a pipeline generation can be either stages-based or
 // clock-period-based.
@@ -31,6 +136,20 @@ pub fn parse_bool_flag(matches: &ArgMatches, flag_name: &str) -> Option<bool> {
 /// present on the command line.
 pub fn parse_bool_flag_or(matches: &ArgMatches, flag_name: &str, default_value: bool) -> bool {
     parse_bool_flag(matches, flag_name).unwrap_or(default_value)
+}
+
+/// All driver commands use the same synthesis cost model for aug-opt.
+pub(crate) fn run_aug_opt(
+    ir_text: &str,
+    top: &str,
+    options: AugOptOptions,
+) -> Result<String, String> {
+    xlsynth_pir_opt::run_aug_opt_over_ir_text(
+        ir_text,
+        Some(top),
+        options,
+        &mut xlsynth_g8r::ir_cost::GateBuilderCostEvaluator::default(),
+    )
 }
 
 /// Reads shared aug-opt controls for optimization and code-generation commands.

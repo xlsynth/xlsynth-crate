@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay_valid_block::br_delay_valid;
+use ecc_secded_encoder::{codeword_width, ecc_secded_encode, message_width, parity_width};
+
+pub struct Output<W: u32> {
+    enc_valid: bool,
+    enc_data: bits[W],
+    enc_parity: bits[parity_width(W)],
+    enc_codeword: bits[codeword_width(W)],
+}
+
+// Each enabled stage adds one cycle. Reset flushes registered validity while
+// each payload register still captures on its incoming valid. The output
+// stage holds the full padded codeword and both field outputs are slices of it.
+#[allow(combinational_block)]
+pub block br_ecc_secded_encoder<W: u32 = {4}, REGISTER_INPUTS: bool = {false},
+                                REGISTER_OUTPUTS: bool = {false}>
+    (clk, data_valid: bool, data: bits[W]) -> Output<W> {
+    let input_stage = br_delay_valid<{REGISTER_INPUTS as u32}, W>(data_valid, data);
+    let encoded = ecc_secded_encode<W>(input_stage.out);
+    let result = br_delay_valid<{REGISTER_OUTPUTS as u32}, {codeword_width(W)}>(
+        input_stage.out_valid, encoded.codeword);
+    Output<W> {
+        enc_valid: result.out_valid, enc_data: result.out as bits[W],
+        enc_parity: result.out[message_width(W)+:bits[parity_width(W)]], enc_codeword: result.out,
+    }
+}

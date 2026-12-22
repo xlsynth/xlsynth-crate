@@ -7,10 +7,10 @@ use std::fmt::Write;
 use crate::VastFile;
 use crate::model::{
     AlwaysKind, BinaryOp, CaseStatement, Conditional, DataKind, Expr, ExprData, FileItem,
-    FunctionData, GenerateLoop, Instantiation, IntegerTypeKind, LogicState, MemberData, ModuleData,
-    ModulePortDirection, PackageImport, ParameterKind, ParameterPortDeclaration, PortData,
-    StatementData, SvArgument, TypeData, UnaryOp, VastAlwaysBase, VastDataType, VastFileType,
-    VastFunction, VastStatementBlock,
+    FunctionData, GenerateLoop, Instantiation, IntegerTypeKind, LiteralValue, LogicState,
+    MemberData, ModuleData, ModulePortDirection, PackageImport, ParameterKind,
+    ParameterPortDeclaration, PortData, StatementData, SvArgument, TypeData, UnaryOp,
+    VastAlwaysBase, VastDataType, VastFileType, VastFunction, VastStatementBlock,
 };
 
 /// Emits all file members in insertion order, with one terminating newline
@@ -50,8 +50,9 @@ pub(crate) fn emit_expr(file: &VastFile, expr: Expr) -> String {
         ExprData::TimeLiteral { magnitude, unit } => format!("{magnitude}{}", unit.suffix()),
         ExprData::Unary { op, arg } => {
             let operand = emit_expr(file, *arg);
-            // Keep unary operators out of a size cast's constant expression.
+            // Group negative decimal operands as unary expressions, e.g. -(-1).
             let needs_parentheses = precedence(file, *arg) < 12
+                || operand.starts_with('-')
                 || matches!(
                     file.ast.expressions[arg.0.index],
                     ExprData::Unary { .. } | ExprData::WidthCast { .. }
@@ -93,46 +94,11 @@ pub(crate) fn emit_expr(file: &VastFile, expr: Expr) -> String {
                 render_operand(*alternate)
             )
         }
-        ExprData::Index { subject, index } => {
-            if is_scalar_logic_ref(file, *subject) {
-                assert!(
-                    literal_value(file, *index) == Some(0),
-                    "a scalar signal can only be indexed with zero"
-                );
-                emit_expr(file, *subject)
-            } else {
-                format!(
-                    "{}[{}]",
-                    parenthesize_if(emit_expr(file, *subject), precedence(file, *subject) < 13),
-                    emit_expr(file, *index)
-                )
-            }
+        ExprData::Index { .. } | ExprData::Slice { .. } | ExprData::IndexedPartSelect { .. } => {
+            let mut text = String::new();
+            emit_select(file, expr, &mut text);
+            text
         }
-        ExprData::Slice { subject, hi, lo } => {
-            if is_scalar_logic_ref(file, *subject) {
-                assert!(
-                    literal_value(file, *hi) == Some(0) && literal_value(file, *lo) == Some(0),
-                    "a scalar signal can only be sliced at [0:0]"
-                );
-                emit_expr(file, *subject)
-            } else {
-                format!(
-                    "{}[{}:{}]",
-                    parenthesize_if(emit_expr(file, *subject), precedence(file, *subject) < 13),
-                    emit_expr(file, *hi),
-                    emit_expr(file, *lo)
-                )
-            }
-        }
-        ExprData::IndexedPartSelect {
-            subject,
-            start,
-            width,
-        } => format!(
-            "{}[{} +: {width}]",
-            parenthesize_if(emit_expr(file, *subject), precedence(file, *subject) < 13),
-            emit_expr(file, *start)
-        ),
         ExprData::Concat {
             replication,
             elements,
@@ -155,6 +121,14 @@ pub(crate) fn emit_expr(file: &VastFile, expr: Expr) -> String {
             format!("'{{{members}}}")
         }
         ExprData::WidthCast { width, value } => emit_width_cast(file, *width, *value),
+        ExprData::SigningCast { signed, value } => {
+            let sign = if *signed { "signed" } else { "unsigned" };
+            let value = emit_expr(file, *value);
+            match file.file_type {
+                VastFileType::SystemVerilog => format!("{sign}'({value})"),
+                VastFileType::Verilog => format!("${sign}({value})"),
+            }
+        }
         ExprData::TypeCast { data_type, value } => emit_data_type_cast(file, *data_type, *value),
         ExprData::PosEdge(value) => format!("posedge {}", emit_expr(file, *value)),
         ExprData::NegEdge(value) => format!("negedge {}", emit_expr(file, *value)),
@@ -279,7 +253,9 @@ pub(crate) fn emit_type(file: &VastFile, data_type: VastDataType) -> String {
             &format!("[{}:0]", width_limit(file, *width, *width_value)),
         ),
         TypeData::Extern { package, name } => match package {
-            Some(package) => format!("{package}::{name}"),
+            Some(package) => format!("{}::{}", package, name),
+            // Unqualified type text can also be a built-in spelling such as
+            // `string`.
             None => name.clone(),
         },
         TypeData::Integer { signed, kind } => match kind {
@@ -608,7 +584,7 @@ fn emit_member(file: &VastFile, member: &MemberData) -> String {
                     file,
                     definition.kind,
                     definition.data_type,
-                    &definition.name,
+                    &name,
                 )
             } else if *int_kind {
                 format!("int {name}")
@@ -755,18 +731,15 @@ fn emit_declaration_without_semicolon(
 /// Emits a nested generate loop and all of its ordered module members.
 fn emit_generate(file: &VastFile, handle: GenerateLoop) -> String {
     let generate = &file.ast.generates[handle.0.index];
-    let label = generate
-        .label
-        .as_ref()
-        .map_or_else(String::new, |name| format!(" : {name}"));
+    let label = generate.label.as_ref().map_or_else(String::new, |name| {
+        // The following newline terminates an escaped block label.
+        format!(" : {}", name)
+    });
+    let name = &generate.name;
     let mut result = format!(
-        "for (genvar {} = {}; {} < {}; {} = {} + 1) begin{label}",
-        generate.name,
+        "for (genvar {name} = {}; {name} < {}; {name} = {name} + 1) begin{label}",
         emit_expr(file, generate.start),
-        generate.name,
         emit_expr(file, generate.end),
-        generate.name,
-        generate.name
     );
     for member in &generate.members {
         result.push('\n');
@@ -965,24 +938,84 @@ fn join_expressions(file: &VastFile, expressions: &[Expr]) -> String {
         .join(", ")
 }
 
-/// Returns whether a named expression directly references a scalar signal.
-fn is_scalar_logic_ref(file: &VastFile, expression: Expr) -> bool {
-    match &file.ast.expressions[expression.0.index] {
+/// Emits a chain of selects and reports whether its base is a scalar.
+/// A select is unsigned even when its subject is signed. A one-element
+/// concatenation preserves this property and is valid on either side of an
+/// assignment. Collapse repeated scalar selects together to avoid indexing
+/// the concatenation itself.
+fn emit_select(file: &VastFile, expr: Expr, text: &mut String) -> bool {
+    match &file.ast.expressions[expr.0.index] {
+        ExprData::Index { subject, index } => {
+            let scalar = emit_select(file, *subject, text);
+            if scalar {
+                assert!(
+                    literal_value(file, *index) == Some(0),
+                    "a scalar signal can only be indexed with zero"
+                );
+            } else {
+                write!(text, "[{}]", emit_expr(file, *index))
+                    .expect("writing to String cannot fail");
+            }
+            scalar
+        }
+        ExprData::Slice { subject, hi, lo } => {
+            let scalar = emit_select(file, *subject, text);
+            if scalar {
+                assert!(
+                    literal_value(file, *hi) == Some(0) && literal_value(file, *lo) == Some(0),
+                    "a scalar signal can only be sliced at [0:0]"
+                );
+            } else {
+                write!(text, "[{}:{}]", emit_expr(file, *hi), emit_expr(file, *lo))
+                    .expect("writing to String cannot fail");
+            }
+            scalar
+        }
+        ExprData::IndexedPartSelect {
+            subject,
+            start,
+            width,
+        } => {
+            let scalar = emit_select(file, *subject, text);
+            if scalar {
+                assert!(
+                    literal_value(file, *start) == Some(0) && *width == 1,
+                    "a scalar signal can only be selected at [0 +: 1]"
+                );
+            } else {
+                write!(text, "[{} +: {width}]", emit_expr(file, *start))
+                    .expect("writing to String cannot fail");
+            }
+            scalar
+        }
         ExprData::Name {
-            data_type: Some(data_type),
-            ..
-        } => matches!(
-            file.ast.data_types[data_type.0.index],
-            TypeData::Scalar { .. }
-        ),
-        _ => false,
+            name,
+            data_type: Some(ty),
+        } if matches!(file.ast.data_types[ty.0.index], TypeData::Scalar { .. }) => {
+            if file.type_is_signed(*ty) {
+                write!(text, "{{{name}}}").expect("writing to String cannot fail");
+            } else {
+                text.push_str(name);
+            }
+            true
+        }
+        _ => {
+            text.push_str(&parenthesize_if(
+                emit_expr(file, expr),
+                precedence(file, expr) < 13,
+            ));
+            false
+        }
     }
 }
 
 /// Returns the small integer value of a literal when it is available.
 fn literal_value(file: &VastFile, expression: Expr) -> Option<i64> {
     match &file.ast.expressions[expression.0.index] {
-        ExprData::Literal { value, .. } => *value,
+        ExprData::Literal {
+            value: LiteralValue::Nonnegative(n),
+            ..
+        } => Some(*n),
         _ => None,
     }
 }
@@ -1181,7 +1214,7 @@ mod tests {
     fn cross_file_type_handles_are_rejected() {
         let mut first = VastFile::new(VastFileType::Verilog);
         let mut second = VastFile::new(VastFileType::Verilog);
-        let module = first.add_module("first");
+        let module = first.add_module("first").unwrap();
         let foreign_type = second.make_scalar_type();
 
         first.add_input(module, "bad", &foreign_type).unwrap();
@@ -1203,7 +1236,7 @@ mod tests {
     #[test]
     fn duplicate_registers_and_logic_return_deterministic_errors() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("duplicates");
+        let module = file.add_module("duplicates").unwrap();
         let scalar = file.make_scalar_type();
         file.add_input(module, "z", &scalar).unwrap();
         file.add_wire(module, "a", &scalar).unwrap();
@@ -1232,7 +1265,7 @@ mod tests {
     #[test]
     fn duplicate_ports_return_an_error() {
         let mut file = VastFile::new(VastFileType::Verilog);
-        let module = file.add_module("duplicate_port");
+        let module = file.add_module("duplicate_port").unwrap();
         let scalar = file.make_scalar_type();
         file.add_input(module, "signal", &scalar).unwrap();
         let error = file.add_output(module, "signal", &scalar).unwrap_err();
@@ -1246,7 +1279,7 @@ mod tests {
     #[test]
     fn duplicate_wires_return_an_error() {
         let mut file = VastFile::new(VastFileType::Verilog);
-        let module = file.add_module("duplicate_wire");
+        let module = file.add_module("duplicate_wire").unwrap();
         let scalar = file.make_scalar_type();
         file.add_wire(module, "signal", &scalar).unwrap();
         let error = file
@@ -1263,7 +1296,7 @@ mod tests {
     #[test]
     fn duplicate_parameters_return_an_error() {
         let mut file = VastFile::new(VastFileType::Verilog);
-        let module = file.add_module("parameters");
+        let module = file.add_module("parameters").unwrap();
         let value = file.make_unsized_decimal_literal(1);
         file.add_parameter(module, "P", &value).unwrap();
         let error = file.add_parameter(module, "P", &value).unwrap_err();
@@ -1281,7 +1314,7 @@ mod tests {
     #[test]
     fn inout_ports_are_introspectable_and_emit_correctly() {
         let mut file = VastFile::new(VastFileType::Verilog);
-        let module = file.add_module("tristate");
+        let module = file.add_module("tristate").unwrap();
         let scalar = file.make_scalar_type();
         file.add_inout(module, "bus", &scalar).unwrap();
 
@@ -1310,7 +1343,7 @@ mod tests {
     #[test]
     fn expression_precedence_matches_cpp_vast() {
         let mut file = VastFile::new(VastFileType::Verilog);
-        let module = file.add_module("precedence");
+        let module = file.add_module("precedence").unwrap();
         let scalar = file.make_scalar_type();
         let a = file.add_input(module, "a", &scalar).unwrap().to_expr();
         let b = file.add_input(module, "b", &scalar).unwrap().to_expr();
@@ -1342,7 +1375,7 @@ mod tests {
     #[test]
     fn exponentiation_associates_left_and_preserves_explicit_right_nesting() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("exponentiation");
+        let module = file.add_module("exponentiation").unwrap();
         let scalar = file.make_scalar_type();
         let a = file.add_input(module, "a", &scalar).unwrap().to_expr();
         let b = file.add_input(module, "b", &scalar).unwrap().to_expr();
@@ -1381,7 +1414,7 @@ mod tests {
     #[test]
     fn scalar_zero_indices_are_elided() {
         let mut file = VastFile::new(VastFileType::Verilog);
-        let module = file.add_module("scalar");
+        let module = file.add_module("scalar").unwrap();
         let scalar = file.make_scalar_type();
         let signal = file.add_input(module, "signal", &scalar).unwrap();
 
@@ -1395,7 +1428,7 @@ mod tests {
     #[test]
     fn signed_single_bit_vectors_remain_signed_scalars() {
         let mut file = VastFile::new(VastFileType::Verilog);
-        let module = file.add_module("signed_scalar");
+        let module = file.add_module("signed_scalar").unwrap();
         let scalar = file.make_bit_vector_type(1, true).unwrap();
         file.add_input(module, "value", &scalar).unwrap();
 
@@ -1438,7 +1471,7 @@ mod tests {
     #[test]
     fn one_bit_expression_vector_widths_preserve_their_explicit_range() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("one_bit_vector");
+        let module = file.add_module("one_bit_vector").unwrap();
         let one = file.make_unsized_decimal_literal(1);
         let vector = file.make_bit_vector_type_expr(&one, false).unwrap();
         file.add_wire(module, "value", &vector).unwrap();
@@ -1453,15 +1486,15 @@ mod tests {
     #[test]
     fn typed_parameter_ports_preserve_their_complete_base_types() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("typed_parameters");
+        let module = file.add_module("typed_parameters").unwrap();
         let scalar = file.make_scalar_type();
         let signed_vector = file.make_bit_vector_type(8, true).unwrap();
         let signed_integer = file.make_integer_type(true);
         let unsigned_integer = file.make_integer_type(false);
         let signed_int = file.make_int_type(true);
         let unsigned_int = file.make_int_type(false);
-        let external = file.make_extern_type("payload_t");
-        let packaged = file.make_extern_package_type("bus_pkg", "word_t");
+        let external = file.make_extern_type("payload_t").unwrap();
+        let packaged = file.make_extern_package_type("bus_pkg", "word_t").unwrap();
         let packed_external = file.make_packed_array_type(packaged, &[2]).unwrap();
         let value = file.make_unsized_decimal_literal(7);
 
@@ -1501,7 +1534,7 @@ endmodule
     #[test]
     fn parameter_ports_support_required_local_and_type_declarations() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("Params");
+        let module = file.add_module("Params").unwrap();
         let integer = file.make_int_type(true);
         let byte = file.make_bit_vector_type(8, false).unwrap();
         let four = file.make_unsized_decimal_literal(4);
@@ -1549,7 +1582,7 @@ endmodule
     #[test]
     fn built_in_type_casts_preserve_width_and_signedness() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("casts");
+        let module = file.add_module("casts").unwrap();
         let byte = file.make_bit_vector_type(8, false).unwrap();
         let value = file.add_input(module, "value", &byte).unwrap().to_expr();
         let scalar = file.make_scalar_type();
@@ -1559,7 +1592,9 @@ endmodule
         let unsigned_integer = file.make_integer_type(false);
         let int = file.make_int_type(true);
         let unsigned_int = file.make_int_type(false);
-        let external = file.make_extern_package_type("bus_pkg", "payload_t");
+        let external = file
+            .make_extern_package_type("bus_pkg", "payload_t")
+            .unwrap();
 
         for (data_type, expected) in [
             (scalar, "logic'(value)"),
@@ -1636,7 +1671,7 @@ endmodule
     #[test]
     fn unpacked_array_dimensions_follow_the_selected_language() {
         let mut verilog = VastFile::new(VastFileType::Verilog);
-        let verilog_module = verilog.add_module("arrays");
+        let verilog_module = verilog.add_module("arrays").unwrap();
         let verilog_element = verilog.make_bit_vector_type(8, false).unwrap();
         let verilog_array = verilog
             .make_unpacked_array_type(verilog_element, &[2, 3])
@@ -1650,7 +1685,7 @@ endmodule
         );
 
         let mut system_verilog = VastFile::new(VastFileType::SystemVerilog);
-        let system_verilog_module = system_verilog.add_module("arrays");
+        let system_verilog_module = system_verilog.add_module("arrays").unwrap();
         let system_verilog_element = system_verilog.make_bit_vector_type(8, false).unwrap();
         let system_verilog_array = system_verilog
             .make_unpacked_array_type(system_verilog_element, &[2, 3])
@@ -1672,7 +1707,7 @@ endmodule
             (VastFileType::SystemVerilog, "[5][6][4][2][3]"),
         ] {
             let mut file = VastFile::new(file_type);
-            let module = file.add_module("nested_unpacked");
+            let module = file.add_module("nested_unpacked").unwrap();
             let byte = file.make_bit_vector_type(8, false).unwrap();
             let innermost = file.make_unpacked_array_type(byte, &[2, 3]).unwrap();
             let middle = file.make_unpacked_array_type(innermost, &[4]).unwrap();
@@ -1691,7 +1726,7 @@ endmodule
     fn nested_packed_array_dimensions_are_contiguous_and_outermost_first() {
         for file_type in [VastFileType::Verilog, VastFileType::SystemVerilog] {
             let mut file = VastFile::new(file_type);
-            let module = file.add_module("nested_packed");
+            let module = file.add_module("nested_packed").unwrap();
             let unsigned_byte = file.make_bit_vector_type(8, false).unwrap();
             let signed_byte = file.make_bit_vector_type(8, true).unwrap();
             let unsigned_scalar = file.make_scalar_type();
@@ -1736,8 +1771,8 @@ endmodule
     #[test]
     fn nested_packed_external_types_keep_one_space_before_all_dimensions() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("nested_external");
-        let external = file.make_extern_package_type("pkg", "payload_t");
+        let module = file.add_module("nested_external").unwrap();
+        let external = file.make_extern_package_type("pkg", "payload_t").unwrap();
         let inner = file.make_packed_array_type(external, &[3]).unwrap();
         let outer = file.make_packed_array_type(inner, &[2]).unwrap();
         let zero = file.make_unsized_decimal_literal(0);
@@ -1768,7 +1803,7 @@ endmodule
             (VastFileType::SystemVerilog, "[6][4][5]"),
         ] {
             let mut file = VastFile::new(file_type);
-            let module = file.add_module("mixed_arrays");
+            let module = file.add_module("mixed_arrays").unwrap();
             let signed_byte = file.make_bit_vector_type(8, true).unwrap();
             let inner_packed = file.make_packed_array_type(signed_byte, &[3]).unwrap();
             let outer_packed = file.make_packed_array_type(inner_packed, &[2]).unwrap();
@@ -1792,8 +1827,8 @@ endmodule
     #[test]
     fn packed_external_types_keep_their_qualified_type_name() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("external");
-        let external = file.make_extern_package_type("pkg", "payload_t");
+        let module = file.add_module("external").unwrap();
+        let external = file.make_extern_package_type("pkg", "payload_t").unwrap();
         let packed = file.make_packed_array_type(external, &[2, 4]).unwrap();
         file.add_input(module, "payload", &packed).unwrap();
 
@@ -1807,7 +1842,7 @@ endmodule
     #[test]
     fn width_casts_parenthesize_composite_width_expressions() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("cast");
+        let module = file.add_module("cast").unwrap();
         let scalar = file.make_scalar_type();
         let a = file.add_input(module, "a", &scalar).unwrap().to_expr();
         let b = file.add_input(module, "b", &scalar).unwrap().to_expr();

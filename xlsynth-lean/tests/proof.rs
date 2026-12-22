@@ -111,6 +111,7 @@ fn equivalent_graphs_succeed_and_return_lean_diagnostics() {
         &proof_file,
     )
     .unwrap();
+    assert!(output.native_checks_replayed.is_some_and(|count| count > 0));
     assert!(
         output.lean_version.contains(TESTED_LEAN_VERSION),
         "unexpected Lean version: {}",
@@ -121,6 +122,72 @@ fn equivalent_graphs_succeed_and_return_lean_diagnostics() {
         "stdout:\n{}\nstderr:\n{}",
         output.stdout,
         output.stderr
+    );
+}
+
+#[cfg(feature = "lean-tests")]
+#[test]
+fn rejects_a_directly_admitted_gate_proof() {
+    let lean = lean_executable().expect("set XLSYNTH_LEAN");
+    let dir = tempfile::tempdir().unwrap();
+    let body = dir.path().join("Body.lean");
+    std::fs::write(&body, "by sorry").unwrap();
+    let failure = check_equivalence_proof(&lean, &common::and3(), &right_associated_and3(), &body)
+        .unwrap_err();
+    assert!(failure.stderr.contains("sorryAx"), "{failure}");
+}
+
+#[cfg(feature = "lean-tests")]
+#[test]
+fn audits_only_reachable_gate_assumptions() {
+    let lean = lean_executable().expect("set XLSYNTH_LEAN");
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    let graph = common::and3();
+    prepare_equivalence_target(&graph, &graph)
+        .unwrap()
+        .write_to(&target)
+        .unwrap();
+    let helper = dir.path().join("Helper.lean");
+    std::fs::write(
+        &helper,
+        r#"import Target
+theorem unfinished : Target.Equivalent := by admit
+axiom assumed : Target.Equivalent
+theorem indirect : Target.Equivalent := assumed
+
+-- This assumption occurs only in a statement definitionally equal to the goal.
+axiom premise : True
+theorem inType : (fun _ : True => Target.Equivalent) premise := by intro inputs; rfl
+"#,
+    )
+    .unwrap();
+    let sources = LeanProofSources {
+        root: dir.path().into(),
+        body: dir.path().join("Body.lean"),
+        modules: vec![helper],
+    };
+    let run = |body: &str, work: &str| {
+        std::fs::write(&sources.body, body).unwrap();
+        run_equivalence_proof(&lean, &target, &sources, &dir.path().join(work))
+    };
+    for (body, axiom) in [
+        ("unfinished", "sorryAx"),
+        ("indirect", "assumed"),
+        ("inType", "premise"),
+    ] {
+        let failure = run(body, body).unwrap_err();
+        assert!(
+            failure.stderr.contains("unverified axiom") && failure.stderr.contains(axiom),
+            "{failure}"
+        );
+    }
+    // The target's AAG parsing still needs native replay, even for reflexivity.
+    let checked = run("by intro inputs; rfl -- no sorry needed", "good").unwrap();
+    assert!(
+        checked
+            .native_checks_replayed
+            .is_some_and(|count| count > 0)
     );
 }
 

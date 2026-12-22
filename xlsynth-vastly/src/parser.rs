@@ -26,7 +26,11 @@ fn expr_is_constant(expr: &Expr) -> bool {
     match expr {
         Expr::Ident(_) => false,
         Expr::Literal(_) | Expr::UnsizedNumber(_) | Expr::UnbasedUnsized(_) => true,
-        Expr::Call { .. } => false,
+        Expr::Call { name, args } => {
+            matches!(name.as_str(), "$signed" | "$unsigned")
+                && args.len() == 1
+                && expr_is_constant(&args[0])
+        }
         Expr::Concat(parts) => parts.iter().all(expr_is_constant),
         Expr::Replicate { count, expr } => expr_is_constant(count) && expr_is_constant(expr),
         Expr::Cast { width, expr } => expr_is_constant(width) && expr_is_constant(expr),
@@ -469,7 +473,7 @@ impl<'a> Parser<'a> {
             }
         };
 
-        // Postfix sized-casts/selects: a'(expr), a[expr], a[msb:lsb]
+        // Postfix casts/selects: a'(expr), a[expr], a[msb:lsb]
         loop {
             match self.cur {
                 Token::Apostrophe => {
@@ -477,9 +481,19 @@ impl<'a> Parser<'a> {
                     self.expect_and_bump(Token::LParen)?;
                     let inner = self.parse_ternary()?;
                     self.expect_and_bump(Token::RParen)?;
-                    expr = Expr::Cast {
-                        width: Box::new(expr),
-                        expr: Box::new(inner),
+                    // A signing cast has the same self-determined operand as
+                    // the corresponding system function.
+                    expr = match expr {
+                        Expr::Ident(name) if matches!(name.as_str(), "signed" | "unsigned") => {
+                            Expr::Call {
+                                name: format!("${name}"),
+                                args: vec![inner],
+                            }
+                        }
+                        width => Expr::Cast {
+                            width: Box::new(width),
+                            expr: Box::new(inner),
+                        },
                     };
                 }
                 Token::LBracket => {

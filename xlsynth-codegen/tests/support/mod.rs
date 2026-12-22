@@ -10,9 +10,7 @@ use std::rc::Rc;
 
 use xlsynth_codegen::{BlockCodegenOptions, emit_system_verilog};
 use xlsynth_pir::ir::{Package, PackageMember};
-use xlsynth_test_helpers::rtl_sim::{
-    Bindings, Interface, LogicValue, Port, StateSignal, identifier,
-};
+use xlsynth_test_helpers::rtl_sim::{Bindings, Interface, LogicValue};
 
 #[cfg(feature = "iverilog-tests")]
 use xlsynth_test_helpers::rtl_sim::Icarus;
@@ -45,38 +43,8 @@ impl TestRtl {
                 _ => None,
             })
             .expect("selected test block");
-        let interface = Interface {
-            module: options
-                .module_name
-                .as_deref()
-                .unwrap_or(&block.name)
-                .to_owned(),
-            inputs: block
-                .input_ports()
-                .map(|p| Port {
-                    name: block.port_name(p).to_string(),
-                    width: block.port_type(p).bit_count(),
-                })
-                .collect(),
-            outputs: block
-                .output_ports()
-                .map(|port| Port {
-                    name: block.port_name(port).to_string(),
-                    width: block.port_type(port).bit_count(),
-                })
-                .collect(),
-            clock: block.clock_port_name().map(str::to_string),
-            state: block
-                .registers
-                .iter()
-                .filter(|r| r.ty.bit_count() != 0)
-                .map(|r| StateSignal {
-                    name: r.name.clone(),
-                    width: r.ty.bit_count(),
-                    expression: format!("dut.{}", identifier(&r.name).unwrap()),
-                })
-                .collect(),
-        };
+        let interface = Interface::from_block(block, options.module_name.as_deref())
+            .expect("test block interface");
         Self {
             source,
             interface,

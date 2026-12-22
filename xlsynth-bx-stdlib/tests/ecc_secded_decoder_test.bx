@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use ecc_secded_decoder_block::{Output, br_ecc_secded_decoder};
+
+fn pins(ports: Output<5>) -> (bool, u10, bool, bool, u5, u5) {
+    (ports.dec_valid, ports.dec_codeword, ports.dec_error_ce, ports.dec_error_due,
+     ports.dec_error_syndrome, ports.dec_data)
+}
+
+#[test]
+block back_to_back_errors_and_reset_capture() {
+    reg valid: bool;
+    reg data: u5;
+    reg parity: u5;
+    let out = br_ecc_secded_decoder<5, true, true, true>(valid, data, parity);
+    tick!(rst: true);
+    // Clean data 1, then data 2 with a flipped low bit, then data 4 with
+    // both low bits flipped. Each transaction advances one stage per edge.
+    valid := true;
+    data := 1;
+    parity := 7;
+    tick!();
+    assert!(!out.dec_valid);
+    data := 3;
+    parity := 0x0b;
+    tick!();
+    assert!(!out.dec_valid);
+    data := 7;
+    parity := 0x13;
+    tick!();
+    assert_eq(pins(out), (true, u10:0x0e1, false, false, u5:0, u5:1));
+    // A parity-only error in the fourth transaction will reach the output
+    // on the reset edge, after the first three valid transactions.
+    data := 0;
+    parity := 1;
+    tick!();
+    assert_eq(pins(out), (true, u10:0x162, true, false, u5:0x1c, u5:2));
+    valid := false;
+    tick!();
+    assert_eq(pins(out), (true, u10:0x267, false, true, u5:6, u5:7));
+    tick!(rst: true);
+    assert_eq(pins(out), (false, u10:0, true, false, u5:0x10, u5:0));
+    tick!();
+    assert_eq(pins(out), (false, u10:0, true, false, u5:0x10, u5:0));
+}

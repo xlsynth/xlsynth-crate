@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use credit_receiver::credit_width;
+use fifo_ctrl_1r1w_model::fifo_model;
+use fifo_flops::ram_depth;
+use fifo_flops_model::represents_queue;
+use fifo_flops_push_credit_block::fifo_flops_push_credit_core;
+use fifo_push_credit_model::matches_credits;
+
+// Read rst to suppress pushes in the reference queue immediately. Pops and
+// projected status stay live until the edge that empties the queue.
+block credit_fifo_contract
+    <D: u32, BYPASS: bool, MAX: u32, REGISTER_PUSH: bool, REGISTER_POP: bool,
+     WITHHOLD: bool, R: u32 = {ram_depth(D, BYPASS, REGISTER_POP)}, V: u32 = {credit_width(MAX)}>
+    (clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2, ready: bool,
+     initial: bits[V], reserve: bits[V]) -> bool {
+    let offer = push && !rst && !sender_reset;
+    let q = fifo_model<D, R, 0, BYPASS, REGISTER_POP>(offer, word, ready, 0, sender_reset);
+    let (state, p) = fifo_flops_push_credit_core<
+        D, 2, BYPASS, MAX, REGISTER_PUSH, REGISTER_POP, WITHHOLD>(
+        sender_reset, stall, push, word, ready, initial, reserve);
+
+    // Both the reference words and the DUT payloads start unconstrained.
+    // Only live positions must match. Check the head even when ready is low.
+    let head = REGISTER_POP && q.ports.pop_valid;
+    let live = represents_queue<D, 2, R, REGISTER_POP>(
+        state.fifo, q.ports.items as u32, q.words, head);
+    let ordered = q.safe && q.staged == (head as u32) && live &&
+                  p.pop_valid == q.ports.pop_valid && (!p.pop_valid || p.pop_data == q.ports.pop_data) &&
+                  p.full == q.ports.full && p.full_next == q.ports.full_next &&
+                  p.empty == q.ports.empty && p.empty_next == q.ports.empty_next &&
+                  p.items == q.ports.items && p.items_next == q.ports.items_next &&
+                  p.slots == q.ports.slots && p.slots_next == q.ports.slots_next;
+    let credits = matches_credits<D, MAX, REGISTER_PUSH, WITHHOLD>(
+        sender_reset, stall, offer, q.ports.pop_valid && ready, q.ports.items as u32,
+        initial, reserve, state.receiver, p.push_receiver_in_reset, p.push_credit,
+        p.credit_count_push, p.credit_available_push);
+    ordered && credits
+}
+
+#[invariant]
+block bypass(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u2, reserve: u2) -> bool {
+    let ok = credit_fifo_contract<2, true, 2, false, false, true>(
+        sender_reset, stall, push, word, ready, initial, reserve);
+    ok
+}
+
+#[invariant]
+block bypass_registered_push(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u2, reserve: u2) -> bool {
+    let ok = credit_fifo_contract<3, true, 3, true, false, true>(
+        sender_reset, stall, push, word, ready, initial, reserve);
+    ok
+}
+
+#[invariant]
+block bypass_registered_pop(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u3, reserve: u3) -> bool {
+    let ok = credit_fifo_contract<2, true, 5, false, true, true>(
+        sender_reset, stall, push, word, ready, initial, reserve);
+    ok
+}
+
+#[invariant]
+block bypass_registered_both(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u3, reserve: u3) -> bool {
+    let ok = credit_fifo_contract<4, true, 5, true, true, true>(
+        sender_reset, stall, push, word, ready, initial, reserve);
+    ok
+}
+
+#[invariant]
+block buffered(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u3, reserve: u3) -> bool {
+    let ok = credit_fifo_contract<3, false, 5, false, false, true>(
+        sender_reset, stall, push, word, ready, initial, reserve);
+    ok
+}
+
+#[invariant]
+block buffered_registered_push(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u2, reserve: u2) -> bool {
+    let ok = credit_fifo_contract<3, false, 3, true, false, true>(
+        sender_reset, stall, push, word, ready, initial, reserve);
+    ok
+}
+
+#[invariant]
+block buffered_registered_pop(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u2, reserve: u2) -> bool {
+    let ok = credit_fifo_contract<2, false, 2, false, true, true>(
+        sender_reset, stall, push, word, ready, initial, reserve);
+    ok
+}
+
+#[invariant]
+block buffered_registered_both(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u3, reserve: u3) -> bool {
+    let ok = credit_fifo_contract<3, false, 5, true, true, true>(
+        sender_reset, stall, push, word, ready, initial, reserve);
+    ok
+}
+
+#[invariant]
+block without_withhold(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u3, reserve: u3) -> bool {
+    let ok = credit_fifo_contract<2, true, 5, true, true, false>(
+        sender_reset, stall, push, word, ready, initial, reserve);
+    ok
+}

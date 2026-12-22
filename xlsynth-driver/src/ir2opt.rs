@@ -2,9 +2,10 @@
 
 use clap::ArgMatches;
 use xlsynth::IrPackage;
-use xlsynth_aug_opt::{AugOptOptions, run_aug_opt_over_ir_text};
+use xlsynth_pir::ir_emit::GeneratedIr;
+use xlsynth_pir_opt::AugOptOptions;
 
-use crate::common::parse_aug_opt_options;
+use crate::common::{parse_aug_opt_options, run_aug_opt};
 use crate::toolchain_config::ToolchainConfig;
 use crate::tools::run_opt_main;
 
@@ -13,7 +14,7 @@ fn ir2opt(
     top: &str,
     config: &Option<ToolchainConfig>,
     aug_options: AugOptOptions,
-) {
+) -> String {
     log::info!("ir2opt");
 
     if aug_options.enable {
@@ -28,18 +29,15 @@ fn ir2opt(
             std::process::exit(2);
         }
         let input_text = std::fs::read_to_string(input_file).unwrap();
-        let out = run_aug_opt_over_ir_text(&input_text, Some(top), aug_options).unwrap();
-        println!("{out}");
-        return;
+        return run_aug_opt(&input_text, top, aug_options).unwrap();
     }
 
     if let Some(tool_path) = config.as_ref().and_then(|c| c.tool_path.as_deref()) {
-        let output = run_opt_main(input_file, Some(top), tool_path);
-        println!("{}", output);
+        run_opt_main(input_file, Some(top), tool_path)
     } else {
         let ir_package = IrPackage::parse_ir_from_path(input_file).unwrap();
         let optimized_ir = xlsynth::optimize_ir(&ir_package, top).unwrap();
-        println!("{}", optimized_ir.to_string());
+        optimized_ir.to_string()
     }
 }
 
@@ -57,5 +55,11 @@ pub fn handle_ir2opt(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
             .unwrap_or(defaults.recover_split_adders),
         ..defaults
     };
-    ir2opt(input_path, top, config, aug_options);
+    let text = ir2opt(input_path, top, config, aug_options);
+    let generated = if aug_options.enable {
+        GeneratedIr::Pir(&text)
+    } else {
+        GeneratedIr::NativeXls(&text)
+    };
+    crate::common::write_generated_ir(matches, generated);
 }

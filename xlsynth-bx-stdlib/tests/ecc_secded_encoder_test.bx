@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use ecc_secded_encoder_block::br_ecc_secded_encoder;
+
+#[test]
+block reset_captures_pending_codeword_and_clears_valid() {
+    reg valid: bool;
+    reg data: u5;
+    let out = br_ecc_secded_encoder<5, true, true>(valid, data);
+    tick!(rst: true);
+    valid := true;
+    data := 1;
+    tick!();
+    data := 2;
+    tick!();
+    assert!(out.enc_valid);
+    assert_eq(out.enc_codeword, 0x0701);
+    // The output stage captures the second word and flushes its valid.
+    // The third word enters the input payload register with a flushed valid.
+    data := 4;
+    tick!(rst: true);
+    assert!(!out.enc_valid);
+    assert_eq(out.enc_codeword, 0x0b02);
+    valid := false;
+    tick!();
+    assert!(!out.enc_valid);
+    assert_eq(out.enc_codeword, 0x0b02);
+}

@@ -2,20 +2,23 @@
 
 //! Resolve DSLX declarations in the source snapshot captured for a BX check.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[path = "native_files.rs"]
 mod native_files;
+#[path = "type_graph.rs"]
+mod type_graph;
 
 use super::runfiles::XlsRunfiles;
-use crate::ast::{StructParametricKind, UsePath};
+use crate::ast::{StructDef, StructParametricKind, Type, UsePath};
 use crate::check::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
 use crate::editor::EditorFiles;
 use crate::parser::outline::{
-    ImportedTypeDeclarations, ToBitsDerive, WrittenStructTemplate, outline_import,
+    BitDerives, ImportedTypeDeclarations, WrittenStructTemplate, outline_import,
 };
 use crate::parser::source_bytes::decode_dslx_source_with_offsets;
 use crate::parser::{CallArgumentGrammar, dslx_tokens};
@@ -41,7 +44,7 @@ const STDLIB_MODULES: &[&str] = &[
 
 /// A declaration in a specific DSLX module, independent of aliases and layout.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct DeclId {
+pub(crate) struct DeclId {
     pub subject: String,
     pub name: String,
 }
@@ -68,18 +71,29 @@ impl ResolvedShape {
     }
 }
 
-/// A local binding established by a DSLX import or an expanded use leaf.
-enum Binding {
+/// The module or member selected by a BX or DSLX use leaf.
+#[derive(Clone)]
+pub(crate) enum UseBinding {
     Module(String),
     Member(DeclId),
 }
 
-impl Binding {
-    fn subject(&self) -> &str {
+impl UseBinding {
+    pub(crate) fn subject(&self) -> &str {
         match self {
             Self::Module(subject) => subject,
             Self::Member(id) => &id.subject,
         }
+    }
+}
+
+impl std::fmt::Display for UseBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.subject().replace('.', "::"))?;
+        if let Self::Member(id) = self {
+            write!(f, "::{}", id.name)?;
+        }
+        Ok(())
     }
 }
 
@@ -90,7 +104,7 @@ pub(super) struct SourceModule {
     pub source: Vec<u8>,
     pub outline: DslxOutline,
     type_declarations: ImportedTypeDeclarations,
-    bindings: BTreeMap<String, Binding>,
+    bindings: BTreeMap<String, UseBinding>,
     features: ImportFeatures,
 }
 
@@ -114,15 +128,16 @@ impl SourceModule {
     /// Resolve the qualifier or imported member in an ordinary function call.
     pub(super) fn call_subject(&self, qualifier: Option<&str>, name: &str) -> Option<&str> {
         match (qualifier, self.bindings.get(qualifier.unwrap_or(name))) {
-            (None, Some(Binding::Member(id))) if id.name == name => Some(&id.subject),
+            (None, Some(UseBinding::Member(id))) if id.name == name => Some(&id.subject),
             (None, None) => Some(&self.subject),
-            (Some(_), Some(Binding::Module(subject))) => Some(subject),
+            (Some(_), Some(UseBinding::Module(subject))) => Some(subject),
             _ => None,
         }
     }
 }
 
 /// Native logical and physical filenames can differ for Bazel runfiles.
+#[derive(Clone)]
 struct SourcePath {
     logical: PathBuf,
     physical: PathBuf,
@@ -147,12 +162,26 @@ struct ModuleSearch<'a> {
     editor: Option<&'a EditorFiles<'a>>,
 }
 
-/// File lookup decisions, including missing full-module use leaves, for one
-/// check.
+/// A session freezes DSLX lookup decisions (including absent use leaves) and
+/// shares only fully outlined modules, never a root's declaration index.
+#[derive(Default)]
+pub(crate) struct SourceCache {
+    locations: BTreeMap<String, Option<SourcePath>>,
+    modules: BTreeMap<String, CachedModule>,
+}
+
+/// Preserve every dependency, including shadowed leaves in a grouped use.
+struct CachedModule {
+    source: Rc<SourceModule>,
+    dependencies: BTreeSet<String>,
+}
+
+/// File lookups and use leaves reached by one check.
 struct SourceLocator<'a> {
     search: ModuleSearch<'a>,
+    cache: Option<&'a mut SourceCache>,
     locations: BTreeMap<String, Option<SourcePath>>,
-    member_use_names: BTreeSet<String>,
+    uses: BTreeMap<Vec<String>, UseBinding>,
 }
 
 impl<'a> ModuleSearch<'a> {
@@ -217,29 +246,41 @@ impl SourceLocator<'_> {
     fn lookup(&mut self, subject: &str) -> Option<&SourcePath> {
         self.locations
             .entry(subject.to_owned())
-            .or_insert_with(|| self.search.file(subject, "x"))
+            .or_insert_with(|| match &mut self.cache {
+                Some(cache) => cache
+                    .locations
+                    .entry(subject.to_owned())
+                    .or_insert_with(|| self.search.file(subject, "x"))
+                    .clone(),
+                None => self.search.file(subject, "x"),
+            })
             .as_ref()
     }
 
     /// A full module wins over a same-named member of its parent.
-    fn use_binding(&mut self, components: &[String]) -> Result<Binding, String> {
+    fn use_binding(&mut self, components: &[String]) -> Result<UseBinding, String> {
+        if let Some(binding) = self.uses.get(components) {
+            return Ok(binding.clone());
+        }
         let (name, parent) = components.split_last().ok_or("empty DSLX use path")?;
         let full = components.join(".");
-        if self.lookup(&full).is_some() {
-            return Ok(Binding::Module(full));
-        }
-        let parent = parent.join(".");
-        if !parent.is_empty() && self.lookup(&parent).is_some() {
-            self.member_use_names.insert(name.clone());
-            return Ok(Binding::Member(DeclId {
+        let binding = if self.lookup(&full).is_some() {
+            UseBinding::Module(full)
+        } else {
+            let parent = parent.join(".");
+            if parent.is_empty() || self.lookup(&parent).is_none() {
+                return Err(format!(
+                    "could not resolve DSLX use '{}'",
+                    components.join("::")
+                ));
+            }
+            UseBinding::Member(DeclId {
                 subject: parent,
                 name: name.clone(),
-            }));
-        }
-        Err(format!(
-            "could not resolve DSLX use '{}'",
-            components.join("::")
-        ))
+            })
+        };
+        self.uses.insert(components.to_vec(), binding.clone());
+        Ok(binding)
     }
 }
 
@@ -247,9 +288,18 @@ impl SourceLocator<'_> {
 /// one immutable import graph.
 #[derive(Default)]
 pub(super) struct OutlineGraph {
-    modules: BTreeMap<String, SourceModule>,
+    /// Shared by the main snapshot and any private annotation snapshots.
+    pub(super) stats: Rc<Cell<crate::ImportStats>>,
+    /// BX use leaves in the same order as the declarations in the linked BX
+    /// module.
+    pub(super) roots: Vec<UseBinding>,
+    modules: BTreeMap<String, Rc<SourceModule>>,
     order: Vec<String>,
     targets: BTreeMap<DeclId, DeclId>,
+    /// Exported types and their concrete nominal definitions after Rust
+    /// validates the entire import graph.
+    checked_types: BTreeMap<DeclId, Type>,
+    checked_structs: BTreeMap<String, StructDef>,
     exports: BTreeMap<DeclId, String>,
     unresolved_aliases: BTreeSet<DeclId>,
     /// Public aggregates with a nominal element that has no public name.
@@ -264,6 +314,9 @@ pub(super) struct OutlineGraph {
 pub(crate) struct DslxSourceLoader<'a> {
     locator: SourceLocator<'a>,
     graph: OutlineGraph,
+    /// Optional physical dependencies of a file compilation, including
+    /// modules captured lazily during type checking.
+    pub(crate) dependencies: Option<&'a mut BTreeSet<PathBuf>>,
 }
 
 impl<'a> DslxSourceLoader<'a> {
@@ -271,11 +324,18 @@ impl<'a> DslxSourceLoader<'a> {
         Self {
             locator: SourceLocator {
                 search: ModuleSearch::new(stdlib, search_paths),
+                cache: None,
                 locations: BTreeMap::new(),
-                member_use_names: BTreeSet::new(),
+                uses: BTreeMap::new(),
             },
             graph: OutlineGraph::default(),
+            dependencies: None,
         }
+    }
+
+    /// Share a session's DSLX snapshot from the first parser lookup onward.
+    pub(crate) fn set_source_cache(&mut self, cache: &'a mut SourceCache) {
+        self.locator.cache = Some(cache);
     }
 
     pub(crate) fn has_dslx_file(&mut self, subject: &str) -> bool {
@@ -307,7 +367,7 @@ impl<'a> DslxSourceLoader<'a> {
         let outline = &self.graph.modules[subject].outline;
         let templates = &outline.function_parametrics;
         match binding {
-            Binding::Module(_) => {
+            UseBinding::Module(_) => {
                 let head = path.binding().expect("validated use");
                 names.extend(templates.iter().map(|(name, formals)| {
                     (
@@ -323,7 +383,7 @@ impl<'a> DslxSourceLoader<'a> {
                     }
                 }
             }
-            Binding::Member(id) => {
+            UseBinding::Member(id) => {
                 if let Some(formals) = templates.get(&id.name) {
                     names.insert(
                         id.name,
@@ -345,8 +405,7 @@ impl<'a> DslxSourceLoader<'a> {
         Ok(())
     }
 
-    /// Capture remaining roots and resolve nominal identities after every
-    /// module has been outlined.
+    /// Finish capturing the reachable sources for backend selection.
     pub(super) fn finish(mut self, uses: &[UsePath]) -> Result<OutlineGraph, (usize, String)> {
         let roots = uses
             .iter()
@@ -354,16 +413,35 @@ impl<'a> DslxSourceLoader<'a> {
             .map(|(index, path)| {
                 self.locator
                     .use_binding(&path.components)
-                    .map(|binding| binding.subject().to_owned())
                     .map_err(|error| (index, error))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        for (index, root) in roots.into_iter().enumerate() {
+        for (index, root) in roots.iter().enumerate() {
             self.graph
-                .capture(root, &mut self.locator)
+                .capture(root.subject().to_owned(), &mut self.locator)
                 .map_err(|error| (index, error))?;
         }
-        self.graph.member_use_names = self.locator.member_use_names;
+        self.graph.roots = roots;
+        if let Some(paths) = self.dependencies {
+            // Logical paths in the outline can differ from the actual files
+            // read through Bazel runfiles.
+            paths.extend(
+                self.locator
+                    .locations
+                    .into_values()
+                    .flatten()
+                    .map(|p| p.physical),
+            );
+        }
+        self.graph.member_use_names = self
+            .locator
+            .uses
+            .into_values()
+            .filter_map(|binding| match binding {
+                UseBinding::Member(id) => Some(id.name),
+                UseBinding::Module(_) => None,
+            })
+            .collect();
         self.graph.index_declarations();
         Ok(self.graph)
     }
@@ -376,9 +454,11 @@ impl OutlineGraph {
         stdlib: &Path,
         search_paths: &[&Path],
     ) -> Result<Self, String> {
-        DslxSourceLoader::new(stdlib, search_paths)
+        let mut graph = DslxSourceLoader::new(stdlib, search_paths)
             .finish(uses)
-            .map_err(|(_, message)| message)
+            .map_err(|(_, message)| message)?;
+        graph.index_aggregate_aliases();
+        Ok(graph)
     }
 
     /// Freeze each module once. Finishing a DFS node after its dependencies
@@ -386,22 +466,43 @@ impl OutlineGraph {
     fn capture(&mut self, root: String, locator: &mut SourceLocator<'_>) -> Result<(), String> {
         enum Visit {
             Enter(String),
-            Finish(String, BTreeSet<String>),
+            Finish(Box<SourceModule>, BTreeSet<String>),
+            Reuse(Rc<SourceModule>),
         }
         let mut pending = vec![Visit::Enter(root)];
         let mut active = BTreeSet::new();
         let modules = &mut self.modules;
         while let Some(visit) = pending.pop() {
             let subject = match visit {
-                Visit::Finish(subject, dependencies) => {
-                    let mut features = modules[&subject].features;
-                    for dependency in dependencies {
-                        features.type_parameters |= modules[&dependency].features.type_parameters;
-                        features.numeric_enums |= modules[&dependency].features.numeric_enums;
+                Visit::Finish(mut module, dependencies) => {
+                    for dependency in &dependencies {
+                        let features = modules[dependency].features;
+                        module.features.type_parameters |= features.type_parameters;
+                        module.features.numeric_enums |= features.numeric_enums;
                     }
-                    modules.get_mut(&subject).expect("captured module").features = features;
-                    active.remove(&subject);
-                    self.order.push(subject);
+                    let module = Rc::<SourceModule>::from(module);
+                    if let Some(cache) = &mut locator.cache {
+                        cache.modules.insert(
+                            module.subject.clone(),
+                            CachedModule {
+                                source: Rc::clone(&module),
+                                dependencies,
+                            },
+                        );
+                    }
+                    active.remove(&module.subject);
+                    self.order.push(module.subject.clone());
+                    modules.insert(module.subject.clone(), module);
+                    continue;
+                }
+                Visit::Reuse(module) => {
+                    // Replay even shadowed leaves so the current graph reserves
+                    // the same member spellings as an independent check.
+                    for leaf in &module.outline.uses {
+                        locator.use_binding(leaf)?;
+                    }
+                    self.order.push(module.subject.clone());
+                    modules.insert(module.subject.clone(), module);
                     continue;
                 }
                 Visit::Enter(subject) => subject,
@@ -410,6 +511,18 @@ impl OutlineGraph {
                 return Err(format!("cyclic DSLX import of '{subject}'"));
             }
             if modules.contains_key(&subject) {
+                continue;
+            }
+            if let Some(cache) = &locator.cache
+                && let Some(cached) = cache.modules.get(&subject)
+            {
+                // Only complete, acyclic subgraphs enter the cache. Visit the
+                // current root's dependencies in the original DFS order.
+                locator
+                    .locations
+                    .insert(subject.clone(), cache.locations[&subject].clone());
+                pending.push(Visit::Reuse(Rc::clone(&cached.source)));
+                pending.extend(cached.dependencies.iter().rev().cloned().map(Visit::Enter));
                 continue;
             }
             let path = locator
@@ -464,9 +577,12 @@ impl OutlineGraph {
             let mut bindings: BTreeMap<_, _> = outline
                 .imports
                 .iter()
-                .map(|(name, module)| (name.clone(), Binding::Module(module.clone())))
+                .map(|(name, module)| (name.clone(), UseBinding::Module(module.clone())))
                 .collect();
-            let mut dependencies: BTreeSet<_> = outline.imports.values().cloned().collect();
+            let mut dependencies: BTreeSet<_> = type_declarations
+                .import_subjects()
+                .map(str::to_owned)
+                .collect();
             for leaf in &outline.uses {
                 let binding = locator.use_binding(leaf)?;
                 // Distinct leaves in a use tree may have the same local name.
@@ -492,11 +608,8 @@ impl OutlineGraph {
                 .cloned()
                 .map(Visit::Enter)
                 .collect();
-            pending.push(Visit::Finish(subject.clone(), dependencies));
-            pending.extend(next);
-            modules.insert(
-                subject.clone(),
-                SourceModule {
+            pending.push(Visit::Finish(
+                Box::new(SourceModule {
                     subject,
                     source_path,
                     source,
@@ -507,14 +620,18 @@ impl OutlineGraph {
                         type_parameters,
                         numeric_enums,
                     },
-                },
-            );
+                }),
+                dependencies,
+            ));
+            pending.extend(next);
         }
         Ok(())
     }
 
     pub(super) fn sources(&self) -> impl Iterator<Item = &SourceModule> {
-        self.order.iter().map(|subject| &self.modules[subject])
+        self.order
+            .iter()
+            .map(|subject| self.modules[subject].as_ref())
     }
 
     /// Give native checking a private module namespace for this snapshot.
@@ -568,7 +685,7 @@ impl OutlineGraph {
                 subject: module.subject.clone(),
                 name: name.clone(),
             })
-        } else if let Some(Binding::Member(target)) = module.bindings.get(name) {
+        } else if let Some(UseBinding::Member(target)) = module.bindings.get(name) {
             Some(target.clone())
         } else {
             None
@@ -579,7 +696,7 @@ impl OutlineGraph {
     pub(super) fn module_reference(&self, subject: &str, path: &[String]) -> Option<&SourceModule> {
         let mut module = self.modules.get(subject)?;
         for qualifier in path {
-            let Binding::Module(target) = module.bindings.get(qualifier)? else {
+            let UseBinding::Module(target) = module.bindings.get(qualifier)? else {
                 return None;
             };
             module = self.modules.get(target)?;
@@ -651,13 +768,12 @@ impl OutlineGraph {
                 self.exports.entry(target.clone()).or_insert(path);
             }
         }
-        self.index_aggregate_aliases();
     }
 
     /// Give constexpr probes constructor and cast spellings for the nominal
     /// members of exported aggregates. Reserve names used anywhere in the
     /// original modules, including imported references and requested BX uses.
-    fn index_aggregate_aliases(&mut self) {
+    pub(super) fn index_aggregate_aliases(&mut self) {
         let mut pending = BTreeSet::new();
         let mut exports = Vec::new();
         for (target, spelling) in &self.exports {
@@ -714,6 +830,7 @@ impl OutlineGraph {
                 private.insert(id);
             }
         }
+        self.value_aliases.clear();
         if private.is_empty() {
             return;
         }
@@ -729,12 +846,16 @@ impl OutlineGraph {
                     .ok()
             })
             .collect();
-        let names = (0..).filter(|id| !occupied.contains(id));
-        for (id, index) in private.into_iter().zip(names) {
-            self.value_aliases
-                .entry(id.subject)
-                .or_default()
-                .insert(id.name, format!("{PREFIX}{index}"));
+        // Probes qualify aliases by module. Reuse the same free suffixes so
+        // one module's private types don't renumber another module's aliases.
+        let suffixes: Vec<_> = (0..)
+            .filter(|id| !occupied.contains(id))
+            .take(private.len())
+            .collect();
+        for id in private {
+            let aliases = self.value_aliases.entry(id.subject).or_default();
+            let index = suffixes[aliases.len()];
+            aliases.insert(id.name, format!("{PREFIX}{index}"));
         }
     }
 
@@ -764,6 +885,21 @@ impl OutlineGraph {
 
     pub(super) fn public_path(&self, id: &DeclId) -> Option<&str> {
         self.exports.get(id).map(String::as_str)
+    }
+
+    /// Retrieve a public layout from a graph checked entirely in Rust.
+    pub(super) fn checked_type(&self, subject: &str, name: &str) -> Option<&Type> {
+        let id = DeclId {
+            subject: subject.into(),
+            name: name.into(),
+        };
+        self.checked_types.get(&id)
+    }
+
+    /// Resolve a checked nominal type to its declaration, including private
+    /// records used in public fields.
+    pub(super) fn checked_struct(&self, canonical: &str) -> Option<&StructDef> {
+        self.checked_structs.get(canonical)
     }
 
     /// Follow public enum aliases to the variant names in the frozen
@@ -812,11 +948,11 @@ impl OutlineGraph {
         Some(self.resolve_type(subject, ty))
     }
 
-    pub(super) fn to_bits_derive(&self, subject: &str, name: &str) -> Option<ToBitsDerive> {
+    pub(super) fn bit_derives(&self, subject: &str, name: &str) -> Option<BitDerives> {
         self.modules
             .get(subject)?
             .type_declarations
-            .derives_to_bits
+            .bit_derives
             .get(name)
             .copied()
     }
@@ -904,18 +1040,25 @@ mod tests {
         let depot = "a".repeat(260);
         fs::write(
             dir.path().join("leaf.x"),
-            "pub enum Flag : u1 { On = 1 } pub fn inc(x: u8) -> u8 { x + u8:1 }",
+            r#"#![feature(generics)]
+pub enum Flag : u1 { On = 1 }
+enum Mode: u8 { A = 1 }
+fn through<T: type>(x: T, arr: u8[2]) -> u8[2] {
+    map(arr, |i| i + (x as u8))
+}
+pub fn inc(x: u8) -> u8 { through<Mode>(Mode::A, [x, x])[u32:0] }"#,
         )?;
         let uses = crate::parse_module(&format!("use {depot}::leaf;"))?.uses;
         let stdlib = xlsynth::default_dslx_stdlib_path();
         let paths = [dir.path()];
         // The probe retains its own name while its type argument refers to a
         // nominal declaration in the compacted module.
+        let ordinary = "run_0T__01_m_0__1_f__T1_x";
         let source = format!(
             r#"#![feature(generics)]
 import {depot}.leaf;
 fn keep<T: type>(v: T) -> T {{ v }}
-fn run(x: u8) -> u8 {{ leaf::inc(keep((leaf::Flag::On, x)).1) }}"#
+fn {ordinary}(x: u8) -> u8 {{ leaf::inc(keep((leaf::Flag::On, x)).1) }}"#
         );
         let mut native = ImportData::new(Some(stdlib), &paths);
         let original =
@@ -940,6 +1083,7 @@ fn run(x: u8) -> u8 {{ leaf::inc(keep((leaf::Flag::On, x)).1) }}"#
                 .collect()
         };
         let expected = symbols(&original);
+        assert!(expected.contains(&format!("__probe__{ordinary}")));
         assert!(expected.contains(&format!("__{depot}_leaf__inc")));
         assert_eq!(symbols(&files.restore_ir_names(&relocated)), expected);
         Ok(())
@@ -1271,9 +1415,14 @@ pub fn make() -> Frame { zero!<Frame>() }
         fs::write(child.join("Item.x"), "pub struct Data { x: u16 }")?;
         let uses = crate::parse_module("use bx_outline_subject::Item;")?.uses;
         let stdlib = xlsynth::default_dslx_stdlib_path();
-        let first = OutlineGraph::load_uses(&uses, stdlib, &[root.path()])?;
+        let paths = [root.path()];
+        let mut loader = DslxSourceLoader::new(stdlib, &paths);
+        loader.parser_bindings(&uses[0], &mut BTreeMap::new(), &mut BTreeMap::new())?;
         fs::remove_file(child.join("Item.x"))?;
-        let second = OutlineGraph::load_uses(&uses, stdlib, &[root.path()])?;
+        let mut first = loader.finish(&uses).map_err(|(_, error)| error)?;
+        let mut second = OutlineGraph::load_uses(&uses, stdlib, &paths)?;
+        assert_eq!(first.check_type_graph(), Some(Ok(())));
+        assert_eq!(second.check_type_graph(), Some(Ok(())));
         assert!(first.has_module("bx_outline_subject.Item"));
         assert!(!first.has_module("bx_outline_subject"));
         assert!(!second.has_module("bx_outline_subject.Item"));
@@ -1299,6 +1448,27 @@ pub fn make() -> Frame { zero!<Frame>() }
         assert!(graph.has_module("pkg.b"));
         assert_eq!(graph.named("facade", "Pick"), graph.named("pkg.b", "Item"));
         assert_ne!(graph.named("facade", "Pick"), graph.named("pkg.a", "Item"));
+
+        // A warm traversal must replay the shadowed leaf but not an unrelated
+        // earlier root or its member names.
+        fs::write(dir.path().join("extra.x"), "pub type Only = u32;")?;
+        let paths = [dir.path()];
+        let mut cache = SourceCache::default();
+        let mut load = |uses: &[UsePath]| {
+            let mut loader = DslxSourceLoader::new(xlsynth::default_dslx_stdlib_path(), &paths);
+            loader.set_source_cache(&mut cache);
+            loader.finish(uses).map_err(|(_, message)| message)
+        };
+        let cold = load(&crate::parse_module("use extra::Only; use facade::Pick;")?.uses)?;
+        fs::remove_file(dir.path().join("pkg/a.x"))?;
+        fs::create_dir(dir.path().join("pkg/b"))?;
+        fs::write(dir.path().join("pkg/b/Item.x"), "pub type New = u32;")?;
+        let warm = load(&uses)?;
+        assert_eq!(warm.order, graph.order);
+        assert_eq!(warm.member_use_names, graph.member_use_names);
+        for (subject, module) in &warm.modules {
+            assert!(Rc::ptr_eq(module, &cold.modules[subject]));
+        }
         Ok(())
     }
 

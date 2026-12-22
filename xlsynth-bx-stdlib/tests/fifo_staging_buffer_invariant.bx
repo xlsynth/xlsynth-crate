@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_staging_buffer::delay_stages;
+use fifo_staging_buffer_block::{br_fifo_staging_buffer, fifo_staging_buffer_core};
+use fifo_staging_buffer_model::{represents_queue, advance_positions};
+
+// Append each RAM word on issue, before its data reaches the buffer. This
+// orders a later bypass behind all outstanding reads, even across stalls.
+// total_items and RAM request readiness can change freely each cycle.
+block stage_contract<L: u32, S: u32, BYPASS: bool, REGISTER_POP: bool, INCLUSIVE: bool, T: u32 = {delay_stages(L)}>
+    (clk, total: u3, bypass_valid: bool, bypass_word: u2, ram_ready: bool,
+     ram_word: u2, idle: u2, ready: bool) -> bool {
+    reg count: u32 = 0;
+    reg words: u2[S];
+    reg pending: bits[T] = 0;
+    reg responses: u2[T];
+    reg positions: u32[T];
+    reg registered: bool = false;
+
+    // The word immediately behind the output register can advance as soon
+    // as it arrives. Stage L-1, if valid, is returning this cycle.
+    let front = registered as u32;
+    let waiting = for (i, waiting): (u32, bool) in 0..T {
+        waiting || (i + 1 < L && pending[i+:u1] && positions[i] == front)
+    }(false);
+    let available = count > front && !waiting;
+    let can_pop = if REGISTER_POP { registered } else { available };
+    let space = count < S || (ready && (L == 0 || can_pop));
+    let n = total as u32;
+    let bypass_allowed = if INCLUSIVE { n < S || (n == S && ready) } else { n == 0 };
+    let bypass_ready = BYPASS && space && bypass_allowed;
+    let unread = if INCLUSIVE { n > count } else { n != 0 };
+    let request = space && unread && !bypass_ready;
+    let issue = request && ram_ready;
+    let bypass = bypass_ready && bypass_valid;
+    let response = if L == 0 { issue } else { pending[(T - 1)+:u1] };
+    let data = if !response { idle } else if L == 0 { ram_word } else { responses[T - 1] };
+    let dut = fifo_staging_buffer_core<5, 2, L, S, BYPASS, REGISTER_POP, INCLUSIVE>(
+        total, bypass_valid, bypass_word, ram_ready, response, data, ready);
+    let (state, ports) = dut;
+
+    let forward = available || (count == front && (bypass || (L == 0 && issue)));
+    registered := REGISTER_POP && (forward || (registered && !ready));
+    let valid = if REGISTER_POP { registered } else { forward };
+    let popped = valid && ready;
+    let append = issue || bypass;
+    let input_word = if issue { ram_word } else { bypass_word };
+    let head = if count == 0 { input_word } else { words[0] };
+    let count_next = count + (append as u32) - (popped as u32);
+    count := count_next;
+    words := map(0..S, |i| {
+        let j = if popped && i + 1 < S { i + 1 } else { i };
+        if append && i + 1 == count_next { input_word } else { words[j] }
+    });
+    pending := if L == 0 { 0 } else { (pending ++ issue) as bits[T] };
+    positions := advance_positions<T>(positions, count, popped);
+    responses := map(0..T, |i| {
+        let j = if i == 0 { 0 } else { i - 1 };
+        if i == 0 { ram_word } else { responses[j] }
+    });
+
+    represents_queue<S, 2, L, S, BYPASS, REGISTER_POP>(
+        state, count, words, pending, responses, positions) &&
+    registered == (REGISTER_POP && state.output_reg.valid) &&
+    count <= S && ports.pop_empty == (count == 0) &&
+    ports.bypass_ready == bypass_ready && ports.ram_rd_addr_valid == request &&
+    ports.pop_valid == valid && (!valid || ports.pop_data == head)
+}
+
+#[invariant]
+block cut_through(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<0, 1, true, false, true>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+#[invariant]
+block flow_register(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<0, 1, false, true, true>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+#[invariant]
+block single_slot(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<3, 1, true, false, false>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+#[invariant]
+block registered_single_slot(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<1, 2, true, true, true>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+#[invariant]
+block registered_delayed_slot(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<3, 2, true, true, false>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+#[invariant]
+block registered_ram_slot(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<1, 2, false, true, true>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+#[invariant]
+block ring(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<1, 2, true, false, true>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+#[invariant]
+block ring_ram(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<1, 2, false, false, true>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+#[invariant]
+block ring_delayed(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<2, 3, true, false, false>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+#[invariant]
+block ring_registered(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<2, 3, true, true, false>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+#[invariant]
+block ring_registered_ram(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<3, 3, false, true, false>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+#[invariant]
+block ring_narrow(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<3, 2, true, false, false>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+// The youngest admission can wrap onto a pending head's lane before
+// the first read returns. Check both interpretations of total_items.
+#[invariant]
+block registered_wrap(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<3, 3, true, true, false>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+#[invariant]
+block registered_wrap_delayed(clk, rst, total: u3, offer: bool, word: u2, grant: bool, read: u2,
+    idle: u2, ready: bool) -> bool {
+    let ok = stage_contract<5, 4, true, true, true>(total, offer, word, grant, read, idle, ready);
+    ok
+}
+
+// The default inclusive buffer gives its first two entries to bypass.
+#[invariant]
+block default_admission(clk, rst, total: u2, offer: bool, word: bool, grant: bool,
+    response: bool, data: bool, ready: bool) -> bool {
+    let out = br_fifo_staging_buffer(total, offer, word, grant, response, data, ready);
+    let bypass_allowed = total < 2 || (total == 2 && ready);
+    if bypass_allowed { !out.ram_rd_addr_valid } else { !out.bypass_ready }
+}

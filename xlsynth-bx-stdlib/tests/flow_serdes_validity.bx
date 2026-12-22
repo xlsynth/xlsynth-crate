@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_deserializer;
+use flow_deserializer_block;
+use flow_deserializer_block::{br_flow_deserializer, flow_deserializer_core};
+use flow_serializer;
+use flow_serializer_block;
+use flow_serializer_block::{br_flow_serializer, flow_serializer_core};
+
+// Expose the counters and stored slices as induction witnesses. The two
+// copies must prove agreement from reset, including across arbitrarily
+// long stalls or gaps between valid inputs.
+struct Serialized {
+    bypass: flow_serializer::Output<8, 3>,
+    lsb: flow_serializer_block::Observation<24, 8, 3>,
+    msb: flow_serializer_block::Observation<24, 8, 3>,
+}
+
+pub block serializer(clk, valid: bool, data: u24, last: bool, count: u2, metadata: u3, ready: bool)
+    -> Serialized {
+    let bypass = br_flow_serializer<8, 8, 3>(valid, data as u8, last, count as u1, metadata, ready);
+    let lsb = flow_serializer_core<24, 8, 3, false>(valid, data, last, count, metadata, ready);
+    let msb = flow_serializer_core<24, 8, 3, true>(valid, data, last, count, metadata, ready);
+    Serialized { bypass, lsb, msb }
+}
+
+// The final slice determines push_ready even when the input is idle.
+// If last and count can vary then, only compare ready on valid offers.
+// Bypass readiness never depends on either sideband.
+prove_validity!(serializer, {
+    data when valid,
+    last when valid,
+    count when valid,
+    metadata when valid,
+    out.bypass.pop_data when out.bypass.pop_valid,
+    out.bypass.pop_last when out.bypass.pop_valid,
+    out.bypass.pop_metadata when out.bypass.pop_valid,
+    out.lsb.push_ready when valid,
+    out.lsb.pop_data when out.lsb.pop_valid,
+    out.lsb.pop_last when out.lsb.pop_valid,
+    out.lsb.pop_metadata when out.lsb.pop_valid,
+    out.msb.push_ready when valid,
+    out.msb.pop_data when out.msb.pop_valid,
+    out.msb.pop_last when out.msb.pop_valid,
+    out.msb.pop_metadata when out.msb.pop_valid,
+});
+
+// With last and count shared, even raw ready must be independent of
+// idle data and metadata.
+pub block serializer_ready(
+    clk, valid: bool, data: u24, last: bool, count: u2, metadata: u3, ready: bool)
+    -> ((u2, u2), bool, bool) {
+    let ports = serializer(valid, data, last, count, metadata, ready);
+    ((ports.lsb.index, ports.msb.index), ports.lsb.push_ready, ports.msb.push_ready)
+}
+
+prove_validity!(serializer_ready, {
+    data when valid,
+    metadata when valid,
+});
+
+struct Deserialized {
+    bypass: flow_deserializer::Output<8, 8, 3>,
+    lsb: flow_deserializer_block::Observation<8, 24, 3>,
+    msb: flow_deserializer_block::Observation<8, 24, 3>,
+}
+
+pub block deserializer(clk, valid: bool, data: u8, last: bool, metadata: u3, ready: bool)
+    -> Deserialized {
+    let bypass = br_flow_deserializer<8, 8, 3>(valid, data, last, metadata, ready);
+    let lsb = flow_deserializer_core<8, 24, 3, false>(valid, data, last, metadata, ready);
+    let msb = flow_deserializer_core<8, 24, 3, true>(valid, data, last, metadata, ready);
+    // In the unused counter encoding, idle last could affect push_ready.
+    assert!(lsb.state.index < 3 && msb.state.index < 3, "slice_index_in_range");
+    Deserialized { bypass, lsb, msb }
+}
+
+// All three ready signals must agree on every cycle, even with idle last
+// varying. Compare the whole pop word, including padding on an early last.
+prove_validity!(deserializer, {
+    data when valid,
+    last when valid,
+    metadata when valid,
+    out.bypass.pop_data when out.bypass.pop_valid,
+    out.bypass.pop_last when out.bypass.pop_valid,
+    out.bypass.pop_metadata when out.bypass.pop_valid,
+    out.lsb.pop_data when out.lsb.pop_valid,
+    out.lsb.pop_last when out.lsb.pop_valid,
+    out.lsb.pop_last_dont_care_count when out.lsb.pop_valid,
+    out.lsb.pop_metadata when out.lsb.pop_valid,
+    out.msb.pop_data when out.msb.pop_valid,
+    out.msb.pop_last when out.msb.pop_valid,
+    out.msb.pop_last_dont_care_count when out.msb.pop_valid,
+    out.msb.pop_metadata when out.msb.pop_valid,
+});

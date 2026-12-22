@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Exercises combinational SystemVerilog compilation and evaluation in Vastly.
+
 use std::collections::BTreeMap;
 use xlsynth_vastly::CoverageCounters;
 use xlsynth_vastly::LogicBit;
@@ -51,6 +53,31 @@ fn vbits(width: u32, signedness: Signedness, msb: &str) -> Value4 {
         });
     }
     Value4::new(width, signedness, bits)
+}
+
+#[test]
+fn function_if_else_uses_four_state_procedural_truth() {
+    let dut = r#"module m(input logic [1:0] cond, output logic out);
+  function automatic logic pick(input logic [1:0] c);
+    begin
+      if (c) pick = 1'b1;
+      else pick = 1'b0;
+    end
+  endfunction
+  assign out = pick(cond);
+endmodule
+"#;
+    let module = compile_combo_module(dut).unwrap();
+    let plan = plan_combo_eval(&module).unwrap();
+    for (cond, expected) in [("00", 0), ("10", 1), ("0x", 0), ("0z", 0), ("1x", 1)] {
+        let inputs = BTreeMap::from([("cond".into(), vbits(2, Signedness::Unsigned, cond))]);
+        let outputs = eval_combo(&module, &plan, &inputs).unwrap();
+        assert_eq!(
+            outputs["out"].to_u64_if_known(),
+            Some(expected),
+            "cond={cond}"
+        );
+    }
 }
 
 #[test]
@@ -1250,6 +1277,58 @@ endmodule
 }
 
 #[test]
+fn packed_ranges_copy_whole_elements_and_preserve_disjoint_drivers() {
+    let rtl = r#"module update(input wire [1:0][3:0][3:0] a, output wire [1:0][3:0][3:0] y);
+  assign y[1][3:3] = a[1][3:3];
+  assign y[1][2] = 4'hf;
+  assign y[1][1:0] = a[1][1:0];
+  assign y[0:0] = a[0:0];
+endmodule"#;
+    let module = compile_combo_module(rtl).unwrap();
+    let plan = plan_combo_eval(&module).unwrap();
+    let input = Value4::from_u64(32, Signedness::Unsigned, 0x8765_4321);
+    let mut seed = xlsynth_vastly::Env::new();
+    seed.insert("a", input.clone());
+    let plain = eval_combo(&module, &plan, &BTreeMap::from([("a".into(), input)])).unwrap();
+    let covered = eval_combo_seeded_with_coverage(
+        &module,
+        &plan,
+        &seed,
+        &SourceText::new(rtl.into()),
+        &mut CoverageCounters::default(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    for result in [plain, covered] {
+        assert_eq!(result["y"].to_u64_if_known(), Some(0x8f65_4321));
+    }
+
+    let overlapping = compile_combo_module(&rtl.replace("[3:3]", "[3:2]")).unwrap();
+    assert!(matches!(plan_combo_eval(&overlapping),
+        Err(xlsynth_vastly::Error::Parse(msg)) if msg.contains("overlapping assigns")));
+    // A column number outside row zero must not alias a bit in row one.
+    assert!(compile_combo_module(&rtl.replace("y[1][3:3]", "y[0][4:4]")).is_err());
+}
+
+#[test]
+fn packed_range_offsets_cannot_wrap_into_element_zero() {
+    for assignment in [
+        "assign y = a[32'h40000000:32'h40000000];",
+        "assign y[32'h40000000:32'h40000000] = a[0];",
+    ] {
+        let rtl = format!(
+            "module ranges(input wire [1:0][3:0] a, output wire [1:0][3:0] y); {assignment} endmodule"
+        );
+        let module = compile_combo_module(&rtl).unwrap();
+        let plan = plan_combo_eval(&module).unwrap();
+        let inputs =
+            BTreeMap::from([("a".into(), Value4::from_u64(8, Signedness::Unsigned, 0x5a))]);
+        assert!(matches!(eval_combo(&module, &plan, &inputs),
+            Err(xlsynth_vastly::Error::Parse(msg)) if msg.contains("slice bound")));
+    }
+}
+
+#[test]
 fn packed_array_subscripts_preserve_shift_width_before_stride_arithmetic() {
     let rtl = r#"module picks(
   input wire [1:0][7:0] words,
@@ -1660,4 +1739,123 @@ endmodule
     )
     .unwrap();
     assert_eq!(out["out"].to_bit_string_msb_first(), "1");
+}
+
+#[test]
+fn signing_casts_preserve_operand_width_in_plain_and_coverage_evaluation() {
+    let source = r#"module casts(
+  input wire [3:0] x,
+  output wire [7:0] shifted,
+  output wire [7:0] widened,
+  output wire [7:0] wrapped,
+  output wire [1:0] repeated,
+  output wire [3:0] states
+);
+  assign shifted = 8'(unsigned'(signed'(x) >>> 1));
+  assign widened = 8'(signed'(x));
+  assign wrapped = 8'(signed'(x + 4'b1));
+  assign repeated = {unsigned'(2){1'b1}};
+  assign states = unsigned'(signed'(4'bxz01));
+endmodule
+"#;
+    let module = compile_combo_module(source).unwrap();
+    let plan = plan_combo_eval(&module).unwrap();
+    let x = vbits(4, Signedness::Unsigned, "1111");
+    let plain = eval_combo(&module, &plan, &BTreeMap::from([("x".into(), x.clone())])).unwrap();
+    let mut seed = xlsynth_vastly::Env::new();
+    seed.insert("x", x);
+    let covered = eval_combo_seeded_with_coverage(
+        &module,
+        &plan,
+        &seed,
+        &SourceText::new(source.to_owned()),
+        &mut CoverageCounters::default(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    for outputs in [&plain, &covered] {
+        assert_eq!(outputs["shifted"].to_bit_string_msb_first(), "00001111");
+        assert_eq!(outputs["widened"].to_bit_string_msb_first(), "11111111");
+        assert_eq!(outputs["wrapped"].to_bit_string_msb_first(), "00000000");
+        assert_eq!(outputs["repeated"].to_bit_string_msb_first(), "11");
+        assert_eq!(outputs["states"].to_bit_string_msb_first(), "xz01");
+    }
+}
+
+#[test]
+fn signing_cast_spans_cover_the_cast_and_its_operand() {
+    let text = " signed'(a + b) ";
+    let cast = xlsynth_vastly::parse_expr_spanned(text).unwrap();
+    assert_eq!(&text[cast.span.start..cast.span.end], "signed'(a + b)");
+    let xlsynth_vastly::SpannedExprKind::Call { name, args } = cast.kind else {
+        panic!("expected a signing cast");
+    };
+    assert_eq!(name, "$signed");
+    assert_eq!(&text[args[0].span.start..args[0].span.end], "a + b");
+}
+
+#[test]
+fn single_element_lhs_preserves_the_signed_signal_and_unsigned_select() {
+    let source = r#"module selects(
+  input wire signed a,
+  output wire signed b,
+  output wire [7:0] selected,
+  output wire [7:0] whole
+);
+  assign {b} = {a};
+  assign selected = {b};
+  assign {whole} = b;
+endmodule
+"#;
+    let module = compile_combo_module(source).unwrap();
+    let plan = plan_combo_eval(&module).unwrap();
+    for (bit, selected, whole) in [
+        ("0", "00000000", "00000000"),
+        ("1", "00000001", "11111111"),
+        ("x", "0000000x", "xxxxxxxx"),
+        ("z", "0000000z", "zzzzzzzz"),
+    ] {
+        let a = vbits(1, Signedness::Signed, bit);
+        let plain = eval_combo(&module, &plan, &BTreeMap::from([("a".into(), a.clone())])).unwrap();
+        let mut seed = xlsynth_vastly::Env::new();
+        seed.insert("a", a);
+        let covered = eval_combo_seeded_with_coverage(
+            &module,
+            &plan,
+            &seed,
+            &SourceText::new(source.to_owned()),
+            &mut CoverageCounters::default(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for outputs in [&plain, &covered] {
+            assert_eq!(outputs["b"], vbits(1, Signedness::Signed, bit));
+            assert_eq!(outputs["selected"].to_bit_string_msb_first(), selected);
+            assert_eq!(outputs["whole"].to_bit_string_msb_first(), whole);
+        }
+    }
+    let multiple = source.replace("{b} =", "{b, b} =");
+    assert!(compile_combo_module(&multiple).is_err());
+}
+
+#[test]
+fn single_element_lhs_is_accepted_in_function_and_clocked_assignments() {
+    let source = r#"module selects(input logic clk, input logic signed a, output logic signed q);
+  function automatic logic signed pick(input logic signed x);
+    begin
+      {pick} = {x};
+    end
+  endfunction
+  function automatic logic signed choose(input logic signed x);
+    casez (x)
+      1'b0: {choose} = 1'b0;
+      default: {choose} = {x};
+    endcase
+  endfunction
+  always_ff @(posedge clk) begin
+    {q} <= choose(pick(a));
+  end
+endmodule
+"#;
+    xlsynth_vastly::compile_pipeline_module(source).unwrap();
 }

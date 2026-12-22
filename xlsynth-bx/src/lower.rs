@@ -3,25 +3,29 @@
 //! Links checked BX declarations to IR functions and blocks and builds their
 //! enclosing hardware.
 
+mod sources;
+mod validity;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use xlsynth_pir::ir::{self, NodePayload, Package, PackageMember};
+use xlsynth_pir::ir::{self, Package, PackageMember};
 use xlsynth_pir::ir_builder::{
     BlockState, Builder, BuilderState, FunctionBatch, InvokeSignature, is_valid_identifier,
 };
 use xlsynth_pir::ir_utils::external_function_references;
 use xlsynth_pir::ir_verify::verify_package;
 use xlsynth_pir::math::ceil_log2;
+use xlsynth_pir::source_map::SourceRange;
 use xlsynth_pir::{
     BInstantiation, BRegister, BValue, BlockBuilder, BuilderError, FnBuilder, IrBits, IrValue,
     RegisterWriteOptions, ResetBehavior,
 };
 
-use crate::ast::{BinaryOp, Param, SourceFile, Type, UnaryOp};
+use crate::ast::{BinaryOp, ExternBlock, Param, SourceFile, SourceSpan, Type, UnaryOp};
 use crate::bx_import::library_item;
 use crate::check::{
-    CheckedBlock, CheckedFunction, CheckedModule, CheckedStmt, TypedExpr, TypedExprKind,
-    TypedMatchArm, literal_copy_work, output_ports,
+    CheckedBlock, CheckedFunction, CheckedModule, CheckedStmt, CheckedStmtKind, TypedExpr,
+    TypedExprKind, TypedMatchArm, literal_copy_work, output_ports,
 };
 use crate::cycle_diagnostic::{CycleSources, WireDriver};
 use crate::import_link::link_imported_functions;
@@ -87,8 +91,37 @@ pub fn lower_module(
     package: Package,
     reset: ResetBehavior,
 ) -> Result<Package, String> {
-    lower_checked_module(module, package, reset, crate::check::MAX_TYPE_SIZE)
-        .map_err(|error| error.0)
+    lower_with_imports(module, package, reset, |_| {}).map(|lowered| lowered.package)
+}
+
+/// Source information to preserve when lowering BX into XLS IR.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceTracking {
+    /// Standard XLS node positions and file numbers.
+    Positions,
+    /// Positions plus a catalog of complete BX expression ranges.
+    Ranges,
+}
+
+/// Lower with XLS source positions and, when requested, full BX expression
+/// ranges.
+pub(crate) fn lower_module_with_sources(
+    module: &CheckedModule,
+    package: Package,
+    reset: ResetBehavior,
+    tracking: SourceTracking,
+) -> Result<(Package, Vec<SourceRange>), String> {
+    let mut catalog = sources::SourceCatalog::new(tracking);
+    let lowered = lower_checked_module(
+        module,
+        package,
+        reset,
+        crate::check::MAX_TYPE_SIZE,
+        Some(&mut catalog),
+        |_| {},
+    )
+    .map_err(|e| e.0)?;
+    Ok((lowered.package, catalog.into_ranges()))
 }
 
 /// A lowering diagnostic ready for display, including any source excerpt.
@@ -101,12 +134,80 @@ impl From<String> for LowerError {
     }
 }
 
+/// Lowered IR and the destinations of BX declarations in this package.
+#[derive(Debug)]
+pub(crate) struct LoweredModule {
+    pub package: Package,
+    pub block_symbols: BlockSymbols,
+    /// Root BX function and extern names whose emitted symbols differ.
+    function_aliases: BTreeMap<String, usize>,
+}
+
+impl LoweredModule {
+    fn new(
+        module: &CheckedModule,
+        package: Package,
+        block_symbols: BlockSymbols,
+        mut named: BTreeMap<String, usize>,
+    ) -> Self {
+        named.retain(|name, index| {
+            library_item(name).is_none()
+                && !module.specialized_functions.contains(name)
+                && name != &package.members[*index].graph().name
+        });
+        Self {
+            package,
+            block_symbols,
+            function_aliases: named,
+        }
+    }
+
+    /// Resolve a root BX declaration first, then a linked IR function name.
+    pub(crate) fn resolve_function(&self, name: &str) -> Option<&ir::Fn> {
+        if let Some(&index) = self.function_aliases.get(name) {
+            let PackageMember::Function(function) = &self.package.members[index] else {
+                unreachable!("linked function indices refer to function members");
+            };
+            Some(function)
+        } else {
+            self.package.get_fn(name)
+        }
+    }
+}
+
+/// Lower BX and report each import batch's original-to-destination symbol map
+/// in check order.
+pub(crate) fn lower_with_imports(
+    module: &CheckedModule,
+    package: Package,
+    reset: ResetBehavior,
+    on_import: impl FnMut(BTreeMap<String, crate::import_link::Symbol>),
+) -> Result<LoweredModule, String> {
+    lower_checked_module(
+        module,
+        package,
+        reset,
+        crate::check::MAX_TYPE_SIZE,
+        None,
+        on_import,
+    )
+    .map_err(|error| error.0)
+}
+
+/// Link imported calls before emitting local bodies under the empty-array
+/// expansion limit.
+///
+/// A callback reports one successfully linked batch. Later signature checks or
+/// BX lowering can still fail, so callers publish these maps with the final
+/// package.
 fn lower_checked_module(
     module: &CheckedModule,
     mut package: Package,
     reset: ResetBehavior,
     empty_array_limit: usize,
-) -> Result<Package, LowerError> {
+    mut catalog: Option<&mut sources::SourceCatalog>,
+    mut on_import: impl FnMut(BTreeMap<String, crate::import_link::Symbol>),
+) -> Result<LoweredModule, LowerError> {
     verify_package(&package).map_err(|error| error.to_string())?;
     let mut layouts = Layouts::new(&module.structs);
     let named = link_externs(module, &package, &mut layouts)?;
@@ -127,17 +228,18 @@ fn lower_checked_module(
     );
     let block_symbols = BlockSymbols::new(module, &package, &function_symbols);
     let reserved_names = block_names
-        .map(|name| block_symbols.get(name).to_owned())
+        .map(|name| block_symbols.ir_name(name).to_owned())
         .chain(function_symbols.iter().cloned())
         .collect::<Vec<_>>();
     let mut imported = BTreeMap::new();
     for batch in &module.imports.batches {
-        let indices = link_imported_functions(
+        let (indices, symbols) = link_imported_functions(
             &mut package,
             batch.package.clone(),
             &batch.roots,
             &reserved_names,
         )?;
+        on_import(symbols);
         for (&id, index) in batch.call_ids.iter().zip(indices) {
             let call = &module.imports.calls[id];
             let PackageMember::Function(function) = &package.members[index] else {
@@ -165,17 +267,26 @@ fn lower_checked_module(
         signatures,
     };
     if module.functions.is_empty() && module.blocks.is_empty() {
-        return Ok(package);
+        return Ok(LoweredModule::new(
+            module,
+            package,
+            block_symbols,
+            functions.named,
+        ));
     }
     let occupied = reserved_names
         .into_iter()
         .chain(package.members.iter().map(|m| m.graph().name.clone()))
         .collect();
+    if let Some(catalog) = &mut catalog {
+        catalog.reserve_linked_files(&package);
+    }
     let mut destination = Destination {
         batch: FunctionBatch::new(&mut package).map_err(|error| error.to_string())?,
         occupied,
         next_body: 0,
         evaluate_test_discards: false,
+        sources: catalog,
     };
     let mut function_specializations =
         EmptyArrayBudget::new("function specialization", empty_array_limit);
@@ -205,7 +316,7 @@ fn lower_checked_module(
         EmptyArrayBudget::new("generic block specialization", empty_array_limit);
     destination.evaluate_test_discards = false;
     for block in &module.blocks {
-        let ir_block = block_symbols.get(&block.name);
+        let ir_block = block_symbols.ir_name(&block.name);
         let budget = if module.specialized_blocks.contains(&block.name) {
             &mut block_specializations
         } else {
@@ -247,12 +358,18 @@ fn lower_checked_module(
             package.set_top_block(&block.name)?;
         }
     }
-    Ok(package)
+    Ok(LoweredModule::new(
+        module,
+        package,
+        block_symbols,
+        functions.named,
+    ))
 }
 
 /// IR symbols for library blocks, their prelinked externs, and generated
 /// specializations. Parent instances use the same mapping as definitions.
-struct BlockSymbols {
+#[derive(Debug)]
+pub struct BlockSymbols {
     renamed: BTreeMap<String, String>,
 }
 
@@ -295,7 +412,9 @@ impl BlockSymbols {
         Self { renamed }
     }
 
-    fn get<'a>(&'a self, name: &'a str) -> &'a str {
+    /// Return the IR symbol for a checked block name, preserving unrenamed
+    /// names.
+    pub fn ir_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.renamed.get(name).map_or(name, String::as_str)
     }
 }
@@ -359,6 +478,49 @@ fn check_extern_blocks(
         let block = package
             .get_block(name)
             .ok_or_else(|| format!("extern block '{name}': no linked IR block of that name"))?;
+        module.check_block_ports(declaration, block, layouts, reset_behavior)?;
+    }
+    Ok(())
+}
+
+impl CheckedModule {
+    /// Check a block's physical interface against all BX extern declarations
+    /// with the same name.
+    ///
+    /// Supply a block from a validated IR package. At least one declaration
+    /// must match. Data ports match by name, direction and IR type. Clock and
+    /// reset match by role, with the requested reset timing and polarity.
+    /// Distinct BX types can have the same physical representation.
+    pub fn check_extern_block(
+        &self,
+        block: &ir::Block,
+        reset_behavior: ResetBehavior,
+    ) -> Result<(), String> {
+        let mut declarations = self
+            .extern_blocks
+            .iter()
+            .filter(|decl| decl.name == block.name)
+            .peekable();
+        if declarations.peek().is_none() {
+            return Err(format!("no extern block '{}'", block.name));
+        }
+        let mut layouts = Layouts::new(&self.structs);
+        // BX externs have no bidirectional pins.
+        check_data_ports(block, "inout", &[], block.inout_ports(), &mut layouts)?;
+        for declaration in declarations {
+            self.check_block_ports(declaration, block, &mut layouts, reset_behavior)?;
+        }
+        Ok(())
+    }
+
+    fn check_block_ports(
+        &self,
+        declaration: &ExternBlock,
+        block: &ir::Block,
+        layouts: &mut Layouts,
+        reset_behavior: ResetBehavior,
+    ) -> Result<(), String> {
+        let name = declaration.name.as_str();
         match (declaration.clock.as_deref(), block.clock_port_name()) {
             (Some(_), None) => {
                 return Err(format!(
@@ -404,10 +566,9 @@ fn check_extern_blocks(
         // its ordinary inputs and outputs participate in the BX named data ABI.
         let inputs = block.input_ports().filter(|port| Some(*port) != reset_port);
         check_data_ports(block, "input", &declaration.params, inputs, layouts)?;
-        let outputs = output_ports(&declaration.result, &module.structs)?;
-        check_data_ports(block, "output", &outputs, block.output_ports(), layouts)?;
+        let outputs = output_ports(&declaration.result, &self.structs)?;
+        check_data_ports(block, "output", &outputs, block.output_ports(), layouts)
     }
-    Ok(())
 }
 
 /// Checks a complete set of named ports, independent of the linked IR
@@ -566,10 +727,7 @@ pub(crate) fn check_function_purity(function: &ir::Fn) -> Result<(), String> {
         ));
     }
     for node in &function.nodes {
-        if matches!(
-            node.payload,
-            NodePayload::Assert { .. } | NodePayload::Trace { .. } | NodePayload::Cover { .. }
-        ) {
+        if node.payload.is_side_effecting() {
             return Err(format!(
                 "cannot lift effectful IR function '{}' into BX because it contains '{}'",
                 function.name,
@@ -591,6 +749,7 @@ struct Register {
 /// Hardware resources used to wire register and instance inputs in one block.
 #[derive(Default)]
 struct BlockResources {
+    guards: Vec<ir::Pos>,
     registers: BTreeMap<String, Register>,
     instances: BTreeMap<String, BInstantiation>,
     cycle_sources: CycleSources,
@@ -602,6 +761,7 @@ struct BlockResources {
 /// generated loop and map bodies.
 struct Destination<'p> {
     batch: FunctionBatch<'p>,
+    sources: Option<&'p mut sources::SourceCatalog>,
     occupied: BTreeSet<String>,
     next_body: usize,
     evaluate_test_discards: bool,
@@ -624,6 +784,7 @@ impl Destination<'_> {
 /// Builds checked value expressions in a pure function or a block.
 struct LowerBody<'a, 'defs, 'p, S: BuilderState> {
     builder: Builder<S>,
+    source: Option<&'a SourceFile>,
     destination: &'a mut Destination<'p>,
     functions: &'a LinkedFunctions,
     layouts: &'a mut Layouts<'defs>,
@@ -800,6 +961,7 @@ fn lower_function(
         layouts,
         budget,
     );
+    body.source = function.source.as_ref();
     let param_symbols = local_ir_names(
         function.params.iter().map(|param| param.name.as_str()),
         std::iter::empty(),
@@ -811,7 +973,7 @@ fn lower_function(
             .param(&param_symbol, body.layouts.lower(&param.ty)?)?;
         body.values.insert(param.name.clone(), value);
     }
-    let result = body.bound_expr(&function.bindings, &function.output)?;
+    let result = body.bound_expr(&function.bindings, &function.output, function.output_origin)?;
     body.destination.batch.append(body.builder, result)
 }
 
@@ -820,10 +982,12 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
     /// drivers.
     fn build_block(
         mut self,
-        block: &CheckedBlock,
+        block: &'a CheckedBlock,
         symbols: &BlockSymbols,
         reset_behavior: ResetBehavior,
     ) -> Result<(BlockBuilder, CycleSources), BuilderError> {
+        self.source = block.source.as_ref();
+        self.builder.set_validity(validity::lower(block));
         let mut resources = BlockResources::default();
         if let Some(clock) = &block.clock {
             self.builder.clock_port(clock)?;
@@ -842,29 +1006,34 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         } else {
             None
         };
-        for param in &block.params {
+        for (i, param) in block.params.iter().enumerate() {
+            self.set_source(block.param_origins.get(i).copied())?;
             let value = self
                 .builder
                 .input_port(&param.name, self.layouts.lower(&param.ty)?)?;
             self.values.insert(param.name.clone(), value);
         }
         for statement in &block.statements {
-            if let CheckedStmt::Inst {
+            if let CheckedStmtKind::Inst {
                 name,
+                source_name,
+                source_replica_index,
                 block: target,
-            } = statement
+            } = &statement.kind
             {
-                let instance = self.add_instance(name, symbols.get(target), reset)?;
+                self.set_source(statement.origin)?;
+                let instance = self.add_instance(
+                    name,
+                    source_name.as_deref(),
+                    source_replica_index.clone(),
+                    symbols.ir_name(target),
+                    reset,
+                )?;
                 resources.instances.insert(name.clone(), instance);
             }
         }
-        self.wire_statements(
-            &block.statements,
-            &mut resources,
-            reset,
-            None,
-            block.source.as_ref(),
-        )?;
+        self.wire_statements(&block.statements, &mut resources, reset, None)?;
+        self.set_source(block.output_origin)?;
         let ports = &block.output_ports;
         if let TypedExprKind::Tuple(fields) = &block.output.kind {
             // Drive fields separately to preserve their feedback dependencies.
@@ -903,11 +1072,11 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         resources: &mut BlockResources,
         reset: Option<BValue>,
         guard: Option<BValue>,
-        source: Option<&SourceFile>,
     ) -> Result<(), BuilderError> {
         for statement in statements {
-            match statement {
-                CheckedStmt::Assert {
+            let pos = self.set_source(statement.origin)?;
+            match &statement.kind {
+                CheckedStmtKind::Assert {
                     predicate,
                     position,
                     label,
@@ -927,11 +1096,11 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                     resources.assertion_token = Some(self.builder.assert(
                         token,
                         condition,
-                        &format!("assertion failed at {}", position.location(source)),
+                        &format!("assertion failed at {}", position.location(self.source)),
                         label.as_deref().unwrap_or_default(),
                     )?);
                 }
-                CheckedStmt::Reg {
+                CheckedStmtKind::Reg {
                     name,
                     ir_name,
                     ty,
@@ -981,33 +1150,41 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                         },
                     );
                 }
-                CheckedStmt::Let { name, value } => {
+                CheckedStmtKind::Let { name, value } => {
                     if is_constexpr_only_name(name) {
                         continue;
                     }
                     let value = self.expr(value)?;
                     self.values.insert(name.clone(), value);
                 }
-                CheckedStmt::Wire { name, ty, .. } => {
+                CheckedStmtKind::Wire { name, ty, .. } => {
                     let wire = self.builder.declare_wire(self.layouts.lower(ty)?)?;
                     self.values.insert(name.clone(), wire);
                 }
-                CheckedStmt::DriveWire { name, value, span } => {
+                CheckedStmtKind::DriveWire {
+                    name,
+                    source_name,
+                    value,
+                    span,
+                } => {
                     let wire = self.values[name];
                     let value = self.expr(value)?;
                     self.builder.drive_wire(wire, value)?;
+                    if let Some(pos) = pos {
+                        self.builder.add_source_positions(wire, &[pos])?;
+                    }
                     if let Some(span) = span {
                         let id = self.builder.value_id(wire)?;
                         resources.cycle_sources.wires.insert(
                             id,
                             WireDriver {
-                                name: name.clone(),
+                                name: source_name.clone(),
                                 span: *span,
                             },
                         );
                     }
                 }
-                CheckedStmt::Write { name, value } => {
+                CheckedStmtKind::Write { name, value } => {
                     let reg = &resources.registers[name];
                     let data = self.expr(value)?;
                     let data = if let Some(ty) = &reg.storage_type {
@@ -1015,7 +1192,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                     } else {
                         data
                     };
-                    self.builder.register_write(
+                    let write = self.builder.register_write(
                         reg.handle,
                         data,
                         RegisterWriteOptions {
@@ -1023,20 +1200,30 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                             reset: reg.reset,
                         },
                     )?;
+                    self.builder
+                        .add_source_positions(write, &resources.guards)?;
                 }
-                CheckedStmt::If { condition, body } => {
+                CheckedStmtKind::If { condition, body } => {
                     let condition = self.expr(condition)?;
                     let active = match guard {
-                        Some(parent) => self.builder.and(parent, condition)?,
+                        Some(parent) => {
+                            let active = self.builder.and(parent, condition)?;
+                            self.builder
+                                .add_source_positions(active, &resources.guards)?;
+                            active
+                        }
                         None => condition,
                     };
-                    self.wire_statements(body, resources, reset, Some(active), source)?;
+                    let count = resources.guards.len();
+                    resources.guards.extend(pos);
+                    self.wire_statements(body, resources, reset, Some(active))?;
+                    resources.guards.truncate(count);
                 }
-                CheckedStmt::Inst { .. } => {
+                CheckedStmtKind::Inst { .. } => {
                     // Instance outputs were made available before wiring any
                     // inputs.
                 }
-                CheckedStmt::Connect {
+                CheckedStmtKind::Connect {
                     instance,
                     port,
                     value,
@@ -1063,6 +1250,8 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
     fn add_instance(
         &mut self,
         name: &str,
+        source_name: Option<&str>,
+        source_replica_index: Option<Vec<usize>>,
         target: &str,
         parent_reset: Option<BValue>,
     ) -> Result<BInstantiation, BuilderError> {
@@ -1074,7 +1263,12 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
             .ok_or_else(|| {
                 BuilderError::InvalidOperation(format!("unknown child block '{target}'"))
             })?;
-        let instance = self.builder.instantiate(name, child)?;
+        let instance = self.builder.instantiate_with_source_name(
+            name,
+            child,
+            source_name,
+            source_replica_index,
+        )?;
         if let Some(reset) = &child.reset {
             let signal = parent_reset.ok_or_else(|| {
                 BuilderError::InvalidOperation(format!("child '{name}' requires a reset"))
@@ -1093,6 +1287,19 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
 }
 
 impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
+    /// Set the position for nodes built from one BX expression. A missing
+    /// span clears any previous expression's position.
+    fn set_source(&mut self, span: Option<SourceSpan>) -> Result<Option<ir::Pos>, BuilderError> {
+        let pos = match (self.destination.sources.as_deref_mut(), self.source, span) {
+            (Some(catalog), Some(file), Some(span)) => {
+                Some(catalog.position(self.destination.batch.file_table_mut(), file, span)?)
+            }
+            _ => None,
+        };
+        self.builder.set_source_position(pos.clone());
+        Ok(pos)
+    }
+
     fn new(
         builder: Builder<S>,
         destination: &'a mut Destination<'p>,
@@ -1102,6 +1309,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
     ) -> Self {
         Self {
             builder,
+            source: None,
             destination,
             functions,
             layouts,
@@ -1306,8 +1514,12 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         &mut self,
         bindings: &[CheckedBinding],
         output: &TypedExpr,
+        output_origin: Option<SourceSpan>,
     ) -> Result<BValue, BuilderError> {
         for binding in bindings {
+            if binding.origin.is_some() {
+                self.set_source(binding.origin)?;
+            }
             if !binding
                 .usage()
                 .runtime(self.destination.evaluate_test_discards)
@@ -1316,6 +1528,9 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             }
             let value = self.expr(&binding.value)?;
             self.values.insert(binding.name.clone(), value);
+        }
+        if output_origin.is_some() {
+            self.set_source(output_origin)?;
         }
         self.expr(output)
     }
@@ -1344,7 +1559,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         );
         body.values = captures;
         body.values.insert(map.element.name.clone(), element);
-        let result = body.bound_expr(&map.bindings, &map.output)?;
+        let result = body.bound_expr(&map.bindings, &map.output, None)?;
         let member = body.destination.batch.append(body.builder, result)?;
         let PackageMember::Function(function) = &self.destination.batch.package().members[member]
         else {
@@ -1478,6 +1693,17 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         body.values = captures;
         body.values
             .insert(fold.accumulator.name.clone(), accumulator);
+        let index = if fold.reverse && fold.trip_count > 1 {
+            let last = (fold.trip_count - 1)
+                .try_into()
+                .map_err(|_| BuilderError::WidthOverflow)?;
+            let last = IrValue::make_ubits(index_width, last)
+                .map_err(|e| BuilderError::InvalidOperation(e.to_string()))?;
+            let last = body.builder.literal(last)?;
+            body.builder.sub(last, index)?
+        } else {
+            index
+        };
         let element = match &fold.iterable {
             TypedIterable::Range { start } if start.get_bit_count() == 0 => {
                 body.builder.literal(IrValue::Bits(start.clone()))?
@@ -1492,7 +1718,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
                 .array_index(array.expect("array invariant"), index)?,
         };
         body.values.insert(fold.element.name.clone(), element);
-        let result = body.bound_expr(&fold.bindings, &fold.output)?;
+        let result = body.bound_expr(&fold.bindings, &fold.output, None)?;
         let index = body.destination.batch.append(body.builder, result)?;
         let PackageMember::Function(function) = &self.destination.batch.package().members[index]
         else {
@@ -1738,6 +1964,32 @@ mod tests {
     use crate::{ResetBehavior, check_module, empty_package, lower_module, parse_module};
 
     #[test]
+    fn extern_interface_rejects_an_unused_bidirectional_pin() {
+        let source = parse_module("extern block leaf(x: u8) -> u8;").unwrap();
+        let module = check_module(&source).unwrap();
+        let ir = r#"package pins
+
+top block leaf(x: bits[8], out: bits[8], pad: bits[1]) {
+  ext_inout_net bus(bits[1])
+  x: bits[8] = input_port(name=x, id=1)
+  out: () = output_port(x, name=out, id=2)
+  pad: () = ext_inout_port(name=pad, net=bus, id=3)
+}
+"#;
+        let package = xlsynth_pir::ir_parser::Parser::new(ir)
+            .parse_package()
+            .unwrap();
+        xlsynth_pir::ir_verify::verify_package(&package).unwrap();
+        let block = package.get_top_block().unwrap();
+        let error = module
+            .check_extern_block(block, ResetBehavior::default())
+            .unwrap_err();
+        assert!(error.contains("undeclared data inout 'pad'"), "{error}");
+    }
+
+    // Verifies: Empty arrays share one expansion budget per lowering scope.
+    // Catches: Resetting per expansion or charging separate scopes together.
+    #[test]
     fn empty_array_expansion_follows_source_and_specialization_scopes() -> Result<(), String> {
         let constants = r#"
 const E = bits[0]:0 as u1[0];
@@ -1798,6 +2050,8 @@ block both(clk, x: u1) -> u1 {
                 empty_package("design"),
                 ResetBehavior::default(),
                 limit,
+                None,
+                |_| {},
             )
             .map_err(|error| error.0);
             if let Some(scope) = exhausted_scope {

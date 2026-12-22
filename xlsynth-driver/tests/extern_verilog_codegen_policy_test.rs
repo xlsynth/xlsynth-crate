@@ -2,6 +2,9 @@
 
 use std::process::Command;
 
+#[cfg(unix)]
+use xlsynth_test_helpers::write_executable_fixture;
+
 const IR_WITH_VERILOG_FFI: &str = r#"package extern_verilog_policy
 
 #[ffi_proto("""code_template: "assign {return} = {x};"
@@ -99,28 +102,18 @@ fn ir2combo_rejects_verilog_ffi_ir_when_disabled() {
 }
 
 #[cfg(unix)]
-fn write_executable_script(path: &std::path::Path, text: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::write(path, text).expect("write tool script");
-    let mut permissions = std::fs::metadata(path)
-        .expect("stat tool script")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).expect("mark tool script executable");
-}
-
-#[cfg(unix)]
 #[test]
 fn dslx2pipeline_rejects_generated_verilog_ffi_ir_when_disabled() {
     let temp_dir = tempfile::tempdir().expect("make temp dir");
     let fake_tools = temp_dir.path().join("fake-tools");
     std::fs::create_dir(&fake_tools).expect("create fake tool dir");
-    write_executable_script(
+    write_executable_fixture(
         &fake_tools.join("ir_converter_main"),
         "#!/bin/sh\ncat \"$FAKE_EXTERN_IR_PATH\"\n",
-    );
-    write_executable_script(&fake_tools.join("opt_main"), "#!/bin/sh\ncat \"$1\"\n");
+    )
+    .expect("write ir_converter_main fixture");
+    write_executable_fixture(&fake_tools.join("opt_main"), "#!/bin/sh\ncat \"$1\"\n")
+        .expect("write opt_main fixture");
 
     let emitted_ir_path = write_ir_input(&temp_dir);
     let dslx_path = temp_dir.path().join("input.x");

@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use fifo_flops::{State, ram_depth};
+use fifo_flops_block::fifo_flops_core;
+use flow_reg_fwd_block::br_flow_reg_fwd;
+use flow_reg_none_block::flow_reg_none_core;
+use flow_reg_rev_block::br_flow_reg_rev;
+
+pub struct Output<W: u32> { push_ready: bool, pop_valid: bool, pop_data: bits[W] }
+
+// Return occupancy separately from pop_valid because an empty stage can
+// offer a live input. Only occupied slots participate in the queue invariant.
+block stage<W: u32, REGISTER_PUSH: bool, REGISTER_POP: bool>
+    (clk, push_valid: bool, push_data: bits[W], pop_ready: bool) -> (bool, Output<W>) {
+    const_assert!(!(REGISTER_PUSH && REGISTER_POP));
+    let stage = const match (REGISTER_PUSH, REGISTER_POP) {
+        (true, false) => br_flow_reg_rev<W>(push_valid, push_data, pop_ready),
+        (false, true) => br_flow_reg_fwd<W>(push_valid, push_data, pop_ready),
+        _ => flow_reg_none_core<W>(push_valid, push_data, pop_ready),
+    };
+    let (held, p) = const match (REGISTER_PUSH, REGISTER_POP) {
+        (true, false) => (!stage.push_ready, stage),
+        (false, true) => (stage.pop_valid, stage),
+        _ => stage,
+    };
+    (held, Output<W> { push_ready: p.push_ready, pop_valid: p.pop_valid, pop_data: p.pop_data })
+}
+
+// Occupancy and the hidden word behind the head, exposed for induction.
+pub struct Slots<W: u32> { head_valid: bool, tail_valid: bool, tail_data: bits[W] }
+
+// At depth two, the upstream stage holds the tail and the downstream
+// stage holds the head. Registering both sides composes rev and fwd,
+// exactly as in br_flow_reg_both. At depth one omit the upstream stage.
+pub block shallow_core<D: u32, W: u32, REGISTER_PUSH: bool, REGISTER_POP: bool>
+    (clk, push_valid: bool, push_data: bits[W], pop_ready: bool) -> (Slots<W>, Output<W>) {
+    const_assert!(D == 1 || D == 2);
+    let ready: bool;
+    let (tail_valid, tail) = const if D == 2 {
+        stage<W, REGISTER_PUSH, false>(push_valid, push_data, ready)
+    } else {
+        (false, Output<W> { push_ready: ready, pop_valid: push_valid, pop_data: push_data })
+    };
+    let (head_valid, head) = stage<W, {D == 1 && REGISTER_PUSH}, REGISTER_POP>(
+        tail.pop_valid, tail.pop_data, pop_ready);
+    // At depth two both possible head stages accept when empty or popping.
+    // Use occupancy to keep the ready path independent of incoming data.
+    ready = const if D == 2 { !head_valid || pop_ready } else { head.push_ready };
+    (Slots<W> { head_valid, tail_valid, tail_data: tail.pop_data },
+     Output<W> { push_ready: tail.push_ready, ..head })
+}
+
+// Preserve the ring and head state for the same queue invariant at larger depths.
+pub block fifo_core<D: u32, W: u32, REGISTER_POP: bool>
+    (clk, push_valid: bool, push_data: bits[W], pop_ready: bool)
+    -> (State<D, W, {ram_depth(D, true, REGISTER_POP)}, REGISTER_POP>, Output<W>) {
+    let (state, p) = fifo_flops_core<D, W, true, REGISTER_POP>(push_valid, push_data, pop_ready);
+    (state, Output<W> { push_ready: p.push_ready, pop_valid: p.pop_valid, pop_data: p.pop_data })
+}
+
+// Retain Bedrock's clock and reset ports even at depth zero, where all three
+// outputs are wires and reset has no effect. Otherwise the child stages
+// empty at a reset edge and keep their ordinary payload write enables.
+#[allow(combinational_block)]
+pub block br_flow_buffer<D: u32 = {1}, W: u32 = {1}, REGISTER_PUSH: bool = {D > 1},
+                         REGISTER_POP: bool = {true}>
+    (clk, rst, push_valid: bool, push_data: bits[W], pop_ready: bool) -> Output<W> {
+    const_assert!(W >= 1);
+    const_assert!(D != 1 || !(REGISTER_PUSH && REGISTER_POP));
+    const_assert!(D < 3 || REGISTER_PUSH);
+    let (_, ports) = const match D {
+        0 => ((), Output<W> { push_ready: pop_ready, pop_valid: push_valid, pop_data: push_data }),
+        1 | 2 => shallow_core<D, W, REGISTER_PUSH, REGISTER_POP>(push_valid, push_data, pop_ready),
+        _ => fifo_core<D, W, REGISTER_POP>(push_valid, push_data, pop_ready),
+    };
+    ports
+}

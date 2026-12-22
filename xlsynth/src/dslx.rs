@@ -89,6 +89,10 @@ pub enum AttributeKind {
     Test,
     TestProc,
     Quickcheck,
+    TrivialNext,
+    Tabulate,
+    /// Synthesized by DSLX on the function named by `tabulate(row_md_fn=...)`.
+    TabulateRowMdFn,
 }
 
 impl AttributeKind {
@@ -101,6 +105,9 @@ impl AttributeKind {
             sys::XLS_DSLX_ATTRIBUTE_KIND_TEST => AttributeKind::Test,
             sys::XLS_DSLX_ATTRIBUTE_KIND_TEST_PROC => AttributeKind::TestProc,
             sys::XLS_DSLX_ATTRIBUTE_KIND_QUICKCHECK => AttributeKind::Quickcheck,
+            sys::XLS_DSLX_ATTRIBUTE_KIND_TRIVIAL_NEXT => AttributeKind::TrivialNext,
+            sys::XLS_DSLX_ATTRIBUTE_KIND_TABULATE => AttributeKind::Tabulate,
+            sys::XLS_DSLX_ATTRIBUTE_KIND_TABULATE_ROW_MD_FN => AttributeKind::TabulateRowMdFn,
             _ => panic!("Unknown DSLX attribute kind: {}", kind),
         }
     }
@@ -391,7 +398,34 @@ pub struct InvocationRewriteRule<'a> {
 }
 
 impl TypecheckedModule {
-    /// Converts this module using its original in-memory import graph.
+    /// Visit the logical subjects of explicit DSLX `import` statements,
+    /// including transitive imports, in the original checked graph.
+    ///
+    /// Use an empty set to collect the full import closure. An existing entry
+    /// marks that subject as already visited and skips traversal of its
+    /// imports. The caller adds the starting module's own name if it needs
+    /// that too.
+    pub fn collect_import_subjects(&self, subjects: &mut std::collections::BTreeSet<String>) {
+        let mut pending = vec![(self.get_module(), self.get_type_info())];
+        while let Some((module, info)) = pending.pop() {
+            for import in
+                (0..module.get_member_count()).filter_map(|i| module.get_member(i).to_import())
+            {
+                if subjects.insert(import.get_subject().join(".")) {
+                    let imported = info
+                        .get_imported_module(&import)
+                        .expect("checked DSLX import");
+                    let context = info
+                        .get_imported_type_info(&imported)
+                        .expect("checked imported module");
+                    pending.push((imported, context));
+                }
+            }
+        }
+    }
+
+    /// Converts this module to IR text (with proc-scoped channels) using
+    /// its original in-memory import graph.
     pub fn to_ir_text(&self) -> Result<String, XlsynthError> {
         let mut error = std::ptr::null_mut();
         let mut ir = std::ptr::null_mut();
@@ -836,6 +870,10 @@ impl TryFrom<&Quickcheck> for ModuleMember {
     }
 }
 
+/// A handle to a DSLX module in a typechecked compilation.
+///
+/// Clones refer to the same native module and keep the compilation alive.
+#[derive(Clone)]
 pub struct Module {
     parent: Rc<TypecheckedModulePtr>,
     ptr: *mut sys::CDslxModule,
@@ -2679,6 +2717,25 @@ impl std::fmt::Display for Type {
 }
 
 impl Type {
+    /// Returns the checked module that owns this handle.
+    ///
+    /// For an imported struct, this can differ from the module that declared
+    /// it. Use [`StructDef::get_owner_module`] to find that declaration.
+    pub fn get_typechecked_module(&self) -> TypecheckedModule {
+        TypecheckedModule {
+            ptr: Rc::clone(&self.parent),
+        }
+    }
+
+    /// Returns the checked element types in declaration order for a tuple.
+    ///
+    /// Returns `Some` with an empty vector for `()` and `None` for other
+    /// kinds of type. This also works when a type parameter resolves to a
+    /// tuple without an explicit tuple annotation.
+    pub fn get_tuple_members(&self) -> Option<Vec<Type>> {
+        self.tuple_members().map(Iterator::collect)
+    }
+
     pub fn to_string(&self) -> Result<String, XlsynthError> {
         let mut error_out = std::ptr::null_mut();
         let mut result_out = std::ptr::null_mut();
@@ -3456,6 +3513,35 @@ fn plain_fn(x: u32) -> u32 { x }
 
         let plain_fn = plain_fn.expect("plain_fn present");
         assert_eq!(plain_fn.get_attribute_count(), 0);
+    }
+
+    #[test]
+    fn test_tabulate_function_attributes() {
+        let dslx = r#"
+            fn fmt_row(x: u3) -> u3 { x }
+
+            #[tabulate(row_md_fn=fmt_row)]
+            fn identity(x: u3) -> u3 { x }
+        "#;
+        let tcm = parse_and_typecheck(dslx, "table.x", "table", &mut ImportData::default())
+            .expect("typecheck tabulated function");
+        let module = tcm.get_module();
+        for (index, expected) in [AttributeKind::TabulateRowMdFn, AttributeKind::Tabulate]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(MatchableModuleMember::Function(f)) = module.get_member(index).to_matchable()
+            else {
+                panic!("expected a function at index {index}");
+            };
+            assert_eq!(f.get_attribute_count(), 1);
+            assert_eq!(
+                f.get_attribute(0).kind(),
+                expected,
+                "{}",
+                f.get_identifier()
+            );
+        }
     }
 
     #[test]

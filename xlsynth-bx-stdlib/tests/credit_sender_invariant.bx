@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use arb_multi_rr_invariant::bounded_service;
+use bit_scans::count_set_bits;
+use credit_receiver::credit_width;
+use credit_sender_block::credit_sender_core;
+use credit_sender_contract::model;
+
+// Either reset prevents new handshakes immediately and reloads the live
+// initial balance at the edge. The reset echo follows only local rst.
+block sender_contract
+    <N: u32, W: u32, MAX: u32, POP: u32, REGISTERED: bool, WITHHOLD: bool>
+    (clk, rst, valid: bits[N], data: bits[W][N], peer: bool,
+     returned: bits[credit_width(POP)], initial: bits[credit_width(MAX)],
+     reserve: bits[credit_width(MAX)]) -> bool {
+    let (lowest, ports) = credit_sender_core<N, W, MAX, POP, REGISTERED, WITHHOLD>(
+        valid, data, peer, returned, initial, reserve);
+    let reset = rst || peer;
+
+    // An independent balance and last-winner index predict every grant.
+    reg count: bits[credit_width(MAX)];
+    reg previous: u32 = N - 1;
+    let (grant, available, balance, next) = model<N, MAX, POP, WITHHOLD>(
+        count, previous, valid, returned, reserve);
+    count := if reset { initial } else { balance };
+    previous := if peer { N - 1 } else { next };
+    let ready = if reset { 0 } else { grant };
+    let accepted = ready & valid;
+    let admission = previous < N && lowest == (bits[N]:1 << previous) &&
+                    ports.credit_count == count && ports.credit_available == available &&
+                    ports.push_ready == ready;
+
+    // Credit stalls preserve the wait for service. Either reset restarts it.
+    let fair = bounded_service<N>(previous, !reset, if reset { 0 } else { valid },
+                                  ports.push_ready & valid, ports.credit_available != 0);
+
+    // A registered lane holds its raw payload even across reset. Only an
+    // accepted word can be valid, regardless of power-up or stalled data.
+    reg pending: bits[N] = 0;
+    reg payload: bits[W][N];
+    reg last_reset: bool = true;
+    pending := accepted;
+    payload := map(0..N, |i| {
+        if accepted[i+:u1] { data[i] } else { ports.pop_data[i] }
+    });
+    last_reset := false;
+    let delivery = ports.pop_sender_in_reset == (if REGISTERED { last_reset } else { rst }) &&
+                   ports.pop_valid == (if REGISTERED { pending } else { accepted }) &&
+                   ports.pop_data == (if REGISTERED { payload } else { data });
+
+    // Count credits from reload until delivery. Words in the pop register
+    // have already been debited at acceptance. Either reset starts over.
+    reg ledger: u64;
+    let spent = count_set_bits(accepted) as u64;
+    let delivered = count_set_bits(ports.pop_valid) as u64;
+    let pool = (count as u64) + (returned as u64);
+    ledger := if reset { initial as u64 } else { ledger + (returned as u64) - delivered };
+
+    // Only the widened accounting needs a legal history. Returns may be
+    // spent immediately, provided the net balance fits the counter limit.
+    reg legal: bool;
+    legal := if reset { (initial as u32) <= MAX } else {
+        legal && (returned as u32) <= POP && (reserve as u32) <= MAX &&
+        (WITHHOLD || reserve == 0) && pool <= (MAX as u64) + spent
+    };
+    let inflight = if REGISTERED { delivered } else { 0 };
+    let conserved = (count as u32) <= MAX && ledger == (count as u64) + inflight;
+    admission && fair && delivery && spent <= pool && (!legal || conserved)
+}
+
+#[invariant]
+block unit(clk, rst, valid: u1, data: u1[1], peer: bool, returned: u1,
+           initial: u1, reserve: u1) -> bool {
+    let ok = sender_contract<1, 1, 1, 1, false, true>(
+        valid, data, peer, returned, initial, reserve);
+    ok
+}
+
+#[invariant]
+block registered_unit(clk, rst, valid: u1, data: u5[1], peer: bool, returned: u2,
+                      initial: u3, reserve: u3) -> bool {
+    let ok = sender_contract<1, 5, 7, 2, true, false>(
+        valid, data, peer, returned, initial, reserve);
+    ok
+}
+
+#[invariant]
+block multiple_flows(clk, rst, valid: u3, data: u4[3], peer: bool, returned: u3,
+                     initial: u3, reserve: u3) -> bool {
+    let ok = sender_contract<3, 4, 5, 4, false, true>(
+        valid, data, peer, returned, initial, reserve);
+    ok
+}
+
+#[invariant]
+block registered_flows(clk, rst, valid: u4, data: u4[4], peer: bool, returned: u1,
+                       initial: u4, reserve: u4) -> bool {
+    let ok = sender_contract<4, 4, 8, 1, true, true>(
+        valid, data, peer, returned, initial, reserve);
+    ok
+}

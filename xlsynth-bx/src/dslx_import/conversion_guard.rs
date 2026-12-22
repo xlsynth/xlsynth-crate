@@ -590,6 +590,7 @@ pub fn nominal(x: Item) -> u8 { echo(x).value }
 pub fn tuple_arg(x: Item) -> u8 { echo((x.value, x.value)).0 }
 fn value<N: u32>(x: Tag<N>) -> u8 { x.value }
 fn value__2(x: u8) -> u8 { !x }
+pub fn typed_sibling(x: Item) -> u8 { echo(value__2(x.value)) }
 pub fn collision(x: Item) -> u8 { value(x) + value__2(x.value) }
 struct A { x: u8 }
 impl A { fn same(self) -> u8 { self.x } }
@@ -618,6 +619,8 @@ pub fn scalar_and_array(x: wire::Item, y: u8[2][2]) -> u8 {
             &options,
         )?;
         xlsynth::IrPackage::parse_ir(&linked.to_string(), None)?;
+        let typed = "use wire; block b(clk, x: wire::Item) -> u8 { wire::typed_sibling(x) }";
+        check_module_with_options(&parse_module(typed)?, &options)?;
         for (function, diagnostic) in [
             (
                 "nominal",

@@ -6,14 +6,13 @@ use xlsynth_pir::block_eval::BlockEvaluator;
 use xlsynth_pir::block_inline::inline_all_blocks_in_package;
 use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::block2fn::combinational_block_to_fn;
-use xlsynth_pir::desugar_extensions::{
-    ExtensionEmitMode, desugar_extensions_in_package, emit_package_with_extension_mode,
-};
+use xlsynth_pir::desugar_extensions::{desugar_extensions_in_graph, desugar_extensions_in_package};
 use xlsynth_pir::ir::{
-    Block, InstantiationKind, MemberType, NodePayload, OpaqueExternPort, OpaqueExternPortKind,
-    Package, PackageMember, Type,
+    Block, InstantiationKind, IrFormat, MemberType, NodePayload, OpaqueExternPort,
+    OpaqueExternPortKind, Package, PackageMember, Type,
 };
 use xlsynth_pir::ir_builder::FunctionBatch;
+use xlsynth_pir::ir_emit::format_ir_text;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
@@ -962,6 +961,96 @@ top block parent() {
 }
 
 #[test]
+fn xls_formats_reject_external_block_bindings_without_dropping_them() {
+    for binding in [
+        "block=model, kind=behavioral_extern_block",
+        "module_name=vendor_cell, ports={}, kind=opaque_extern_block",
+    ] {
+        let text = format!(
+            "package bindings\n\nblock model() {{\n}}\n\ntop block wrapper() {{\n  instantiation u({binding})\n}}\n"
+        );
+        let package = Parser::new(&text).parse_and_verify_package().unwrap();
+        for format in [IrFormat::XLS_COMPATIBLE, IrFormat::XLS_COMPATIBLE_WITH_FFI] {
+            let error = package.emit_ir(format).unwrap_err().to_string();
+            assert!(error.contains("wrapper.u"), "{error}");
+        }
+        assert_eq!(package.emit_ir(IrFormat::Pir).unwrap(), text);
+    }
+}
+
+#[test]
+fn emission_orders_dependencies_after_in_place_lowering() {
+    let mut package = Parser::new(
+        r#"package arithmetic
+
+top fn carry(a: bits[8] id=1, b: bits[8] id=2, c: bits[1] id=3) -> bits[1] {
+  ret r: bits[1] = ext_carry_out(a, b, c, id=4)
+}
+"#,
+    )
+    .parse_and_verify_package()
+    .unwrap();
+    desugar_extensions_in_graph(package.members[0].graph_mut()).unwrap();
+    assert!(!package.uses_pir_extensions());
+    for format in [
+        IrFormat::Pir,
+        IrFormat::XLS_COMPATIBLE,
+        IrFormat::XLS_COMPATIBLE_WITH_FFI,
+    ] {
+        let text = package.emit_ir(format).unwrap();
+        xlsynth::IrPackage::parse_ir(&text, None).unwrap();
+    }
+}
+
+#[test]
+fn standalone_block_emission_preserves_top_and_requires_space_for_helpers() {
+    let text = r#"top block carry(x: bits[8], y: bits[8], cin: bits[1], cout: bits[1]) {
+  x: bits[8] = input_port(name=x, id=1)
+  y: bits[8] = input_port(name=y, id=2)
+  cin: bits[1] = input_port(name=cin, id=3)
+  r: bits[1] = ext_carry_out(x, y, cin, id=4)
+  cout: () = output_port(r, name=cout, id=5)
+}"#;
+    assert_eq!(format_ir_text(text, IrFormat::Pir).unwrap(), text);
+    let lowered = format_ir_text(text, IrFormat::XLS_COMPATIBLE).unwrap();
+    let package = format!("package arithmetic\n\n{lowered}\n");
+    xlsynth::IrPackage::parse_ir(&package, None).unwrap();
+    let parsed = Parser::new(&package).parse_and_verify_package().unwrap();
+    assert_eq!(parsed.get_top_block().unwrap().name, "carry");
+    assert_eq!(
+        format_ir_text(&lowered, IrFormat::XLS_COMPATIBLE_WITH_FFI).unwrap(),
+        lowered
+    );
+    let error = format_ir_text(text, IrFormat::XLS_COMPATIBLE_WITH_FFI).unwrap_err();
+    assert!(error.contains("require a package"), "{error}");
+    assert!(format_ir_text(&format!("{text} {text}"), IrFormat::Pir).is_err());
+}
+
+#[test]
+fn xls_emission_allocates_extension_ids_across_the_package() {
+    let text = r#"package multi
+
+fn carry(a: bits[8] id=1, b: bits[8] id=2, c: bits[1] id=3) -> bits[1] {
+  ret r: bits[1] = ext_carry_out(a, b, c, id=4)
+}
+
+top block add(x: bits[8], y: bits[8], cin: bits[1], cout: bits[1]) {
+  x: bits[8] = input_port(name=x, id=5)
+  y: bits[8] = input_port(name=y, id=6)
+  cin: bits[1] = input_port(name=cin, id=7)
+  r: bits[1] = ext_carry_out(x, y, cin, id=8)
+  cout: () = output_port(r, name=cout, id=9)
+}
+"#;
+    let pkg = Parser::new(text).parse_and_verify_package().unwrap();
+    let exported = pkg.emit_ir(IrFormat::XLS_COMPATIBLE).unwrap();
+    let lowered = Parser::new(&exported).parse_and_verify_package().unwrap();
+    assert!(!lowered.uses_pir_extensions());
+    assert_standard_package(&lowered);
+    assert_eq!(pkg.emit_ir(IrFormat::Pir).unwrap(), text);
+}
+
+#[test]
 fn extern_block_builder_keeps_named_parameter_overrides() {
     let mut package = BlockBuilder::new("model")
         .build_package("extern_models")
@@ -1006,6 +1095,76 @@ top block wrapper() {
 "#
     );
     assert_pir_package(&package);
+}
+
+#[test]
+fn instance_feedback_tracks_nested_helper_return_fields_at_each_call() {
+    let source = r#"package projected_calls
+
+fn fields(a: bits[1] id=1, b: bits[1] id=2) -> (bits[1], (bits[1], bits[1])) {
+  both: bits[1] = xor(a, b, id=3)
+  nested: (bits[1], bits[1]) = tuple(b, both, id=4)
+  ret result: (bits[1], (bits[1], bits[1])) = tuple(a, nested, id=5)
+}
+
+fn nested_fields(a: bits[1] id=6, b: bits[1] id=7) -> (bits[1], bits[1]) {
+  result: (bits[1], (bits[1], bits[1])) = invoke(a, b, to_apply=fields, id=8)
+  ret nested: (bits[1], bits[1]) = tuple_index(result, index=1, id=9)
+}
+
+block child(x: bits[1], y: bits[1], straight: bits[1], swapped: bits[1], parity: bits[1]) {
+  x: bits[1] = input_port(name=x, id=10)
+  y: bits[1] = input_port(name=y, id=11)
+  xy: (bits[1], bits[1]) = invoke(x, y, to_apply=nested_fields, id=12)
+  yx: (bits[1], bits[1]) = invoke(y, x, to_apply=nested_fields, id=13)
+  first_xy: bits[1] = tuple_index(xy, index=0, id=14)
+  first_yx: bits[1] = tuple_index(yx, index=0, id=15)
+  both_xy: bits[1] = tuple_index(xy, index=1, id=16)
+  straight: () = output_port(first_xy, name=straight, id=17)
+  swapped: () = output_port(first_yx, name=swapped, id=18)
+  parity: () = output_port(both_xy, name=parity, id=19)
+}
+"#;
+    let package = Parser::new(source).parse_and_verify_package().unwrap();
+    let child = package.get_block("child").unwrap();
+    for (output, dependent_inputs) in [
+        ("straight", &["y"][..]),
+        ("swapped", &["x"][..]),
+        ("parity", &["x", "y"][..]),
+    ] {
+        for feedback_input in ["x", "y"] {
+            let mut parent = BlockBuilder::new("parent");
+            let data = parent.input_port("data", Type::Bits(1)).unwrap();
+            let instance = parent.instantiate("u", child).unwrap();
+            let feedback = parent.instantiation_output(instance, output).unwrap();
+            for other in ["straight", "swapped", "parity"] {
+                if other != output {
+                    parent.instantiation_output(instance, other).unwrap();
+                }
+            }
+            for input in ["x", "y"] {
+                let value = if input == feedback_input {
+                    feedback
+                } else {
+                    data
+                };
+                parent.instantiation_input(instance, input, value).unwrap();
+            }
+            let result = parent.build_in_package(&package);
+            if dependent_inputs.contains(&feedback_input) {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error, BuilderError::CombinationalCycle { block, steps }
+                        if block == "parent" && steps.iter().any(|step| step.connection.as_ref()
+                            .is_some_and(|c| c.instance == "u" && c.input_port == feedback_input
+                                && c.output_port == output))),
+                    "{error}"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 }
 
 #[test]
@@ -1154,7 +1313,14 @@ fn clocked_instances_require_a_parent_clock_but_not_the_same_clock_name() {
             );
             assert_standard_package(&package);
         } else {
-            assert!(result.is_err());
+            assert_eq!(
+                result.unwrap_err(),
+                BuilderError::InvalidOperation(
+                    "instance `child` of block `registered_child` requires clock port \
+                     `child_clk`, but parent block `parent` has no clock"
+                        .into()
+                )
+            );
             assert_eq!(package.to_string(), before);
         }
     }
@@ -1499,11 +1665,8 @@ fn open_inout_keeps_its_interface_and_is_rejected_by_two_state_backends() {
             .expect("inout transition projection");
         assert!(error.contains("inout"), "{error}");
     }
-    for mode in [
-        ExtensionEmitMode::Desugared,
-        ExtensionEmitMode::AsFfiFunction,
-    ] {
-        let error = emit_package_with_extension_mode(&package, mode).unwrap_err();
+    for mode in [IrFormat::XLS_COMPATIBLE, IrFormat::XLS_COMPATIBLE_WITH_FFI] {
+        let error = package.emit_ir(mode).unwrap_err();
         assert!(error.to_string().contains("inout"), "{error}");
     }
 }
@@ -1567,12 +1730,10 @@ fn unobserved_private_net_read_is_unsupported_even_without_public_ports() {
         .err()
         .expect("transition projection must reject a private net");
     assert!(transition_error.contains(diagnostic), "{transition_error}");
-    for mode in [
-        ExtensionEmitMode::Desugared,
-        ExtensionEmitMode::AsFfiFunction,
-    ] {
+    for mode in [IrFormat::XLS_COMPATIBLE, IrFormat::XLS_COMPATIBLE_WITH_FFI] {
         assert!(
-            emit_package_with_extension_mode(&package, mode)
+            package
+                .emit_ir(mode)
                 .unwrap_err()
                 .to_string()
                 .contains(diagnostic)

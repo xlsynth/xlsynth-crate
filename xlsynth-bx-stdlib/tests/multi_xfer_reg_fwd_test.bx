@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use multi_xfer_reg_fwd_block::br_multi_xfer_reg_fwd;
+
+#[test]
+block default_full_replacement() {
+    reg words: u1[2];
+    let q = br_multi_xfer_reg_fwd(2, words, 2);
+    tick!(rst: true);
+    words := [1, 0];
+    assert_eq((q.push_receivable, q.pop_sendable), (2, 0));
+    tick!();
+    words := [0, 1];
+    assert_eq((q.push_receivable, q.pop_sendable, q.pop_data), (2, 2, [1, 0]));
+    tick!();
+    assert_eq(q.pop_data, [0, 1]);
+    tick!(rst: true);
+    assert_eq((q.pop_sendable, q.pop_data), (0, [0, 0]));
+}
+
+#[test]
+block partial_refill() {
+    reg offered: u2;
+    reg words: u4[3];
+    reg take: u2;
+    let q = br_multi_xfer_reg_fwd<3, 4>(offered, words, take);
+    tick!(rst: true);
+    offered := 3;
+    words := [1, 2, 3];
+    take := 0;
+    tick!();
+
+    // The full queue stalls. Popping one immediately makes space for 4.
+    offered := 2;
+    words := [4, 5, 15];
+    assert_eq((q.push_receivable, q.pop_sendable, q.pop_data), (0, 3, [1, 2, 3]));
+    tick!();
+    take := 1;
+    assert_eq((q.push_receivable, q.pop_data), (1, [1, 2, 3]));
+    tick!();
+
+    // Retry the unaccepted 5. The two unused input lanes must stay hidden.
+    offered := 1;
+    words := [5, 15, 15];
+    take := 2;
+    assert_eq((q.push_receivable, q.pop_sendable, q.pop_data), (2, 3, [2, 3, 4]));
+    tick!();
+    offered := 0;
+    take := 3;
+    assert_eq((q.push_receivable, q.pop_sendable, q.pop_data), (3, 2, [4, 5, 0]));
+    tick!();
+    assert_eq((q.pop_sendable, q.pop_data), (0, [0, 0, 0]));
+}

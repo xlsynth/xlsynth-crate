@@ -1,0 +1,39 @@
+package sel_fallback_package
+
+top block sel_fallback(s: bits[1], idx: bits[2], a: bits[1], b: bits[1], c: bits[1], d: bits[1], two_way: bits[1], four_way: bits[1], with_default: bits[1]) {
+  s: bits[1] = input_port(name=s, id=1)
+  idx: bits[2] = input_port(name=idx, id=2)
+  a: bits[1] = input_port(name=a, id=3)
+  b: bits[1] = input_port(name=b, id=4)
+  c: bits[1] = input_port(name=c, id=5)
+  d: bits[1] = input_port(name=d, id=6)
+  pair: bits[1] = sel(s, cases=[a, b], id=7)
+  quad: bits[1] = sel(idx, cases=[a, b, c, d], id=8)
+  partial: bits[1] = sel(idx, cases=[a, b], default=c, id=9)
+  two_way: () = output_port(pair, name=two_way, id=10)
+  four_way: () = output_port(quad, name=four_way, id=11)
+  with_default: () = output_port(partial, name=with_default, id=12)
+}
+
+// OPTIONS: # BlockCodegenOptions defaults
+// EXPECT-SV: module sel_fallback(
+// EXPECT-SV:   input logic s,
+// EXPECT-SV:   input logic [1:0] idx,
+// EXPECT-SV:   input logic a,
+// EXPECT-SV:   input logic b,
+// EXPECT-SV:   input logic c,
+// EXPECT-SV:   input logic d,
+// EXPECT-SV:   output logic two_way,
+// EXPECT-SV:   output logic four_way,
+// EXPECT-SV:   output logic with_default
+// EXPECT-SV: );
+// EXPECT-SV:   logic pair;
+// EXPECT-SV:   logic quad;
+// EXPECT-SV:   logic partial;
+// EXPECT-SV:   assign pair = s == 1'h0 ? a : b;
+// EXPECT-SV:   assign quad = idx == 2'h0 ? a : (idx == 2'h1 ? b : (idx == 2'h2 ? c : d));
+// EXPECT-SV:   assign partial = idx == 2'h0 ? a : (idx == 2'h1 ? b : c);
+// EXPECT-SV:   assign two_way = pair;
+// EXPECT-SV:   assign four_way = quad;
+// EXPECT-SV:   assign with_default = partial;
+// EXPECT-SV: endmodule

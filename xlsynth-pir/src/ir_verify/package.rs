@@ -2,10 +2,9 @@
 
 //! Package-context portions of PIR verification.
 
-use crate::ir_builder::block_cycles::BlockHierarchy;
-use crate::ir_builder::{BlockWiringCycleOptions, BlockWiringHierarchy, BuilderError};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::block_cycles::BlockHierarchy;
 use crate::ir::{
     self, Binop, Block, BlockPort, BlockProvenance, BlockProvenanceKind, Fn, InstantiationKind,
     MemberType, NaryOp, NodeGraph, NodePayload, NodeRef, OpaqueExternPort, OpaqueExternPortKind,
@@ -926,16 +925,16 @@ fn verify_extern_block_models<'a>(
 }
 
 /// Checks ordinary dataflow in hierarchies containing inouts after structural
-/// verification, refining false whole-node feedback when necessary.
+/// verification, reusing each child's ordinary port dependencies.
 pub(crate) fn verify_cycles_in_hierarchies_with_inouts(p: &Package) -> Result<(), ValidationError> {
-    let mut hierarchy = InoutHierarchy::default();
+    let mut hierarchy = BlockHierarchy::wiring();
     let mut with_inouts = HashSet::new();
     for member in &p.members {
         if let PackageMember::Block(block) = member
             && hierarchy_contains_inouts(block, &with_inouts)
         {
             with_inouts.insert(block.name.as_str());
-            validate_block_inout_hierarchy(block, p, &mut hierarchy)?;
+            validate_hierarchical_dataflow(block, p, &mut hierarchy)?;
         }
     }
     Ok(())
@@ -1009,7 +1008,7 @@ pub fn validate_block(
         }
     }
     if hierarchy_contains_inouts(f, &with_inouts) {
-        validate_block_inout_hierarchy(f, parent, &mut InoutHierarchy::default())?;
+        validate_hierarchical_dataflow(f, parent, &mut BlockHierarchy::wiring())?;
     }
     Ok(())
 }
@@ -1105,39 +1104,18 @@ pub(crate) fn validate_block_with_targets<'p>(
     validate_block_registers(f)
 }
 
-/// Reuses whole-node summaries until structural feedback requires refinement.
-#[derive(Default)]
-struct InoutHierarchy<'a> {
-    strict: BlockHierarchy,
-    refined: Option<(BlockWiringHierarchy<'a>, BuilderError)>,
-}
-
-/// Checks shared pins and transitive instances with package-scoped caches.
-fn validate_block_inout_hierarchy<'a>(
-    block: &'a Block,
-    parent: &'a Package,
-    hierarchy: &mut InoutHierarchy<'a>,
+/// Checks ordinary dataflow cycles in a hierarchy containing inout nets.
+fn validate_hierarchical_dataflow(
+    block: &Block,
+    parent: &Package,
+    hierarchy: &mut BlockHierarchy,
 ) -> Result<(), ValidationError> {
-    let invalid = |error: BuilderError| ValidationError::BlockInvariantViolation {
-        block: block.name.clone(),
-        reason: error.to_string(),
-    };
-    if let Some((refined, original)) = &mut hierarchy.refined {
-        return refined.check(block, parent, original).map_err(invalid);
-    }
-    match hierarchy.strict.summarize(block, parent) {
-        Ok(()) => Ok(()),
-        Err(original @ BuilderError::CombinationalCycle { .. }) => {
-            let mut refined = BlockWiringHierarchy::new(BlockWiringCycleOptions::default());
-            refined.check(block, parent, &original).map_err(invalid)?;
-            // The strict traversal retains active frames on failure and cannot
-            // summarize a structurally valid whole-node cycle.
-            hierarchy.strict = BlockHierarchy::default();
-            hierarchy.refined = Some((refined, original));
-            Ok(())
-        }
-        Err(error) => Err(invalid(error)),
-    }
+    hierarchy
+        .summarize(block, parent)
+        .map_err(|error| ValidationError::BlockInvariantViolation {
+            block: block.name.clone(),
+            reason: error.to_string(),
+        })
 }
 
 fn is_valid_inout_type(ty: &Type) -> bool {
@@ -1363,12 +1341,22 @@ fn validate_block_resources(block: &Block) -> Result<(), ValidationError> {
         }
     }
     names.clear();
+    let mut coordinates = HashSet::new();
     for instance in &block.instantiations {
         if !names.insert(instance.name.as_str()) {
             return Err(violation(format!(
                 "duplicate instantiation '{}'",
                 instance.name
             )));
+        }
+        instance.validate_source_site().map_err(violation)?;
+        if let Some(site) = instance.source_name.as_deref() {
+            let index = instance.source_replica_index.as_deref().unwrap_or_default();
+            if !coordinates.insert((site, index)) {
+                return Err(violation(format!(
+                    "duplicate instance of source_name '{site}' at {index:?}"
+                )));
+            }
         }
         if instance.kind.is_external_block()
             && let Some(module_name) = instance.rtl_module_name()
@@ -1403,7 +1391,68 @@ fn validate_block_resources(block: &Block) -> Result<(), ValidationError> {
             }
         }
     }
+    group_instances_by_source_name(block).map_err(violation)?;
     Ok(())
+}
+
+/// All instantiations with the same explicit source name in one parent block.
+pub(crate) struct InstanceGroup {
+    /// Positions in `Block::instantiations`, in declaration order.
+    pub instance_indices: Vec<usize>,
+    /// Inferred replica dimensions, outermost first. Empty for a single
+    /// instantiation outside an unrolled loop.
+    pub shape: Vec<usize>,
+}
+
+/// Infer the smallest rectangular grid covering each source site. Distinct
+/// coordinates fill the grid exactly when their count matches its volume.
+/// An unreplicated site has a single empty coordinate.
+pub(crate) fn group_instances_by_source_name(
+    block: &Block,
+) -> Result<BTreeMap<String, InstanceGroup>, String> {
+    let mut groups = BTreeMap::new();
+    for (i, instance) in block.instantiations.iter().enumerate() {
+        let Some(site) = instance.source_name.as_deref() else {
+            continue;
+        };
+        let index = instance.source_replica_index.as_deref().unwrap_or_default();
+        let group = groups
+            .entry(site.to_owned())
+            .or_insert_with(|| InstanceGroup {
+                instance_indices: Vec::new(),
+                shape: vec![0; index.len()],
+            });
+        group.instance_indices.push(i);
+        let shape = &mut group.shape;
+        if shape.len() != index.len() {
+            return Err(format!(
+                "inconsistent source_replica_index rank for '{site}': {} and {}",
+                shape.len(),
+                index.len()
+            ));
+        }
+        for (size, &i) in shape.iter_mut().zip(index) {
+            let extent = i
+                .checked_add(1)
+                .ok_or_else(|| format!("source_replica_index {index:?} overflows for '{site}'"))?;
+            *size = (*size).max(extent);
+        }
+    }
+    for (site, group) in &groups {
+        let shape = &group.shape;
+        let count = shape
+            .iter()
+            .copied()
+            .try_fold(1usize, usize::checked_mul)
+            .ok_or_else(|| format!("replica shape {shape:?} overflows for '{site}'"))?;
+        let actual = group.instance_indices.len();
+        if actual != count {
+            return Err(format!(
+                "incomplete replicas of '{site}': expected {count} for shape {shape:?}, got {actual}"
+            ));
+        }
+    }
+    Ok(groups)
 }
 
 /// Checks that the ordered block interface names each actual port exactly once.
@@ -2710,6 +2759,8 @@ top block register_block(clk: clock, rst: bits[1], enable: bits[1], data: bits[8
             verify_mutated_register_block(|block| {
                 let instance = crate::ir::Instantiation {
                     name: "child".to_string(),
+                    source_name: None,
+                    source_replica_index: None,
                     block: "target".to_string(),
                     kind: InstantiationKind::Block,
                 };
@@ -2721,6 +2772,8 @@ top block register_block(clk: clock, rst: bits[1], enable: bits[1], data: bits[8
             verify_mutated_register_block(|block| {
                 block.instantiations.push(ir::Instantiation {
                     name: "child".to_string(),
+                    source_name: None,
+                    source_replica_index: None,
                     block: "target".to_string(),
                     kind: InstantiationKind::BehavioralExternBlock {
                         module_name: "invalid.module".to_string(),

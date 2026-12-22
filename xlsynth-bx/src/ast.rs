@@ -235,6 +235,8 @@ pub struct StructDef {
     /// The declaration requests a derived DSLX `to_bits` method. Its concrete
     /// receiver and nested field types are validated on use.
     pub derives_to_bits: bool,
+    /// The declaration requests an associated decoder for every bit pattern.
+    pub derives_from_bits: bool,
     /// Type parameters in declaration order.
     pub type_params: Vec<String>,
     /// Compile-time values in declaration order.
@@ -331,6 +333,8 @@ pub struct ExternFn {
 /// names.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct LetBinding {
+    /// Explicit name for a child block instantiation.
+    pub instance_name: Option<String>,
     pub pattern: BindingPattern,
     pub ty: Option<Type>,
     pub value: Expr,
@@ -370,15 +374,29 @@ pub enum ScopeStatement {
     Expression(Expr),
 }
 
-/// A DSLX let pattern. A rest marker consumes any remaining tuple members.
+/// An irrefutable binding. Struct fields are selected by name, not position.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum BindingPattern {
     Name(String),
     Tuple(Vec<BindingPattern>),
+    /// Struct patterns may only appear at the top level of a let.
+    Struct {
+        ty: Type,
+        /// Source field and local name (`_` discards the value).
+        fields: Vec<(String, String)>,
+        /// A final `..` opts out of accounting for every field.
+        rest: bool,
+    },
+    /// Skip zero or more members of the immediately enclosing tuple.
     Rest,
 }
 
 impl BindingPattern {
+    /// Whether the initializer is projected into zero or more subpatterns.
+    pub(crate) fn is_destructuring(&self) -> bool {
+        matches!(self, Self::Tuple(_) | Self::Struct { .. })
+    }
+
     /// Visit the names introduced in source order and return the number of
     /// pattern nodes traversed, including wildcards and rest markers.
     pub(crate) fn visit_names<'a>(&'a self, visit: &mut impl FnMut(&'a str)) -> usize {
@@ -390,6 +408,14 @@ impl BindingPattern {
             match pattern {
                 Self::Name(name) if name != "_" => visit(name),
                 Self::Tuple(fields) => pending.extend(fields.iter().rev()),
+                Self::Struct { fields, rest, .. } => {
+                    nodes += fields.len() + usize::from(*rest);
+                    for (_, name) in fields {
+                        if name != "_" {
+                            visit(name);
+                        }
+                    }
+                }
                 Self::Name(_) | Self::Rest => { /* Wildcards and rest markers bind no value. */ }
             }
             next = pending.pop();
@@ -502,6 +528,8 @@ impl MatchPattern {
 /// A combinational function defined in this source module.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Function {
+    /// Source snapshot and function-body ranges when source mapping is enabled.
+    pub source: Option<(SourceFile, BodySpans)>,
     pub name: String,
     pub public: bool,
     /// Type parameter names in declaration order.
@@ -712,7 +740,7 @@ pub enum Expr {
     },
     /// An all-zero value of the specified type, including aggregate types.
     Zero(Type),
-    /// A DSLX builtin invocation or a derived `to_bits` method call.
+    /// A DSLX builtin invocation or a derived `to_bits` or `from_bits` call.
     TypeBuiltin {
         name: String,
         types: Vec<Type>,
@@ -992,7 +1020,7 @@ impl Expr {
     /// seed.
     pub(crate) fn unannotated_loop_seed(&self) -> Option<&Expr> {
         match self {
-            Self::For(fold) if fold.annotation.is_none() => Some(&fold.seed),
+            Self::For(fold) if fold.takes_type_from_seed() => Some(&fold.seed),
             Self::UnrollFor(fold) if fold.annotation.is_none() => Some(&fold.seed),
             _ => None,
         }
@@ -1031,11 +1059,64 @@ pub struct MapExpr {
 pub struct ForLoop {
     pub element: BindingPattern,
     pub accumulator: BindingPattern,
-    pub annotation: Option<(Type, Type)>,
+    pub syntax: ForSyntax,
     pub iterable: ForIterable,
     pub body: Expr,
     pub seed: Expr,
 }
+
+impl ForLoop {
+    /// Whether carry inference may substitute the seed for the loop result.
+    /// Callback folds can additionally obtain a concrete type from their step.
+    pub(crate) fn takes_type_from_seed(&self) -> bool {
+        matches!(self.syntax, ForSyntax::Counted(None))
+    }
+
+    pub(crate) fn callback(&self) -> Option<&FoldCallback> {
+        match &self.syntax {
+            ForSyntax::Counted(_) => None,
+            ForSyntax::Callback(callback) => Some(callback),
+        }
+    }
+}
+
+/// An explicit `for` declares both binder types together. A fold callback
+/// may annotate each parameter and its result independently.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ForSyntax {
+    Counted(Option<(Type, Type)>),
+    Callback(FoldCallback),
+}
+
+impl ForSyntax {
+    /// The declared element and accumulator types, in loop order.
+    pub(crate) fn parameter_types(&self) -> (Option<&Type>, Option<&Type>) {
+        match self {
+            Self::Counted(None) => (None, None),
+            Self::Counted(Some((element, carry))) => (Some(element), Some(carry)),
+            Self::Callback(callback) => (
+                callback.element_type.as_ref(),
+                callback.accumulator_type.as_ref(),
+            ),
+        }
+    }
+}
+
+/// Direction and optional callback annotations from a `fold` or `rfold` call.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct FoldCallback {
+    pub reverse: bool,
+    pub accumulator_type: Option<Type>,
+    pub element_type: Option<Type>,
+    pub result_type: Option<Type>,
+}
+
+/// Hygienic arguments in the generated loop body for a named fold callback.
+pub(crate) const FOLD_ACCUMULATOR_NAME: &str = "$fold_carry";
+pub(crate) const FOLD_ELEMENT_NAME: &str = "$fold_element";
+
+/// A generated map argument must not shadow names in the decoder's type.
+pub(crate) const MAP_BITS_ELEMENT_NAME: &str = "$map_bits_element";
 
 /// An integer range or array value visited by a loop or map.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -1048,7 +1129,28 @@ pub enum ForIterable {
     Array(Expr),
 }
 
-/// A fold expanded once per element. Its local lets and result expression
+/// Diagnostic ranges for an unrolled body. They do not affect expression
+/// identity when a loop appears in a type dimension or other constexpr.
+#[derive(Clone, Debug, Default, Eq)]
+pub struct UnrollSpans(pub(crate) Option<Box<BodySpans>>);
+
+impl UnrollSpans {
+    pub(crate) fn as_deref(&self) -> Option<&BodySpans> {
+        self.0.as_deref()
+    }
+}
+
+impl PartialEq for UnrollSpans {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Hash for UnrollSpans {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
+}
+
+/// A fold expanded once per element. Its statements and result expression
 /// can use the element and accumulator bindings.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct UnrollFor {
@@ -1057,6 +1159,7 @@ pub struct UnrollFor {
     pub annotation: Option<(Type, Type)>,
     pub iterable: ForIterable,
     pub body: Vec<Stmt>,
+    pub body_spans: UnrollSpans,
     pub result: Expr,
     pub seed: Expr,
 }
@@ -1068,6 +1171,7 @@ pub struct UnrollMap {
     pub element: BindingPattern,
     pub iterable: ForIterable,
     pub body: Vec<Stmt>,
+    pub body_spans: UnrollSpans,
     pub result: Expr,
 }
 
@@ -1099,6 +1203,7 @@ pub enum Stmt {
         reset: Option<Expr>,
     },
     Let {
+        instance_name: Option<String>,
         name: String,
         ty: Option<Type>,
         value: Expr,
@@ -1253,7 +1358,7 @@ pub struct SourceSpan {
 
 /// Ranges of the top-level statements and trailing expression in a source body.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct BodySpans {
+pub struct BodySpans {
     pub(crate) statements: Vec<SourceSpan>,
     pub(crate) output: SourceSpan,
 }
@@ -1265,9 +1370,36 @@ pub struct SourceFile {
     pub path: Option<PathBuf>,
 }
 
+/// Source locations parallel to the parameter, statement and result lists.
+/// Checking expands statements; lowering converts byte spans to XLS positions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BodyOrigins {
+    pub(crate) params: Vec<SourceSpan>,
+    pub(crate) statements: Vec<StatementOrigin>,
+    pub(crate) output: SourceSpan,
+}
+
+/// A statement's initializer, update, or condition. For a guard, each
+/// statement inside its braces has its own location.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StatementOrigin {
+    pub(crate) location: SourceSpan,
+    pub(crate) body: Vec<StatementOrigin>,
+}
+
+impl StatementOrigin {
+    pub(crate) fn leaf(location: SourceSpan) -> Self {
+        Self {
+            location,
+            body: Vec::new(),
+        }
+    }
+}
+
 /// Diagnostic source ranges for the statements in a BX block body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BlockSource {
+    pub(crate) origins: Option<BodyOrigins>,
     pub file: SourceFile,
     pub(crate) statements: Vec<SourceSpan>,
     pub(crate) output: SourceSpan,
@@ -1310,6 +1442,33 @@ pub(crate) struct BlockStages<T> {
     pub output: Option<OutputCycles<T>>,
 }
 
+/// A port or register with optional field projections.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidityPath {
+    pub root: String,
+    pub fields: Vec<String>,
+    pub span: SourceSpan,
+}
+
+impl fmt::Display for ValidityPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.root)?;
+        for field in &self.fields {
+            write!(f, ".{field}")?;
+        }
+        Ok(())
+    }
+}
+
+/// A port contract or an explicit `state` lemma before type checking.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidityRule {
+    pub kind: xlsynth_pir::validity::SignalKind,
+    pub position: SourcePosition,
+    pub data: ValidityPath,
+    pub guard: ValidityPath,
+}
+
 /// A block definition, including its ports, hardware declarations, and output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Block {
@@ -1340,6 +1499,8 @@ pub struct Block {
     pub result: Type,
     /// Declared output timing, if the block opts into checking it.
     pub output_cycles: Option<OutputCycles<StageAnnotation>>,
+    /// Rules from this block's module-level `prove_validity!` declaration.
+    pub validity: Vec<ValidityRule>,
     pub statements: Vec<Stmt>,
     pub output: Expr,
 }

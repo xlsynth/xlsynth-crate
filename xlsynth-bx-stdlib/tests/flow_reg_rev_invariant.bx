@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_reg_rev::Output;
+use flow_reg_rev_block::br_flow_reg_rev;
+
+// An empty queue accepts the current push. A simultaneous pop consumes it
+// immediately. A stalled word remains the head until a pop or a reset.
+// A full queue can pop, and accepts the next push starting one cycle later.
+block matches_queue<W: u32>(clk, push_valid: bool, push_data: bits[W], pop_ready: bool,
+                            first: Output<W>, second: Output<W>) -> bool {
+    reg pending: bool = false;
+    reg word: bits[W];
+    let push = !pending && push_valid;
+    let valid = pending || push;
+    let pop = valid && pop_ready;
+    pending := valid && !pop;
+    word := if push { push_data } else { word };
+
+    let head = if pending { word } else { push_data };
+    // Both copies start with independent unreset payloads and receive
+    // independent push_data when push_valid is low. Ready and valid are
+    // always observable. A valid head is observable even while stalled.
+    first.push_ready == !pending && first.pop_valid == valid && first.pop_data == head &&
+    second.push_ready == first.push_ready && second.pop_valid == first.pop_valid &&
+    (!valid || second.pop_data == head)
+}
+
+#[invariant]
+block default_width(clk, rst, push_valid: bool, push_data: u1, idle_data: u1, pop_ready: bool) -> bool {
+    let first = br_flow_reg_rev(push_valid, push_data, pop_ready);
+    let other_data = if push_valid { push_data } else { idle_data };
+    let second = br_flow_reg_rev(push_valid, other_data, pop_ready);
+    let ok = matches_queue<1>(push_valid, push_data, pop_ready, first, second);
+    ok
+}
+
+#[invariant]
+block byte_width(clk, rst, push_valid: bool, push_data: u8, idle_data: u8, pop_ready: bool) -> bool {
+    let first = br_flow_reg_rev<8>(push_valid, push_data, pop_ready);
+    let other_data = if push_valid { push_data } else { idle_data };
+    let second = br_flow_reg_rev<8>(push_valid, other_data, pop_ready);
+    let ok = matches_queue<8>(push_valid, push_data, pop_ready, first, second);
+    ok
+}

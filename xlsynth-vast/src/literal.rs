@@ -2,8 +2,9 @@
 
 //! Width-aware parsing and formatting of Verilog integer literals.
 
-use num_bigint::{BigInt, BigUint, Sign};
+use num_bigint::BigUint;
 
+use crate::model::LiteralValue;
 use crate::{LiteralFormat, VastError};
 
 /// Bounds both the integer allocation and the longest padded literal output.
@@ -125,6 +126,22 @@ impl Literal {
         }
     }
 
+    /// Whether the declared sign bit denotes a negative value in this format.
+    fn is_negative(&self, format: LiteralFormat) -> bool {
+        matches!(format, LiteralFormat::SignedDecimal) && self.value.bit((self.width - 1) as u64)
+    }
+
+    /// Classifies the emitted value for constant width and index validation.
+    pub(crate) fn literal_value(&self, format: LiteralFormat) -> LiteralValue {
+        if self.is_negative(format) {
+            LiteralValue::Negative
+        } else if let Ok(value) = i64::try_from(&self.value) {
+            LiteralValue::Nonnegative(value)
+        } else {
+            LiteralValue::Unknown
+        }
+    }
+
     /// Emits a literal with the same width and grouping conventions as XLS
     /// VAST.
     pub(crate) fn format(&self, format: LiteralFormat) -> String {
@@ -145,17 +162,16 @@ impl Literal {
                 format!("{}'d{}", self.width, self.value.to_str_radix(10))
             }
             LiteralFormat::SignedDecimal => {
-                let signed = if self.width > 0 && self.value.bit((self.width - 1) as u64) {
-                    BigInt::from_biguint(Sign::Plus, self.value.clone())
-                        - (BigInt::from(1u8) << self.width)
+                if self.width == 1 {
+                    // Slang diagnoses 1'sd0 as overflowing its sign bit.
+                    format!("$signed(1'd{})", self.value)
+                } else if self.is_negative(format) {
+                    // Evaluate the negation at the declared width before the
+                    // enclosing expression can widen it or change its sign.
+                    let magnitude = (BigUint::from(1u8) << self.width) - &self.value;
+                    format!("$signed(-{}'d{magnitude})", self.width)
                 } else {
-                    BigInt::from_biguint(Sign::Plus, self.value.clone())
-                };
-                let digits = signed.to_str_radix(10);
-                if let Some(magnitude) = digits.strip_prefix('-') {
-                    format!("-{}'sd{magnitude}", self.width)
-                } else {
-                    format!("{}'sd{digits}", self.width)
+                    format!("{}'sd{}", self.width, self.value)
                 }
             }
             LiteralFormat::Binary => {
@@ -323,17 +339,26 @@ mod tests {
     fn negative_literals_use_twos_complement() {
         let literal = Literal::parse("bits[8]:-1").expect("valid negative literal");
         assert_eq!(literal.format(LiteralFormat::Hex), "8'hff");
-        assert_eq!(literal.format(LiteralFormat::SignedDecimal), "-8'sd1");
+        assert_eq!(
+            literal.format(LiteralFormat::SignedDecimal),
+            "$signed(-8'd1)"
+        );
     }
 
     #[test]
-    fn signed_decimal_literals_place_negative_sign_before_the_width() {
+    fn signed_decimal_literals_keep_negation_at_the_declared_width() {
         let negative = Literal::parse("bits[8]:0xff").expect("valid negative bit pattern");
         let minimum = Literal::parse("bits[8]:0x80").expect("valid minimum bit pattern");
         let positive = Literal::parse("bits[8]:0x7f").expect("valid positive bit pattern");
 
-        assert_eq!(negative.format(LiteralFormat::SignedDecimal), "-8'sd1");
-        assert_eq!(minimum.format(LiteralFormat::SignedDecimal), "-8'sd128");
+        assert_eq!(
+            negative.format(LiteralFormat::SignedDecimal),
+            "$signed(-8'd1)"
+        );
+        assert_eq!(
+            minimum.format(LiteralFormat::SignedDecimal),
+            "$signed(-8'd128)"
+        );
         assert_eq!(positive.format(LiteralFormat::SignedDecimal), "8'sd127");
     }
 
@@ -344,7 +369,7 @@ mod tests {
         for (format, expected) in [
             (LiteralFormat::Binary, "8'b1010_0101"),
             (LiteralFormat::Hex, "8'ha5"),
-            (LiteralFormat::SignedDecimal, "-8'sd91"),
+            (LiteralFormat::SignedDecimal, "$signed(-8'd91)"),
             (LiteralFormat::UnsignedDecimal, "8'd165"),
             (LiteralFormat::UnsizedBinary, "'b10100101"),
             (LiteralFormat::UnsizedDecimal, "165"),
@@ -463,7 +488,7 @@ mod tests {
         let mut file = VastFile::new(VastFileType::Verilog);
 
         for (value, expected) in [
-            (i32::MIN, "-2147483648"),
+            (i32::MIN, "(-2147483647 - 1)"),
             (-1, "-1"),
             (0, "0"),
             (1, "1"),

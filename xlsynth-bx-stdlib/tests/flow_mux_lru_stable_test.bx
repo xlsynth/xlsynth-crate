@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_lru_stable_block::br_flow_mux_lru_stable;
+
+#[test]
+block singleton_registered_output() {
+    reg valid: bool;
+    reg data: bool;
+    let mux = br_flow_mux_lru_stable(valid, [data], true);
+    tick!(rst: true);
+    valid := true;
+    data := true;
+    assert_eq((mux.push_ready, mux.pop_valid), (true, false));
+    tick!();
+    valid := false;
+    data := false;
+    assert_eq((mux.push_ready, mux.pop_valid, mux.pop_data), (true, true, true));
+    tick!();
+    assert_eq((mux.push_ready, mux.pop_valid), (true, false));
+}
+
+// After the first push, each row gives valid, data, pop_ready, the two
+// expected ready masks (forward, registered ready) and the common live head.
+const CYCLES: (u3, u8[3], bool, u3, u3, u8)[7] = [
+    // Lane one arrives during the stall. Only the skid slot can accept it.
+    (0b110, [0xa1, 0xb0, 0xc0], false, 0b000, 0b010, 0xa0),
+    (0b111, [0xa1, 0xb0, 0xc0], false, 0b000, 0b000, 0xa0),
+    // The forward stage replaces its head. The full skid stage only pops.
+    (0b111, [0xa1, 0xb0, 0xc0], true,  0b010, 0b000, 0xa0),
+    // Lane two has lost exactly two accepted pushes and wins the third.
+    (0b111, [0xa1, 0xb0, 0xc0], true,  0b100, 0b100, 0xb0),
+    (0b111, [0xa1, 0xb0, 0xc1], true,  0b001, 0b001, 0xc0),
+    // Fill both stages again before resetting with requests still pending.
+    (0b111, [0xa2, 0xb0, 0xc1], false, 0b000, 0b010, 0xa1),
+    (0b111, [0xa2, 0xb0, 0xc1], false, 0b000, 0b000, 0xa1),
+];
+
+#[test]
+block stalled_head_and_three_lane_fairness() {
+    reg valid: u3;
+    reg data: u8[3];
+    reg ready: bool;
+    let fwd = br_flow_mux_lru_stable<3, 8>(valid, data, ready);
+    let both = br_flow_mux_lru_stable<3, 8, true>(valid, data, ready);
+    tick!(rst: true);
+    valid := 0b101;
+    data := [0xa0, 0xb0, 0xc0];
+    ready := false;
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    assert_eq((fwd.push_ready, both.push_ready), (0b001, 0b001));
+    tick!();
+    for (requests, words, pop_ready, fwd_ready, both_ready, head) in CYCLES {
+        valid := requests;
+        data := words;
+        ready := pop_ready;
+        assert_eq((fwd.push_ready, both.push_ready), (fwd_ready, both_ready));
+        assert_eq((fwd.pop_valid, fwd.pop_data), (true, head));
+        assert_eq((both.pop_valid, both.pop_data), (true, head));
+        tick!();
+    }
+    tick!(rst: true);
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    assert_eq((fwd.push_ready, both.push_ready), (0b001, 0b001));
+}

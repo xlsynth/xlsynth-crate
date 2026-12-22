@@ -35,7 +35,11 @@ fn spanned_expr_is_constant(expr: &SpannedExpr) -> bool {
         SpannedExprKind::Literal(_)
         | SpannedExprKind::UnsizedNumber(_)
         | SpannedExprKind::UnbasedUnsized(_) => true,
-        SpannedExprKind::Call { .. } => false,
+        SpannedExprKind::Call { name, args } => {
+            matches!(name.as_str(), "$signed" | "$unsigned")
+                && args.len() == 1
+                && spanned_expr_is_constant(&args[0])
+        }
         SpannedExprKind::Concat(parts) => parts.iter().all(spanned_expr_is_constant),
         SpannedExprKind::Replicate { count, expr } => {
             spanned_expr_is_constant(count) && spanned_expr_is_constant(expr)
@@ -539,13 +543,21 @@ impl<'a> Parser<'a> {
                         start: base.span.start,
                         end: rpar.end,
                     };
-                    base = SpannedExpr {
-                        span,
-                        kind: SpannedExprKind::Cast {
+                    let kind = match &base.kind {
+                        SpannedExprKind::Ident(name)
+                            if matches!(name.as_str(), "signed" | "unsigned") =>
+                        {
+                            SpannedExprKind::Call {
+                                name: format!("${name}"),
+                                args: vec![inner],
+                            }
+                        }
+                        _ => SpannedExprKind::Cast {
                             width: Box::new(base),
                             expr: Box::new(inner),
                         },
                     };
+                    base = SpannedExpr { span, kind };
                 }
                 Token::LBracket => {
                     let lbr = self.expect_and_bump(Token::LBracket)?;

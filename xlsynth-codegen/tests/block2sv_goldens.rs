@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Checks block2sv's emitted structure and exact SystemVerilog fixture text.
+
 use pretty_assertions::assert_eq;
 #[allow(dead_code)]
 #[path = "support/block2sv_goldens.rs"]
@@ -7,6 +9,7 @@ mod fixtures;
 use fixtures::*;
 use std::fs;
 use std::path::Path;
+use xlsynth_codegen::Layout;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_test_helpers::{FlistEntry, assert_valid_sv_flist};
 
@@ -36,6 +39,27 @@ fn block2sv_golden_fixtures() {
         failures.len(),
         failures.join("\n\n")
     );
+}
+
+/// Checks annotated module boundaries with Slang's SystemVerilog type checker.
+#[test]
+fn custom_port_types_compile_with_slang() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/block2sv");
+    for relative_path in [
+        "structure/custom_typed_unsigned_compare.golden.ir",
+        "structure/custom_typed_bit_slices.golden.ir",
+        "structure/inline_port_type.golden.ir",
+        "structure/inline_enum_output.golden.ir",
+        "registers/custom_typed_registered_compare.golden.ir",
+        "extern/custom_typed_scalar_argument.golden.ir",
+        "hierarchy/custom_typed_ports.golden.ir",
+    ] {
+        let path = directory.join(relative_path);
+        let source = fs::read_to_string(&path).expect("read annotated port fixture");
+        let fixture = parse_golden_fixture(&path, &source).expect("parse annotated port fixture");
+        let generated = execute_golden_fixture(&fixture).expect("emit annotated port fixture");
+        xlsynth_test_helpers::assert_valid_sv(&format!("{}{generated}", custom_port_types(&path)));
+    }
 }
 
 /// Binds the default module name while emitting only the wrapper definition.
@@ -151,6 +175,20 @@ fn block2sv_rejects_multiple_register_write_nodes() {
             error,
             format!("register `state` in block `{block}` requires exactly one write, found 2\n")
         );
+    }
+}
+
+/// Unrolled induction variables stay constant even through a widening cast.
+#[test]
+fn unrolled_array_updates_need_no_generate_loops() {
+    let mut fixture = GoldenFixture::parse(include_str!(
+        "goldens/block2sv/arrays/counted_for_updates.golden.ir"
+    ))
+    .unwrap();
+    for layout in [Layout::None, Layout::Pipeline] {
+        fixture.options.layout = layout;
+        let generated = execute_golden_fixture(&fixture).unwrap();
+        assert_eq!(generated.matches("for (genvar ").count(), 0, "{generated}");
     }
 }
 

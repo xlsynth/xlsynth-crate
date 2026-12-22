@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use super::library_item;
 use crate::typed::{
-    CaptureUse, CheckedBinding, CheckedBlock, CheckedFunction, CheckedModule, CheckedStmt,
+    CaptureUse, CheckedBinding, CheckedBlock, CheckedFunction, CheckedModule, CheckedStmtKind,
     TypedExpr, TypedExprKind as K, TypedIterable, TypedMatchPattern, is_constexpr_only_name,
 };
 
@@ -141,23 +141,23 @@ impl Dependencies {
         let mut statements = vec![block.statements.as_slice()];
         while let Some(body) = statements.pop() {
             for stmt in body {
-                match stmt {
-                    CheckedStmt::Inst { block, .. } => {
+                match &stmt.kind {
+                    CheckedStmtKind::Inst { block, .. } => {
                         self.named.insert(block.clone());
                     }
-                    CheckedStmt::Let { name, .. } if is_constexpr_only_name(name) => continue,
-                    CheckedStmt::Assert {
+                    CheckedStmtKind::Let { name, .. } if is_constexpr_only_name(name) => continue,
+                    CheckedStmtKind::Assert {
                         predicate: value, ..
                     }
-                    | CheckedStmt::Let { value, .. }
-                    | CheckedStmt::DriveWire { value, .. }
-                    | CheckedStmt::Write { value, .. }
-                    | CheckedStmt::Connect { value, .. } => expressions.push(value),
-                    CheckedStmt::If { condition, body } => {
+                    | CheckedStmtKind::Let { value, .. }
+                    | CheckedStmtKind::DriveWire { value, .. }
+                    | CheckedStmtKind::Write { value, .. }
+                    | CheckedStmtKind::Connect { value, .. } => expressions.push(value),
+                    CheckedStmtKind::If { condition, body } => {
                         expressions.push(condition);
                         statements.push(body);
                     }
-                    CheckedStmt::Reg { .. } | CheckedStmt::Wire { .. } => {
+                    CheckedStmtKind::Reg { .. } | CheckedStmtKind::Wire { .. } => {
                         // Only runtime expressions can introduce dependencies.
                     }
                 }

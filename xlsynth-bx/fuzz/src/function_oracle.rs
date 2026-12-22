@@ -206,7 +206,7 @@ pub(crate) fn check_sources(
 
 /// Spell structural BX types as native DSLX metadata does. Its concrete
 /// tuple type API exposes member signedness through this representation.
-fn dslx_structural_type(ty: &Type) -> Option<String> {
+pub(crate) fn dslx_structural_type(ty: &Type) -> Option<String> {
     Some(match ty {
         Type::Bool => "uN[1]".into(),
         Type::Bits { signed, width } => format!("{}N[{width}]", if *signed { 's' } else { 'u' }),

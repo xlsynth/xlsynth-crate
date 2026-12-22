@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Inline IR function bodies at `invoke` nodes inside a block.
+//! Expand function calls in blocks and standalone functions.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::DerefMut;
 
 use crate::IrValue;
-use crate::ir::{Block, Fn, Node, NodePayload, NodeRef, Package, PackageMember, Type, Unop};
+use crate::ir::{
+    Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
+};
 use crate::ir_rebase_ids::package_max_emitted_node_id;
-use crate::ir_utils::remap_payload_with;
+use crate::ir_utils::{callees_in_node_order, compact_and_toposort_in_place, remap_payload_with};
 use crate::ir_verify::{
     verify_cycles_in_hierarchies_with_inouts, verify_package, verify_package_structure,
 };
+
+// Deep chains can copy an ever-growing call stack into every intermediate
+// invoke. Bound provenance separately from the ordinary node expansion budget.
+pub(crate) const MAX_INLINE_SOURCE_POSITIONS: usize = 1_000_000;
 
 /// Inlines ordinary calls in every block, retaining the package's functions,
 /// block hierarchy, and register boundaries. Checks hierarchy dependencies
@@ -31,15 +38,51 @@ pub fn inline_block_invokes_in_package(package: Package) -> Result<Package, Stri
 /// Inlines calls in the named blocks in order, then verifies the entire
 /// package. Unselected blocks can still contain invokes.
 pub fn inline_block_invokes_in_blocks(
-    mut package: Package,
+    package: Package,
     block_names: &[String],
+) -> Result<Package, String> {
+    let blocks = block_names.iter().map(|name| (name.as_str(), 1));
+    inline_calls_in_blocks(package, blocks, None)
+}
+
+/// Inlines invokes, maps and counted loops, charging each added node for every
+/// copy of its block in the consumer's RTL representation. Zero-copy blocks
+/// are models used for dependency analysis and need only invoke inlining.
+pub fn inline_block_calls_with_unrolling(
+    package: Package,
+    block_copies: &[(String, usize)],
+    max_added_nodes: usize,
+) -> Result<Package, String> {
+    let blocks = block_copies
+        .iter()
+        .map(|(name, copies)| (name.as_str(), *copies));
+    inline_calls_in_blocks(package, blocks, Some(max_added_nodes))
+}
+
+/// Expands each block definition once and verifies the resulting package.
+fn inline_calls_in_blocks<'a>(
+    mut package: Package,
+    blocks: impl Iterator<Item = (&'a str, usize)>,
+    mut unrolling_budget: Option<usize>,
 ) -> Result<Package, String> {
     verify_package_structure(&package).map_err(|error| error.to_string())?;
     let mut inliner = BlockInvokeInliner::from_verified_package(&package);
     let mut replacements = Vec::new();
-    for name in block_names {
-        if let Cow::Owned(block) = inliner.inline_block(name)? {
-            replacements.push((inliner.blocks[name.as_str()].0, block));
+    for (name, copies) in blocks {
+        let block = if let Some(remaining) = &mut unrolling_budget
+            && copies > 0
+        {
+            // Each appended node consumes one fresh ID. Dividing by the copy
+            // count ensures the charge will fit in the remaining budget.
+            let previous_id = inliner.last_id;
+            let block = inliner.inline_block_with_unrolling(name, *remaining / copies)?;
+            *remaining -= (inliner.last_id - previous_id) * copies;
+            block
+        } else {
+            inliner.inline_block(name)?
+        };
+        if let Cow::Owned(block) = block {
+            replacements.push((inliner.blocks[name].0, block));
         }
     }
     if !replacements.is_empty() {
@@ -53,7 +96,7 @@ pub fn inline_block_invokes_in_blocks(
 }
 
 /// Resolves calls against one verified package and allocates fresh IDs across
-/// its expanded blocks.
+/// its expanded functions and blocks.
 pub struct BlockInvokeInliner<'a> {
     /// Foreign functions have no inlineable implementation.
     functions: HashMap<&'a str, Option<&'a Fn>>,
@@ -66,13 +109,6 @@ impl<'a> BlockInvokeInliner<'a> {
     /// recursive calls.
     pub fn new(package: &'a Package) -> Result<Self, String> {
         verify_package(package).map_err(|error| error.to_string())?;
-        Ok(Self::from_verified_package(package))
-    }
-
-    /// Validates structure and callees before a transformation resolves
-    /// ordinary feedback.
-    pub(crate) fn new_structural(package: &'a Package) -> Result<Self, String> {
-        verify_package_structure(package).map_err(|error| error.to_string())?;
         Ok(Self::from_verified_package(package))
     }
 
@@ -103,7 +139,7 @@ impl<'a> BlockInvokeInliner<'a> {
     /// when it has none. Foreign functions require explicit extern instances.
     /// Block instances, maps, and counted loops retain their IR representation.
     pub fn inline_block(&mut self, name: &str) -> Result<Cow<'a, Block>, String> {
-        self.expand_calls(name, false, None, false)
+        self.expand_calls(name, None)
     }
 
     /// Also expands maps and counted loops, including those in nested callees.
@@ -113,45 +149,105 @@ impl<'a> BlockInvokeInliner<'a> {
         name: &str,
         max_added_nodes: usize,
     ) -> Result<Cow<'a, Block>, String> {
-        self.expand_calls(name, true, Some(max_added_nodes), false)
+        self.expand_calls(name, Some(max_added_nodes))
     }
 
-    /// Expands native invokes while retaining foreign invokes as opaque calls.
-    /// Block instantiations and their hierarchy remain unchanged.
-    pub(crate) fn inline_native_calls(
+    /// Expands ordinary invokes in a function. Supplying an unrolling budget
+    /// also expands maps and counted loops, as for blocks.
+    pub(crate) fn inline_function(
         &mut self,
         name: &str,
-        max_added_nodes: usize,
-    ) -> Result<Cow<'a, Block>, String> {
-        self.expand_calls(name, false, Some(max_added_nodes), true)
+        unrolling_budget: Option<usize>,
+    ) -> Result<Cow<'a, Fn>, String> {
+        let function = self
+            .functions
+            .get(name)
+            .ok_or_else(|| format!("function '{name}' not found"))?
+            .ok_or_else(|| format!("cannot expand foreign function '{name}'"))?;
+        let mut last_id = self.last_id;
+        let mut expanded =
+            self.append_calls(function, unrolling_budget, &mut last_id, "function", |f| {
+                f.occupied_node_names()
+            })?;
+        if let Cow::Owned(f) = &mut expanded {
+            compact_and_toposort_in_place(f)?;
+            forward_tuple_projections(&mut f.nodes);
+        }
+        self.last_id = last_id;
+        Ok(expanded)
+    }
+
+    /// Find concrete callees in dependency order, visiting siblings in
+    /// first-use order. A linker can rename a symbol without changing this
+    /// order. Reject foreign implementations even through nested calls.
+    pub fn concrete_callees(&self, name: &str) -> Result<Vec<&'a Fn>, String> {
+        let roots: Vec<_> = callees_in_node_order(self.block(name)?).collect();
+        crate::call_graph::visit_functions(
+            &roots,
+            |target| {
+                self.functions[target]
+                    .ok_or_else(|| format!("block '{name}' invokes foreign function '{target}'"))
+            },
+            |f| callees_in_node_order(f),
+        )
+    }
+
+    fn block(&self, name: &str) -> Result<&'a Block, String> {
+        self.blocks
+            .get(name)
+            .map(|&(_, block)| block)
+            .ok_or_else(|| format!("block '{name}' not found"))
     }
 
     fn expand_calls(
         &mut self,
         name: &str,
-        unroll: bool,
-        limit: Option<usize>,
-        preserve_foreign: bool,
+        unrolling_budget: Option<usize>,
     ) -> Result<Cow<'a, Block>, String> {
-        let &(_, block) = self
-            .blocks
-            .get(name)
-            .ok_or_else(|| format!("block '{name}' not found"))?;
-        let Some(mut index) = block
-            .nodes
-            .iter()
-            .position(|node| self.should_expand(&node.payload, unroll, preserve_foreign))
-        else {
-            return Ok(Cow::Borrowed(block));
-        };
-        let mut expanded = block.clone();
-        let mut names = block.occupied_names();
         let mut last_id = self.last_id;
-        // Appended callees may contain further calls. Each node is visited
-        // once; restore operand-before-user order only after the last
-        // call is expanded.
+        let mut expanded = self.append_calls(
+            self.block(name)?,
+            unrolling_budget,
+            &mut last_id,
+            "block",
+            Block::occupied_names,
+        )?;
+        if let Cow::Owned(block) = &mut expanded {
+            block.compact_and_toposort()?;
+            forward_tuple_projections(&mut block.nodes);
+        }
+        self.last_id = last_id;
+        Ok(expanded)
+    }
+
+    /// Appends callee bodies before the caller restores topological order.
+    /// A budget also enables expansion of maps and counted loops.
+    fn append_calls<G: Clone + DerefMut<Target = NodeGraph>>(
+        &self,
+        original: &'a G,
+        unrolling_budget: Option<usize>,
+        last_id: &mut usize,
+        kind: &str,
+        occupied_names: fn(&G) -> HashSet<String>,
+    ) -> Result<Cow<'a, G>, String> {
+        let name = &original.name;
+        let is_expandable = |node: &Node| {
+            matches!(node.payload, NodePayload::Invoke { .. })
+                || unrolling_budget.is_some()
+                    && matches!(
+                        node.payload,
+                        NodePayload::Map { .. } | NodePayload::CountedFor { .. }
+                    )
+        };
+        let Some(mut index) = original.nodes.iter().position(is_expandable) else {
+            return Ok(Cow::Borrowed(original));
+        };
+        let mut expanded = original.clone();
+        let mut names = occupied_names(original);
+        let mut source_positions = 0;
+        // Appended callees may contain further calls. Visit each node once.
         while index < expanded.nodes.len() {
-            if !self.should_expand(&expanded.nodes[index].payload, unroll, preserve_foreign) {
+            if !is_expandable(&expanded.nodes[index]) {
                 index += 1;
                 continue;
             }
@@ -182,63 +278,67 @@ impl<'a> BlockInvokeInliner<'a> {
             };
             let Some(function) = self.functions[target.as_str()] else {
                 return Err(format!(
-                    "block '{name}' invokes foreign function '{target}'; use an extern instantiation to preserve its implementation"
+                    "{kind} '{name}' invokes foreign function '{target}'; use an extern instantiation to preserve its implementation"
                 ));
             };
             // Newly added invokes and their nested bodies are visited by this
             // same traversal. An invoke copies neither parameters nor nil.
             let addition =
                 iteration_nodes.unwrap_or(function.nodes.len() - function.params.len() - 1);
-            if let Some(limit) = limit
-                && addition > limit.saturating_sub(expanded.nodes.len() - block.nodes.len())
+            if let Some(limit) = unrolling_budget
+                && addition > limit.saturating_sub(expanded.nodes.len() - original.nodes.len())
             {
                 return Err(format!(
-                    "expanding calls in block '{name}' exceeds the budget of {limit} additional IR nodes"
+                    "expanding calls in {kind} '{name}' exceeds the budget of {limit} additional IR nodes"
                 ));
             }
             let replacement = if let NodePayload::Invoke { operands, .. } = &call.payload {
                 let result = copy_callee(
                     function,
                     operands,
-                    call.text_id,
+                    &call,
                     &mut expanded.nodes,
                     &mut names,
-                    &mut last_id,
+                    last_id,
+                    &mut source_positions,
                 )?;
                 NodePayload::Unop(Unop::Identity, result)
             } else {
-                expand_iterations(&call, function, &mut expanded.nodes, &mut last_id)?
+                expand_iterations(&call, function, &mut expanded.nodes, last_id)?
             };
-            // Retain user-assigned names. Explicit operator.<id> spellings
-            // must follow the new operator instead.
             expanded.nodes[index].replace_payload(replacement);
             index += 1;
         }
-        expanded.compact_and_toposort()?;
-        self.last_id = last_id;
         Ok(Cow::Owned(expanded))
-    }
-
-    /// Selects expandable operations, optionally leaving foreign calls
-    /// untouched.
-    fn should_expand(&self, payload: &NodePayload, unroll: bool, preserve_foreign: bool) -> bool {
-        if !is_expandable(payload, unroll) {
-            return false;
-        }
-        if preserve_foreign && let NodePayload::Invoke { to_apply, .. } = payload {
-            return self.functions[to_apply.as_str()].is_some();
-        }
-        true
     }
 }
 
-fn is_expandable(payload: &NodePayload, unroll: bool) -> bool {
-    matches!(payload, NodePayload::Invoke { .. })
-        || unroll
-            && matches!(
-                payload,
-                NodePayload::Map { .. } | NodePayload::CountedFor { .. }
-            )
+/// Connects projections of constructed tuples directly to their selected field.
+fn forward_tuple_projections(nodes: &mut [Node]) {
+    // Inlining wraps each call result in an identity. Remember the source
+    // behind each identity so nested projections resolve in a single pass
+    // over the operand-before-user order.
+    let mut sources: Vec<NodeRef> = Vec::with_capacity(nodes.len());
+    for index in 0..nodes.len() {
+        let source = match nodes[index].payload {
+            NodePayload::Unop(Unop::Identity, arg) => sources[arg.index],
+            NodePayload::TupleIndex {
+                tuple,
+                index: field,
+            } => {
+                let tuple = sources[tuple.index];
+                if let NodePayload::Tuple(fields) = &nodes[tuple.index].payload {
+                    let selected = fields[field];
+                    nodes[index].replace_payload(NodePayload::Unop(Unop::Identity, selected));
+                    sources[selected.index]
+                } else {
+                    NodeRef { index }
+                }
+            }
+            _ => NodeRef { index },
+        };
+        sources.push(source);
+    }
 }
 
 /// Builds the constant induction variable or array index of an unrolled call.
@@ -325,15 +425,65 @@ pub fn expand_iterations(
     }
 }
 
+/// Merge the callee and call-site positions in stable order.
+fn merge_positions(
+    source: Option<&[crate::ir::Pos]>,
+    call: Option<&[crate::ir::Pos]>,
+) -> Vec<crate::ir::Pos> {
+    let mut seen = HashSet::new();
+    source
+        .into_iter()
+        .flatten()
+        .chain(call.into_iter().flatten())
+        .filter(|pos| seen.insert((*pos).clone()))
+        .cloned()
+        .collect()
+}
+
 /// Copies the complete body, including effects whose tokens are outside the
 /// return cone.
-fn copy_callee(
+pub(crate) fn copy_callee(
     function: &Fn,
     operands: &[NodeRef],
-    call_id: usize,
+    call: &Node,
     nodes: &mut Vec<Node>,
     names: &mut HashSet<String>,
     last_id: &mut usize,
+    source_positions: &mut usize,
+) -> Result<NodeRef, String> {
+    let call_id = call.text_id;
+    append_callee_body(function, operands, nodes, last_id, |source, copy| {
+        if let NodePayload::Assert { label, .. } | NodePayload::Cover { label, .. } =
+            &mut copy.payload
+            && !label.is_empty()
+        {
+            *label = call_scoped_name(names, call_id, label);
+        }
+        let positions = merge_positions(source.pos.as_deref(), call.pos.as_deref());
+        *source_positions = source_positions
+            .checked_add(positions.len())
+            .filter(|&count| count <= MAX_INLINE_SOURCE_POSITIONS)
+            .ok_or("inlining calls exceeds the source-position budget")?;
+        copy.name = source
+            .name
+            .as_ref()
+            .map(|name| call_scoped_name(names, call_id, name));
+        copy.pos = (!positions.is_empty()).then_some(positions);
+        Ok(())
+    })
+}
+
+/// Append a verified callee in dependency order and return the reference to
+/// its result, which may be an actual argument. The caller supplies matching
+/// operands and a fresh ID range. Copies start anonymous, so a consumer that
+/// emits IR can qualify names, labels and positions in the callback while an
+/// evaluator can avoid accumulating a call stack on every copied node.
+pub fn append_callee_body(
+    function: &Fn,
+    operands: &[NodeRef],
+    nodes: &mut Vec<Node>,
+    last_id: &mut usize,
+    mut annotate: impl FnMut(&Node, &mut Node) -> Result<(), String>,
 ) -> Result<NodeRef, String> {
     // Bind parameters first, including when the callee returns one directly.
     let mut mapping = vec![NodeRef { index: 0 }; function.nodes.len()];
@@ -351,22 +501,15 @@ fn copy_callee(
         *last_id = last_id
             .checked_add(1)
             .ok_or("node IDs overflow while inlining invoke")?;
-        let mut payload = remap_payload_with(&source.payload, |(_, arg)| mapping[arg.index]);
-        if let NodePayload::Assert { label, .. } | NodePayload::Cover { label, .. } = &mut payload
-            && !label.is_empty()
-        {
-            *label = call_scoped_name(names, call_id, label);
-        }
-        nodes.push(Node {
+        let mut copy = Node {
             text_id: *last_id,
-            name: source
-                .name
-                .as_ref()
-                .map(|name| call_scoped_name(names, call_id, name)),
+            name: None,
             ty: source.ty.clone(),
-            payload,
-            pos: source.pos.clone(),
-        });
+            payload: remap_payload_with(&source.payload, |(_, arg)| mapping[arg.index]),
+            pos: None,
+        };
+        annotate(source, &mut copy)?;
+        nodes.push(copy);
     }
     Ok(mapping[function
         .ret_node_ref
@@ -394,6 +537,55 @@ mod tests {
     use crate::block_transition::lower_block_transition;
     use crate::ir_eval::{FnEvalResult, eval_fn_in_package};
     use crate::ir_parser::Parser;
+
+    #[test]
+    fn nested_tuple_projections_forward_inlined_fields_and_preserve_metadata() {
+        let source = r#"package projections
+file_number 0 "projections.x"
+
+fn wrap(x: bits[8] id=1, y: bits[8] id=2) -> ((bits[8], bits[8]), bits[8]) {
+  pair: (bits[8], bits[8]) = tuple(x, y, id=3)
+  ret result: ((bits[8], bits[8]), bits[8]) = tuple(pair, x, id=4)
+}
+
+top block sample(data: (bits[8], bits[8]), output: bits[8]) {
+  data: (bits[8], bits[8]) = input_port(name=data, id=5)
+  left: bits[8] = tuple_index(data, index=0, id=6)
+  right: bits[8] = tuple_index(data, index=1, id=7)
+  call: ((bits[8], bits[8]), bits[8]) = invoke(left, right, to_apply=wrap, id=8)
+  nested: (bits[8], bits[8]) = tuple_index(call, index=0, id=9)
+  selected: bits[8] = tuple_index(nested, index=1, id=10, pos=[(0,8,12)])
+  output: () = output_port(selected, name=output, id=11)
+}
+"#;
+        let mut package = Parser::new(source).parse_and_verify_package().unwrap();
+        let block = package.get_block_mut("sample").unwrap();
+        let nested = block.nodes.iter_mut().find(|n| n.text_id == 9).unwrap();
+        nested.name = Some("tuple_index.9".to_string());
+        let selected = block.nodes.iter().find(|n| n.text_id == 10).unwrap();
+        let position = selected.pos.clone();
+
+        let package = inline_block_invokes_in_package(package).unwrap();
+        let block = package.get_top_block().unwrap();
+        let nested = block.nodes.iter().find(|n| n.text_id == 9).unwrap();
+        assert!(matches!(
+            nested.payload,
+            NodePayload::Unop(Unop::Identity, _)
+        ));
+        assert_eq!(nested.name, None);
+        let selected = block.nodes.iter().find(|n| n.text_id == 10).unwrap();
+        assert_eq!(selected.name.as_deref(), Some("selected"));
+        assert_eq!(selected.pos, position);
+        let NodePayload::Unop(Unop::Identity, field) = selected.payload else {
+            panic!("expected the nested projection to forward its field");
+        };
+        let field = block.get_node(field);
+        assert_eq!(field.text_id, 7);
+        assert!(matches!(
+            field.payload,
+            NodePayload::TupleIndex { index: 1, .. }
+        ));
+    }
 
     #[test]
     fn unrolling_keeps_zero_trip_carry_and_strided_wide_induction() -> Result<(), String> {
@@ -476,6 +668,13 @@ block untouched() {
             inliner.inline_block("untouched").unwrap(),
             Cow::Borrowed(_)
         ));
+        // Each copy of first adds one node, and each copy of second adds two.
+        let copies = [("first".to_owned(), 2), ("second".to_owned(), 3)];
+        assert_eq!(
+            inline_block_calls_with_unrolling(package.clone(), &copies, 7).unwrap_err(),
+            "expanding calls in block 'second' exceeds the budget of 1 additional IR nodes",
+        );
+        inline_block_calls_with_unrolling(package.clone(), &copies, 8).unwrap();
         let expanded = inline_block_invokes_in_package(package).unwrap();
         let first = expanded.get_block("first").unwrap();
         let labels: Vec<_> = first

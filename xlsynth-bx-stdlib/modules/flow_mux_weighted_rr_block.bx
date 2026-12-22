@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_weighted_rr::weight_width;
+use arb_weighted_rr_block::br_arb_weighted_rr;
+use flow_mux_weighted_rr::{Output, flow_mux_outputs};
+
+// Only the arbiter stores state. The selected payload and handshake outputs
+// respond to the current inputs without an intervening register.
+pub block br_flow_mux_weighted_rr<N: u32 = {1}, W: u32 = {1}, MAX_WEIGHT: u32 = {1},
+                                  MAX_ACCUMULATED_WEIGHT: u32 = {MAX_WEIGHT}, USE_PAIRWISE_ARB: bool = {false}>
+    (clk, cfg_weight: bits[weight_width(MAX_WEIGHT)][N], push_valid: bits[N],
+     push_data: bits[W][N], pop_ready: bool) -> Output<N, W> {
+    let arbiter = br_arb_weighted_rr<N, MAX_WEIGHT, MAX_ACCUMULATED_WEIGHT, USE_PAIRWISE_ARB>(
+        pop_ready, push_valid, cfg_weight);
+    flow_mux_outputs<N, W>(arbiter.grant, push_valid, push_data, pop_ready)
+}

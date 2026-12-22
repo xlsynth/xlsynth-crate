@@ -4,7 +4,8 @@
 //! types and defaults, then typecheck each concrete function specialization.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use xlsynth_pir::{IrValue, ir_value_utils::ir_bits_to_usize};
@@ -19,9 +20,10 @@ use super::struct_parametrics::{
     BoundStructArgument, StructApplication, StructLiteralError, struct_field_map,
 };
 use super::{
-    BodyChecker, BodyKind, CallbackFormal, CallbackTarget, Declarations, FunctionInterface, K,
-    MAX_ELABORATION_DEPTH, StructTable, TypeResolver, TypeShape, bits, child_type_budget,
-    compatible, declare, literal_copy_work, minimum_type, resolve_type, source_type_nodes,
+    BodyChecker, BodyKind, CallbackFormal, CallbackTarget, Declarations, FunctionInterface,
+    IterationWitnessContext, K, MAX_ELABORATION_DEPTH, StructTable, TypeResolver, TypeShape,
+    WitnessWidths, bits, child_type_budget, compatible, declare, literal_copy_work, minimum_type,
+    resolve_type, source_type_nodes,
 };
 use crate::ast::{
     CallParametricRef, CallbackParam, Expr, Function, FunctionParametricRef, Param,
@@ -29,6 +31,7 @@ use crate::ast::{
     StructParametricRef, Type,
 };
 use crate::dslx_import::ImportResolver;
+use crate::infer_literal::{CommonTypeHint, minimum_operand_type};
 use crate::typed::{BoundParametricValue, TypedExpr};
 
 pub(super) fn dimension_type() -> Type {
@@ -134,6 +137,16 @@ struct FunctionDefaultValues<'a, 'e> {
     actuals: &'a [Option<&'e Expr>],
 }
 
+/// Bindings and remaining explicit arguments as a function call evaluates
+/// each parametric declaration in order.
+struct FunctionFormalBindings<'e> {
+    scope: ExplicitScope,
+    environment: usize,
+    value_actuals: Vec<Option<&'e Expr>>,
+    explicit_left: usize,
+    value_index: usize,
+}
+
 /// Names an annotation or default captures from its parametric declaration.
 #[derive(Default)]
 pub(super) struct FunctionDefaultReferences<'m> {
@@ -170,6 +183,7 @@ impl<'m> FunctionDefaultReferences<'m> {
         values: &[Option<BoundParametricValue>],
     ) -> ExplicitScope {
         let mut visible = Bindings::new(&[]);
+        visible.missing_type = types.missing_type.clone();
         for name in &self.types {
             visible.introduce_from(name, types);
         }
@@ -1076,14 +1090,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .transpose()
     }
 
-    pub(super) fn resolve_dimensions(
-        &mut self,
-        ty: &Type,
-        remaining: usize,
-    ) -> Result<Type, String> {
-        self.resolve_annotation(ty, remaining, &mut None)
-    }
-
     /// Substitute each written type parameter once, at its source reference.
     /// Already concrete names inside an alias or another argument retain their
     /// original identity even if a formal has the same spelling.
@@ -1168,11 +1174,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
                 let args =
                     self.struct_prefix_at(name, StructLiteralArgs::Mixed(args), remaining, None)?;
-                self.struct_applied_type(name, &args, remaining)
+                self.struct_applied_type(name, &args, remaining, Some(ty))
             }
             Type::ParametricStruct { name, args } => {
                 let args = self.struct_prefix(name, StructLiteralArgs::Expressions(args))?;
-                self.struct_applied_type(name, &args, remaining)
+                self.struct_applied_type(name, &args, remaining, Some(ty))
             }
             Type::ParametricBits { signed, width } => {
                 let signed = match self.struct_dimension(signed)? {
@@ -1239,9 +1245,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     && let Some(bindings) = self.type_bindings()
                     && let Some(shape) = bindings.shape(name)
                 {
-                    let bound = bindings
-                        .get(name)
-                        .ok_or_else(|| format!("cannot infer type parameter '{name}'"))?;
+                    let bound = bindings.get(name).ok_or_else(|| {
+                        if let Some(missing) = &bindings.missing_type {
+                            missing.set(Some(name.clone()));
+                        }
+                        format!("cannot infer type parameter '{name}'")
+                    })?;
                     copies.nodes = copies.nodes.saturating_add(shape.source_nodes);
                     copies.name_bytes = copies.name_bytes.saturating_add(shape.name_bytes);
                     TypeShape::check_source_budget(copies.nodes, copies.name_bytes)?;
@@ -1528,12 +1537,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         tuple_member: bool,
     ) -> Result<Option<TypedExpr>, String> {
         if !inferred.needs_witness(formal)
-            || self.prepared_map_count(expr).is_some() && !self.has_concrete_element_type(expr)?
+            || self.iteration_type_witness(expr, IterationWitnessContext::ParametricArgument)?
+                == Some(false)
         {
             return Ok(None);
         }
         let value = if self.contains_type_struct_constructor(expr) {
-            let Some(value) = self.constructor_dimension_witness(expr)? else {
+            let Some(value) = self.constructor_type_witness(expr)? else {
                 return Ok(None);
             };
             value
@@ -1573,6 +1583,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 expr,
                 members,
                 charged_fill: 0,
+                checked_type: None,
             });
         }
         let witness = self.dimension_witness(formal, expr, inferred, tuple_member)?;
@@ -1619,6 +1630,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         expr,
                         selector: Some(selector),
                         results: inputs.by_ref().take(count).collect(),
+                        checked_type: None,
                     }
                 })
                 .collect());
@@ -1652,6 +1664,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     expr,
                     members,
                     charged_fill: 0,
+                    checked_type: None,
                 })
                 .collect());
         }
@@ -1693,6 +1706,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             expr,
                             members: inputs.by_ref().take(row.len()).collect(),
                             charged_fill: 0,
+                            checked_type: None,
                         }
                     }
                 })
@@ -1700,8 +1714,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         let mut needs_sibling = true;
         for expr in exprs {
-            let contextual = if self.prepared_map_count(expr).is_some() {
-                !self.has_concrete_element_type(expr)?
+            let contextual = if let Some(witness) =
+                self.iteration_type_witness(expr, IterationWitnessContext::ParametricArgument)?
+            {
+                !witness
             } else {
                 crate::infer_literal::requires_sibling_type(
                     expr,
@@ -1840,8 +1856,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         Ok(checked)
     }
 
-    /// A contextual constructor can supply a defaulted value once other data
-    /// or callbacks have determined the types used to evaluate that default.
+    /// Recover remaining dimensions from constructor defaults, then from a
+    /// fold's normally elaborated iterable and seed.
     pub(super) fn infer_contextual_defaults<'p>(
         &mut self,
         inputs: &mut [Input<'_>],
@@ -1859,28 +1875,62 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .get(owner)
             .map(|f| &f.params)
             .or_else(|| self.decls.templates.get(owner).map(|t| &t.block.params));
+        let mut fold_groups = Vec::new();
         for (index, (input, param)) in inputs.iter_mut().zip(params).enumerate() {
+            let mut folds = Vec::new();
             let scope = ConstructorScope {
                 owner,
                 params: owner_params.map_or(&[][..], |params| &params[..=index]),
             };
             input.visit_leaves(&param.ty, &mut |pattern, leaf| {
-                if let Input::Contextual {
-                    expr,
-                    prepared: None,
-                } = leaf
+                if let Input::Contextual { expr, prepared } = leaf
+                    && prepared.is_none()
                 {
-                    self.infer_constructor_default(
-                        pattern,
-                        expr,
-                        scope,
-                        types,
-                        inferred,
-                        MAX_ELABORATION_DEPTH,
-                    )?;
+                    if super::has_callback_fold_result(expr) && inferred.needs_witness(pattern) {
+                        folds.push((pattern, *expr, prepared));
+                    } else {
+                        self.infer_constructor_default(
+                            pattern,
+                            expr,
+                            scope,
+                            types,
+                            inferred,
+                            MAX_ELABORATION_DEPTH,
+                        )?;
+                    }
                 }
                 Ok(())
             })?;
+            inferred.finish_argument();
+            if !folds.is_empty() {
+                fold_groups.push(folds);
+            }
+        }
+        // Folds with the same formal type can supply complementary evidence.
+        // Visit formal groups in argument order, using the map only for lookup.
+        let mut peers = HashMap::<&Type, Vec<&Expr>>::new();
+        for &(pattern, expr, _) in fold_groups.iter().flatten() {
+            peers.entry(pattern).or_default().push(expr);
+        }
+        for folds in &fold_groups {
+            for &(pattern, _, _) in folds {
+                if inferred.needs_witness(pattern)
+                    && let Some(exprs) = peers.remove(pattern)
+                    && let Some(ty) = self.default_fold_result_type(&exprs)?
+                {
+                    inferred.infer(pattern, &ty, self.structs, self.resolver)?;
+                }
+            }
+            inferred.finish_argument();
+        }
+        for folds in fold_groups {
+            for (pattern, expr, prepared) in folds {
+                if inferred.needs_witness(pattern) {
+                    let value = self.expr(expr, None)?;
+                    inferred.infer(pattern, &value.ty, self.structs, self.resolver)?;
+                    *prepared = Some(value);
+                }
+            }
             inferred.finish_argument();
         }
         Ok(())
@@ -2187,6 +2237,27 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         let mut inputs = self.infer_function_inputs(f, args, &mut types, &mut inferred)?;
         self.infer_input_groups(&mut inputs, &f.params, &mut types, &format!("'{}'", f.name))?;
+        // A concrete callback result can contextualize data literals. Defer
+        // those minima until an earlier annotation actually needs one.
+        let callback_types =
+            types.referenced_parameters(f.callback_params.iter().map(|c| &c.result));
+        let missing: Vec<_> = f
+            .type_params
+            .iter()
+            .filter(|name| {
+                types.get(name).is_none()
+                    && !types.pending_defaults.contains(*name)
+                    && callback_types.binary_search(name).is_err()
+            })
+            .cloned()
+            .collect();
+        self.infer_literal_argument_bindings(f, &missing, &mut inputs, &mut types)?;
+        if callback_types
+            .iter()
+            .any(|name| types.get(name).is_none() && !types.pending_defaults.contains(name))
+        {
+            types.missing_type = Some(Rc::new(Cell::new(None)));
+        }
         let (types, targets) =
             self.bind_function_formals(f, types, actuals, positions, &mut inputs, &mut inferred)?;
         self.infer_contextual_defaults(&mut inputs, &f.params, &f.name, &types, &mut inferred)?;
@@ -2201,6 +2272,127 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 args: checked,
             },
         ))
+    }
+
+    /// A stored value or an aggregate literal has an independent type when
+    /// no explicit argument, default, result, or typed sibling supplies one.
+    fn infer_literal_argument_bindings(
+        &mut self,
+        f: &'m Function,
+        missing: &[String],
+        inputs: &mut [Input],
+        types: &mut Bindings,
+    ) -> Result<(), String> {
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut witnesses = Bindings::new(missing);
+        for (param, input) in f.params.iter().zip(inputs) {
+            self.infer_literal_columns(
+                &param.ty,
+                input,
+                &mut witnesses,
+                Bindings::references_type_parameter,
+            )?;
+        }
+        for name in missing {
+            if witnesses.get(name).is_some() {
+                types.introduce_from(name, &witnesses);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rows and arms visit the same formal node for a corresponding field.
+    /// Separate tuple positions can have independent minima.
+    pub(super) fn infer_literal_columns(
+        &mut self,
+        formal: &Type,
+        input: &mut Input,
+        witnesses: &mut Bindings,
+        needs_witness: impl Fn(&Bindings, &Type) -> bool,
+    ) -> Result<(), String> {
+        let mut positions = BTreeMap::new();
+        let mut columns = Vec::new();
+        input.visit_leaves(formal, &mut |ty, leaf| {
+            if needs_witness(witnesses, ty) {
+                let index = positions.entry(std::ptr::from_ref(ty)).or_insert_with(|| {
+                    columns.push((ty, Vec::new()));
+                    columns.len() - 1
+                });
+                columns[*index].1.push(leaf);
+            }
+            Ok(())
+        })?;
+        for (ty, leaves) in columns {
+            let aggregate_member = !std::ptr::eq(ty, formal);
+            self.infer_literal_argument_type(ty, leaves, witnesses, aggregate_member)?;
+        }
+        Ok(())
+    }
+
+    /// Infer one formal position from its stored type or its common literal
+    /// width across array rows and conditional arms.
+    fn infer_literal_argument_type(
+        &mut self,
+        formal: &Type,
+        inputs: Vec<&mut Input>,
+        witnesses: &mut Bindings,
+        aggregate_member: bool,
+    ) -> Result<(), String> {
+        let mut operands = Vec::with_capacity(inputs.len());
+        let mut prepared_witness = false;
+        for input in inputs {
+            match input {
+                Input::Checked { value, .. }
+                | Input::Contextual {
+                    prepared: Some(value),
+                    ..
+                } => {
+                    witnesses.infer_source_type(formal, &value.ty, self.structs, false)?;
+                    prepared_witness = true;
+                }
+                Input::Contextual { expr, prepared } => operands.push((*expr, prepared)),
+                _ => unreachable!("aggregate and conditional inputs are visited by field"),
+            }
+        }
+        if prepared_witness {
+            return Ok(());
+        }
+        if let [(expr, _)] = operands.as_slice()
+            && let Some((_, ty)) = self.reference_type(expr)
+        {
+            return witnesses.infer_source_type(formal, ty, self.structs, false);
+        }
+        let exprs: Vec<_> = operands.iter().map(|(expr, _)| *expr).collect();
+        for expr in &exprs {
+            // Once exact argument and callback evidence is exhausted, check
+            // a fold normally so its iterable and aggregate seed can supply
+            // their ordinary literal widths.
+            if super::has_aggregate_literal(expr)
+                || super::has_callback_fold_result(expr)
+                || self.concrete_element_type(expr, WitnessWidths::None)?
+                || aggregate_member && minimum_operand_type(expr, self.common_widths())?.is_some()
+            {
+                // Bare scalars need context. Within a constructor, sibling
+                // evidence can bind the field without elaborating its values.
+                if aggregate_member
+                    && let CommonTypeHint::Inferred(ty) = self.common_hint(&exprs)?
+                {
+                    return witnesses.infer_source_type(formal, &ty, self.structs, false);
+                }
+                if let Some(values) =
+                    self.infer_constructors(&exprs, /* infer_literal_widths= */ true)?
+                {
+                    witnesses.infer_source_type(formal, &values[0].ty, self.structs, false)?;
+                    for ((_, prepared), value) in operands.into_iter().zip(values) {
+                        *prepared = Some(value);
+                    }
+                }
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Evaluate a forward value after its lexical prerequisites have been
@@ -2347,7 +2539,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         inferred: &mut InferredBindings<'_>,
     ) -> Result<(Bindings, Vec<CallbackTarget<'m>>), String> {
         let defaults = self.decls.function_type_defaults.get(f.name.as_str());
-        let mut explicit_left = inferred.explicit_count;
+        let explicit_left = inferred.explicit_count;
         if explicit_left == 0 && defaults.is_none() {
             return Ok((types, Vec::new()));
         }
@@ -2360,7 +2552,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         } else {
             Vec::new()
         };
-        let mut environment = self
+        let environment = self
             .function_registry
             .as_deref_mut()
             .expect("module function registry")
@@ -2368,177 +2560,248 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 ExplicitEnvironment::DataTypes(&f.name, types.partial_arguments()),
                 self.structs,
             )?;
-        let mut scope = ExplicitScope {
-            types: Some(types),
-            ..Default::default()
+        let missing_type = types.missing_type.clone();
+        let mut state = FunctionFormalBindings {
+            scope: ExplicitScope {
+                types: Some(types),
+                ..Default::default()
+            },
+            environment,
+            value_actuals,
+            explicit_left,
+            value_index: 0,
         };
         let mut targets = Vec::with_capacity(f.callback_params.len());
-        let mut value_index = 0;
         for (formal, position) in f.all_parametric_bindings().zip(positions) {
             let actual = position.map(|i| &actuals[i]);
-            match formal {
-                CallParametricRef::Type(name, decl) => {
-                    if let Some(defaults) = defaults
-                        && decl.default.is_some()
-                    {
-                        let types = scope.types.as_mut().expect("function type scope");
-                        // An earlier annotation may already have resolved an
-                        // omitted default. Explicit overrides still check it.
-                        if actual.is_some() || types.pending_defaults.contains(name) {
-                            self.bind_function_type_default(
-                                f,
-                                name,
-                                defaults,
-                                types,
-                                &mut FunctionDefaultValues {
-                                    bindings: &mut inferred.values,
-                                    actuals: &value_actuals,
-                                },
-                                (explicit_left > 0).then_some(&mut environment),
-                            )?;
-                        }
-                    }
+            state.explicit_left -=
+                usize::from(position.is_some() && !matches!(formal, CallParametricRef::Type(..)));
+            loop {
+                if let Some(missing) = &missing_type {
+                    missing.take();
                 }
-                CallParametricRef::Value(value) => {
-                    let index = value_index;
-                    value_index += 1;
-                    if actual.is_none()
-                        && !defaults
-                            .is_some_and(|d| d.required_values.contains(value.name.as_str()))
-                    {
-                        continue;
+                let error = match self
+                    .bind_function_formal(f, formal, actual, inputs, inferred, &mut state)
+                {
+                    Ok(target) => {
+                        targets.extend(target);
+                        break;
                     }
-                    if actual.is_none()
-                        && value.default.is_none()
-                        && inferred.values[index].is_none()
-                    {
-                        self.infer_contextual_defaults(
-                            inputs,
-                            &f.params,
-                            &f.name,
-                            scope.types.as_ref().expect("function type scope"),
-                            inferred,
-                        )?;
-                    }
-                    if let Some(defaults) = defaults {
-                        let refs = defaults.value_references(index, actual.is_some());
-                        self.bind_referenced_type_defaults(
+                    Err(error) => error,
+                };
+                let Some(name) = missing_type.as_ref().and_then(|missing| missing.take()) else {
+                    return Err(error);
+                };
+                let types = state.scope.types.as_mut().expect("function type scope");
+                // Inference probes can catch an unresolved annotation. Only
+                // retry when this declaration actually failed on that lookup.
+                if !error.ends_with(&format!("cannot infer type parameter '{name}'"))
+                    || types.get(&name).is_some()
+                    || types.pending_defaults.contains(&name)
+                {
+                    return Err(error);
+                }
+                self.infer_literal_argument_bindings(
+                    f,
+                    std::slice::from_ref(&name),
+                    inputs,
+                    types,
+                )?;
+                let Some(binding) = types.argument(&name) else {
+                    return Err(error);
+                };
+                let name = f
+                    .type_params
+                    .iter()
+                    .find(|formal| *formal == &name)
+                    .expect("declared type parameter");
+                state.environment = self
+                    .function_registry
+                    .as_deref_mut()
+                    .expect("module function registry")
+                    .explicit_environment(
+                        ExplicitEnvironment::Type(state.environment, name, Rc::clone(binding)),
+                        self.structs,
+                    )?;
+            }
+            state.value_index += usize::from(matches!(formal, CallParametricRef::Value(_)));
+        }
+        let mut types = state.scope.types.expect("generic function bindings");
+        types.missing_type = None;
+        Ok((types, targets))
+    }
+
+    /// Evaluate one formal in declaration scope. On a missing type, completed
+    /// forward bindings remain available while the caller supplies its witness.
+    fn bind_function_formal(
+        &mut self,
+        f: &'m Function,
+        formal: CallParametricRef<'m>,
+        actual: Option<&Expr>,
+        inputs: &mut [Input<'_>],
+        inferred: &mut InferredBindings<'_>,
+        state: &mut FunctionFormalBindings<'_>,
+    ) -> Result<Option<CallbackTarget<'m>>, String> {
+        let defaults = self.decls.function_type_defaults.get(f.name.as_str());
+        match formal {
+            CallParametricRef::Type(name, decl) => {
+                if let Some(defaults) = defaults
+                    && decl.default.is_some()
+                {
+                    let types = state.scope.types.as_mut().expect("function type scope");
+                    // An earlier annotation may already have
+                    // resolved an omitted default. Explicit
+                    // overrides still check it.
+                    if actual.is_some() || types.pending_defaults.contains(name) {
+                        self.bind_function_type_default(
                             f,
+                            name,
                             defaults,
-                            refs.types.iter().copied(),
-                            scope.types.as_mut().expect("function type scope"),
+                            types,
                             &mut FunctionDefaultValues {
                                 bindings: &mut inferred.values,
-                                actuals: &value_actuals,
+                                actuals: &state.value_actuals,
                             },
-                            &mut environment,
+                            (state.explicit_left > 0).then_some(&mut state.environment),
                         )?;
                     }
-                    let ty = scope.evaluate(self, &f.name, |d| {
-                        if actual.is_some()
-                            && let Some(ty) = d
-                                .function_registry
-                                .as_deref()
-                                .expect("module function registry")
-                                .explicit_value_type(environment)
-                        {
-                            return d.retain_value_binding_type(Cow::Borrowed(ty));
-                        }
-                        let ty = d.value_binding_type(value)?;
-                        if actual.is_some() {
-                            d.function_registry
-                                .as_deref_mut()
-                                .expect("module function registry")
-                                .record_explicit_value_type(environment, &ty);
-                        }
-                        Ok(ty)
-                    })?;
-                    let bound = if let Some(actual) = actual {
-                        explicit_left -= 1;
-                        if let Some(early) = inferred.values[index].take() {
-                            // A forward type annotation already evaluated this
-                            // actual.
-                            early
-                        } else {
-                            let operand = self
-                                .parametric_value(actual, &ty)
-                                .map_err(|e| format!("parametric '{}': {e}", value.name))?;
-                            BoundParametricValue { ty, value: operand }
-                        }
-                    } else {
-                        scope.evaluate(self, &f.name, |d| {
-                            d.value_or_default(&f.name, value, ty, inferred.values[index].as_ref())
-                        })?
-                    };
-                    if explicit_left > 0 {
-                        environment = self
+                }
+            }
+            CallParametricRef::Value(value) => {
+                let index = state.value_index;
+                if actual.is_none()
+                    && !defaults.is_some_and(|d| d.required_values.contains(value.name.as_str()))
+                {
+                    return Ok(None);
+                }
+                if actual.is_none() && value.default.is_none() && inferred.values[index].is_none() {
+                    self.infer_contextual_defaults(
+                        inputs,
+                        &f.params,
+                        &f.name,
+                        state.scope.types.as_ref().expect("function type scope"),
+                        inferred,
+                    )?;
+                }
+                if let Some(defaults) = defaults {
+                    let refs = defaults.value_references(index, actual.is_some());
+                    self.bind_referenced_type_defaults(
+                        f,
+                        defaults,
+                        refs.types.iter().copied(),
+                        state.scope.types.as_mut().expect("function type scope"),
+                        &mut FunctionDefaultValues {
+                            bindings: &mut inferred.values,
+                            actuals: &state.value_actuals,
+                        },
+                        &mut state.environment,
+                    )?;
+                }
+                let ty = state.scope.evaluate(self, &f.name, |d| {
+                    if actual.is_some()
+                        && let Some(ty) = d
                             .function_registry
+                            .as_deref()
+                            .expect("module function registry")
+                            .explicit_value_type(state.environment)
+                    {
+                        return d.retain_value_binding_type(Cow::Borrowed(ty));
+                    }
+                    let ty = d.value_binding_type(value)?;
+                    if actual.is_some() {
+                        d.function_registry
                             .as_deref_mut()
                             .expect("module function registry")
-                            .explicit_environment(
-                                ExplicitEnvironment::Value(environment, bound.clone()),
-                                self.structs,
-                            )?;
+                            .record_explicit_value_type(state.environment, &ty);
                     }
-                    if explicit_left > 0 || defaults.is_some() {
-                        scope.bind_value(self, &value.name, &bound);
+                    Ok(ty)
+                })?;
+                let bound = if let Some(actual) = actual {
+                    if let Some(early) = inferred.values[index].take() {
+                        // A forward type annotation already
+                        // evaluated this actual.
+                        early
+                    } else {
+                        let operand = self
+                            .parametric_value(actual, &ty)
+                            .map_err(|e| format!("parametric '{}': {e}", value.name))?;
+                        BoundParametricValue { ty, value: operand }
                     }
-                    inferred.values[index] = Some(bound);
-                }
-                CallParametricRef::Callback(callback) => {
-                    let actual = actual
-                        .ok_or_else(|| format!("missing callable argument '{}'", callback.name))?;
-                    explicit_left -= 1;
-                    if let Some(defaults) = defaults {
-                        // Direct type variables in the return pattern acquire
-                        // their witnesses from the callback. Only its input
-                        // types and result dimensions require a prior binding.
-                        let mut references: Vec<_> =
-                            callback.params.iter().map(SourceNode::Annotation).collect();
-                        super::type_dependencies(
-                            &callback.result,
-                            |_, _| {},
-                            |e| references.push(SourceNode::Expression(e)),
-                        );
-                        self.bind_referenced_type_defaults(
-                            f,
-                            defaults,
-                            references
-                                .into_iter()
-                                .flat_map(SourceNode::free_lookup_names),
-                            scope.types.as_mut().expect("function type scope"),
-                            &mut FunctionDefaultValues {
-                                bindings: &mut inferred.values,
-                                actuals: &value_actuals,
-                            },
-                            &mut environment,
-                        )?;
-                    }
-                    let name = callback_argument_name(actual)?;
-                    let source = self.callback_source(name, |head| self.has_local_name(head))?;
-                    environment = self
+                } else {
+                    state.scope.evaluate(self, &f.name, |d| {
+                        d.value_or_default(&f.name, value, ty, inferred.values[index].as_ref())
+                    })?
+                };
+                if state.explicit_left > 0 {
+                    state.environment = self
                         .function_registry
                         .as_deref_mut()
                         .expect("module function registry")
                         .explicit_environment(
-                            ExplicitEnvironment::Callback(environment, source.clone()),
+                            ExplicitEnvironment::Value(state.environment, bound.clone()),
                             self.structs,
                         )?;
-                    let target = scope
-                        .evaluate(self, &f.name, |d| {
-                            d.infer_callback_result(callback, &source, environment)
-                        })
-                        .map_err(|e| {
-                            format!(
-                                "callable parameter '{}' of '{}': {e}",
-                                callback.name, f.name
-                            )
-                        })?;
-                    targets.push(target);
                 }
+                if state.explicit_left > 0 || defaults.is_some() {
+                    state.scope.bind_value(self, &value.name, &bound);
+                }
+                inferred.values[index] = Some(bound);
+            }
+            CallParametricRef::Callback(callback) => {
+                let actual = actual
+                    .ok_or_else(|| format!("missing callable argument '{}'", callback.name))?;
+                if let Some(defaults) = defaults {
+                    // Direct type variables in the return pattern
+                    // acquire their witnesses from the callback.
+                    // Only its input types and result dimensions
+                    // require a prior binding.
+                    let mut references: Vec<_> =
+                        callback.params.iter().map(SourceNode::Annotation).collect();
+                    super::type_dependencies(
+                        &callback.result,
+                        |_, _| {},
+                        |e| references.push(SourceNode::Expression(e)),
+                    );
+                    self.bind_referenced_type_defaults(
+                        f,
+                        defaults,
+                        references
+                            .into_iter()
+                            .flat_map(SourceNode::free_lookup_names),
+                        state.scope.types.as_mut().expect("function type scope"),
+                        &mut FunctionDefaultValues {
+                            bindings: &mut inferred.values,
+                            actuals: &state.value_actuals,
+                        },
+                        &mut state.environment,
+                    )?;
+                }
+                let name = callback_argument_name(actual)?;
+                let source = self.callback_source(name, |head| self.has_local_name(head))?;
+                let callback_environment = self
+                    .function_registry
+                    .as_deref_mut()
+                    .expect("module function registry")
+                    .explicit_environment(
+                        ExplicitEnvironment::Callback(state.environment, source.clone()),
+                        self.structs,
+                    )?;
+                let target = state
+                    .scope
+                    .evaluate(self, &f.name, |d| {
+                        d.infer_callback_result(callback, &source, callback_environment)
+                    })
+                    .map_err(|e| {
+                        format!(
+                            "callable parameter '{}' of '{}': {e}",
+                            callback.name, f.name
+                        )
+                    })?;
+                state.environment = callback_environment;
+                return Ok(Some(target));
             }
         }
-        Ok((scope.types.expect("generic function bindings"), targets))
+        Ok(None)
     }
 
     /// A callback's concrete result binds variables in its return pattern
@@ -2555,9 +2818,26 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .expect("module function registry")
             .inferred_callback(environment)
         {
-            Some(bound) => bound,
+            Some(bound) => {
+                let registry = self
+                    .function_registry
+                    .as_deref_mut()
+                    .expect("module function registry");
+                self.function_type_bindings
+                    .as_mut()
+                    .expect("generic function bindings")
+                    .merge_callback_results(&bound.results, |nodes| {
+                        registry.charge_bindings(nodes)
+                    })?;
+                bound
+            }
             None => {
-                let bound = Rc::new(self.validate_inferred_callback(callback, source)?);
+                let call = self.check_dependent_callback_inputs(callback, source)?;
+                let results = self.bind_callback_result_type(callback, &call.result)?;
+                let bound = Rc::new(InferredCallback {
+                    target: call.target,
+                    results,
+                });
                 self.function_registry
                     .as_deref_mut()
                     .expect("module function registry")
@@ -2565,58 +2845,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 bound
             }
         };
-        let registry = self
-            .function_registry
-            .as_deref_mut()
-            .expect("module function registry");
-        self.function_type_bindings
-            .as_mut()
-            .expect("generic function bindings")
-            .merge_callback_results(&bound.results, |nodes| registry.charge_bindings(nodes))?;
         self.names.insert(callback.name.clone());
         Ok(bound.target)
-    }
-
-    /// Resolve the dependent annotations once and retain only the bindings
-    /// contributed by the callback's result.
-    fn validate_inferred_callback(
-        &mut self,
-        callback: &CallbackParam,
-        source: &CallbackSource<'m>,
-    ) -> Result<InferredCallback<'m>, String> {
-        let call = self.check_dependent_callback_inputs(callback, source)?;
-        let target = call.target;
-        let result = call.result;
-        let pattern = self.resolve_dimensions(&callback.result, MAX_ELABORATION_DEPTH)?;
-        self.structs.update_imports(self.resolver)?;
-        self.structs
-            .formal_shape(&pattern, MAX_ELABORATION_DEPTH, self.type_bindings())?;
-        let bindings = self
-            .function_type_bindings
-            .as_ref()
-            .expect("generic function bindings");
-        let mut results = Bindings::new(&bindings.referenced_parameters([&pattern]));
-        results.match_input(&pattern, &result, self.structs)?;
-        if super::has_mixed_application(&pattern) {
-            let mut completed = bindings.clone();
-            completed.merge_callback_results(&results, |work| {
-                self.function_registry
-                    .as_deref_mut()
-                    .expect("module function registry")
-                    .charge_bindings(work)
-            })?;
-            let previous = self.function_type_bindings.replace(completed);
-            let expected = self.source_type(&callback.result);
-            self.function_type_bindings = previous;
-            let expected = expected?;
-            if !compatible(&expected, &result) {
-                return Err(format!(
-                    "callback '{}' returns {result}, expected {expected}",
-                    callback.name
-                ));
-            }
-        }
-        Ok(InferredCallback { target, results })
     }
 
     /// Bind a local template to its actuals and emit a call to its concrete
@@ -2739,7 +2969,7 @@ mod tests {
         let mut resolver = ImportResolver::new(&[], &ImportOptions::default())?;
         let mut registry = FunctionSpecializations::new(Default::default());
         let name = &module.structs[0].name;
-        registry.expansion_work = MAX_TYPE_SIZE - name.len();
+        registry.expansion_budget.elaboration = MAX_TYPE_SIZE - name.len();
         let actual = Expr::TypeArgument(Type::Named(name.clone()));
         let mut checker = BodyChecker::new(&decls, &mut resolver, &mut structs, BodyKind::Function);
         checker.function_registry = Some(&mut registry);
@@ -2752,7 +2982,7 @@ mod tests {
                 "parametric bindings exceed the function specialization expansion limit of {MAX_TYPE_SIZE}"
             ))
         );
-        assert_eq!(registry.expansion_work, MAX_TYPE_SIZE + 1);
+        assert_eq!(registry.expansion_budget.elaboration, MAX_TYPE_SIZE + 1);
         Ok(())
     }
 
@@ -2770,7 +3000,7 @@ mod tests {
         let mut resolver = ImportResolver::new(&[], &ImportOptions::default())?;
         let mut registry = FunctionSpecializations::new(Default::default());
         // The first tuple fits. Resolving the second must stop construction.
-        registry.expansion_work = MAX_TYPE_SIZE - 3;
+        registry.expansion_budget.elaboration = MAX_TYPE_SIZE - 3;
         let mut checker = BodyChecker::new(&decls, &mut resolver, &mut structs, BodyKind::Function);
         checker.function_registry = Some(&mut registry);
         checker.function_type_bindings = Some(types);
@@ -2845,7 +3075,12 @@ mod tests {
         // A cache hit needs two source type nodes, one slot, and two IR value
         // nodes. The defaulted value's nominal element name also belongs to the
         // key.
-        checker.function_registry.as_mut().unwrap().expansion_work = MAX_TYPE_SIZE - 5;
+        checker
+            .function_registry
+            .as_mut()
+            .unwrap()
+            .expansion_budget
+            .elaboration = MAX_TYPE_SIZE - 5;
         assert_eq!(
             checker.intern_function(f, Vec::new(), Some(defaulted)),
             Err(format!(

@@ -157,6 +157,27 @@ mod tests {
     }
 
     #[test]
+    fn loop_wire_errors_point_to_the_declaration_or_driver() {
+        for (driver, expected) in [("", "let q: u8;"), ("q = true;", "q = true;")] {
+            let source = format!(
+                "block b(clk, xs: u8[2]) -> u8[2] {{ unroll_map! x in xs {{ let q: u8; {driver} q }} }}"
+            );
+            let result = check_editor_source(
+                &source,
+                Path::new("root.bx"),
+                &ImportOptions::default(),
+                &BTreeMap::new(),
+            );
+            let [error] = result.diagnostics.as_slice() else {
+                panic!("{result:?}")
+            };
+            assert_eq!(error.severity, EditorSeverity::Error);
+            let span = error.span.unwrap();
+            assert_eq!(&source[span.start..span.end], expected);
+        }
+    }
+
+    #[test]
     fn declaration_validation_errors_belong_to_the_imported_file() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("device.bx");

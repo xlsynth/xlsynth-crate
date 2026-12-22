@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use credit_receiver_block::br_credit_receiver;
+
+#[test]
+block registered_credit_survives_new_stall_or_sender_reset() {
+    reg sender_reset: bool;
+    reg stall: bool;
+    reg offer: bool;
+    reg returned: bool;
+    let direct = br_credit_receiver(sender_reset, stall, offer, [true], returned, 1, 0);
+    let delayed = br_credit_receiver<1, 1, 1, 1, 1, true>(
+        sender_reset, stall, offer, [true], returned, 1, 0);
+    let credits = (direct.push_credit, delayed.push_credit);
+    let reset_flags = (direct.push_receiver_in_reset, delayed.push_receiver_in_reset);
+    let valids = (direct.pop_valid, delayed.pop_valid);
+    sender_reset := false;
+    stall := false;
+    offer := false;
+    returned := false;
+    tick!(rst: true);
+
+    // The pool releases its initial credit. The registered port still
+    // reports local reset while the direct port sends the credit.
+    assert_eq(reset_flags, (false, true));
+    assert_eq(credits, (1, 0));
+    tick!();
+    stall := true;
+    offer := true;
+    assert_eq(credits, (0, 1));
+    assert_eq(valids, (true, true));
+    tick!();
+
+    // Return and reissue the credit in the same cycle from an empty pool.
+    offer := false;
+    stall := false;
+    returned := true;
+    assert_eq((direct.credit_count, direct.credit_available), (0, 1));
+    assert_eq(credits, (1, 0));
+    tick!();
+
+    // Sender reset drops incoming valids without echoing the remote reset
+    // or retracting a credit already in the output register.
+    returned := false;
+    sender_reset := true;
+    offer := true;
+    assert_eq(valids, (false, false));
+    assert_eq(credits, (0, 1));
+    assert_eq(reset_flags, (false, false));
+    tick!();
+    assert_eq(credits, (0, 0));
+    assert_eq((direct.credit_count, delayed.credit_count), (1, 1));
+    assert_eq(reset_flags, (false, false));
+}

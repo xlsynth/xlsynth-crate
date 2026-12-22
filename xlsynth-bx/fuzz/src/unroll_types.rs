@@ -4,7 +4,7 @@
 
 use xlsynth::dslx::{self, ImportData, MatchableModuleMember};
 use xlsynth_bx::ast::Type;
-use xlsynth_bx::check::CheckedStmt;
+use xlsynth_bx::check::CheckedStmtKind;
 use xlsynth_bx::{check_module, parse_module};
 
 use crate::eval::expr_eval::{bx_source, dslx_source};
@@ -92,8 +92,8 @@ pub fn check_unroll_types(data: &[u8]) -> Result<(), String> {
     let bx_ty = checked.blocks()[0]
         .statements
         .iter()
-        .find_map(|s| match s {
-            CheckedStmt::Let { name, value } if name == "folded" => Some(&value.ty),
+        .find_map(|s| match &s.kind {
+            CheckedStmtKind::Let { name, value } if name == "folded" => Some(&value.ty),
             _ => None,
         })
         .ok_or_else(|| format!("missing BX binding\n{block}"))?;

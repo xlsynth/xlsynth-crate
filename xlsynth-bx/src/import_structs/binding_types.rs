@@ -14,7 +14,7 @@ use crate::ast::Type;
 use crate::dslx_import::{ProbeCapture, SignatureInputs, TypeWitness};
 use crate::parser::outline::argument_identity;
 use crate::parser::source_bytes::decode_dslx_source;
-use crate::parser::{dslx_tokens, parse_value_type};
+use crate::parser::{dslx_tokens, fixed_width, parse_value_type};
 use crate::typed::BoundParametricArgument;
 use crate::{OutlineFunctionParametric, OutlineShape, OutlineType};
 
@@ -353,6 +353,14 @@ impl ImportedStructs {
         if matches!(position, FunctionAnnotation::Binding(_)) && annotation.syntax == "type" {
             return Ok(FunctionAnnotationPlan::TypeFormal);
         }
+        // Written keywords like u32 are concrete, but parse_value_type expects
+        // the type checker's display spelling (uN[32]).
+        if let Some(width) = fixed_width(&annotation.syntax) {
+            return Ok(FunctionAnnotationPlan::Concrete(Type::Bits {
+                signed: annotation.syntax.starts_with('s'),
+                width,
+            }));
+        }
         if let Ok(ty) = parse_value_type(&annotation.syntax) {
             return Ok(FunctionAnnotationPlan::Concrete(ty));
         }
@@ -405,16 +413,12 @@ impl ImportedStructs {
                     .iter()
                     .filter(|f| !data_visible || !data_names.contains(f.name.as_str()))
                     .map(|f| (f.name.as_str(), f.ty.syntax.as_str()));
-                // Use uninstantiated value formals for data names so the native
-                // rewriter tags their lexical captures just like parametrics.
-                let operands = data_names
-                    .iter()
-                    .filter(|_| data_visible)
-                    .map(|&name| (name, "u32"));
+                let operands = data_names.iter().copied().filter(|_| data_visible);
                 self.captured_formals(
                     owner,
                     signature.declaration_end,
-                    formals.chain(operands),
+                    formals,
+                    operands,
                     syntax,
                     is_type,
                 )
@@ -558,13 +562,12 @@ impl ImportedStructs {
                         .iter()
                         .filter(|f| data_index(&f.name).is_none())
                         .map(|f| (f.name.as_str(), f.ty.syntax.as_str()));
-                    let operands = params[..data_limit]
-                        .iter()
-                        .map(|(name, _)| (name.as_str(), "u32"));
+                    let operands = params[..data_limit].iter().map(|(name, _)| name.as_str());
                     self.captured_formals(
                         owner,
                         sig.declaration_end,
-                        bindings.chain(operands),
+                        bindings,
+                        operands,
                         syntax,
                         is_type,
                     )

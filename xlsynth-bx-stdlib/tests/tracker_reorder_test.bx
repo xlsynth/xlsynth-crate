@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use tracker_reorder_block::br_tracker_reorder;
+
+#[test]
+block out_of_order_completion_and_reuse() {
+    reg valid: bool;
+    reg id: u8;
+    reg ready: bool;
+    let t = br_tracker_reorder<3, 8>(true, valid, id, ready);
+    let alloc = (t.alloc_valid, t.alloc_entry_id);
+    let retire = (t.dealloc_complete_valid, t.dealloc_complete_entry_id);
+    valid := false;
+    id := 0;
+    ready := false;
+    tick!(rst: true);
+    assert_eq(alloc, (true, 0));
+    tick!();
+    assert_eq(alloc, (true, 1));
+    tick!();
+    assert_eq(alloc, (true, 2));
+    tick!();
+
+    // Completing two cannot pass zero. Completing zero takes an edge.
+    valid := true;
+    id := 2;
+    tick!();
+    id := 0;
+    assert_eq(retire, (false, 0));
+    tick!();
+    valid := false;
+    assert_eq(retire, (true, 0));
+    tick!();
+
+    // Retire zero and complete one. A full tracker offers no replacement
+    // until the next cycle, even with both ready inputs high.
+    ready := true;
+    valid := true;
+    id := 1;
+    assert_eq(retire, (true, 0));
+    assert_eq(t.alloc_valid, false);
+    tick!();
+    valid := false;
+    assert_eq(alloc, (true, 0));
+    assert_eq(retire, (true, 1));
+    tick!();
+
+    // Allocate one, mark the new zero complete and retire two together.
+    valid := true;
+    id := 0;
+    assert_eq(alloc, (true, 1));
+    assert_eq(retire, (true, 2));
+    tick!();
+    assert_eq(retire, (true, 0));
+    assert_eq((t.free_entry_count, t.allocated_entry_count), (1, 2));
+    valid := false;
+    tick!(rst: true);
+    assert_eq((t.free_entry_count, t.allocated_entry_count), (3, 0));
+    assert_eq(alloc, (true, 0));
+    assert_eq(retire, (false, 0));
+}

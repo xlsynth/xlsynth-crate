@@ -1,10 +1,51 @@
 # Compiled PIR blocks
 
 `block::CompiledBlock::compile(&package, top)` accepts a parsed or built PIR
-package. It projects the block hierarchy and compiles the cycle function and
-its callees once. Structural feedback is legalized in the projected cycle when
-needed, preserving hierarchical register names and diagnostic source sites. Each
-simulation can then advance independently.
+package. The compiler schedules a PIR operation graph directly for the top
+and each retained definition. Instances share the compiled code and keep
+independent registers. Output ports, next-state writes and observable
+effects are independent scheduling roots. Aggregate results can be built
+directly in their first destination. Each call reads the current registers
+and writes a separate next-state buffer. The top commits all updates after
+checking the edge. The interpreter keeps its cycle function.
+
+The compiler inlines blocks with up to eight operations, or up to 128 at
+a single static call site. This estimate excludes wiring, literals and
+tuple packing. When whole calls would introduce a dependency cycle, the
+compiler expands the calls in the cyclic components and retries. Paths
+needed by indexed array register updates stay inline. Blocks containing
+assertions, covers or traces follow the same rules. A caller that already
+flattened the package, including the BX test runner, uses one block graph.
+
+Before forming maps, the JIT makes one forward simplification pass and
+removes dead operations. This can expose functions suitable for bit-sliced
+execution, for example by eliminating a shift by zero. The compiler groups
+independent calls in the entry graph for both functions and blocks.
+
+After forming maps, the JIT unrolls each eligible static counted loop
+with at most 65,536 iterations. Each iteration becomes a call with a
+literal induction value. Larger loops remain intact for runtime execution.
+Effectful loops keep their original execution and event sites. Bodies
+already eligible for bit-sliced map kernels retain their PIR so scalar
+rewrites cannot undo batch selection.
+
+Functions are optimized in callee-first order. After inlining selected calls,
+the JIT repeats constant folding, arithmetic and wiring simplification,
+common subexpression elimination, bitwise simplification and dead-code
+elimination until the graph stops changing. It then sizes the optimized
+body for inlining into its callers. Inlining itself runs once per body.
+Foreign functions and eventful callees stay out of line.
+
+The normal inlining limits are 64 operations for shared functions and 128
+for single-use functions, with a separate bound on operand lists. This
+policy preserves retained iteration bodies and large leaves eligible for
+result caching. A call with a literal argument, including a constant loop
+index, can inline up to 512 operations. The inliner applies this limit
+independently at each call site.
+
+The same local passes run on standalone functions and block graphs. Block
+scheduling retains output, register-write and event roots. CLIF capture
+uses the JIT pipeline. AOT compilation keeps its original call graph.
 
 Use `initial_state(RegisterInit::AllZeros)`, seeded `Random`, or `Supplied`
 register values to start. Pass the state and one `IrValue` per data input to
@@ -15,19 +56,109 @@ and the register state for the following edge. Clone a state to fork a run.
 A reset pin must be supplied on each clock. An active synchronous reset takes
 priority over enables for the registers wired to it. Otherwise a register
 holds its old value or takes the value of its single enabled write. Two enabled
-writes to the same register fail the clock. Assertion and bounds failures also
+writes to the same register fail the clock. Assertion failures also
 leave the previous state available for retry. Traces and covers are collected
-by default. Use `step_with_options` or `prepare_instance_with_options` to change
+by default. Use `step_with_options` or `new_continuation_with_options` to change
 optional observations. The PIR interpreter additionally supports node observers.
 
-For repeated clocks, `prepare_instance(init)` allocates the input, register,
-result, and scratch buffers once. Call `tick(&inputs)` and read selected
-outputs using `output(index)`. To bind a caller's port order once, use
+For repeated clocks, `new_continuation(init)` creates a `BlockContinuation`
+that reuses input, register, result, and scratch buffers. Call `tick(&inputs)`
+and read selected outputs using `output(index)`. To bind a caller's port order once, use
 `bind_inputs(&names)` with `tick_bound` and `bind_output(name)` with
 `read_output`. Bindings and snapshots belong to the compiled block that made
-them. Output reads return owned values. A failed tick preserves the last
-successful outputs, and restoring a snapshot clears them until the next edge.
-Wide operations, materializing typed outputs, and event collection can allocate.
+them. Output reads return owned values. Wide operations, materializing typed
+outputs, and event collection can allocate.
+
+Ordinary registers occupy two aligned buffers with identical layouts.
+Each retained stateful child receives one pointer into the current buffer
+and one into the next buffer, both at the same fixed byte offset. The JIT
+evaluates synchronous resets, enables and holds in the child. Its parent
+only needs space for output ports and controls needed to check conflicting
+writes. Even a child with no connected outputs runs to update its state.
+
+Arrays with recognized indexed writes use a single allocation at the
+root. The JIT returns the indices, data and controls for these updates.
+After checking all events and write conflicts, a successful tick applies
+the selected RAM updates and swaps the ordinary state buffers. A failed
+tick or a call to `settle` does neither. Snapshots combine the two kinds
+of storage in register preorder.
+
+Internal PIR functions and retained blocks eligible for direct calls take
+scalar inputs through 64 bits by value and wider or aggregate inputs by
+address. An internal function returns a nonempty scalar through 64 bits
+directly. A retained block returns up to two nonempty scalars directly,
+including any controls needed to detect conflicting writes. A block without
+results needs no result buffer. Other result shapes use a per-call buffer.
+Direct calls omit the status check. They pass the scratch pointer only when
+the callee or a descendant needs scratch, and the execution context only
+when the callee or a descendant can report an event.
+
+Public entry points keep the checked calling convention with an argument
+pointer table. Map and counted-loop bodies, foreign functions, and callees
+with more than 64 inputs (including packed state) also keep this convention.
+A function used by both a map and an ordinary invoke has one checked
+signature for both calls. Callers that must propagate a checked status also
+use this convention.
+
+See [Native calling conventions](docs/internal_abi.md) for the argument order,
+optional buffers, return values and example signatures.
+
+## Event identity and ordering
+
+A retained block receives a 32-bit base index when its subtree contains
+block events. Each local event uses a fixed offset from this base. Each
+child receives the base plus the offset of its own range. The compiler
+resolves instance paths once when building the event table. Two instances
+of the same block share code but have separate coverage counters and
+qualified assertion labels. Traces keep their message and verbosity.
+
+Ordinary functions use fixed event IDs. Their coverage counts accumulate
+across all callers, map elements and loop iterations. A block that only
+calls a tracing function needs the execution context alone.
+
+Events in the same tick follow token and data dependencies. Independent
+events may be reported in a different order from the flat interpreter.
+Each execution still reports every triggered trace and assertion failure,
+subject to the caller's collection and masking options.
+
+By default, assertions are checked even on reset edges. Call
+`tick_without_assertions(&inputs)` on an edge where the testbench masks
+hardware assertions. This also masks assertions in callees. Conflicting writes,
+traces and covers are unaffected.
+
+Call `settle(&inputs)` to sample the current registers and drives between
+edges, including immediately after a tick. It refreshes the outputs without
+updating registers, checking assertions, or reporting traces or covers.
+A failed tick or settle preserves the last successful outputs. Restoring a
+snapshot clears them until the next tick or settle.
+
+## Scratch storage and reuse
+
+Each continuation shares one scratch buffer across calls.
+It contains distinct regions for each compiled body's temporaries and each
+call site's argument and result storage, where needed. Repeated calls share
+the callee's temporaries. The convenience method `step` creates a new
+continuation for each call.
+
+If a tick leaves every register unchanged and the block and its callees
+have no event sites, the continuation saves the inputs. An identical drive on
+the next tick reuses the published outputs. An active pipeline still
+advances even if the inputs stay constant. Settling or restoring a snapshot
+clears the saved inputs.
+
+A continuation can reuse the last result of an expensive, pure call
+when all its input bits match. For a bit-sliced map the comparison covers
+one group of up to 64 lanes at a time. The block still advances on every
+tick. Calls that can emit an event always run. Entries use at most 1 MiB
+per continuation and stay out of snapshots because they depend only on their
+arguments.
+
+## Supported operations
+
+Compiled blocks and functions, including AOT functions, ignore
+`assumed_in_bounds` during execution. Array reads clamp each out-of-range
+index to the last element of that dimension. An array update with any
+out-of-range index leaves the entire array unchanged.
 
 Behaviorally modeled external blocks use their models. Opaque external
 instances, asynchronous reset, and unsupported clock or inout configurations

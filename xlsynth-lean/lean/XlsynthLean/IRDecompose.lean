@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 import XlsynthLean.IRProof
+import Lean.Elab.Tactic.Conv.Basic
+import Lean.Elab.Tactic.ElabTerm
 
 /-! Inspect direct helper calls in an exported function and apply proved contracts to their results.
 Each live call has its own local let. A cut gives calls with identical operands separate
@@ -26,16 +28,135 @@ structure CallSlice where
   calls : Array CallSite
   downstream : Array Expr
 
-/-- Open a named stage at its actual operands. Give the continuation all opened
-    lets, the subset needed by the return value, and the return value itself. -/
-private def withStageBindings (stage : Expr) (k : Array Expr → Array Expr → Expr → MetaM α) : MetaM α := do
+private def pairField? (e : Expr) : Option (Nat × Expr) :=
+  match e with
+  | .proj ``Prod i p => some (i, p)
+  | _ =>
+    if e.isAppOfArity ``Prod.fst 3 then some (0, e.appArg!)
+    else if e.isAppOfArity ``Prod.snd 3 then some (1, e.appArg!)
+    else none
+
+private partial def selectedField? (e : Expr) : Option Expr := do
+  let (i, arg) ← pairField? e
+  let p := arg.consumeMData
+  let pair := ((selectedField? p).getD p).consumeMData
+  guard (pair.isAppOfArity ``Prod.mk 4)
+  let result := pair.getArg! (2+i)
+  return (selectedField? result).getD result
+
+private partial def projectTerms (e : Expr) : Expr :=
+  e.replace fun part => (selectedField? part).map projectTerms
+
+/-- Recognize an emitted group, including the word constructor used
+    around a recurrence. Leave ordinary word operations alone. -/
+private def groupRun? (e : Expr) : Option Expr := do
+  let e := e.consumeMData
+  let run ← if e.isAppOfArity ``BitVec.ofFin 2 then do
+      let field := e.appArg!.consumeMData
+      match field with
+      | .proj ``BitVec 0 arg => some arg.consumeMData
+      | _ =>
+        guard (field.isAppOfArity ``BitVec.toFin 2)
+        some field.appArg!.consumeMData
+    else some e
+  guard (run.isAppOfArity ``Segment.run 4)
+  return run
+
+/-- Recover original lets from the emitted composition, giving every use
+    of a shared group fresh locals. Keep caller arguments abstract until
+    transport projections are gone, even if a caller supplies a pair. -/
+private partial def openGroups (body : Expr) (params args : Array Expr)
+    (ctx : LocalContext) (bindings : Array Expr) :
+    MetaM (LocalContext × Array Expr × Expr) := do
+  let body := body.consumeMData
+  if let some body := groupRun? body then
+    let segment := (body.getArg! 2).consumeMData
+    let some name := segment.getAppFn.constName?
+      | throwError "expected a named XLS segment"
+    let some record := (← getConstInfo name).value?
+      | throwError "missing body of XLS segment {name}"
+    let record := (record.beta segment.getAppArgs).consumeMData
+    unless record.isAppOfArity ``Segment.mk 3 do throwError "expected an XLS segment in {name}"
+    let run := record.appArg!.consumeMData
+    let input := body.appArg!
+    let applied := (run.beta #[input]).consumeMData
+    if applied.isAppOfArity ``joinAt 5 then
+      let pair := applied.appArg!.consumeMData
+      unless pair.isAppOfArity ``Prod.mk 4 do throwError "expected paired XLS segments in {name}"
+      -- Apply each adapter before opening the child. Its projections
+      -- select the child's inputs and may forward other wires past it.
+      let first := (pair.getArg! 2).consumeMData.beta #[input]
+      let (ctx, bindings, mid) ← openGroups first params args ctx bindings
+      let second := (pair.getArg! 3).consumeMData.beta #[mid]
+      return ← openGroups second params args ctx bindings
+    if applied.isAppOfArity ``Prod.casesOn 5 then
+      let pair := ((selectedField? input).getD input).consumeMData
+      unless pair.isAppOfArity ``Prod.mk 4 do throwError "expected a pair as input to {name}"
+      let leaf := applied.appArg!.beta #[pair.getArg! 2, pair.getArg! 3]
+      return ← openGroups leaf params args ctx bindings
+    return ← openGroups applied params args ctx bindings
+  let mut ctx := ctx
+  let mut bindings := bindings
+  let mut locals := #[]
+  let mut tail := body
+  while tail.isLet do
+    let rhs := tail.letValue!.instantiateRev locals
+    if (groupRun? rhs).isSome then
+      let (ctx', bindings', output) ← openGroups rhs params args ctx bindings
+      ctx := ctx'
+      bindings := bindings'
+      locals := locals.push output
+    else
+      let rhs := projectTerms rhs
+      let ty := tail.letType!.instantiateRev locals
+      let id ← mkFreshFVarId
+      ctx := ctx.mkLetDecl id tail.letName! (ty.replaceFVars params args) (rhs.replaceFVars params args)
+      locals := locals.push (mkFVar id)
+      bindings := bindings.push (mkFVar id)
+    tail := tail.letBody!
+  return (ctx, bindings, projectTerms (tail.instantiateRev locals))
+
+/-- Inspection needs each individual operation. A cut can keep a chain
+    with one result intact because all its inputs contribute and it cannot
+    contain a call. When the whole stage is segmented, look inside it. -/
+private def withBindings (body : Expr) (args : Array Expr) (inspect : Bool)
+    (k : Array Expr → Expr → MetaM α) : MetaM α := do
+  let expand := if inspect then (body.find? fun e => e.isConstOf ``Segment.run).isSome
+                else (body.beta args).consumeMData.isAppOfArity ``Segment.run 4
+  unless expand do
+    return ← letTelescope (body.beta args) (preserveNondepLet := false) k
+  let params ← args.mapM fun _ => return mkFVar (← mkFreshFVarId)
+  let (ctx, bindings, output) ← openGroups (body.beta params) params args (← getLCtx) #[]
+  withLCtx' ctx <| k bindings (output.replaceFVars params args)
+
+/-- Open the named application at the selected operands. The continuation
+    runs in the local context containing the recovered lets. -/
+private def withStageLets (stage : Expr) (inspect : Bool)
+    (k : Array Expr → Expr → MetaM α) : MetaM α := do
   let some root := stage.getAppFn.constName? | throwError "expected a named XLS stage application"
   if (← whnf (← inferType stage)).isForall then
     throwError "expected all arguments of the XLS stage {root}"
   let env ← getEnv
   let caller := (resolveXlsAliases env root).1
   let some body := (← getConstInfo caller).value? | throwError "missing body of {caller}"
-  letTelescope (body.beta stage.getAppArgs) (preserveNondepLet := false) fun bindings output => do
+  withBindings body stage.getAppArgs inspect k
+
+/-- Expose one applied XLS function at the current conversion focus.
+    For example, `conv => rhs; xls_open` opens just the right side of
+    an equality. Use `xls_open zeta` to substitute local lets before
+    changing the goal. Calls to other XLS functions remain folded. -/
+elab "xls_open" reduceLets:(" zeta")? : conv => withMainContext do
+  let stage ← instantiateMVars (← Conv.getLhs)
+  let opened ← withStageLets stage true fun bindings output =>
+    mkLetFVars bindings output
+  -- A separate zeta step leaves a conversion through the entire let chain
+  -- in the proof. Checking that conversion can exceed the kernel depth limit.
+  let result ← if reduceLets.isSome then zetaReduce opened (zetaDelta := false) else pure opened
+  Conv.changeLhs result
+
+private def withStageBindings (stage : Expr) (inspect : Bool)
+    (k : Array Expr → Array Expr → Expr → MetaM α) : MetaM α := do
+  withStageLets stage inspect fun bindings output => do
     let mut live := collectFVars {} output
     for binding in bindings.reverse do
       if live.fvarSet.contains binding.fvarId! then
@@ -48,7 +169,7 @@ private def withStageBindings (stage : Expr) (k : Array Expr → Array Expr → 
     before returning. Otherwise the caller loses the local declarations they reference. -/
 def sliceCalls (stage : Expr) (helper : Name) (k : CallSlice → MetaM α) : MetaM α := do
   let callee := (resolveXlsAliases (← getEnv) helper).1
-  withStageBindings stage fun bindings live output => do
+  withStageBindings stage true fun bindings live output => do
     let mut reached : FVarIdSet := {}
     let mut calls := #[]
     let mut downstream := #[]
@@ -101,7 +222,7 @@ private def openStage (goal : MVarId) (stage : Expr) (caller : Name) : MetaM MVa
   goal.withContext do
     let target ← goal.getType
     unless mentions target do throwError "stage {stage} does not occur in the goal or hypotheses"
-    withStageBindings stage fun _ bindings output => do
+    withStageBindings stage false fun _ bindings output => do
       -- Only calls to sibling functions in this export need a persistent
       -- identity. Close ordinary SSA computations as lets at their users.
       let mut calls := #[]

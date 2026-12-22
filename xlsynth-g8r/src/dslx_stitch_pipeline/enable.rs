@@ -13,8 +13,8 @@ use crate::prove_gate_fn_equiv_sat::{GateFormalOptions, find_cone_witness};
 use std::collections::BTreeMap;
 use xlsynth::{IrPackage, XlsynthError, dslx, optimize_ir};
 use xlsynth_pir::ir::{self, NodePayload};
-use xlsynth_pir::ir_fn_rm_asserts::remove_asserts_from_fn;
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir_opt::passes::ir_fn_rm_asserts::remove_asserts_from_fn;
 
 pub(super) const STITCH_MODULE: &str = r#"#![feature(generics)]
 pub struct Enable<T: type> { enabled: bool, data: T }

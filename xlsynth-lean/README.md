@@ -1,10 +1,10 @@
 # xlsynth-lean
 
-`xlsynth-lean` exports pure XLS IR functions and combinational `GateFn` graphs
-to executable Lean. Both exporters can evaluate batches of inputs and return
-typed results to Rust. The gate exporter also supports user-supplied Lean
-equivalence proofs. Native `.g8r` and `.g8rbin` files
-can be loaded with the existing `xlsynth-g8r` reader before calling this crate.
+`xlsynth-lean` exports pure XLS IR functions, combinational `GateFn` graphs and
+stateful XLS blocks to executable Lean. The function and gate exporters can
+evaluate batches, return typed results to Rust and check user-supplied
+equivalence proofs. The block exporter accepts block IR or BX source. With
+BX source it also emits a typed interface and correspondence proofs.
 
 The companion Lean library is tested with Lean 4.34.1. Building the Rust crate
 does not require Lean to be installed.
@@ -52,24 +52,7 @@ def eval (inputs : BitVec 3) : BitVec 1 :=
 ```
 
 The native file loader requires a clockless, register-free design for this
-combinational API. Stateful XLS block IR uses the separate API below.
-
-### Interface and graph contract
-
-Inputs and outputs are flattened in port-list order, then least-significant bit
-first within each port. The bundle retains every port name and width, including
-zero-width ports, so Rust evaluation results can be regrouped into the original
-`Vec<IrBits>` interface.
-
-The exporter accepts arbitrary node storage order and literal nodes at arbitrary
-indices. It requires:
-
-- All references to be in bounds and the complete graph to be acyclic.
-- Every input bit to bind a unique, non-negated `AigNode::Input`.
-- Every stored input node to be bound by the `GateFn` interface.
-
-Input bindings determine input identity; the name and bit-index metadata on an
-input node do not affect evaluation. Invalid graphs return `LeanError` values.
+combinational API. Use the block IR API below for stateful models.
 
 ## Export XLS block IR
 
@@ -115,6 +98,333 @@ does not invent initial values for registers without reset values.
 
 Every assertion remains an observable result, including disconnected ones;
 assertions never constrain the model's input or old-state domain.
+
+### Import blocks and reuse proofs across designs
+
+Use project export for connected single-clock or combinational blocks, or
+to prove a leaf before building either of its parents.
+
+```rust
+let reg = xlsynth_lean::block::select_block(&package, Some("Reg"))?;
+xlsynth_lean::block::emit_project(&package, reg)?.write_shared(root)?;
+// For checked BX, export both physical and source-typed interfaces.
+compiled_bx.emit_readable_project(Some("Swap"))?.write_shared(root)?;
+```
+
+Each concrete definition has its own module. For example, `XlsRaw.Swap`
+imports `XlsRaw.Reg` once, and its state contains separate `left` and
+`right` register states. The typed counterparts live under `XlsTyped`.
+Use `raw_module` and `typed_module` to get the import names. To map
+linked symbols to shared names, use `emit_project_as` or
+`emit_readable_project_as`. For example, BX may number two specializations
+of a generic block in a different order in each compilation. Map both
+symbols for the eight-bit specialization to `Delay8`. Typed projects
+also import checked interface types and their codecs. Internal helper calls
+use physical types. The five-file leaf interface below also exposes checked
+source helpers.
+
+A shared BX struct name includes the declaring module of each named
+argument. For example, `XLS.lib.«Wrap<storage::Packet>»` has the same
+name when compiled in `storage` and when imported by another design.
+Transparent aliases of that packet select the same wrapper. Typed state
+uses BX register names even when the IR renames a register to keep a port
+name. For example, `encodeState` can map `out` to `out__1`.
+
+Build `XlsynthLean.IR` and the bundle files in their supplied order. Put
+handwritten properties in a separate file importing the model they describe.
+For example, a proof about `Swap` imports both its model and a register
+proof module. No generated file imports handwritten proofs. When adding a
+second export, `write_shared` checks existing sources and support files
+byte for byte before creating any missing files. Shared assertion comments
+include the site and label. Diagnostic messages, which can contain source
+paths, remain in the IR and the leaf export. Equivalent but differently
+written models can fail this check. Rebuild from the agreed sources with
+the pinned Lean toolchain. The writer does not verify compiled artifacts.
+
+Within `Swap`, `Instances.left.input q x` and `Instances.left.output q x`
+give the actual wires at the left register. `step_eq`, `output_eq` and
+`assertions_eq` in that namespace equate them and the projected state and
+checks with the imported child. Each group of up to 16 outputs depends on
+the same set of inputs. Groups reuse definitions for shared calculations.
+This lets a child output drive another input of the same instance when the
+circuit has no combinational cycle. If a whole tuple or a function call
+requires an input too early, the exporter computes the needed fields and
+shares a helper definition for each restricted result. For example, the
+first field of `pair(a, b) = (a, b)` needs only `a`. The block and its
+new helpers together may add up to 100,000 IR nodes and copy up to
+1,000,000 source positions.
+
+For example, suppose `Reg.holdFor` proves a register holds its initial state
+while reset and write enable are inactive. The parent supplies this condition
+on the actual input sequence. The shared library handles induction over edges.
+
+```lean
+theorem leftHolds (q : State) (xs : Nat → Input) (n : Nat)
+    (h : ∀ t < n, Reg.idle (Instances.left.inputs q xs t)) :
+    (trace q xs n).left = q.left :=
+  (Instances.left.trace_eq q xs n).trans (Reg.holdFor _ _ n h)
+```
+
+See the [register and parent proofs](tests/fixtures/hierarchy) and the
+[test that compiles them separately](tests/hierarchy.rs). The per-cycle
+`trace_output` and `trace_assertions` lemmas also cover cycle zero.
+All checks are data, including checks in instances whose outputs go unused.
+Project comments and unnamed assertion fields use the zero-based node index
+within the block. Trace keys retain the original IR names and text IDs.
+Project export rejects opaque and external instances, foreign helper
+implementations, inout ports and asynchronous reset. Lean checks the equations
+between generated models. The translation from XLS remains trusted.
+
+#### Unfold one block instance
+
+`Swap` has two instances of `Reg`. With both writes enabled and reset inactive,
+each register takes the other's old value. To reuse the lemma for the left
+write and unfold the right write, start the swap proof with
+
+```lean
+rw [Instances.left.step_eq, Instances.right.step_eq]
+conv in (Reg.step q.right _) => unfold Reg.step
+```
+
+`rw` exposes both calls to `Reg.step` with their wired inputs. `conv in`
+selects the call with state `q.right`. The `_` matches any input.
+The left call still matches `Reg.writeCell`. The right call is now
+`(Reg.eval q.right (Instances.right.input q both)).next`.
+
+See `exchange` and `exchangeUnfoldRight` in
+[SwapProof.lean](tests/fixtures/hierarchy/SwapProof.lean) for two proofs of
+the same property. If you first use `constructor` to split the goal into
+one claim per instance, you can rewrite and unfold within a single branch.
+
+### Compile a BX block
+
+BX declares each register, its reset value, the data inputs and the output
+ports. For example, this block exposes its old count on output and increments
+it on each clock unless reset is asserted.
+
+```
+pub block counter(clk, take: bool) -> u8 {
+    reg count: u8 = 0;
+    if take { count := count + u8:1; }
+    count
+}
+```
+
+```rust
+use xlsynth_lean::block::compile_bx;
+
+let compiled = compile_bx("counter", &source, xlsynth_bx::empty_package("counter"),
+                          Default::default(), &Default::default())?;
+let bundle = compiled.emit_readable(None)?;
+```
+
+The readable interface preserves unsigned bits, Boolean fields, positional
+tuples, fixed-size arrays and named BX structs. A struct result exposes its fields
+as output ports in BX declaration order. One output becomes the value of `observe q x`;
+several outputs become a Lean product in port order. The register and port
+types come from checked declarations. The current state argument and the next
+state returned by `step` have the same named fields. A proof can read a
+register field on either state and pass the result of one step directly to
+the next. Inside each function, the generator represents ordinary XLS values
+as bitvectors, arrays and tuples.
+
+Public source declarations live under `XLS.<full logical module>`. For
+example, importing `left.bus` and `right.bus` gives the proof author distinct
+types `XLS.left.bus.Packet` and `XLS.right.bus.Packet`. Readable DSLX functions
+use the same rule, including concrete specializations such as
+`XLS.left.bus.«choose<5>»`. Compiler-generated loop bodies take physical XLS
+values. If a loop body calls a source-declared function, its Lean definition
+calls that function by name. The called function contains the IR operations
+that compute its result.
+
+Supply the BX module name as the first argument to `compile_bx`. For block
+`controller` in `common.bx`, `XLS.common.controller q x` evaluates the block
+on state `q` and input `x` and returns the complete `XlsReadable.Evaluation`.
+A DSLX module `common.x` can contribute other declarations under the same
+namespace, such as `XLS.common.inc`. Readable emission reports an error if the
+two modules claim the same declaration. Multiple imports of one DSLX module
+within the BX import graph can share its declarations. If a separately
+supplied checked DSLX module and the BX imports both include the same DSLX
+module, call the separately supplied function via a BX
+`extern`, or omit the separate DSLX input and use the BX import.
+
+A DSLX or BX field such as `recOn` retains its proof-facing spelling, so
+`p.recOn` reads the
+source field. For a struct with such a collision, use positional construction
+and pattern matching, for example `(⟨41, true⟩ : XLS.bus.Packet)` for two fields
+declared in that order.
+
+For a two-bit DSLX enum with a constructor such as `recOn`, use the source
+spelling to construct a value (`XLS.bus.Tag.recOn`) or match it
+(`| .recOn => ...`). Lean's `cases t` tactic also works. When naming its
+tactic branches explicitly, use `| Constructors.recOn => ...` for enums
+whose constructor names overlap Lean-generated declarations.
+Lean reserves `_root_` for absolute names, so an enum that needs these
+constructor abbreviations cannot also declare a constructor named `_root_`.
+
+An enum with unused bit patterns has one extra constructor. For example,
+if a two-bit enum names only 0 and 3, match `| .«xls:unnamed» bits _ => ...`
+for both 1 and 2. The second argument proves that the bits differ from
+every named encoding. This replaces a separate constructor for each unused
+value. Two names for the same encoding refer to the same Lean value.
+Both conversions round-trip even when the hardware produces an unnamed value.
+
+A register declared as `Slot[2]` exposes a Lean vector of two `Slot` values in
+the state. Inside the block, reads and writes use the physical element type.
+Reading index 2 returns the last slot. Writing index 2 leaves both slots
+unchanged.
+
+For a BX `use` of a DSLX function, readable emission recovers supported
+parameter and result types from the checked DSLX import, including concrete
+parametric calls. The BX linker records each function's final IR symbol.
+For example, if the destination package already has a function with the
+import's IR name, the renamed import still gets its own DSLX parameter names.
+Lean uses `_root_` and `XlsCodec` to resolve generated references. The
+emitter spells those two parameter names `«xls argument _root_»` and
+`«xls argument XlsCodec»` in a public Lean signature.
+At a checked call, the caller converts physical arguments to the callee's
+declared types and converts its result to the representation the caller uses.
+An argument already represented by the same bitvector type passes directly.
+Both clock interfaces call the same functions. A proof can read
+`packet.valid` from a helper's result even when the helper computed that
+bit by selecting a tuple position. Helpers whose source signature cannot be
+represented and loop callbacks created during compilation take physical arguments.
+
+For large blocks the generator puts up to 160 graph computations in each
+leaf function. Each leaf reads the wires it needs and returns the values
+needed later. A balanced binary tree composes the leaves in dependency
+order. The physical computations supply the outputs, register updates and
+assertions for both forms of the clock step.
+
+`LeanBlockBundle::files` contains these five files in dependency order:
+
+1. `ReadableTypes.lean` - source types and total physical codecs.
+1. `Generated.lean` - helper definitions and the clock equations. Checked
+   helpers have source-typed parameters and results.
+1. `ReadableGenerated.lean` - the typed clock-step interface.
+1. `ReadableRepresentation.lean` - state and result conversions.
+1. `ReadableCorrespondence.lean` - proofs relating both clock interfaces and their traces.
+
+Callers choose where to write the files and compile them in the listed order
+to check the correspondence proofs. The proof establishes that converting the
+result of one interface gives the result of the other. Both use the same
+physical computations. Comparing execution with XLS checks the translation
+itself, and application-specific properties need their own proofs.
+
+To follow a computation, open `Generated.lean` at its public function
+definition or search for the IR node ID. To inspect the public state, inputs,
+outputs, or `step`, open `ReadableGenerated.lean`. For a standalone export
+that uses only saved block IR, use `ir-block-to-lean`.
+
+When migrating a proof that referred to a checked helper through
+`XlsBlock.Helpers` or `XlsReadable.Calls`, call its declaration under
+`XLS.<module>` with the source argument types. Scripts that build individual
+files must now compile `ReadableTypes.lean` before `Generated.lean`.
+
+## Generate a Lean interface for a BX extern
+
+The `bx-extern-to-lean` driver command generates `Interface.lean` from a
+checked BX declaration. It needs no implementation. Give it the logical
+module name, for example `--module-name tx` for a local `GrantKind` enum.
+Use `XLS.tx.GrantKind` in a specification and `XlsCodec.GrantKind.encode`
+to see the bits on the pin. Imported BX and DSLX types keep their defining
+module. For example, if `lib` declares `type VlId = u9` and
+`struct Payload { id: VlId }`, Lean emits `XLS.lib.VlId` as an abbreviation
+for `BitVec 9` and uses it for `Payload.id`. When comparing fields, the
+linker treats `VlId` and `u9` as the same type. A returned struct supplies
+the output fields in declaration order. The clock and reset are separate
+from the public data pins.
+
+When several modules declare the same extern, their checked interfaces must
+agree. Lean retains the aliases used by every declaration. The alphabetically
+first fully qualified declaration determines pin order and type spelling.
+For example, with `left::delay` and `right::delay`, a pin can use
+`XLS.left.Tag` while a specification uses `XLS.right.Tag`, regardless of
+import order.
+
+In the typed extern interface, a checked BX `bool` is a Lean `Bool`.
+Use `true` and `false` in place of `1` and `0` for those fields.
+Numeric `u1` and `s1` fields remain `BitVec 1`, as do imported DSLX
+fields whose checked type records only a one-bit width. All of these
+fields use `BitVec 1` on the raw pins.
+
+`Interface.Input` and `Interface.Output` use the source types. A property
+on the underlying pins can use `Interface.Raw.Input` and
+`Interface.Raw.Output` instead. For example, given a property
+`RawSpec.Holds` on raw traces, define the typed property as follows.
+
+```lean
+def Spec.Holds (run : (Nat → Interface.Input) → Nat → Interface.Output) : Prop :=
+  RawSpec.Holds (Interface.onRaw run)
+```
+
+`onRaw` decodes each raw input and encodes the corresponding result.
+`Interface.decode_encodeInput`, `Interface.encode_decodeInput` and the
+matching output lemmas prove both directions of the conversion.
+
+## Check a BX extern block against a Lean specification
+
+In the [delay example](examples/block_contract), the contract declares
+`extern block delay(clk, rst, x: u8, y: u8) -> u8;`. The owner supplies
+[Spec.lean](examples/block_contract/spec/Spec.lean) before choosing the
+registers or the caller.
+
+```lean
+def Spec.Holds (run : (Nat → Interface.Input) → Nat → Interface.Output) : Prop :=
+  ∀ xs, (run xs 0).out = 0 ∧ ∀ t, (run xs (t + 1)).out = (xs t).x
+```
+
+The first output after reset is zero. Each later output is the previous
+`x`, for every input stream. The [implementation](examples/block_contract/delay.ir)
+lists the `y` port first, calls a helper to select `x`, and stores one byte.
+The [alternative](examples/block_contract/pair.bx) stores a pair of bytes.
+Both can use the same specification.
+
+The [driver commands](../xlsynth-driver/README.md#bx-verify-ir-checks-a-child-independently-of-its-callers)
+compile the owner's specification with the public interface before adding
+the hardware model. `HW.lean` models the selected block and reachable
+helpers. `Binding.lean` connects data by pin name. Starting with arbitrary
+registers and data, it applies one rising edge with synchronous active-high
+reset, ignores that edge's outputs, then holds reset low. Time zero is the
+first observation after that edge.
+
+```lean
+def Target.Satisfies : Prop :=
+  ∀ (q : XlsBlock.State) (resetData : Interface.Input),
+    Spec.Holds (Binding.run q resetData)
+```
+
+The implementation author supplies [Proof.lean](examples/block_contract/proof/Proof.lean)
+with `theorem Proof.satisfies : Target.Satisfies`. The checker replays the
+proof against this generated target and rejects unapproved axioms. Review
+the specification itself, since the theorem establishes only what it asks.
+Run trusted Lean sources, as elaboration and native evaluation can execute
+code. The model currently requires a leaf block and rejects assertions
+and array operations marked `assumed_in_bounds`.
+
+The proof can be reused when a parent changes. In
+[`caller.bx`](examples/block_contract/caller.bx), `delay(y, x)` puts the
+parent's `y` on the child's `x` pin. The optional link check establishes
+that the selected caller uses the child with the verified interface.
+A property about which parent input should be delayed needs a separate
+proof about the parent.
+
+## GateFn interface and graph contract
+
+Inputs and outputs are flattened in port-list order, then least-significant bit
+first within each port. The bundle retains every port name and width, including
+zero-width ports, so Rust evaluation results can be regrouped into the original
+`Vec<IrBits>` interface.
+
+The exporter accepts arbitrary node storage order and literal nodes at arbitrary
+indices. It requires:
+
+- All references to be in bounds and the complete graph to be acyclic.
+- Every input bit to bind a unique, non-negated `AigNode::Input`.
+- Every stored input node to be bound by the `GateFn` interface.
+
+Input bindings determine input identity; the name and bit-index metadata on an
+input node do not affect evaluation. Invalid graphs return `LeanError` values.
 
 ## Evaluate through Lean
 
@@ -165,6 +475,30 @@ Responses use the same bit ordering:
 An empty string represents a zero-width vector. Lean computes and returns these
 values; it does not generate a theorem for each test vector.
 
+## Writing Lean proofs
+
+Prove the exact requested obligation. Preserve its assumptions, quantifiers
+and the semantics of its definitions. Never use `sorry`, `admit`, invented
+axioms or changes that weaken the obligation or bypass verification.
+
+Prefer proofs that introduce no additional assumptions about compiled
+computations. Avoid `native_decide`, `decide +native`, `bv_decide` and
+equivalent tactics or helpers that introduce native axioms. If no practical
+alternative works, explain why and identify the native checks introduced by
+the proof separately from those inherited from the target.
+
+For example, compare `#print axioms Target.Equivalent` and
+`#print axioms UserProof.equivalent` in a scratch module that imports
+`UserProof`. This reveals additional axioms introduced by the proof,
+including through imported helpers.
+
+Run the project's authoritative checker against the original obligation
+and report its result. For xlsynth equivalence proofs, use `g8r-lean-check`,
+`ir-fn-lean-check` or the corresponding library API. Confirm that the
+verifier successfully replayed every native check before claiming success.
+
+If the proof or verification is incomplete, state what remains.
+
 ## Check an equivalence proof
 
 Prepare a target from two `GateFn` graphs, then run a supplied proof:
@@ -200,12 +534,13 @@ def Circuit.Equivalent (lhs rhs : Circuit inputCount outputCount) : Prop :=
 ```
 
 The proof file contains a complete Lean term for `Target.Equivalent`, including
-`by` when using tactics. For example, the small three-input AND test uses:
+`by` when using tactics. For example, if both sides embed identical AAG
+contents, the circuits agree by definition.
 
 ```lean
 by
-  unfold Target.Equivalent XlsynthLean.Aig.Circuit.Equivalent
-  native_decide
+  intro inputs
+  rfl
 ```
 
 The runner generates `UserProof.lean` with `import Target`, imports for every
@@ -215,9 +550,6 @@ verbatim inside those parentheses, preserving its whitespace and literals. A
 direct term such as `Helpers.Proof.equivalent` is also accepted. The body is a
 term fragment rather than a standalone Lean module, so it does not contain
 top-level imports or a theorem declaration.
-
-This example's `native_decide` uses Lean's native execution trust and contributes
-a generated axiom to the proof.
 
 The prepared directory contains the companion support sources, `Lhs.aag`,
 `Rhs.aag`, `Target.lean`, and `Check.lean`. It can be retained
@@ -232,12 +564,9 @@ order, and Lean's `--src-deps` mode determines their compilation order. The
 selected installation must include its Lean sources.
 Generated module roots and colliding paths are rejected. Before processing
 the proof, the driver saves the compiled target and its generated dependencies.
-A separate verifier loads those originals alongside the compiled proof modules,
-replays the proof declarations through Lean's kernel, and looks up
-`UserProof.equivalent` and `Target.Equivalent` by their internal names.
-It checks that the theorem's type is definitionally equal to the generated
-proposition. User syntax can therefore help write a proof without changing the
-verifier's interpretation of the goal.
+A separate verifier loads those originals alongside the compiled proof modules.
+It looks up `UserProof.equivalent` and `Target.Equivalent` by their internal
+names so user syntax cannot change the verifier's interpretation of the goal.
 
 The runner invokes Lean directly and does not manage Lake projects. Lean's
 default solver lookup finds the bundled CaDiCaL beside the Lean executable.
@@ -246,13 +575,40 @@ The caller chooses the proof tactics.
 `check_equivalence_proof` remains a convenience API for a single proof body; it
 prepares and checks the target in a temporary directory.
 
-A successful `LeanProofOutput` means Lean accepted the named theorem at the
-generated target type. It returns `lean_version` and the captured `stdout` and
+A successful `LeanProofOutput` includes the
+[audit result](#equivalence-proof-audit), `lean_version` and the captured `stdout` and
 `stderr` from successful compilation steps. A `LeanProofFailure` retains the
 underlying `LeanError`, the Lean version if its query succeeded, and diagnostics
-from completed compilation steps and the failed process. The checker performs
-no axiom audit: Lean's normal acceptance of declarations using axioms or
-`sorry` applies.
+from completed compilation steps and the failed process.
+
+## Equivalence proof audit
+
+For both gate and IR proofs, the verifier replays proof declarations through
+Lean's kernel. The generated wrapper must still name the original
+`Target.Equivalent` as its type. A user-supplied IR theorem can spell out
+the same goal in any definitionally equal form. The verifier follows dependencies
+through helpers and generated definitions. A reachable `sorry` fails the
+audit. An unused declaration containing one does not affect it.
+
+The verifier allows `propext`, `Classical.choice` and `Quot.sound`. By
+default it also accepts an axiom asserting that a closed Boolean computation
+is true. The verifier must independently rerun the computation and get
+`true`. This replay trusts Lean's compiler. All other axioms fail.
+
+Only IR offers a stricter mode that rejects native checks. Use
+`--reject-native-checks` or
+`run_ir_function_equivalence_proof_with_policy` with
+`LeanIrAxiomPolicy::RejectNativeChecks`.
+
+On success, `LeanProofOutput.native_checks_replayed` is `Some(n)`, where
+`n` counts distinct native axioms across all dependencies. If there are
+none, the result is `Some(0)`. Generated gate targets already use
+`native_decide` to validate the AAG inputs. Even a proof by reflexivity
+inherits those checks. Rerun older gate results that lack an audit.
+
+The verifier trusts the input designs, translation and Lean toolchain.
+Elaboration and native code run with the caller's permissions. Use a
+separate sandbox for untrusted code and protect the verifier and toolchain.
 
 ## Lean semantics and conversion trust
 
@@ -305,9 +661,8 @@ one-hot selects, gates, tuples, arrays, `invoke`, and fixed-array `map`.
 PIR extension operations use the existing desugaring pass. Loop, token,
 event, block, and partial-product (`smulp`, `umulp`) operations are outside
 the supported function fragment. Array reads clamp, slices repeat the final
-element, and out-of-range writes preserve the array. For operations marked
-`assumed_in_bounds`, equivalence to a successful PIR evaluation assumes
-the promised bounds.
+element, and out-of-range writes preserve the array. As in concrete PIR
+evaluation, `assumed_in_bounds` leaves these rules unchanged.
 
 Use `LeanEvaluator::eval_ir_function_batch(&function, &argument_lists)` to
 compile the generated module using the evaluator's prepared support library. A runner
@@ -326,11 +681,72 @@ positional XLS arguments and equates the complete return values. Both parameter
 and result types must match, including array lengths, tuple nesting and bit widths.
 Parameter names may differ. For nullary functions the target is equality of the results.
 
-Proof preparation calls `export_ir_function` for each side. The generated
-function body binds each intermediate with a local `let`, so evaluation and
-proof use the same model. Proofs that unfolded a generated declaration such
-as `Generated.Lhs.ir_stage.n12` need to unfold the enclosing function or
-use `xls_cut` to reason about a helper call.
+Proof preparation calls `export_ir_function` for each side. Execution and
+proof use the same executable Lean model. For large XLS functions, the
+exporter splits the calculation into smaller typed definitions. Each
+definition accepts the inputs it needs and returns values used later.
+Groups that match exactly can reuse a definition. Each application retains
+its own arguments. For short functions that would pass many intermediate
+values between definitions, the exporter keeps those values local. It can
+group the local bindings into several Lean elaboration steps within the
+same definition.
+
+A pure function might compute thousands of words before using any of
+them. The exporter can interleave those calculations with their consumers
+if doing so keeps the number of live intermediate values within a single
+group's usual width. For example, a running sum can consume each word
+as soon as it is computed. This avoids passing a large product of saved
+words between definitions. Calls and other observable operations keep
+their existing order.
+
+A checked proof establishes a property of the generated Lean function.
+Applying that result to the original XLS implementation relies on the
+Rust exporter connecting the groups correctly. For example, swapping two
+wires of the same width could produce a function that typechecks but
+computes the wrong answer.
+
+When updating the exporter, regenerate prepared targets and rebuild their
+imports together. Existing proofs may need changes, particularly if they
+depend on generated names or the order of local `let` bindings. Compatibility
+with previously generated targets is not guaranteed.
+
+To inspect one fully applied, named XLS function, import
+`XlsynthLean.IRDecompose` and select the application with Lean's `conv`
+tactic. If the right side of an equality is `Generated.Rhs.eval x y`, write
+
+```lean
+  conv =>
+    rhs
+    xls_open
+```
+
+`xls_open` exposes the function's groups as local `let` bindings, following
+each application with its actual arguments. Calls to other XLS functions
+remain folded. Lean checks that the exposed expression is definitionally
+equal to the selected application. The command may close the goal on its own.
+
+If the next step would substitute all the local values, do that while
+opening the function.
+
+```lean
+  conv => lhs; xls_open zeta
+```
+
+For example, a body `let t := helper x; t + t` becomes
+`helper x + helper x`. The call to `helper` stays folded. This also
+substitutes explicit lets inside the arguments. Local definitions in
+the surrounding proof stay folded.
+
+The order matters for large functions. Running `zeta` after `xls_open`
+leaves an intermediate step through the full chain of lets. Lean can
+exceed its recursion limit checking that step. `xls_open zeta` lets
+Lean check the change directly. Use plain `xls_open` when the names
+or the shared intermediate values help with the proof.
+
+Use `xls_cut` when a proof can proceed from a helper's contract without
+opening its implementation.
+
+See [Writing Lean proofs](#writing-lean-proofs) for guidance on choosing tactics.
 
 Supply a Lean module and its theorem name using `LeanIrProofSources`, then call
 `run_ir_function_equivalence_proof`. For example, when the left graph computes
@@ -347,16 +763,124 @@ theorem Adder.equivalent : Target.Equivalent := by
 ```
 
 Select `Adder.equivalent` with `--proof-theorem` in the driver or `proof_theorem`
-in the Bazel rule. Supply any modules imported by `Adder.lean` as additional
+in the Bazel rule. Supply your project's helper modules as additional
 sources. The driver generates a wrapper that imports `Adder` and references the
 selected theorem by its qualified name. The final verifier uses the original
 compiled target to check the theorem, its defining module, and the wrapper's
-reference to it.
+reference to it. See the [equivalence proof audit](#equivalence-proof-audit)
+for allowed assumptions and the IR option to reject native checks.
+
+Vector packing combines ranges of elements, with index zero in the low
+bits as before. Proofs that relied on reducing `Packed.pack` directly to
+a fold may need to import `XlsynthLean.IRProof` and use
+`rw [XlsynthLean.IR.pack_vector_eq_foldr]`.
 
 Import `XlsynthLean.IRProof` for selector and shift lemmas and the
-`ir_bv_normalize` tactic. For bit-vector obligations,
-`ir_bv_normalize <;> bv_decide` introduces hypotheses, rewrites common XLS
-operations, and submits remaining goals to Lean's bit-vector solver.
+`ir_bv_normalize` tactic, which introduces hypotheses and rewrites common
+XLS operations. Using `bv_decide` on remaining goals adds native checks
+for the solver's certificates.
+
+### Using the tactic library
+
+In an `ir-fn-lean-check` proof, import the library alongside the generated
+target. For example, when both exports implement the same passthrough function
+with two inputs, the entire proof can be
+
+```lean
+import Target
+import XlsynthTactics
+
+theorem passthrough_eq : Target.Equivalent := by
+  intro unused values
+  xls_kernel_rfl
+```
+
+One import gives you `xls_kernel_rfl`, `xls_project_bit` and the existing
+IR tactics `xls_unfold`, `ir_bv_normalize` and `xls_cut`. In a standalone
+Lean project, import `XlsynthTactics.KernelRfl` or
+`XlsynthTactics.ProjectBit` individually to skip the IR library.
+
+The installed checker supplies the library offline. List only your own
+helpers as proof sources. The checker follows imports and replays the
+proof modules against the fixed target. If you previously copied a tactic
+into your project, remove the copy. A conflicting copy is an error.
+
+For `g8r-lean-check`, the proof body is a term. Put the import in a helper
+listed with `--proof-source`. The generated wrapper imports that helper.
+
+For an ordinary Lean project, add the [Lake package](lean/lakefile.toml) to
+your `lakefile.toml`. Replace the revision below with the commit used to
+build your driver and use the matching [Lean version](lean/lean-toolchain).
+
+```toml
+[[require]]
+name = "xlsynth_tactics"
+git = { url = "https://github.com/xlsynth/xlsynth-crate.git", subDir = "xlsynth-lean/lean" }
+rev = "<commit>"
+```
+
+For a local checkout, replace `git` and `rev` with
+`path = "../xlsynth-crate/xlsynth-lean/lean"`.
+Run `lake update` and `lake build`. The package supplies the tactics.
+The `Target` module in the example comes from the exported proof target.
+
+To publish another tactic, add its Lean module under
+[`XlsynthTactics/`](lean/XlsynthTactics) and import it from
+[`XlsynthTactics.lean`](lean/XlsynthTactics.lean). Cargo packages the
+directory automatically.
+
+### Checking a large equality by reduction
+
+Try `xls_kernel_rfl` when `rfl` is slow on two large circuit expressions that
+compute the same term by unfolding definitions. It asks the kernel to compare
+the two sides directly, then supplies a reflexivity proof. It requires an
+equality with no unresolved metavariables. If the kernel finds a mismatch,
+the tactic reports it so `first` can try another tactic. The comparison
+itself can be expensive.
+
+```lean
+import XlsynthTactics.KernelRfl
+
+example (a b : BitVec 8) (h : a = b) : a = b := by
+  first | xls_kernel_rfl | exact h
+```
+
+The [examples](tests/fixtures/KernelRflExamples.lean) include the passthrough
+proof and cases where the tactic leaves the goal for another tactic.
+
+After regenerating a model,
+`theorem model_eq : New.eval = Old.eval := rfl` can hit the recursion
+limit. Lean can check the equality and still exceed the limit while
+registering the theorem for `dsimp`. Try `:= by rfl` first. If the
+comparison itself hits the recursion limit, try
+`:= by xls_kernel_rfl`.
+
+Both tactic forms skip the registration. If `dsimp only [model_eq]`
+stops rewriting a goal like `P New.eval` in a client proof, use
+`rw [model_eq]` to get `P Old.eval`.
+
+### Following a single bit through a packed word
+
+Use `xls_project_bit` when the left side of an equality reads one bit at a
+known position. It follows that bit through concatenation, slicing, resizing
+and bitwise OR. For example, the first bit above a three-bit tag comes from
+bit zero of the payload, whatever computed the payload.
+
+```lean
+import XlsynthTactics.ProjectBit
+
+example (payload : BitVec 5) (tag : BitVec 3) :
+    (payload ++ tag).getLsbD 3 = payload.getLsbD 0 := by
+  xls_project_bit
+```
+
+Widths, indices and slice offsets on the selected path must reduce to numbers.
+The tactic can leave other operations as symbolic source bits. It checks the
+proof against the goal immediately. If the result needs a hypothesis or more
+simplification, use `first` to try another tactic on failure.
+
+See the [examples](tests/fixtures/ProjectBitExamples.lean) for a whole-word proof and
+a fallback that uses a hypothesis.
 
 ### Factoring a proof at helper calls
 
@@ -381,8 +905,9 @@ order and states a proposition about its result, which can be a bit vector,
 tuple, or array. The optional `expect` checks the number of reachable direct
 calls. Without `as`, result names start with `cut`. To compose multiple levels
 of the call graph, prove a stage contract
-and use it in its caller. `xls_unfold helper` expands the helper's own
-reachable SSA nodes while preserving calls to other functions.
+and use it in its caller. `xls_unfold helper` simplifies using the named
+definition. To inspect the helper's groups, select its fully applied call
+with `conv` and run `xls_open`.
 
 Lean metaprograms that used `exportedNodes` or the declaration names in
 `CallSlice.downstream` can inspect local expressions inside a callback. For example,
@@ -398,21 +923,6 @@ which arguments correspond to each numbered hypothesis.
 The routing example applies distinct contracts on the two sides of an
 equivalence. [Routing proof](tests/fixtures/decomposition/RouteProof.lean)
 
-The checker inspects the theorem's transitive axiom dependencies. By default it permits
-Lean's `propext`, `Classical.choice` and `Quot.sound`, and replays closed Boolean
-checks from native tactics with Lean's compiler, including the LRAT checks
-used by `bv_decide`. A successful IR audit returns the number of distinct checks
-replayed in `LeanProofOutput.native_checks_replayed`. Use
-`run_ir_function_equivalence_proof_with_policy` with `LeanIrAxiomPolicy::RejectNativeChecks`
-to allow only those three axioms. The verifier reports the first disallowed dependency
-even if it comes from an imported helper theorem. SAT search can still supply evidence
-for a kernel-checked proof term. Unproved assumptions and `sorry` fail either policy. This
-uses the same independent root-type check as the AIG proof runner. Proof
-elaboration and native computation run with the caller's OS permissions.
-Running untrusted code requires a separate sandbox that protects the toolchain
-and the verification process. The supplied IR, translator, and Lean toolchain
-are trusted inputs.
-
 ## Validation
 
 Run the Rust-only tests with
@@ -421,13 +931,18 @@ Run the Rust-only tests with
 cargo test -p xlsynth-lean
 ```
 
-To also run the AIG and XLS IR evaluation and proof tests, enable `lean-tests`
+To also run the AIG, XLS IR and block trace evaluation and proof tests, enable `lean-tests`
 and set `XLSYNTH_LEAN` to the executable from the [pinned toolchain](lean/lean-toolchain).
 
 ```sh
 XLSYNTH_LEAN=/path/to/lean/bin/lean \
   cargo test -p xlsynth-lean --features lean-tests
 ```
+
+With the same `XLSYNTH_LEAN` setting, run the CLI proof tests with
+`cargo test -p xlsynth-driver --features lean-tests --test g8r_lean_test`.
+
+The block tests check BX field order across a BX constructor and a separately compiled DSLX selector.
 
 Ubuntu 24.04 CI runs this suite with the official Linux x86-64 Lean release.
 When updating `lean/lean-toolchain`, update the [release checksum](../scripts/lean_linux_x64.sha256) to match.
@@ -442,4 +957,21 @@ XLSYNTH_LEAN=/path/to/lean/bin/lean \
     -- -max_total_time=300
 ```
 
-See the repository's `FUZZ.md` for the target's coverage and failure diagnostics.
+For a stateful block, `LeanEvaluator::eval_block_trace` takes an initial register
+state and one input vector per clock. Each result contains the outputs observed
+on that clock, the register values carried into the next clock, and assertion
+results keyed by instance path and source check. Ports and local registers use
+declaration order. Descendant registers follow in instance order, recursively.
+Each value has its declared XLS type, including
+arrays, tuples, and bit vectors of any supported width (even `bits[0]`).
+
+To compare generated block traces against the PIR interpreter, run:
+
+```sh
+XLSYNTH_LEAN=/path/to/lean/bin/lean \
+  cargo fuzz run --fuzz-dir xlsynth-lean/fuzz \
+    --features external-lean --sanitizer none fuzz_block_lean_eval \
+    -- -max_total_time=300
+```
+
+See the repository's `FUZZ.md` for fuzz target coverage and failure diagnostics.

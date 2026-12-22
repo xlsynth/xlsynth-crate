@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package xlsynth.hoist;
+
+// Requests are resolved together against the original block hierarchy.
+message HoistConfig {
+  repeated HoistSpec hoists = 1;
+}
+
+message HoistSpec {
+  // Each dotted path starts at the input top and selects all replicas.
+  repeated string instance_paths = 1;
+
+  // Omit this field when the caller supplies the implementation.
+  optional string emit_block = 2;
+
+  reserved 3;
+  reserved "port_names";
+
+  // Bind each non-clock port once. The same bindings apply to every path.
+  repeated PortBinding ports = 4;
+}
+
+message PortBinding {
+  string instance_port = 1;
+
+  // All selected endpoints of a net must agree on whether it is external.
+  oneof connection {
+    // Create this port on the enclosing logic, even for a feedthrough.
+    string hoisted_port = 2;
+    // Set to true to wire in the wrapper without adding a logic port.
+    bool external = 3;
+  }
+}

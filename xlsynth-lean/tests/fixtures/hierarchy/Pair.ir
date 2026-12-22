@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package checks
+
+// The parent leaves this output unused. The unreset register still updates,
+// and the assertion observes the previous sample.
+block Monitor(clk: clock, sample: bits[4], delayed: bits[4]) {
+  reg prev(bits[4])
+  sample: bits[4] = input_port(name=sample, id=1)
+  old: bits[4] = register_read(register=prev, id=2)
+  w: () = register_write(sample, register=prev, id=3)
+  ok: bits[1] = or_reduce(old, id=4)
+  tok: token = after_all(id=5)
+  assert.6: token = assert(tok, ok, message="zero sample", label="nonzero", id=6)
+  delayed: () = output_port(old, name=delayed, id=7)
+}
+
+block Cell(clk: clock, rst_n: bits[1], en: bits[1], d: bits[4], out: bits[4]) {
+  #![reset(port="rst_n", asynchronous=false, active_low=true)]
+  reg q(bits[4], reset_value=2)
+  instantiation monitor(block=Monitor, kind=block)
+  rst_n: bits[1] = input_port(name=rst_n, id=8)
+  en: bits[1] = input_port(name=en, id=9)
+  d: bits[4] = input_port(name=d, id=10)
+  old: bits[4] = register_read(register=q, id=11)
+  w: () = register_write(d, register=q, load_enable=en, reset=rst_n, id=12)
+  drive: () = instantiation_input(old, instantiation=monitor, port_name=sample, id=13)
+  unused: bits[4] = instantiation_output(instantiation=monitor, port_name=delayed, id=14)
+  out: () = output_port(old, name=out, id=15)
+}
+
+top block Pair(clk: clock, west_n: bits[1], east_n: bits[1], west_en: bits[1], east_en: bits[1],
+               count: bits[1], left: bits[4], right: bits[4]) {
+  #![reset(port="west_n", asynchronous=false, active_low=true)]
+  instantiation west(block=Cell, kind=block)
+  instantiation east(block=Cell, kind=block)
+  west_n: bits[1] = input_port(name=west_n, id=16)
+  east_n: bits[1] = input_port(name=east_n, id=17)
+  west_en: bits[1] = input_port(name=west_en, id=18)
+  east_en: bits[1] = input_port(name=east_en, id=19)
+  count: bits[1] = input_port(name=count, id=20)
+  a: bits[4] = instantiation_output(instantiation=west, port_name=out, id=21)
+  b: bits[4] = instantiation_output(instantiation=east, port_name=out, id=22)
+  one: bits[4] = literal(value=1, id=23)
+  inc: bits[4] = add(a, one, id=24)
+  d: bits[4] = sel(count, cases=[b, inc], id=25)
+  wr: () = instantiation_input(west_n, instantiation=west, port_name=rst_n, id=26)
+  we: () = instantiation_input(west_en, instantiation=west, port_name=en, id=27)
+  wd: () = instantiation_input(d, instantiation=west, port_name=d, id=28)
+  er: () = instantiation_input(east_n, instantiation=east, port_name=rst_n, id=29)
+  ee: () = instantiation_input(east_en, instantiation=east, port_name=en, id=30)
+  ed: () = instantiation_input(a, instantiation=east, port_name=d, id=31)
+  distinct: bits[1] = ne(a, b, id=32)
+  tok: token = after_all(id=33)
+  check: token = assert(tok, distinct, message="equal cells", label="different", id=34)
+  left: () = output_port(a, name=left, id=35)
+  right: () = output_port(b, name=right, id=36)
+}

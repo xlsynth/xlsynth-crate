@@ -110,10 +110,10 @@ Inputs, register reads, and instance outputs retain their cycle dependencies.
 
 Expression materialization separates mandatory lowering constraints from
 readability heuristics. Arithmetic width boundaries, packed arrays, and operand
-roles requiring a named reference are mandatory. In particular, each nonzero-width
-array-update index uses an explicitly sized `logic` signal, so comparison against
-a `genvar` cannot widen the index's computation. Ports and register reads already
-provide such signals; zero-width indices use their unique constant-zero value.
+roles requiring a named reference are mandatory. In particular, nonzero-width
+array-update indices compared against a `genvar` use explicitly sized `logic`
+signals so the comparison cannot widen the index's computation. Ports and
+register reads already provide such signals; zero-width indices are always zero.
 Explicit node names, multiple uses, and `max_inline_depth` provide additional
 readability boundaries. `separate_lines` forces assignments throughout; increasing
 the inline-depth limit never disables mandatory materialization.
@@ -154,13 +154,19 @@ the behavioral model or opaque port interface for the chosen configuration.
 Use `input_casts={mode:"pkg::mode_t"}` on either external block kind to emit
 `.mode(pkg::mode_t'(signal))` when `mode` is connected to `signal`.
 
-The emitter requires the selected block, its instantiated children, and
-behavioral models to be free of `invoke` nodes. The `block2sv` CLI runs
-`inline_invokes_for_codegen` before emission. Rust callers can run the same
-stage to inline nested calls, including their assertions, coverage, and traces,
-while preserving register boundaries. Use an explicit external instantiation
-for a function marked `#[ffi_proto]`. Lower `map` operations and unroll
-`counted_for` loops before emission.
+The `block2sv` CLI inlines ordinary calls throughout the selected hierarchy,
+including behavioral models. It unrolls `counted_for` loops and expands `map`
+operations in emitted modules. By default, the `block2sv` CLI has no cap on
+additional IR nodes. Set `--max-rtl-expansion-nodes` to bound expansion across
+emitted modules and their nested calls. Vastly runs in `bx-test` and the Rust
+preparation APIs default to 16,777,216 additional nodes. Vastly runs include
+behavioral models and charge each expanded instance to the budget.
+The same flag overrides the `bx-test` limit. Rust callers can pass a node count to
+`inline_invokes_for_codegen_with_limit` or `flatten_block_for_codegen_with_limit`.
+The inliner separately limits the source positions copied from nested calls.
+Inlining preserves register boundaries and copies assertions, coverage, and
+traces from helpers. Use an explicit external instantiation for a function
+marked `#[ffi_proto]`.
 
 Name collisions use double-underscore suffixes such as `add_3__1`.
 Emitted ports (including clocks), instance names, and assertion/coverage labels
@@ -177,9 +183,14 @@ access. Guards are also omitted when the index bit width cannot represent an
 out-of-bounds value, independently for each indexed dimension. Set
 `array_index_bounds_checking` to `false` to request stock-XLS-compatible
 unchecked indexing. Array slices retain their defined clamping semantics in
-either configuration. Indexed array updates, including multidimensional arrays,
-packed subarrays, and tuple elements, use compact SystemVerilog generate
-loops. Multi-element array slices use the same generated-element structure.
+either configuration.
+
+For constant indices, an array update assigns the replacement directly and
+copies the unchanged ranges on either side. This also applies to constants
+exposed by unrolling `counted_for`. Each indexed dimension adds at most two
+range assignments, even for packed subarrays and tuple elements. An out-of-bounds
+update leaves the entire array unchanged. Dynamic updates and multi-element
+array slices use SystemVerilog generate loops.
 Loop variables use short names such as `__i0` and `__i1`, reused across sibling
 loops; labels use `gen__<signal>_<dimension>`. Collision suffixes prevent
 shadowing module signals.

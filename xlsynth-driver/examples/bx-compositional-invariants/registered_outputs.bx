@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub fn masked(value: bool, mask: bool) -> bool { value ^ mask }
+pub fn on_edge(value: bool, reset: bool) -> bool {
+    if reset { false } else { value }
+}
+pub fn same_bit(left: bool, right: bool) -> bool { left == right }
+
+#[invariant]
+block child_registered(clk, rst, data: bool) -> bool {
+    reg output_q: bool = false;
+    reg reference_q: bool = false;
+    output_q := data;
+    reference_q := data;
+    same_bit(output_q, reference_q)
+}
+
+#[invariant]
+block parent_registered(clk, rst, data: bool, mask: bool) -> bool {
+    reg output_q: bool = false;
+    reg reference_q: bool = false;
+    output_q := data;
+    reference_q := data;
+    same_bit(output_q, reference_q)
+}

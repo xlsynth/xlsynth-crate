@@ -2,9 +2,9 @@
 target/
 .vscode
 .cursor
-xlsynth-aug-opt/fuzz/Cargo.lock
-xlsynth-aug-opt/fuzz/corpus/
-xlsynth-aug-opt/fuzz/artifacts/
+xlsynth-pir-opt/fuzz/Cargo.lock
+xlsynth-pir-opt/fuzz/corpus/
+xlsynth-pir-opt/fuzz/artifacts/
 xlsynth-bx/fuzz/corpus/
 xlsynth-bx/fuzz/artifacts/
 xlsynth-g8r/fuzz/Cargo.lock

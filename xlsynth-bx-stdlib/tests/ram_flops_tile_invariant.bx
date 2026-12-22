@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use ram_addr_decoder::addr_width;
+use ram_flops_tile_block::br_ram_flops_tile;
+
+// Pass every legal transaction through unchanged. Drop writes for a cycle
+// with an active out-of-range address or two active writers to the same row.
+fn legal_writes<D: u32, WP: u32>(valid: bits[WP], addr: bits[addr_width(D)][WP]) -> bits[WP] {
+    let legal = for (p, ok): (u32, bool) in 0..WP {
+        let unique = for (q, unique): (u32, bool) in 0..WP {
+            unique && (p == q || !valid[q+:u1] || addr[p] != addr[q])
+        }(true);
+        ok && (!valid[p+:u1] || ((addr[p] as u32) < D && unique))
+    }(true);
+    if legal { valid } else { 0 }
+}
+
+// Keep one arbitrary read port on one arbitrary row to expose the memory
+// relation to induction. Other read ports can change address on every cycle.
+// Check idle reads of the row too; only rd_data_valid follows rd_addr_valid.
+block tracked_row<D: u32, W: u32, WP: u32, RP: u32, PARTIAL: bool, WORD_WIDTH: u32,
+                  BYPASS: bool, RESET_MEM: bool, WORDS: u32 = {W / WORD_WIDTH}>
+    (clk, rst, wr_valid: bits[WP], wr_addr: bits[addr_width(D)][WP], wr_data: bits[W][WP],
+     wr_word_en: bits[W / WORD_WIDTH][WP], rd_valid: bits[RP], rd_addr: bits[addr_width(D)][RP])
+    -> bool {
+    reg pick_row: bits[addr_width(D)];
+    reg pick_port: bits[addr_width(RP)];
+    pick_row := pick_row;
+    pick_port := pick_port;
+    let row = if (pick_row as u32) < D { pick_row } else { 0 };
+    let port = if (pick_port as u32) < RP { pick_port } else { 0 };
+    let reads = update(rd_addr, port, row);
+    let writes = legal_writes<D, WP>(wr_valid, wr_addr);
+    let tile = br_ram_flops_tile<D, W, WP, RP, PARTIAL, WORD_WIDTH, BYPASS, RESET_MEM>(
+        writes, wr_addr, wr_data, wr_word_en, rd_valid, reads);
+
+    let (enabled, data) = for (p, selected): (u32, (bits[WORDS], bits[W])) in 0..WP {
+        if writes[p+:u1] && wr_addr[p] == row {
+            (if PARTIAL { wr_word_en[p] } else { !bits[WORDS]:0 }, wr_data[p])
+        } else { selected }
+    }((0, 0));
+
+    // A write establishes the value of just its enabled words. Memory reset
+    // establishes zero in all words. Without memory reset the initial known
+    // mask is arbitrary, including all-zero. Sample untouched words on reset
+    // so any initially tracked words start with the DUT's arbitrary contents.
+    // On later resets those samples must already agree with the reference.
+    reg known: bits[WORDS];
+    reg last: bits[WORD_WIDTH][WORDS];
+    known := if rst && RESET_MEM { !bits[WORDS]:0 } else { known | enabled };
+    last := map(0..WORDS, |word| {
+        let start = word * WORD_WIDTH;
+        if rst && RESET_MEM { 0 } else if enabled[word+:u1] { data[start+:bits[WORD_WIDTH]] }
+        else if rst { tile.rd_data[port][start+:bits[WORD_WIDTH]] } else { last[word] }
+    });
+
+    for (p, ok): (u32, bool) in 0..RP {
+        let matches = for (word, matches): (u32, bool) in 0..WORDS {
+            let start = word * WORD_WIDTH;
+            let forward = BYPASS && enabled[word+:u1];
+            let expected = if forward { data[start+:bits[WORD_WIDTH]] } else { last[word] };
+            matches && (!(forward || known[word+:u1]) ||
+                        tile.rd_data[p][start+:bits[WORD_WIDTH]] == expected)
+        }(true);
+        ok && ((D > 1 && reads[p] != row) || matches)
+    }(tile.rd_data_valid == rd_valid)
+}
+
+#[invariant]
+block single_entry(clk, rst, wr_valid: u2, wr_addr: u1[2], wr_data: u4[2], wr_word_en: u2[2],
+                   rd_valid: u2, rd_addr: u1[2]) -> bool {
+    let matches = tracked_row<1, 4, 2, 2, true, 2, true, false>(
+        wr_valid, wr_addr, wr_data, wr_word_en, rd_valid, rd_addr);
+    matches
+}
+
+#[invariant]
+block full_write(clk, rst, wr_valid: u1, wr_addr: u2[1], wr_data: u4[1], wr_word_en: u1[1],
+                 rd_valid: u2, rd_addr: u2[2]) -> bool {
+    let matches = tracked_row<3, 4, 1, 2, false, 4, false, false>(
+        wr_valid, wr_addr, wr_data, wr_word_en, rd_valid, rd_addr);
+    matches
+}
+
+#[invariant]
+block masked_writes(clk, rst, wr_valid: u2, wr_addr: u2[2], wr_data: u6[2], wr_word_en: u3[2],
+                    rd_valid: u2, rd_addr: u2[2]) -> bool {
+    let stored = tracked_row<3, 6, 2, 2, true, 2, false, false>(
+        wr_valid, wr_addr, wr_data, wr_word_en, rd_valid, rd_addr);
+    let forwarded = tracked_row<3, 6, 2, 2, true, 2, true, false>(
+        wr_valid, wr_addr, wr_data, wr_word_en, rd_valid, rd_addr);
+    let cleared = tracked_row<3, 6, 2, 2, true, 2, false, true>(
+        wr_valid, wr_addr, wr_data, wr_word_en, rd_valid, rd_addr);
+    let cleared_forwarded = tracked_row<3, 6, 2, 2, true, 2, true, true>(
+        wr_valid, wr_addr, wr_data, wr_word_en, rd_valid, rd_addr);
+    stored && forwarded && cleared && cleared_forwarded
+}

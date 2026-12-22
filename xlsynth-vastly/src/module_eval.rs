@@ -10,6 +10,7 @@ use crate::Value4;
 use crate::ast::Expr as VExpr;
 use crate::compiled_module::CompiledSeqBlock;
 use crate::compiled_module::State;
+use crate::eval::slice_bounds;
 use crate::packed::packed_index_selection_if_in_bounds;
 use crate::sv_ast::Lhs;
 use crate::sv_ast::Stmt;
@@ -234,17 +235,14 @@ fn apply_nba(
             }
             Ok(())
         }
-        Lhs::Slice { base, msb, lsb } => {
+        Lhs::Slice { base, msb, lsb, .. } => {
             let info = m
                 .decls
                 .get(base)
                 .ok_or_else(|| Error::Parse(format!("no decl for {base}")))?;
             let msb_v = eval_expr(msb, env)?;
             let lsb_v = eval_expr(lsb, env)?;
-            let (Some(msb_u), Some(lsb_u)) = (
-                msb_v.to_u32_saturating_if_known(),
-                lsb_v.to_u32_saturating_if_known(),
-            ) else {
+            let Some((msb_u, lsb_u)) = slice_bounds(&msb_v, &lsb_v)? else {
                 let pb = ensure_pending(pending, base, info.width);
                 for i in 0..(info.width as usize) {
                     pb.bits[i] = Some(LogicBit::X);

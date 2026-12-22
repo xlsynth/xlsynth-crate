@@ -5,14 +5,14 @@
 
 #![allow(unused)]
 
-use std::collections::{BTreeMap, HashMap, hash_map::OccupiedError};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::OccupiedError};
 
 use crate::{IrFormatPreference, IrValue};
 
 use crate::{ir, ir_parser, ir_utils::operands};
 
 pub use crate::inout::{InoutBinding, InoutPiece};
-pub use crate::ir_block::{Block, BlockPort, BlockReset, InoutNet};
+pub use crate::ir_block::{Block, BlockPort, BlockReset, InoutNet, RegisterAccesses};
 
 pub use xlsynth_ir_value::{ArrayTypeData, StartAndLimit, Type};
 
@@ -30,7 +30,7 @@ pub fn ext_normalize_left_result_type(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Binop {
     Add,
     Sub,
@@ -65,6 +65,17 @@ pub enum Binop {
     Smod,
 
     Gate,
+}
+
+impl Binop {
+    /// Whether exchanging the operands preserves the entire result.
+    pub fn is_commutative(self) -> bool {
+        // For partial products only the sum of the two results is specified.
+        matches!(
+            self,
+            Self::Add | Self::Eq | Self::Ne | Self::Umul | Self::Smul
+        )
+    }
 }
 
 pub fn operator_to_binop(operator: &str) -> Option<Binop> {
@@ -134,7 +145,7 @@ pub fn binop_to_operator(binop: Binop) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Unop {
     Neg,
     Not,
@@ -213,6 +224,17 @@ pub enum NaryOp {
     Concat,
 }
 
+impl NaryOp {
+    /// Whether permuting the operands preserves the result. NAND and NOR
+    /// are commutative even though they are not associative.
+    pub fn is_commutative(self) -> bool {
+        matches!(
+            self,
+            Self::And | Self::Or | Self::Xor | Self::Nand | Self::Nor
+        )
+    }
+}
+
 pub fn operator_to_nary_op(operator: &str) -> Option<NaryOp> {
     match operator {
         "and" => Some(NaryOp::And),
@@ -249,7 +271,7 @@ pub struct ExtNaryAddTerm {
     pub negated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NodePayload {
     Nil,
     /// A function parameter; its name, type, and textual ID belong to the node.
@@ -497,6 +519,25 @@ pub enum NodePayload {
 }
 
 impl NodePayload {
+    /// Whether this operation directly produces an observable event, even
+    /// when its result is unused. Calls inherit effects from their callees.
+    /// Block ports and register writes are separate scheduling roots.
+    pub fn is_side_effecting(&self) -> bool {
+        matches!(
+            self,
+            Self::Assert { .. } | Self::Trace { .. } | Self::Cover { .. }
+        )
+    }
+
+    /// The function referenced by this operation, even for an empty iteration.
+    pub fn callee_name(&self) -> Option<&str> {
+        match self {
+            Self::Invoke { to_apply, .. } | Self::Map { to_apply, .. } => Some(to_apply),
+            Self::CountedFor { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
     pub fn is_extension_op(&self) -> bool {
         matches!(
             self,
@@ -1050,23 +1091,20 @@ pub struct Node {
 }
 
 impl Node {
-    /// Returns an assigned name, excluding reserved operator-ID spellings.
-    pub(crate) fn assigned_name(&self) -> Option<&str> {
-        self.name.as_deref().filter(|name| {
-            !name.rsplit_once('.').is_some_and(|(op, id)| {
-                op == self.payload.get_operator()
-                    && !id.is_empty()
-                    && id.bytes().all(|digit| digit.is_ascii_digit())
-            })
-        })
-    }
-
-    /// Replaces an operation while retaining only a user-assigned name.
-    pub(crate) fn replace_payload(&mut self, payload: NodePayload) {
-        if self.assigned_name().is_none() {
+    /// Replaces an operator, preserving its ID, source positions and any
+    /// user-assigned name. Explicit `operator.<id>` names follow the new
+    /// operator.
+    pub fn replace_payload(&mut self, replacement: NodePayload) {
+        if self
+            .name
+            .as_deref()
+            .and_then(|name| name.strip_prefix(self.payload.get_operator()))
+            .and_then(|suffix| suffix.strip_prefix('.'))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        {
             self.name = None;
         }
-        self.payload = payload;
+        self.payload = replacement;
     }
 
     /// Returns a parameter's required name from its canonical graph node.
@@ -1279,6 +1317,31 @@ pub struct NodeGraph {
 }
 
 impl NodeGraph {
+    /// Collects node, port and label names that must remain unique when
+    /// inlining.
+    pub(crate) fn occupied_node_names(&self) -> HashSet<String> {
+        let mut names: HashSet<_> = self
+            .nodes
+            .iter()
+            .filter_map(|node| node.name.clone())
+            .collect();
+        for node in &self.nodes {
+            match &node.payload {
+                NodePayload::InputPort { name, .. }
+                | NodePayload::ExtInoutPort { name, .. }
+                | NodePayload::OutputPort { name, .. }
+                | NodePayload::Assert { label: name, .. }
+                | NodePayload::Cover { label: name, .. } => {
+                    names.insert(name.clone());
+                }
+                _ => {
+                    // Other operations have no additional module-scoped names.
+                }
+            }
+        }
+        names
+    }
+
     /// Rejects resolved pin operations before a consumer projects the graph to
     /// two-state values.
     pub fn reject_inouts(&self, backend: &str) -> Result<(), String> {
@@ -1734,7 +1797,7 @@ impl FileTable {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Pos {
     pub fileno: usize,
     pub lineno: usize,
@@ -1754,6 +1817,39 @@ pub type PosData = Vec<Pos>;
 pub enum MemberType {
     Function,
     Block,
+}
+
+/// Textual IR to produce at a tool boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrFormat {
+    /// Preserve PIR extension operations and declarations.
+    Pir,
+    /// Emit upstream XLS IR using the selected extension lowering.
+    XlsCompatible {
+        extension_lowering: ExtensionLowering,
+    },
+}
+
+/// How to represent PIR extension operations in upstream XLS IR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionLowering {
+    /// Expand each operation into ordinary XLS nodes.
+    Desugar,
+    /// Call generated FFI helpers so PIR can recover the operations after XLS
+    /// optimization.
+    AsFfi,
+}
+
+impl IrFormat {
+    /// XLS-compatible output with inline expansion of extension operations.
+    pub const XLS_COMPATIBLE: Self = Self::XlsCompatible {
+        extension_lowering: ExtensionLowering::Desugar,
+    };
+
+    /// XLS-compatible output with recoverable extension operations.
+    pub const XLS_COMPATIBLE_WITH_FFI: Self = Self::XlsCompatible {
+        extension_lowering: ExtensionLowering::AsFfi,
+    };
 }
 
 #[derive(Debug, Clone)]
@@ -1916,6 +2012,12 @@ impl InstantiationKind {
 #[derive(Debug, Clone)]
 pub struct Instantiation {
     pub name: String,
+    /// Explicit name at the source instantiation site. Unrolled replicas can
+    /// share a source name while their concrete names remain distinct.
+    pub source_name: Option<String>,
+    /// Zero-based iteration ordinals, outermost first. Absent outside unrolled
+    /// loops.
+    pub source_replica_index: Option<Vec<usize>>,
     /// Referenced block or foreign function, or the module name of an opaque
     /// extern.
     pub block: String,
@@ -1923,6 +2025,35 @@ pub struct Instantiation {
 }
 
 impl Instantiation {
+    pub(crate) fn validate_source_site(&self) -> Result<(), String> {
+        if let Some(name) = &self.source_name {
+            if !self.kind.is_block() {
+                return Err(format!(
+                    "source_name requires a modeled block instantiation, got '{}'",
+                    self.name
+                ));
+            }
+            if !crate::ir_builder::is_valid_identifier(name) {
+                return Err(format!(
+                    "invalid source_name '{name}' for instantiation '{}'",
+                    self.name
+                ));
+            }
+        }
+        if let Some(index) = &self.source_replica_index {
+            if self.source_name.is_none() {
+                return Err(format!(
+                    "source_replica_index requires a source_name on '{}'",
+                    self.name
+                ));
+            }
+            if index.is_empty() {
+                return Err(format!("empty source_replica_index on '{}'", self.name));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the package block expanded by graph-based analysis.
     pub fn referenced_block(&self) -> Option<&str> {
         self.kind.is_block().then_some(self.block.as_str())
@@ -1948,10 +2079,9 @@ impl Package {
             let block_uses_extensions = match member {
                 PackageMember::Block(block) => {
                     !block.inout_nets.is_empty()
-                        || block
-                            .instantiations
-                            .iter()
-                            .any(|instance| instance.kind.is_external_block())
+                        || block.instantiations.iter().any(|instance| {
+                            instance.source_name.is_some() || instance.kind.is_external_block()
+                        })
                 }
                 PackageMember::Function(_) => false,
             };

@@ -15,15 +15,16 @@ use crate::ImportOptions;
 use crate::ast::{
     BinaryOp, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock, ExternFn,
     ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm, MatchPattern,
-    Module, Param, SourceNode, SourcePosition, SourceSpan, Stmt, StructArgument, StructDef,
-    StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
+    Module, Param, SourceNode, SourcePosition, SourceSpan, StatementOrigin, Stmt, StructArgument,
+    StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
 };
 use crate::dslx_import::ImportResolver;
+use crate::import_structs::{CapturedSources, ImportBackend, TypeCapture};
 use crate::infer_literal::{
     CommonTypeHint, ContextOperands, InferredBindings, WidthLookup, binding_widths,
     check_argument_widths, check_match_operand_width, check_result_width, common_type_hint,
-    context_operands, has_common_bit_type, has_concrete_leaf_type, minimum_operand_type,
-    minimum_type, projected_type_compatible, unify_inferred_members,
+    context_operands, has_callback_fold_result, has_common_bit_type, has_concrete_leaf_type,
+    minimum_operand_type, minimum_type, projected_type_compatible, unify_inferred_members,
 };
 use crate::parser::{character_or_bool_digits, explicit_width_hint};
 use crate::warnings::WarningCollector;
@@ -35,6 +36,7 @@ pub(crate) use builtin_calls::{BUILTIN_PREFIX, is_call_builtin};
 mod callables;
 mod counted_for;
 mod enums;
+mod from_bits;
 mod function_specializations;
 mod generic_blocks;
 mod generic_inputs;
@@ -52,18 +54,20 @@ mod test_program;
 mod timing;
 mod tuple_match;
 mod unroll;
+mod validity;
 mod value_parametrics;
 
 pub use crate::builtin::BuiltinOp;
 pub use crate::typed::TypedMatchPattern as ScalarPattern;
 use crate::typed::{
     BoundParametricValue, ConstantBinding, ConstantCallees, ConstantFailure, ConstantFunctions,
-    ConstantUse, TypedExprKind as K, bits, repr_bits,
+    ConstantUse, TupleWork, TypedExprKind as K, array_storage_work, bits,
+    check_materialization_work, repr_bits, scalar_value_work,
 };
 pub use crate::typed::{
     CheckedBinding, CheckedBlock, CheckedConstant, CheckedEnum, CheckedFunction, CheckedModule,
-    CheckedStmt, TypedExpr, TypedExprKind, TypedFor, TypedIterable, TypedMap, TypedMatchArm,
-    TypedMatchPattern,
+    CheckedStmt, CheckedStmtKind, CheckedValidityPath, TypedExpr, TypedExprKind, TypedFor,
+    TypedIterable, TypedMap, TypedMatchArm, TypedMatchPattern, ValidityRoot,
 };
 use callables::{BlockCallbackBinding, BlockCallbackFormal, BoundCallback};
 use counted_for::CarryContext;
@@ -182,7 +186,14 @@ fn unknown_declaration(kind: &str, name: &str) -> String {
 }
 
 /// Choose the physical output ports from the source result's outermost type.
-pub(crate) fn output_ports(result: &Type, structs: &[StructDef]) -> Result<Vec<Param>, String> {
+///
+/// A named struct contributes its fields in declaration order. A tuple
+/// contributes `out_0`, `out_1`, and so on, with no ports for the empty tuple.
+/// Every other type contributes one `out` port. Nested aggregates stay intact.
+/// Use the declarations from the module that owns the result type. An unknown
+/// struct name returns an error, and sorting the fields would change the port
+/// positions even when their types are identical.
+pub fn output_ports(result: &Type, structs: &[StructDef]) -> Result<Vec<Param>, String> {
     match result {
         Type::Named(name) => structs
             .iter()
@@ -238,6 +249,13 @@ enum WitnessWidths {
     None,
 }
 
+/// Where an iteration's result can supply type evidence. Parametric arguments
+/// must have their map input prepared, and use ordinary range inference.
+enum IterationWitnessContext {
+    Sibling,
+    ParametricArgument,
+}
+
 /// A match subject and its patterns, checked independently of the result
 /// group. Each pattern group consumes exactly one checked arm value.
 struct MatchSelector {
@@ -290,6 +308,33 @@ enum BranchSelector {
     Value,
     If(TypedExpr),
     Match(MatchSelector),
+}
+
+/// Count branches for a selection that produces a new wire. Lowering can
+/// forward a single arm or repeated references to the same existing wire.
+fn unrolled_select_inputs<'a>(mut cases: impl Iterator<Item = &'a TypedExpr>) -> usize {
+    let Some(first) = cases.next() else { return 0 };
+    let first = &first.runtime_result().kind;
+    let mut count = 1usize;
+    let mut identical = true;
+    for case in cases {
+        count += 1;
+        identical &= match (first, &case.runtime_result().kind) {
+            (K::Name(a), K::Name(b)) => a == b,
+            (
+                K::InstanceOutput {
+                    instance: a,
+                    port: p,
+                },
+                K::InstanceOutput {
+                    instance: b,
+                    port: q,
+                },
+            ) => a == b && p == q,
+            _ => false,
+        };
+    }
+    if identical { 0 } else { count }
 }
 
 /// Collect the subject and literal constraints in source order.
@@ -577,7 +622,7 @@ struct BlockSpecializations<'m> {
     pending: VecDeque<Rc<BlockSpecialization<'m>>>,
     reserved: BTreeSet<String>,
     next_id: usize,
-    expansion_work: usize,
+    expansion_budget: ExpansionBudget,
     reference_copy_work: Cell<usize>,
     constant_budgets: ConstantBudgets,
 }
@@ -597,7 +642,7 @@ impl<'m> BlockSpecializations<'m> {
             pending: VecDeque::new(),
             reserved,
             next_id: 0,
-            expansion_work: 0,
+            expansion_budget: ExpansionBudget::new("generic block specialization"),
             reference_copy_work: Cell::new(0),
             constant_budgets: ConstantBudgets::default(),
         }
@@ -606,13 +651,11 @@ impl<'m> BlockSpecializations<'m> {
     /// Reserve storage for concrete arguments and callback signatures across
     /// block calls.
     fn charge_binding_storage(&mut self, description: &str, work: usize) -> Result<(), String> {
-        self.expansion_work = self.expansion_work.saturating_add(work);
-        if self.expansion_work > MAX_TYPE_SIZE {
-            return Err(format!(
-                "{description} exceed the generic block specialization expansion limit of {MAX_TYPE_SIZE}"
-            ));
-        }
-        Ok(())
+        self.expansion_budget.charge(
+            ExpansionCost::Elaboration,
+            work,
+            format_args!("{description} exceed"),
+        )
     }
 
     /// Scalar type arguments have fixed lookup cost. Aggregates and nominal
@@ -667,12 +710,7 @@ impl<'m> BlockSpecializations<'m> {
                 }
                 _ => value_work.saturating_sub(1),
             };
-            self.expansion_work = self.expansion_work.saturating_add(work);
-            if self.expansion_work > MAX_TYPE_SIZE {
-                return Err(format!(
-                    "block value bindings exceed the generic block specialization expansion limit of {MAX_TYPE_SIZE}"
-                ));
-            }
+            self.charge_binding_storage("block value bindings", work)?;
         }
         let parametric_values: Rc<[_]> = values.into();
         let key = BlockKey {
@@ -701,10 +739,11 @@ impl<'m> BlockSpecializations<'m> {
         // A new specialization retains one slot for each type and value
         // binding. Charge its interface before cloning the concrete ports.
         let mut formal_nodes = 0;
-        self.expansion_work = self
-            .expansion_work
-            .saturating_add(key.types.len())
-            .saturating_add(parametric_values.len());
+        self.expansion_budget.charge(
+            ExpansionCost::Elaboration,
+            key.types.len().saturating_add(parametric_values.len()),
+            "block signature exceeds",
+        )?;
         let (ports, parameters) = match &concrete_ports {
             Some(ports) => (ports, None),
             None => (&template.ports, Some(&bindings)),
@@ -714,12 +753,11 @@ impl<'m> BlockSpecializations<'m> {
                 .structs
                 .formal_shape(ty, MAX_ELABORATION_DEPTH, parameters)?;
             formal_nodes += shape.ir_nodes;
-            self.expansion_work = self.expansion_work.saturating_add(shape.ir_nodes);
-            if self.expansion_work > MAX_TYPE_SIZE {
-                return Err(format!(
-                    "block signature exceeds the generic block specialization expansion limit of {MAX_TYPE_SIZE}"
-                ));
-            }
+            self.expansion_budget.charge(
+                ExpansionCost::Elaboration,
+                shape.ir_nodes,
+                "block signature exceeds",
+            )?;
         }
         let BlockPortTypes { params, result } = if let Some(ports) = concrete_ports {
             ports
@@ -756,14 +794,11 @@ impl<'m> BlockSpecializations<'m> {
             types.structs,
             None,
         )?;
-        self.expansion_work = self
-            .expansion_work
-            .saturating_add(interface.port_type_nodes.saturating_sub(formal_nodes));
-        if self.expansion_work > MAX_TYPE_SIZE {
-            return Err(format!(
-                "block signature exceeds the generic block specialization expansion limit of {MAX_TYPE_SIZE}"
-            ));
-        }
+        self.expansion_budget.charge(
+            ExpansionCost::Elaboration,
+            interface.port_type_nodes.saturating_sub(formal_nodes),
+            "block signature exceeds",
+        )?;
         let symbol = loop {
             let candidate = format!("{name}__{}", self.next_id);
             self.next_id += 1;
@@ -831,16 +866,9 @@ pub(crate) fn source_type_nodes(ty: &Type) -> usize {
 /// Storage copied when cloning a literal: wide bits own their limbs, and an
 /// array owns its IR element type. Tuple and array element values are shared.
 pub(crate) fn literal_copy_work(value: &IrValue) -> usize {
-    fn descendants(ty: &IrType) -> usize {
-        match ty {
-            IrType::Tuple(fields) => fields.iter().map(|ty| 1 + descendants(ty)).sum(),
-            IrType::Array(array) => 1 + descendants(&array.element_type),
-            IrType::Token | IrType::Bits(_) => 0,
-        }
-    }
     match value {
         IrValue::Bits(bits) => bits_copy_work(bits),
-        IrValue::Array(array) => descendants(array.element_type()),
+        IrValue::Array(array) => crate::typed::ir_type_nodes(array.element_type()) - 1,
         _ => 0,
     }
 }
@@ -1043,7 +1071,11 @@ fn lookup_use(
 }
 
 /// Copy a source type into the checked module, resolving qualified names as
-/// we go. Bound the walk before cloning any recursive types from AST callers.
+/// we go.
+///
+/// Bound the walk before cloning recursive types from AST callers. When
+/// capture is enabled, save imported type annotations under their written
+/// names before returning the resolved BX type.
 fn resolve_type<'m>(
     ty: &Type,
     is_local: &dyn Fn(&str) -> bool,
@@ -1111,16 +1143,18 @@ fn resolve_type<'m>(
                 return Ok(alias.ty.clone());
             }
             if let Some((subject, member)) = lookup_use(name, types.resolver, is_local)? {
-                if let Type::Applied { args, .. } = ty {
-                    let values = types.struct_scope(dimensions).imported_struct_prefix(
+                let values = if let Type::Applied { args, .. } = ty {
+                    Some(types.struct_scope(dimensions).imported_struct_prefix(
                         &subject,
                         &member,
                         StructLiteralArgs::Integers(args),
-                    )?;
-                    types.resolver.resolve_applied(&subject, &member, &values)
+                    )?)
                 } else {
-                    types.resolver.resolve_named(&subject, &member)
-                }
+                    None
+                };
+                types
+                    .resolver
+                    .resolve_written_type(ty, &subject, &member, values.as_deref())
             } else if let Some((qualifier, _)) = name.split_once("::") {
                 Err(format!("unknown use binding '{qualifier}' in '{name}'"))
             } else if let Some(template) = types.structs.template(name) {
@@ -1256,7 +1290,7 @@ fn resolve_struct_application<'m>(
     if matches!(args, StructLiteralArgs::Expressions(_)) && !dependent {
         let mut checker = types.annotation_scope(dimensions, is_local, bindings);
         let bound = checker.struct_prefix(name, args)?;
-        return checker.struct_applied_type(name, &bound, remaining);
+        return checker.struct_applied_type(name, &bound, remaining, Some(ty));
     }
     if is_local(name) {
         return Err(format!("'{name}' names a local value here"));
@@ -1312,7 +1346,7 @@ fn resolve_struct_application<'m>(
     }
     let mut checker = types.annotation_scope(dimensions, is_local, bindings);
     let args = checker.struct_prefix_at(name, args, remaining, None)?;
-    checker.struct_applied_type(name, &args, remaining)
+    checker.struct_applied_type(name, &args, remaining, Some(ty))
 }
 
 /// Shared module state used to resolve types and evaluate struct arguments.
@@ -1407,7 +1441,7 @@ impl<'m> TypeResolver<'_, 'm> {
                     StructLiteralArgs::Mixed(&args),
                     |_, ty| Ok(ty.clone()),
                 )?;
-                checker.struct_applied_type(&name, &args, remaining)
+                checker.struct_applied_type(&name, &args, remaining, None)
             }
             Type::Tuple(fields) => {
                 let budget = child_type_budget(remaining)?;
@@ -1521,8 +1555,7 @@ fn resolve_signature<'a, 'm>(
     Ok((resolved, result))
 }
 
-/// Apply BX's concrete layout budget to a value type with no named
-/// declarations.
+/// Check dimensions and IR layout size for a type with no named declarations.
 pub(crate) fn validate_structural_type(ty: &Type) -> Result<(), String> {
     StructTable::default().validate_type(ty)
 }
@@ -1534,7 +1567,7 @@ pub(crate) struct ImportedValueShapes {
 }
 
 impl ImportedValueShapes {
-    /// Bound materialization of an imported constexpr before copying its value.
+    /// Validate the compact layout used to represent an imported constexpr.
     pub(crate) fn validate(&mut self, ty: &Type, definitions: &[StructDef]) -> Result<(), String> {
         for def in &definitions[self.named.len()..] {
             let shape = TypeShape::aggregate(
@@ -1567,16 +1600,28 @@ fn declare(names: &mut BTreeSet<String>, name: &str) -> Result<(), String> {
     }
 }
 
+/// Record a single driver in the scope that declared the wire.
+fn record_wire_driver(wires: &mut BTreeMap<String, bool>, name: &str) -> Result<(), String> {
+    let driven = wires
+        .get_mut(name)
+        .ok_or_else(|| format!("'{name}' is not a declared wire"))?;
+    if std::mem::replace(driven, true) {
+        return Err(format!("multiple drivers for wire '{name}'"));
+    }
+    Ok(())
+}
+
 /// DSLX installs these builtin bindings before parsing any module constants.
-/// Keep the spellings in sync with GetParametricBuiltins and
-/// GetIoObjectBuiltins in the pinned frontend. Sized type keywords are already
-/// excluded by the lexer.
+/// Keep the spellings in sync with GetParametricBuiltins in the pinned
+/// frontend. Sized type keywords are already excluded by the lexer.
 pub(crate) fn is_dslx_builtin_value(name: &str) -> bool {
     is_call_builtin(name)
         || crate::import_structs::is_token_builtin(name)
         || matches!(
             name,
             "all_ones!"
+                | "emit_fmt!"
+                | "emit_cells!"
                 | "map"
                 | "decode"
                 | "bit_count"
@@ -1596,12 +1641,11 @@ pub(crate) fn is_dslx_builtin_value(name: &str) -> bool {
         )
 }
 
-/// DSLX builtin types can qualify a member in an overwritten annotation.
+/// Only unconditional builtin types can qualify an otherwise unbound name.
+/// BX does not enable DSLX's `io_objects` feature, so names like `Source`
+/// require a declaration.
 pub(crate) fn is_dslx_builtin_type(name: &str) -> bool {
-    matches!(
-        name,
-        "token" | "Source" | "Sink" | "IOResult" | "ChannelConfig"
-    )
+    name == "token"
 }
 
 /// Collect unresolved local names that can refer to type parameters.
@@ -1696,11 +1740,43 @@ fn type_dependencies<'a>(
     }
 }
 
-/// Bound concrete value materialization, including expanded zero-width members.
-/// A bit type costs its width (at least one), and an aggregate costs one plus
-/// the sum of its members' costs. This accounts for aggregate storage even
-/// when its packed width is zero. An empty array still stores its element type.
+/// Bound work when BX expands IR types, values, or specialized bodies.
 pub(crate) const MAX_TYPE_SIZE: usize = 1 << 20;
+
+/// DSLX limits the width of an individual bits-like scalar when concretizing
+/// it.
+pub(crate) const MAX_BIT_WIDTH: usize = 1_000_000;
+
+/// Apply DSLX's array-unification high-bit check to every concrete dimension.
+pub(crate) const MAX_ARRAY_LENGTH: usize = i32::MAX as usize;
+
+pub(crate) fn validate_bit_width(width: usize) -> Result<(), String> {
+    if width > MAX_BIT_WIDTH {
+        return Err(format!(
+            "bit width {width} exceeds DSLX maximum of {MAX_BIT_WIDTH}"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_array_length(size: usize) -> Result<(), String> {
+    if size > MAX_ARRAY_LENGTH {
+        return Err(format!(
+            "array length {size} exceeds BX maximum of {MAX_ARRAY_LENGTH}"
+        ));
+    }
+    Ok(())
+}
+
+/// Named struct fields expand inline in IR. An array stores one element type.
+pub(crate) fn validate_ir_type_nodes(nodes: usize) -> Result<(), String> {
+    if nodes > MAX_TYPE_SIZE {
+        return Err(format!(
+            "expanded IR type exceeds the limit of {MAX_TYPE_SIZE} nodes"
+        ));
+    }
+    Ok(())
+}
 
 /// Bound the number of distinct instances in each BX or native function
 /// registry.
@@ -1712,11 +1788,20 @@ pub(crate) const MAX_ELABORATION_DEPTH: usize = 64;
 /// Storage cost and maximum aggregate nesting of a fully expanded source type.
 #[derive(Clone, Copy)]
 struct TypeShape {
-    size: usize,
+    /// Materialization units, counting scalar words and aggregate storage.
+    value_work: usize,
+    /// Exact packed width for IR consumers that compute it in a usize.
+    flat_bits: usize,
     depth: usize,
     /// Nodes in the lowered IR type. Arrays store their element type once,
     /// and nominal structs expand to tuples.
     ir_nodes: usize,
+    /// Sum of the IR type sizes of fields projected by a recursive tuple
+    /// select. Array leaves are selected as single wires.
+    projected_type_nodes: usize,
+    /// Sum of the result type sizes when constructing every aggregate and
+    /// scalar individually, including each array element in a derived decoder.
+    constructor_work: usize,
     /// Nodes in the source type copied during substitution.
     source_nodes: usize,
     /// Bytes in nominal names retained when this type is copied.
@@ -1990,6 +2075,30 @@ impl StructTable<'_> {
             .ok_or_else(|| unknown_declaration("struct", name))
     }
 
+    /// Resolve a source selector to its physical tuple index and member type.
+    fn field<'a>(&'a self, ty: &'a Type, name: &str) -> Result<(usize, &'a Type), String> {
+        match ty {
+            Type::Tuple(items) => {
+                let index: usize = name
+                    .parse()
+                    .map_err(|_| format!("invalid tuple field '{name}'"))?;
+                let ty = items
+                    .get(index)
+                    .ok_or_else(|| format!("tuple field {index} out of bounds"))?;
+                Ok((index, ty))
+            }
+            Type::Named(s) => self
+                .definition(s)?
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.name == name)
+                .map(|(index, field)| (index, &field.ty))
+                .ok_or_else(|| format!("unknown field '{s}.{name}'")),
+            other => Err(format!("cannot project field '{name}' from {other}")),
+        }
+    }
+
     fn validate_type(&self, ty: &Type) -> Result<(), String> {
         self.type_shape(ty, MAX_ELABORATION_DEPTH).map(|_| ())
     }
@@ -2029,12 +2138,26 @@ impl StructTable<'_> {
 
 impl TypeShape {
     const LEAF: Self = Self {
-        size: 1,
+        value_work: 1,
+        // An unbound type argument can be zero bits wide.
+        flat_bits: 0,
         depth: 0,
         ir_nodes: 1,
+        projected_type_nodes: 0,
+        constructor_work: 1,
         source_nodes: 1,
         name_bytes: 0,
     };
+
+    /// Construct the shape shared by primitive bits and enum representations.
+    fn bits(width: usize) -> Result<Self, String> {
+        validate_bit_width(width)?;
+        Ok(Self {
+            value_work: scalar_value_work(width),
+            flat_bits: width,
+            ..Self::LEAF
+        })
+    }
 
     /// Compute the expanded layout without allocating its substituted type.
     /// Named leaves supply a previously checked struct or type argument shape.
@@ -2044,23 +2167,32 @@ impl TypeShape {
         named_shape: &impl Fn(&str) -> Result<Self, String>,
     ) -> Result<Self, String> {
         let shape = match ty {
-            Type::Bool => Self::LEAF,
-            Type::Bits { width, .. } => TypeShape {
-                size: (*width).max(1),
+            Type::Bool => Self {
+                flat_bits: 1,
                 ..Self::LEAF
             },
-            Type::Enum { name, width, .. } => TypeShape {
-                size: (*width).max(1),
+            Type::Bits { width, .. } => Self::bits(*width)?,
+            Type::Enum { name, width, .. } => Self {
                 name_bytes: name.len(),
-                ..Self::LEAF
+                ..Self::bits(*width)?
             },
             Type::Tuple(items) => Self::aggregate(items, remaining, named_shape)?,
             Type::Array { element, size } => {
+                validate_array_length(*size)?;
                 let child = Self::for_type(element, child_type_budget(remaining)?, named_shape)?;
                 TypeShape {
-                    size: child.size.saturating_mul((*size).max(1)).saturating_add(1),
+                    flat_bits: child
+                        .flat_bits
+                        .checked_mul(*size)
+                        .ok_or("packed type width overflow")?,
+                    value_work: array_storage_work(*size, || child.value_work, || child.ir_nodes),
                     depth: child.depth + 1,
                     ir_nodes: child.ir_nodes.saturating_add(1),
+                    projected_type_nodes: 0,
+                    constructor_work: child
+                        .ir_nodes
+                        .saturating_add(1)
+                        .saturating_add(size.saturating_mul(child.constructor_work)),
                     source_nodes: child.source_nodes.saturating_add(1),
                     name_bytes: child.name_bytes,
                 }
@@ -2090,11 +2222,7 @@ impl TypeShape {
                 "expanded type nesting exceeds {MAX_ELABORATION_DEPTH} levels"
             ));
         }
-        if shape.size > MAX_TYPE_SIZE {
-            return Err(format!(
-                "type {ty} exceeds maximum concrete type size {MAX_TYPE_SIZE}"
-            ));
-        }
+        validate_ir_type_nodes(shape.ir_nodes)?;
         Self::check_source_budget(shape.source_nodes, shape.name_bytes)?;
         Ok(shape)
     }
@@ -2132,23 +2260,43 @@ impl TypeShape {
         let child_budget = child_type_budget(remaining)?;
         let mut shape = TypeShape {
             depth: 1,
+            flat_bits: 0,
             ..Self::LEAF
         };
+        let mut value_work = TupleWork::EMPTY;
         for field in fields {
             let child = Self::for_type(field, child_budget, named_shape)?;
-            shape.size = shape.size.saturating_add(child.size);
+            value_work = value_work.with_field(child.value_work);
+            shape.flat_bits = shape
+                .flat_bits
+                .checked_add(child.flat_bits)
+                .ok_or("packed type width overflow")?;
             shape.ir_nodes = shape.ir_nodes.saturating_add(child.ir_nodes);
+            // Each field contributes both its own construction and its
+            // copy in the resulting tuple's type.
+            shape.constructor_work = shape
+                .constructor_work
+                .saturating_add(child.ir_nodes)
+                .saturating_add(child.constructor_work);
+            shape.projected_type_nodes = shape
+                .projected_type_nodes
+                .saturating_add(child.ir_nodes)
+                .saturating_add(child.projected_type_nodes);
             shape.source_nodes = shape.source_nodes.saturating_add(child.source_nodes);
             shape.depth = shape.depth.max(child.depth + 1);
             shape.name_bytes = shape.name_bytes.saturating_add(child.name_bytes);
-            if shape.size > MAX_TYPE_SIZE {
-                return Err(format!(
-                    "aggregate exceeds maximum concrete type size {MAX_TYPE_SIZE}"
-                ));
-            }
+            validate_ir_type_nodes(shape.ir_nodes)?;
             Self::check_source_budget(shape.source_nodes, shape.name_bytes)?;
         }
+        shape.value_work = value_work.0;
         Ok(shape)
+    }
+
+    /// Budget a scalar-array traversal by its element visits and packed words.
+    fn scalar_array_expansion_work(&self, length: usize) -> usize {
+        length
+            .saturating_add(self.flat_bits.max(length) / 64)
+            .saturating_add(1)
     }
 
     fn check_source_budget(source_nodes: usize, name_bytes: usize) -> Result<(), String> {
@@ -2276,7 +2424,7 @@ pub(crate) fn check_sources(
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    check_sources_with_tests(root, imports, options, None)
+    check_sources_with_tests(root, imports, options, None, |_| {}, None)
 }
 
 /// A checking failure with its originating declaration and optional body span.
@@ -2289,6 +2437,13 @@ pub(crate) struct CheckFailure {
 }
 
 impl CheckFailure {
+    fn into_diagnostic(self) -> String {
+        match self.import_context {
+            Some(context) => format!("{context}: {}", self.message),
+            None => self.message,
+        }
+    }
+
     fn in_body(owner: &str, span: Option<SourceSpan>, message: String) -> Self {
         Self {
             owner: Some(owner.to_owned()),
@@ -2344,7 +2499,20 @@ pub(crate) fn check_sources_for_editor(
                 .map(|(name, info)| (name.clone(), info.path.clone()))
         })
         .collect();
-    check_sources_impl(root, imports, options, None, Some(body_spans)).map_err(|error| {
+    check_sources_impl(
+        root,
+        imports,
+        options,
+        None,
+        Some(body_spans),
+        ImportCheck {
+            backend: ImportBackend::Automatic,
+            on_import: |_| {},
+            captured_sources: None,
+        },
+    )
+    .map(|checked| checked.expect("native fallback allowed"))
+    .map_err(|error| {
         let subject = error
             .owner
             .as_deref()
@@ -2364,18 +2532,65 @@ pub(crate) fn check_sources_for_editor(
 
 /// Elaborate test-only harnesses before draining the shared specialization
 /// queues.
+///
+/// The import callback receives one checked DSLX module per retained batch, in
+/// the order stored on the checked module. Supplying `captured_sources` also
+/// retains the requested annotations, even for imports used only as types.
 pub(crate) fn check_sources_with_tests(
     root: &Module,
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
     tests: Option<&mut crate::test_runner::TestSuite>,
+    on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
+    captured_sources: Option<(TypeCapture, &mut CapturedSources)>,
 ) -> Result<CheckedModule, String> {
-    check_sources_impl(root, imports, options, tests, None).map_err(|error| {
-        match error.import_context {
-            Some(context) => format!("{context}: {}", error.message),
-            None => error.message,
-        }
-    })
+    check_sources_impl(
+        root,
+        imports,
+        options,
+        tests,
+        None,
+        ImportCheck {
+            // Written annotations are owned by native DSLX modules.
+            backend: if captured_sources.is_some() {
+                ImportBackend::Native
+            } else {
+                ImportBackend::Automatic
+            },
+            on_import,
+            captured_sources,
+        },
+    )
+    .map(|checked| checked.expect("native fallback allowed"))
+    .map_err(CheckFailure::into_diagnostic)
+}
+
+pub(crate) fn check_sources_with_rust_imports(
+    root: &Module,
+    imports: crate::bx_import::SourceImports<'_>,
+    options: &ImportOptions<'_>,
+) -> Result<Option<CheckedModule>, String> {
+    check_sources_impl(
+        root,
+        imports,
+        options,
+        None,
+        None,
+        ImportCheck {
+            backend: ImportBackend::RustOnly,
+            on_import: |_| {},
+            captured_sources: None,
+        },
+    )
+    .map_err(CheckFailure::into_diagnostic)
+}
+
+/// Import validation policy and the checked DSLX artifacts requested by a
+/// caller.
+struct ImportCheck<'a, F> {
+    backend: ImportBackend,
+    on_import: F,
+    captured_sources: Option<(TypeCapture, &'a mut CapturedSources)>,
 }
 
 fn check_sources_impl(
@@ -2384,7 +2599,8 @@ fn check_sources_impl(
     options: &ImportOptions<'_>,
     mut tests: Option<&mut crate::test_runner::TestSuite>,
     body_spans: Option<&BTreeMap<String, BodySpans>>,
-) -> Result<CheckedModule, CheckFailure> {
+    import_check: ImportCheck<'_, impl FnMut(xlsynth::dslx::TypecheckedModule)>,
+) -> Result<Option<CheckedModule>, CheckFailure> {
     let linked = imports.libraries.as_ref();
     let module = linked.map_or(root, |l| &l.module);
     let mut names = BTreeSet::new();
@@ -2432,14 +2648,23 @@ fn check_sources_impl(
         }
         declare_item(source_name)?;
     }
-    let mut resolver = ImportResolver::with_bindings(
+    let mut session = imports.native_session;
+    let Some(mut resolver) = ImportResolver::with_bindings(
         &module.uses,
         options,
         linked.map(|l| l.dslx_bindings.as_slice()),
         imports.native,
-    )?;
+        import_check.backend,
+        session.as_deref_mut(),
+    )?
+    else {
+        return Ok(None);
+    };
     for order in imports.declaration_orders {
         order.verify(&resolver)?;
+    }
+    if let Some((capture, _)) = &import_check.captured_sources {
+        resolver.capture_written_types(*capture);
     }
     let mut structs = StructTable::default();
     for alias in &module.type_aliases {
@@ -2487,6 +2712,7 @@ fn check_sources_impl(
             name: def.name.clone(),
             public: def.public,
             derives_to_bits: def.derives_to_bits,
+            derives_from_bits: def.derives_from_bits,
             // Reserve local indices before reflection appends imported layouts.
             fields: Vec::new(),
             value_parametrics: Vec::new(),
@@ -2861,8 +3087,8 @@ fn check_sources_impl(
         let children = block
             .statements
             .iter()
-            .filter_map(|stmt| match stmt {
-                CheckedStmt::Inst { block, .. } => Some(block.as_str()),
+            .filter_map(|stmt| match &stmt.kind {
+                CheckedStmtKind::Inst { block, .. } => Some(block.as_str()),
                 _ => None,
             })
             .collect();
@@ -2950,7 +3176,7 @@ fn check_sources_impl(
             .collect();
         checked.resolve_pure_test_dependencies(harnesses);
     }
-    checked.imports = if linked.is_some()
+    let used = if linked.is_some()
         || declarations.constexpr_instantiated_callee.get()
         || resolver.call_count() != 0
     {
@@ -2958,11 +3184,28 @@ fn check_sources_impl(
         if linked.is_some() {
             checked.restore_extern_names();
         }
-        resolver.finish_with_calls(Some(&calls))?
+        Some(calls)
     } else {
-        resolver.finish()?
+        None
     };
-    Ok(checked)
+    if let Some((_, sources)) = import_check.captured_sources {
+        *sources = resolver.take_sources();
+        sources.types.specializations = structs
+            .instances
+            .into_iter()
+            .map(|(key, instance)| {
+                (
+                    key,
+                    crate::import_structs::BxSpecialization {
+                        template: instance.template.name.clone(),
+                        arguments: instance.args,
+                    },
+                )
+            })
+            .collect();
+    }
+    checked.imports = resolver.finish_with_calls(used.as_ref(), import_check.on_import, session)?;
+    Ok(Some(checked))
 }
 
 /// Check labels against the elaborated hardware and propagate reset demand
@@ -2980,6 +3223,31 @@ fn check_block_names_and_infer_resets(
         .collect();
     for block in blocks {
         let failure = |message| CheckFailure::declaration(&block.source_name, message);
+        let explicit_instances: BTreeSet<_> = block
+            .statements
+            .iter()
+            .filter_map(|stmt| match &stmt.kind {
+                CheckedStmtKind::Inst {
+                    name,
+                    source_name: Some(_),
+                    ..
+                } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !explicit_instances.is_empty() {
+            let mut seen = BTreeSet::new();
+            for (name, kind) in fixed_hardware_names(block) {
+                if explicit_instances.contains(name)
+                    && (kind != "block instance" || !seen.insert(name))
+                {
+                    return Err(failure(format!(
+                        "block '{}': instance name '{name}' collides with a {kind}",
+                        block.source_name
+                    )));
+                }
+            }
+        }
         let mut labels = BTreeMap::new();
         collect_assertion_labels(&block.statements, &mut labels)
             .map_err(|e| failure(format!("block '{}': {e}", block.source_name)))?;
@@ -3012,8 +3280,8 @@ fn check_block_names_and_infer_resets(
         }
         if block.reset.is_none() {
             for stmt in &block.statements {
-                match stmt {
-                    CheckedStmt::Reg {
+                match &stmt.kind {
+                    CheckedStmtKind::Reg {
                         name,
                         reset: Some(_),
                         ..
@@ -3025,9 +3293,10 @@ fn check_block_names_and_infer_resets(
                             )));
                         }
                     }
-                    CheckedStmt::Inst {
+                    CheckedStmtKind::Inst {
                         name,
                         block: target,
+                        ..
                     } => {
                         let Some(child) = resetful.get(target.as_str()) else {
                             continue;
@@ -3064,8 +3333,8 @@ fn collect_assertion_labels<'a>(
     labels: &mut BTreeMap<&'a str, SourcePosition>,
 ) -> Result<(), String> {
     for stmt in statements {
-        match stmt {
-            CheckedStmt::Assert {
+        match &stmt.kind {
+            CheckedStmtKind::Assert {
                 label: Some(label),
                 position,
                 ..
@@ -3074,7 +3343,7 @@ fn collect_assertion_labels<'a>(
                 let duplicate = labels.insert(label, *position).is_some();
                 crate::parser::validate_block_assertion_label(label, duplicate)?;
             }
-            CheckedStmt::If { body, .. } => collect_assertion_labels(body, labels)?,
+            CheckedStmtKind::If { body, .. } => collect_assertion_labels(body, labels)?,
             _ => { /* Other statements introduce no assertion label. */ }
         }
     }
@@ -3099,9 +3368,11 @@ fn fixed_hardware_names(
                 .map(|p| p.name.as_str()),
         )
         .map(|name| (name, "port"))
-        .chain(block.statements.iter().filter_map(|s| match s {
-            CheckedStmt::Reg { name, .. } => Some((name.as_str(), "register")),
-            CheckedStmt::Inst { name, .. } => Some((name.as_str(), "block instance")),
+        .chain(block.statements.iter().filter_map(|s| match &s.kind {
+            CheckedStmtKind::Reg { name, ir_name, .. } => {
+                Some((ir_name.as_deref().unwrap_or(name), "register"))
+            }
+            CheckedStmtKind::Inst { name, .. } => Some((name.as_str(), "block instance")),
             _ => None,
         }))
 }
@@ -3159,6 +3430,49 @@ fn block_binding_names(block: &Block) -> BTreeSet<String> {
 enum BodyKind {
     Function,
     Block,
+}
+
+/// Separately bound elaboration work and the IR type layouts retained by
+/// unrolled operations in a source body or specialization registry.
+struct ExpansionBudget {
+    owner: &'static str,
+    elaboration: usize,
+    retained_layout: usize,
+}
+
+enum ExpansionCost {
+    Elaboration,
+    RetainedLayout,
+}
+
+impl ExpansionBudget {
+    fn new(owner: &'static str) -> Self {
+        Self {
+            owner,
+            elaboration: 0,
+            retained_layout: 0,
+        }
+    }
+
+    fn charge(
+        &mut self,
+        cost: ExpansionCost,
+        work: usize,
+        diagnostic: impl fmt::Display,
+    ) -> Result<(), String> {
+        let total = match cost {
+            ExpansionCost::Elaboration => &mut self.elaboration,
+            ExpansionCost::RetainedLayout => &mut self.retained_layout,
+        };
+        *total = total.saturating_add(work);
+        if *total > MAX_TYPE_SIZE {
+            return Err(format!(
+                "{diagnostic} the {} expansion limit of {MAX_TYPE_SIZE}",
+                self.owner
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The callback that owns local width inference and any loops opened inside it.
@@ -3272,6 +3586,9 @@ struct BodyChecker<'a, 'm> {
     writes: BTreeSet<String>,
     /// Deferred bindings in lexical scope and whether each has a driver.
     wires: BTreeMap<String, bool>,
+    /// Source expression attributed to every statement emitted by elaboration.
+    origin: Option<SourceSpan>,
+    function_origins: Option<&'m BodySpans>,
     /// Location of the enclosing block statement during elaboration.
     statement_span: Option<SourceSpan>,
     /// The next lexical scope is the outer function body whose statement spans
@@ -3299,8 +3616,9 @@ struct BodyChecker<'a, 'm> {
     map_scope: Option<MapScope>,
     next_map: usize,
     next_counted_loop: usize,
+    /// Zero-based ordinal of each enclosing unroll, outermost first.
     iteration_path: Vec<usize>,
-    expansion_work: usize,
+    expansion_budget: ExpansionBudget,
     reference_copy_work: Cell<usize>,
     constant_budgets: ConstantBudgets,
     unroll_binding_count: usize,
@@ -3468,6 +3786,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Evaluate a reset with its block's pure-call cache while preserving the
     /// ordinary constant bindings used to check subsequent runtime expressions.
     fn checked_reset_constant(&mut self, value: &TypedExpr) -> Result<Option<IrValue>, String> {
+        // A reset can combine several individually bounded constants. Check the
+        // full value before folding it and emitting its literal in the block.
+        let shape = self.structs.type_shape(&value.ty, MAX_ELABORATION_DEPTH)?;
+        check_materialization_work(&value.ty, shape.value_work)?;
         let mut saved = TemporaryConstantBindings::new(self.statements.len());
         let temporary_helpers = self.constant_functions.is_none();
         let mut ctx = self.constant_context(/* register_reset= */ true);
@@ -3501,7 +3823,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         loop {
             let definition = pending.last().copied();
             let (expr, name) = if let Some(index) = definition {
-                let CheckedStmt::Let { name, value } = &ctx.statements[index] else {
+                let CheckedStmtKind::Let { name, value } = &ctx.statements[index].kind else {
                     unreachable!("deferred constant refers to a checked let")
                 };
                 if ctx
@@ -3705,8 +4027,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             regs: BTreeMap::new(),
             writes: BTreeSet::new(),
             wires: BTreeMap::new(),
+            origin: None,
             statement_span: None,
             function_body_spans: None,
+            function_origins: None,
             specialization_error: None,
             statements: Vec::new(),
             loop_values: BTreeMap::new(),
@@ -3719,7 +4043,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             next_map: 1,
             next_counted_loop: 0,
             iteration_path: Vec::new(),
-            expansion_work: 0,
+            expansion_budget: ExpansionBudget::new(match kind {
+                BodyKind::Block => "block",
+                BodyKind::Function => "function",
+            }),
             reference_copy_work: Cell::new(0),
             constant_budgets: ConstantBudgets::default(),
             unroll_binding_count: 0,
@@ -3808,19 +4135,31 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         self.statement_span = spans.map(|s| s.output);
         // With no outer statements, a scope here belongs to the output
         // expression and its statements share the enclosing output span.
+        self.function_origins = function
+            .source
+            .as_ref()
+            .map(|(_, s)| s)
+            .filter(|s| !s.statements.is_empty());
         self.function_body_spans = spans.filter(|s| !s.statements.is_empty());
+        self.origin = function.source.as_ref().map(|(_, s)| s.output);
         let output = self
             .scoped_result(&body, Some(&interface.result), false)
             .map_err(|e| format!("result: {e}"))?;
         let bindings = self
             .statements
             .drain(..)
-            .map(|stmt| match stmt {
-                CheckedStmt::Let { name, value } => CheckedBinding { name, value },
+            .map(|stmt| match stmt.kind {
+                CheckedStmtKind::Let { name, value } => CheckedBinding {
+                    origin: stmt.origin,
+                    name,
+                    value,
+                },
                 _ => unreachable!("pure expressions can only elaborate let bindings"),
             })
             .collect();
         Ok(CheckedFunction {
+            source: function.source.as_ref().map(|(f, _)| f.clone()),
+            output_origin: function.source.as_ref().map(|(_, s)| s.output),
             name: self
                 .function_spec
                 .map_or(&function.name, |s| &s.name)
@@ -3906,8 +4245,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let body = c
             .infer_block_bindings(block, result)
             .map_err(|e| c.body_failure(&block.name, e))?;
-        c.body(block, &body.statements, false)
-            .map_err(|e| c.body_failure(&block.name, e))?;
+        let origins = block
+            .source
+            .as_ref()
+            .and_then(|source| source.origins.as_ref());
+        c.body(
+            block,
+            &body.statements,
+            false,
+            origins.map_or(&[], |o| o.statements.as_slice()),
+        )
+        .map_err(|e| c.body_failure(&block.name, e))?;
         let undriven = |name: &str, message: String| {
             let span = decls.body_spans.and_then(|all| all.get(&block.name)).and_then(|spans| {
                 block.statements.iter().zip(&spans.statements).find_map(|(stmt, span)| {
@@ -3932,6 +4280,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .and_then(|all| all.get(&block.name))
             .map(|s| s.output)
             .or_else(|| block.source.as_ref().map(|source| source.output));
+        c.origin = origins.map(|o| o.output);
         let main = c
             .scoped_result(&body.output, Some(result), true)
             .map_err(|e| c.body_failure(&block.name, format!("result: {e}")))?;
@@ -3952,6 +4301,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         };
         let has_block_only_behavior = c.has_block_only_behavior.get();
         let block = CheckedBlock {
+            param_origins: origins.map_or_else(Vec::new, |o| o.params.clone()),
+            output_origin: origins.map(|o| o.output),
             name: specialization.map_or(&block.name, |s| &s.name).clone(),
             source_name: block.name.clone(),
             source: block.source.as_ref().map(|source| source.file.clone()),
@@ -3963,6 +4314,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             result: interface.result.clone(),
             output_ports: interface.outputs.clone(),
             output_cycles: stages.output,
+            validity: validity::check(block, interface, &c.regs, c.structs)?,
             timing_error: None,
             statements: c.statements,
             output,
@@ -4056,12 +4408,31 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
     }
 
-    /// Keep the source binding as the generated instance name when available
-    /// in IR. An output port or an IR keyword such as `next` needs a suffix.
-    fn call_instance_name(&mut self, binding: &str) -> String {
-        if !self.outputs.contains(binding) && xlsynth_pir::ir_builder::is_valid_identifier(binding)
+    /// Explicit names are fixed. Check collisions on the completed block so
+    /// declaration order cannot cause an automatic name to mask a conflict.
+    fn resolve_instance_name(&mut self, name: Option<&str>, explicit: Option<&str>) -> String {
+        let mut binding = match explicit.or(name) {
+            Some(base) => {
+                let mut binding = base.to_owned();
+                for ordinal in &self.iteration_path {
+                    binding.push_str(&format!("_{ordinal}"));
+                }
+                binding
+            }
+            None => format!("bx_inst_{}", self.statements.len()),
+        };
+        if explicit.is_some() {
+            return binding;
+        }
+        if (name.is_none() || !self.iteration_path.is_empty())
+            && !self.reserved_hardware_names.insert(binding.clone())
         {
-            return binding.to_owned();
+            binding = self.suffixed_hardware_name(&binding, "_");
+        }
+        if !self.outputs.contains(&binding)
+            && xlsynth_pir::ir_builder::is_valid_identifier(&binding)
+        {
+            return binding;
         }
         let base = format!("{binding}_inst");
         if self.reserved_hardware_names.insert(base.clone()) {
@@ -4074,18 +4445,28 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// value.
     fn block_call(
         &mut self,
-        binding: &str,
+        binding: Option<&str>,
+        source_name: Option<&str>,
         target: &str,
         parametrics: &[Expr],
-        positions: &[Option<usize>],
         args: &[Expr],
         expected: Option<&Type>,
     ) -> Result<TypedExpr, String> {
+        let positions = self.check_block_call_signature(
+            target,
+            &parametrics
+                .iter()
+                .map(|p| self.is_type_actual(p))
+                .collect::<Vec<_>>(),
+            self.function_values.contains_key(target)
+                || (!parametrics.is_empty() && self.names.contains(target)),
+        )?;
+        let instance = self.resolve_instance_name(binding, source_name);
         let mut prepared = None;
         let spec;
         let template = self.decls.templates.get(target);
         let (symbol, child) = if let Some(template) = template {
-            let call = self.generic_inputs(template, args, parametrics, positions, expected)?;
+            let call = self.generic_inputs(template, args, parametrics, &positions, expected)?;
             spec = call.specialization;
             prepared = Some(call.inputs.into_iter());
             (spec.name.as_str(), &spec.interface)
@@ -4111,9 +4492,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 args.len()
             ));
         }
-        let instance = self.call_instance_name(binding);
-        self.statements.push(CheckedStmt::Inst {
+        self.push_statement(CheckedStmtKind::Inst {
             name: instance.clone(),
+            source_name: source_name.map(str::to_owned),
+            source_replica_index: (source_name.is_some() && !self.iteration_path.is_empty())
+                .then(|| self.iteration_path.clone()),
             block: symbol.to_owned(),
         });
         for (arg, param) in args.iter().zip(&child.params) {
@@ -4130,7 +4513,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     })?
                 }
             };
-            self.statements.push(CheckedStmt::Connect {
+            self.push_statement(CheckedStmtKind::Connect {
                 instance: instance.clone(),
                 port: param.name.clone(),
                 value,
@@ -4216,6 +4599,35 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .map_or(Ok(()), |bindings| bindings.reject_value(name))
     }
 
+    /// A child call may emit an instance, connections and a binding. Each
+    /// carries the current initializer's source span when it is emitted.
+    fn push_statement(&mut self, kind: CheckedStmtKind) {
+        self.statements.push(CheckedStmt {
+            origin: self.origin,
+            kind,
+        });
+    }
+
+    /// Check the driver against the wire type, retaining its source spelling
+    /// even when unrolling gives the connection a distinct internal name.
+    fn wire_driver(
+        &mut self,
+        name: String,
+        source_name: &str,
+        ty: &Type,
+        value: &Expr,
+    ) -> Result<CheckedStmtKind, String> {
+        let value = self
+            .expr(value, Some(ty))
+            .map_err(|e| format!("driver of wire '{source_name}': {e}"))?;
+        Ok(CheckedStmtKind::DriveWire {
+            name,
+            source_name: source_name.to_owned(),
+            value,
+            span: self.statement_span,
+        })
+    }
+
     /// Check statements in lexical order, preserving a single expression per
     /// guard.
     fn body(
@@ -4223,10 +4635,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         block: &Block,
         statements: &[Stmt],
         conditional: bool,
+        origins: &[StatementOrigin],
     ) -> Result<(), String> {
         let mut locals = Vec::new();
         let mut lexical_bindings = Vec::new();
+        let enclosing_origin = self.origin;
         for (index, stmt) in statements.iter().enumerate() {
+            let origin = origins.get(index);
+            let span = origin.map(|o| o.location);
+            self.origin = span;
             if !conditional {
                 self.statement_span = self
                     .decls
@@ -4255,7 +4672,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         )
                     })?;
                     self.has_block_only_behavior.set(true);
-                    CheckedStmt::Assert {
+                    CheckedStmtKind::Assert {
                         predicate,
                         position: *position,
                         label: label.clone(),
@@ -4310,7 +4727,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         .outputs
                         .contains(name)
                         .then(|| self.suffixed_hardware_name(name, "__"));
-                    CheckedStmt::Reg {
+                    CheckedStmtKind::Reg {
                         name: name.clone(),
                         ir_name,
                         ty: ty.clone(),
@@ -4328,7 +4745,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     declare(&mut self.names, name)?;
                     self.values.insert(name.clone(), ty.clone());
                     self.wires.insert(name.clone(), false);
-                    CheckedStmt::Wire {
+                    CheckedStmtKind::Wire {
                         name: name.clone(),
                         ty,
                     }
@@ -4337,27 +4754,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     if conditional {
                         return Err(format!("conditional driver for wire '{name}'"));
                     }
-                    let driven = self
-                        .wires
-                        .get_mut(name)
-                        .ok_or_else(|| format!("'{name}' is not a declared wire"))?;
-                    if std::mem::replace(driven, true) {
-                        return Err(format!("multiple drivers for wire '{name}'"));
-                    }
+                    record_wire_driver(&mut self.wires, name)?;
                     let ty = self.values[name].clone();
-                    let value = self
-                        .expr(value, Some(&ty))
-                        .map_err(|e| format!("driver of wire '{name}': {e}"))?;
-                    CheckedStmt::DriveWire {
-                        name: name.clone(),
-                        value,
-                        span: self.statement_span,
-                    }
+                    self.wire_driver(name.clone(), name, &ty, value)?
                 }
                 Stmt::Let {
                     name,
                     ty,
                     value: initializer,
+                    instance_name,
                 } => {
                     if self.names.contains(name) {
                         if self.is_fixed_block_name(block, name) {
@@ -4366,7 +4771,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         // The previous producer keeps its checked name. A
                         // direct child call also needs its own instance name.
                         let init = self
-                            .block_initializer(None, ty.as_ref(), initializer, !conditional)
+                            .block_initializer(
+                                None,
+                                ty.as_ref(),
+                                initializer,
+                                !conditional,
+                                instance_name.as_deref(),
+                            )
                             .map_err(|e| format!("let '{name}': {e}"))?;
                         let value = self.share_scoped_value(init.value);
                         self.bind_scoped_value(name, value, init.widths, &mut lexical_bindings);
@@ -4378,7 +4789,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     if conditional {
                         locals.push(name);
                     }
-                    self.check_let(name, ty.as_ref(), initializer, !conditional)?
+                    self.check_let(
+                        name,
+                        ty.as_ref(),
+                        initializer,
+                        !conditional,
+                        instance_name.as_deref(),
+                    )?
                 }
                 Stmt::LetPattern(binding) => {
                     let init = self.pattern_initializer(binding, !conditional)?;
@@ -4419,7 +4836,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     if !self.writes.insert(name.clone()) {
                         return Err(format!("multiple updates to register '{name}'"));
                     }
-                    CheckedStmt::Write {
+                    CheckedStmtKind::Write {
                         name: name.clone(),
                         value,
                     }
@@ -4429,15 +4846,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         .expr(condition, Some(&Type::Bool))
                         .map_err(|e| format!("write guard: {e}"))?;
                     let start = self.statements.len();
-                    self.body(block, body, true)?;
-                    CheckedStmt::If {
+                    self.body(block, body, true, origin.map_or(&[], |o| o.body.as_slice()))?;
+                    CheckedStmtKind::If {
                         condition,
                         body: self.statements.split_off(start),
                     }
                 }
             };
-            self.statements.push(checked);
+            self.push_statement(checked);
         }
+        self.origin = enclosing_origin;
         self.leave_scope(lexical_bindings);
         for name in locals {
             self.names.remove(name);
@@ -4466,9 +4884,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         annotation: Option<&Type>,
         initializer: &Expr,
         structural: bool,
-    ) -> Result<CheckedStmt, String> {
+        instance_name: Option<&str>,
+    ) -> Result<CheckedStmtKind, String> {
         let scope::BindingInitializer { value, widths } = self
-            .block_initializer(Some(name), annotation, initializer, structural)
+            .block_initializer(
+                Some(name),
+                annotation,
+                initializer,
+                structural,
+                instance_name,
+            )
             .map_err(|e| format!("let '{name}': {e}"))?;
         let constexpr = value.has_constant_inputs(&self.constexpr_names);
         let constant = self.fold_constant(&value, constexpr);
@@ -4484,7 +4909,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             widths.bind_in_scope(self.width_scope());
             self.inferred_bindings.insert(name.to_owned(), widths);
         }
-        Ok(CheckedStmt::Let {
+        Ok(CheckedStmtKind::Let {
             name: name.to_owned(),
             value,
         })
@@ -4497,8 +4922,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         binding: &LetBinding,
         structural: bool,
     ) -> Result<scope::BindingInitializer, String> {
-        self.validate_source_pattern(&binding.pattern)?;
-        self.block_initializer(None, binding.ty.as_ref(), &binding.value, structural)
+        self.with_let_initializer(&binding.value, structural, |checker, expr, structural| {
+            checker.let_binding_initializer(
+                binding,
+                expr,
+                structural,
+                None,
+                |checker, expr, ty, structural| {
+                    checker.let_value(None, expr, ty, structural, binding.instance_name.as_deref())
+                },
+            )
+        })
     }
 
     /// Check a block or unrolled let before entering its source names.
@@ -4508,10 +4942,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         annotation: Option<&Type>,
         initializer: &Expr,
         structural: bool,
+        instance_name: Option<&str>,
     ) -> Result<scope::BindingInitializer, String> {
         self.with_let_initializer(initializer, structural, |checker, expr, structural| {
             checker.annotated_binding_initializer(expr, annotation, |checker, expr, ty| {
-                checker.let_value(name, expr, ty, structural)
+                checker.let_value(name, expr, ty, structural, instance_name)
             })
         })
     }
@@ -4588,6 +5023,55 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         check_result_width(&[expr], &value.ty, self.dslx_widths(), &|| {
             self.zero_calls_function()
         })?;
+        Ok(value)
+    }
+
+    /// Finish a newly built expression and account for the IR layout generated
+    /// in each unrolled iteration. Existing wires share their descriptors.
+    fn generated_expr(&mut self, value: TypedExpr) -> Result<TypedExpr, String> {
+        if self.iteration_path.is_empty() || repr_bits(&value.ty).is_some() {
+            return Ok(value);
+        }
+        let select_inputs = match &value.kind {
+            K::Name(_) | K::InstanceOutput { .. } | K::Sequence { .. } | K::Literal(_) => {
+                // Names forward wires, sequences forward their checked result,
+                // and literal materialization already charges concrete values.
+                return Ok(value);
+            }
+            // The call's elaboration charge includes its return type.
+            K::Call { .. } | K::ImportedCall { .. } => return Ok(value),
+            K::If {
+                then_value,
+                else_value,
+                ..
+            } => Some(unrolled_select_inputs(
+                [then_value.as_ref(), else_value.as_ref()].into_iter(),
+            )),
+            K::Match { arms, .. } => Some(unrolled_select_inputs(
+                arms.iter()
+                    .filter(|arm| !arm.patterns.is_empty())
+                    .map(|arm| &arm.value),
+            )),
+            K::For(fold) if fold.trip_count == 0 => return Ok(value),
+            _ => None,
+        };
+        if select_inputs == Some(0) {
+            // Lowering forwards the default when every case is the same wire.
+            return Ok(value);
+        }
+        let shape = self.structs.type_shape(&value.ty, MAX_ELABORATION_DEPTH)?;
+        let projections = select_inputs.map_or(0, |count| {
+            // Each input arm projects its tuple fields. Each recursively
+            // selected field also owns its result type.
+            shape
+                .projected_type_nodes
+                .saturating_mul(count.saturating_add(1))
+        });
+        self.expansion_budget().charge(
+            ExpansionCost::RetainedLayout,
+            shape.ir_nodes.saturating_add(projections),
+            "unrolled expression exceeds",
+        )?;
         Ok(value)
     }
 
@@ -4733,14 +5217,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
                 self.parametric_call(name, parametrics, args, expected)
             }
-            Expr::Match { subject, arms } => self.with_dslx_value_context(|checker| {
-                if arms.iter().any(MatchArm::has_bindings) {
-                    return checker.with_scope_aliases(|checker| {
+            Expr::Match { subject, arms } if arms.iter().any(MatchArm::has_bindings) => {
+                return self.with_dslx_value_context(|checker| {
+                    checker.with_scope_aliases(|checker| {
                         let value = checker.prepare_bound_match(subject, arms)?;
-                        let value = checker.expr_in_group(&value, expected)?;
-                        Ok((value.ty, value.kind))
-                    });
-                }
+                        checker.expr_in_group(&value, expected)
+                    })
+                });
+            }
+            Expr::Match { subject, arms } => self.with_dslx_value_context(|checker| {
                 let selector = checker.match_selector(subject, arms)?;
                 let results: Vec<_> = arms.iter().map(|arm| &arm.value).collect();
                 let values = checker
@@ -4765,11 +5250,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 let arm = self.const_if_arm(condition, then_value, else_value)?;
                 return self.scoped_result(arm, expected, false);
             }
-            Expr::If {
-                condition,
-                then_value,
-                else_value,
-            } => self.conditional(condition, then_value, else_value, expected),
+            Expr::If { .. } => return self.conditional(expr, expected),
             Expr::Unary { op, value } => self.unary(*op, value, expected),
             Expr::Binary { op, left, right } => self.binary(*op, left, right, expected),
         }?;
@@ -4920,6 +5401,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let layout = crate::layout::Layouts::new(&self.structs.definitions)
             .lower(ty)
             .map_err(|e| e.to_string())?;
+        crate::typed::check_value_materialization(&layout)?;
         Ok(K::Literal(zero_ir_value_for_type(&layout)))
     }
 
@@ -5144,7 +5626,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Discard lets emitted while checking a compile-time or deferred value.
     fn discard_temporary_statements(&mut self, first: usize) {
         for stmt in self.statements.drain(first..) {
-            if let CheckedStmt::Let { name, .. } = stmt {
+            if let CheckedStmtKind::Let { name, .. } = stmt.kind {
                 self.constants.remove(&name);
                 self.constexpr_names.remove(&name);
             }
@@ -5261,7 +5743,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 // constexpr evaluation.
                 operands.push(base.value);
             }
-            result = scope::sequence(operands, result);
+            if !operands.is_empty() {
+                // finish_expr sees the sequence as a forwarded result. Charge
+                // its freshly assembled tuple before wrapping it.
+                result = scope::sequence(operands, self.generated_expr(result)?);
+            }
         }
         Ok((result.ty, result.kind))
     }
@@ -5269,32 +5755,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Project a tuple element or named struct field from a value.
     fn project_field(&mut self, value: &Expr, name: &str) -> Result<(Type, K), String> {
         let v = self.expr(value, None)?;
-        let (index, ty) = match &v.ty {
-            Type::Tuple(items) => {
-                let index: usize = name
-                    .parse()
-                    .map_err(|_| format!("invalid tuple field '{name}'"))?;
-                (
-                    index,
-                    items
-                        .get(index)
-                        .ok_or_else(|| format!("tuple field {index} out of bounds"))?
-                        .clone(),
-                )
-            }
-            Type::Named(s) => {
-                let fields = &self.structs.definition(s)?.fields;
-                let (i, p) = fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, p)| p.name == name)
-                    .ok_or_else(|| format!("unknown field '{s}.{name}'"))?;
-                (i, p.ty.clone())
-            }
-            other => return Err(format!("cannot project field '{name}' from {other}")),
-        };
+        let (index, ty) = self.structs.field(&v.ty, name)?;
         Ok((
-            ty,
+            ty.clone(),
             K::TupleIndex {
                 value: Box::new(v),
                 index,
@@ -5316,8 +5779,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         v.ty
                     ));
                 };
-                // Both layouts have already passed the concrete type size
-                // check.
+                // The type checker verifies that packed widths fit in usize.
                 let array_width = element_width * size;
                 if array_width != scalar_width {
                     return Err(format!(
@@ -5332,7 +5794,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 } else {
                     *size
                 };
-                self.charge_expansion("array cast", element_work + 1)?;
+                self.charge_expansion("array cast", element_work.saturating_add(1))?;
             }
             (Type::Enum { .. }, Type::Enum { .. }) if v.ty != ty => {
                 return Err(format!(
@@ -5349,13 +5811,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     }
 
     /// Check a boolean condition and infer its branch results together.
-    fn conditional(
-        &mut self,
-        condition: &Expr,
-        then_value: &Expr,
-        else_value: &Expr,
-        expected: Option<&Type>,
-    ) -> Result<(Type, K), String> {
+    fn conditional(&mut self, expr: &Expr, expected: Option<&Type>) -> Result<TypedExpr, String> {
+        let Expr::If {
+            condition,
+            then_value,
+            else_value,
+        } = expr
+        else {
+            unreachable!("if expression")
+        };
         let cond = self.expr(condition, Some(&Type::Bool))?;
         // Folding here is speculative. An enclosing expression may discard
         // this predicate, so a failed fold leaves ordinary checking in place.
@@ -5372,32 +5836,30 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             };
             if pending_skipped {
                 if expected.is_some() {
-                    let value = self.expr_in_group(selected, expected)?;
-                    return Ok((value.ty, value.kind));
+                    return self.expr_in_group(selected, expected);
                 }
                 return self.with_prepared_value(selected, |checker, selected| {
                     // Inspect the selected operand with any scoped lets in
                     // place. A literal or inferred let can still need the
                     // skipped arm's type. A cast supplies its target without
                     // reading its input.
-                    let value = if checker.has_concrete_element_type(selected)? {
-                        checker.expr_in_group(selected, None)?
+                    if checker.has_concrete_element_type(selected)? {
+                        checker.expr_in_group(selected, None)
                     } else if let Some(ty) = Self::constructor_cast_target(skipped) {
                         let ty = checker.source_type(ty)?;
-                        checker.expr_in_group(selected, Some(&ty))?
+                        checker.expr_in_group(selected, Some(&ty))
                     } else {
                         let arms = if take_then {
                             [selected, skipped]
                         } else {
                             [skipped, selected]
                         };
-                        return checker.conditional_results(cond, arms, None);
-                    };
-                    Ok((value.ty, value.kind))
+                        checker.conditional_results(expr, cond, arms, None)
+                    }
                 });
             }
         }
-        self.conditional_results(cond, [then_value, else_value], expected)
+        self.conditional_results(expr, cond, [then_value, else_value], expected)
     }
 
     /// Find a skipped arm's cast target that can be resolved in the enclosing
@@ -5418,22 +5880,25 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Check both arms in source order and retain their shared result type.
     fn conditional_results(
         &mut self,
+        expr: &Expr,
         cond: TypedExpr,
         arms: [&Expr; 2],
         expected: Option<&Type>,
-    ) -> Result<(Type, K), String> {
+    ) -> Result<TypedExpr, String> {
         let [t, f] = self
             .check_results(&arms, expected)?
             .try_into()
             .expect("two checked branches");
-        Ok((
+        self.finish_expr(
+            expr,
+            expected,
             t.ty.clone(),
             K::If {
                 condition: Box::new(cond),
                 then_value: Box::new(t),
                 else_value: Box::new(f),
             },
-        ))
+        )
     }
 
     /// Check a unary bit operation in its operand context.
@@ -5464,6 +5929,22 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         ty: Type,
         kind: K,
     ) -> Result<TypedExpr, String> {
+        self.finish_expr_with_witness(expr, expected, ty, kind, None)
+    }
+
+    /// Check the completed type even when inference already budgeted the
+    /// retained layout of this constructor at its witness type.
+    fn finish_expr_with_witness(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        ty: Type,
+        kind: K,
+        witness: Option<&Type>,
+    ) -> Result<TypedExpr, String> {
+        if let Some((_, width)) = repr_bits(&ty) {
+            validate_bit_width(width)?;
+        }
         let callback_block = self
             .specialization
             .is_some_and(|spec| !spec.callbacks.is_empty());
@@ -5494,6 +5975,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 "function body"
             };
             self.charge_expansion(body, nodes.saturating_add(literal_work))?;
+        } else if !self.iteration_path.is_empty()
+            && matches!(kind, K::Call { .. } | K::ImportedCall { .. })
+            && repr_bits(&ty).is_none()
+        {
+            // An ordinary unrolled invoke retains its result layout. Copied
+            // generic bodies already charge that layout above.
+            let nodes = self
+                .structs
+                .type_shape(&ty, MAX_ELABORATION_DEPTH)?
+                .ir_nodes;
+            self.charge_expansion("aggregate operand", nodes)?;
         }
         // A capture keeps its materialized width across a map boundary. Its
         // literal radix can still determine signedness at that width.
@@ -5593,13 +6085,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         {
             // Rebuilding a constant array each iteration can take quadratic
             // work. Charge its size in machine words when elaborating the fold.
-            let size = self
+            let work = self
                 .structs
                 .type_shape(&value.ty, MAX_ELABORATION_DEPTH)?
-                .size;
-            self.charge_expansion("unroll_for!", size.div_ceil(64))?;
+                .value_work;
+            self.charge_expansion("unroll_for!", work)?;
+            return Ok(value);
         }
-        Ok(value)
+        if witness.is_some_and(|ty| compatible(ty, &value.ty)) {
+            return Ok(value);
+        }
+        self.generated_expr(value)
     }
 
     /// Local function expressions and their arguments can use an unannotated
@@ -5659,7 +6155,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             // The surrounding array type can supply the element type of an
             // empty map or of a body such as `zero!()`.
             Expr::UnrollMap(_) | Expr::Range { .. } => true,
-            Expr::For(fold) if fold.annotation.is_none() => contains(&fold.seed),
+            Expr::For(fold) if fold.takes_type_from_seed() => contains(&fold.seed),
+            Expr::For(fold) if let Some(callback) = fold.callback() => {
+                callback.accumulator_type.is_none() && callback.result_type.is_none()
+            }
+            value @ (Expr::Unary { .. } | Expr::Binary { .. }) => has_callback_fold_result(value),
             Expr::UnrollFor(fold) if fold.annotation.is_none() => contains(&fold.seed),
             Expr::Struct { .. }
             | Expr::AppliedStruct { .. }
@@ -5713,6 +6213,26 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         self.concrete_element_type(expr, WitnessWidths::Enclosing)
     }
 
+    /// Check whether a map, range, or fold supplies an independent result type.
+    /// Other operands continue through their ordinary literal-width rules.
+    fn iteration_type_witness(
+        &mut self,
+        expr: &Expr,
+        context: IterationWitnessContext,
+    ) -> Result<Option<bool>, String> {
+        let check_iterable = match context {
+            IterationWitnessContext::Sibling => {
+                matches!(expr, Expr::UnrollMap(_) | Expr::Range { .. })
+            }
+            IterationWitnessContext::ParametricArgument => self.prepared_map_count(expr).is_some(),
+        };
+        if check_iterable || has_callback_fold_result(expr) {
+            self.has_concrete_element_type(expr).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Walk the result edges that can supply a common element type. For a map,
     /// inspect its first result with the actual iteration bindings in scope.
     fn concrete_element_type(
@@ -5725,6 +6245,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         match expr {
             Expr::UnrollMap(map) => self.map_element_type_witness(map),
+            Expr::For(fold) if let Some(callback) = fold.callback() => {
+                Ok(callback.accumulator_type.is_some()
+                    || callback.result_type.is_some()
+                    || self.fold_result_has_type(expr)?)
+            }
+            value @ (Expr::Unary { .. } | Expr::Binary { .. })
+                if has_callback_fold_result(value) =>
+            {
+                self.fold_result_has_type(value)
+            }
             Expr::Range { start, limit, .. } => Ok(self.concrete_element_type(start, widths)?
                 || self.concrete_element_type(limit, widths)?),
             Expr::SelectedOperand(value) => self.concrete_element_type(value, widths),
@@ -5800,6 +6330,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     }
 
     fn common_hint(&mut self, items: &[&Expr]) -> Result<CommonTypeHint, String> {
+        self.common_hint_with_prefix(items, None)
+    }
+
+    /// A partially specialized struct update can constrain the type shared by
+    /// folds and other branches of its base expression.
+    fn common_hint_with_prefix(
+        &mut self,
+        items: &[&Expr],
+        prefix: Option<(&str, &[struct_parametrics::BoundStructArgument])>,
+    ) -> Result<CommonTypeHint, String> {
         if items
             .iter()
             .any(|item| self.contains_inferred_aggregate(item))
@@ -5812,11 +6352,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
             }
             for (i, item) in items.iter().enumerate() {
-                if matches!(item, Expr::UnrollMap(_) | Expr::Range { .. })
-                    && self.has_concrete_element_type(item)?
+                if self.iteration_type_witness(item, IterationWitnessContext::Sibling)?
+                    == Some(true)
                 {
                     return Ok(CommonTypeHint::FromExpr(i));
                 }
+            }
+            if items.len() > 1
+                && items.iter().any(|item| has_callback_fold_result(item))
+                && let Some(ty) = self.fold_result_type_with_prefix(items, prefix)?
+            {
+                return Ok(CommonTypeHint::Inferred(ty));
             }
         }
         let widths = self
@@ -6069,7 +6615,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.common_hint(items)?
         };
         match hint {
-            CommonTypeHint::Minimum(ty) => items
+            CommonTypeHint::Inferred(ty) => items
                 .iter()
                 .map(|item| self.expr(item, Some(&ty)))
                 .collect(),
@@ -6093,7 +6639,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Result<Vec<TypedExpr>, String> {
         let (selectors, branches) = self.result_branches(items)?;
         let values = check(self, &branches)?;
-        Ok(Self::rebuild_branch_results(selectors, values))
+        self.rebuild_branch_results(selectors, values)
     }
 
     /// Separate branch selectors from their results so all results can share
@@ -6129,27 +6675,33 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Attach checked results to the original branch selectors.
     fn rebuild_branch_results(
+        &mut self,
         selectors: Vec<BranchSelector>,
         values: Vec<TypedExpr>,
-    ) -> Vec<TypedExpr> {
+    ) -> Result<Vec<TypedExpr>, String> {
         let mut branches = values.into_iter();
         selectors
             .into_iter()
-            .map(|selector| match selector {
-                BranchSelector::Value => branches.next().expect("one value per item"),
-                BranchSelector::Match(selector) => selector.with_values(&mut branches),
-                BranchSelector::If(condition) => {
-                    let then_value = branches.next().expect("then branch");
-                    let else_value = branches.next().expect("else branch");
-                    TypedExpr {
-                        ty: then_value.ty.clone(),
-                        kind: K::If {
-                            condition: Box::new(condition),
-                            then_value: Box::new(then_value),
-                            else_value: Box::new(else_value),
-                        },
+            .map(|selector| {
+                let value = match selector {
+                    BranchSelector::Value => {
+                        return Ok(branches.next().expect("one value per item"));
                     }
-                }
+                    BranchSelector::Match(selector) => selector.with_values(&mut branches),
+                    BranchSelector::If(condition) => {
+                        let then_value = branches.next().expect("then branch");
+                        let else_value = branches.next().expect("else branch");
+                        TypedExpr {
+                            ty: then_value.ty.clone(),
+                            kind: K::If {
+                                condition: Box::new(condition),
+                                then_value: Box::new(then_value),
+                                else_value: Box::new(else_value),
+                            },
+                        }
+                    }
+                };
+                self.generated_expr(value)
             })
             .collect()
     }
@@ -6172,13 +6724,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             }
         }
         let ty = Type::Tuple(types);
-        Ok(values
+        values
             .into_iter()
-            .map(|fields| TypedExpr {
-                ty: ty.clone(),
-                kind: K::Tuple(fields),
+            .map(|fields| {
+                self.generated_expr(TypedExpr {
+                    ty: ty.clone(),
+                    kind: K::Tuple(fields),
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// An aggregate carry may obtain different field types from different
@@ -6422,7 +6976,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
                 Ok((i, anchor))
             }
-            CommonTypeHint::Minimum(ty) => {
+            CommonTypeHint::Inferred(ty) => {
                 let i = items.len() - 1;
                 Ok((i, self.expr_in_group(items[i], Some(&ty))?))
             }
@@ -6895,15 +7449,18 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 mod tests {
     use super::{
         Bindings, BlockParametricArguments, BlockSpecializations, BlockTemplate, BodyChecker,
-        BodyKind, BoundParametricValue, CheckedModule, CheckedStmt, ConstantBinding, Declarations,
-        ImportOptions, ImportResolver, MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE, StructTable,
-        TypeResolver, check_module,
+        BodyKind, BoundParametricValue, CheckedModule, CheckedStmtKind, ConstantBinding,
+        Declarations, ImportOptions, ImportResolver, MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE,
+        StructTable, TypeResolver, check_module,
     };
     use crate::ast::{BindingPattern, Expr, ScopeStatement, Type};
+    use crate::layout::Layouts;
     use crate::parser::parse_module;
+    use crate::typed::{constant_work, value_layout_work};
     use crate::{ResetBehavior, compile, empty_package};
     use std::rc::Rc;
     use xlsynth_pir::IrValue;
+    use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 
     fn check_bx(source: &str) -> Result<CheckedModule, String> {
         check_module(&parse_module(source)?)
@@ -6980,10 +7537,10 @@ block stage<T, C: T>(x: T) -> bool { true }
             };
             let first =
                 blocks.intern(&template, args(value.clone()), &[], dimensions, &mut types)?;
-            blocks.expansion_work = MAX_TYPE_SIZE - lookup_work;
+            blocks.expansion_budget.elaboration = MAX_TYPE_SIZE - lookup_work;
             let cached = blocks.intern(&template, args(value), &[], dimensions, &mut types)?;
             assert!(Rc::ptr_eq(&first, &cached));
-            assert_eq!(blocks.expansion_work, MAX_TYPE_SIZE);
+            assert_eq!(blocks.expansion_budget.elaboration, MAX_TYPE_SIZE);
             assert_eq!(
                 blocks
                     .intern(&template, args(final_value), &[], dimensions, &mut types)
@@ -7059,11 +7616,9 @@ block top(clk, x: bool) -> bool {
         let checked = check_bx(source)?;
         let top = checked.blocks().iter().find(|b| b.name == "top").unwrap();
         assert_eq!(top.reset.as_deref(), Some("rst_1"));
-        assert!(
-            top.statements
-                .iter()
-                .any(|stmt| matches!(stmt, CheckedStmt::Inst { name, .. } if name == "out_inst_1"))
-        );
+        assert!(top.statements.iter().any(
+            |stmt| matches!(&stmt.kind, CheckedStmtKind::Inst { name, .. } if name == "out_inst_1")
+        ));
         Ok(())
     }
 
@@ -7928,6 +8483,40 @@ block top(clk, x: u8) -> u8 @1 { let y = child(x); y }
     }
 
     #[test]
+    fn programmatic_loop_binders_reject_struct_patterns() -> Result<(), String> {
+        for count in [0, 2] {
+            let array = format!("u8[{count}]");
+            for (result, body) in [
+                ("u8", "for (_, acc) in xs { acc }(u8:0)"),
+                ("u8", "unroll_for! (_, acc) in xs { acc }(u8:0)"),
+                (array.as_str(), "unroll_map! _ in xs { u8:0 }"),
+            ] {
+                let mut module = parse_module(&format!(
+                    "struct S {{ x: u8 }} fn probe(xs: S[{count}]) -> {result} {{ {body} }}"
+                ))?;
+                check_module(&module)?;
+                let element = match &mut module.functions[0].body {
+                    Expr::For(fold) => &mut fold.element,
+                    Expr::UnrollFor(fold) => &mut fold.element,
+                    Expr::UnrollMap(map) => &mut map.element,
+                    _ => panic!("expected a loop"),
+                };
+                *element = BindingPattern::Struct {
+                    ty: Type::Named("S".into()),
+                    fields: vec![("x".into(), "x".into())],
+                    rest: false,
+                };
+                assert_eq!(
+                    check_module(&module).unwrap_err(),
+                    "fn 'probe': result: struct pattern requires a top-level let binding",
+                    "{count} elements: {body}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn programmatic_patterns_are_checked_in_empty_and_nonempty_folds() {
         for count in [0, 2] {
             let source = format!(
@@ -8001,6 +8590,79 @@ block top(clk, x: u8) -> u8 @1 { let y = child(x); y }
     }
 
     #[test]
+    fn value_storage_counts_agree_for_bx_shapes_ir_layouts_and_values() -> Result<(), String> {
+        let checked = check_bx("struct Record { word: uN[129], flag: bool }")?;
+        let mut structs = StructTable {
+            definitions: checked.structs().to_vec(),
+            ..Default::default()
+        };
+        structs.index(0)?;
+        let mut layouts = Layouts::new(&structs.definitions);
+        let record = Type::Named("Record".into());
+        let cases = [
+            (Type::unsigned(0), 1),
+            (Type::unsigned(129), 3),
+            (Type::Tuple(vec![]), 1),
+            (record.clone(), 5),
+            // Each empty row retains the three-node descriptor of Record.
+            (Type::array(Type::array(record.clone(), 0), 2), 9),
+            // The empty outer array retains one array node and the record's
+            // three type nodes regardless of the inner length.
+            (Type::array(Type::array(record, 1024), 0), 5),
+        ];
+        for (ty, expected) in cases {
+            let shape = structs.type_shape(&ty, MAX_ELABORATION_DEPTH)?;
+            let ir = layouts.lower(&ty).map_err(|e| e.to_string())?;
+            let value = zero_ir_value_for_type(&ir);
+            assert_eq!(shape.value_work, expected, "BX type {ty}");
+            assert_eq!(value_layout_work(&ir), expected, "IR type {ir}");
+            assert_eq!(constant_work(&value), expected, "value of type {ir}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reset_materialization_counts_repeated_aggregate_constants() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+type Lane = uN[500000][68];
+block b(clk) -> bool {
+    let initial = zero!<Lane>();
+    reg q: (Lane, Lane) = (initial, initial);
+    q := q;
+    true
+}"#,
+        )?;
+        assert_eq!(
+            check_module(&module).err().as_deref(),
+            Some(
+                "block 'b': value of type (uN[500000][68], uN[500000][68]) exceeds the materialization limit of 1048576"
+            ),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_outer_array_costs_only_its_descriptor_in_unrolls_and_struct_bindings()
+    -> Result<(), String> {
+        let source = r#"
+type Empty = u8[16777216][0];
+const EMPTY: Empty = [];
+struct Flag<Initial: Empty> { enabled: bool }
+fn sample(flag: Flag<EMPTY>) -> bool {
+    unroll_for! (_, acc) in u32:0..u32:2 {
+        let empty = zero!<Empty>();
+        acc && empty == EMPTY
+    }(flag.enabled)
+}
+const RESULT = sample(Flag<EMPTY> { enabled: true });
+"#;
+        let checked = check_bx(source)?;
+        assert_eq!(checked.constants()[1].value, IrValue::bool(true));
+        Ok(())
+    }
+
+    #[test]
     fn constant_aggregate_resets_preserve_field_order_and_wide_signed_values() {
         let source = r#"
 struct Payload { words: u8[2], wide: sN[130] }
@@ -8011,7 +8673,7 @@ block seeded(clk) -> Payload {
     q
 }"#;
         let module = check_module(&parse_module(source).unwrap()).unwrap();
-        let CheckedStmt::Reg { reset, .. } = &module.blocks()[0].statements[1] else {
+        let CheckedStmtKind::Reg { reset, .. } = &module.blocks()[0].statements[1].kind else {
             panic!("expected a register after seed");
         };
         assert_eq!(
@@ -8046,7 +8708,8 @@ block wrap(clk) -> u8 {
 }"#;
         let checked = check_module(&parse_module(source).unwrap()).unwrap();
         assert_eq!(checked.extern_blocks()[0].name, "leaf");
-        let CheckedStmt::Inst { name, block } = &checked.blocks()[0].statements[0] else {
+        let CheckedStmtKind::Inst { name, block, .. } = &checked.blocks()[0].statements[0].kind
+        else {
             panic!("the call must declare an instance");
         };
         assert_eq!((name.as_str(), block.as_str()), ("out_inst_1", "leaf"));
@@ -8145,16 +8808,86 @@ block stage(clk, rst, x: u8) -> u8 {
     }
 
     #[test]
-    fn type_sizes_include_zero_width_members_and_are_checked_before_materialization() {
-        for ty in ["uN[18446744073709551615]", "uN[0][1048576]", "u16[65536]"] {
+    fn ports_accept_large_aggregates_and_enforce_each_dslx_dimension_limit() -> Result<(), String> {
+        for ty in ["uN[1000000]", "uN[0][2147483647]", "u16[65536]"] {
             let source = format!("block sized(clk, x: {ty}) -> bool {{ false }}");
-            assert!(
-                parse_module(&source)
-                    .and_then(|module| check_module(&module))
-                    .is_err(),
-                "{ty}"
-            );
+            check_module(&parse_module(&source)?)?;
         }
+        for (ty, diagnostic) in [
+            (
+                "uN[1000001]",
+                "bit width 1000001 exceeds DSLX maximum of 1000000",
+            ),
+            (
+                "uN[0][2147483648]",
+                "array length 2147483648 exceeds BX maximum of 2147483647",
+            ),
+        ] {
+            let source = format!("block sized(clk, x: {ty}) -> bool {{ false }}");
+            let error = parse_module(&source)
+                .and_then(|module| check_module(&module))
+                .unwrap_err();
+            assert!(error.contains(diagnostic), "{ty}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn array_alias_identity_obeys_the_high_bit_limit() -> Result<(), String> {
+        let source = r#"
+type A = u8[0x7fff_ffff];
+fn id(x: A) -> A { x }
+"#;
+        check_bx(source)?;
+        let error = check_bx(&source.replace("0x7fff_ffff", "0x8000_0000")).unwrap_err();
+        assert!(
+            error.contains("array length 2147483648 exceeds BX maximum of 2147483647"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unused_parametric_declarations_check_independent_dimensions() -> Result<(), String> {
+        let prefix = "const MAX = u32:2147483647; fn too_wide() -> u32 { 1000001 }";
+        for (declaration, diagnostic) in [
+            (
+                "struct S<T> { rows: T[2147483648] }",
+                "array length 2147483648",
+            ),
+            (
+                "struct S<N:u32> { rows: uN[1000001][N] }",
+                "bit width 1000001",
+            ),
+            (
+                "fn f<N:u32>(a: u8[MAX + u32:1][N]) -> bool { true }",
+                "array length 2147483648",
+            ),
+            (
+                "fn f<S:bool>() -> xN[S][too_wide()] { 0 }",
+                "bit width 1000001",
+            ),
+            (
+                "fn f<T, U:type=T[2147483648]>() -> bool { true }",
+                "array length 2147483648",
+            ),
+            (
+                "block b<T, U:type=T[2147483648]>(clk) -> bool { true }",
+                "array length 2147483648",
+            ),
+        ] {
+            let error = check_bx(&format!("{prefix}\n{declaration}")).unwrap_err();
+            assert!(error.contains(diagnostic), "{declaration}: {error}");
+        }
+        check_bx(
+            r#"
+const N = u32:2147483648;
+struct Rows<N:u32> { items: u8[N] }
+fn stage<N:u32>(x: uN[N]) -> uN[N] { x }
+fn skipped<N:u32>() -> bool { let unused: u8[2147483648] = []; true }
+"#,
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -8232,7 +8965,7 @@ block stage(clk, rst, x: u8) -> u8 {
         assert!(
             check_module(&module)
                 .unwrap_err()
-                .contains("maximum concrete type size")
+                .contains("expanded IR type exceeds the limit of 1048576 nodes")
         );
     }
 
@@ -8260,7 +8993,7 @@ block constants(clk) -> (s8, u8) {
     q
 }"#;
         let checked = check_module(&parse_module(source).unwrap()).unwrap();
-        let CheckedStmt::Reg { reset, .. } = &checked.blocks()[0].statements[1] else {
+        let CheckedStmtKind::Reg { reset, .. } = &checked.blocks()[0].statements[1].kind else {
             panic!("expected a register after samples");
         };
         assert_eq!(

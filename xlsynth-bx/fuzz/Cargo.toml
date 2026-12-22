@@ -1,6 +1,6 @@
 [package]
 name = "xlsynth-bx-fuzz"
-version = "0.88.0"
+version = "0.96.0"
 publish = false
 edition = "2024"
 
@@ -8,12 +8,13 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+xlsynth-fuzz-deps = { path = "../../scripts/fuzz/deps" }
 libfuzzer-sys = "0.4"
 num-bigint = "0.4.6"
 tempfile = "3.20"
-xlsynth = { path = "../../xlsynth", version = "0.88.0" }
-xlsynth-bx = { path = "..", version = "0.88.0" }
-xlsynth-pir = { path = "../../xlsynth-pir", version = "0.88.0" }
+xlsynth = { path = "../../xlsynth", version = "0.96.0" }
+xlsynth-bx = { path = "..", version = "0.96.0" }
+xlsynth-pir = { path = "../../xlsynth-pir", version = "0.96.0" }
 
 [workspace]
 members = ["."]
@@ -33,6 +34,18 @@ doc = false
 [[bin]]
 name = "fuzz_bx_dslx_array_literals"
 path = "fuzz_targets/fuzz_bx_dslx_array_literals.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_imported_alias_layouts"
+path = "fuzz_targets/fuzz_bx_dslx_imported_alias_layouts.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_imported_struct_layouts"
+path = "fuzz_targets/fuzz_bx_dslx_imported_struct_layouts.rs"
 test = false
 doc = false
 
@@ -181,6 +194,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_bx_dslx_struct_let_patterns"
+path = "fuzz_targets/fuzz_bx_dslx_struct_let_patterns.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_bx_dslx_struct_parametrics"
 path = "fuzz_targets/fuzz_bx_dslx_struct_parametrics.rs"
 test = false
@@ -267,6 +286,12 @@ doc = false
 [[bin]]
 name = "fuzz_bx_dslx_counted_for"
 path = "fuzz_targets/fuzz_bx_dslx_counted_for.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_fold"
+path = "fuzz_targets/fuzz_bx_dslx_fold.rs"
 test = false
 doc = false
 

@@ -13,6 +13,7 @@ use xlsynth_mcmc_pir::{
 };
 use xlsynth_pir::ir_parser;
 
+use crate::common::parse_ir_format;
 use crate::report_cli_error::report_cli_error_and_exit;
 
 #[derive(Debug, Deserialize)]
@@ -443,9 +444,12 @@ pub fn handle_ir_mcmc_opt(matches: &ArgMatches) {
             ),
         }
     }
-    if let Err(e) =
-        xlsynth_mcmc_pir::driver_cli::run_pir_mcmc_driver(cli.clone(), |msg| eprintln!("{msg}"))
-    {
+    let format = parse_ir_format(matches);
+    if let Err(e) = xlsynth_mcmc_pir::driver_cli::run_pir_mcmc_driver_with_ir_format(
+        cli.clone(),
+        format,
+        |msg| eprintln!("{msg}"),
+    ) {
         let message = e.to_string();
         report_cli_error_and_exit(&message, Some("ir-mcmc-opt"), vec![]);
     }

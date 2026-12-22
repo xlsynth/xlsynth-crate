@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-mod legalize_wiring;
-
+use crate::block_cycles::eliminate_false_block_cycles;
+use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::ir::{
     self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register,
 };
 use crate::ir_utils::{get_topological, remap_payload_with};
+use crate::validity::SignalKind;
 
 /// Blocks and functions occupy separate namespaces in a PIR package.
 fn member_key(member: &PackageMember) -> (&str, MemberType) {
@@ -86,12 +86,16 @@ pub fn reject_reachable_opaque_extern_blocks(
     Ok(())
 }
 
-/// Flattens one block hierarchy, retaining its transitively called functions.
+/// Flattens one block hierarchy, expanding only the calls needed to resolve
+/// false cycles and retaining the remaining function dependencies.
 /// Registers from a child instance acquire an instance-prefixed name, as do
 /// assertion and coverage labels that collide in the parent. External block
 /// instances use their behavioral model.
 pub fn flatten_block_hierarchy(package: &ir::Package, top: &str) -> Result<ir::Package, String> {
-    let mut hierarchy = extract_modeled_block_hierarchy(package, top)?;
+    let hierarchy = collect_block_hierarchy(package, top)?;
+    // Instance substitution sorts whole nodes. Expose independent fields
+    // before a feedback edge can turn into a cycle in the flattened graph.
+    let mut hierarchy = eliminate_false_block_cycles(hierarchy)?;
     inline_all_blocks_in_package(&mut hierarchy)?;
     Ok(hierarchy)
 }
@@ -99,6 +103,17 @@ pub fn flatten_block_hierarchy(package: &ir::Package, top: &str) -> Result<ir::P
 /// Extracts one block hierarchy and its function dependencies without inlining.
 /// This lets consumers of standard XLS IR exclude unrelated PIR declarations.
 pub fn extract_modeled_block_hierarchy(
+    package: &ir::Package,
+    top: &str,
+) -> Result<ir::Package, String> {
+    let hierarchy = collect_block_hierarchy(package, top)?;
+    crate::ir_verify::verify_package(&hierarchy).map_err(|e| e.to_string())?;
+    Ok(hierarchy)
+}
+
+/// Collect reachable definitions before assigning package-wide IDs and
+/// verifying.
+pub(crate) fn collect_block_hierarchy(
     package: &ir::Package,
     top: &str,
 ) -> Result<ir::Package, String> {
@@ -144,7 +159,7 @@ pub fn extract_modeled_block_hierarchy(
                 }),
         );
     }
-    let hierarchy = ir::Package {
+    Ok(ir::Package {
         name: package.name.clone(),
         file_table: package.file_table.clone(),
         members: package
@@ -154,96 +169,52 @@ pub fn extract_modeled_block_hierarchy(
             .cloned()
             .collect(),
         top: Some((top.to_owned(), MemberType::Block)),
-    };
-    crate::ir_verify::verify_package(&hierarchy).map_err(|e| e.to_string())?;
-    Ok(hierarchy)
-}
-
-/// Flattens a selected hierarchy into a temporary wiring graph. Unlike ordinary
-/// block inlining, intermediate definitions are copied without topological
-/// sorting, so bit-select feedback can remain intact until legalization.
-/// The returned top must be legalized and compacted before package validation.
-pub(crate) fn flatten_block_hierarchy_for_legalization(
-    package: &ir::Package,
-    top: &str,
-) -> Result<ir::Package, String> {
-    let mut result = extract_modeled_block_hierarchy(package, top)?;
-    let block = flatten_wiring_hierarchy(&result, top)?;
-    result.replace_block(top, block)?;
-    prune_to_single_top_block(&mut result)?;
-    Ok(result)
-}
-
-/// Copies already selected child bodies without sorting intermediate wiring.
-fn flatten_wiring_hierarchy(package: &ir::Package, top: &str) -> Result<Block, String> {
-    let mut order = Vec::new();
-    let mut states = HashMap::<&str, u8>::new();
-    let mut pending = vec![(top, false)];
-    while let Some((name, complete)) = pending.pop() {
-        if complete {
-            states.insert(name, 2);
-            order.push(name);
-            continue;
-        }
-        match states.get(name) {
-            Some(2) => continue,
-            Some(1) => {
-                return Err(format!(
-                    "block_inline: recursive block instantiation involving '{name}'"
-                ));
-            }
-            _ => {}
-        }
-        let block = package
-            .get_block(name)
-            .ok_or_else(|| format!("block '{name}' not found"))?;
-        block.reject_inouts("block inlining")?;
-        crate::ir_verify::verify_graph_operand_indices_in_bounds(block)?;
-        states.insert(name, 1);
-        pending.push((name, true));
-        for instance in block.instantiations.iter().rev() {
-            let model = instance
-                .referenced_block()
-                .ok_or_else(|| format!("cannot inline external instance '{}'", instance.name))?;
-            pending.push((model, false));
-        }
-    }
-
-    let mut last_id = crate::ir_rebase_ids::package_max_emitted_node_id(package);
-    let mut bodies = HashMap::<&str, Cow<'_, Block>>::new();
-    for name in order {
-        let source = package
-            .get_block(name)
-            .expect("reachable block was indexed");
-        let body = if source.instantiations.is_empty() {
-            Cow::Borrowed(source)
-        } else {
-            let mut block = source.clone();
-            let mut wiring = legalize_wiring::Wiring::new(source)?;
-            for instance in &source.instantiations {
-                let child = bodies
-                    .get(
-                        instance
-                            .referenced_block()
-                            .expect("modeled child was selected"),
-                    )
-                    .expect("child precedes parent in hierarchy order");
-                wiring.copy_instance(&mut block, instance, child, &mut last_id)?;
-            }
-            wiring.finish(&mut block)?;
-            Cow::Owned(block)
-        };
-        bodies.insert(name, body);
-    }
-    Ok(bodies
-        .remove(top)
-        .expect("selected top was flattened")
-        .into_owned())
+    })
 }
 
 /// Inlines block instantiations, substituting the behavioral model for each
 /// external block. Only the top block remains after inlining.
 pub fn inline_all_blocks_in_package(pkg: &mut ir::Package) -> Result<(), String> {
+    inline_all_blocks_with_scheduling(pkg, HierarchySchedule::WholeValues)
+}
+
+/// Chooses the dependencies retained when connecting instance boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HierarchySchedule {
+    /// Preserve eager evaluation of every operand of the original graph.
+    WholeValues,
+    /// Allow independent tuple fields to be scheduled separately.
+    TupleFields,
+}
+
+/// Flattens block instances with the specified scheduling semantics.
+pub fn inline_all_blocks_with_scheduling(
+    pkg: &mut ir::Package,
+    schedule: HierarchySchedule,
+) -> Result<(), String> {
+    let schedule: ScheduleBlock = match schedule {
+        HierarchySchedule::WholeValues => |block, _| block.compact_and_toposort(),
+        HierarchySchedule::TupleFields => |block, mut max_text_id| {
+            schedule_with_tuple_fields(block, Block::compact_and_toposort, || {
+                max_text_id = max_text_id
+                    .checked_add(1)
+                    .ok_or("block_inline: node IDs overflow usize")?;
+                Ok(max_text_id)
+            })
+        },
+    };
+    inline_and_schedule_blocks(pkg, schedule)
+}
+
+/// Restore operand order after one instance substitution. The second
+/// argument is the largest text ID already in use across the package.
+type ScheduleBlock = fn(&mut Block, usize) -> Result<(), String>;
+
+/// Share hierarchy substitution with passes that provide their own scheduler.
+pub(crate) fn inline_and_schedule_blocks(
+    pkg: &mut ir::Package,
+    schedule: ScheduleBlock,
+) -> Result<(), String> {
     reject_reachable_opaque_extern_blocks(pkg, pkg.get_top_block().map(|top| top.name.as_str()))?;
     if let Some(top) = pkg.get_top_block() {
         let mut selected = std::collections::BTreeSet::new();
@@ -293,7 +264,7 @@ pub fn inline_all_blocks_in_package(pkg: &mut ir::Package) -> Result<(), String>
                 continue;
             }
             has_instantiations = true;
-            let inlined = inline_block_instantiations(pkg, &mut block)?;
+            let inlined = inline_block_instantiations(pkg, &mut block, schedule)?;
             if inlined {
                 pkg.replace_block(&name, block)?;
                 progress = true;
@@ -338,7 +309,11 @@ fn fixed_names(block: &Block) -> HashMap<String, usize> {
         .collect()
 }
 
-fn inline_block_instantiations(pkg: &ir::Package, block: &mut Block) -> Result<bool, String> {
+fn inline_block_instantiations(
+    pkg: &ir::Package,
+    block: &mut Block,
+    schedule: ScheduleBlock,
+) -> Result<bool, String> {
     let mut inlined_any = false;
     let mut names = fixed_names(block);
     loop {
@@ -370,7 +345,14 @@ fn inline_block_instantiations(pkg: &ir::Package, block: &mut Block) -> Result<b
                 .map(|node| node.text_id)
                 .max()
                 .unwrap_or(0);
-            inline_single_instantiation(block, &inst.name, &callee, package_max_id, &mut names)?;
+            inline_single_instantiation(
+                block,
+                &inst.name,
+                &callee,
+                package_max_id,
+                &mut names,
+                schedule,
+            )?;
             did_inline = true;
             inlined_any = true;
             break;
@@ -388,6 +370,7 @@ fn inline_single_instantiation(
     callee: &Block,
     package_max_id: usize,
     names: &mut HashMap<String, usize>,
+    schedule: ScheduleBlock,
 ) -> Result<(), String> {
     let input_map = collect_instantiation_inputs(caller, inst_name)?;
     let output_map = collect_callee_outputs(callee)?;
@@ -408,6 +391,21 @@ fn inline_single_instantiation(
             ty: reg.ty.clone(),
             reset_value: reg.reset_value.clone(),
         });
+    }
+    // Child ports cease to be observation boundaries. Only register pairs
+    // still name resources in the flattened block.
+    for rule in &callee.validity {
+        if rule.data.kind != SignalKind::Register || rule.guard.kind != SignalKind::Register {
+            continue;
+        }
+        let mut rule = rule.clone();
+        for path in [&mut rule.data, &mut rule.guard] {
+            path.name = register_name_map
+                .get(&path.name)
+                .ok_or_else(|| format!("block_inline: unknown validity register '{}'", path.name))?
+                .clone();
+        }
+        caller.validity.push(rule);
     }
 
     let mut max_text_id = caller
@@ -506,6 +504,7 @@ fn inline_single_instantiation(
     }
 
     let mut output_replacements: Vec<(NodeRef, NodeRef)> = Vec::new();
+    let mut output_aliases = Vec::new();
     let mut input_sinks: Vec<NodeRef> = Vec::new();
     for (idx, node) in caller.nodes.iter().enumerate() {
         match &node.payload {
@@ -522,7 +521,15 @@ fn inline_single_instantiation(
                 let mapped = mapping.get(&callee_out.index).copied().ok_or_else(|| {
                     format!("block_inline: missing mapping for output '{}'", port_name)
                 })?;
-                output_replacements.push((NodeRef { index: idx }, mapped));
+                let target = NodeRef { index: idx };
+                if let NodePayload::InstantiationOutput { instantiation, .. } =
+                    &caller.get_node(mapped).payload
+                    && instantiation == inst_name
+                {
+                    output_aliases.push((target, mapped));
+                } else {
+                    output_replacements.push((target, mapped));
+                }
             }
             NodePayload::InstantiationInput { instantiation, .. } if instantiation == inst_name => {
                 input_sinks.push(NodeRef { index: idx });
@@ -531,12 +538,13 @@ fn inline_single_instantiation(
         }
     }
 
+    // A pass-through output can be driven by another output of the same
+    // instance. Make those aliases explicit before deleting their producers,
+    // so substitution is independent of the order of output declarations.
+    for (target, source) in output_aliases {
+        caller.nodes[target.index].replace_payload(NodePayload::Unop(ir::Unop::Identity, source));
+    }
     for (target, replacement) in output_replacements {
-        if target == replacement {
-            return Err(format!(
-                "block_inline: self-connected output on instance '{inst_name}' forms a cycle"
-            ));
-        }
         crate::ir_utils::replace_graph_node_with_ref(caller, target, replacement)
             .map_err(|e| format!("block_inline: replace output failed: {e}"))?;
     }
@@ -550,9 +558,7 @@ fn inline_single_instantiation(
     caller.instantiations.retain(|inst| inst.name != inst_name);
     caller.reset = reset;
 
-    caller
-        .compact_and_toposort()
-        .map_err(|e| format!("block_inline: compaction failed: {e}"))?;
+    schedule(caller, max_text_id).map_err(|e| format!("block_inline: compaction failed: {e}"))?;
     Ok(())
 }
 
@@ -696,7 +702,6 @@ fn prune_to_single_top_block(pkg: &mut ir::Package) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::ir_parser::Parser;
-    use crate::ir_query::{matches_node, parse_query};
 
     #[test]
     fn inlining_with_a_function_top_rejects_declaration_only_pins_before_pruning() {
@@ -809,35 +814,6 @@ top block parent(clk: clock, input_value: bits[1]) {
                 ("unnamed", ""),
             ]
         );
-        let mut fallback = flatten_block_hierarchy_for_legalization(&package, "parent").unwrap();
-        fallback
-            .get_top_block_mut()
-            .unwrap()
-            .compact_and_toposort()
-            .unwrap();
-        crate::ir_verify::verify_package(&fallback).unwrap();
-        let fallback_block = fallback.get_top_block().unwrap();
-        assert_eq!(
-            fallback_block
-                .registers
-                .iter()
-                .map(|r| r.name.as_str())
-                .collect::<Vec<_>>(),
-            ["held", "first__q__1", "second__q"]
-        );
-        let mut fallback_labels = fallback_block
-            .nodes
-            .iter()
-            .filter_map(|node| match &node.payload {
-                NodePayload::Assert { label, message, .. } => {
-                    Some((message.as_str(), label.as_str()))
-                }
-                NodePayload::Cover { label, .. } => Some(("cover", label.as_str())),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        fallback_labels.sort_unstable();
-        assert_eq!(fallback_labels, labels);
     }
 
     #[test]
@@ -1006,28 +982,6 @@ top block caller(clk: clock, reset_n: bits[1], other: bits[1], data: bits[8], re
     }
 
     #[test]
-    fn legalization_flattening_preserves_child_reset_and_registers() {
-        let package = parse_pkg(RESET_HIERARCHY);
-        let mut flat = flatten_block_hierarchy_for_legalization(&package, "caller").unwrap();
-        flat.get_top_block_mut()
-            .unwrap()
-            .compact_and_toposort()
-            .unwrap();
-        crate::ir_verify::verify_package(&flat).unwrap();
-        let block = flat.get_top_block().unwrap();
-        assert_eq!(block.clock_port_name(), Some("clk"));
-        assert_eq!(
-            block.reset.as_ref().unwrap().port,
-            block.get_input_port("reset_n").unwrap()
-        );
-        assert_eq!(block.registers[0].name, "child__state");
-        assert_eq!(
-            block.registers[0].reset_value,
-            Some(crate::IrValue::make_ubits(8, 7).unwrap())
-        );
-    }
-
-    #[test]
     fn inlining_rejects_incompatible_reset_domains_and_derived_reset_ports() {
         for (name, asynchronous, active_low) in [
             ("other", true, true),
@@ -1064,13 +1018,12 @@ top block caller(clk: clock, reset_n: bits[1], other: bits[1], data: bits[8], re
         block.output_value(block.get_output_port(name).expect("output port"))
     }
 
-    fn assert_output_matches(f: &Block, name: &str, query_text: &str) {
-        let node_ref = output_node_ref(f, name);
-        let query = parse_query(query_text)
-            .unwrap_or_else(|e| panic!("invalid query '{}': {e}", query_text));
-        if !matches_node(f, &query, node_ref) {
-            panic!("output '{}' did not match query '{}'", name, query_text);
-        }
+    fn assert_inverted_input(block: &Block, output: &str, input: &str) {
+        let node = block.get_node(output_node_ref(block, output));
+        assert_eq!(
+            node.payload,
+            NodePayload::Unop(ir::Unop::Not, block.get_input_port(input).unwrap())
+        );
     }
 
     #[test]
@@ -1092,7 +1045,10 @@ top block top(a: bits[1], y: bits[1]) {
         let block = pkg.get_block("top").unwrap();
         assert!(block.instantiations.is_empty());
         assert_no_instantiation_nodes(block);
-        assert_output_matches(block, "y", "input_port(name=\"a\")");
+        assert_eq!(
+            output_node_ref(block, "y"),
+            block.get_input_port("a").unwrap()
+        );
     }
 
     #[test]
@@ -1123,7 +1079,7 @@ top block top(a: bits[1], y: bits[1]) {
         let block = pkg.get_block("top").unwrap();
         assert!(block.instantiations.is_empty());
         assert_no_instantiation_nodes(block);
-        assert_output_matches(block, "y", "not(input_port(name=\"a\"))");
+        assert_inverted_input(block, "y", "a");
     }
 
     #[test]
@@ -1158,8 +1114,8 @@ top block top(a: bits[1], y0: bits[1], y1: bits[1]) {
         let block = pkg.get_block("top").unwrap();
         assert!(block.instantiations.is_empty());
         assert_no_instantiation_nodes(block);
-        assert_output_matches(block, "y0", "not(input_port(name=\"a\"))");
-        assert_output_matches(block, "y1", "not(input_port(name=\"a\"))");
+        assert_inverted_input(block, "y0", "a");
+        assert_inverted_input(block, "y1", "a");
     }
 
     #[test]
@@ -1203,7 +1159,7 @@ top block top(a: bits[1], y: bits[1]) {
             assert_no_instantiation_nodes(block);
         }
         let block = pkg.get_block("top").unwrap();
-        assert_output_matches(block, "y", "not(input_port(name=\"a\"))");
+        assert_inverted_input(block, "y", "a");
     }
 
     #[test]
@@ -1236,11 +1192,14 @@ top block top(clk: clock, a: bits[1], y: bits[1]) {
             block.registers.iter().any(|r| r.name == "u0__r"),
             "expected inlined register name"
         );
-        assert_output_matches(
-            block,
-            "y",
-            "and(input_port(name=\"a\"), register_read(register=\"u0__r\"))",
-        );
+        let output = block.get_node(output_node_ref(block, "y"));
+        let NodePayload::Nary(ir::NaryOp::And, args) = &output.payload else {
+            panic!("expected and, got {output:?}");
+        };
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], block.get_input_port("a").unwrap());
+        assert!(matches!(&block.get_node(args[1]).payload,
+            NodePayload::RegisterRead { register } if register == "u0__r"));
     }
 
     #[test]
@@ -1278,117 +1237,5 @@ top block top(clk: clock, a: bits[1], y: bits[1]) {
                 .any(|r| r.name.starts_with("u0__r__")),
             "expected uniquified inlined register name"
         );
-    }
-}
-
-#[cfg(test)]
-mod legalization_tests {
-    use super::*;
-    use crate::ir_parser::Parser;
-
-    const NESTED_WIRING: &str = r#"package test
-
-block leaf(d: bits[2], q: bits[2]) {
-  d: bits[2] = input_port(name=d, id=1)
-  q: () = output_port(d, name=q, id=2)
-}
-block middle(seed: bits[1], result: bits[2]) {
-  instantiation u(block=leaf, kind=block)
-  seed: bits[1] = input_port(name=seed, id=3)
-  q: bits[2] = instantiation_output(instantiation=u, port_name=q, id=4)
-  low: bits[1] = bit_slice(q, start=0, width=1, id=5)
-  d: bits[2] = concat(low, seed, id=6)
-  drive: () = instantiation_input(d, instantiation=u, port_name=d, id=7)
-  result: () = output_port(q, name=result, id=8)
-}
-top block root(seed: bits[1], result: bits[2]) {
-  instantiation inner(block=middle, kind=block)
-  seed: bits[1] = input_port(name=seed, id=9)
-  result_data: bits[2] = instantiation_output(instantiation=inner, port_name=result, id=10)
-  drive: () = instantiation_input(seed, instantiation=inner, port_name=seed, id=11)
-  result: () = output_port(result_data, name=result, id=12)
-}
-"#;
-
-    #[test]
-    fn optional_flattening_keeps_only_reachable_functions() {
-        let source = NESTED_WIRING
-            .replace("block leaf(d:", "fn used(x: bits[2] id=100) -> bits[2] {\n  ret result: bits[2] = identity(x, id=101)\n}\nfn unused(x: bits[2] id=102) -> bits[2] {\n  ret result: bits[2] = identity(x, id=103)\n}\nblock leaf(d:")
-            .replace("q: () = output_port(d, name=q, id=2)", "call: bits[2] = invoke(d, to_apply=used, id=104)\n  q: () = output_port(call, name=q, id=2)");
-        let package = Parser::new(&source).parse_and_verify_package().unwrap();
-        let flat = flatten_block_hierarchy_for_legalization(&package, "root").unwrap();
-        assert!(flat.get_fn("used").is_some());
-        assert!(flat.get_fn("unused").is_none());
-    }
-
-    #[test]
-    fn nested_feedback_remains_available_to_the_legalizer() {
-        let package = Parser::new(NESTED_WIRING)
-            .parse_and_verify_package()
-            .unwrap();
-        let flat = flatten_block_hierarchy_for_legalization(&package, "root").unwrap();
-        let top = flat.get_top_block().unwrap();
-        assert!(top.instantiations.is_empty());
-        assert!(crate::ir_utils::verify_no_cycle(top).is_err());
-        assert_eq!(
-            flat.members
-                .iter()
-                .filter(|member| matches!(member, PackageMember::Block(_)))
-                .count(),
-            1
-        );
-        let ids = top
-            .nodes
-            .iter()
-            .map(|node| node.text_id)
-            .collect::<HashSet<_>>();
-        assert_eq!(ids.len(), top.nodes.len());
-    }
-
-    #[test]
-    fn enormous_zero_bit_alias_cycle_fails_before_materialization() {
-        let source = r#"package test
-block leaf(d: bits[0][100000000], q: bits[0][100000000]) {
-  d: bits[0][100000000] = input_port(name=d, id=1)
-  q: () = output_port(d, name=q, id=2)
-}
-top block root(result: bits[0][100000000]) {
-  instantiation a(block=leaf, kind=block)
-  instantiation b(block=leaf, kind=block)
-  qa: bits[0][100000000] = instantiation_output(instantiation=a, port_name=q, id=3)
-  qb: bits[0][100000000] = instantiation_output(instantiation=b, port_name=q, id=4)
-  da: () = instantiation_input(qb, instantiation=a, port_name=d, id=5)
-  db: () = instantiation_input(qa, instantiation=b, port_name=d, id=6)
-  result: () = output_port(qa, name=result, id=7)
-}
-"#;
-        let package = Parser::new(source).parse_and_verify_package().unwrap();
-        let error = flatten_block_hierarchy_for_legalization(&package, "root").unwrap_err();
-        assert!(
-            error.contains("excessively large empty aggregate"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn direct_alias_feedback_keeps_a_cycle() {
-        let source = r#"package test
-block leaf(d: bits[1], q: bits[1]) {
-  d: bits[1] = input_port(name=d, id=1)
-  q: () = output_port(d, name=q, id=2)
-}
-top block root(result: bits[1]) {
-  instantiation a(block=leaf, kind=block)
-  instantiation b(block=leaf, kind=block)
-  qa: bits[1] = instantiation_output(instantiation=a, port_name=q, id=3)
-  qb: bits[1] = instantiation_output(instantiation=b, port_name=q, id=4)
-  da: () = instantiation_input(qb, instantiation=a, port_name=d, id=5)
-  db: () = instantiation_input(qa, instantiation=b, port_name=d, id=6)
-  result: () = output_port(qa, name=result, id=7)
-}
-"#;
-        let package = Parser::new(source).parse_and_verify_package().unwrap();
-        let flat = flatten_block_hierarchy_for_legalization(&package, "root").unwrap();
-        assert!(crate::ir_utils::verify_no_cycle(flat.get_top_block().unwrap()).is_err());
     }
 }

@@ -2,10 +2,10 @@
 
 //! Solver-backed proof of conditional clamps at exact IR operand sites.
 
-use xlsynth_pir::ir_operand_gate::{
+use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir_opt::passes::ir_operand_gate::{
     OperandGateSite, gate_operands_in_package, predicate_is_false_property_in_package,
 };
-use xlsynth_pir::ir_parser::Parser;
 
 use crate::prover::types::{
     AssertionSemantics, BoolPropertyResult, EquivParallelism, EquivResult, ProverFn,
@@ -90,7 +90,7 @@ mod tests {
     #[cfg(feature = "has-bitwuzla")]
     use crate::prover::types::EquivResult;
     #[cfg(feature = "has-bitwuzla")]
-    use xlsynth_pir::ir_operand_gate::OperandGateSite;
+    use xlsynth_pir_opt::passes::ir_operand_gate::OperandGateSite;
 
     #[cfg(feature = "has-bitwuzla")]
     fn site(operand: usize) -> OperandGateSite {

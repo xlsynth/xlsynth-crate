@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Expand structural loops with a fresh lexical scope per iteration. Skipped
+//! bodies still resolve names without instantiating hardware.
+
 use super::generic_blocks::callback_argument_name;
 use super::struct_parametrics::StructWitness;
 use super::*;
 use crate::ast::{
-    BindingPattern, CallParametricKind, CallParametricRef, ForIterable, MapExpr, ScopeStatement,
-    StructArgumentRef, StructLiteral, StructParametricRef, UnrollFor, UnrollMap,
+    BindingPattern, CallParametricKind, CallParametricRef, ForIterable, ForSyntax, MapExpr,
+    ScopeStatement, StructArgumentRef, StructParametricRef, UnrollFor, UnrollMap,
     align_call_parametrics,
 };
 use crate::infer_literal::BindingWidths;
@@ -117,32 +120,29 @@ impl BodyChecker<'_, '_> {
             .then(|| WidthLookup::scoped_locals(&self.inferred_bindings, &self.loop_values))
     }
 
-    /// Charge expanded folds and range operands to their source body.
-    /// Specializations of a generic block share the module's expansion budget.
-    pub(super) fn charge_expansion(&mut self, expression: &str, work: usize) -> Result<(), String> {
-        let (total, kind) = match (
-            &mut self.specializations,
-            self.specialization,
-            &mut self.function_registry,
-            self.function_spec,
-            self.source_kind,
-        ) {
-            (Some(registry), Some(_), _, _, _) => {
-                (&mut registry.expansion_work, "generic block specialization")
-            }
-            (_, _, Some(registry), spec, _) if spec.is_some() || registry.checking_definition() => {
-                (&mut registry.expansion_work, "function specialization")
-            }
-            (_, _, _, _, BodyKind::Block) => (&mut self.expansion_work, "block"),
-            (_, _, _, _, BodyKind::Function) => (&mut self.expansion_work, "function"),
-        };
-        *total = total.saturating_add(work);
-        if *total > MAX_TYPE_SIZE {
-            return Err(format!(
-                "{expression} exceeds the {kind} expansion limit of {MAX_TYPE_SIZE}"
-            ));
+    /// A specialized body shares its budget with its registry. Other bodies
+    /// own their expansion budget, including work inside their map lambdas.
+    pub(super) fn expansion_budget(&mut self) -> &mut ExpansionBudget {
+        if let Some(registry) = &mut self.specializations
+            && self.specialization.is_some()
+        {
+            return &mut registry.expansion_budget;
         }
-        Ok(())
+        if let Some(registry) = &mut self.function_registry
+            && (self.function_spec.is_some() || registry.checking_definition())
+        {
+            return &mut registry.expansion_budget;
+        }
+        &mut self.expansion_budget
+    }
+
+    /// Charge expanded folds and range operands to their source body.
+    pub(super) fn charge_expansion(&mut self, expression: &str, work: usize) -> Result<(), String> {
+        self.expansion_budget().charge(
+            ExpansionCost::Elaboration,
+            work,
+            format_args!("{expression} exceeds"),
+        )
     }
 
     /// Child-producing loops occupy an unconditional binding or block result.
@@ -213,6 +213,7 @@ impl BodyChecker<'_, '_> {
         expr: &Expr,
         expected: Option<&Type>,
         structural: bool,
+        instance_name: Option<&str>,
     ) -> Result<TypedExpr, String> {
         if let Some((target, parametrics, args)) = self.direct_block_call(expr) {
             if self.kind == BodyKind::Function || !structural {
@@ -221,42 +222,12 @@ impl BodyChecker<'_, '_> {
             if self.loop_values.contains_key(target) {
                 return Err(format!("'{target}' names a loop-local value"));
             }
-            let positions = self.check_block_call_signature(
-                target,
-                &parametrics
-                    .iter()
-                    .map(|p| self.is_type_actual(p))
-                    .collect::<Vec<_>>(),
-                self.function_values.contains_key(target)
-                    || (!parametrics.is_empty() && self.names.contains(target)),
-            )?;
-            let binding = if let Some(name) = name
-                && self.iteration_path.is_empty()
-            {
-                name.to_owned()
-            } else {
-                let base = match name {
-                    Some(name) => {
-                        let mut base = name.to_owned();
-                        for index in &self.iteration_path {
-                            base.push_str(&format!("_{index}"));
-                        }
-                        base
-                    }
-                    // A tuple pattern or wildcard has no source name for the
-                    // instance. Unconditional instances occupy distinct
-                    // positions in the checked statement list.
-                    None => format!("bx_inst_{}", self.statements.len()),
-                };
-                let mut binding = base.clone();
-                let mut suffix = 0;
-                while !self.reserved_hardware_names.insert(binding.clone()) {
-                    suffix += 1;
-                    binding = format!("{base}_{suffix}");
-                }
-                binding
-            };
-            return self.block_call(&binding, target, parametrics, &positions, args, expected);
+            return self.block_call(name, instance_name, target, parametrics, args, expected);
+        }
+        if let Some(label) = instance_name {
+            return Err(format!(
+                "#[instance_name({label:?})] must annotate a let binding that directly instantiates a block"
+            ));
         }
         self.scoped_result(expr, expected, structural)
     }
@@ -322,7 +293,7 @@ impl BodyChecker<'_, '_> {
         if let Some(v) = constant {
             self.constants.insert(name.clone(), v);
         }
-        self.statements.push(CheckedStmt::Let {
+        self.push_statement(CheckedStmtKind::Let {
             name: name.clone(),
             value,
         });
@@ -558,7 +529,7 @@ impl BodyChecker<'_, '_> {
     ) -> Result<TypedExpr, String> {
         let ty = Type::array(range.ty, range.count);
         let shape = self.structs.type_shape(&ty, MAX_ELABORATION_DEPTH)?;
-        self.charge_expansion(budget, range.count.saturating_add(shape.size.div_ceil(64)))?;
+        self.charge_expansion(budget, shape.scalar_array_expansion_work(range.count))?;
         let mut index = range.first;
         let width = index.get_bit_count();
         let one = IrBits::from_lsb_fn(width, |i| i == 0);
@@ -687,6 +658,7 @@ impl BodyChecker<'_, '_> {
         check: impl FnOnce(&mut Self, &mut Vec<Shadowed>) -> Result<T, String>,
     ) -> Result<T, String> {
         self.iteration_path.push(ordinal);
+        let enclosing_span = self.statement_span;
         let mut saved = Vec::new();
         let result = (|| {
             if let Some(elements) = &mut input.elements {
@@ -696,6 +668,10 @@ impl BodyChecker<'_, '_> {
             check(self, &mut saved)
         })();
         self.leave_scope(saved);
+        // A failure belongs to the innermost statement still being checked.
+        if result.is_ok() {
+            self.statement_span = enclosing_span;
+        }
         self.iteration_path.pop();
         result
     }
@@ -710,6 +686,12 @@ impl BodyChecker<'_, '_> {
         structural: bool,
     ) -> Result<TypedExpr, String> {
         self.validate_loop_binders(&fold.element, &fold.accumulator)?;
+        self.check_loop_wires(
+            &[&fold.element, &fold.accumulator],
+            &fold.body,
+            fold.body_spans.as_deref(),
+            structural,
+        )?;
         let annotation = fold
             .annotation
             .as_ref()
@@ -763,6 +745,7 @@ impl BodyChecker<'_, '_> {
                     checker.bind_pattern(&fold.accumulator, carry, None, saved)?;
                     checker.unroll_bindings(
                         &fold.body,
+                        fold.body_spans.as_deref(),
                         structural,
                         ordinal,
                         "unroll_for!",
@@ -797,7 +780,13 @@ impl BodyChecker<'_, '_> {
         expected: Option<&Type>,
         structural: bool,
     ) -> Result<TypedExpr, String> {
-        self.validate_source_pattern(&map.element)?;
+        self.validate_loop_pattern(&map.element)?;
+        self.check_loop_wires(
+            &[&map.element],
+            &map.body,
+            map.body_spans.as_deref(),
+            structural,
+        )?;
         let prepared = match &map.iterable {
             ForIterable::Array(Expr::Name(name)) => self.prepared_map_lanes.remove(name),
             _ => None,
@@ -846,13 +835,14 @@ impl BodyChecker<'_, '_> {
             let hint = expected_element.or_else(|| values.first().map(|first| &first.ty));
             let value = if let Some(result) = first_result.take() {
                 self.iteration_path.push(ordinal);
-                let value = self.let_value(None, &result, hint, false);
+                let value = self.let_value(None, &result, hint, false, None);
                 self.iteration_path.pop();
                 value.map_err(|e| format!("unroll_map! iteration {ordinal}: {e}"))?
             } else {
                 self.with_unroll_element(&mut input, &map.element, ordinal, |checker, saved| {
                     checker.unroll_bindings(
                         &map.body,
+                        map.body_spans.as_deref(),
                         structural,
                         ordinal,
                         "unroll_map!",
@@ -863,7 +853,7 @@ impl BodyChecker<'_, '_> {
                             &map.result,
                             structural,
                             |checker, result, structural| {
-                                checker.let_value(None, result, hint, structural)
+                                checker.let_value(None, result, hint, structural, None)
                             },
                         )
                         .map_err(|e| format!("unroll_map! iteration {ordinal}: {e}"))
@@ -880,13 +870,11 @@ impl BodyChecker<'_, '_> {
             values.push(value);
         }
         let ty = Type::array(values[0].ty.clone(), input.count);
-        Ok(scope::sequence(
-            input.operands,
-            TypedExpr {
-                ty,
-                kind: K::Array(values),
-            },
-        ))
+        let value = self.generated_expr(TypedExpr {
+            ty,
+            kind: K::Array(values),
+        })?;
+        Ok(scope::sequence(input.operands, value))
     }
 
     /// Inspect the actual first result of a pure map. Later iterations use its
@@ -905,7 +893,7 @@ impl BodyChecker<'_, '_> {
         {
             return Ok(false);
         }
-        self.validate_source_pattern(&map.element)?;
+        self.validate_loop_pattern(&map.element)?;
         let mut input = self.prepare_unroll(
             &map.iterable,
             &map.element,
@@ -916,7 +904,8 @@ impl BodyChecker<'_, '_> {
         // Preparing an inner map here recurses along result edges.
         let (result, concrete) = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
             self.with_unroll_element(&mut input, &map.element, 0, |checker, saved| {
-                checker.unroll_bindings(&map.body, false, 0, "unroll_map!", saved)?;
+                checker.check_loop_wires(&[&map.element], &map.body, None, false)?;
+                checker.unroll_bindings(&map.body, None, false, 0, "unroll_map!", saved)?;
                 let mut result = checker.capture_iteration_result(saved, &map.result);
                 if let Cow::Owned(prepared) = checker.prepare_value(&result)? {
                     result = prepared;
@@ -1000,17 +989,59 @@ impl BodyChecker<'_, '_> {
     }
 
     /// Elaborate lexical lets in source order while the input and optional
-    /// carry remain in scope. Structural lets can name a distinct child per
-    /// iteration.
+    /// carry remain in scope. Each iteration gets distinct children and wires.
     fn unroll_bindings(
         &mut self,
         statements: &[Stmt],
+        spans: Option<&BodySpans>,
         structural: bool,
         ordinal: usize,
         keyword: &str,
         saved: &mut Vec<Shadowed>,
     ) -> Result<(), String> {
-        for stmt in statements {
+        for (index, stmt) in statements.iter().enumerate() {
+            if let Some(span) = spans.and_then(|s| s.statements.get(index)) {
+                self.statement_span = Some(*span);
+            }
+            if let Stmt::Wire { name, ty } = stmt {
+                let (ty, shape) = self.source_type_with_shape(ty)?;
+                self.expansion_budget().charge(
+                    ExpansionCost::RetainedLayout,
+                    shape.ir_nodes,
+                    "unrolled wire exceeds",
+                )?;
+                let key = format!("$wire_{}", self.unroll_binding_count);
+                self.unroll_binding_count += 1;
+                self.push_statement(CheckedStmtKind::Wire {
+                    name: key.clone(),
+                    ty: ty.clone(),
+                });
+                self.bind_scoped_value(
+                    name,
+                    TypedExpr {
+                        ty,
+                        kind: K::Name(key),
+                    },
+                    None,
+                    saved,
+                );
+                continue;
+            }
+            if let Stmt::DriveWire { name, value } = stmt {
+                // check_loop_wires reserves this binding through the driver.
+                let TypedExpr {
+                    ty,
+                    kind: K::Name(key),
+                } = self.loop_values[name].clone()
+                else {
+                    unreachable!("checked wire must have a distinct name");
+                };
+                let driver = self
+                    .wire_driver(key, name, &ty, value)
+                    .map_err(|e| format!("{keyword} iteration {ordinal}: {e}"))?;
+                self.push_statement(driver);
+                continue;
+            }
             if let Stmt::LetPattern(binding) = stmt {
                 let init = self
                     .pattern_initializer(binding, structural)
@@ -1023,10 +1054,11 @@ impl BodyChecker<'_, '_> {
                 name,
                 ty,
                 value: expr,
+                instance_name,
             } = stmt
             else {
                 return Err(format!(
-                    "{keyword} bodies permit only let bindings before the result"
+                    "{keyword} bodies permit only let bindings and wire drivers before the result"
                 ));
             };
             let ty = ty.as_ref().map(|t| self.source_type(t)).transpose()?;
@@ -1036,7 +1068,13 @@ impl BodyChecker<'_, '_> {
             let (value, widths) = self
                 .with_let_initializer(expr, structural, |checker, selected, structural| {
                     checker.with_prepared_value(selected, |checker, expr| {
-                        let value = checker.let_value(Some(name), expr, ty.as_ref(), structural)?;
+                        let value = checker.let_value(
+                            Some(name),
+                            expr,
+                            ty.as_ref(),
+                            structural,
+                            instance_name.as_deref(),
+                        )?;
                         let widths = if ty.is_none() {
                             binding_widths(expr, &value.ty, &checker.inferred_bindings)?
                         } else {
@@ -1049,8 +1087,90 @@ impl BodyChecker<'_, '_> {
             let value = self.share_loop_value(value, false);
             self.bind_scoped_value(name, value, widths, saved);
         }
+        if let Some(spans) = spans {
+            self.statement_span = Some(spans.output);
+        }
         Ok(())
     }
+
+    /// Check the structural site and attribute errors to the binding or driver.
+    fn check_loop_wires(
+        &mut self,
+        patterns: &[&BindingPattern],
+        body: &[Stmt],
+        spans: Option<&BodySpans>,
+        structural: bool,
+    ) -> Result<(), String> {
+        validate_loop_wires(patterns, body, structural && self.kind == BodyKind::Block).map_err(
+            |(index, message)| {
+                if let Some(span) = spans.and_then(|s| s.statements.get(index)) {
+                    self.statement_span = Some(*span);
+                }
+                message
+            },
+        )
+    }
+}
+
+/// Only wires declared in this body can be driven here. Check once before
+/// expansion, including for nested loops that will have no iterations.
+fn validate_loop_wires(
+    patterns: &[&BindingPattern],
+    body: &[Stmt],
+    allow_wires: bool,
+) -> Result<(), (usize, String)> {
+    let Some(first) = body
+        .iter()
+        .position(|s| matches!(s, Stmt::Wire { .. } | Stmt::DriveWire { .. }))
+    else {
+        return Ok(());
+    };
+    if !allow_wires {
+        return Err((
+            first,
+            "deferred wires require an unconditional structural block loop".into(),
+        ));
+    }
+    let mut values = BTreeSet::new();
+    for pattern in patterns {
+        pattern.visit_names(&mut |name| {
+            values.insert(name);
+        });
+    }
+    let mut wires = BTreeMap::new();
+    for (index, stmt) in body.iter().enumerate() {
+        match stmt {
+            Stmt::Wire { name, .. } => {
+                if name == "_" || wires.insert(name.clone(), false).is_some() {
+                    return Err((index, format!("duplicate name '{name}'")));
+                }
+            }
+            Stmt::DriveWire { name, .. } => {
+                record_wire_driver(&mut wires, name).map_err(|e| (index, e))?;
+            }
+            Stmt::Let { name, .. } => {
+                values.insert(name);
+            }
+            Stmt::LetPattern(binding) => {
+                binding.pattern.visit_names(&mut |name| {
+                    values.insert(name);
+                });
+            }
+            _ => { /* Other statements are rejected during body checking. */ }
+        }
+    }
+    for (index, stmt) in body.iter().enumerate() {
+        let Stmt::Wire { name, .. } = stmt else {
+            continue;
+        };
+        if values.contains(name.as_str()) {
+            return Err((index, format!("duplicate name '{name}'")));
+        }
+        if !wires[name] {
+            return Err((index, format!("wire '{name}' has no driver")));
+        }
+    }
+    Ok(())
 }
 
 /// Declaration kinds needed for type and match-pattern lookup during a
@@ -1184,13 +1304,14 @@ impl BodyChecker<'_, '_> {
         }))
     }
 
-    /// Resolve template names in source order without evaluating any bindings.
+    /// Check template names and independent dimensions in declaration order.
     pub(super) fn check_struct_template_names(&mut self, def: &StructDef) -> Result<(), String> {
         self.function_position = self.decls.positions.get(def.name.as_str()).copied();
         self.zero_binding = self.decls.zero_binding(&def.name);
         self.template_name_depth = Some(Cell::new(0));
         let visited = Cell::new(0);
-        let mut locals = LexicalScope::root(&self.names, &visited);
+        let names = self.names.clone();
+        let mut locals = LexicalScope::root(&names, &visited);
         for formal in def.parametric_bindings() {
             match formal {
                 StructParametricRef::Type(name) => {
@@ -1202,7 +1323,7 @@ impl BodyChecker<'_, '_> {
                     // The formal hides an outer type even in its own
                     // annotation.
                     locals.bind(&binding.name, LexicalKind::Constant);
-                    self.check_type_names(&binding.ty, &locals)?;
+                    self.check_template_annotation(&binding.ty, &locals, NominalUse::Annotation)?;
                     self.constant_pattern_names.insert(binding.name.clone());
                     if let Some(default) = &binding.default {
                         self.check_expr_names(default, &locals)?;
@@ -1211,7 +1332,7 @@ impl BodyChecker<'_, '_> {
             }
         }
         for field in &def.fields {
-            self.check_annotation_names(&field.ty, &locals, NominalUse::StructField)?;
+            self.check_template_annotation(&field.ty, &locals, NominalUse::StructField)?;
         }
         Ok(())
     }
@@ -1237,25 +1358,17 @@ impl BodyChecker<'_, '_> {
                         .expect("block type formals")
                         .declare_type_parameter(name);
                     if let Some(default) = &decl.default {
-                        self.check_type_names(default, &locals)
-                            .and_then(|()| {
-                                // Validate a fixed default even in an unused
-                                // template. A dependent default needs a
-                                // concrete specialization.
-                                if SourceNode::Annotation(default)
-                                    .free_lookup_names()
-                                    .all(|n| {
-                                        !locals.contains(n)
-                                            && !self
-                                                .type_bindings()
-                                                .is_some_and(|types| types.declares(n))
-                                    })
-                                {
-                                    fixed.insert(name, self.source_type_with_shape(default)?);
-                                }
+                        if self
+                            .template_depends_on_binding(SourceNode::Annotation(default), &locals)
+                        {
+                            self.check_template_annotation(default, &locals, NominalUse::Annotation)
+                        } else {
+                            self.check_type_names(default, &locals).and_then(|()| {
+                                fixed.insert(name, self.source_type_with_shape(default)?);
                                 Ok(())
                             })
-                            .map_err(|e| format!("default for type parameter '{name}': {e}"))?;
+                        }
+                        .map_err(|e| format!("default for type parameter '{name}': {e}"))?;
                     }
                 }
                 CallParametricRef::Value(binding) => {
@@ -1271,8 +1384,8 @@ impl BodyChecker<'_, '_> {
         Ok(fixed)
     }
 
-    /// Resolve names at a template's declaration while leaving concrete types
-    /// and evaluation to the call that supplies its parametric values.
+    /// Check names and fixed dimensions in the signature, then resolve the
+    /// body's lexical names until a call supplies its parametric values.
     pub(super) fn check_value_template_names(&mut self, f: &Function) -> Result<(), String> {
         let position = self.decls.positions.get(f.name.as_str()).copied();
         // The signature precedes the binding of the function name.
@@ -1283,7 +1396,8 @@ impl BodyChecker<'_, '_> {
         }
         self.template_name_depth = Some(Cell::new(0));
         let visited = Cell::new(0);
-        let mut locals = LexicalScope::root(&self.names, &visited);
+        let names = self.names.clone();
+        let mut locals = LexicalScope::root(&names, &visited);
         let mut prefix = Bindings::new(&[]);
         for formal in f.all_parametric_bindings() {
             match formal {
@@ -1294,7 +1408,11 @@ impl BodyChecker<'_, '_> {
                         // type default sees only its lexical declaration
                         // prefix.
                         let all = self.function_type_bindings.replace(prefix);
-                        let checked = self.check_type_names(default, &locals);
+                        let checked = self.check_template_annotation(
+                            default,
+                            &locals,
+                            NominalUse::Annotation,
+                        );
                         prefix = std::mem::replace(&mut self.function_type_bindings, all)
                             .expect("function type default scope");
                         checked.map_err(|e| format!("default for type parameter '{name}': {e}"))?;
@@ -1304,7 +1422,7 @@ impl BodyChecker<'_, '_> {
                     // DSLX introduces the formal before its annotation and
                     // default.
                     locals.bind(&binding.name, LexicalKind::Constant);
-                    self.check_type_names(&binding.ty, &locals)?;
+                    self.check_template_annotation(&binding.ty, &locals, NominalUse::Annotation)?;
                     self.constant_pattern_names.insert(binding.name.clone());
                     if let Some(default) = &binding.default {
                         self.check_expr_names(default, &locals)?;
@@ -1312,7 +1430,7 @@ impl BodyChecker<'_, '_> {
                 }
                 CallParametricRef::Callback(callback) => {
                     for ty in callback.params.iter().chain([&callback.result]) {
-                        self.check_type_names(ty, &locals)?;
+                        self.check_template_annotation(ty, &locals, NominalUse::Annotation)?;
                     }
                     locals.bind_pattern_name(&callback.name);
                 }
@@ -1335,9 +1453,9 @@ impl BodyChecker<'_, '_> {
             });
         for param in &f.params {
             locals.bind_pattern_name(&param.name);
-            self.check_type_names(&param.ty, &locals)?;
+            self.check_template_annotation(&param.ty, &locals, NominalUse::Annotation)?;
         }
-        self.check_type_names(&f.result, &locals)?;
+        self.check_template_annotation(&f.result, &locals, NominalUse::Annotation)?;
         self.function_position = position;
         self.check_expr_names(&f.body, &locals)
     }
@@ -1537,12 +1655,24 @@ impl BodyChecker<'_, '_> {
         locals: &mut LexicalScope<'_>,
         structural: bool,
     ) -> Result<(), String> {
+        // Skipped nested loops still resolve driver targets. Whether the loop
+        // occupies a structural site matters only when it is selected.
+        validate_loop_wires(patterns, body, /* allow_wires= */ true).map_err(|(_, e)| e)?;
         for pattern in patterns {
             locals.bind_pattern(pattern);
         }
         for stmt in body {
+            if let Stmt::Wire { name, ty } = stmt {
+                self.check_type_names(ty, locals)?;
+                locals.bind_pattern_name(name);
+                continue;
+            }
+            if let Stmt::DriveWire { value, .. } = stmt {
+                self.check_expr_names(value, locals)?;
+                continue;
+            }
             if let Stmt::LetPattern(binding) = stmt {
-                self.validate_source_pattern(&binding.pattern)?;
+                self.check_let_pattern_names(&binding.pattern, locals)?;
                 if let Some(ty) = &binding.ty {
                     self.check_type_names(ty, locals)?;
                 }
@@ -1550,9 +1680,12 @@ impl BodyChecker<'_, '_> {
                 locals.bind_pattern(&binding.pattern);
                 continue;
             }
-            let Stmt::Let { name, value, ty } = stmt else {
+            let Stmt::Let {
+                name, value, ty, ..
+            } = stmt
+            else {
                 return Err(format!(
-                    "{keyword} bodies permit only let bindings before the result"
+                    "{keyword} bodies permit only let bindings and wire drivers before the result"
                 ));
             };
             if let Some(ty) = ty {
@@ -1708,6 +1841,71 @@ impl BodyChecker<'_, '_> {
 
     fn check_type_names(&self, ty: &Type, locals: &LexicalScope<'_>) -> Result<(), String> {
         self.check_annotation_names(ty, locals, NominalUse::Annotation)
+    }
+
+    /// Check dimensions already known in a template signature. Only traverse
+    /// type operands here; skipped expressions retain their lexical checks.
+    fn check_template_annotation(
+        &mut self,
+        ty: &Type,
+        locals: &LexicalScope<'_>,
+        usage: NominalUse,
+    ) -> Result<(), String> {
+        self.check_annotation_names(ty, locals, usage)?;
+        let mut pending = vec![SourceNode::Annotation(ty)];
+        while let Some(node) = pending.pop() {
+            let SourceNode::Annotation(ty) = node else {
+                continue;
+            };
+            node.push_children(&mut pending);
+            match ty {
+                Type::Array { size, .. } => validate_array_length(*size)?,
+                Type::Bits { width, .. } | Type::Enum { width, .. } => validate_bit_width(*width)?,
+                Type::ParametricArray { size, .. } => {
+                    if let Some(size) =
+                        self.fixed_template_dimension(size, locals, "array length")?
+                    {
+                        validate_array_length(size)?;
+                    }
+                }
+                Type::ParametricBits { width, .. } => {
+                    if let Some(width) =
+                        self.fixed_template_dimension(width, locals, "bit width")?
+                    {
+                        validate_bit_width(width)?;
+                    }
+                }
+                _ => { /* Other type nodes have no dimension of their own. */ }
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate an independent dimension in the template's declaration scope.
+    fn fixed_template_dimension(
+        &mut self,
+        expr: &Expr,
+        locals: &LexicalScope<'_>,
+        purpose: &str,
+    ) -> Result<Option<usize>, String> {
+        if self.template_depends_on_binding(SourceNode::Expression(expr), locals) {
+            return Ok(None);
+        }
+        let value = self.constexpr_operand_value(expr, &Type::unsigned(32), purpose)?;
+        ir_bits_to_usize(value.as_bits().map_err(|e| e.to_string())?)
+            .map(Some)
+            .ok_or_else(|| "type dimension does not fit usize".into())
+    }
+
+    /// A signature operand can depend on a visible value, type, or callback.
+    fn template_depends_on_binding(&self, node: SourceNode<'_>, locals: &LexicalScope<'_>) -> bool {
+        node.free_lookup_names().any(|name| {
+            locals.contains(name)
+                || self
+                    .type_bindings()
+                    .is_some_and(|types| types.declares(name))
+                || self.callback_index(name).is_some()
+        })
     }
 
     fn check_annotation_names(
@@ -1936,7 +2134,7 @@ impl BodyChecker<'_, '_> {
                 for statement in statements {
                     match statement {
                         ScopeStatement::Let(binding) => {
-                            self.validate_source_pattern(&binding.pattern)?;
+                            self.check_let_pattern_names(&binding.pattern, &names)?;
                             if let Some(ty) = &binding.ty {
                                 self.check_type_names(ty, &names)?;
                             }
@@ -2128,7 +2326,12 @@ impl BodyChecker<'_, '_> {
                 self.check_nominal_name(literal.name, usage, locals)?;
                 self.check_struct_argument_names(literal.args, locals, NominalUse::Annotation)?;
                 if locals.in_const_arm {
-                    self.check_constructor_field_names(&literal, locals)?;
+                    self.check_record_field_names(
+                        literal.name,
+                        literal.fields,
+                        literal.base.is_some(),
+                        locals,
+                    )?;
                 }
                 for (_, value) in literal.fields {
                     self.check_expr_names(value, locals)?;
@@ -2265,7 +2468,7 @@ impl BodyChecker<'_, '_> {
             }
             Expr::UnrollMap(map) => {
                 self.check_iterable_names(&map.iterable, locals)?;
-                self.validate_source_pattern(&map.element)?;
+                self.validate_loop_pattern(&map.element)?;
                 self.check_body_names(
                     "unroll_map!",
                     &[&map.element],
@@ -2304,15 +2507,24 @@ impl BodyChecker<'_, '_> {
             }
             Expr::For(fold) => {
                 self.check_iterable_names(&fold.iterable, locals)?;
-                if let Some((element, carry)) = &fold.annotation {
+                if let ForSyntax::Counted(Some((element, carry))) = &fold.syntax {
                     self.check_type_names(element, locals)?;
                     self.check_type_names(carry, locals)?;
                 }
                 self.check_expr_names(&fold.seed, locals)?;
                 let mut names = locals.nested();
                 self.validate_loop_binders(&fold.element, &fold.accumulator)?;
-                for pattern in [&fold.element, &fold.accumulator] {
-                    names.bind_pattern(pattern);
+                let callback = fold.callback();
+                if let Some(ty) = callback.and_then(|c| c.accumulator_type.as_ref()) {
+                    self.check_type_names(ty, &names)?;
+                }
+                names.bind_pattern(&fold.accumulator);
+                if let Some(ty) = callback.and_then(|c| c.element_type.as_ref()) {
+                    self.check_type_names(ty, &names)?;
+                }
+                names.bind_pattern(&fold.element);
+                if let Some(ty) = callback.and_then(|c| c.result_type.as_ref()) {
+                    self.check_type_names(ty, &names)?;
                 }
                 self.check_expr_names(&fold.body, &names)?;
             }
@@ -2350,15 +2562,52 @@ impl BodyChecker<'_, '_> {
         self.source_constructor(name)
     }
 
-    /// DSLX checks the declared field names of a known record even when its
-    /// constructor is in an inactive branch. Field types can still depend on
-    /// the specialized branch.
-    fn check_constructor_field_names(
+    /// Check field coverage even before a generic body is specialized, when
+    /// its record declaration is known but its member types may not be.
+    fn check_let_pattern_names(
         &self,
-        literal: &StructLiteral<'_>,
+        pattern: &BindingPattern,
         locals: &LexicalScope<'_>,
     ) -> Result<(), String> {
-        let Some(name) = self.lexical_constructor(literal.name, locals) else {
+        self.validate_source_pattern(pattern)?;
+        if let BindingPattern::Struct { ty, fields, rest } = pattern {
+            let name = if let Some((name, args)) = ty.struct_application() {
+                self.check_type_names(ty, locals)?;
+                // The initializer can supply omitted arguments, but cannot
+                // make an overlong prefix valid in any specialization.
+                if let Some(template) = self.structs.template(name) {
+                    struct_parametrics::check_arity(template, args.len())?;
+                } else if let Some((module, member)) = self.resolver.lookup(name)?
+                    && let Some(arity) = self.resolver.struct_template_arity(&module, &member)
+                    && args.len() > arity
+                {
+                    return Err(format!(
+                        "struct '{module}::{member}' takes at most {arity} arguments, got {}",
+                        args.len()
+                    ));
+                }
+                name
+            } else if let Type::Named(name) = ty {
+                self.check_annotation_names(ty, locals, NominalUse::Constructor)?;
+                name
+            } else {
+                return Err(format!("expected a struct name, got {ty}"));
+            };
+            self.check_record_field_names(name, fields, *rest, locals)?;
+        }
+        Ok(())
+    }
+
+    /// Look up a record for a pattern or an inactive constructor without
+    /// instantiating its type.
+    fn check_record_field_names<T>(
+        &self,
+        head: &str,
+        fields: &[(String, T)],
+        allow_missing: bool,
+        locals: &LexicalScope<'_>,
+    ) -> Result<(), String> {
+        let Some(name) = self.lexical_constructor(head, locals) else {
             // A type formal's record declaration is unknown at the source use.
             return Ok(());
         };
@@ -2370,12 +2619,25 @@ impl BodyChecker<'_, '_> {
             .or_else(|| self.structs.template(name))
             .or_else(|| self.structs.definition(name).ok())
         {
-            return check_supplied_fields(literal, def.fields.iter().map(|p| p.name.as_str()));
+            struct_parametrics::align_struct_fields(
+                StructApplication::Named(head),
+                fields,
+                allow_missing,
+                def.fields.iter().map(|p| p.name.as_str()),
+                |_, _| {},
+            )?;
+            return Ok(());
         }
         if let Some((module, member)) = self.resolver.lookup(name)?
-            && let Some(fields) = self.resolver.struct_field_names(&module, &member)
+            && let Some(declared) = self.resolver.struct_field_names(&module, &member)
         {
-            return check_supplied_fields(literal, fields);
+            struct_parametrics::align_struct_fields(
+                StructApplication::Named(head),
+                fields,
+                allow_missing,
+                declared,
+                |_, _| {},
+            )?;
         }
         Ok(())
     }
@@ -2478,25 +2740,6 @@ impl BodyChecker<'_, '_> {
             ForIterable::Array(array) => self.check_expr_names(array, locals),
         }
     }
-}
-
-/// Compare constructor field names without instantiating the record or
-/// checking the values supplied for its fields.
-fn check_supplied_fields<'a>(
-    literal: &StructLiteral<'_>,
-    declared: impl Iterator<Item = &'a str>,
-) -> Result<(), String> {
-    let source = StructApplication::Named(literal.name);
-    let mut supplied = struct_parametrics::struct_field_map(source, literal.fields)?;
-    for name in declared {
-        if supplied.remove(name).is_none() && literal.base.is_none() {
-            return Err(format!("missing field '{source}.{name}'"));
-        }
-    }
-    if let Some(field) = supplied.keys().next() {
-        return Err(format!("unknown field '{source}.{field}'"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

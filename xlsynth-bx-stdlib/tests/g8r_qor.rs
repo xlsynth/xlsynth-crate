@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::path::{Path, PathBuf};
+
+use pretty_assertions::assert_eq;
+use xlsynth_g8r::aig::get_summary_stats::{SummaryStats, get_summary_stats};
+use xlsynth_g8r::ir2gates;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QorRow {
+    width: u32,
+    variant: &'static str,
+    live_nodes: usize,
+    deepest_path: usize,
+}
+
+#[derive(Clone, Copy)]
+enum AddWrapperKind {
+    SumOnly,
+    WithCarry,
+}
+
+/// Returns the local DSLX stdlib path when the XLS toolchain is available.
+fn dslx_stdlib_path() -> Option<PathBuf> {
+    let tool_path = std::env::var_os("XLSYNTH_TOOLS")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join("opt/xlsynth/latest"))
+        })?;
+    let stdlib_path = tool_path.join("xls/dslx/stdlib");
+    stdlib_path.exists().then_some(stdlib_path)
+}
+
+/// Converts a generated DSLX wrapper module to unoptimized IR text.
+fn wrapper_ir_text(module_name: &str, source: &str) -> String {
+    let dslx_stdlib_path = dslx_stdlib_path();
+    let result = xlsynth::convert_dslx_to_ir_text(
+        source,
+        Path::new(module_name),
+        &xlsynth::DslxConvertOptions {
+            dslx_stdlib_path: dslx_stdlib_path.as_deref(),
+            additional_search_paths: vec![xlsynth_bx_stdlib::modules_dir()],
+            enable_warnings: None,
+            disable_warnings: None,
+            force_implicit_token_calling_convention: false,
+        },
+    )
+    .expect("DSLX wrapper should convert to IR");
+    result.ir
+}
+
+/// Converts, optimizes, and lowers a generated wrapper to g8r gate stats.
+fn gate_stats_for_wrapper(module_name: &str, source: &str, top: &str) -> SummaryStats {
+    let ir_text = wrapper_ir_text(module_name, source);
+    gate_stats_for_ir(module_name, &ir_text, top)
+}
+
+/// Optimize each top independently so its stats cover only its reachable logic.
+fn gate_stats_for_ir(module_name: &str, ir_text: &str, top: &str) -> SummaryStats {
+    let ir_top = xlsynth::mangle_dslx_name(module_name.trim_end_matches(".x"), top)
+        .expect("top should mangle");
+    let ir_package = xlsynth::IrPackage::parse_ir(ir_text, Some(&ir_top)).expect("IR should parse");
+    let optimized_ir_package =
+        xlsynth::optimize_ir(&ir_package, &ir_top).expect("IR should optimize");
+    let optimized_ir_text = optimized_ir_package.to_string();
+    let out = ir2gates::ir2gates_from_ir_text(
+        &optimized_ir_text,
+        Some(&ir_top),
+        ir2gates::Ir2GatesOptions::all_opts_disabled(),
+    )
+    .expect("g8r should lower wrapper IR");
+    get_summary_stats(&out.gatify_output.gate_fn)
+}
+
+/// Generates a wrapper that imports and calls a canonical add routine.
+fn add_wrapper_source(
+    width: u32,
+    routine: &str,
+    group: Option<u32>,
+    kind: AddWrapperKind,
+) -> String {
+    let (args, params, return_type) = match kind {
+        AddWrapperKind::SumOnly => ("x, y", "x: uN[N], y: uN[N]", "uN[N]"),
+        AddWrapperKind::WithCarry => (
+            "x, y, carry_in",
+            "x: uN[N], y: uN[N], carry_in: u1",
+            "(uN[N], u1)",
+        ),
+    };
+    let invocation = match group {
+        Some(group) => format!("add_variants::{routine}<u32:{width}, u32:{group}>({args})"),
+        None => format!("add_variants::{routine}({args})"),
+    };
+    format!(
+        r#"import add_variants;
+
+const N: u32 = u32:{width};
+
+fn top({params}) -> {return_type} {{
+  {invocation}
+}}
+"#
+    )
+}
+
+/// Generates a wrapper that imports and calls a canonical multiply routine.
+fn mul_wrapper_source(width: u32, routine: &str, group: Option<u32>) -> String {
+    let invocation = match group {
+        Some(group) => format!("mul_variants::{routine}<u32:{width}, u32:{group}>(x, y)"),
+        None => format!("mul_variants::{routine}(x, y)"),
+    };
+    format!(
+        r#"import mul_variants;
+
+const N: u32 = u32:{width};
+
+fn top(x: uN[N], y: uN[N]) -> uN[N] {{
+  {invocation}
+}}
+"#
+    )
+}
+
+/// Generates a wrapper around one sequential add-state update.
+fn add_seq_step_wrapper_source(width: u32) -> String {
+    format!(
+        r#"import add_seq_variants;
+
+const N: u32 = u32:{width};
+
+fn top(
+  remaining_x: uN[N],
+  remaining_y: uN[N],
+  sum: uN[N],
+  bit_mask: uN[N],
+  carry: u1,
+) -> (uN[N], uN[N], uN[N], uN[N], u1) {{
+  let next = add_seq_variants::add_step(add_seq_variants::AddSeqState {{
+    remaining_x,
+    remaining_y,
+    sum,
+    bit_mask,
+    carry,
+  }});
+  (next.remaining_x, next.remaining_y, next.sum, next.bit_mask, next.carry)
+}}
+"#
+    )
+}
+
+/// Generates a wrapper around one sequential multiply-state update.
+fn mul_seq_step_wrapper_source(width: u32) -> String {
+    format!(
+        r#"import mul_seq_variants;
+
+const N: u32 = u32:{width};
+
+fn top(
+  multiplicand: uN[N],
+  multiplier: uN[N],
+  product: uN[N],
+) -> (uN[N], uN[N], uN[N]) {{
+  let next = mul_seq_variants::mul_step(mul_seq_variants::MulSeqState {{
+    multiplicand,
+    multiplier,
+    product,
+  }});
+  (next.multiplicand, next.multiplier, next.product)
+}}
+"#
+    )
+}
+
+/// Computes QoR rows for the selected add routines and tunings.
+fn gather_add_qor_rows() -> Vec<QorRow> {
+    let mut rows = Vec::new();
+    for width in [8u32, 16, 32] {
+        let cases = [
+            (
+                "ripple",
+                add_wrapper_source(width, "add_ripple", None, AddWrapperKind::SumOnly),
+            ),
+            (
+                "ripple_with_carry",
+                add_wrapper_source(
+                    width,
+                    "add_ripple_with_carry",
+                    None,
+                    AddWrapperKind::WithCarry,
+                ),
+            ),
+            (
+                "prefix",
+                add_wrapper_source(width, "add_prefix", None, AddWrapperKind::SumOnly),
+            ),
+            (
+                "prefix_with_carry",
+                add_wrapper_source(
+                    width,
+                    "add_prefix_with_carry",
+                    None,
+                    AddWrapperKind::WithCarry,
+                ),
+            ),
+            (
+                "carry_select_default",
+                add_wrapper_source(width, "add_carry_select", None, AddWrapperKind::SumOnly),
+            ),
+            (
+                "carry_select_with_carry_default",
+                add_wrapper_source(
+                    width,
+                    "add_carry_select_with_carry",
+                    None,
+                    AddWrapperKind::WithCarry,
+                ),
+            ),
+            (
+                "carry_select_tuned",
+                match width {
+                    8 => add_wrapper_source(
+                        width,
+                        "add_carry_select",
+                        Some(2),
+                        AddWrapperKind::SumOnly,
+                    ),
+                    16 => add_wrapper_source(
+                        width,
+                        "add_carry_select",
+                        Some(4),
+                        AddWrapperKind::SumOnly,
+                    ),
+                    32 => add_wrapper_source(
+                        width,
+                        "add_carry_select",
+                        Some(8),
+                        AddWrapperKind::SumOnly,
+                    ),
+                    _ => unreachable!(),
+                },
+            ),
+            (
+                "carry_select_with_carry_tuned",
+                match width {
+                    8 => add_wrapper_source(
+                        width,
+                        "add_carry_select_with_carry",
+                        Some(2),
+                        AddWrapperKind::WithCarry,
+                    ),
+                    16 => add_wrapper_source(
+                        width,
+                        "add_carry_select_with_carry",
+                        Some(4),
+                        AddWrapperKind::WithCarry,
+                    ),
+                    32 => add_wrapper_source(
+                        width,
+                        "add_carry_select_with_carry",
+                        Some(8),
+                        AddWrapperKind::WithCarry,
+                    ),
+                    _ => unreachable!(),
+                },
+            ),
+        ];
+        for (variant, source) in cases {
+            let stats = gate_stats_for_wrapper("add_qor.x", &source, "top");
+            rows.push(QorRow {
+                width,
+                variant,
+                live_nodes: stats.live_nodes,
+                deepest_path: stats.deepest_path,
+            });
+        }
+    }
+    rows
+}
+
+/// Computes QoR rows for the selected multiply routines and tunings.
+fn gather_mul_qor_rows() -> Vec<QorRow> {
+    let mut rows = Vec::new();
+    for width in [8u32, 16, 32] {
+        let cases = [
+            (
+                "shift_add",
+                mul_wrapper_source(width, "mul_shift_add", None),
+            ),
+            (
+                "shift_add_ripple",
+                mul_wrapper_source(width, "mul_shift_add_ripple", None),
+            ),
+            (
+                "shift_add_prefix",
+                mul_wrapper_source(width, "mul_shift_add_prefix", None),
+            ),
+            (
+                "shift_add_carry_select_default",
+                mul_wrapper_source(width, "mul_shift_add_carry_select", None),
+            ),
+            (
+                "shift_add_carry_select_tuned",
+                match width {
+                    8 => mul_wrapper_source(width, "mul_shift_add_carry_select", Some(2)),
+                    16 => mul_wrapper_source(width, "mul_shift_add_carry_select", Some(4)),
+                    32 => mul_wrapper_source(width, "mul_shift_add_carry_select", Some(8)),
+                    _ => unreachable!(),
+                },
+            ),
+        ];
+        for (variant, source) in cases {
+            let stats = gate_stats_for_wrapper("mul_qor.x", &source, "top");
+            rows.push(QorRow {
+                width,
+                variant,
+                live_nodes: stats.live_nodes,
+                deepest_path: stats.deepest_path,
+            });
+        }
+    }
+    rows
+}
+
+/// Computes QoR rows for one step of the selected sequential routines.
+fn gather_seq_step_qor_rows() -> Vec<QorRow> {
+    let mut rows = Vec::new();
+    for width in [8u32, 16, 32] {
+        let cases = [
+            ("add_step", add_seq_step_wrapper_source(width)),
+            ("mul_step", mul_seq_step_wrapper_source(width)),
+        ];
+        for (variant, source) in cases {
+            let stats = gate_stats_for_wrapper("seq_step_qor.x", &source, "top");
+            rows.push(QorRow {
+                width,
+                variant,
+                live_nodes: stats.live_nodes,
+                deepest_path: stats.deepest_path,
+            });
+        }
+    }
+    rows
+}
+
+fn check_clz_qor(routine: &str, cases: [(u32, Option<u32>, usize, usize); 3]) {
+    let _ = env_logger::builder().is_test(true).try_init();
+    // Typecheck the standard library once for the entire fixture. Each
+    // measurement starts with a new package and optimizes just its own top.
+    static IR: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| wrapper_ir_text("clz_qor.x", include_str!("clz_qor.x")));
+    for (width, group, nodes, depth) in cases {
+        let top = match group {
+            Some(size) => format!("{routine}_{width}_g{size}"),
+            None => format!("{routine}_{width}"),
+        };
+        let stats = gate_stats_for_ir("clz_qor.x", &IR, &top);
+        assert_eq!(
+            (stats.live_nodes, stats.deepest_path),
+            (nodes, depth),
+            "{routine} width {width} group {group:?}"
+        );
+    }
+}
+
+#[test]
+fn clz_linear_g8r_qor_snapshot() {
+    check_clz_qor(
+        "clz_linear",
+        [(8, None, 43, 12), (16, None, 110, 24), (32, None, 269, 48)],
+    );
+}
+
+#[test]
+fn clz_prefix_mask_g8r_qor_snapshot() {
+    check_clz_qor(
+        "clz_prefix_mask",
+        [(8, None, 82, 18), (16, None, 196, 32), (32, None, 433, 55)],
+    );
+}
+
+#[test]
+fn clz_grouped_default_g8r_qor_snapshot() {
+    check_clz_qor(
+        "clz_grouped",
+        [(8, None, 40, 8), (16, None, 90, 12), (32, None, 197, 20)],
+    );
+}
+
+#[test]
+fn clz_grouped_tuned_g8r_qor_snapshot() {
+    check_clz_qor(
+        "clz_grouped",
+        [
+            (8, Some(2), 36, 9),
+            (16, Some(4), 90, 12),
+            (32, Some(8), 220, 18),
+        ],
+    );
+}
+
+#[test]
+fn add_variants_g8r_qor_snapshot() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let got = gather_add_qor_rows();
+    #[rustfmt::skip]
+    let want: &[QorRow] = &[
+        QorRow { width: 8, variant: "ripple", live_nodes: 92, deepest_path: 24 },
+        QorRow { width: 8, variant: "ripple_with_carry", live_nodes: 105, deepest_path: 26 },
+        QorRow { width: 8, variant: "prefix", live_nodes: 102, deepest_path: 12 },
+        QorRow { width: 8, variant: "prefix_with_carry", live_nodes: 117, deepest_path: 14 },
+        QorRow { width: 8, variant: "carry_select_default", live_nodes: 124, deepest_path: 14 },
+        QorRow { width: 8, variant: "carry_select_with_carry_default", live_nodes: 183, deepest_path: 15 },
+        QorRow { width: 8, variant: "carry_select_tuned", live_nodes: 124, deepest_path: 11 },
+        QorRow { width: 8, variant: "carry_select_with_carry_tuned", live_nodes: 157, deepest_path: 13 },
+        QorRow { width: 16, variant: "ripple", live_nodes: 196, deepest_path: 48 },
+        QorRow { width: 16, variant: "ripple_with_carry", live_nodes: 209, deepest_path: 50 },
+        QorRow { width: 16, variant: "prefix", live_nodes: 257, deepest_path: 15 },
+        QorRow { width: 16, variant: "prefix_with_carry", live_nodes: 275, deepest_path: 17 },
+        QorRow { width: 16, variant: "carry_select_default", live_nodes: 306, deepest_path: 17 },
+        QorRow { width: 16, variant: "carry_select_with_carry_default", live_nodes: 365, deepest_path: 19 },
+        QorRow { width: 16, variant: "carry_select_tuned", live_nodes: 306, deepest_path: 17 },
+        QorRow { width: 16, variant: "carry_select_with_carry_tuned", live_nodes: 365, deepest_path: 19 },
+        QorRow { width: 32, variant: "ripple", live_nodes: 404, deepest_path: 96 },
+        QorRow { width: 32, variant: "ripple_with_carry", live_nodes: 417, deepest_path: 98 },
+        QorRow { width: 32, variant: "prefix", live_nodes: 618, deepest_path: 17 },
+        QorRow { width: 32, variant: "prefix_with_carry", live_nodes: 639, deepest_path: 19 },
+        QorRow { width: 32, variant: "carry_select_default", live_nodes: 670, deepest_path: 25 },
+        QorRow { width: 32, variant: "carry_select_with_carry_default", live_nodes: 729, deepest_path: 27 },
+        QorRow { width: 32, variant: "carry_select_tuned", live_nodes: 670, deepest_path: 29 },
+        QorRow { width: 32, variant: "carry_select_with_carry_tuned", live_nodes: 781, deepest_path: 31 },
+    ];
+    assert_eq!(got.as_slice(), want);
+}
+
+#[test]
+fn mul_variants_g8r_qor_snapshot() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let got = gather_mul_qor_rows();
+    #[rustfmt::skip]
+    let want: &[QorRow] = &[
+        QorRow { width: 8, variant: "shift_add", live_nodes: 262, deepest_path: 24 },
+        QorRow { width: 8, variant: "shift_add_ripple", live_nodes: 276, deepest_path: 40 },
+        QorRow { width: 8, variant: "shift_add_prefix", live_nodes: 284, deepest_path: 39 },
+        QorRow { width: 8, variant: "shift_add_carry_select_default", live_nodes: 366, deepest_path: 36 },
+        QorRow { width: 8, variant: "shift_add_carry_select_tuned", live_nodes: 350, deepest_path: 37 },
+        QorRow { width: 16, variant: "shift_add", live_nodes: 1268, deepest_path: 43 },
+        QorRow { width: 16, variant: "shift_add_ripple", live_nodes: 1308, deepest_path: 98 },
+        QorRow { width: 16, variant: "shift_add_prefix", live_nodes: 1564, deepest_path: 103 },
+        QorRow { width: 16, variant: "shift_add_carry_select_default", live_nodes: 2033, deepest_path: 96 },
+        QorRow { width: 16, variant: "shift_add_carry_select_tuned", live_nodes: 2033, deepest_path: 96 },
+        QorRow { width: 32, variant: "shift_add", live_nodes: 5698, deepest_path: 67 },
+        QorRow { width: 32, variant: "shift_add_ripple", live_nodes: 5676, deepest_path: 212 },
+        QorRow { width: 32, variant: "shift_add_prefix", live_nodes: 8029, deepest_path: 236 },
+        QorRow { width: 32, variant: "shift_add_carry_select_default", live_nodes: 9545, deepest_path: 224 },
+        QorRow { width: 32, variant: "shift_add_carry_select_tuned", live_nodes: 9594, deepest_path: 226 },
+    ];
+    assert_eq!(got.as_slice(), want);
+}
+
+#[test]
+fn seq_variants_g8r_step_qor_snapshot() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let got = gather_seq_step_qor_rows();
+    #[rustfmt::skip]
+    let want: &[QorRow] = &[
+        QorRow { width: 8, variant: "add_step", live_nodes: 61, deepest_path: 7 },
+        QorRow { width: 8, variant: "mul_step", live_nodes: 103, deepest_path: 14 },
+        QorRow { width: 16, variant: "add_step", live_nodes: 109, deepest_path: 7 },
+        QorRow { width: 16, variant: "mul_step", live_nodes: 225, deepest_path: 18 },
+        QorRow { width: 32, variant: "add_step", live_nodes: 205, deepest_path: 7 },
+        QorRow { width: 32, variant: "mul_step", live_nodes: 475, deepest_path: 22 },
+    ];
+    assert_eq!(got.as_slice(), want);
+}

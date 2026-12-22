@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use tracker_freelist_block::br_tracker_freelist;
+
+#[test]
+block default_recycle() {
+    reg returned: bool;
+    let f = br_tracker_freelist(1, returned, [0]);
+    let status = (f.alloc_sendable, f.dealloc_count);
+    tick!(rst: true);
+    returned := false;
+    assert_eq(status, (0, 0));
+    tick!();
+    assert_eq((f.alloc_sendable, f.alloc_entry_id), (1, [0]));
+    tick!();
+    assert_eq((f.alloc_sendable, f.alloc_entry_id), (1, [1]));
+    tick!();
+    returned := true;
+    assert_eq(status, (0, 0));
+    tick!();
+    returned := false;
+    assert_eq(status, (0, 0));
+    tick!();
+    assert_eq(status, (1, 1));
+    assert_eq(f.alloc_entry_id, [0]);
+}
+
+// ID 0 starts allocated. Returning it immediately makes both IDs eligible
+// at once, even though only one was free at reset.
+#[test]
+block first_cycle_return() {
+    reg returned: bool;
+    reg take: bool;
+    let f = br_tracker_freelist<2, 1, 1, true, 1, true>(take, returned, [0]);
+    tick!(rst: true);
+    returned := true;
+    take := false;
+    assert_eq(f.alloc_sendable, 0);
+    tick!();
+    returned := false;
+    take := true;
+    assert_eq((f.alloc_sendable, f.alloc_entry_id, f.dealloc_count), (1, [0], 1));
+    tick!();
+    assert_eq((f.alloc_sendable, f.alloc_entry_id, f.dealloc_count), (1, [1], 0));
+}
+
+#[test]
+block registered_partial_refill() {
+    reg returned: u2;
+    reg take: u2;
+    let f = br_tracker_freelist<5, 2, 2, true, 1, true, 0>(take, returned, [0, 1]);
+    tick!(rst: true);
+    returned := 0;
+    take := 0;
+    tick!();
+    assert_eq((f.alloc_sendable, f.alloc_entry_id), (2, [1, 2]));
+    // Allocate 1. Even though 0 has higher priority, it must follow 2.
+    take := 1;
+    returned := 1;
+    assert_eq(f.dealloc_count, 1);
+    tick!();
+    take := 0;
+    returned := 2;
+    assert_eq((f.alloc_sendable, f.alloc_entry_id), (2, [2, 0]));
+    tick!();
+    returned := 0;
+    take := 2;
+    assert_eq(f.alloc_entry_id, [2, 0]);
+    tick!();
+    assert_eq((f.alloc_sendable, f.alloc_entry_id), (2, [1, 3]));
+    tick!(rst: true);
+    assert_eq((f.alloc_sendable, f.alloc_entry_id), (0, [0, 0]));
+    tick!();
+    assert_eq((f.alloc_sendable, f.alloc_entry_id), (2, [1, 2]));
+}
+
+#[test]
+block direct_bypass() {
+    reg returned: u2;
+    reg take: u2;
+    let f = br_tracker_freelist<3, 2, 2, false, 7, true>(take, returned, [2, 0]);
+    tick!(rst: true);
+    // Return two IDs in reverse priority order and immediately reallocate 0.
+    returned := 3;
+    take := 1;
+    assert_eq((f.alloc_sendable, f.alloc_entry_id, f.dealloc_count), (2, [0, 2], 2));
+    tick!();
+    take := 0;
+    returned := 0;
+    assert_eq((f.alloc_sendable, f.alloc_entry_id), (1, [2, 0]));
+    tick!();
+    // A direct offer can change while stalled.
+    returned := 2;
+    assert_eq((f.alloc_sendable, f.alloc_entry_id), (2, [0, 2]));
+}

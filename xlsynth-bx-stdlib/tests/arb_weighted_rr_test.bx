@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_weighted_rr_block::br_arb_weighted_rr;
+
+#[test]
+block idle_lane_refill_hold_and_reset() {
+    reg enable: bool;
+    reg request: u3;
+    reg weights: u2[3];
+    let unrolled = br_arb_weighted_rr<3, 3, 4>(enable, request, weights);
+    let pairwise = br_arb_weighted_rr<3, 3, 4, true>(enable, request, weights);
+    let grants = (unrolled.grant, pairwise.grant);
+    tick!(rst: true);
+
+    // Lane zero starts an epoch. Lanes one and two earn credit while idle.
+    enable := true;
+    request := 0b001;
+    weights := [1, 2, 1];
+    assert_eq(grants, (0b001, 0b001));
+    tick!();
+
+    // The live weights change before lane one spends its first credit.
+    request := 0b010;
+    weights := [3, 1, 3];
+    assert_eq(grants, (0b010, 0b010));
+    tick!();
+    // Lane one still has its second credit and outranks unfunded lane zero.
+    request := 0b011;
+    assert_eq(grants, (0b010, 0b010));
+
+    // Lane two wins the tie with lane one. A disabled edge preserves that tie.
+    enable := false;
+    request := 0b110;
+    assert_eq(grants, (0b100, 0b100));
+    tick!();
+    assert_eq(grants, (0b100, 0b100));
+
+    // Reset clears both the credits and the priority history while disabled.
+    request := 0b111;
+    assert_eq(grants, (0b100, 0b100));
+    tick!(rst: true);
+    assert_eq(grants, (0b001, 0b001));
+}

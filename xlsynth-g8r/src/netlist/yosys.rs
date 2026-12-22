@@ -454,9 +454,9 @@ fn is_simple_yosys_identifier(value: &str) -> bool {
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    #[cfg(unix)]
     use xlsynth::external_tool::ToolFailureKind;
+    #[cfg(unix)]
+    use xlsynth_test_helpers::write_executable_fixture;
 
     /// Keeps relative-path fixtures out of concurrent source/license scans.
     fn relative_test_directory(cwd: &Path) -> tempfile::TempDir {
@@ -470,7 +470,7 @@ mod tests {
     fn script_runner_needs_no_liberty_and_preserves_timeout_diagnostics() {
         let directory = tempfile::tempdir().unwrap();
         let executable = directory.path().join("yosys");
-        std::fs::write(
+        write_executable_fixture(
             &executable,
             r#"#!/bin/sh
 if [ "$1" = "-V" ]; then exit 0; fi
@@ -479,7 +479,6 @@ sleep 10
 "#,
         )
         .unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
         let toolchain = YosysToolchain::new(&executable).unwrap();
         let error = toolchain
             .run_script(directory.path(), "help", Duration::from_secs(1))
@@ -536,12 +535,11 @@ sleep 10
         let cwd = std::env::current_dir().unwrap();
         let directory = relative_test_directory(&cwd);
         let executable = directory.path().join("yosys");
-        std::fs::write(
+        write_executable_fixture(
             &executable,
             "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then exit 0; fi\nprintf 'mapped\\n' > mapped.gv\n",
         )
         .unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
         let liberty = directory.path().join("cells.lib");
         std::fs::write(&liberty, "library (cells) {}\n").unwrap();
         let environment = YosysEnvironment::new(

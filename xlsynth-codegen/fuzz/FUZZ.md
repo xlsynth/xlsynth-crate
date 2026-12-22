@@ -69,14 +69,24 @@ the generated block uses fewer outputs/registers. Missing header bytes are
 zero-padded; inputs shorter than the header have an empty body stream.
 
 The remaining bytes choose input/register types, reset metadata, body nodes,
-and actual output/register counts. After body construction, each reserved
-word selects an existing eligible node modulo the candidate count. Next-state
-choices are type-compatible with their register; load-enable choices select
-no enable or an existing `bits[1]` node. Output types follow their selected
-nodes. Header-only mutations change connectivity but never body nodes. Dead
-nodes are allowed and nothing forces operations to become observable.
-Corpus bytes are reproducible with the same generator version/options; the
-header format changes how older corpora decode.
+and actual output/register counts. Next-state choices must match the register
+type. Load-enable choices select no enable or an existing `bits[1]` node.
+Output types follow their selected nodes. Header-only mutations change
+connectivity but never body nodes.
+
+For non-pipeline blocks with up to 1,024 node slots before wiring, generator
+version 5 starts by marking reset and load-enable sources and their dependencies
+as covered. It then picks register data sources followed by output sources.
+With the high bit of a next-state or output word set, it picks the source that
+adds the most uncovered nodes and breaks ties with the remaining bits. Otherwise
+it uses the word modulo the candidate count. Either pick covers the source and
+its dependencies. A covered node need not affect the result. Pipelines and
+larger blocks keep their previous wiring rules.
+
+The `XBCF` byte format remains at version 1. Replaying the same bytes or seed
+with a different generator version can change the circuit and, for graph-only
+inputs, the stimulus seed. To reproduce an older case, use its original
+generator revision and options. A saved `case.ir` also preserves the circuit.
 
 The stimulus region can mutate independently of graph and wiring. Each input
 vector and initial-state vector uses the shared mixed sampler described in
@@ -151,7 +161,7 @@ fresh-random case seed accompany these files. They are overwritten on subsequent
 cases, so crashes/timeouts leave the reproducer in place without saving every
 passing case. A random worker also saves its seed before graph generation.
 
-The semantic targets require `iverilog` and `vvp`, resolved through
+The Icarus-backed targets require `iverilog` and `vvp`, resolved through
 `XLSYNTH_IVERILOG_PATH` / `XLSYNTH_VVP_PATH` or `PATH`. Selecting such a target
 always requires both executables; missing tools fail instead of skipping the
 semantic check. No extra iverilog feature is needed in this standalone fuzz crate.
@@ -373,6 +383,62 @@ Generates register-free blocks with tuples, arrays, nested aggregates, and
 aggregate operations. It compares every flattened output against the PIR
 evaluator. Failures expose aggregate packing order, indexing, updates, slices,
 selection, or out-of-bounds semantic differences.
+
+## `fuzz_codegen_counted_for_array_updates`
+
+Builds a register-free block that carries an array through zero to nine
+`counted_for` iterations. PIR evaluates the original loop on 16 input vectors.
+Only the RTL path expands the loop. Vastly checks every output bit, including
+untouched elements, without requiring an external simulator. Fully constant
+update paths must also avoid array-wide generate loops.
+
+The first 17 bytes select the index expression, shape, loop bounds, stride,
+coordinates and emission options. Missing bytes default to zero; an empty input
+fills eight bytes in order. The remaining bytes seed the stimulus. Cases vary
+one to three array dimensions, scalar and tuple elements, whole-subarray writes,
+runtime coordinates and computed indices up to 257 bits. Failures can reveal
+wrong induction values, truncated out-of-bounds indices, reversed packed ranges
+or incorrect handling of a partially dynamic path.
+
+```sh
+cd xlsynth-codegen
+cargo +nightly fuzz run --sanitizer none fuzz_codegen_counted_for_array_updates -- \
+  -max_len=32 -len_control=0 -max_total_time=180
+```
+
+The fuzz library test `unrolled_updates_match_original_loop_in_both_simulators`
+also replays deterministic cases through Icarus against the same PIR traces.
+
+## `fuzz_codegen_port_type_semantics`
+
+Generates block IR and independent, equal-width DSLX types for its ports, converts
+the types through the DSLX-to-SystemVerilog bridge, and simulates the annotated
+RTL in Icarus against the PIR evaluator on independently generated inputs. Type
+choices include unsigned and signed bits, packed arrays, structs, enums, arrays
+of structs and enums, nested arrays, and structs containing signed or enum
+fields. Failures expose different packed dimensions, signedness, layout, or conversion
+semantics at module boundaries. Deterministic seeded cases also run in the fuzz
+library tests, including a live multi-operation chain. Its cumulative
+`port-type-coverage` JSON separates generated, checked, and output-live
+operations, checked adjacent producer-consumer pairs, longest output dependency
+chains, observed behaviors, and checked input/output type families. Boundary counters identify direct live
+consumers of each input type and immediate drivers of each output type. These
+are structural coverage counters, not proof that a stimulus sensitized a path.
+
+```sh
+cd xlsynth-codegen
+cargo fuzz run --sanitizer none fuzz_codegen_port_type_semantics
+```
+
+For a final checked coverage census, replay this target’s raw corpus or generate
+reproducible samples with the existing coverage example. Larger inputs provide
+enough graph entropy to generate multi-operation chains:
+
+```sh
+cd xlsynth-codegen/fuzz
+cargo run --example coverage -- --port-types --check --corpus /path/to/corpus
+cargo run --example coverage -- --port-types --check --samples 100 --seed 1323 --bytes 2048
+```
 
 ## `fuzz_codegen_partial_products`
 

@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use ram_flops_block::br_ram_flops;
+
+// An arbitrary unreset register that holds its value chooses one row for the
+// entire trace. A write replaces the expected word and an enabled reset
+// clears it. On an unreset memory's first reset edge without a write to the
+// row, sample its arbitrary initial contents. On subsequent such edges the
+// same sample must already match the tracked value, so the last write is
+// preserved even through later resets. Other edges hold the reference word.
+block tracked_row<D: u32, W: u32, BYPASS: bool, RESET_MEM: bool>
+    (clk, rst, wr_valid: bool, wr_addr: bits[ceillog2(D)], wr_data: bits[W],
+     rd_addr_valid: bool) -> bool {
+    reg addr: bits[ceillog2(D)];
+    addr := addr;
+    let write = wr_valid && (wr_addr as u32) < D;
+    let out = br_ram_flops<D, W, BYPASS, RESET_MEM>(write, wr_addr, wr_data, rd_addr_valid, addr);
+    let hit = write && wr_addr == addr;
+
+    reg last: bits[W];
+    last := if rst && RESET_MEM { 0 } else if hit { wr_data } else if rst { out.rd_data } else { last };
+
+    let expected = if BYPASS && hit { wr_data } else { last };
+    out.rd_data_valid == rd_addr_valid && ((addr as u32) >= D || out.rd_data == expected)
+}
+
+block all_modes<D: u32, W: u32>
+    (clk, wr_valid: bool, wr_addr: bits[ceillog2(D)], wr_data: bits[W], rd_addr_valid: bool) -> bool {
+    let stored = tracked_row<D, W, false, false>(wr_valid, wr_addr, wr_data, rd_addr_valid);
+    let forwarded = tracked_row<D, W, true, false>(wr_valid, wr_addr, wr_data, rd_addr_valid);
+    let cleared = tracked_row<D, W, false, true>(wr_valid, wr_addr, wr_data, rd_addr_valid);
+    let forwarded_cleared = tracked_row<D, W, true, true>(wr_valid, wr_addr, wr_data, rd_addr_valid);
+    stored && forwarded && cleared && forwarded_cleared
+}
+
+#[invariant]
+block depth2_width1(clk, rst, wr_valid: bool, wr_addr: u1, wr_data: u1, rd_addr_valid: bool) -> bool {
+    let matches = all_modes<2, 1>(wr_valid, wr_addr, wr_data, rd_addr_valid);
+    matches
+}
+
+#[invariant]
+block depth3_width5(clk, rst, wr_valid: bool, wr_addr: u2, wr_data: u5, rd_addr_valid: bool) -> bool {
+    let matches = all_modes<3, 5>(wr_valid, wr_addr, wr_data, rd_addr_valid);
+    matches
+}

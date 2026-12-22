@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_staging_buffer_block::br_fifo_staging_buffer;
+
+// Three slots, including the pop register, but only two ring lanes.
+// The third word lands in the lane reserved for the outstanding read.
+#[test]
+block read_before_two_bypasses() {
+    reg phase: u2;
+    let q = br_fifo_staging_buffer<5, 2, 3, 3, true, true, false>(
+        (phase == 0) as u3, phase == 1, 2, true, phase == 2, 1, true);
+    phase := 3;
+    tick!(rst: true);
+    phase := 0;
+    assert_eq(q.ram_rd_addr_valid, true);
+    tick!();
+    phase := 1;
+    assert_eq(q.bypass_ready, true);
+    tick!();
+    assert_eq(q.bypass_ready, true);
+    tick!();
+    phase := 2;
+    assert_eq(q.pop_valid, false);
+    tick!();
+    phase := 3;
+    assert_eq((q.pop_valid, q.pop_data), (true, 1));
+    tick!();
+    assert_eq((q.pop_valid, q.pop_data), (true, 2));
+    tick!();
+    assert_eq((q.pop_valid, q.pop_data), (true, 2));
+    tick!();
+    assert_eq(q.pop_empty, true);
+}
+
+// Bedrock returns 3, 2, 1 for this sequence. Both reads must pop
+// in issue order before the bypass. Neither request can be delayed.
+#[test]
+block two_reads_before_bypass() {
+    reg unread: u3;
+    reg bypass: bool;
+    reg response: bool;
+    reg word: u2;
+    let q = br_fifo_staging_buffer<5, 2, 3, 3, true, true, false>(
+        unread, bypass, 3, true, response, word, true);
+    unread := 0;
+    bypass := false;
+    response := false;
+    word := 0;
+    tick!(rst: true);
+
+    unread := 2;
+    assert_eq(q.ram_rd_addr_valid, true);
+    tick!();
+    unread := 1;
+    assert_eq(q.ram_rd_addr_valid, true);
+    tick!();
+    unread := 0;
+    bypass := true;
+    assert_eq(q.bypass_ready, true);
+    tick!();
+
+    bypass := false;
+    response := true;
+    word := 1;
+    assert_eq(q.pop_valid, false);
+    tick!();
+    word := 2;
+    assert_eq((q.pop_valid, q.pop_data), (true, 1));
+    tick!();
+    response := false;
+    assert_eq((q.pop_valid, q.pop_data), (true, 2));
+    tick!();
+    assert_eq((q.pop_valid, q.pop_data), (true, 3));
+    tick!();
+    assert_eq((q.pop_valid, q.pop_empty), (false, true));
+}

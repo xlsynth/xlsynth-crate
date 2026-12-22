@@ -2,14 +2,14 @@
 
 //! Lowering from XLS block IR into a state-preserving sequential gate function.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use xlsynth_pir::IrBits;
 use xlsynth_pir::block_inline::{
-    extract_modeled_block_hierarchy, reject_reachable_opaque_extern_blocks,
+    extract_modeled_block_hierarchy, flatten_block_hierarchy, reject_reachable_opaque_extern_blocks,
 };
-use xlsynth_pir::block_legalize::legalize_block_hierarchy;
-use xlsynth_pir::dce::remove_dead_nodes;
+use xlsynth_pir::block_invoke_inline::BlockInvokeInliner;
 use xlsynth_pir::ir::{
     self, Block, InstantiationKind, MemberType, NodeGraph, NodePayload, NodeRef, PackageMember,
     Type,
@@ -18,6 +18,8 @@ use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_utils::{get_topological, operands, remap_payload_with};
 use xlsynth_pir::ir_value_utils::flatten_ir_value_to_lsb0_bits_for_type;
 use xlsynth_pir::ir_verify;
+use xlsynth_pir_opt::passes::dce::remove_dead_nodes;
+use xlsynth_pir_opt::passes::ir_fn_rm_asserts::bypass_asserts_in_place;
 
 use crate::aig::sequential_gate::{
     canonical_register_d_name, canonical_register_q_name, canonical_transition_name,
@@ -84,14 +86,29 @@ pub fn optimize_and_lower_bx_block(
             matches!(instance.kind, InstantiationKind::OpaqueExternBlock { .. })
         }))
     });
-    let modeled_hierarchy;
-    let package = if has_opaque_instances {
-        modeled_hierarchy = extract_modeled_block_hierarchy(package, &top)?;
-        &modeled_hierarchy
+    let mut package = if has_opaque_instances {
+        Cow::Owned(extract_modeled_block_hierarchy(package, &top)?)
     } else {
-        package
+        Cow::Borrowed(package)
     };
-    let optimized = xlsynth::optimize_ir_text(&package.to_string(), &top)
+    // Gates have no assertion effects. Drop them on the synthesis copy before
+    // XLS tries to separate non-synthesizable logic, which it cannot do for
+    // blocks. The optimizer can then remove assertion-only logic as dead code.
+    if package.members.iter().any(|member| {
+        matches!(member, PackageMember::Block(block) if block.nodes.iter().any(|node| {
+            matches!(node.payload, NodePayload::Assert { .. })
+        }))
+    }) {
+        for member in &mut package.to_mut().members {
+            if let PackageMember::Block(block) = member {
+                bypass_asserts_in_place(&mut block.graph);
+            }
+        }
+    }
+    let text = package
+        .emit_ir(ir::IrFormat::XLS_COMPATIBLE)
+        .map_err(|e| format!("exporting block '{top}' for XLS: {e}"))?;
+    let optimized = xlsynth::optimize_ir_text(&text, &top)
         .map_err(|e| format!("optimizing block '{top}': {e}"))?;
     let mut package = Parser::new(&optimized)
         .parse_xls_package()
@@ -152,15 +169,18 @@ fn lower_block_package_with_clock_policy(
     ir_verify::verify_package(package)
         .map_err(|e| format!("block2sequential: input package validation failed: {e}"))?;
     validate_hierarchical_sequential_metadata(package, &top_name, child_clock)?;
-    let inlined_package = legalize_block_hierarchy(package, &top_name)
+    let inlined_package = flatten_block_hierarchy(package, &top_name)
         .map_err(|e| format!("block2sequential: block inlining failed: {e}"))?;
-    ir_verify::verify_package(&inlined_package)
+    // The transition function is lowered without a package. Resolve calls
+    // while their definitions are still available, bounding loop expansion
+    // as in block2sv.
+    const MAX_ADDED_NODES: usize = 1 << 24;
+    let mut inliner = BlockInvokeInliner::new(&inlined_package)
         .map_err(|e| format!("block2sequential: inlined package validation failed: {e}"))?;
-
-    let block = inlined_package
-        .get_top_block()
-        .ok_or_else(|| "block2sequential: package has no selected block".to_string())?;
-    lower_block_to_sequential_gate_fn_with_controls(block, gatify_options)
+    let block = inliner
+        .inline_block_with_unrolling(&top_name, MAX_ADDED_NODES)
+        .map_err(|e| format!("block2sequential: call inlining failed: {e}"))?;
+    lower_block_to_sequential_gate_fn_with_controls(&block, gatify_options)
 }
 
 /// Lowers an already flattened/inlined block into a sequential gate function

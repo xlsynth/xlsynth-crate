@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use tracker_linked_list_ctrl::Output;
+use tracker_linked_list_ctrl_block::br_tracker_linked_list_ctrl;
+
+// Loop the actual requests through a two-entry flop array with combinational reads.
+block default_with_ram(clk, push: bool, tail: u1, ready: bool) -> Output<2, 1> {
+    reg links: u1[2];
+    let response: bool;
+    let successor: u1;
+    let q = br_tracker_linked_list_ctrl(push, [tail], ready, response, successor);
+    response = q.ptr_ram_rd_addr_valid;
+    successor = links[q.ptr_ram_rd_addr];
+    if q.ptr_ram_wr_valid {
+        links := update(links, q.ptr_ram_wr_addr[0], q.ptr_ram_wr_data[0]);
+    }
+    q
+}
+
+#[test]
+block default_read_and_replace() {
+    reg push: bool;
+    reg tail: u1;
+    reg ready: bool;
+    let q = default_with_ram(push, tail, ready);
+    let status = (q.empty, q.items, q.head_valid);
+    let write = (q.ptr_ram_wr_valid, q.ptr_ram_wr_addr, q.ptr_ram_wr_data);
+    tick!(rst: true);
+    push := true;
+    tail := 0;
+    ready := false;
+    assert_eq(status, (true, 0, false));
+    assert_eq(q.ptr_ram_wr_valid, 0);
+    tick!();
+    tail := 1;
+    assert_eq((q.head_valid, q.head), (true, 0));
+    assert_eq(write, (1, [0], [1]));
+    tick!();
+    push := false;
+    assert_eq(status, (false, 2, true));
+    assert_eq((q.head, q.ptr_ram_rd_addr_valid), (0, false));
+    ready := true;
+    assert_eq((q.ptr_ram_rd_addr_valid, q.ptr_ram_rd_addr), (true, 0));
+    tick!();
+
+    // Replacing the last head bypasses the read but still writes the link.
+    push := true;
+    tail := 0;
+    assert_eq(status, (false, 1, true));
+    assert_eq((q.head, q.ptr_ram_rd_addr_valid), (1, false));
+    assert_eq(write, (1, [1], [0]));
+    tick!();
+    tail := 1;
+    assert_eq(status, (false, 1, true));
+    assert_eq(q.head, 0);
+    assert_eq(write, (1, [0], [1]));
+    // Both pointers capture the replacement even as reset empties the list.
+    tick!(rst: true);
+    push := false;
+    assert_eq(status, (true, 0, false));
+    assert_eq((q.head, q.ptr_ram_wr_valid, q.ptr_ram_wr_addr), (1, 0, [1]));
+}
+
+#[test]
+block sparse_appends_and_delayed_reads() {
+    reg push: u4;
+    reg tails: u3[4];
+    reg ready: bool;
+    reg response: bool;
+    reg successor: u3;
+    let q = br_tracker_linked_list_ctrl<5, 4, 2, 2>(push, tails, ready, response, successor);
+    let write = (q.ptr_ram_wr_valid, q.ptr_ram_wr_addr, q.ptr_ram_wr_data);
+    let pop = (q.head_valid, q.head, q.ptr_ram_rd_addr_valid, q.ptr_ram_rd_addr);
+    let waiting = (q.empty, q.items, q.head_valid, q.ptr_ram_rd_addr_valid);
+    tick!(rst: true);
+
+    // Port 3 writes the successor of port 0's ID. The next batch starts on the other
+    // list, leaving chains 3 -> 4 -> 2 and 1 -> 0.
+    push := 0b1101;
+    tails := [3, 7, 1, 4];
+    ready := false;
+    response := false;
+    successor := 0;
+    assert_eq(write, (0b1000, [0, 0, 0, 3], tails));
+    tick!();
+    push := 0b1010;
+    tails := [7, 0, 7, 2];
+    assert_eq(write, (0b1010, [0, 1, 0, 4], tails));
+    tick!();
+
+    push := 0;
+    ready := true;
+    assert_eq(q.items, 5);
+    assert_eq(pop, (true, 3, true, 3));
+    tick!();
+    assert_eq(pop, (true, 1, true, 1));
+    tick!();
+    // Each response arrives two cycles after its read. The head
+    // becomes available on the following cycle.
+    response := true;
+    successor := 4;
+    assert_eq(waiting, (false, 3, false, false));
+    tick!();
+    successor := 0;
+    assert_eq(pop, (true, 4, true, 4));
+    tick!();
+    response := false;
+    assert_eq(pop, (true, 0, false, 0));
+    tick!();
+    response := true;
+    successor := 2;
+    assert_eq(waiting, (false, 1, false, false));
+    tick!();
+    response := false;
+    assert_eq(pop, (true, 2, false, 2));
+    tick!();
+    assert_eq(waiting, (true, 0, false, false));
+}
