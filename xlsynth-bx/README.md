@@ -2524,19 +2524,21 @@ a zero index and retains its dimension of size 1.
 
 For upstream XLS tools, use `--ir-format=xls-compatible`. Both
 [`--extension-lowering` strategies](../xlsynth-driver/README.md#ir-output-formats)
-preserve the concrete hardware names while omitting source names and
-replica metadata.
+preserve the concrete hardware names while omitting source block identities,
+source names and replica metadata.
 
 ### Selecting named instances for hoisting
 
-Naming a child leaves the hierarchy intact. Each path component passed
-to [`ir-hoist`](../xlsynth-driver/README.md#ir-hoist) must match an
+Naming a child leaves the hierarchy intact. [`ir-block-hoist`](../xlsynth-driver/README.md#ir-block-hoist)
+and [`ir-block-replace`](../xlsynth-driver/README.md#ir-block-replace) share the
+same [scoped paths](../xlsynth-driver/README.md#scoped-instance-paths).
+Each path component must match an
 explicit `#[instance_name("...")]` attribute in BX.
 In the example above, `left` selects the first block instantiation.
 Neither the result binding `a` nor the implicit hardware name `b` is
 selectable.
 
-The [RGB pipeline example](../xlsynth-driver/tests/ir_hoist_cli.rs) in
+The [RGB pipeline example](../xlsynth-driver/tests/ir_block_hoist_cli.rs) in
 `RGB_PIPELINE` runs a transform three times on each color channel.
 Save its BX source as `rgb.bx` and the following
 [protobuf configuration](../xlsynth-driver/proto/hoist.proto) as
@@ -2544,25 +2546,26 @@ Save its BX source as `rgb.bx` and the following
 
 ```textproto
 hoists {
-  instance_paths: "red"
+  targets { path: ["red"] }
   emit_block: "channel_impl"
   ports { instance_port: "x" external: true }
   ports { instance_port: "out" hoisted_port: "red_result" }
 }
 hoists {
-  instance_paths: "blue"
+  targets { path: ["blue"] }
   emit_block: "channel_impl"
   ports { instance_port: "x" external: true }
   ports { instance_port: "out" hoisted_port: "blue_result" }
 }
 hoists {
-  instance_paths: ["red.step.bias", "blue.step.bias"]
+  targets { path: ["red", "step", "bias"] }
+  targets { path: ["blue", "step", "bias"] }
   ports { instance_port: "x" hoisted_port: "bias_input" }
   ports { instance_port: "out" hoisted_port: "bias_output" }
 }
 ```
 
-Every path starts at the selected top. The first two entries hoist
+Here all paths start at the selected top. The first two entries hoist
 `red` and `blue` and share one `channel_impl` definition. Each names a
 different input on the remaining mixer logic, `red_result` or
 `blue_result`. The channel inputs come directly from the wrapper, so
@@ -2583,20 +2586,20 @@ example, `red.step.bias` selects the increment in `step_0`, `step_1` and
 different uses of a definition require different hoists. At each selected
 step, replicas within a parent must reference the same concrete block.
 For example, BX can instantiate `transform<i>` in an unrolled loop, but
-`ir-hoist` reports an unimplemented operation if the selected replicas
+`ir-block-hoist` reports an unimplemented operation if the selected replicas
 refer to different specializations.
 
 ```sh
 xlsynth-driver bx2ir rgb.bx > rgb.ir
-xlsynth-driver ir-hoist rgb.ir --logic-top=mixer --output-dir=out --hoists=hoists.textproto
+xlsynth-driver ir-block-hoist rgb.ir --logic-top=mixer --output-dir=out --hoists=hoists.textproto
 xlsynth-driver block2sv out/mixer.block.ir > out/mixer.sv
 xlsynth-driver block2sv out/channel_impl.block.ir > out/channel_impl.sv
 ```
 
 `rgb.ir` contains the complete executable design. Keep it in PIR format so
-`ir-hoist` can read the source names. The command writes the shared channel
+`ir-block-hoist` can read the source names. The command writes the shared channel
 implementation to `out/channel_impl.block.ir` and the remaining logic to
-`out/mixer.block.ir`. Use `--ir-format=xls-compatible` on `ir-hoist` to
+`out/mixer.block.ir`. Use `--ir-format=xls-compatible` on `ir-block-hoist` to
 omit source names and replica metadata from these outputs after path
 resolution. The wiring manifest is independent of the output format.
 
@@ -2648,7 +2651,7 @@ a block that returns `y`. The wrapper connects both data ports directly.
 
 ```textproto
 hoists {
-  instance_paths: "pipe"
+  targets { path: ["pipe"] }
   ports { instance_port: "d" external: true }
   ports { instance_port: "out" external: true }
 }

@@ -99,6 +99,9 @@ mod ir2pipeline;
 mod ir_aig_sharing;
 mod ir_annotate_ranges;
 mod ir_block_eval;
+mod ir_block_hoist;
+mod ir_block_replace;
+mod ir_block_spec;
 mod ir_block_to_lean;
 mod ir_bool_cones;
 mod ir_diverse_samples;
@@ -119,7 +122,6 @@ mod ir_fn_to_json;
 mod ir_fn_to_lean;
 mod ir_fn_to_z3_smtlib;
 mod ir_ged;
-mod ir_hoist;
 mod ir_inline;
 mod ir_localized_eco;
 mod ir_op_histo;
@@ -3567,8 +3569,9 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
                         .action(clap::ArgAction::Append),
                 ),
         )
-        .subcommand(ir_hoist::command())
         .subcommand(ir_block_eval::command())
+        .subcommand(ir_block_hoist::command())
+        .subcommand(ir_block_replace::command())
         .subcommand(
             clap::Command::new("ir-fn-eval")
                 .about("Interprets an IR function with the provided argument tuple")
@@ -4405,9 +4408,14 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         Some(("block2fn", subm)) => {
             block2fn::handle_block2fn(subm, &config);
         }
-        Some(("ir-hoist", subm)) => {
-            if let Err(error) = ir_hoist::run(subm) {
-                report_cli_error_and_exit(&format!("{error:#}"), Some("ir-hoist"), vec![]);
+        Some(("ir-block-hoist", subm)) => {
+            if let Err(error) = ir_block_hoist::run(subm) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some("ir-block-hoist"), vec![]);
+            }
+        }
+        Some(("ir-block-replace", subm)) => {
+            if let Err(error) = ir_block_replace::run(subm) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some("ir-block-replace"), vec![]);
             }
         }
         Some(("block2sv", subm)) => {

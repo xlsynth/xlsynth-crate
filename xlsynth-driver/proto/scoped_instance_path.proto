@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package xlsynth.instance;
+
+// A BX declaration shared by all its specializations.
+message BlockReference {
+  // Import-root-relative BX file. Required only for an ambiguous block name.
+  optional string source_file = 1;
+  string block_name = 2;
+}
+
+message ScopedInstancePath {
+  // Start at every instance of this declaration, or at the top if absent.
+  BlockReference scope = 1;
+
+  // One explicit instance name per step. Each step selects all replicas.
+  repeated string path = 2;
+}

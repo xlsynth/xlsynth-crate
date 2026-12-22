@@ -1125,13 +1125,88 @@ xlsynth-driver block2fn \
   --drop-output-ports "unused_out" > ~/my_netlist.fn.ir
 ```
 
-### `ir-hoist`
+### Scoped instance paths
 
-Expose named block instances for separate implementation. The input is a
-PIR package with the hierarchy intact. Each step in a dotted path matches
-the `source_name` on a block instantiation, including all replicas of an
-unrolled instantiation. For BX, use `#[instance_name("...")]` at each step
-and keep the default PIR output from `bx2ir`.
+`ir-block-replace` and `ir-block-hoist` select the same children from the
+original hierarchy. Give each rule one or more [targets](proto/scoped_instance_path.proto).
+Keep the default PIR output from `bx2ir` until after selection. Each path
+component matches an explicit BX `#[instance_name("...")]`, including all
+replicas of that site in unrolled loops. Generated names and result bindings
+are not selectors.
+
+```textproto
+targets { path: ["left", "tap"] }
+```
+
+This starts at the selected top. To select `tap` inside **every** use of
+`lane`, including uses under unnamed ancestors and across specializations,
+write the following instead.
+
+```textproto
+targets { scope { block_name: "lane" } path: ["tap"] }
+```
+
+The scope must identify one reachable source declaration. If two modules
+define `lane`, add `source_file: "ip/filters.bx"` inside `scope`. The file
+is relative to the import root. For a directly compiled file, `bx2ir`
+uses the filename by default. Pass `--module-name ip.filters` to record
+`ip/filters.bx`. Each specialization carries the same PIR attribute
+`#[source_block("ip/filters.bx:lane")]`. The child path must exist in
+every matching specialization. Replicas at one site within a parent
+must all instantiate the same concrete block.
+
+### `ir-block-replace`
+
+Change a child's implementation in place. Supply a
+[ReplaceConfig](proto/replacement.proto) with `--spec` as textproto or
+binary protobuf (`.pb` or `.proto`). The command writes a verified package
+to stdout. Use `--top` to override the package top.
+
+For example, take the [BX pair](../xlsynth-bx/README.md#naming-a-child-instance)
+and supply a different delay for just its left input.
+
+```sh
+cat > alternate.bx <<'EOF'
+pub block alternate(clk, data: u8) -> u8 {
+    reg hi: u4;
+    reg lo: u4;
+    hi := data[4+:u4];
+    lo := data[0+:u4];
+    hi ++ lo
+}
+EOF
+cat > replace.textproto <<'EOF'
+replacements {
+  targets { path: ["left"] }
+  replacement_block: "alternate"
+}
+EOF
+xlsynth-driver bx2ir alternate.bx > alternate.ir
+xlsynth-driver bx2ir pair.bx --link-ir alternate.ir > design.ir
+xlsynth-driver ir-block-replace design.ir --spec replace.textproto > replaced.ir
+xlsynth-driver block2sv replaced.ir > replaced.sv
+```
+
+Choose one implementation per rule.
+
+- `replacement_block` names a concrete block already in the input package.
+  The replacement drives both evaluation and RTL. Port names, directions,
+  types, clock and reset policy must match. Check latency and behavioral
+  equivalence separately.
+- `external_module` names a SystemVerilog module you supply to the RTL
+  build. PIR evaluation keeps the original model. [`block2sv`](#block2sv-block-ir-to-systemverilog)
+  emits a module instance using the model's interface. This binding
+  requires PIR output.
+
+Each rule applies to the input hierarchy. Duplicate replacements and
+replacing both a parent and its descendant in one invocation are errors.
+Run a second pass to target children introduced by the first replacement.
+
+### `ir-block-hoist`
+
+Expose [selected instances](#scoped-instance-paths) for separate
+implementation. The scope specifies where matching starts. Each hoist
+still lands at the nearest enclosing emitted module or the logic top.
 
 - `--top <BLOCK>` overrides the package's marked top block. If no block
   is marked, the command selects the sole block or requires `--top` to
@@ -1141,8 +1216,10 @@ and keep the default PIR output from `bx2ir`.
   [`xlsynth.hoist.HoistConfig`](proto/hoist.proto) protobuf. Use
   `.textproto` for a hand-written spec. The driver reads `.pb` and
   `.proto` as binary protobuf and all other suffixes as textproto.
-  Each entry in `hoists` requires `instance_paths` relative to the selected
-  top and a binding for each non-clock port. Set `emit_block` to generate one shared
+  Each entry in `hoists` requires `targets` and a binding for each non-clock
+  port. Legacy dotted `instance_paths` are accepted as top-relative paths
+  and cannot be mixed with `targets` in a rule.
+  Set `emit_block` to generate one shared
   implementation for the listed instances. Omit it to supply their
   implementations externally.
 - `--output-dir <DIR>` receives a version 5 `manifest.json` and one
@@ -1183,18 +1260,18 @@ directly to the wrapper.
 xlsynth-driver bx2ir pair.bx > pair.ir
 cat > hoists.textproto <<'EOF'
 hoists {
-  instance_paths: "left"
+  targets { path: ["left"] }
   ports { instance_port: "data" external: true }
   ports { instance_port: "out" external: true }
 }
 EOF
-xlsynth-driver ir-hoist pair.ir --logic-top pair_logic \
+xlsynth-driver ir-block-hoist pair.ir --logic-top pair_logic \
   --hoists hoists.textproto --output-dir out
 xlsynth-driver block2sv out/pair_logic.block.ir > out/pair_logic.sv
 ```
 
 To encode the same configuration as `hoists.pb`, run this command at the
-repository root and pass `--hoists hoists.pb` to `ir-hoist`.
+repository root and pass `--hoists hoists.pb` to `ir-block-hoist`.
 
 ```shell
 protoc -I xlsynth-driver/proto --encode=xlsynth.hoist.HoistConfig hoist.proto \
@@ -1225,20 +1302,20 @@ for nested hoists and shared implementations.
 
 Each record in `modules[...].instances` identifies a concrete instance by
 `path` and its source site by `instance_path`, both relative to the emitted
-module. At each replicated step, `ir-hoist` infers the shape from the
+module. At each replicated step, `ir-block-hoist` infers the shape from the
 `source_replica_index` values for that source name in the parent block.
 It concatenates the shapes and indices along the path, outermost first,
 to produce `replica_shape` and `replica_indices` in the manifest. It omits
 both fields when the path has no replicated steps.
 
-In the [nested BX example](tests/ir_hoist_cli.rs) in
+In the [nested BX example](tests/ir_block_hoist_cli.rs) in
 `replica_dimensions_follow_the_path_across_blocks`, a loop instantiates
 three copies of `lane` and each lane instantiates two copies of `tap`.
 This request selects all six instances.
 
 ```textproto
 hoists {
-  instance_paths: "lane.tap"
+  targets { path: ["lane", "tap"] }
   ports { instance_port: "x" hoisted_port: "tap_input" }
   ports { instance_port: "out" hoisted_port: "tap_output" }
 }
@@ -1273,7 +1350,7 @@ left to right. Element `[0][0]` occupies the least significant byte and
 `[1][0]` occupies bits 23 through 16. Use the recorded indices to wire
 the array, independent of declaration order.
 
-For each pin of a source path, `ir-hoist` gathers distinct signals
+For each pin of a source path, `ir-block-hoist` gathers distinct signals
 into an array with up to 64 replica dimensions. When one computed
 value drives that pin on every replica, one shared port carries the
 value. A named array can mix direct wires and computed values. Each

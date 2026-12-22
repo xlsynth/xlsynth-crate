@@ -130,7 +130,7 @@ fn plan_ports<'a>(
             reserved.insert(net.port.clone());
         }
     }
-    let mut assigned = HashMap::<&str, usize>::new();
+    let mut assigned = HashMap::<&str, (usize, &str, &str)>::new();
     let mut planned = Vec::<Port>::new();
     let mut replacements = HashMap::<String, Connection>::new();
     for instance in instances.iter() {
@@ -140,7 +140,7 @@ fn plan_ports<'a>(
         };
         group.sort_by_key(|r| &r.replica_indices);
         let ports = &models[&group[0].model].ports;
-        let bindings = port_bindings[&(block.name.as_str(), path)];
+        let bindings = port_bindings[block.name.as_str()][path];
         for (pin, port) in ports {
             let PortBinding::Hoisted(name) = &bindings[pin] else {
                 continue;
@@ -169,10 +169,10 @@ fn plan_ports<'a>(
             };
             // Aliases must agree on both the public name and the exact
             // drivers at every coordinate. Naming cannot merge two signals.
-            if let Some(&i) = assigned.get(name.as_str()) {
+            if let Some(&(i, previous, previous_pin)) = assigned.get(name.as_str()) {
                 if planned[i].shape != shape || planned[i].nodes != nodes {
                     return Err(HoistError(format!(
-                        "port '{name}' has different drivers or replica shapes at '{path}.{pin}'"
+                        "port '{name}' has different drivers or replica shapes at '{previous}.{previous_pin}' and '{path}.{pin}'"
                     )));
                 }
                 continue;
@@ -207,7 +207,7 @@ fn plan_ports<'a>(
             if port.width.checked_mul(nodes.len()).is_none() {
                 return Err(HoistError(format!("gathered port '{name}' is too wide")));
             }
-            assigned.insert(name, planned.len());
+            assigned.insert(name.as_str(), (planned.len(), path, pin.as_str()));
             planned.push(Port {
                 name,
                 pin: port,

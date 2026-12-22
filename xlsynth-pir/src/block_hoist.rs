@@ -16,7 +16,7 @@ pub use paths::{
 };
 
 use crate::block_inline::uniquify_name;
-use crate::ir::{Block, BlockPort, InstantiationKind, Node, NodePayload, NodeRef, Type};
+use crate::ir::{Block, BlockPort, Node, NodePayload, NodeRef, Type};
 
 /// Emitted module and port names must work in both PIR and SystemVerilog.
 fn valid_emitted_name(name: &str) -> bool {
@@ -161,18 +161,19 @@ struct AppliedBlock {
 }
 
 /// How to handle every replica of a selected source site.
+#[derive(PartialEq, Eq, Hash)]
 enum ChildAction<'a> {
     Hoist(&'a paths::HoistTarget<'a>),
     Retain { implementation: String },
 }
 
 /// Apply the selected child actions and propagate their wiring to the parent.
-/// `actions` and `instance_groups` use source names. Each retained child
+/// Actions index concrete instances, including unnamed ancestors. Each child
 /// selected by an action must already have its implementation in `applied`.
 fn apply_block(
     block: &mut Block,
     path: &str,
-    actions: &HashMap<&str, ChildAction<'_>>,
+    actions: &BTreeMap<usize, ChildAction<'_>>,
     instance_groups: &BTreeMap<String, crate::ir_verify::InstanceGroup>,
     applied: &HashMap<String, AppliedBlock>,
     models: &BTreeMap<String, ModuleInterface>,
@@ -208,15 +209,15 @@ fn apply_block(
     let mut child_bypasses = HashMap::new();
     let mut promoted_pins = HashMap::new();
     let parent_clock = block.clock_port_name().map(str::to_owned);
-    for mut inst in std::mem::take(&mut block.instantiations) {
-        let Some((&site, action)) = inst
-            .source_name
-            .as_deref()
-            .and_then(|site| actions.get_key_value(site))
-        else {
+    for (index, mut inst) in std::mem::take(&mut block.instantiations)
+        .into_iter()
+        .enumerate()
+    {
+        let Some(action) = actions.get(&index) else {
             block.instantiations.push(inst);
             continue;
         };
+        let site = inst.source_name.as_deref().unwrap_or(&inst.name);
         let start = hoisted.len();
         match action {
             ChildAction::Hoist(target) => {
@@ -236,12 +237,6 @@ fn apply_block(
                     record
                 }));
             }
-        }
-        if inst.kind != InstantiationKind::Block {
-            return Err(HoistError(format!(
-                "cannot hoist through external instance '{path}.{}'",
-                inst.name
-            )));
         }
         // A shared child port appears in more than one manifest record, but
         // PIR requires exactly one connection per port on this instance.
