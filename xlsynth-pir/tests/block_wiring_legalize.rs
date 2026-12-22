@@ -3,13 +3,17 @@
 //! Evaluate the explicit lowering through a consumer that schedules whole
 //! nodes.
 
-use xlsynth_pir::block_cycles::{legalize_block_wiring, verify_block_combinational_cycles};
+use std::collections::BTreeSet;
+
+use xlsynth_pir::block_cycles::{
+    block_output_dependencies, legalize_block_wiring, verify_block_combinational_cycles,
+};
 use xlsynth_pir::block2fn::{Block2FnOptions, block_package_to_fn};
 use xlsynth_pir::ir::{NodePayload, Package, Type, Unop};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_verify::verify_package;
-use xlsynth_pir::{BValue, BlockBuilder, IrValue};
+use xlsynth_pir::{BValue, BlockBuilder, BuilderError, IrValue};
 
 /// Connect a pass-through child's output back to its input via `wire`.
 fn feedback(
@@ -30,7 +34,7 @@ fn feedback(
     let d = wire(&mut root, q, seed);
     root.instantiation_input(instance, "d", d).unwrap();
     root.output_port("result", q).unwrap();
-    root.build_structural_into_package(&mut package).unwrap();
+    root.build_into_package(&mut package).unwrap();
     package.set_top_block("root").unwrap();
     package
 }
@@ -59,12 +63,20 @@ fn repeated_overlapping_slices_become_an_explicit_dag_in_a_copy() {
     });
     let original = package.to_string();
     let root = package.get_top_block().unwrap();
-    assert!(verify_block_combinational_cycles(root, &package).is_err());
+    let cycle = verify_block_combinational_cycles(root, &package).unwrap_err();
+    assert!(matches!(cycle, BuilderError::CombinationalCycle { .. }));
+    assert_eq!(block_output_dependencies(&package, "root"), Err(cycle));
     assert!(block_package_to_fn(&package, &Block2FnOptions::default()).is_err());
     let flat = legalize_block_wiring(&package, "root").unwrap();
     assert_eq!(package.to_string(), original);
     verify_package(&flat).unwrap();
     assert!(flat.get_top_block().unwrap().instantiations.is_empty());
+    verify_block_combinational_cycles(flat.get_top_block().unwrap(), &flat).unwrap();
+    let dependencies = block_output_dependencies(&flat, "root").unwrap();
+    assert_eq!(
+        dependencies["root"]["result"],
+        BTreeSet::from(["seed".into()])
+    );
     check_outputs(&flat, 4, &[0, 15]);
 }
 
@@ -190,7 +202,7 @@ fn pass_through_outputs_can_feed_other_inputs_of_the_same_instance() {
     let d = root.concat(&[low, seed]).unwrap();
     root.instantiation_input(instance, "a", d).unwrap();
     root.output_port("result", y).unwrap();
-    root.build_structural_into_package(&mut package).unwrap();
+    root.build_into_package(&mut package).unwrap();
 
     let flat = legalize_block_wiring(&package, "root").unwrap();
     check_outputs(&flat, 4, &[0, 5, 10, 15]);

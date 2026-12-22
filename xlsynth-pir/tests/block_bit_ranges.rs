@@ -4,6 +4,7 @@
 
 use xlsynth_pir::block_cycles::verify_block_wiring_cycles;
 use xlsynth_pir::ir::Type;
+use xlsynth_pir::ir_builder::FunctionBatch;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::{BlockBuilder, BuilderError};
 
@@ -45,7 +46,7 @@ fn all_three_bit_feedback_maps_agree_with_value_propagation() {
         for _ in 0..3 {
             known = drivers.map(|source| source == 3 || known[2 - source]);
         }
-        let result = parent.build_structural_in_package(&package);
+        let result = parent.build_in_package(&package);
         if known == [true; 3] {
             result.unwrap_or_else(|error| panic!("{drivers:?}: {error}"));
         } else {
@@ -55,6 +56,54 @@ fn all_three_bit_feedback_maps_agree_with_value_propagation() {
             );
         }
     }
+}
+
+#[test]
+fn batch_refines_feedback_and_reuses_the_child_summary_after_a_failed_append() {
+    let mut relay = BlockBuilder::new("relay");
+    let d = relay.input_port("d", Type::Bits(2)).unwrap();
+    relay.output_port("q", d).unwrap();
+    let mut package = relay.build_package("routing").unwrap();
+    let mut batch = FunctionBatch::new(&mut package).unwrap();
+
+    // q = {q[0], seed}. Use a deferred wire so the check runs before sorting.
+    let mut child = BlockBuilder::new("child");
+    let seed = child.input_port("seed", Type::Bits(1)).unwrap();
+    let bus = child.declare_wire(Type::Bits(2)).unwrap();
+    let lo = child.bit_slice(bus, 0, 1).unwrap();
+    let data = child.concat(&[lo, seed]).unwrap();
+    let relay = child
+        .instantiate("u", batch.package().get_block("relay").unwrap())
+        .unwrap();
+    child.instantiation_input(relay, "d", data).unwrap();
+    let q = child.instantiation_output(relay, "q").unwrap();
+    child.drive_wire(bus, q).unwrap();
+    child.output_port("out", bus).unwrap();
+    batch.append_block(child).unwrap();
+
+    // Both bits depend on seed. Feeding either back is a real loop.
+    let parent = |feedback: bool| {
+        let mut parent = BlockBuilder::new("parent");
+        let child = parent
+            .instantiate("u", batch.package().get_block("child").unwrap())
+            .unwrap();
+        let out = parent.instantiation_output(child, "out").unwrap();
+        let seed = if feedback {
+            parent.bit_slice(out, 1, 1).unwrap()
+        } else {
+            parent.input_port("seed", Type::Bits(1)).unwrap()
+        };
+        parent.instantiation_input(child, "seed", seed).unwrap();
+        parent.output_port("out", out).unwrap();
+        parent
+    };
+    let cyclic = parent(true);
+    let independent = parent(false);
+    assert!(matches!(
+        batch.append_block(cyclic),
+        Err(BuilderError::CombinationalCycle { block, .. }) if block == "parent"
+    ));
+    batch.append_block(independent).unwrap();
 }
 
 #[test]

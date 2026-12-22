@@ -126,8 +126,13 @@ out of surrounding expressions where tool-specific width inference could alter
 concatenation positions. Extended-adder terms also use named sources when
 resizing requires part-selects.
 
-Block instances are checked for combinational cycles through ordinary input
-and output ports. Inout reads and drives end the traversal at the resolved net.
+Block construction and SystemVerilog emission both check for combinational
+cycles through ordinary instance ports. If a bus appears to feed back through
+an instance, the checker traces static wiring to distinguish independent bit
+ranges from a loop. This preserves the hierarchy. Consumers that need a
+whole-node schedule can explicitly [legalize the wiring](../xlsynth-driver/README.md#block-legalize).
+
+Inout reads and drives end the traversal at the resolved net.
 Register-delimited feedback remains valid, and independently timed child
 outputs are analyzed separately. Each emitted register must have exactly
 one `register_read` and one `register_write`; multiple write nodes are rejected

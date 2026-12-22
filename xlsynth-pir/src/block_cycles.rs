@@ -2,10 +2,14 @@
 
 //! Analyze combinational dependencies without flattening the hierarchy.
 //!
-//! Verification tracks tuple fields and refines suspected cycles through
-//! static bit wiring. [`eliminate_false_block_cycles`] exposes tuple fields
-//! and calls. [`legalize_block_wiring`] produces a flat copy for consumers
-//! that also need independent ranges scheduled as separate nodes.
+//! Block construction and structural emission use
+//! [`verify_block_wiring_cycles`] to refine suspected cycles through static bit
+//! wiring. Consumers that require whole vectors can use
+//! [`verify_block_combinational_cycles`].
+//!
+//! [`eliminate_false_block_cycles`] exposes tuple fields and calls.
+//! [`legalize_block_wiring`] produces a flat copy for consumers that also need
+//! independent ranges scheduled as separate nodes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -59,9 +63,10 @@ pub(crate) struct BlockHierarchy {
 /// cycles even in unobserved descendants. Package member order lists children
 /// before parents.
 ///
-/// Follows tuple fields through ordinary function calls and selects. The
-/// resulting dependencies are structural, with the same register, inout and
-/// external boundaries as [`verify_block_combinational_cycles`].
+/// Follows tuple fields through ordinary function calls and selects. Each
+/// bit vector is indivisible, as in [`verify_block_combinational_cycles`].
+/// A port-level summary cannot express independent bit ranges, so this can
+/// reject a hierarchy accepted by [`verify_block_wiring_cycles`].
 pub fn block_output_dependencies(
     package: &Package,
     top: &str,
@@ -85,7 +90,8 @@ pub fn block_output_dependencies(
 /// Compute this summary once per child definition during the hierarchy check
 /// and follow the corresponding parent wires at each instance.
 ///
-/// Bit vectors are indivisible here. For structural emission, see
+/// Bit vectors are indivisible here. For the structural check used by block
+/// builders and SystemVerilog emission, see
 /// [`verify_block_wiring_cycles`].
 ///
 /// Inout reads are sources and drives are sinks. External blocks use their

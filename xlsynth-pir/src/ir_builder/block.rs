@@ -151,6 +151,14 @@ impl super::sealed::State for BlockState {
 /// builder usable. Completeness checks (such as a register needing a write)
 /// run when building. Instances and function calls require package context.
 ///
+/// Construction checks structural wiring with
+/// [`verify_block_wiring_cycles`](crate::block_cycles::verify_block_wiring_cycles).
+/// Independent ranges of a bus can feed through the same instance. Consumers
+/// that schedule whole vectors can check
+/// [`verify_block_combinational_cycles`](crate::block_cycles::verify_block_combinational_cycles)
+/// or explicitly [legalize the
+/// wiring](crate::block_cycles::legalize_block_wiring).
+///
 /// ```
 /// use xlsynth_pir::{BlockBuilder, ir::Type};
 /// let mut builder = BlockBuilder::new("inverter");
@@ -1063,7 +1071,7 @@ impl Builder<BlockState> {
                 "blocks containing calls or instances require package-aware finalization",
             ));
         }
-        self.finish_block(&|_| None, &|_| None, &mut BlockHierarchy::default())
+        self.finish_block(&|_| None, &|_| None, &mut BlockHierarchy::wiring())
     }
 
     /// Builds a one-block package with the block selected as top.
@@ -1082,23 +1090,6 @@ impl Builder<BlockState> {
     /// rebased above all existing nodes; package ownership and top are
     /// unchanged.
     pub fn build_in_package(self, package: &Package) -> Result<Block, BuilderError> {
-        self.finish_in_package(package, BlockHierarchy::default())
-    }
-
-    /// Build for structural emission, allowing independent ranges on the
-    /// same bus to be routed through an instance. Whole-node consumers may
-    /// require explicit [`crate::block_cycles::legalize_block_wiring`].
-    pub fn build_structural_in_package(self, package: &Package) -> Result<Block, BuilderError> {
-        self.finish_in_package(package, BlockHierarchy::wiring())
-    }
-
-    /// Finalize against the same package and signatures under either cycle
-    /// model.
-    fn finish_in_package(
-        self,
-        package: &Package,
-        mut hierarchy: BlockHierarchy,
-    ) -> Result<Block, BuilderError> {
         check_name(&self.graph.name)?;
         check_package_name(&package.name)?;
         if package
@@ -1113,7 +1104,7 @@ impl Builder<BlockState> {
             &|name| package.get_block(name),
             &|name| package.get_fn(name),
             package_max_emitted_node_id(package),
-            &mut hierarchy,
+            &mut BlockHierarchy::wiring(),
         )?;
         if block.instantiations.iter().any(|instance| {
             matches!(
@@ -1197,14 +1188,6 @@ impl Builder<BlockState> {
     /// Appends a verified block, leaving the package untouched on failure.
     pub fn build_into_package(self, package: &mut Package) -> Result<(), BuilderError> {
         let block = self.build_in_package(package)?;
-        package.members.push(PackageMember::Block(block));
-        Ok(())
-    }
-
-    /// Append a structurally checked block, leaving the package untouched on
-    /// failure.
-    pub fn build_structural_into_package(self, package: &mut Package) -> Result<(), BuilderError> {
-        let block = self.build_structural_in_package(package)?;
         package.members.push(PackageMember::Block(block));
         Ok(())
     }
