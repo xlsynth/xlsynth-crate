@@ -32,17 +32,16 @@ pub use bx_import::library_item;
 pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
 pub use editor::{
-    EditorCheck, EditorImport, EditorIndex, EditorResolver, EditorUse, check_editor_source,
-    editor_file_identity,
+    EditorCheck, EditorImport, EditorResolver, EditorUse, check_editor_source, editor_file_identity,
 };
 pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
 pub use import_structs::{ImportNames, LinkedTypes, LinkedTypes as LinkedStructs};
 pub use lower::{BlockSymbols, SourceTracking, lower_module};
 pub use parser::outline::{
     DslxOutline, OutlineDecl, OutlineFunctionParametric, OutlineKind, OutlineShape, OutlineType,
-    parse_dslx_outline,
+    parse_dslx_outline, parse_dslx_outline_with_locations,
 };
-pub use parser::parse_module;
+pub use parser::{parse_module, parse_module_with_locations};
 pub use session::{CompilationSession, ImportStats};
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,

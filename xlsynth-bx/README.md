@@ -1642,6 +1642,21 @@ accepted transactions and check the head through stalls as in the
 
 Use `parse_module` to inspect BX syntax without reading imports. For a source file with library imports, `parse_module_with_options` uses the exported declarations to distinguish multi-callback template calls from comma-separated comparisons. It also resolves whether the qualifier in `head::from_bits(x)` or `map(xs, head::to_bits)` denotes a directly imported type or a module exporting a function. Pass the parsed module and the same search paths to `check_module_with_options` to inspect its checked declarations. The checker resolves BX and DSLX module imports and accepts signatures for prelinked externs. Pass the checked result to `lower_module`, or use `compile` for all three stages. Supply a PIR package containing your externs, or `empty_package("design")` when all calls use local definitions or imports.
 
+For source-aware tools, `parse_module_with_locations` returns a module in
+`value` and a token index in `locations`. Named declarations, parameters,
+fields, variants and use leaves carry their own `location`. For example,
+`function.location.as_ref()` gives the original UTF-8 byte ranges of the
+name and declaration. The ranges follow the node when cloned or reordered
+and do not affect equality or hashing. The index preserves written syntax
+such as separate `impl` blocks, lexical scopes, initializers and selectors.
+A syntax error retains locations for the parsed prefix.
+
+`function.location.doc_comment()` returns the normalized text and original
+byte range of adjacent `///` or `/** ... */` documentation. Outer attributes
+may appear between the documentation and the declaration. A blank line breaks
+the association. The more general `leading_comment` field also retains ordinary
+standalone `//` comments, with `is_doc` set to false.
+
 ```rust
 use xlsynth_bx::{compile, ResetBehavior};
 use xlsynth_pir::ir_parser::Parser;

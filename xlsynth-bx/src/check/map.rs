@@ -103,6 +103,7 @@ impl BodyChecker<'_, '_> {
         let id = self.next_map;
         self.next_map += 1;
         let parameter = Param {
+            location: Default::default(),
             name: format!("$map_element_{id}"),
             ty: element.as_ref().clone(),
         };

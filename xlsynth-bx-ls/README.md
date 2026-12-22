@@ -30,10 +30,11 @@ Use `///` immediately above a declaration for Markdown documentation. A bare
 comments where BX permits them and adjacent `//` comments in existing files.
 Leave a blank line to keep a comment separate from the declaration.
 
-Navigation uses the BX parser for declaration boundaries and local bindings.
-It falls back to tokens while a body is incomplete. It follows named types,
-function return types and simple field accesses. It can miss fields whose
-receiver needs full type inference.
+Navigation reads the BX AST and its source locations without parsing the
+tokens again. If an edit leaves a body incomplete, declarations recorded
+before the error remain available. The server follows named types, fields and
+the return types of functions and methods. It can miss members whose receiver
+needs full type inference.
 
 Find References searches unopened `.bx` files in the background for public
 declarations, fields and enum variants. It skips hidden entries, `target` and

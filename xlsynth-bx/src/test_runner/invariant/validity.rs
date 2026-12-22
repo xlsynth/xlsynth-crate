@@ -347,6 +347,7 @@ pub fn prepare_validity_proof(
         .iter()
         .flat_map(|p| {
             paired_names(&p.name).map(|name| Param {
+                location: Default::default(),
                 name,
                 ty: p.ty.clone(),
             })

@@ -205,11 +205,13 @@ pub fn output_ports(result: &Type, structs: &[StructDef]) -> Result<Vec<Param>, 
             .iter()
             .enumerate()
             .map(|(i, ty)| Param {
+                location: Default::default(),
                 name: format!("out_{i}"),
                 ty: ty.clone(),
             })
             .collect()),
         _ => Ok(vec![Param {
+            location: Default::default(),
             name: "out".into(),
             ty: result.clone(),
         }]),
@@ -769,6 +771,7 @@ impl<'m> BlockSpecializations<'m> {
                 .iter()
                 .map(|p| {
                     Ok(Param {
+                        location: p.location.clone(),
                         name: p.name.clone(),
                         ty: types.materialize_type_applications(
                             bindings.concrete_type(&p.ty)?,
@@ -1513,6 +1516,7 @@ fn resolve_fields<'m>(
         .iter()
         .map(|p| {
             Ok(Param {
+                location: p.location.clone(),
                 name: p.name.clone(),
                 ty: resolve_type(
                     &p.ty,
@@ -1551,6 +1555,7 @@ fn resolve_signature<'a, 'm>(
             MAX_ELABORATION_DEPTH,
         )?;
         resolved.push(Param {
+            location: p.location.clone(),
             name: p.name.clone(),
             ty,
         });
@@ -2716,6 +2721,7 @@ fn check_sources_impl(
             structs.declared_records.insert(&def.name, def);
         }
         structs.definitions.push(StructDef {
+            location: def.location.clone(),
             name: def.name.clone(),
             public: def.public,
             derives_to_bits: def.derives_to_bits,
@@ -2870,6 +2876,7 @@ fn check_sources_impl(
         .map(|f| {
             let interface = &declarations.functions[f.name.as_str()];
             ExternFn {
+                location: f.location.clone(),
                 name: f.name.clone(),
                 params: interface.params.clone(),
                 result: interface.result.clone(),
@@ -2969,6 +2976,7 @@ fn check_sources_impl(
                 CheckFailure::declaration(&b.name, format!("extern block '{}': {e}", b.name))
             })?;
         extern_blocks.push(ExternBlock {
+            location: b.location.clone(),
             name: b.name.clone(),
             clock: b.clock.clone(),
             reset: b.reset.clone(),
@@ -4098,6 +4106,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let ty = resolve(self, &formal.ty)?;
         self.values.insert(formal.name.clone(), ty.clone());
         Ok(Param {
+            location: formal.location.clone(),
             name: formal.name.clone(),
             ty,
         })

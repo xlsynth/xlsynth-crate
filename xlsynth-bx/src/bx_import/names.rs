@@ -68,6 +68,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
     for def in &module.type_aliases {
         let mut scope = Scope::new(names, position(&def.name), &def.name);
         out.type_aliases.push(TypeAlias {
+            location: def.location.clone(),
             name: names.declared(&def.name),
             public: def.public,
             ty: scope.ty(&def.ty)?,
@@ -88,6 +89,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         // A struct field can name a later declaration.
         scope.at = None;
         out.structs.push(StructDef {
+            location: def.location.clone(),
             name: names.declared(&def.name),
             public: def.public,
             derives_to_bits: def.derives_to_bits,
@@ -101,6 +103,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         let at = position(&def.name);
         let mut scope = Scope::new(names, at, &def.name);
         out.enums.push(EnumDef {
+            location: def.location.clone(),
             name: names.declared(&def.name),
             public: def.public,
             underlying: scope.optional_type(&def.underlying)?,
@@ -109,6 +112,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
                 .iter()
                 .map(|member| {
                     Ok(EnumMember {
+                        location: member.location.clone(),
                         name: member.name.clone(),
                         value: scope.expr(&member.value)?,
                     })
@@ -120,6 +124,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         let at = position(&def.name);
         let mut scope = Scope::new(names, at, &def.name);
         out.constants.push(ConstDef {
+            location: def.location.clone(),
             name: names.declared(&def.name),
             public: def.public,
             ty: scope.optional_type(&def.ty)?,
@@ -136,6 +141,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
     for def in &module.externs {
         let mut scope = Scope::new(names, None, &def.name);
         out.externs.push(ExternFn {
+            location: def.location.clone(),
             name: names.declared(&def.name),
             params: scope.params(&def.params, Local::Lexical)?,
             result: scope.ty(&def.result)?,
@@ -146,6 +152,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         let mut scope = Scope::new(names, None, &def.name);
         scope.timing_ports(def.clock.as_deref(), def.reset.as_deref());
         out.extern_blocks.push(ExternBlock {
+            location: def.location.clone(),
             name: names.declared(&def.name),
             clock: def.clock.clone(),
             reset: def.reset.clone(),
@@ -207,6 +214,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         let params = scope.params(&def.params, Local::Lexical)?;
         let result = scope.ty(&def.result)?;
         out.functions.push(Function {
+            location: def.location.clone(),
             source: def.source.clone(),
             name: names.declared(&def.name),
             public: def.public,
@@ -267,6 +275,7 @@ pub(super) fn qualify_tests(module: &Module, names: &Names) -> Result<Vec<TestDe
                 scope.region = DeclarationRegion::BlockBody;
             }
             Ok(TestDecl {
+                location: test.location.clone(),
                 kind: test.kind,
                 name: test.name.clone(),
                 position: test.position,
@@ -776,6 +785,7 @@ impl<'a> Scope<'a> {
 
     fn param(&mut self, p: &Param) -> Result<Param, String> {
         Ok(Param {
+            location: p.location.clone(),
             name: p.name.clone(),
             ty: self.ty(&p.ty)?,
         })
@@ -971,6 +981,7 @@ impl<'a> Scope<'a> {
             .map(|stmt| self.statement(stmt, Local::Hardware))
             .collect::<Result<_, _>>()?;
         Ok(Block {
+            location: def.location.clone(),
             name: self.names.declared(&def.name),
             name_position: def.name_position,
             source: def.source.clone(),
@@ -1224,6 +1235,7 @@ impl<'a> Scope<'a> {
                                 let record = scope.binding_record(def.ty.as_ref(), &def.value);
                                 scope.bind_record(&def.name, Local::Lexical, record);
                                 Ok(ScopeStatement::Const(ConstDef {
+                                    location: def.location.clone(),
                                     name: def.name.clone(),
                                     public: def.public,
                                     ty,
@@ -1235,6 +1247,7 @@ impl<'a> Scope<'a> {
                                 let record = scope.record_type(&alias.ty);
                                 scope.bind_record(&alias.name, Local::TypeAlias, record);
                                 Ok(ScopeStatement::TypeAlias(TypeAlias {
+                                    location: alias.location.clone(),
                                     name: alias.name.clone(),
                                     public: alias.public,
                                     ty,
