@@ -458,3 +458,139 @@ fn fresh_sessions_observe_edits_search_order_and_stdlib() -> Result<(), Box<dyn 
     check(&options, 16, 64)?;
     Ok(())
 }
+
+#[test]
+fn concrete_context_rotates_and_failed_checks_discard_it() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("words.x"),
+        r#"pub struct Word<N: u32> { data: uN[N] }
+pub fn read<N: u32>(x: Word<N>) -> uN[N] { x.data }"#,
+    )?;
+    fs::write(
+        dir.path().join("broken.x"),
+        "pub fn bad(x: u8) -> u16 { x }",
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let mut session = CompilationSession::new(&options);
+    let source = "use words; pub block Top(clk, x: words::Word<8>) -> u8 {
+        reg q: u8; q := words::read(x); q
+    }";
+    let reset = ResetBehavior::default();
+    let expected = compile_with_options(source, empty_package("p"), reset, &options)?;
+    for contexts in [2, 0, 0, 0, 0, 0, 0, 0, 1] {
+        let actual = session.compile(source, empty_package("p"), reset)?;
+        assert_eq!(actual.to_string(), expected.to_string());
+        assert_eq!(session.last_import_stats().native_contexts, contexts);
+    }
+    let bad = "use broken;";
+    assert_eq!(
+        session.check_source(bad).unwrap_err(),
+        check_source_with_options(bad, &options).unwrap_err()
+    );
+    let actual = session.compile(source, empty_package("p"), reset)?;
+    assert_eq!(actual.to_string(), expected.to_string());
+    assert_eq!(session.last_import_stats().native_contexts, 2);
+    Ok(())
+}
+
+#[test]
+fn concrete_method_graphs_still_get_fresh_contexts() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("words.x"),
+        r#"pub struct Word<N: u32> { data: uN[N] }
+impl Word<N> { fn get(self) -> uN[N] { self.data } }
+pub fn read(x: Word<8>) -> u8 { x.get() }"#,
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let mut session = CompilationSession::new(&options);
+    let source = "use words; pub block Top(clk, x: words::Word<8>) -> u8 {
+        reg q: u8; q := words::read(x); q
+    }";
+    let reset = ResetBehavior::default();
+    let expected = compile_with_options(source, empty_package("p"), reset, &options)?;
+    for contexts in [2, 1] {
+        let actual = session.compile(source, empty_package("p"), reset)?;
+        assert_eq!(actual.to_string(), expected.to_string());
+        assert_eq!(session.last_import_stats().native_contexts, contexts);
+    }
+    Ok(())
+}
+
+#[test]
+fn concrete_control_flow_does_not_revisit_previous_specializations() -> Result<(), Box<dyn Error>> {
+    for body in [
+        "const for (_, a) in u32:0..N { inc(a) }(x.value)",
+        "unroll_for! (_, a) in u32:0..N { inc(a) }(x.value)",
+        "const if N == 3 { read__0(x.value) } else { x.value }",
+        "const match N { u32:3 => read__0(x.value), _ => x.value }",
+    ] {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("words.x"),
+            format!(
+                r#"pub struct Tag<N: u32> {{ value: u8 }}
+fn inc(x: u8) -> u8 {{ x + 1 }}
+fn read__0(x: u8) -> u8 {{ !x }}
+pub fn read<N: u32>(x: Tag<N>) -> u8 {{ {body} }}"#
+            ),
+        )?;
+        let options = search_paths(&[dir.path()]);
+        let mut session = CompilationSession::new(&options);
+        let reset = ResetBehavior::default();
+        for n in [3, 0] {
+            let source = format!(
+                "use words; pub block Top(clk, x: words::Tag<{n}>) -> u8 {{
+                    reg q: u8; q := words::read(x); q
+                }}"
+            );
+            let expected = compile_with_options(&source, empty_package("p"), reset, &options)?;
+            let actual = session.compile(&source, empty_package("p"), reset)?;
+            assert_eq!(actual.to_string(), expected.to_string());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_specializations_do_not_change_later_ir_ids() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("helper.x"),
+        "pub fn add<N: u32>(x: u8) -> u32 { N + (x as u32) }",
+    )?;
+    fs::write(
+        dir.path().join("words.x"),
+        r#"import helper;
+pub struct Tag<N: u32> { value: u8 }
+pub fn read<N: u32>(x: Tag<N>) -> u32 { helper::add<N>(x.value) }"#,
+    )?;
+    // Typechecking an unused declaration can specialize read, even though
+    // the first wrapper's own reachable call graph has no nested calls.
+    fs::write(
+        dir.path().join("other.x"),
+        r#"import words;
+pub fn unused(x: words::Tag<1>) -> u32 { words::read(x) }
+pub fn plain<N: u32>(x: words::Tag<N>) -> u8 { x.value }"#,
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let mut session = CompilationSession::new(&options);
+    let reset = ResetBehavior::default();
+    session.check_source(
+        "use words; use other; pub block First(clk, x: words::Tag<3>) -> u8 {
+            reg q: u8; q := other::plain(x); q
+        }",
+    )?;
+    for n in [3, 7, 3] {
+        let source = format!(
+            "use words; pub block Top(clk, x: words::Tag<{n}>) -> u32 {{
+            reg q: u32; q := words::read(x); q
+        }}"
+        );
+        let expected = compile_with_options(&source, empty_package("p"), reset, &options)?;
+        let actual = session.compile(&source, empty_package("p"), reset)?;
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
+    Ok(())
+}
