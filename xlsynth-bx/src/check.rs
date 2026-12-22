@@ -3225,6 +3225,7 @@ fn check_sources_impl(
     let mut functions = function_registry.finish(function_bodies)?;
     functions.extend(test_functions);
     let mut checked = CheckedModule {
+        root_file: None,
         warnings,
         functions_with_test_discards: BTreeSet::new(),
         structs: structs

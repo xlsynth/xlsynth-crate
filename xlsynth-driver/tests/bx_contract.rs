@@ -484,9 +484,8 @@ fn verified_link_rejects_validity_output_before_reading_inputs() -> Result<()> {
 
 /// Checking the proof's interface must leave ordinary BX lowering unchanged.
 fn check_link(root: &Path, file: &str, top: &str, ir: &str) -> Result<xlsynth_pir::ir::Package> {
-    let mut command = link(root, file, top, ir);
-    let ordinary = stdout(&mut command)?;
-    let verified = stdout(command.args(VERIFIED))?;
+    let ordinary = stdout(link(root, file, top, ir).args(["--module-name", "tx"]))?;
+    let verified = stdout(link(root, file, top, ir).args(VERIFIED))?;
     assert_eq!(verified, ordinary);
     let package = xlsynth_pir::ir_parser::Parser::new(&verified).parse_and_validate_package()?;
     assert_eq!(package.get_top_block().context("linked caller")?.name, top);
@@ -737,7 +736,10 @@ fn standalone_proof_covers_the_child_and_its_helpers_for_multiple_callers() -> R
     )?;
     fs::write(
         root.join("pair.ir"),
-        stdout(&mut driver(root, &["bx2ir", "pair.bx"]))?,
+        stdout(&mut driver(
+            root,
+            &["bx2ir", "pair.bx", "--ir-format=xls-compatible"],
+        ))?,
     )?;
 
     // The same spec and proof work with either private register layout.

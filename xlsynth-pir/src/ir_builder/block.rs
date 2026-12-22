@@ -177,6 +177,17 @@ impl Builder<BlockState> {
         Self::from_state(name, BlockState::default())
     }
 
+    /// Identify the original block declaration, independent of the IR name.
+    pub fn set_source_block(&mut self, file: &str, name: &str) -> Result<(), BuilderError> {
+        let attr =
+            ir::OuterAttribute::source_block(file, name).map_err(BuilderError::InvalidOperation)?;
+        self.graph
+            .outer_attrs
+            .retain(|attr| attr.as_source_block().is_none());
+        self.graph.outer_attrs.push(attr);
+        Ok(())
+    }
+
     /// Record payload guards. Names and projections are checked at build time.
     pub fn set_validity(&mut self, rules: Vec<ValidityRule>) {
         self.state.validity = rules;

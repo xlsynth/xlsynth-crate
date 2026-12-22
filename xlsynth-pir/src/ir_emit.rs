@@ -60,6 +60,9 @@ fn prepare_members(package: &mut Package, format: IrFormat) -> Result<(), Desuga
         let PackageMember::Block(block) = member else {
             continue;
         };
+        block
+            .outer_attrs
+            .retain(|attr| attr.as_source_block().is_none());
         for inst in &mut block.instantiations {
             if inst.kind.is_external_block() {
                 return Err(DesugarError::new(format!(

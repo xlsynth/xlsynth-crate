@@ -463,8 +463,18 @@ fn emit_blocks(
         } else {
             &mut EmptyArrayBudget::new("body", empty_array_limit)
         };
+        let mut builder = BlockBuilder::new(ir_name);
+        if let Some(root) = &module.root_file {
+            match library_item(&block.source_name) {
+                Some((module, name)) => {
+                    builder.set_source_block(&crate::module_file(module)?, name)
+                }
+                None => builder.set_source_block(root, &block.source_name),
+            }
+            .map_err(|e| e.to_string())?;
+        }
         let built = LowerBody::new(
-            BlockBuilder::new(ir_name),
+            builder,
             destination,
             &linked.functions,
             &mut linked.layouts,

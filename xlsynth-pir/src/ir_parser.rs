@@ -216,6 +216,7 @@ pub struct ParseOptions {
 }
 
 /// Inner attributes include a bang between the hash and the opening bracket.
+#[derive(Clone, Copy)]
 enum AttributePosition {
     Inner,
     Outer,
@@ -1324,6 +1325,15 @@ impl Parser {
         let name = self.pop_attribute_name(position)?;
         let kind = match name.as_str() {
             "non_synth" => ir::OuterAttributeKind::NonSynth,
+            "source_block" if matches!(position, AttributePosition::Outer) => {
+                self.drop_or_error("(")?;
+                let source = self.pop_string_or_error()?;
+                self.drop_or_error(")")?;
+                let (file, name) = source.split_once(':').ok_or_else(|| {
+                    ParseError::new("expected source_block in the form 'file.bx:Block'".into())
+                })?;
+                ir::OuterAttributeKind::source_block(file, name).map_err(ParseError::new)?
+            }
             "initiation_interval" => {
                 self.drop_or_error("(")?;
                 let interval = self.pop_number_i64_or_error("initiation_interval")?;
@@ -4064,6 +4074,14 @@ impl Parser {
         &mut self,
         outer_attrs: Vec<ir::OuterAttribute>,
     ) -> Result<ir::Fn, ParseError> {
+        if outer_attrs
+            .iter()
+            .any(|attr| attr.as_source_block().is_some())
+        {
+            return Err(ParseError::new(
+                "source_block may only annotate a block".into(),
+            ));
+        }
         self.drop_or_error("fn")?;
         let fn_name = self.pop_identifier_or_error("fn name")?;
 
@@ -6605,6 +6623,59 @@ top block pads(io: bits[129]) {
             error.to_string(),
             "ParseError: block instantiation cannot have a foreign_function attribute"
         );
+    }
+
+    #[test]
+    fn block_origins_roundtrip_only_in_pir() -> Result<(), Box<dyn std::error::Error>> {
+        let source = r#"package demo
+
+#[source_block("ip/delay.bx:Pipe")]
+block Pipe__0() {
+}
+
+#[source_block("ip/delay.bx:Pipe")]
+top block Pipe__1() {
+}
+"#;
+        let package = Parser::new(source).parse_and_verify_package()?;
+        assert_eq!(package.to_string(), source);
+        assert!(package.uses_pir_extensions());
+        for name in ["Pipe__0", "Pipe__1"] {
+            assert_eq!(
+                package.get_block(name).unwrap().source_block(),
+                Some(("ip/delay.bx", "Pipe"))
+            );
+        }
+        for format in [
+            ir::IrFormat::XLS_COMPATIBLE,
+            ir::IrFormat::XLS_COMPATIBLE_WITH_FFI,
+        ] {
+            let exported = package.emit_ir(format)?;
+            let reparsed = Parser::new(&exported).parse_and_verify_package()?;
+            assert!(!reparsed.uses_pir_extensions());
+            assert!(reparsed.get_top_block().unwrap().source_block().is_none());
+            xlsynth::IrPackage::parse_ir(&exported, None)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn block_origins_require_a_single_relative_source_declaration() {
+        let attr = r#"#[source_block("a.bx:Leaf")]"#;
+        for member in [
+            format!("{attr} {attr} block leaf() {{}}"),
+            format!("{attr} fn f(x: bits[1]) -> bits[1] {{ ret y: bits[1] = identity(x) }}"),
+            r#"block leaf() { #![source_block("a.bx:Leaf")] }"#.into(),
+            r#"#[source_block("a.bx")] block leaf() {}"#.into(),
+            r#"#[source_block("/a.bx:Leaf")] block leaf() {}"#.into(),
+            r#"#[source_block("../a.bx:Leaf")] block leaf() {}"#.into(),
+            r#"#[source_block("a.bx:bad.name")] block leaf() {}"#.into(),
+        ] {
+            let error = Parser::new(&format!("package p\n{member}"))
+                .parse_and_verify_package()
+                .unwrap_err();
+            assert!(error.to_string().contains("source_block"), "{error}");
+        }
     }
 
     #[test]
