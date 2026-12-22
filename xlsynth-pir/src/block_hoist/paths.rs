@@ -115,7 +115,7 @@ pub struct EmittedModule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModuleInstance {
     /// Dotted source path relative to the module. Unnamed ancestors above
-    /// a scope contribute their concrete names.
+    /// the start of a match contribute their concrete names.
     /// Unrolled replicas share this path and have distinct wiring paths.
     pub instance_path: String,
     #[serde(flatten)]
@@ -375,7 +375,7 @@ impl Hoister {
             }
             let mut block = original.clone();
             let groups = group_instances_by_source_name(&block).map_err(HoistError)?;
-            // Above a scope, an unnamed ancestor contributes its concrete
+            // An unnamed ancestor above a match contributes its concrete
             // name to the manifest. Never gather it into a named replica group.
             let mut sites = BTreeSet::new();
             for &index in node.children.keys() {

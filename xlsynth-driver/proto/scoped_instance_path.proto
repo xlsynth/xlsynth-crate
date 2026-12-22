@@ -12,7 +12,8 @@ message BlockReference {
 }
 
 message ScopedInstancePath {
-  // Start at every instance of this declaration, or at the top if absent.
+  // Anchor the path at every use of this declaration. If omitted, match the
+  // complete path anywhere in the hierarchy reachable from the selected top.
   BlockReference scope = 1;
 
   // One explicit instance name per step. Each step selects all replicas.

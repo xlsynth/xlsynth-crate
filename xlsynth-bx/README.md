@@ -2565,7 +2565,8 @@ hoists {
 }
 ```
 
-Here all paths start at the selected top. The first two entries hoist
+These paths can match anywhere in the hierarchy. In this example,
+only the top instantiates `red` and `blue`. The first two entries hoist
 `red` and `blue` and share one `channel_impl` definition. Each names a
 different input on the remaining mixer logic, `red_result` or
 `blue_result`. The channel inputs come directly from the wrapper, so

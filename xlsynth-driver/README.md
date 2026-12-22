@@ -1134,16 +1134,29 @@ component matches an explicit BX `#[instance_name("...")]`, including all
 replicas of that site in unrolled loops. Generated names and result bindings
 are not selectors.
 
+Without a scope, each path matches **anywhere in the hierarchy reachable
+from the selected top**. For example, this selects every `tap`, even
+under unnamed ancestors.
+
+```textproto
+targets { path: ["tap"] }
+```
+
+Add a step to select only taps directly inside an instance named `left`.
+This matches both `left.tap` and `outer.left.tap`. It skips `left.other.tap`
+and any `left` without a `tap` child. Each target needs at least one
+complete match.
+
 ```textproto
 targets { path: ["left", "tap"] }
 ```
 
-This starts at the selected top. To select `tap` inside **every** use of
-`lane`, including uses under unnamed ancestors and across specializations,
-write the following instead.
+To anchor the first step at a particular block declaration, specify
+`scope`. For example, if the top block is `pair`, this selects its
+`left.tap` and leaves `outer.left.tap` alone.
 
 ```textproto
-targets { scope { block_name: "lane" } path: ["tap"] }
+targets { scope { block_name: "pair" } path: ["left", "tap"] }
 ```
 
 The scope must identify one reachable source declaration. If two modules
@@ -1151,9 +1164,9 @@ define `lane`, add `source_file: "ip/filters.bx"` inside `scope`. The file
 is relative to the import root. For a directly compiled file, `bx2ir`
 uses the filename by default. Pass `--module-name ip.filters` to record
 `ip/filters.bx`. Each specialization carries the same PIR attribute
-`#[source_block("ip/filters.bx:lane")]`. The child path must exist in
-every matching specialization. Replicas at one site within a parent
-must all instantiate the same concrete block.
+`#[source_block("ip/filters.bx:lane")]`. A scoped path must exist in
+every reachable specialization of its declaration. Replicas at one site
+within a parent must all instantiate the same concrete block.
 
 ### `ir-block-replace`
 
@@ -1205,8 +1218,8 @@ Run a second pass to target children introduced by the first replacement.
 ### `ir-block-hoist`
 
 Expose [selected instances](#scoped-instance-paths) for separate
-implementation. The scope specifies where matching starts. Each hoist
-still lands at the nearest enclosing emitted module or the logic top.
+implementation. Each hoist lands at the nearest enclosing emitted module
+or the logic top, regardless of where the match starts.
 
 - `--top <BLOCK>` overrides the package's marked top block. If no block
   is marked, the command selects the sole block or requires `--top` to

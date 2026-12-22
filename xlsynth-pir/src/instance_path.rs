@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use crate::ir::{Block, InstantiationKind, Package, PackageMember};
+use crate::ir::{Block, Instantiation, InstantiationKind, Package, PackageMember};
 use crate::ir_builder::is_valid_identifier;
 use crate::ir_verify::{InstanceGroup, group_instances_by_source_name};
 
@@ -17,8 +17,9 @@ pub struct BlockReference {
     pub block_name: String,
 }
 
-/// Select every replica at each step. Without a scope, start at the package's
-/// selected top. A scope instead starts at every use of that declaration.
+/// Match a contiguous path anywhere under the selected top. A scope anchors
+/// the first step at every use of that declaration. Each step selects all
+/// replicas.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ScopedInstancePath {
     pub scope: Option<BlockReference>,
@@ -47,7 +48,7 @@ pub(crate) struct Selection {
 pub(crate) struct SelectedBlock {
     pub block: String,
     /// Keys index the original block's instantiations, including unnamed
-    /// ancestors between the top and a selected scope.
+    /// ancestors between the top and the start of a matched path.
     pub children: BTreeMap<usize, SelectedInstance>,
 }
 
@@ -71,12 +72,16 @@ pub(crate) fn resolve_targets<'a>(
 ) -> Result<Selection, String> {
     let mut reachable = HashSet::from([top]);
     let mut blocks = Vec::new();
+    let mut sites = HashMap::<&str, Vec<(&str, &Instantiation)>>::new();
     for member in package.members.iter().rev() {
         if let PackageMember::Block(block) = member
             && reachable.contains(block.name.as_str())
         {
             blocks.push(block);
             for inst in &block.instantiations {
+                if let Some(site) = inst.source_name.as_deref() {
+                    sites.entry(site).or_default().push((&block.name, inst));
+                }
                 if inst.kind == InstantiationKind::Block {
                     reachable.insert(&inst.block);
                 }
@@ -97,13 +102,20 @@ pub(crate) fn resolve_targets<'a>(
                 "invalid path '{target}': expected one or more #[instance_name] values"
             ));
         }
-        let Some(scope) = &target.scope else {
-            starts.entry(top).or_default().push((index, 0));
-            continue;
-        };
-        let roots = scope.resolve(&blocks)?;
-        for root in roots {
-            starts.entry(&root.name).or_default().push((index, 0));
+        if let Some(scope) = &target.scope {
+            for root in scope.resolve(&blocks)? {
+                starts.entry(&root.name).or_default().push((index, 0));
+            }
+        } else {
+            let roots = unscoped_roots(&sites, &target.path);
+            if roots.is_empty() {
+                return Err(format!(
+                    "path '{target}' matches no reachable instance. Each step must match an explicit #[instance_name]"
+                ));
+            }
+            for root in roots {
+                starts.entry(root).or_default().push((index, 0));
+            }
         }
     }
     // Key a visit by the paths inherited from its caller. All visits to the
@@ -186,6 +198,34 @@ pub(crate) fn resolve_targets<'a>(
     }
     let root = remap[0].ok_or("no instance paths selected")?;
     Ok(Selection { root, nodes })
+}
+
+/// Work backwards from the final site. Each iteration finds the blocks
+/// containing the complete suffix, so a partial match never starts a request.
+/// Shared definitions and replicas need only one start per block.
+fn unscoped_roots<'a>(
+    sites: &HashMap<&str, Vec<(&'a str, &Instantiation)>>,
+    path: &[String],
+) -> HashSet<&'a str> {
+    let mut roots = HashSet::new();
+    for (step, site) in path.iter().enumerate().rev() {
+        let Some(edges) = sites.get(site.as_str()) else {
+            return HashSet::new();
+        };
+        roots = edges
+            .iter()
+            .filter(|(_, inst)| {
+                step + 1 == path.len()
+                    || (inst.kind == InstantiationKind::Block
+                        && roots.contains(inst.block.as_str()))
+            })
+            .map(|&(parent, _)| parent)
+            .collect();
+        if roots.is_empty() {
+            break;
+        }
+    }
+    roots
 }
 
 impl BlockReference {

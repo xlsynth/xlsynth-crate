@@ -115,6 +115,26 @@ fn different_implementations_specialize_in_a_stable_order() {
 }
 
 #[test]
+fn unscoped_sites_match_all_uses_but_only_below_the_selected_top() {
+    let package = Parser::new(DESIGN).parse_and_verify_package().unwrap();
+    let rule = replace(&["step"], "invert");
+    let result = replace_instances(&package, "design", &[rule]).unwrap();
+    let parents = &result.get_top_block().unwrap().instantiations;
+    // Including the third, unnamed use of chain.
+    for parent in parents {
+        let chain = result.get_block(&parent.block).unwrap();
+        assert_eq!(chain.instantiations[0].block, "invert");
+    }
+    // "first.step" exists in the package, but only above the selected top.
+    let rule = replace(&["first", "step"], "invert");
+    let err = replace_instances(&package, "chain", &[rule]).unwrap_err();
+    assert!(
+        err.contains("first.step") && err.contains("matches no reachable"),
+        "{err}"
+    );
+}
+
+#[test]
 fn scoped_rule_follows_unnamed_ancestors_and_conflicts_per_occurrence() {
     let package = Parser::new(DESIGN).parse_and_verify_package().unwrap();
     let mut rule = replace(&["step"], "invert");
