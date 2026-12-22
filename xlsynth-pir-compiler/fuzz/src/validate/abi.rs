@@ -261,7 +261,7 @@ impl Memory {
         Ok(Selected(id, 0))
     }
 
-    /// Loads a whole table entry, a scalar carrier, or bytes within a buffer.
+    /// Loads a whole table entry or an in-bounds range of bytes from a buffer.
     pub fn load(
         &self,
         s: &mut Smt,
@@ -321,9 +321,8 @@ impl Memory {
                 if width == v.get_width() {
                     return Ok(v.clone());
                 }
-                if v.get_width() <= 64 {
-                    return Err(Unsupported("partial scalar ABI load".into()));
-                }
+                // Even small constants can be aggregates. A three-byte tuple
+                // is copied with an i16 load followed by an i8 load.
                 Ok(s.slice(v, bytes.start * 8, width))
             }
             Scratch(base) => {
