@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Arg, ArgMatches, Command, value_parser};
 use xlsynth_pir::block_hoist::{HoistSpec, PortBinding, hoist_paths};
-use xlsynth_pir::instance_path::ScopedInstancePath;
 
 use crate::common::{parse_ir_format, select_block_top};
 use crate::ir_block_spec;
@@ -102,28 +101,10 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
     )
 }
 
-/// Normalize legacy paths before passing structured targets to PIR.
-#[allow(deprecated)] // Read field 1 of existing HoistSpec messages.
 fn parse_hoists(path: &Path) -> Result<Vec<HoistSpec>> {
     let config: HoistConfig = ir_block_spec::read_config(path)?;
     let mut specs = Vec::with_capacity(config.hoists.len());
     for (i, hoist) in config.hoists.into_iter().enumerate() {
-        let targets = if hoist.instance_paths.is_empty() {
-            ir_block_spec::targets(hoist.targets)
-        } else {
-            ensure!(
-                hoist.targets.is_empty(),
-                "hoists[{i}] cannot combine instance_paths and targets"
-            );
-            hoist
-                .instance_paths
-                .into_iter()
-                .map(|path| ScopedInstancePath {
-                    scope: None,
-                    path: path.split('.').map(str::to_owned).collect(),
-                })
-                .collect()
-        };
         let mut ports = BTreeMap::new();
         for port in hoist.ports {
             let pin = port.instance_port;
@@ -151,7 +132,7 @@ fn parse_hoists(path: &Path) -> Result<Vec<HoistSpec>> {
             ports.insert(pin, binding);
         }
         specs.push(HoistSpec {
-            targets,
+            targets: ir_block_spec::targets(hoist.targets),
             emit_block: hoist.emit_block,
             ports,
         });

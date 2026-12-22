@@ -12,19 +12,16 @@ message HoistConfig {
 }
 
 message HoistSpec {
-  // Legacy dotted paths from the input top. Mutually exclusive with targets.
-  repeated string instance_paths = 1 [deprecated = true];
+  reserved 1, 3;
+  reserved "instance_paths", "port_names";
+
+  repeated xlsynth.instance.ScopedInstancePath targets = 5;
 
   // Omit this field when the caller supplies the implementation.
   optional string emit_block = 2;
 
-  reserved 3;
-  reserved "port_names";
-
   // Bind each non-clock port once. The same bindings apply to every path.
   repeated PortBinding ports = 4;
-
-  repeated xlsynth.instance.ScopedInstancePath targets = 5;
 }
 
 message PortBinding {

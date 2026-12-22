@@ -4,6 +4,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use prost::Message;
+use prost_reflect::{DescriptorPool, DynamicMessage};
 use serde_json::json;
 use xlsynth_pir::block_hoist::{HoistSpec, PortBinding, hoist_paths};
 use xlsynth_pir::instance_path::ScopedInstancePath;
@@ -616,19 +618,15 @@ fn shared_module_and_nested_hoists_are_order_independent() -> anyhow::Result<()>
 fn source_paths_require_explicit_names_at_every_step() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     for path in [
-        "red.step.adjusted",
-        "red.step_0.bias",
-        "green",
-        "green.step.bias",
-        "red..bias",
+        &["red", "step", "adjusted"][..],
+        &["red", "step_0", "bias"],
+        &["green"],
+        &["green", "step", "bias"],
+        &["red", "", "bias"],
     ] {
-        let error = hoist_rgb(
-            dir.path(),
-            RGB_PIPELINE,
-            &format!(r#"hoists {{ instance_paths: "{path}" }}"#),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains(path), "{error}");
+        let spec = format!(r#"hoists {{ targets {{ path: {path:?} }} }}"#);
+        let error = hoist_rgb(dir.path(), RGB_PIPELINE, &spec).unwrap_err();
+        assert!(error.to_string().contains(&path.join(".")), "{error}");
         assert!(error.to_string().contains("#[instance_name]"), "{error}");
         assert!(!dir.path().join("out/manifest.json").exists());
     }
@@ -640,10 +638,6 @@ fn invalid_hoists_identify_the_spec_before_writing_outputs() -> anyhow::Result<(
     let dir = tempfile::tempdir()?;
     for (fields, message) in [
         ("", "missing binding"),
-        (
-            r#"instance_paths: "red""#,
-            "cannot combine instance_paths and targets",
-        ),
         (r#"emti_block: "impl""#, "emti_block"),
         (r#"emit_block: """#, "invalid logic module name"),
         (
@@ -717,15 +711,18 @@ fn malformed_binary_hoists_do_not_write_outputs() -> anyhow::Result<()> {
 }
 
 #[test]
-fn legacy_binary_and_structured_text_hoists_produce_identical_outputs() -> anyhow::Result<()> {
+fn binary_and_text_hoists_produce_identical_outputs() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     hoist_rgb(root, RGB_PIPELINE, RED_BIAS_HOIST)?;
-    // HoistConfig with field 1 containing the dotted path "red.step.bias".
-    fs::write(
-        root.join("hoists.pb"),
-        b"\n4\n\rred.step.bias\"\x0f\n\x01x\x12\nbias_input\"\x12\n\x03out\x12\x0bbias_output",
+    let pool = DescriptorPool::decode(
+        include_bytes!(concat!(env!("OUT_DIR"), "/block_specs.bin")).as_slice(),
     )?;
+    let descriptor = pool
+        .get_message_by_name("xlsynth.hoist.HoistConfig")
+        .unwrap();
+    let config = DynamicMessage::parse_text_format(descriptor, RED_BIAS_HOIST)?;
+    fs::write(root.join("hoists.pb"), config.encode_to_vec())?;
     run(
         root,
         &[
