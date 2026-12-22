@@ -513,6 +513,17 @@ a call or tuple as a single node creates an apparent combinational cycle across
 instances, `bx2ir` inlines calls and simplifies tuple accesses on the affected
 paths to expose the actual dependencies.
 
+The default PIR output keeps the hierarchy when feedback only connects
+independent bit ranges. `block2sv` can emit that wiring directly. Upstream XLS
+requires a schedule of whole nodes, so `bx2ir --ir-format=xls-compatible`
+rejects feedback that still needs range analysis. To flatten the selected
+hierarchy and produce a whole-node schedule explicitly, run
+
+```shell
+xlsynth-driver bx2ir design.bx > design.ir
+xlsynth-driver block-legalize design.ir --ir-format=xls-compatible > flat.ir
+```
+
 This `mul_inc.bx` captures a product on one clock edge and the incremented
 product on the next.
 

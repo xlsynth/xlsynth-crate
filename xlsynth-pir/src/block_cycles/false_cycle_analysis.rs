@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{
-    BlockHierarchy, BuilderError, DependencyGraph, FunctionDependencies, OutputDependencies,
-    Projection, graph_output_dependencies, verify_graph_acyclic,
+    BlockHierarchy, BuilderError, CycleModel, DependencyGraph, FunctionDependencies,
+    OutputDependencies, Projection, graph_output_dependencies, verify_graph_acyclic,
 };
 use crate::ir::{Block, NodePayload, Package, PackageMember, Type};
 use crate::ir_utils::{operands, sccs_from_dependencies};
@@ -28,6 +28,7 @@ pub(super) struct CycleSites {
 /// top-down pass to trace spurious dependencies into their children.
 pub(super) fn find_false_cycle_sites(
     package: &Package,
+    model: CycleModel,
 ) -> Result<Option<CycleSites>, BuilderError> {
     let blocks = package
         .members
@@ -70,7 +71,10 @@ pub(super) fn find_false_cycle_sites(
         return Ok(None);
     }
 
-    let mut precise = BlockHierarchy::default();
+    let mut precise = BlockHierarchy {
+        model,
+        ..BlockHierarchy::default()
+    };
     let callees: HashMap<_, _> = package
         .members
         .iter()
@@ -86,7 +90,7 @@ pub(super) fn find_false_cycle_sites(
     for (index, block) in blocks.rev() {
         let requested = requests.remove(block.name.as_str());
         let mut graph = if let Some(graph) = cyclic.remove(&index) {
-            // Reject genuine cycles with the field-sensitive diagnostic.
+            // Verify every cyclic block under the requested dependency model.
             // A real child dependency can lie on a false cycle. Only descend
             // into child connections absent from its precise summary.
             precise.verify_graph(

@@ -270,6 +270,70 @@ fn nested_loop_cannot_drive_an_outer_wire_even_if_skipped() {
 }
 
 #[test]
+fn only_an_independent_lane_can_drive_feedback() -> Result<(), String> {
+    let source = r#"#[allow(combinational_block)]
+block pair(clk, high: u4, low: u4) -> u8 { high ++ low }
+
+pub block route(clk, seed: u4, offset: u3) -> u8 {
+    let feedback: u4;
+    let word = pair(seed, feedback);
+    feedback = word[4+:u4];
+    word
+}"#;
+    // The upper lane and any zero padding are independent of feedback.
+    for start in ["4", "6", "8", "uN[96]:0x1_0000_0000_0000_0000"] {
+        let wiring = source.replace("4+:u4", &format!("{start}+:u4"));
+        let package = compile(&wiring, empty_package("lanes"), ResetBehavior::default())?;
+        assert_eq!(package.get_top_block().unwrap().instantiations.len(), 1);
+    }
+
+    for start in ["0", "offset"] {
+        let cyclic = source.replace("4+:u4", &format!("{start}+:u4"));
+        let error = compile(&cyclic, empty_package("lanes"), ResetBehavior::default()).unwrap_err();
+        assert!(
+            error.starts_with("error: combinational cycle in block 'route'"),
+            "{error}"
+        );
+        assert!(error.contains("<bx>:7:5"), "{error}");
+        assert!(error.contains("driver of `feedback`"), "{error}");
+        assert!(
+            error.contains("`word.out` depends on `word.low`"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn deferred_slices_zero_fill_partial_and_oversized_literal_offsets() -> Result<(), String> {
+    let source = r#"#[allow(combinational_block)]
+block windows(clk, value: u8, offset: u3) -> u16 {
+    let word: u8;
+    let result = word[4+:u4] ++ word[offset+:u4] ++ word[6+:u4]
+        ++ word[uN[96]:0x1_0000_0000_0000_0000+:u4];
+    word = value;
+    result
+}
+
+#[test] block check_windows() {
+    let result = windows(u8:0xe5, u3:2);
+    tick!();
+    assert_eq(result, u16:0xe930);
+}"#;
+    let report = run_tests(
+        source,
+        Path::new("windows.bx"),
+        empty_package("windows"),
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+    )?;
+    assert_eq!(report.tests.len(), 1);
+    assert_eq!(report.tests[0].failure, None);
+    Ok(())
+}
+
+#[test]
 fn combinational_feedback_reports_driver_and_child_call_spans() {
     let source = r#"block pass_through<T>(clk, data: T) -> T { data }
 

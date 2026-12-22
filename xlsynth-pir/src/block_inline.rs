@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::block_cycles::eliminate_false_block_cycles;
+use crate::block_cycles::{eliminate_false_block_cycles, schedule_wiring};
 use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::ir::{
     self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register,
@@ -185,35 +185,15 @@ pub enum HierarchySchedule {
     WholeValues,
     /// Allow independent tuple fields to be scheduled separately.
     TupleFields,
+    /// Also expose independent bit ranges through static wiring. Expand
+    /// calls first so their internal wiring is visible to the scheduler.
+    BitRanges,
 }
 
 /// Flattens block instances with the specified scheduling semantics.
 pub fn inline_all_blocks_with_scheduling(
     pkg: &mut ir::Package,
     schedule: HierarchySchedule,
-) -> Result<(), String> {
-    let schedule: ScheduleBlock = match schedule {
-        HierarchySchedule::WholeValues => |block, _| block.compact_and_toposort(),
-        HierarchySchedule::TupleFields => |block, mut max_text_id| {
-            schedule_with_tuple_fields(block, Block::compact_and_toposort, || {
-                max_text_id = max_text_id
-                    .checked_add(1)
-                    .ok_or("block_inline: node IDs overflow usize")?;
-                Ok(max_text_id)
-            })
-        },
-    };
-    inline_and_schedule_blocks(pkg, schedule)
-}
-
-/// Restore operand order after one instance substitution. The second
-/// argument is the largest text ID already in use across the package.
-type ScheduleBlock = fn(&mut Block, usize) -> Result<(), String>;
-
-/// Share hierarchy substitution with passes that provide their own scheduler.
-pub(crate) fn inline_and_schedule_blocks(
-    pkg: &mut ir::Package,
-    schedule: ScheduleBlock,
 ) -> Result<(), String> {
     reject_reachable_opaque_extern_blocks(pkg, pkg.get_top_block().map(|top| top.name.as_str()))?;
     if let Some(top) = pkg.get_top_block() {
@@ -312,7 +292,7 @@ fn fixed_names(block: &Block) -> HashMap<String, usize> {
 fn inline_block_instantiations(
     pkg: &ir::Package,
     block: &mut Block,
-    schedule: ScheduleBlock,
+    schedule: HierarchySchedule,
 ) -> Result<bool, String> {
     let mut inlined_any = false;
     let mut names = fixed_names(block);
@@ -370,7 +350,7 @@ fn inline_single_instantiation(
     callee: &Block,
     package_max_id: usize,
     names: &mut HashMap<String, usize>,
-    schedule: ScheduleBlock,
+    schedule: HierarchySchedule,
 ) -> Result<(), String> {
     let input_map = collect_instantiation_inputs(caller, inst_name)?;
     let output_map = collect_callee_outputs(callee)?;
@@ -558,7 +538,19 @@ fn inline_single_instantiation(
     caller.instantiations.retain(|inst| inst.name != inst_name);
     caller.reset = reset;
 
-    schedule(caller, max_text_id).map_err(|e| format!("block_inline: compaction failed: {e}"))?;
+    match schedule {
+        HierarchySchedule::WholeValues => caller.compact_and_toposort(),
+        HierarchySchedule::BitRanges => schedule_wiring(caller, max_text_id),
+        HierarchySchedule::TupleFields => {
+            schedule_with_tuple_fields(caller, Block::compact_and_toposort, || {
+                max_text_id = max_text_id
+                    .checked_add(1)
+                    .ok_or("block_inline: node IDs overflow usize")?;
+                Ok(max_text_id)
+            })
+        }
+    }
+    .map_err(|e| format!("block_inline: compaction failed: {e}"))?;
     Ok(())
 }
 

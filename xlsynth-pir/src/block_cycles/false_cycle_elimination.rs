@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Expose only dependencies needed by whole-node block schedulers.
+//! Expose call and tuple dependencies while preserving the block hierarchy.
 
 use std::collections::{BTreeSet, HashMap};
 
+use super::CycleModel;
 use super::false_cycle_analysis::{BlockNodeSites, find_false_cycle_sites};
 use crate::block_field_projections::materialize_selected_tuple_fields;
 use crate::block_invoke_inline::copy_callee;
@@ -17,7 +18,20 @@ use crate::ir_verify::{
 /// an instance. Expose selected tuple fields first, then expand calls on
 /// remaining cycles one level at a time. Multiple sites can be necessary,
 /// and a batch may include more than the minimum needed to break a cycle.
-pub fn eliminate_false_block_cycles(mut package: Package) -> Result<Package, String> {
+pub fn eliminate_false_block_cycles(package: Package) -> Result<Package, String> {
+    expose_dependencies(package, CycleModel::WholeVectors)
+}
+
+/// Expose the same call and tuple dependencies as
+/// [`eliminate_false_block_cycles`], allowing independent bit ranges to remain
+/// connected through instances. Use [`super::legalize_block_wiring`] for a
+/// flat, whole-node schedule.
+pub fn expose_block_wiring(package: Package) -> Result<Package, String> {
+    expose_dependencies(package, CycleModel::BitRanges)
+}
+
+/// Preserve unrelated calls and recheck the hierarchy after each rewrite.
+fn expose_dependencies(mut package: Package, model: CycleModel) -> Result<Package, String> {
     verify_package_structure(&package).map_err(|error| error.to_string())?;
     let mut last_id = package_max_emitted_node_id(&package);
     let mut changed = BTreeSet::new();
@@ -27,7 +41,7 @@ pub fn eliminate_false_block_cycles(mut package: Package) -> Result<Package, Str
     // Original indices remain valid until the final sort. Recompute the
     // hierarchy after each batch: an exposed field can break feedback that
     // would otherwise cause further (possibly nested) inlining.
-    while let Some(sites) = find_false_cycle_sites(&package).map_err(|e| e.to_string())? {
+    while let Some(sites) = find_false_cycle_sites(&package, model).map_err(|e| e.to_string())? {
         if try_fields {
             let mut projected = false;
             for (index, reads) in sites.projections {
@@ -59,6 +73,11 @@ pub fn eliminate_false_block_cycles(mut package: Package) -> Result<Package, Str
             sites.partial_arguments
         };
         if calls.is_empty() {
+            // Every remaining cycle passed the wiring check. Keep those
+            // instance boundaries intact in structural IR.
+            if model == CycleModel::BitRanges {
+                break;
+            }
             return Err(
                 "cannot expose dependencies to break whole-node combinational cycle".into(),
             );

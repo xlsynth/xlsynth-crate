@@ -7,9 +7,10 @@
 //! wiring. Consumers that require whole vectors can use
 //! [`verify_block_combinational_cycles`].
 //!
-//! [`eliminate_false_block_cycles`] exposes tuple fields and calls.
-//! [`legalize_block_wiring`] produces a flat copy for consumers that also need
-//! independent ranges scheduled as separate nodes.
+//! [`expose_block_wiring`] exposes tuple fields and calls while preserving
+//! independent bit ranges in the hierarchy. Whole-node consumers can use
+//! [`eliminate_false_block_cycles`] when exposing fields and calls suffices,
+//! or [`legalize_block_wiring`] to schedule ranges in a flat copy.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -20,9 +21,10 @@ pub mod field_dependencies;
 mod legalize;
 mod wiring_dependencies;
 
-pub use false_cycle_elimination::eliminate_false_block_cycles;
+pub use false_cycle_elimination::{eliminate_false_block_cycles, expose_block_wiring};
 use field_dependencies::{FunctionDependencies, Projection};
 pub use legalize::legalize_block_wiring;
+pub(crate) use legalize::schedule_wiring;
 
 use crate::ir::{self, Block, BlockPort, InstantiationKind, NodePayload, NodeRef, Package};
 use crate::ir_builder::BuilderError;
@@ -50,12 +52,20 @@ pub type OutputDependencies = BTreeMap<String, BTreeSet<String>>;
 // Bound summaries retained between independent append operations.
 const MAX_RETAINED_DEPENDENCY_ENTRIES: usize = 131_072;
 
+/// Precision used when tuple and call dependencies still suggest a cycle.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CycleModel {
+    #[default]
+    WholeVectors,
+    BitRanges,
+}
+
 /// Caches ordinary output-to-input dependencies for each verified block.
 #[derive(Default)]
 pub(crate) struct BlockHierarchy {
     summaries: BTreeMap<String, OutputDependencies>,
     dependency_entries: usize,
-    refine_wiring: bool,
+    model: CycleModel,
 }
 
 /// Verifies package structure and returns the output dependencies of `top` and
@@ -123,7 +133,7 @@ impl BlockHierarchy {
     /// Keep cached summaries local to the chosen dependency model.
     pub(crate) fn wiring() -> Self {
         Self {
-            refine_wiring: true,
+            model: CycleModel::BitRanges,
             ..Self::default()
         }
     }
@@ -226,7 +236,7 @@ impl BlockHierarchy {
             // Keep port summaries conservative. A parent with apparent feedback
             // will trace the requested ranges through this definition as well.
             // Cycles of explicit operands alone cannot be serialized as PIR.
-            if !self.refine_wiring
+            if self.model == CycleModel::WholeVectors
                 || !matches!(&cycle, BuilderError::CombinationalCycle { steps, .. }
                 if steps.iter().any(|step| step.connection.is_some()))
             {

@@ -1026,6 +1026,68 @@ block delay(clk, x: u8) -> u8 {
 }
 
 #[test]
+fn bx2ir_preserves_independent_bit_ranges_after_exposing_tuple_feedback() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("chain.bx"),
+        r#"fn pair(a: u1, b: u4) -> (u1, u4) { (a, b) }
+#[allow(combinational_block)]
+block relay(clk, d: u4) -> u4 { d }
+
+pub block chain(clk, seed: u1) -> u4 {
+    let d: u4;
+    let q = relay(d);
+    d = q[0+:u3] ++ pair(seed, q).0;
+    q
+}
+
+#[test] block check_chain() {
+    let result = chain(u1:1);
+    tick!();
+    assert_eq(result, u4:15);
+}"#,
+    )?;
+
+    // The helper hides the source of bit 0. Each higher bit then takes
+    // the preceding bit through the same instance.
+    let ir = stdout(root, &["bx2ir", "chain.bx"])?;
+    let package = Parser::new(&ir).parse_and_verify_package()?;
+    let block = package.get_top_block().context("missing chain block")?;
+    assert_eq!(block.instantiations.len(), 1);
+    assert!(direct_function_references(block).is_empty());
+    fs::write(root.join("chain.ir"), ir)?;
+    stdout(root, &["block2sv", "chain.ir"])?;
+    for backend in ["cranelift", "pir", "vastly"] {
+        stdout(root, &["bx-test", "chain.bx", "--block-backend", backend])?;
+    }
+
+    // Exporting to upstream XLS needs an explicit conversion to a flat
+    // schedule.
+    let rejected = driver(root, &["bx2ir", "chain.bx", "--ir-format=xls-compatible"])?;
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    let error = String::from_utf8(rejected.stderr)?;
+    assert!(error.contains("block-legalize"), "{error}");
+
+    let flat = stdout(
+        root,
+        &["block-legalize", "chain.ir", "--ir-format=xls-compatible"],
+    )?;
+    xlsynth::IrPackage::parse_ir(&flat, None)?;
+    fs::write(root.join("flat.ir"), flat)?;
+    let ir = stdout(root, &["block2fn", "--block_ir", "flat.ir"])?;
+    let package = Parser::new(&ir).parse_and_verify_package()?;
+    let function = package.get_top_fn().context("missing chain function")?;
+    for (seed, expected) in [(0, 0), (1, 15)] {
+        let input = IrValue::make_ubits(1, seed)?;
+        let result = eval_fn_in_package_value(&package, function, &[input]);
+        assert_eq!(result, IrValue::make_ubits(4, expected)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn ir_block_eval_schedules_feedback_through_a_selected_helper_result() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();

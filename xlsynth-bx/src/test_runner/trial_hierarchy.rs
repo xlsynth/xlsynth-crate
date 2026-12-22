@@ -14,8 +14,8 @@ use xlsynth_pir::ir_utils::operands;
 
 use super::proof_bounds::executed_callee;
 
-/// Flatten with the original eager operand dependencies first. A ready/valid
-/// chain may need to expose independently computable helper return fields.
+/// Flatten with eager operand dependencies first. Only a pure hierarchy
+/// can retry with independent tuple fields and bit ranges.
 pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package, String> {
     let mut flat = extract_modeled_block_hierarchy(package, top)?;
     match inline_all_blocks_with_scheduling(&mut flat, HierarchySchedule::WholeValues) {
@@ -82,7 +82,7 @@ fn blocks_for_inlining(package: &Package) -> Result<(Vec<String>, HierarchySched
     if pending.is_empty() {
         return Ok((
             blocks.iter().map(|b| b.name.clone()).collect(),
-            HierarchySchedule::TupleFields,
+            HierarchySchedule::BitRanges,
         ));
     }
     // Connect dependencies on the verified block definitions. Propagating

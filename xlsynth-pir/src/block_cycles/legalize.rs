@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use super::bit_ranges::{BitRange, Piece, Routing, Wiring};
 use super::verify_block_wiring_cycles;
 use crate::block_field_projections::materialize_selected_tuple_fields;
-use crate::block_inline::{collect_block_hierarchy, inline_and_schedule_blocks};
+use crate::block_inline::{
+    HierarchySchedule, collect_block_hierarchy, inline_all_blocks_with_scheduling,
+};
 use crate::block_invoke_inline::inline_block_invokes_in_package;
 use crate::ir::{Block, NaryOp, Node, NodeGraph, NodePayload, NodeRef, Package, Type, Unop};
 use crate::ir_utils::{CYCLE_ERROR_PREFIX, get_sccs};
@@ -26,14 +28,14 @@ pub fn legalize_block_wiring(package: &Package, top: &str) -> Result<Package, St
     let mut hierarchy = inline_block_invokes_in_package(hierarchy)?;
     verify_block_wiring_cycles(hierarchy.get_top_block().unwrap(), &hierarchy)
         .map_err(|error| error.to_string())?;
-    inline_and_schedule_blocks(&mut hierarchy, schedule_wiring)?;
+    inline_all_blocks_with_scheduling(&mut hierarchy, HierarchySchedule::BitRanges)?;
     verify_package(&hierarchy).map_err(|error| error.to_string())?;
     Ok(hierarchy)
 }
 
 /// Only a failed whole-node sort requires projections. Expose fields first
 /// so bit slices can follow the selected producers through tuple boundaries.
-fn schedule_wiring(block: &mut Block, mut last_id: usize) -> Result<(), String> {
+pub(crate) fn schedule_wiring(block: &mut Block, mut last_id: usize) -> Result<(), String> {
     match block.compact_and_toposort() {
         Err(error) if error.starts_with(CYCLE_ERROR_PREFIX) => {}
         result => return result,

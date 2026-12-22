@@ -2488,6 +2488,16 @@ a pure helper, BX traces each selected field back to the inputs it uses. For
 a ready/valid stage, this lets registered data flow forward while ready flows
 back through the same two instances.
 
+BX also follows slices with literal or `const` offsets across instance ports.
+For example, if a child returns `high ++ low` with two four-bit inputs,
+the upper nibble `word[4+:u4]` can drive `low` because it depends only on
+`high`. Driving `low` from `word[0+:u4]` creates a cycle. A runtime slice
+offset can select either lane, so BX conservatively checks the whole word.
+
+For simulation, `bx-test` can schedule independent fields and bit ranges in
+a flattened copy. The PIR and Cranelift backends keep whole-value dependencies
+when hardware events require eager evaluation.
+
 Inside a block, `unroll_map!` and `unroll_for!` can declare and drive
 wires in the same places where they can instantiate children. Each iteration
 gets its own wire. Using `delay` above, the following block keeps a separate
