@@ -21,9 +21,11 @@
 //! are reported, but either can appear first.
 
 mod block_inlining;
+mod native;
 mod prepared;
 mod registers;
 mod rows;
+pub use native::{NativeTuple, PortBits};
 pub use prepared::{BlockContinuation, BlockInputBinding, BlockOutputPort};
 
 use std::collections::{HashMap, HashSet};

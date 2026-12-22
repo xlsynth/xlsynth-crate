@@ -784,26 +784,33 @@ std::fs::write(out.join("header.rs"), emit_rust_struct(header)?)?;
 # }
 ```
 
-Include the generated file in the simulator. The generated code uses
-`xlsynth-pir`, not the BX frontend or a particular execution backend.
+Include the file in a simulator that depends on `xlsynth-pir-compiler` and
+`xlsynth-pir-compiler-runtime`. The generated `#[repr(C)]` struct uses the
+same checked bit types as the typed AOT bindings.
 
 ```text
+use xlsynth_pir_compiler::block::NativeTuple;
 include!(concat!(env!("OUT_DIR"), "/header.rs"));
 
-let header = Header::from_ir_value(&sim.output(0)?)?;
-assert_eq!(header.tag, 2);
-assert!(header.urgent);
+// A tuple port uses native field alignment. A bus packs two 8-bit
+// headers into 16 bits, with lane zero at the low end.
+sim.set_input_tuple(0, &header)?;
+header.write_lane(sim.input_bits_mut(1)?, 0)?;
+sim.tick_native()?;
+
+let reply = sim.output_tuple::<Header>(0)?;
+if reply.urgent.to_bool() {
+    let next = Header::read_lane(sim.output_bits(1)?, 1)?;
+}
 ```
 
-Use `header.to_ir_value()?` for a tuple input. For a packed port, use
-`Header::pack_lanes(&headers)?` and `Header::unpack_lane(&bus, lane)?`.
-Lane zero occupies the low bits, and within each lane the first field is
-most significant. The caller chooses the record type; the bus width alone
-does not identify it.
+Tuple access checks the field widths and offsets against the compiled
+port. Reading a packed lane copies only that record. Writing it preserves
+neighboring lanes, even across a shared byte. The caller chooses the record
+type because a bus width alone does not identify it.
 
-Bindings support nonempty, concrete records of booleans and bit vectors.
-Signed and unsigned fields through 64 bits use `i64` and `u64`; wider
-fields use `IrBits`. Encoding checks widths rather than truncating.
+Bindings support nonempty, concrete structs of booleans and nonzero-width
+bit vectors. Packed access requires a little-endian host.
 
 ### Struct updates
 

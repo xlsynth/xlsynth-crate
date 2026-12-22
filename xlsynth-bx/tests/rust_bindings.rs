@@ -10,7 +10,8 @@ use xlsynth_bx::{
 };
 use xlsynth_pir::block_eval::RegisterInit;
 use xlsynth_pir::{IrBits, IrValue};
-use xlsynth_pir_compiler::block::CompiledBlock;
+use xlsynth_pir_compiler::block::{CompiledBlock, NativeTuple};
+use xlsynth_pir_compiler_runtime::{Bool, SignedBitsInU8, UnsignedBitsInU8, UnsignedWideBits};
 
 include!("fixtures/reply.golden.rs");
 
@@ -33,62 +34,78 @@ fn tuple_ports_and_packed_lanes_agree_with_bx() -> Result<(), Box<dyn Error>> {
         include_str!("fixtures/reply.golden.rs")
     );
 
-    let replies = [
-        Reply {
-            valid: true,
-            tag: 5,
-            delta: -7,
-            payload: IrBits::all_ones(67),
-        },
-        Reply {
-            valid: false,
-            tag: 2,
-            delta: 12,
-            payload: IrBits::make_ubits(67, 3)?,
-        },
-    ];
-    let bus = Reply::pack_lanes(&replies)?;
+    let lo = Reply {
+        valid: Bool::new(true),
+        tag: UnsignedBitsInU8::new(5),
+        delta: SignedBitsInU8::new(-7),
+        payload: UnsignedWideBits::from_limbs([u64::MAX, 7])?,
+    };
+    let hi = Reply {
+        tag: UnsignedBitsInU8::new(2),
+        delta: SignedBitsInU8::new(12),
+        payload: UnsignedWideBits::from_limbs([3, 0])?,
+        ..Default::default()
+    };
     let package = lower_module(&checked, empty_package("packets"), ResetBehavior::default())?;
     let block = CompiledBlock::compile(&package, "exchange")?;
     let mut sim = block.new_continuation(RegisterInit::AllZeros)?;
-    sim.tick(&[
-        IrValue::from_bits(&bus),
-        replies[0].to_ir_value()?,
-        replies[1].to_ir_value()?,
-    ])?;
-    let packed = sim.output(2)?.to_bits()?;
-    assert_eq!(packed, bus);
-    for (lane, reply) in replies.iter().enumerate() {
-        assert_eq!(&Reply::from_ir_value(&sim.output(lane)?)?, reply);
-        assert_eq!(&Reply::unpack_lane(&packed, lane)?, reply);
-    }
+    assert!(sim.output_tuple::<Reply>(0).is_err());
+
+    // The two 76-bit lanes share a byte. Drive them in reverse order.
+    let bus = sim.input_bits_mut(0)?;
+    hi.write_lane(bus, 1)?;
+    lo.write_lane(bus, 0)?;
+    assert!(hi.write_lane(bus, 2).is_err());
+    assert!(Reply::read_lane(&bus[1..], 0).is_err());
+    sim.set_input_tuple(1, &lo)?;
+    sim.set_input_tuple(2, &hi)?;
+    sim.tick_native()?;
+
+    assert_eq!(sim.output_tuple::<Reply>(0)?, &lo);
+    assert_eq!(sim.output_tuple::<Reply>(1)?, &hi);
+    let packed = sim.output_bits(2)?;
+    assert_eq!(packed, sim.input_bits(0)?);
+    assert_eq!(Reply::read_lane(packed, 0)?, lo);
+    assert_eq!(Reply::read_lane(packed, 1)?, hi);
+    // The existing IrValue path must see the same fields, including the
+    // sign bit and all 67 bits of payload.
+    assert_eq!(
+        sim.output(0)?,
+        IrValue::make_tuple(&[
+            IrValue::bool(true),
+            IrValue::make_ubits(3, 5)?,
+            IrValue::make_sbits(5, -7)?,
+            IrValue::from_bits(&IrBits::all_ones(67)),
+        ])
+    );
+
+    // A changed tuple must invalidate an idle sample even when all
+    // packed inputs are held, and vice versa.
+    sim.tick_native()?;
+    sim.set_input_tuple(1, &hi)?;
+    sim.tick_native()?;
+    assert_eq!(Reply::read_lane(sim.output_bits(2)?, 0)?, hi);
+    hi.write_lane(sim.input_bits_mut(0)?, 0)?;
+    sim.tick_native()?;
+    assert_eq!(sim.output_tuple::<Reply>(0)?, &hi);
     Ok(())
 }
 
 #[test]
-fn reject_truncation_and_wrong_shapes() -> Result<(), Box<dyn Error>> {
-    let mut reply = Reply {
-        valid: true,
-        tag: 8,
-        delta: 0,
-        payload: IrBits::zero(67),
-    };
-    assert!(reply.to_ir_value().is_err());
-    reply.tag = 0;
-    reply.delta = -17;
-    assert!(reply.to_ir_value().is_err());
-    reply.delta = 0;
-    reply.payload = IrBits::zero(66);
-    assert!(reply.to_ir_value().is_err());
-    let wrong_width = IrValue::make_tuple(&[
-        IrValue::bool(true),
-        IrValue::make_ubits(4, 0)?,
-        IrValue::make_sbits(5, 0)?,
-        IrValue::from_bits(&reply.payload),
-    ]);
-    assert!(Reply::from_ir_value(&wrong_width).is_err());
-    assert!(Reply::unpack_lane(&IrBits::zero(Reply::BIT_COUNT + 1), 0).is_err());
-    assert!(Reply::unpack_lane(&IrBits::zero(Reply::BIT_COUNT), 1).is_err());
+fn reject_mismatched_tuple_layouts() -> Result<(), Box<dyn Error>> {
+    // Same native size, offsets and bit count as Reply, different field widths.
+    let source = SOURCE.replace("tag: u3, delta: s5", "tag: u4, delta: s4");
+    let checked = check_module(&parse_module(&source)?)?;
+    let package = lower_module(&checked, empty_package("packets"), ResetBehavior::default())?;
+    let block = CompiledBlock::compile(&package, "exchange")?;
+    let mut sim = block.new_continuation(RegisterInit::AllZeros)?;
+    assert!(sim.set_input_tuple(1, &Reply::default()).is_err());
+    assert!(sim.input_bits_mut(1).is_err());
+    assert!(sim.input_bits(3).is_err());
+    sim.tick_native()?;
+    assert!(sim.output_tuple::<Reply>(0).is_err());
+    assert!(sim.output_bits(0).is_err());
+    assert!(sim.output_bits(3).is_err());
     Ok(())
 }
 

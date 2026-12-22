@@ -36,3 +36,6 @@ harness = false
 [[bench]]
 name = "function_annotations"
 harness = false
+
+[dev-dependencies]
+xlsynth-pir-compiler-runtime = { path = "../xlsynth-pir-compiler-runtime", version = "0.96.0" }

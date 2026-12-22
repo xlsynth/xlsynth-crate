@@ -1396,7 +1396,8 @@ fn scalar_alias_name(signedness: PirAotSignedness, bit_count: usize) -> String {
     }
 }
 
-fn scalar_runtime_type(signedness: PirAotSignedness, bit_count: usize) -> String {
+/// Rust carrier shared by the AOT and BX bindings for a native bits field.
+pub fn scalar_runtime_type(signedness: PirAotSignedness, bit_count: usize) -> String {
     let (unsigned_prefix, signed_prefix) = match bit_count {
         0 => {
             return match signedness {

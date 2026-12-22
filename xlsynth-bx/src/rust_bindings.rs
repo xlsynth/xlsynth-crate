@@ -6,160 +6,67 @@
 //! width. Generate from the checked declaration, before that distinction and
 //! the field names disappear. The caller chooses which record a bus carries.
 
+use xlsynth_pir_compiler::aot::{PirAotSignedness, scalar_runtime_type};
+
 use crate::ast::{StructDef, Type};
 use crate::library_item;
 use crate::parser::is_identifier_word;
 
-/// Render one checked BX struct as Rust source for use with `include!`.
+/// Emit a Rust record for one concrete BX struct of bits and booleans.
 ///
-/// The generated code depends only on `xlsynth-pir`. It converts between
-/// named Rust fields and either a tuple-valued port or a packed bus of
-/// records, with lane zero at the least significant end. A record's first
-/// field is its most significant field, as in BX `to_bits`.
+/// The fields use the same checked scalar and wide carriers as typed AOT
+/// functions. Tuple ports use the native C layout. Packed lanes use BX
+/// `to_bits` order with no padding and lane zero at the low end.
 ///
-/// Fields must be booleans or concrete bit vectors. Integers through 64 bits
-/// use `u64` or `i64` with checked conversions; wider fields use `IrBits`.
-/// Imported records use their source names. Emit them in distinct Rust
-/// modules if their names collide.
+/// Include the generated file in a crate with `xlsynth-pir-compiler` and
+/// `xlsynth-pir-compiler-runtime`. Put imports with the same source name
+/// in distinct Rust modules.
 pub fn emit_rust_struct(def: &StructDef) -> Result<String, String> {
     let name = library_item(&def.name).map_or(def.name.as_str(), |(_, item)| item);
-    if def.is_parametric() {
-        return Err(format!("expected a concrete BX struct, got '{name}'"));
+    if def.is_parametric() || def.fields.is_empty() {
+        return Err(format!(
+            "expected a nonempty concrete BX struct, got '{name}'"
+        ));
     }
     let ident = rust_ident(name)?;
     let mut members = String::new();
-    let mut encode = String::new();
-    let mut decode = String::new();
-    let mut widths = Vec::new();
-    for (index, field) in def.fields.iter().enumerate() {
+    let mut fields = String::new();
+    for field in &def.fields {
         let id = rust_ident(&field.name)?;
-        let (width, ty, write, read) = match field.ty {
-            Type::Bool => (
-                1,
-                "bool",
-                format!("IrValue::bool(self.{id})"),
-                format!("fields[{index}].to_bool()?"),
-            ),
-            Type::Bits { width, signed } if width <= 64 => {
-                let (ty, constructor) = if signed {
-                    ("i64", "make_sbits")
-                } else {
-                    ("u64", "make_ubits")
-                };
-                (
-                    width,
-                    ty,
-                    format!("IrValue::{constructor}({width}, self.{id})?"),
-                    format!("fields[{index}].to_{ty}()?"),
-                )
-            }
-            Type::Bits { width, .. } => (
-                width,
-                "::xlsynth_pir::IrBits",
-                format!("IrValue::from_bits(&self.{id})"),
-                format!("fields[{index}].to_bits()?"),
-            ),
+        let (width, signed) = match field.ty {
+            Type::Bool => (1, false),
+            Type::Bits { width, signed } if width > 0 => (width, signed),
             _ => {
                 return Err(format!(
-                    "unsupported field '{name}.{id}': expected bool or bits, got {}",
+                    "unsupported field '{name}.{id}': expected bool or nonzero bits, got {}",
                     field.ty
                 ));
             }
         };
-        widths.push(width);
-        members.push_str(&format!("    pub {id}: {ty},\n"));
-        encode.push_str(&format!("            ::xlsynth_pir::{write},\n"));
-        decode.push_str(&format!("            {id}: {read},\n"));
-    }
-    let width = widths
-        .iter()
-        .try_fold(0usize, |sum, &w| sum.checked_add(w))
-        .ok_or_else(|| format!("packed width of '{name}' overflows usize"))?;
-    if width == 0 {
-        return Err(format!("'{name}' has no bits to distinguish packed lanes"));
+        let signedness = if signed {
+            PirAotSignedness::Signed
+        } else {
+            PirAotSignedness::Unsigned
+        };
+        let ty = scalar_runtime_type(signedness, width);
+        members.push_str(&format!("    pub {id}: ::{ty},\n"));
+        fields.push_str(&format!(
+            "        (::core::mem::offset_of!(Self, {id}), {width}),\n"
+        ));
     }
     Ok(format!(
-        r#"#[derive(Debug, Clone, PartialEq, Eq)]
+        r#"#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct {ident} {{
 {members}}}
 
-impl {ident} {{
-    pub const BIT_COUNT: usize = {width};
-    const WIDTHS: [usize; {count}] = {widths:?};
-
-    fn check_fields(
-        fields: &[::xlsynth_pir::IrValue],
-    ) -> ::core::result::Result<(), ::xlsynth_pir::ValueError> {{
-        if fields.len() != Self::WIDTHS.len() {{
-            return Err(::xlsynth_pir::ValueError("wrong field count for {name}".into()));
-        }}
-        for (i, (field, width)) in fields.iter().zip(Self::WIDTHS).enumerate() {{
-            if field.bit_count()? != width {{
-                return Err(::xlsynth_pir::ValueError(format!(
-                    "{name} field {{i}}: expected {{width}} bits"
-                )));
-            }}
-        }}
-        Ok(())
-    }}
-
-    /// Encode the tuple expected by a struct-valued input port.
-    pub fn to_ir_value(
-        &self,
-    ) -> ::core::result::Result<::xlsynth_pir::IrValue, ::xlsynth_pir::ValueError> {{
-        let fields = [
-{encode}        ];
-        Self::check_fields(&fields)?;
-        Ok(::xlsynth_pir::IrValue::Tuple(fields.into()))
-    }}
-
-    /// Decode a tuple-valued output, checking every field width.
-    pub fn from_ir_value(
-        value: &::xlsynth_pir::IrValue,
-    ) -> ::core::result::Result<Self, ::xlsynth_pir::ValueError> {{
-        let ::xlsynth_pir::IrValue::Tuple(fields) = value else {{
-            return Err(::xlsynth_pir::ValueError("expected a tuple for {name}".into()));
-        }};
-        Self::check_fields(fields)?;
-        Ok(Self {{
-{decode}        }})
-    }}
-
-    /// Pack lane zero at the least significant end of the bus.
-    pub fn pack_lanes(
-        lanes: &[Self],
-    ) -> ::core::result::Result<::xlsynth_pir::IrBits, ::xlsynth_pir::ValueError> {{
-        let mut bits = ::std::vec::Vec::new();
-        for lane in lanes {{
-            let value = lane.to_ir_value()?;
-            ::xlsynth_pir::ir_value_utils::flatten_ir_value_to_lsb0_bits_for_type(
-                &value, &value.type_(), &mut bits,
-            ).map_err(::xlsynth_pir::ValueError)?;
-        }}
-        Ok(::xlsynth_pir::IrBits::from_lsb_is_0(&bits))
-    }}
-
-    /// Read one lane without decoding the other records on the bus.
-    pub fn unpack_lane(
-        bus: &::xlsynth_pir::IrBits,
-        lane: usize,
-    ) -> ::core::result::Result<Self, ::xlsynth_pir::ValueError> {{
-        let width = bus.get_bit_count();
-        if !width.is_multiple_of(Self::BIT_COUNT) || lane >= width / Self::BIT_COUNT {{
-            return Err(::xlsynth_pir::ValueError(format!(
-                "invalid {name} lane {{lane}} on a {{width}}-bit bus"
-            )));
-        }}
-        let mut end = (lane + 1) * Self::BIT_COUNT;
-        let fields = Self::WIDTHS.map(|width| {{
-            end -= width;
-            ::xlsynth_pir::IrValue::Bits(bus.width_slice(end as i64, width as i64))
-        }});
-        Self::from_ir_value(&::xlsynth_pir::IrValue::Tuple(fields.into()))
-    }}
+// SAFETY: each field is the native AOT carrier for its declared width.
+// The compiler supplies byte offsets, including any C padding.
+unsafe impl ::xlsynth_pir_compiler::block::NativeTuple for {ident} {{
+    const FIELDS: &'static [(usize, usize)] = &[
+{fields}    ];
 }}
-"#,
-        count = widths.len()
+"#
     ))
 }
 
