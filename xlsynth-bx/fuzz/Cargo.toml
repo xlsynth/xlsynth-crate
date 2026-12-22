@@ -182,6 +182,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_bx_dslx_imported_struct_methods"
+path = "fuzz_targets/fuzz_bx_dslx_imported_struct_methods.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_bx_dslx_imported_struct_parametrics"
 path = "fuzz_targets/fuzz_bx_dslx_imported_struct_parametrics.rs"
 test = false

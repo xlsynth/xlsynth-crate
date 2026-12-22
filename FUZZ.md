@@ -569,6 +569,12 @@ value equality.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_module_graph --sanitizer none`.
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_imported_struct_methods.rs
+
+Two BX modules define `Packet` with identical fields and methods that return complementary values. Direct calls and calls through an imported generic function or block must match a DSLX expression in both import orders. The target varies which type the caller sees first, root and library ownership, aliases across modules, declaration order rules, and signed and unsigned widths from 1 to 96 bits. The private helper `mix` must work inside `Packet.step`. Calling it from the generic client must produce a privacy error naming the defining module.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_imported_struct_methods -- -max_len=11 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_imported_struct_parametrics.rs
 
 Generates imported DSLX structs with two value parameters. For two `u32` parameters, one can be phantom or both can contribute to the same field width. For a `bool` and a `u32`, the Boolean can select field signedness with `xN[S][N]` or distinguish records with identical field types. The generator varies parameter order, Boolean and integer literal spellings, omitted trailing defaults, public aliases, and qualified or directly imported struct names. An imported function infers the returned record’s Boolean and width from a scalar argument. BX and pinned DSLX widen the inferred record’s field with its high bit set at widths from 1 through 129, making lost signedness observable. Both frontends also compare inferred parameter values, check the stamp inherited from a struct update in the two-`u32` cases, and reject passing or assigning an incompatible specialization.
