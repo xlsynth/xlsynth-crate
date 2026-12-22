@@ -1450,7 +1450,7 @@ Primarily tests:
 
 ### xlsynth-vastly/fuzz/fuzz_targets/vast_assignments.rs
 
-Checks that Verilog and SystemVerilog assignments emitted by VAST produce the expected bits in Vastly and Icarus. An independent arbitrary-precision model catches sign extension, sizing and cast errors even if both simulators agree. The target varies operand types, selects, casts, arithmetic and destination widths from 1 to 257 bits. See [fixed-seed coverage and Icarus workarounds](xlsynth-vastly/fuzz/FUZZ.md#vast_assignments).
+Checks that Verilog and SystemVerilog assignments emitted by VAST produce the expected bits in Vastly and Icarus. An independent arbitrary-precision model catches sign extension, sizing and cast errors even if both simulators agree. The target varies operand types, selects, casts, arithmetic and destination widths from 1 to 257 bits. Icarus alone checks `**`, including signed negative exponents. See [fixed-seed coverage and the wide division workaround](xlsynth-vastly/fuzz/FUZZ.md#vast_assignments).
 
 ### xlsynth-vastly/fuzz/fuzz_targets/xls_ir_codegen_semantics.rs
 

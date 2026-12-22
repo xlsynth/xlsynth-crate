@@ -37,6 +37,32 @@ fn wide_arithmetic() {
     }
 }
 
+/// Exercise the unsigned all-ones and wide-base Icarus regressions on
+/// wires. The wide arithmetic matrix excludes the special bases 0 and ±1.
+#[test]
+fn negative_powers() {
+    for (bits, signed) in [
+        ("1111".to_owned(), false), // unsigned 15, not signed -1
+        ("0".repeat(33), false),
+        (format!("{:033b}", 1), false),
+        ("1".repeat(65), true), // signed -1
+    ] {
+        // Two-bit signed exponents -1 and -2 exercise both parities.
+        for exponent in ["11", "10"] {
+            let mut dut = Dut::new(VastFileType::SystemVerilog);
+            let base = input(&mut dut, "base", bits.clone(), signed);
+            let exp = input(&mut dut, "exponent", exponent.to_owned(), true);
+            dut.check(
+                base,
+                Operation::Binary(Op::Power, exp),
+                Cast::None,
+                bits.len(),
+                signed,
+            );
+        }
+    }
+}
+
 /// Keep the operand away from 0 and ±1 without fixing its parity. Large
 /// exponents would truncate every even base's power to zero.
 fn wide_input(
@@ -53,7 +79,15 @@ fn wide_input(
     for _ in 0..width - 3 {
         bits.push(if rng.gen_bool(0.5) { '1' } else { '0' });
     }
-    let ty = dut.file.make_bit_vector_type(width as i64, signed).unwrap();
+    input(dut, name, bits, signed)
+}
+
+/// Drive a port at runtime so Icarus cannot constant-fold the expression.
+fn input(dut: &mut Dut, name: &str, bits: String, signed: bool) -> Value {
+    let ty = dut
+        .file
+        .make_bit_vector_type(bits.len() as i64, signed)
+        .unwrap();
     let expr = dut.file.add_input(dut.module, name, &ty).unwrap().to_expr();
     dut.inputs.extend(bindings(&[(name, &bits)]));
     Value { expr, bits, signed }

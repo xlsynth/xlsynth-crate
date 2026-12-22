@@ -80,24 +80,15 @@ impl Dut {
             Cast::Signing(_) | Cast::Concat => 0, // self-determined operand
         };
 
-        // Vastly does not implement **. The pinned Icarus build also has
-        // runtime bugs in division and power. Keep constant folding covered.
+        // Vastly does not implement **. Icarus checks every power, including
+        // signed negative exponents. Only runtime division needs a workaround.
         let check_vastly = !matches!(op, Operation::Binary(Op::Power, _));
-        let mut check_icarus = true;
+        let check_icarus = !matches!(&op, Operation::Binary(Op::Div, rhs)
+            if !self.inputs.is_empty() && lhs.hits_icarus_div_bug(rhs, context_width));
         match op {
             Operation::Identity => (),
             Operation::Shift(amount) => lhs.shift(f, amount, context_width),
-            Operation::Binary(op, mut rhs) => {
-                if !self.inputs.is_empty() {
-                    if op == Op::Power && lhs.hits_icarus_power_bug(&rhs, context_width) {
-                        rhs.cast(f, Cast::Signing(false));
-                    }
-                    if op == Op::Div && lhs.hits_icarus_div_bug(&rhs, context_width) {
-                        check_icarus = false;
-                    }
-                }
-                lhs.arithmetic(f, op, rhs, context_width);
-            }
+            Operation::Binary(op, rhs) => lhs.arithmetic(f, op, rhs, context_width),
         }
         lhs.cast(f, outer);
         let assign = f.make_continuous_assignment(&y.to_expr(), &lhs.expr);
@@ -190,27 +181,6 @@ impl Value {
             && !(self.signed && rhs.signed)
             && integer(&rhs.bits, false) == Some(BigInt::from(1u8))
             && integer(&self.bits, false).is_some_and(|a| a > (BigInt::from(1u8) << (w - 1)))
-    }
-
-    /// The pinned VVP reads the base as a signed 32-bit integer. Retest
-    /// these cases when updating to a build with both upstream fixes.
-    /// https://github.com/steveicarus/iverilog/issues/1942
-    /// https://github.com/steveicarus/iverilog/issues/1984
-    fn hits_icarus_power_bug(&self, rhs: &Value, context_width: usize) -> bool {
-        if !integer(&rhs.bits, rhs.signed).is_some_and(|b| b.sign() == Sign::Minus) {
-            return false;
-        }
-        let Some(a) = integer(&self.bits, self.signed) else {
-            return false;
-        };
-        let w = self.bits.len().max(context_width);
-        if w > 32 {
-            // Conversion fails and returns a zero power even for 0, 1, -1.
-            (BigInt::from(-1)..=BigInt::from(1)).contains(&a)
-        } else {
-            // Unsigned all-ones is misread as -1. At width one both give 1.
-            w > 1 && !self.signed && a == (BigInt::from(1) << w) - 1
-        }
     }
 
     /// Arithmetic uses a common width and is signed only if both operands

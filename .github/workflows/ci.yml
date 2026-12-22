@@ -599,7 +599,7 @@ jobs:
       - name: Install Icarus Verilog (prebuilt for rocky8)
         run: |
           mkdir -p artifacts
-          BASE_URL="https://github.com/xlsynth/boolector-build/releases/download/iverilog-binaries-ea26587b5ef485f2ca82a3e4364e58ec3307240f"
+          BASE_URL="https://github.com/xlsynth/boolector-build/releases/download/iverilog-binaries-eb2f75a2a2dc3ef110a323b0e32b08f162b05eae"
           python3 scripts/download_and_verify.py elf artifacts/iverilog-rocky8 "${BASE_URL}/iverilog-rocky8" --sha256-url "${BASE_URL}/iverilog-rocky8.sha256"
           python3 scripts/download_and_verify.py elf artifacts/vvp-rocky8 "${BASE_URL}/vvp-rocky8" --sha256-url "${BASE_URL}/vvp-rocky8.sha256"
           python3 scripts/download_and_verify.py tar-gz artifacts/ivl-rocky8.tar.gz "${BASE_URL}/ivl-rocky8.tar.gz" --sha256-url "${BASE_URL}/ivl-rocky8.tar.gz.sha256"
