@@ -8,7 +8,7 @@ use xlsynth_pir::block_replace::{Implementation, Replacement, replace_instances}
 
 use crate::common::{parse_ir_format, select_block_top, write_stdout};
 use crate::ir_block_spec;
-use crate::ir_block_spec::xlsynth::replace::{ReplaceConfig, replacement};
+use crate::ir_block_spec::proto::{ReplaceConfig, replacement};
 
 /// Define the in-place block replacement command.
 pub fn command() -> Command {
@@ -20,7 +20,7 @@ pub fn command() -> Command {
                 .required(true)
                 .value_name("FILE")
                 .value_parser(value_parser!(PathBuf))
-                .help("xlsynth.replace.ReplaceConfig in textproto or binary protobuf (.pb or .proto) format"),
+                .help("xlsynth.block_transforms.ReplaceConfig in textproto or binary protobuf (.pb or .proto) format"),
         )
         .after_help(
             r#"Paths match contiguous named instances anywhere under the selected top.

@@ -10,11 +10,10 @@ use xlsynth_pir::ir::IrFormat;
 use xlsynth_pir::ir_parser::Parser;
 
 pub mod proto {
-    include!(concat!(env!("OUT_DIR"), "/block_specs.rs"));
+    include!(concat!(env!("OUT_DIR"), "/xlsynth.block_transforms.rs"));
 }
 
-use proto::xlsynth::instance::ScopedInstancePath;
-use proto::xlsynth::replace::{ReplaceConfig, Replacement, replacement::Implementation};
+use proto::{ReplaceConfig, Replacement, ScopedInstancePath, replacement::Implementation};
 
 const DRIVER: &str = env!("CARGO_BIN_EXE_xlsynth-driver");
 const STREAM: &str = r#"

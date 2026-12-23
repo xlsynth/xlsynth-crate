@@ -732,10 +732,10 @@ fn binary_and_text_hoists_produce_identical_outputs() -> anyhow::Result<()> {
     let root = dir.path();
     hoist_rgb(root, RGB_PIPELINE, RED_BIAS_HOIST)?;
     let pool = DescriptorPool::decode(
-        include_bytes!(concat!(env!("OUT_DIR"), "/block_specs.bin")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/block_transforms.bin")).as_slice(),
     )?;
     let descriptor = pool
-        .get_message_by_name("xlsynth.hoist.HoistConfig")
+        .get_message_by_name("xlsynth.block_transforms.HoistConfig")
         .unwrap();
     let config = DynamicMessage::parse_text_format(descriptor, RED_BIAS_HOIST)?;
     fs::write(root.join("hoists.pb"), config.encode_to_vec())?;
