@@ -47,6 +47,9 @@ pub fn emit_rust_bindings(module: &CheckedModule, block_name: &str) -> Result<St
     Ok(bindings.source)
 }
 
+/// Builds one block's Rust bindings by recursively visiting its port types.
+/// `emitted` maps each Rust name to its BX type so the generator emits shared
+/// records once and rejects name collisions.
 struct Bindings<'a> {
     definitions: BTreeMap<&'a str, &'a StructDef>,
     emitted: BTreeMap<String, String>,
