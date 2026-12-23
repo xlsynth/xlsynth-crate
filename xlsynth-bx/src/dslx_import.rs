@@ -1826,17 +1826,26 @@ pub struct Generic<N: u32, T: type = u8> { x: T }
             let declaration = UsePath {
                 location: Default::default(),
                 components: vec![name.to_owned()],
+                alias: None,
             };
             assert!(ImportResolver::new(&[declaration], &ImportOptions::default()).is_err());
         }
+        let mut module = crate::parse_module("use std as lib;").unwrap();
+        module.uses[0].alias = Some("bad::alias".into());
+        assert_eq!(
+            crate::check_module(&module).unwrap_err(),
+            "invalid use alias 'bad::alias'"
+        );
         let empty = UsePath {
             location: Default::default(),
             components: Vec::new(),
+            alias: None,
         };
         assert!(ImportResolver::new(&[empty], &ImportOptions::default()).is_err());
         let deep = UsePath {
             location: Default::default(),
             components: vec!["x".into(); MAX_SYNTAX_DEPTH + 1],
+            alias: None,
         };
         let Err(error) = ImportResolver::new(&[deep], &ImportOptions::default()) else {
             panic!("expected an excessive use path to fail");

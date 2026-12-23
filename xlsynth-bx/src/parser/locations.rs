@@ -185,8 +185,8 @@ impl<'s> Parser<'s> {
         self.locations.as_ref().map(|b| b.token(self.tokens[pos]))
     }
 
-    /// Do not interpret names in the skipped tail of a DSLX production as
-    /// if they had been parsed as plain identifiers.
+    /// Do not interpret names in skipped or incomplete syntax as plain
+    /// identifiers.
     pub(super) fn record_unparsed_since(&mut self, start: usize) {
         if let Some(b) = &mut self.locations
             && start < self.pos
@@ -492,8 +492,9 @@ impl<'s> Parser<'s> {
     }
 
     /// A grouped use has one AST path per leaf but shares written prefixes.
-    pub(super) fn record_use_path(&mut self, keyword: usize, leaf: usize, path: &[usize]) {
+    pub(super) fn record_use_path(&mut self, keyword: usize, binding: usize, path: &[usize]) {
         if let Some(b) = &mut self.locations {
+            let leaf = *path.last().expect("nonempty use path");
             // A comment on a single leaf takes precedence over the group's.
             if let Some(comment) = b.comments.get(&keyword).cloned() {
                 b.comments.entry(leaf).or_insert(comment);
@@ -501,7 +502,10 @@ impl<'s> Parser<'s> {
             for &id in path {
                 b.map.names.insert(id, NameSpans::Use { leaf: id == leaf });
             }
-            b.map.uses.insert(leaf, path.to_vec());
+            if binding != leaf {
+                b.map.names.insert(binding, NameSpans::Use { leaf: true });
+            }
+            b.map.uses.insert(binding, path.to_vec());
         }
     }
 

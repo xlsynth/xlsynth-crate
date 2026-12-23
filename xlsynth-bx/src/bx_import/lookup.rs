@@ -46,6 +46,11 @@ pub(crate) fn validate_use_path(path: &UsePath) -> Result<(), String> {
     if !path.components.iter().all(|name| is_use_identifier(name)) {
         return Err(format!("invalid DSLX use path {:?}", path.components));
     }
+    if let Some(alias) = &path.alias
+        && !is_use_identifier(alias)
+    {
+        return Err(format!("invalid use alias '{alias}'"));
+    }
     Ok(())
 }
 
@@ -86,6 +91,13 @@ impl<'a> UseLookup<'a> {
                     path: path.clone(),
                     member: member.cloned(),
                 })));
+            }
+            // An aliased import cannot fall back to a member of the parent.
+            if let Some(alias) = &path.alias {
+                return Err(format!(
+                    "could not resolve module '{}' for alias '{alias}': only modules can be aliased",
+                    path.components.join("::")
+                ));
             }
         }
         // The native import pass diagnoses a missing source after the checker

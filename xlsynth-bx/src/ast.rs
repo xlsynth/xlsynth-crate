@@ -1671,18 +1671,24 @@ impl Block {
     }
 }
 
-/// One leaf of a BX or DSLX module import. Its final component is bound in BX.
+/// One leaf of a BX or DSLX import, with its lookup path separate from its
+/// local binding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UsePath {
     pub location: NodeLocation,
     /// All path components in order, including the prefixes of enclosing
     /// groups.
     pub components: Vec<String>,
+    /// The local name in a BX module import written with `as`.
+    pub alias: Option<String>,
 }
 
 impl UsePath {
     pub fn binding(&self) -> Option<&str> {
-        self.components.last().map(String::as_str)
+        self.alias
+            .as_ref()
+            .or(self.components.last())
+            .map(String::as_str)
     }
 }
 

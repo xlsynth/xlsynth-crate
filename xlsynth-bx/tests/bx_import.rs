@@ -1014,6 +1014,60 @@ block circuit(clk, x: u8) -> (u8, u8, u8) {
 }
 
 #[test]
+fn module_aliases_share_specializations_by_path_not_local_name() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+use west::scoreboard as left;
+use west::scoreboard as again;
+use east::scoreboard as right;
+type Port = left::Release;
+#[allow(combinational_block)]
+block circuit(x: u8) -> (u8, u8, u8, u8) {
+    let port: Port = again::Release { value: x + left::BIAS, state: left::State::Ready };
+    (left::read(port), left::adjust<8>(x), again::adjust<8>(x), right::adjust<8>(x))
+}
+"#;
+    for extension in ["bx", "x"] {
+        let root = tempdir()?;
+        write_module(
+            root.path(),
+            &format!("west/scoreboard.{extension}"),
+            r#"
+pub enum State : u8 { Ready = 3 }
+pub struct Release { value: u8, state: State }
+pub const BIAS = u8:2;
+pub fn read(port: Release) -> u8 { port.value + (port.state as u8) }
+pub fn adjust<N: u32>(x: uN[N]) -> uN[N] { x + (BIAS as uN[N]) }
+"#,
+        )?;
+        write_module(
+            root.path(),
+            &format!("east/scoreboard.{extension}"),
+            "pub fn adjust<N: u32>(x: uN[N]) -> uN[N] { !x }",
+        )?;
+        let options = search_paths(&[root.path()]);
+        let package = compile_design(source, &options)?;
+        // One top, one read, and one specialization of adjust per module.
+        assert_eq!(package.members.len(), 4);
+        if extension == "x" {
+            assert!(package.get_fn("__west_scoreboard__adjust__8").is_some());
+            assert!(package.get_fn("__east_scoreboard__adjust__8").is_some());
+        }
+        assert_eq!(
+            run(package, 5)?,
+            IrValue::parse_typed("(bits[8]:10, bits[8]:7, bits[8]:7, bits[8]:250)")?
+        );
+        let invalid =
+            "use west::scoreboard as left; fn bad() -> u8 { left::BIAS + scoreboard::BIAS }";
+        assert!(check_source_with_options(invalid, &options).is_err());
+        assert_eq!(
+            check_source_with_options("use west::scoreboard::read as get;", &options).unwrap_err(),
+            "could not resolve module 'west::scoreboard::read' for alias 'get': only modules can be aliased"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn diamond_dependencies_keep_private_bindings_and_dslx_imports_in_their_own_modules()
 -> Result<(), Box<dyn Error>> {
     let root = tempdir()?;

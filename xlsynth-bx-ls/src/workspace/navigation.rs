@@ -184,9 +184,10 @@ impl Lookup<'_> {
                 file: file.clone(),
                 id: Some(id),
             }),
-            EditorBinding::Imported(import) => {
+            EditorBinding::Imported { name, import } => {
                 let resolver = self.resolver.as_ref()?;
-                let key = (file.path.clone(), file.word(i).to_owned());
+                // Two aliased imports may have identical final path tokens.
+                let key = (file.path.clone(), name.to_owned());
                 let import = self
                     .imports
                     .entry(key)
