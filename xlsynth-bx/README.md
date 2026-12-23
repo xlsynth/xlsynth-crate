@@ -2743,11 +2743,12 @@ For a standalone `#[test] block`, Cranelift first schedules the hierarchy
 with selective inlining. This lets it identify failing block assertions by
 instance path. If whole-value scheduling finds a cycle, `bx-test` retries on
 a flattened copy that can schedule independent fields and bit ranges.
-Only wiring involved in a cycle needs this finer schedule. An assertion in
-a sibling block still runs, even if its output is unused. Calls that can
-produce hardware events stay intact. Clocked QuickChecks and backend
-comparisons start with a flattened copy so they can initialize and compare
-registers by name.
+Only wiring involved in a cycle needs this finer schedule. The retry
+expands pure helpers even in blocks with assertions. Calls that can emit
+hardware events stay intact, so a check still runs if a helper ignores its
+result. Feedback that requires looking inside such a call can still be
+rejected. Clocked QuickChecks and backend comparisons start with a flattened
+copy so they can initialize and compare registers by name.
 
 Inside a block, `unroll_map!` and `unroll_for!` can declare and drive
 wires in the same places where they can instantiate children. Each iteration

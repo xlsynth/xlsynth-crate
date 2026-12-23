@@ -2,13 +2,13 @@
 
 //! Schedule clocked properties while preserving eager sampled calls.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use xlsynth_pir::block_inline::{HierarchySchedule, extract_modeled_block_hierarchy};
-use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_blocks;
+use xlsynth_pir::block_invoke_inline::inline_block_invokes_where;
 use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
-use xlsynth_pir::ir::{Node, NodePayload, NodeRef, Package, PackageMember};
-use xlsynth_pir::ir_utils::{ScheduleError, operands};
+use xlsynth_pir::ir::{Package, PackageMember};
+use xlsynth_pir::ir_utils::ScheduleError;
 
 use super::proof_bounds::executed_callee;
 
@@ -23,130 +23,38 @@ pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package
         }
     }
     let hierarchy = extract_modeled_block_hierarchy(package, top)?;
-    let blocks = blocks_for_inlining(&hierarchy)?;
-    let mut flat = inline_block_invokes_in_blocks(hierarchy, &blocks)?;
-    // BitRanges projects only cyclic wiring and treats remaining calls as
-    // opaque. Both the PIR transition and Cranelift keep calls and events
-    // as observable roots even when a projection bypasses their results.
+    let retained = calls_to_retain(&hierarchy)?;
+    // PIR and Cranelift keep calls and events as roots even when an inlined
+    // helper ignores a checked argument or a projection bypasses its result.
+    let mut flat = inline_block_invokes_where(hierarchy, |name| !retained.contains(name))?;
     HierarchySchedule::BitRanges
         .inline_all(&mut flat)
         .map_err(|error| error.to_string())?;
     Ok(flat)
 }
 
-/// Identifies checks and events that may be observable even outside a
-/// function's return cone, including those in callees evaluated eagerly.
-fn eager_effect(node: &Node, effectful: &HashSet<&str>) -> bool {
-    node.payload.is_side_effecting()
-        || executed_callee(node).is_some_and(|name| effectful.contains(name))
-}
-
-/// Only inline a block's calls if neither their bodies nor their actuals can
-/// contribute an eager effect. Shared definitions combine the inputs of all
-/// instances.
-fn blocks_for_inlining(package: &Package) -> Result<Vec<String>, String> {
-    let blocks: Vec<_> = package
+/// Keep foreign calls and functions that can emit events at their original
+/// call sites. Classifying callees first also covers nested checks.
+fn calls_to_retain(package: &Package) -> Result<HashSet<String>, String> {
+    let roots: Vec<_> = package
         .members
         .iter()
         .filter_map(|member| match member {
             PackageMember::Block(block) => Some(block),
             PackageMember::Function(_) => None,
         })
+        .flat_map(|block| block.nodes.iter().filter_map(executed_callee))
         .collect();
-    let roots: Vec<_> = blocks
-        .iter()
-        .flat_map(|b| b.nodes.iter().filter_map(executed_callee))
-        .collect();
-    let mut effectful = HashSet::new();
+    let mut retained = HashSet::new();
     for function in reachable_functions_in_dependency_order(package, &roots)? {
         if function.ffi_proto().is_some()
-            || function.nodes.iter().any(|n| eager_effect(n, &effectful))
-        {
-            effectful.insert(function.name.as_str());
-        }
-    }
-    let mut pending: Vec<_> = blocks
-        .iter()
-        .flat_map(|b| {
-            b.nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| eager_effect(n, &effectful))
-                .map(|(index, _)| (b.name.as_str(), NodeRef { index }))
-        })
-        .collect();
-    if pending.is_empty() {
-        return Ok(blocks.iter().map(|b| b.name.clone()).collect());
-    }
-    // Connect dependencies on the verified block definitions. Propagating
-    // through explicit users and both directions of port wiring also catches
-    // a pure helper discarding a checked actual produced by a sibling.
-    let ports: HashMap<_, _> = blocks
-        .iter()
-        .flat_map(|b| {
-            b.input_ports()
-                .chain(b.output_ports())
-                .map(|port| ((b.name.as_str(), b.port_name(port)), port))
-        })
-        .collect();
-    let mut users = HashMap::<_, Vec<_>>::new();
-    for block in &blocks {
-        let name = block.name.as_str();
-        let instances: HashMap<_, _> = block
-            .instantiations
-            .iter()
-            .filter_map(|instance| {
-                instance
-                    .referenced_block()
-                    .map(|child| (instance.name.as_str(), child))
+            || function.nodes.iter().any(|node| {
+                node.payload.is_side_effecting()
+                    || executed_callee(node).is_some_and(|name| retained.contains(name))
             })
-            .collect();
-        for (index, node) in block.nodes.iter().enumerate() {
-            let site = (name, NodeRef { index });
-            for operand in operands(&node.payload) {
-                users.entry((name, operand)).or_default().push(site);
-            }
-            match &node.payload {
-                NodePayload::InstantiationInput {
-                    instantiation,
-                    port_name,
-                    ..
-                } => {
-                    let child = instances[instantiation.as_str()];
-                    users
-                        .entry(site)
-                        .or_default()
-                        .push((child, ports[&(child, port_name.as_str())]));
-                }
-                NodePayload::InstantiationOutput {
-                    instantiation,
-                    port_name,
-                } => {
-                    let child = instances[instantiation.as_str()];
-                    users
-                        .entry((child, ports[&(child, port_name.as_str())]))
-                        .or_default()
-                        .push(site);
-                }
-                _ => {
-                    // All other dependencies are explicit operands.
-                }
-            }
+        {
+            retained.insert(function.name.clone());
         }
     }
-    let mut affected = HashSet::new();
-    let mut visited = HashSet::new();
-    while let Some(site) = pending.pop() {
-        if visited.insert(site) {
-            affected.insert(site.0);
-            if let Some(next) = users.get(&site) {
-                pending.extend(next);
-            }
-        }
-    }
-    Ok(blocks
-        .iter()
-        .filter(|b| !affected.contains(b.name.as_str()))
-        .map(|b| b.name.clone())
-        .collect())
+    Ok(retained)
 }

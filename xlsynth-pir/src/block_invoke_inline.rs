@@ -24,6 +24,16 @@ pub(crate) const MAX_INLINE_SOURCE_POSITIONS: usize = 1_000_000;
 /// block hierarchy, and register boundaries. Checks hierarchy dependencies
 /// after expansion so an ignored argument cannot introduce a spurious cycle.
 pub fn inline_block_invokes_in_package(package: Package) -> Result<Package, String> {
+    inline_block_invokes_where(package, |_| true)
+}
+
+/// Expand ordinary invokes whose callee names match the predicate, including
+/// nested invokes exposed by expansion. Leave other invokes intact, without
+/// visiting their bodies. Maps and counted loops are never unrolled here.
+pub fn inline_block_invokes_where(
+    package: Package,
+    should_inline: impl std::ops::Fn(&str) -> bool,
+) -> Result<Package, String> {
     let block_names: Vec<_> = package
         .members
         .iter()
@@ -32,7 +42,8 @@ pub fn inline_block_invokes_in_package(package: Package) -> Result<Package, Stri
             PackageMember::Function(_) => None,
         })
         .collect();
-    inline_block_invokes_in_blocks(package, &block_names)
+    let blocks = block_names.iter().map(|name| (name.as_str(), 1));
+    inline_calls_in_blocks(package, blocks, Expansion::Selected(&should_inline))
 }
 
 /// Inlines calls in the named blocks in order, then verifies the entire
@@ -42,7 +53,7 @@ pub fn inline_block_invokes_in_blocks(
     block_names: &[String],
 ) -> Result<Package, String> {
     let blocks = block_names.iter().map(|name| (name.as_str(), 1));
-    inline_calls_in_blocks(package, blocks, None)
+    inline_calls_in_blocks(package, blocks, Expansion::Invokes)
 }
 
 /// Inlines invokes, maps and counted loops, charging each added node for every
@@ -56,30 +67,39 @@ pub fn inline_block_calls_with_unrolling(
     let blocks = block_copies
         .iter()
         .map(|(name, copies)| (name.as_str(), *copies));
-    inline_calls_in_blocks(package, blocks, Some(max_added_nodes))
+    inline_calls_in_blocks(package, blocks, Expansion::Unroll(max_added_nodes))
+}
+
+/// Which calls to expand and whether to charge for unrolled nodes.
+#[derive(Clone, Copy)]
+enum Expansion<'a> {
+    Invokes,
+    Selected(&'a dyn std::ops::Fn(&str) -> bool),
+    Unroll(usize),
 }
 
 /// Expands each block definition once and verifies the resulting package.
 fn inline_calls_in_blocks<'a>(
     mut package: Package,
     blocks: impl Iterator<Item = (&'a str, usize)>,
-    mut unrolling_budget: Option<usize>,
+    mut expansion: Expansion,
 ) -> Result<Package, String> {
     verify_package_structure(&package).map_err(|error| error.to_string())?;
     let mut inliner = BlockInvokeInliner::from_verified_package(&package);
     let mut replacements = Vec::new();
     for (name, copies) in blocks {
-        let block = if let Some(remaining) = &mut unrolling_budget
-            && copies > 0
-        {
-            // Each appended node consumes one fresh ID. Dividing by the copy
-            // count ensures the charge will fit in the remaining budget.
-            let previous_id = inliner.last_id;
-            let block = inliner.inline_block_with_unrolling(name, *remaining / copies)?;
-            *remaining -= (inliner.last_id - previous_id) * copies;
-            block
-        } else {
-            inliner.inline_block(name)?
+        let block = match &mut expansion {
+            Expansion::Unroll(_) if copies == 0 => inliner.inline_block(name)?,
+            Expansion::Unroll(remaining) => {
+                // Each appended node consumes one fresh ID. Dividing by the
+                // copy count ensures the charge will fit in the remaining
+                // budget.
+                let previous_id = inliner.last_id;
+                let block = inliner.inline_block_with_unrolling(name, *remaining / copies)?;
+                *remaining -= (inliner.last_id - previous_id) * copies;
+                block
+            }
+            _ => inliner.expand_calls(name, expansion)?,
         };
         if let Cow::Owned(block) = block {
             replacements.push((inliner.blocks[name].0, block));
@@ -139,7 +159,7 @@ impl<'a> BlockInvokeInliner<'a> {
     /// when it has none. Foreign functions require explicit extern instances.
     /// Block instances, maps, and counted loops retain their IR representation.
     pub fn inline_block(&mut self, name: &str) -> Result<Cow<'a, Block>, String> {
-        self.expand_calls(name, None)
+        self.expand_calls(name, Expansion::Invokes)
     }
 
     /// Also expands maps and counted loops, including those in nested callees.
@@ -149,7 +169,7 @@ impl<'a> BlockInvokeInliner<'a> {
         name: &str,
         max_added_nodes: usize,
     ) -> Result<Cow<'a, Block>, String> {
-        self.expand_calls(name, Some(max_added_nodes))
+        self.expand_calls(name, Expansion::Unroll(max_added_nodes))
     }
 
     /// Expands ordinary invokes in a function. Supplying an unrolling budget
@@ -165,8 +185,9 @@ impl<'a> BlockInvokeInliner<'a> {
             .ok_or_else(|| format!("function '{name}' not found"))?
             .ok_or_else(|| format!("cannot expand foreign function '{name}'"))?;
         let mut last_id = self.last_id;
+        let expansion = unrolling_budget.map_or(Expansion::Invokes, Expansion::Unroll);
         let mut expanded =
-            self.append_calls(function, unrolling_budget, &mut last_id, "function", |f| {
+            self.append_calls(function, expansion, &mut last_id, "function", |f| {
                 f.occupied_node_names()
             })?;
         if let Cow::Owned(f) = &mut expanded {
@@ -199,15 +220,11 @@ impl<'a> BlockInvokeInliner<'a> {
             .ok_or_else(|| format!("block '{name}' not found"))
     }
 
-    fn expand_calls(
-        &mut self,
-        name: &str,
-        unrolling_budget: Option<usize>,
-    ) -> Result<Cow<'a, Block>, String> {
+    fn expand_calls(&mut self, name: &str, expansion: Expansion) -> Result<Cow<'a, Block>, String> {
         let mut last_id = self.last_id;
         let mut expanded = self.append_calls(
             self.block(name)?,
-            unrolling_budget,
+            expansion,
             &mut last_id,
             "block",
             Block::occupied_names,
@@ -225,32 +242,30 @@ impl<'a> BlockInvokeInliner<'a> {
     fn append_calls<G: Clone + DerefMut<Target = NodeGraph>>(
         &self,
         original: &'a G,
-        unrolling_budget: Option<usize>,
+        expansion: Expansion,
         last_id: &mut usize,
         kind: &str,
         occupied_names: fn(&G) -> HashSet<String>,
     ) -> Result<Cow<'a, G>, String> {
         let name = &original.name;
-        let is_expandable = |node: &Node| {
-            matches!(node.payload, NodePayload::Invoke { .. })
-                || unrolling_budget.is_some()
-                    && matches!(
-                        node.payload,
-                        NodePayload::Map { .. } | NodePayload::CountedFor { .. }
-                    )
-        };
-        let Some(mut index) = original.nodes.iter().position(is_expandable) else {
-            return Ok(Cow::Borrowed(original));
-        };
-        let mut expanded = original.clone();
-        let mut names = occupied_names(original);
-        let mut source_positions = 0;
-        // Appended callees may contain further calls. Visit each node once.
-        while index < expanded.nodes.len() {
-            if !is_expandable(&expanded.nodes[index]) {
-                index += 1;
-                continue;
+        let is_expandable = |node: &Node| match &node.payload {
+            NodePayload::Invoke { to_apply, .. } => match expansion {
+                Expansion::Selected(should_inline) => should_inline(to_apply),
+                _ => true,
+            },
+            NodePayload::Map { .. } | NodePayload::CountedFor { .. } => {
+                matches!(expansion, Expansion::Unroll(_))
             }
+            _ => false,
+        };
+        let mut expanded = Cow::Borrowed(original);
+        let mut names = None;
+        let mut source_positions = 0;
+        let mut index = 0;
+        // Appended callees may contain further calls. Visit each node once.
+        while let Some(offset) = expanded.nodes[index..].iter().position(is_expandable) {
+            index += offset;
+            let expanded = expanded.to_mut();
             let call = expanded.nodes[index].clone();
             let (target, iteration_nodes) = match &call.payload {
                 NodePayload::Invoke { to_apply, .. } => (to_apply, None),
@@ -285,7 +300,7 @@ impl<'a> BlockInvokeInliner<'a> {
             // same traversal. An invoke copies neither parameters nor nil.
             let addition =
                 iteration_nodes.unwrap_or(function.nodes.len() - function.params.len() - 1);
-            if let Some(limit) = unrolling_budget
+            if let Expansion::Unroll(limit) = expansion
                 && addition > limit.saturating_sub(expanded.nodes.len() - original.nodes.len())
             {
                 return Err(format!(
@@ -298,7 +313,7 @@ impl<'a> BlockInvokeInliner<'a> {
                     operands,
                     &call,
                     &mut expanded.nodes,
-                    &mut names,
+                    names.get_or_insert_with(|| occupied_names(original)),
                     last_id,
                     &mut source_positions,
                 )?;
@@ -309,7 +324,7 @@ impl<'a> BlockInvokeInliner<'a> {
             expanded.nodes[index].replace_payload(replacement);
             index += 1;
         }
-        Ok(Cow::Owned(expanded))
+        Ok(expanded)
     }
 }
 
@@ -626,9 +641,7 @@ top block sample(init: bits[81], x: bits[81], a: bits[81], b: bits[81]) {
         Ok(())
     }
 
-    #[test]
-    fn package_stage_expands_nested_calls_in_all_blocks() {
-        let ir = r#"package calls
+    const NESTED_CALLS: &str = r#"package calls
 
 fn seen(x: bits[1] id=1) -> bits[1] {
   event: () = cover(x, label="was_seen", id=2)
@@ -654,7 +667,35 @@ block second(x: bits[1], out: bits[1]) {
 block untouched() {
 }
 "#;
-        let mut package = Parser::new(ir).parse_and_validate_package().unwrap();
+
+    #[test]
+    fn selective_inlining_keeps_nested_calls_and_their_event_sites() -> Result<(), String> {
+        let package = Parser::new(NESTED_CALLS)
+            .parse_and_verify_package()
+            .unwrap();
+        let package = inline_block_invokes_where(package, |name| name != "seen")?;
+        for name in ["first", "second"] {
+            let block = package.get_block(name).unwrap();
+            assert_eq!(callees_in_node_order(block).collect::<Vec<_>>(), ["seen"]);
+            let transition = lower_block_transition(&package, name)?;
+            let FnEvalResult::Success(result) =
+                eval_fn_in_package(&package, &transition.function, &[IrValue::bool(true)])
+            else {
+                panic!("evaluation failed for {name}");
+            };
+            assert!(matches!(
+                result.cover_counts.as_slice(),
+                [hit] if hit.label == "was_seen" && hit.count == 1
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn package_stage_expands_nested_calls_in_all_blocks() {
+        let mut package = Parser::new(NESTED_CALLS)
+            .parse_and_verify_package()
+            .unwrap();
         let call = package
             .get_block_mut("first")
             .unwrap()

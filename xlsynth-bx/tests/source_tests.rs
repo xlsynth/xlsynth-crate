@@ -10,8 +10,8 @@ use support::search_paths;
 use tempfile::tempdir;
 
 use xlsynth_bx::{
-    BlockBackend, BxTestOptions, BxTestReport, ImportOptions, QuickCheckOptions, ResetBehavior,
-    compile, empty_package, run_tests, run_tests_with_options,
+    BlockBackend, BxTestOptions, BxTestReport, BxTestRun, ImportOptions, QuickCheckOptions,
+    ResetBehavior, compile, empty_package, run_tests, run_tests_with_options,
 };
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
@@ -1002,11 +1002,98 @@ block monitor(clk, ok: bool) -> bool {
 }
 
 #[test]
+fn bit_range_feedback_exposes_a_pure_helper_beside_an_assertion() -> Result<(), String> {
+    let report = run(r#"fn pack(high: u4, low: u4) -> u8 { high ++ low }
+
+#[allow(combinational_block)]
+block pair(clk, high: u4, low: u4) -> u8 {
+    assert!(high != u4:0, "high_ok");
+    pack(high, low)
+}
+
+block route(clk, seed: u4) -> u8 {
+    let feedback: u4;
+    let word = pair(seed, feedback);
+    feedback = word[4+:u4];
+    word
+}
+
+#[test] block local_check() {
+    reg seed: u4;
+    let word = route(seed);
+    tick!(rst: true);
+    seed := u4:3;
+    tick!();
+    assert_eq(word, u8:0x33);
+    seed := u4:0;
+    tick!();
+}"#)?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "suite.bx:24:5: test 'local_check' at tick 2: IR assertion 'high_ok' failed: assertion failed at suite.bx:5:5"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn bit_range_feedback_keeps_a_check_in_an_ignored_argument() -> Result<(), String> {
+    // The packing helper must expand even though one argument comes from a
+    // checked sibling. The sibling's nested assertion must still run.
+    let ir = r#"package linked
+fn check(good: bits[1] id=1) -> bits[1] {
+  t: token = after_all(id=2)
+  checked: token = assert(t, good, message="bad value", label="value_ok", id=3)
+  ret value: bits[1] = identity(good, id=4)
+}
+fn wrapper(good: bits[1] id=5) -> bits[1] {
+  ret result: bits[1] = invoke(good, to_apply=check, id=6)
+}
+block guarded(clk: clock, good: bits[1], out: bits[1]) {
+  good: bits[1] = input_port(name=good, id=7)
+  value: bits[1] = invoke(good, to_apply=wrapper, id=8)
+  out: () = output_port(value, name=out, id=9)
+}"#;
+    let source = r#"extern block guarded(clk, good: bool) -> bool;
+fn pack(high: u4, low: u4, _unused: bool) -> u8 { high ++ low }
+#[allow(combinational_block)]
+block relay(clk, data: u4) -> u4 { data }
+
+block route(clk, seed: u4, good: bool) -> u8 {
+    let feedback: u4;
+    let low = relay(feedback);
+    let checked = guarded(good);
+    let word = pack(seed, low, checked);
+    feedback = word[4+:u4];
+    word
+}
+
+#[test] block ignored_argument() {
+    reg good: bool;
+    let word = route(u4:3, good);
+    tick!(rst: true);
+    good := true;
+    tick!();
+    assert_eq(word, u8:0x33);
+    good := false;
+    tick!();
+}"#;
+    let report = cross_check_linked(source, ir)?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "suite.bx:23:5: test 'ignored_argument' at tick 2: IR assertion 'value_ok' failed: bad value"
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn bit_range_feedback_keeps_a_checked_call_in_the_unused_lane() -> Result<(), String> {
     // Only the high lane reaches the output. Both engines must still run the
     // check on the low lane after the scheduler bypasses the concat.
-    let package = parse_xls_ir_package(
-        r#"package linked
+    let ir = r#"package linked
 fn check(low: bits[4] id=1) -> bits[4] {
   zero: bits[4] = literal(value=0, id=2)
   good: bits[1] = ne(low, zero, id=3)
@@ -1020,9 +1107,7 @@ block checked_pair(clk: clock, high: bits[4], low: bits[4], out: bits[8]) {
   checked: bits[4] = invoke(low, to_apply=check, id=9)
   word: bits[8] = concat(high, checked, id=10)
   out: () = output_port(word, name=out, id=11)
-}"#,
-    )
-    .map_err(|e| e.to_string())?;
+}"#;
     let source = r#"extern block checked_pair(clk, high: u4, low: u4) -> u8;
 
 block route(clk, seed: u4) -> u4 {
@@ -1042,18 +1127,7 @@ block route(clk, seed: u4) -> u4 {
     seed := u4:0;
     tick!();
 }"#;
-    let report = run_tests_with_options(
-        source,
-        Path::new("suite.bx"),
-        package,
-        ResetBehavior::default(),
-        &ImportOptions::default(),
-        true,
-        BxTestOptions {
-            cross_check_backend: Some(BlockBackend::Pir),
-            ..Default::default()
-        },
-    )?;
+    let report = cross_check_linked(source, ir)?;
     assert_eq!(
         report.tests[0].failure.as_deref(),
         Some(
@@ -1061,6 +1135,22 @@ block route(clk, seed: u4) -> u4 {
         )
     );
     Ok(())
+}
+
+/// Run linked hardware with Cranelift and compare every edge against PIR.
+fn cross_check_linked(source: &str, ir: &str) -> Result<BxTestRun, String> {
+    run_tests_with_options(
+        source,
+        Path::new("suite.bx"),
+        parse_xls_ir_package(ir).map_err(|e| e.to_string())?,
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+        BxTestOptions {
+            cross_check_backend: Some(BlockBackend::Pir),
+            ..Default::default()
+        },
+    )
 }
 
 #[test]
