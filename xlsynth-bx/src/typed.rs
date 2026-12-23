@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use xlsynth_pir::{
     IrBits, IrValue,
     ir::Type as IrType,
@@ -269,7 +270,7 @@ pub struct CheckedConstant {
     pub value: IrValue,
 }
 
-/// A pure function whose bindings and return value have concrete BX types.
+/// A function whose bindings and return value have concrete BX types.
 #[derive(Clone, Debug)]
 pub struct CheckedFunction {
     pub source: Option<SourceFile>,
@@ -282,7 +283,8 @@ pub struct CheckedFunction {
     pub output: TypedExpr,
 }
 
-/// A checked function binding in evaluation order, including unrolled lets.
+/// One binding in dependency order. Independent effects retain their
+/// lexical order separately, since inference may visit a later sibling first.
 #[derive(Clone, Debug)]
 pub struct CheckedBinding {
     pub origin: Option<SourceSpan>,
@@ -537,8 +539,7 @@ pub struct TypedFor {
     pub accumulator: Param,
     pub iterable: TypedIterable,
     pub trip_count: usize,
-    /// Sequence runtime test checks with an IR token, never operand data.
-    pub(super) has_assertions: bool,
+    pub(super) effect: Option<Box<Effect>>,
     /// Visit elements from the end of the iterable for an `rfold`.
     pub reverse: bool,
     pub seed: TypedExpr,
@@ -555,7 +556,7 @@ pub struct TypedFor {
 pub struct TypedMap {
     pub array: TypedExpr,
     pub element: Param,
-    pub(super) has_assertions: bool,
+    pub(super) effect: Option<Box<Effect>>,
     pub bindings: Vec<CheckedBinding>,
     pub output: TypedExpr,
     pub(super) captures: BTreeMap<String, CaptureUse>,
@@ -582,28 +583,71 @@ impl CaptureUse {
     }
 }
 
-/// A check in a lexical test body. Its branch predicate is an ordinary
-/// operand so nested loops capture it alongside the compared values.
+/// The lexical position of an observable binding. A loop occupies one
+/// position in its parent and has its own conditional regions inside.
+#[derive(Clone, Debug)]
+pub(crate) struct Effect {
+    pub position: SourcePosition,
+    /// (Lexical ordinal, structural iteration) pairs, outermost first.
+    pub order: Vec<(usize, usize)>,
+    pub arms: Vec<EffectArm>,
+}
+
+impl Effect {
+    /// Pair each enclosing unroll with its replica. The last ordinal
+    /// denotes the effect itself, after its operands.
+    pub(super) fn new(
+        position: SourcePosition,
+        path: &[usize],
+        replicas: &[usize],
+        arms: Vec<EffectArm>,
+    ) -> Self {
+        debug_assert_eq!(path.len(), replicas.len() + 1);
+        let iterations = replicas.iter().copied().chain(std::iter::once(0));
+        let order = path.iter().copied().zip(iterations).collect();
+        Self {
+            position,
+            order,
+            arms,
+        }
+    }
+}
+
+/// One enclosing conditional arm. Siblings share the checked selector, not
+/// a synthesized Boolean expression for each assertion.
+#[derive(Clone, Debug)]
+pub(crate) struct EffectArm {
+    pub branch: Arc<EffectBranch>,
+    pub index: usize,
+}
+
+/// Source-level selection rules, before conversion to IR predicates.
+#[derive(Debug)]
+pub(crate) struct EffectBranch {
+    pub subject: TypedExpr,
+    /// An if has two arms (true, false); a match uses first-match order.
+    pub patterns: Option<Vec<Vec<TypedMatchPattern>>>,
+}
+
+/// An assertion with its checked operands and lexical context.
 #[derive(Clone, Debug)]
 pub struct TestAssertion {
-    /// Ordinals of enclosing structural unrolls, outermost first.
-    pub(super) iterations: Vec<usize>,
-    pub position: SourcePosition,
+    pub(crate) effect: Effect,
     pub label: Option<String>,
-    pub active: Option<TypedExpr>,
     pub actual: TypedExpr,
     pub expected: Option<TypedExpr>,
 }
 
 impl TestAssertion {
     pub(super) fn ir_label(&self) -> String {
-        format!("bx_check_{}_{}", self.position.line, self.position.column)
+        format!(
+            "bx_check_{}_{}",
+            self.effect.position.line, self.effect.position.column
+        )
     }
 
     pub(super) fn inputs(&self) -> impl Iterator<Item = &TypedExpr> {
-        std::iter::once(&self.actual)
-            .chain(&self.expected)
-            .chain(&self.active)
+        std::iter::once(&self.actual).chain(&self.expected)
     }
 }
 
@@ -1295,14 +1339,13 @@ impl CountedWork<'_> {
 }
 
 impl TypedExprKind {
-    /// Assertions and calls containing them are always lexical bindings.
-    /// A nested body has already summarized its own effects.
-    pub(super) fn has_assertions(&self) -> bool {
+    /// Only lexical bindings can have observable effects.
+    pub(super) fn effect(&self) -> Option<&Effect> {
         match self {
-            K::TestAssert(_) => true,
-            K::For(fold) => fold.has_assertions,
-            K::Map(map) => map.has_assertions,
-            _ => false,
+            K::TestAssert(check) => Some(&check.effect),
+            K::For(fold) => fold.effect.as_deref(),
+            K::Map(map) => map.effect.as_deref(),
+            _ => None,
         }
     }
 }
@@ -1357,8 +1400,7 @@ impl TypedFor {
             accumulator,
             iterable,
             trip_count,
-            has_assertions: trip_count != 0
-                && bindings.iter().any(|b| b.value.kind.has_assertions()),
+            effect: None,
             reverse,
             seed,
             bindings,
@@ -1446,7 +1488,7 @@ impl TypedMap {
         Self {
             array,
             element,
-            has_assertions: bindings.iter().any(|b| b.value.kind.has_assertions()),
+            effect: None,
             bindings,
             output,
             captures,
@@ -1717,6 +1759,14 @@ impl TypedExpr {
         branches: bool,
         accept: &mut dyn FnMut(&str, CaptureUse) -> bool,
     ) -> bool {
+        if let Some(effect) = self.kind.effect()
+            && !effect
+                .arms
+                .iter()
+                .all(|arm| arm.branch.subject.all_inputs(branches, accept))
+        {
+            return false;
+        }
         match &self.kind {
             K::Sequence {
                 operands, result, ..

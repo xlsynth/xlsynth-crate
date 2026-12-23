@@ -177,13 +177,15 @@ impl BodyChecker<'_, '_> {
             name: format!("$for_carry_{id}"),
             ty: seed.ty.clone(),
         };
-        let body = self.counted_body(
-            fold,
-            &element,
-            iteration.widths,
-            &accumulator,
-            deferred_element,
-        )?;
+        let body = self.with_effect_scope(|checker| {
+            checker.counted_body(
+                fold,
+                &element,
+                iteration.widths,
+                &accumulator,
+                deferred_element,
+            )
+        })?;
         let value = self.generated_expr(TypedExpr {
             ty: seed.ty.clone(),
             kind: K::For(Box::new(TypedFor::new(

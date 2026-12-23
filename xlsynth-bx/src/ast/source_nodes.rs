@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     BindingPattern, Expr, ForIterable, ForSyntax, Function, LetBinding, Module, ScopeStatement,
-    Stmt, StructArgument, TestStmt, TestStmtKind, Type, WidthSliceType,
+    SourcePosition, Stmt, StructArgument, TestStmt, TestStmtKind, Type, WidthSliceType,
 };
 use SourceNode::{Annotation, Expression, Iterable, Statement, TestStatement};
 
@@ -173,6 +173,35 @@ impl<'a> SourceNode<'a> {
         self.queue_children(pending);
     }
 
+    /// Visit each check after its operands, with one lexical ordinal per
+    /// enclosing unroll and a final ordinal for the check itself.
+    pub(crate) fn test_sites<T>(
+        self,
+        mut visit: impl FnMut(SourcePosition, &[usize]) -> T,
+    ) -> impl Iterator<Item = T> {
+        let mut pending = EffectQueue(vec![EffectStep::Visit(self)]);
+        let mut path = Vec::new();
+        let mut ordinal = 0;
+        std::iter::from_fn(move || {
+            loop {
+                match pending.0.pop()? {
+                    EffectStep::Visit(node) => node.queue_children(&mut pending),
+                    EffectStep::BeginUnroll => path.push(ordinal),
+                    EffectStep::EndUnroll => {
+                        path.pop();
+                    }
+                    EffectStep::Assertion(position) => {
+                        path.push(ordinal);
+                        let site = visit(position, &path);
+                        path.pop();
+                        ordinal += 1;
+                        return Some(site);
+                    }
+                }
+            }
+        })
+    }
+
     fn queue_children(self, pending: &mut impl SourceQueue<'a>) {
         match self {
             TestStatement(stmt) => match &stmt.kind {
@@ -267,7 +296,7 @@ impl<'a> SourceNode<'a> {
                 | Expr::Tuple(args)
                 | Expr::Call { args, .. }
                 | Expr::MethodCall { args, .. } => {
-                    pending.extend(args.iter().map(Expression));
+                    pending.operands(args.iter().map(Expression));
                 }
                 Expr::ArrayLiteral {
                     annotation,
@@ -275,12 +304,12 @@ impl<'a> SourceNode<'a> {
                     ..
                 } => {
                     pending.extend(annotation.iter().map(Annotation));
-                    pending.extend(members.iter().map(Expression));
+                    pending.operands(members.iter().map(Expression));
                 }
                 Expr::MapBeforeUse {
                     args, builtin_args, ..
                 } => {
-                    pending.extend(
+                    pending.operands(
                         args.iter()
                             .chain(builtin_args.iter().flatten())
                             .map(Expression),
@@ -289,15 +318,17 @@ impl<'a> SourceNode<'a> {
                 Expr::ParametricCall {
                     args, parametrics, ..
                 } => {
-                    pending.extend(args.iter().chain(parametrics).map(Expression));
+                    pending.operands(args.iter().chain(parametrics).map(Expression));
                 }
                 Expr::SelectedOperand(value) | Expr::SelectedMatchArm(value) => {
                     pending.push(Expression(value));
                 }
                 Expr::UnrollFor(fold) => {
                     pending.leave_scope();
+                    pending.end_unroll();
                     pending.push(Expression(&fold.result));
                     pending.extend(fold.body.iter().rev().map(Statement));
+                    pending.begin_unroll();
                     pending.push_loop_inputs(
                         &fold.element,
                         &fold.accumulator,
@@ -308,8 +339,10 @@ impl<'a> SourceNode<'a> {
                 }
                 Expr::UnrollMap(map) => {
                     pending.leave_scope();
+                    pending.end_unroll();
                     pending.push(Expression(&map.result));
                     pending.extend(map.body.iter().rev().map(Statement));
+                    pending.begin_unroll();
                     pending.bind_pattern(&map.element);
                     pending.push(Iterable(&map.iterable));
                 }
@@ -370,8 +403,12 @@ impl<'a> SourceNode<'a> {
                                 pending.push(Expression(&assertion.predicate));
                             }
                             ScopeStatement::TestAssert {
-                                actual, expected, ..
+                                position,
+                                actual,
+                                expected,
+                                ..
                             } => {
+                                pending.assertion(*position);
                                 pending.extend(expected.iter().map(Expression));
                                 pending.push(Expression(actual));
                             }
@@ -389,7 +426,7 @@ impl<'a> SourceNode<'a> {
                     then_value,
                     else_value,
                 } => {
-                    pending.extend([condition.as_ref(), then_value, else_value].map(Expression));
+                    pending.operands([condition.as_ref(), then_value, else_value].map(Expression));
                 }
                 Expr::Match { subject, arms } | Expr::ConstMatch { subject, arms } => {
                     for arm in arms.iter().rev() {
@@ -414,7 +451,7 @@ impl<'a> SourceNode<'a> {
                 | Expr::MixedAppliedStruct { fields, base, .. } => {
                     match expr {
                         Expr::ParametricStruct { args, .. } => {
-                            pending.extend(args.iter().map(Expression));
+                            pending.operands(args.iter().map(Expression));
                         }
                         Expr::TypeAppliedStruct { args, .. } => {
                             pending.extend(args.iter().map(Annotation));
@@ -424,8 +461,12 @@ impl<'a> SourceNode<'a> {
                         }
                         _ => { /* This constructor has no source arguments to visit. */ }
                     }
-                    pending.extend(fields.iter().map(|(_, value)| Expression(value)));
-                    pending.extend(base.as_deref().map(|splat| Expression(&splat.value)));
+                    pending.operands(
+                        fields
+                            .iter()
+                            .map(|(_, value)| Expression(value))
+                            .chain(base.as_deref().map(|splat| Expression(&splat.value))),
+                    );
                 }
                 Expr::Field { value, .. } | Expr::Unary { value, .. } => {
                     pending.push(Expression(value));
@@ -436,7 +477,7 @@ impl<'a> SourceNode<'a> {
                 }
                 Expr::TypeBuiltin { types, args, .. } => {
                     pending.extend(types.iter().map(Annotation));
-                    pending.extend(args.iter().map(Expression));
+                    pending.operands(args.iter().map(Expression));
                 }
                 Expr::Index { value, index }
                 | Expr::Binary {
@@ -444,14 +485,14 @@ impl<'a> SourceNode<'a> {
                     right: index,
                     ..
                 } => {
-                    pending.extend([value.as_ref(), index.as_ref()].map(Expression));
+                    pending.operands([value.as_ref(), index.as_ref()].map(Expression));
                 }
                 Expr::WidthSlice {
                     value,
                     start,
                     width,
                 } => {
-                    pending.extend([value.as_ref(), start.as_ref()].map(Expression));
+                    pending.operands([value.as_ref(), start.as_ref()].map(Expression));
                     match width {
                         WidthSliceType::Bits { signed, bit_count } => {
                             pending.extend([signed.as_ref(), bit_count.as_ref()].map(Expression));
@@ -532,6 +573,21 @@ impl<'a> ScopedSourceNodes<'a> {
 trait SourceQueue<'a>: Extend<SourceNode<'a>> {
     fn push(&mut self, node: SourceNode<'a>);
 
+    /// Ordinary walks only need visibility. The effect walk also visits
+    /// independent operands left to right, regardless of inference order.
+    fn operands(
+        &mut self,
+        nodes: impl IntoIterator<Item = SourceNode<'a>, IntoIter: DoubleEndedIterator>,
+    ) {
+        self.extend(nodes);
+    }
+
+    // Only an effect walk needs the boundaries between structural copies
+    // and the assertion itself after both its operands.
+    fn begin_unroll(&mut self) {}
+    fn end_unroll(&mut self) {}
+    fn assertion(&mut self, _: SourcePosition) {}
+
     fn push_let(&mut self, binding: &'a LetBinding) {
         self.bind_pattern(&binding.pattern);
         self.push(Expression(&binding.value));
@@ -560,20 +616,16 @@ trait SourceQueue<'a>: Extend<SourceNode<'a>> {
         }
     }
 
-    fn bind_name(&mut self, name: &'a str);
-    fn bind_pattern(&mut self, pattern: &'a BindingPattern);
-    fn leave_scope(&mut self);
+    // Syntax-only visitors do not track lexical bindings.
+    fn bind_name(&mut self, _: &'a str) {}
+    fn bind_pattern(&mut self, _: &'a BindingPattern) {}
+    fn leave_scope(&mut self) {}
 }
 
 impl<'a> SourceQueue<'a> for Vec<SourceNode<'a>> {
     fn push(&mut self, node: SourceNode<'a>) {
         Vec::push(self, node);
     }
-
-    // Syntax-only visitors collect children regardless of lexical bindings.
-    fn bind_name(&mut self, _: &'a str) {}
-    fn bind_pattern(&mut self, _: &'a BindingPattern) {}
-    fn leave_scope(&mut self) {}
 }
 
 impl<'a> Extend<SourceNode<'a>> for ScopedSourceNodes<'a> {
@@ -595,5 +647,46 @@ impl<'a> SourceQueue<'a> for ScopedSourceNodes<'a> {
     }
     fn leave_scope(&mut self) {
         self.pending.push(ScopeStep::Leave(self.introduced.len()));
+    }
+}
+
+/// The source walk used when inference needs lexical effect positions.
+struct EffectQueue<'a>(Vec<EffectStep<'a>>);
+
+enum EffectStep<'a> {
+    Visit(SourceNode<'a>),
+    BeginUnroll,
+    EndUnroll,
+    Assertion(SourcePosition),
+}
+
+impl<'a> Extend<SourceNode<'a>> for EffectQueue<'a> {
+    fn extend<T: IntoIterator<Item = SourceNode<'a>>>(&mut self, nodes: T) {
+        self.0.extend(nodes.into_iter().map(EffectStep::Visit));
+    }
+}
+
+impl<'a> SourceQueue<'a> for EffectQueue<'a> {
+    fn push(&mut self, node: SourceNode<'a>) {
+        self.0.push(EffectStep::Visit(node));
+    }
+
+    fn begin_unroll(&mut self) {
+        self.0.push(EffectStep::BeginUnroll);
+    }
+
+    fn end_unroll(&mut self) {
+        self.0.push(EffectStep::EndUnroll);
+    }
+
+    fn assertion(&mut self, position: SourcePosition) {
+        self.0.push(EffectStep::Assertion(position));
+    }
+
+    fn operands(
+        &mut self,
+        nodes: impl IntoIterator<Item = SourceNode<'a>, IntoIter: DoubleEndedIterator>,
+    ) {
+        self.extend(nodes.into_iter().rev());
     }
 }

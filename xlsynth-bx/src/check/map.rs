@@ -108,7 +108,9 @@ impl BodyChecker<'_, '_> {
             ty: element.as_ref().clone(),
         };
         let (bindings, output) = match callback {
-            MapCallback::Lambda(map) => self.map_lambda_body(map, &parameter, id)?,
+            MapCallback::Lambda(map) => {
+                self.with_effect_scope(|checker| checker.map_lambda_body(map, &parameter, id))?
+            }
             MapCallback::Named(name, parametrics) => {
                 let callee = self.map_callee(name, |head| self.has_local_name(head))?;
                 if matches!(callee, MapCallee::Builtin("ceillog2")) && parametrics.is_empty() {

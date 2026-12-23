@@ -4,10 +4,45 @@
 //! Assertion labels identify source sites; a failure-only trace supplies
 //! the concrete operands of a failed equality at the comparison site.
 
-use super::{ExecutionError, Failure, TestBody, TestProgram, check_evaluation_layouts};
+use std::collections::BTreeMap;
+
+use super::{
+    AssertionSite, ExecutionError, Failure, TestBody, TestProgram, assertion_message,
+    check_evaluation_layouts,
+};
+use crate::typed::{CheckedBinding, TypedExprKind as K};
 use xlsynth_pir::ir::{Fn, Package};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir_compiler::{ExecutionOptions, PirFunctionCompiler};
+
+/// Index only checks retained after elaboration, not discarded witnesses,
+/// statically inactive branches or zero-trip loop bodies.
+pub(crate) fn assertion_sites(bindings: &[CheckedBinding]) -> BTreeMap<String, AssertionSite> {
+    let mut sites = BTreeMap::new();
+    let mut pending = vec![bindings];
+    while let Some(body) = pending.pop() {
+        for binding in body {
+            match &binding.value.kind {
+                K::TestAssert(check) => {
+                    sites.insert(
+                        check.ir_label(),
+                        AssertionSite {
+                            position: check.effect.position,
+                            message: check
+                                .expected
+                                .is_none()
+                                .then(|| assertion_message(check.label.as_deref())),
+                        },
+                    );
+                }
+                K::For(fold) if fold.effect.is_some() => pending.push(&fold.bindings),
+                K::Map(map) if map.effect.is_some() => pending.push(&map.bindings),
+                _ => { /* Pure bindings emit no test events. */ }
+            }
+        }
+    }
+    sites
+}
 
 /// The first assertion reported by either backend, with its diagnostic trace
 /// if it was an equality check.
@@ -137,6 +172,9 @@ mod tests {
         };
         let outer = loop_body(f).expect("table loop");
         let inner = loop_body(outer).expect("seeded loop");
+        // The enclosing if activates the call. Only a and b are captured
+        // after the index and carry, not a synthesized branch predicate.
+        assert_eq!(inner.params.len(), 4);
         for (body, data) in [(outer, Type::Tuple(vec![])), (inner, Type::Bits(8))] {
             let carry = Type::Tuple(vec![
                 Box::new(Type::Token),

@@ -17,6 +17,7 @@ mod quickcheck;
 mod simulation;
 mod trial_hierarchy;
 mod unit_function;
+pub(crate) use unit_function::assertion_sites;
 
 pub use prove::{BxProofCase, BxProofSuite, BxQuickCheckProof, prepare_quickcheck_proofs};
 

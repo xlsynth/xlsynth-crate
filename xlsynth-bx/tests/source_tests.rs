@@ -429,6 +429,34 @@ fn test_assertions_in_generic_match_arms_see_their_bindings() -> Result<(), Stri
 }
 
 #[test]
+fn discarded_loop_checks_only_run_in_the_first_matching_arm() -> Result<(), String> {
+    let report = run(r#"#[test] fn selected() {
+    for i in u8:0..3 {
+        if i != 0 {
+            let _ = match i {
+                1 => (),
+                0..=2 => {
+                    for (_, acc) in u8:0..2 {
+                        assert_eq(i, acc);
+                        acc + 1
+                    }(u8:2);
+                    assert!(false, "after loop");
+                },
+                _ => { assert!(false, "default"); },
+            };
+        }
+    }
+}"#)?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "suite.bx:8:25: test 'selected': assert_eq failed: actual bits[8]:2, expected bits[8]:3"
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn test_folds_report_the_first_failure_across_body_boundaries() -> Result<(), String> {
     let source = r#"#[test] fn before_loop() {
     assert_eq((u8:2 * 2) + 3, 8);

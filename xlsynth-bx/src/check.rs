@@ -3650,7 +3650,8 @@ struct BodyChecker<'a, 'm> {
     /// Counted bodies bind runtime loop values even outside a structural
     /// unroll.
     in_counted_body: bool,
-    test_guards: test_assertions::TestGuards,
+    effect_scopes: test_assertions::EffectScopes,
+    effect_order: BTreeMap<SourcePosition, Vec<usize>>,
     /// Permit runtime assertions in the lexical body of a `#[test] fn`.
     unit_test: bool,
     map_scope: Option<MapScope>,
@@ -4079,7 +4080,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             prepared_loop_iterables: BTreeMap::new(),
             prepared_map_lanes: BTreeMap::new(),
             in_counted_body: false,
-            test_guards: Default::default(),
+            effect_scopes: Default::default(),
+            effect_order: Default::default(),
             unit_test: false,
             map_scope: None,
             next_map: 1,
@@ -5095,10 +5097,19 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Preserve an effectful call even if its enclosing value is discarded
     /// or folds to a constant.
-    fn generated_expr(&mut self, value: TypedExpr) -> Result<TypedExpr, String> {
+    fn generated_expr(&mut self, mut value: TypedExpr) -> Result<TypedExpr, String> {
         self.charge_generated_layout(&value)?;
-        if self.unit_test && value.kind.has_assertions() {
-            return Ok(self.share_scoped_value(value));
+        if self.unit_test {
+            match &mut value.kind {
+                K::For(fold) if fold.trip_count != 0 => {
+                    fold.effect = self.effect_scopes.call(&fold.bindings)
+                }
+                K::Map(map) => map.effect = self.effect_scopes.call(&map.bindings),
+                _ => return Ok(value),
+            }
+            if value.kind.effect().is_some() {
+                return Ok(self.share_scoped_value(value));
+            }
         }
         Ok(value)
     }
@@ -5303,12 +5314,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 });
             }
             Expr::Match { subject, arms } => self.with_dslx_value_context(|checker| {
-                let mut selector = checker.match_selector(subject, arms)?;
-                checker.guard_test_match(&mut selector, arms);
+                let selector = checker.match_selector(subject, arms)?;
+                let selector = checker.enter_match(selector, arms);
                 let results: Vec<_> = arms.iter().map(|arm| &arm.value).collect();
                 let values = checker
                     .with_match_bytecode(|checker| checker.check_results(&results, expected))?;
-                checker.test_guards.leave(expr);
+                checker.effect_scopes.leave(expr);
                 let value = selector.with_values(&mut values.into_iter());
                 Ok((value.ty, value.kind))
             }),
@@ -5977,12 +5988,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.discard_temporary_statements(mark);
             return self.expr_in_group(arms[active], expected);
         }
-        let cond = self.guard_test_if(cond, arms);
+        let cond = self.enter_if(cond, arms);
         let [t, f] = self
             .check_results(&arms, expected)?
             .try_into()
             .expect("two checked branches");
-        self.test_guards.leave(expr);
+        self.effect_scopes.leave(expr);
         self.finish_expr(
             expr,
             expected,
@@ -6753,13 +6764,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 } => {
                     let cond = self.expr(condition, Some(&Type::Bool))?;
                     selectors.push(BranchSelector::If(
-                        self.guard_test_if(cond, [then_value, else_value]),
+                        self.enter_if(cond, [then_value, else_value]),
                     ));
                     branches.extend([then_value.as_ref(), else_value.as_ref()]);
                 }
                 Expr::Match { subject, arms } => {
-                    let mut selector = self.match_selector(subject, arms)?;
-                    self.guard_test_match(&mut selector, arms);
+                    let selector = self.match_selector(subject, arms)?;
+                    let selector = self.enter_match(selector, arms);
                     selectors.push(BranchSelector::Match(selector));
                     branches.extend(arms.iter().map(|arm| &arm.value));
                 }
@@ -6802,7 +6813,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         }
                     }
                 };
-                self.test_guards.leave(expr);
+                self.effect_scopes.leave(expr);
                 self.generated_expr(value)
             })
             .collect()

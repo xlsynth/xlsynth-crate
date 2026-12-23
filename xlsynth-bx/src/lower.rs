@@ -3,6 +3,7 @@
 //! Links checked BX declarations to IR functions and blocks and builds their
 //! enclosing hardware.
 
+mod effects;
 mod sources;
 mod validity;
 
@@ -799,7 +800,8 @@ struct LowerBody<'a, 'defs, 'p, S: BuilderState> {
     values: BTreeMap<String, BValue>,
     tuple_elements: HashMap<BValue, Vec<BValue>>,
     assertion_token: Option<BValue>,
-    test_failed: Option<BValue>,
+    /// True after the first failure or temporarily inside an inactive arm.
+    test_suppressed: Option<BValue>,
     empty_array_budget: &'a mut EmptyArrayBudget,
 }
 
@@ -1317,7 +1319,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             values: BTreeMap::new(),
             tuple_elements: HashMap::new(),
             assertion_token: None,
-            test_failed: None,
+            test_suppressed: None,
             empty_array_budget,
         }
     }
@@ -1330,18 +1332,18 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         }
     }
 
-    /// Pass only an ordering token and one sticky failure bit across an
-    /// effectful call. Neither backend needs to retain later diagnostics.
+    /// Pass only an ordering token and a diagnostic suppression bit across
+    /// an effectful call, regardless of the depth of the enclosing branches.
     fn pack_test_state(&mut self, value: BValue, effectful: bool) -> Result<BValue, BuilderError> {
         if !effectful {
             return Ok(value);
         }
         let token = self.effect_token()?;
-        let failed = match self.test_failed {
+        let suppressed = match self.test_suppressed {
             Some(failed) => failed,
             None => self.builder.literal(IrValue::bool(false))?,
         };
-        self.builder.tuple(&[token, failed, value])
+        self.builder.tuple(&[token, suppressed, value])
     }
 
     /// Continue the caller's assertion chain in a loop body, or vice versa.
@@ -1354,7 +1356,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             return Ok(value);
         }
         self.assertion_token = Some(self.builder.tuple_index(value, 0)?);
-        self.test_failed = Some(self.builder.tuple_index(value, 1)?);
+        self.test_suppressed = Some(self.builder.tuple_index(value, 1)?);
         self.builder.tuple_index(value, 2)
     }
 
@@ -1483,22 +1485,32 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
                 };
                 return self.select_value(selector, &cases, default);
             }
-            let mut alternatives = Vec::with_capacity(arm.patterns.len());
-            for pattern in &arm.patterns {
-                alternatives.push(self.lower_match_pattern(pattern, subject_value, &subject.ty)?);
-            }
-            let predicate = if let [only] = alternatives.as_slice() {
-                *only
-            } else {
-                let bits = self.builder.concat(&alternatives)?;
-                self.builder.or_reduce(bits)?
-            };
+            let predicate = self.match_alternatives(&arm.patterns, subject_value, &subject.ty)?;
             predicates.push(predicate);
             cases.push(self.expr(&arm.value)?);
         }
         Err(BuilderError::InvalidOperation(
             "match has no exhaustive arm".into(),
         ))
+    }
+
+    /// Share the pattern tests used for value selection and effect activation.
+    fn match_alternatives(
+        &mut self,
+        patterns: &[TypedMatchPattern],
+        subject: BValue,
+        ty: &Type,
+    ) -> Result<BValue, BuilderError> {
+        let mut alternatives = Vec::with_capacity(patterns.len());
+        for pattern in patterns {
+            alternatives.push(self.lower_match_pattern(pattern, subject, ty)?);
+        }
+        if let [only] = alternatives.as_slice() {
+            Ok(*only)
+        } else {
+            let bits = self.builder.concat(&alternatives)?;
+            self.builder.or_reduce(bits)
+        }
     }
 
     /// Combine the predicates of constrained tuple members and compare scalar
@@ -1572,19 +1584,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         output: &TypedExpr,
         output_origin: Option<SourceSpan>,
     ) -> Result<BValue, BuilderError> {
-        for binding in bindings {
-            if binding.origin.is_some() {
-                self.set_source(binding.origin)?;
-            }
-            if !binding
-                .usage()
-                .runtime(self.destination.evaluate_test_discards)
-            {
-                continue;
-            }
-            let value = self.expr(&binding.value)?;
-            self.values.insert(binding.name.clone(), value);
-        }
+        self.lower_bindings(bindings)?;
         if output_origin.is_some() {
             self.set_source(output_origin)?;
         }
@@ -1601,10 +1601,11 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         {
             return self.builder.map_with_signature(array, target);
         }
+        let effectful = map.effect.is_some();
         let symbol = self.destination.body_symbol("map");
         let mut builder = FnBuilder::new(&symbol);
         let element_ty = self.layouts.lower(&map.element.ty)?;
-        let element_ty = if map.has_assertions {
+        let element_ty = if effectful {
             ir::Type::Tuple(vec![
                 Box::new(ir::Type::Token),
                 Box::new(ir::Type::Bits(1)),
@@ -1624,20 +1625,20 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             self.empty_array_budget,
         );
         body.values = captures;
-        let element = body.unpack_test_state(element, map.has_assertions)?;
+        let element = body.unpack_test_state(element, effectful)?;
         body.values.insert(map.element.name.clone(), element);
         let result = body.bound_expr(&map.bindings, &map.output, None)?;
-        let result = body.pack_test_state(result, map.has_assertions)?;
+        let result = body.pack_test_state(result, effectful)?;
         let member = body.destination.batch.append(body.builder, result)?;
         let PackageMember::Function(function) = &self.destination.batch.package().members[member]
         else {
             unreachable!("appended map callback is a function");
         };
-        if capture_wires.is_empty() && !map.has_assertions {
+        if capture_wires.is_empty() && !effectful {
             return self.builder.map(array, function);
         }
         let callback = InvokeSignature::from_function(function)?;
-        self.captured_map(array, &callback, &capture_wires, map.has_assertions)
+        self.captured_map(array, &callback, &capture_wires, effectful)
     }
 
     /// Broadcast the first real result to seed the output, then replace each
@@ -1750,7 +1751,8 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         if fold.trip_count == 0 {
             return Ok(carry);
         }
-        let carry = self.pack_test_state(carry, fold.has_assertions)?;
+        let effectful = fold.effect.is_some();
+        let carry = self.pack_test_state(carry, effectful)?;
         let mut invariants = Vec::new();
         let symbol = self.destination.body_symbol("for");
         let mut builder = FnBuilder::new(&symbol);
@@ -1777,7 +1779,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             self.empty_array_budget,
         );
         body.values = captures;
-        let accumulator = body.unpack_test_state(accumulator, fold.has_assertions)?;
+        let accumulator = body.unpack_test_state(accumulator, effectful)?;
         body.values
             .insert(fold.accumulator.name.clone(), accumulator);
         let index = if fold.reverse && fold.trip_count > 1 {
@@ -1806,7 +1808,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         };
         body.values.insert(fold.element.name.clone(), element);
         let result = body.bound_expr(&fold.bindings, &fold.output, None)?;
-        let result = body.pack_test_state(result, fold.has_assertions)?;
+        let result = body.pack_test_state(result, effectful)?;
         let index = body.destination.batch.append(body.builder, result)?;
         let PackageMember::Function(function) = &self.destination.batch.package().members[index]
         else {
@@ -1815,7 +1817,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         let result = self
             .builder
             .counted_for(carry, fold.trip_count, 1, function, &invariants)?;
-        self.unpack_test_state(result, fold.has_assertions)
+        self.unpack_test_state(result, effectful)
     }
 
     /// Lowers a checked expression at the current instant, without inserting
@@ -1922,19 +1924,14 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
                 } else {
                     actual
                 };
-                if let Some(active) = &check.active {
-                    let active = self.expr(active)?;
-                    let inactive = self.builder.not(active)?;
-                    pass = self.builder.or(inactive, pass)?;
-                }
                 let failure = self.builder.not(pass)?;
-                if let Some(previous) = self.test_failed {
-                    self.test_failed = Some(self.builder.or(previous, failure)?);
+                if let Some(previous) = self.test_suppressed {
+                    self.test_suppressed = Some(self.builder.or(previous, failure)?);
                     pass = self.builder.or(previous, pass)?;
                 } else {
-                    self.test_failed = Some(failure);
+                    self.test_suppressed = Some(failure);
                 }
-                self.emit_assert(pass, check.position, Some(&check.ir_label()))?;
+                self.emit_assert(pass, check.effect.position, Some(&check.ir_label()))?;
                 if let Some(expected) = expected {
                     // Assert messages are static. Trace the operands at the
                     // failure site rather than threading them out of a loop.

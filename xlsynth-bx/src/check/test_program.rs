@@ -11,7 +11,8 @@ use super::{
     TypedExpr, TypedIterable,
 };
 use crate::ast::{
-    BindingPattern, Param, QuickCheckSignature, TestDecl, TestKind, TestStmt, TestStmtKind, Type,
+    BindingPattern, Param, QuickCheckSignature, SourceNode, TestDecl, TestKind, TestStmt,
+    TestStmtKind, Type,
 };
 use crate::test_runner::{
     TestAction, TestBody, TestIterable, TestProgram, TestStep, TestSuite, input_name,
@@ -121,6 +122,9 @@ impl<'m> BodyChecker<'_, 'm> {
             // The parser already checked the fixed () -> () signature.
             // Tests need no entry in the design's callable interface table.
             self.unit_test = true;
+            self.effect_order = SourceNode::Expression(&function.body)
+                .test_sites(|position, path| (position, path.to_vec()))
+                .collect();
             let mut checked = self
                 .check_function_body(function, &function.params, &function.result)
                 .map_err(|error| {
@@ -133,8 +137,7 @@ impl<'m> BodyChecker<'_, 'm> {
                     }
                 })?;
             checked.name.clone_from(&harness);
-            let sites =
-                super::test_assertions::order_assertions(&function.body, &mut checked.bindings);
+            let sites = crate::test_runner::assertion_sites(&checked.bindings);
             functions.push(checked);
             suite.programs.push(TestProgram {
                 name: test.name.clone(),

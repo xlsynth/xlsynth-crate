@@ -577,7 +577,7 @@ impl<'m> BodyChecker<'_, 'm> {
             let (selectors, branches) = self.result_branches(items)?;
             let Some(values) = self.infer_constructors(&branches, infer_literal_widths)? else {
                 for expr in items {
-                    self.test_guards.leave(expr);
+                    self.effect_scopes.leave(expr);
                 }
                 return Ok(None);
             };
@@ -1026,7 +1026,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 // A whole-argument witness was already checked (including
                 // its assertions) before its branches were split apart.
                 if checked_type.is_none() {
-                    self.test_guards.leave(expr);
+                    self.effect_scopes.leave(expr);
                 }
                 if checked_type
                     .as_ref()
