@@ -1464,16 +1464,12 @@ fn rejects_invalid_conflicting_and_unreachable_hoists() {
 }
 
 #[test]
-fn scoped_hoist_starts_below_unnamed_ancestors_and_requires_every_specialization() {
+fn scoped_hoist_matches_the_exact_block_below_unnamed_ancestors() {
     let source = r#"package design
 block leaf() {}
-#[source_block("other.bx:Lane")]
-block unused() {}
-#[source_block("lib.bx:Lane")]
 block lane_a() {
   instantiation first(block=leaf, source_name=tap, kind=block)
 }
-#[source_block("lib.bx:Lane")]
 block lane_b() {
   instantiation second(block=leaf, source_name=tap, kind=block)
 }
@@ -1483,35 +1479,32 @@ top block design() {
 }
 "#;
     let mut spec = hoist("tap", None, &[], &[]);
-    spec.target.scope = Some(xlsynth_pir::instance_path::BlockReference {
-        block_name: "Lane".to_string(),
-        source_file: None,
-    });
+    spec.target.scope = Some("lane_a".into());
     let run = |text: &str| {
         let package = Parser::new(text).parse_and_verify_package().unwrap();
         hoist_paths(&package, "design", "core", std::slice::from_ref(&spec))
     };
-    let single = source.replace("  instantiation b(block=lane_b, kind=block)", "");
-    let (_, manifest) = run(&single).unwrap();
+    let (_, manifest) = run(source).unwrap();
     let instances = &manifest.modules["core"].instances;
     assert_eq!(instances.len(), 1);
     assert_eq!(instances[0].instance_path, "a.tap");
     assert_eq!(instances[0].wiring.path, ["a", "first"]);
 
-    let error = run(source).unwrap_err().to_string();
+    let repeated = source.replace("b(block=lane_b,", "b(block=lane_a,");
+    let error = run(&repeated).unwrap_err().to_string();
     assert!(
         error.contains("a.tap") && error.contains("b.tap") && error.contains("separate hoists"),
         "{error}"
     );
 
-    let missing = source.replace("second(block=leaf, source_name=tap,", "second(block=leaf,");
+    let missing = source.replace("first(block=leaf, source_name=tap,", "first(block=leaf,");
     let error = run(&missing).unwrap_err().to_string();
     assert!(
-        error.contains("Lane/tap") && error.contains("lane_b"),
+        error.contains("lane_a/tap") && error.contains("matches no reachable"),
         "{error}"
     );
 
-    let collision = source.replace("a(block=lane_a,", "a(block=lane_a, source_name=b,");
+    let collision = repeated.replace("a(block=lane_a,", "a(block=lane_a, source_name=b,");
     let error = run(&collision).unwrap_err().to_string();
     assert!(
         error.contains("ambiguous manifest path 'design.b'"),

@@ -197,7 +197,7 @@ hoists {
   ports { instance_port: "out" hoisted_port: "rhs_result" }
 }
 hoists {
-  target { scope { source_file: "filters.bx" block_name: "delta" } path: "first_delay" }
+  target { path: "first_delay" }
   ports { instance_port: "x" external: true }
   ports { instance_port: "out" hoisted_port: "first_result" }
 }

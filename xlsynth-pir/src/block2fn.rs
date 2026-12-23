@@ -376,9 +376,6 @@ fn project_block_interface(block: &Block, package: Option<&ir::Package>) -> Resu
         .map(|port| block.output_value(port))
         .collect::<Vec<_>>();
     let mut graph = block.graph.clone();
-    graph
-        .outer_attrs
-        .retain(|attr| attr.as_source_block().is_none());
     let users = compute_users(block);
     let mut params = Vec::new();
     for port in block.input_ports() {

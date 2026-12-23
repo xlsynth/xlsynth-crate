@@ -68,7 +68,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use xlsynth::dslx;
-use xlsynth_pir::ir::{FileTable, Package, PackageMember};
+use xlsynth_pir::ir::{FileTable, Package};
 use xlsynth_pir::source_map::SourceRange;
 
 /// Search paths for BX and DSLX imports and their dependencies.
@@ -175,43 +175,8 @@ pub fn compile_source_file_with_import_paths(
     tracking: Option<SourceTracking>,
     dependencies: Option<&mut BTreeSet<PathBuf>>,
 ) -> Result<CompiledFile, String> {
-    compile_source_module(
-        source,
-        path,
-        None,
-        options,
-        package,
-        reset,
-        tracking,
-        dependencies,
-    )
-}
-
-/// Compile a file with an optional logical module name for block declarations.
-/// The physical input path is still used for diagnostics and source positions.
-#[allow(clippy::too_many_arguments)]
-pub fn compile_source_module(
-    source: &str,
-    path: &Path,
-    module_name: Option<&str>,
-    options: &ImportOptions<'_>,
-    package: Package,
-    reset: ResetBehavior,
-    tracking: Option<SourceTracking>,
-    dependencies: Option<&mut BTreeSet<PathBuf>>,
-) -> Result<CompiledFile, String> {
     let mut checked = check_source(source, options, tracking.is_some(), dependencies)?;
     set_root_path(&mut checked, path);
-    let root_file = match module_name {
-        Some(module) => module_file(module)?,
-        None => format!(
-            "{}.bx",
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or("invalid BX file name")?
-        ),
-    };
-    checked.set_root_file(&package, root_file)?;
     let (package, source_ranges) = match tracking {
         Some(tracking) => lower::lower_module_with_sources(&checked, package, reset, tracking)?,
         None => (lower_module(&checked, package, reset)?, Vec::new()),
@@ -221,52 +186,6 @@ pub fn compile_source_module(
         warnings: checked.warnings,
         source_ranges,
     })
-}
-
-fn module_file(module: &str) -> Result<String, String> {
-    if !module
-        .split('.')
-        .all(xlsynth_pir::ir_utils::is_valid_identifier_name)
-    {
-        return Err(format!("invalid BX module name '{module}'"));
-    }
-    Ok(format!("{}.bx", module.replace('.', "/")))
-}
-
-impl CheckedModule {
-    /// The root must not redeclare a linked or imported block. Imports can
-    /// refer to the same library in both the root and its linked package.
-    fn set_root_file(&mut self, package: &Package, file: String) -> Result<(), String> {
-        let names: BTreeSet<_> = self
-            .blocks
-            .iter()
-            .map(|block| block.source_name.as_str())
-            .filter(|name| library_item(name).is_none())
-            .collect();
-        let check = |other: &str, name: &str| {
-            if other == file && names.contains(name) {
-                Err(format!(
-                    "conflicting BX block declarations for '{file}:{name}'"
-                ))
-            } else {
-                Ok(())
-            }
-        };
-        for member in &package.members {
-            if let PackageMember::Block(block) = member
-                && let Some((other, name)) = block.source_block()
-            {
-                check(other, name)?;
-            }
-        }
-        for block in &self.blocks {
-            if let Some((module, name)) = library_item(&block.source_name) {
-                check(&module_file(module)?, name)?;
-            }
-        }
-        self.root_file = Some(file);
-        Ok(())
-    }
 }
 
 fn set_root_path(checked: &mut CheckedModule, path: &Path) {
@@ -457,24 +376,9 @@ pub fn compile_with_source(
     reset: ResetBehavior,
     options: &ImportOptions<'_>,
 ) -> Result<CompiledModule, String> {
-    compile_module_with_source(source, package, reset, options, None)
-}
-
-/// Like [`compile_with_source`], with an optional dotted root module for PIR
-/// block identities.
-pub fn compile_module_with_source(
-    source: &str,
-    package: Package,
-    reset: ResetBehavior,
-    options: &ImportOptions<'_>,
-    module_name: Option<&str>,
-) -> Result<CompiledModule, String> {
     let mut modules = Vec::new();
-    let (source, mut checked, sources) =
+    let (source, checked, sources) =
         check_linked_source(source, options, TypeCapture::Structs, |m| modules.push(m))?;
-    if let Some(module) = module_name {
-        checked.set_root_file(&package, module_file(module)?)?;
-    }
     let mut modules = modules.into_iter();
     let mut imports = Vec::new();
     let lowered = lower::lower_with_imports(&checked, package, reset, |linked| {

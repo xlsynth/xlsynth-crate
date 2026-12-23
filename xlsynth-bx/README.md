@@ -2524,16 +2524,17 @@ a zero index and retains its dimension of size 1.
 
 For upstream XLS tools, use `--ir-format=xls-compatible`. Both
 [`--extension-lowering` strategies](../xlsynth-driver/README.md#ir-output-formats)
-preserve the concrete hardware names while omitting source block identities,
-source names and replica metadata.
+preserve the concrete hardware names while omitting source names and
+replica metadata.
 
 ### Selecting named instances for hoisting
 
 Naming a child leaves the hierarchy intact. [`ir-block-hoist`](../xlsynth-driver/README.md#ir-block-hoist)
 and [`ir-block-replace`](../xlsynth-driver/README.md#ir-block-replace) share the
 same [scoped paths](../xlsynth-driver/README.md#scoped-instance-paths).
-Each path component must match an
-explicit `#[instance_name("...")]` attribute in BX.
+An optional `scope` names a concrete block exactly as printed in PIR.
+Each path component must match an explicit `#[instance_name("...")]`
+attribute in BX.
 In the example above, `left` selects the first block instantiation.
 Neither the result binding `a` nor the implicit hardware name `b` is
 selectable.

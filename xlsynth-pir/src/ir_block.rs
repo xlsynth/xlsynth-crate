@@ -118,13 +118,6 @@ impl DerefMut for Block {
 }
 
 impl Block {
-    /// The logical source file and unspecialized name of this declaration.
-    pub fn source_block(&self) -> Option<(&str, &str)> {
-        self.outer_attrs
-            .iter()
-            .find_map(|attr| attr.as_source_block())
-    }
-
     /// Index register reads and writes in one pass over the graph. Only
     /// declared registers are included; use the verifier to check malformed IR.
     pub fn register_accesses(&self) -> RegisterAccesses<'_> {

@@ -61,7 +61,6 @@ pub block design(clk, x: u7[3], y: u12[3]) -> (u7[3], u7[3], u12[3]) {
             tracking,
         )?;
         let top = compiled.package.get_top_block().unwrap();
-        assert_eq!(top.source_block(), Some(("top.bx", "design")));
         let [a, b, c] = top.instantiations.as_slice() else {
             panic!("expected three delay_lines instantiations")
         };
@@ -80,10 +79,6 @@ pub block design(clk, x: u7[3], y: u12[3]) -> (u7[3], u7[3], u12[3]) {
         );
         for symbol in [&a.block, &c.block] {
             let lines = compiled.package.get_block(symbol).unwrap();
-            assert_eq!(
-                lines.source_block(),
-                Some(("pipeline/delays.bx", "delay_lines"))
-            );
             let names = [
                 "tap_0_0", "tap_0_1", "tap_1_0", "tap_1_1", "tap_2_0", "tap_2_1",
             ];

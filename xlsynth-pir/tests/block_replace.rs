@@ -3,7 +3,7 @@
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit, test_fixtures};
 use xlsynth_pir::block_replace::{Implementation, Replacement, replace_instances};
-use xlsynth_pir::instance_path::{BlockReference, ScopedInstancePath};
+use xlsynth_pir::instance_path::ScopedInstancePath;
 use xlsynth_pir::ir_parser::Parser;
 
 const DESIGN: &str = r#"package design
@@ -11,7 +11,6 @@ block identity(d: bits[8], q: bits[8]) {
   d: bits[8] = input_port(name=d, id=1)
   q: () = output_port(d, name=q, id=2)
 }
-#[source_block("ip/chain.bx:chain")]
 block chain(d: bits[8], q: bits[8]) {
   instantiation step(block=identity, source_name=step, kind=block)
   d: bits[8] = input_port(name=d, id=3)
@@ -64,7 +63,6 @@ fn distinct_paths_share_only_identical_edits_and_use_named_ports() {
     assert_eq!(instances[2].block, "chain");
     assert_ne!(instances[0].block, instances[2].block);
     let variant = result.get_block(&instances[0].block).unwrap();
-    assert_eq!(variant.source_block(), Some(("ip/chain.bx", "chain")));
     assert_eq!(
         variant.instantiations[0].source_name.as_deref(),
         Some("step")
@@ -138,10 +136,7 @@ fn unscoped_sites_match_all_uses_but_only_below_the_selected_top() {
 fn scoped_rule_follows_unnamed_ancestors_and_conflicts_per_occurrence() {
     let package = Parser::new(DESIGN).parse_and_verify_package().unwrap();
     let mut rule = replace(&["step"], "invert");
-    rule.targets[0].scope = Some(BlockReference {
-        source_file: None,
-        block_name: "chain".into(),
-    });
+    rule.targets[0].scope = Some("chain".into());
     let result = replace_instances(&package, "design", std::slice::from_ref(&rule)).unwrap();
     let parents = &result.get_top_block().unwrap().instantiations;
     assert!(parents.iter().all(|inst| inst.block == parents[0].block));
@@ -150,6 +145,12 @@ fn scoped_rule_follows_unnamed_ancestors_and_conflicts_per_occurrence() {
     assert_eq!(
         result.get_block("chain").unwrap().instantiations[0].block,
         "identity"
+    );
+    // Only the specialized variant is reachable after the first pass.
+    let err = replace_instances(&result, "design", std::slice::from_ref(&rule)).unwrap_err();
+    assert!(
+        err.contains("no reachable block") && err.contains("chain"),
+        "{err}"
     );
     for other in [
         replace(&["first", "step"], "invert"),

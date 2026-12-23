@@ -1154,22 +1154,20 @@ complete match.
 targets { path: ["left", "tap"] }
 ```
 
-To anchor the first step at a particular block declaration, specify
-`scope`. For example, if the top block is `pair`, this selects its
-`left.tap` and leaves `outer.left.tap` alone.
+To anchor the path at every reachable use of a particular block, set
+`scope` to the exact block name printed in the input PIR. For example, if
+the top block is `pair`, this selects its `left.tap` and leaves
+`outer.left.tap` alone.
 
 ```textproto
-targets { scope { block_name: "pair" } path: ["left", "tap"] }
+targets { scope: "pair" path: ["left", "tap"] }
 ```
 
-The scope must identify one reachable source declaration. If two modules
-define `lane`, add `source_file: "ip/filters.bx"` inside `scope`. The file
-is relative to the import root. For a directly compiled file, `bx2ir`
-uses the filename by default. Pass `--module-name ip.filters` to record
-`ip/filters.bx`. Each specialization carries the same PIR attribute
-`#[source_block("ip/filters.bx:lane")]`. A scoped path must exist in
-every reachable specialization of its declaration. Replicas at one site
-within a parent must all instantiate the same concrete block.
+Each specialization of a parametric BX block has its own PIR name. A
+scope selects just that specialization. To match several specializations,
+name each one separately or omit the scope to search the entire reachable
+hierarchy. Replicas at one site within a parent must all instantiate the
+same concrete block.
 
 ### `ir-block-replace`
 

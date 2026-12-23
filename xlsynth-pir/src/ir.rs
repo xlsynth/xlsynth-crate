@@ -1259,11 +1259,6 @@ pub struct ForeignFunctionData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OuterAttributeKind {
     NonSynth,
-    /// Original block declaration shared by all concrete specializations.
-    SourceBlock {
-        file: String,
-        name: String,
-    },
     InitiationInterval(i64),
     FfiProto(ForeignFunctionData),
     /// The C-unescaped module signature textproto, which may contain non-UTF-8
@@ -1283,43 +1278,7 @@ pub struct OuterAttribute {
     source: String,
 }
 
-impl OuterAttributeKind {
-    pub(crate) fn source_block(file: &str, name: &str) -> Result<Self, String> {
-        if !crate::ir_utils::is_valid_identifier_name(name)
-            || !file.ends_with(".bx")
-            || file.contains([':', '\\'])
-            || file.split('/').any(|part| matches!(part, "" | "." | ".."))
-            || file.chars().any(char::is_control)
-        {
-            return Err(format!(
-                "invalid source_block '{file}:{name}': expected a relative BX file and a block identifier"
-            ));
-        }
-        Ok(Self::SourceBlock {
-            file: file.to_owned(),
-            name: name.to_owned(),
-        })
-    }
-}
-
 impl OuterAttribute {
-    /// Describe the original declaration using its logical source path.
-    pub fn source_block(file: &str, name: &str) -> Result<Self, String> {
-        let kind = OuterAttributeKind::source_block(file, name)?;
-        let source = format!(
-            r#"#[source_block("{}:{name}")]"#,
-            escape_xls_ir_string(file)
-        );
-        Ok(Self::new(kind, source))
-    }
-
-    pub(crate) fn as_source_block(&self) -> Option<(&str, &str)> {
-        match self.kind() {
-            OuterAttributeKind::SourceBlock { file, name } => Some((file, name)),
-            _ => None,
-        }
-    }
-
     pub(crate) fn new(kind: OuterAttributeKind, source: String) -> Self {
         Self { kind, source }
     }
@@ -2120,7 +2079,6 @@ impl Package {
             let block_uses_extensions = match member {
                 PackageMember::Block(block) => {
                     !block.inout_nets.is_empty()
-                        || block.source_block().is_some()
                         || block.instantiations.iter().any(|instance| {
                             instance.source_name.is_some() || instance.kind.is_external_block()
                         })

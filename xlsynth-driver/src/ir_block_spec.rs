@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Arg, Command, value_parser};
 use prost_reflect::{DescriptorPool, DynamicMessage};
-use xlsynth_pir::instance_path::{BlockReference, ScopedInstancePath};
+use xlsynth_pir::instance_path::ScopedInstancePath;
 use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_parser::Parser;
 
@@ -63,13 +63,9 @@ pub fn read_config<T: prost::Name + Default>(path: &Path) -> Result<T> {
     )
 }
 
-/// Preserve the difference between an omitted scope and a malformed scope.
 pub fn target(target: xlsynth::instance::ScopedInstancePath) -> ScopedInstancePath {
     ScopedInstancePath {
-        scope: target.scope.map(|block| BlockReference {
-            source_file: block.source_file,
-            block_name: block.block_name,
-        }),
+        scope: target.scope,
         path: target.path,
     }
 }
