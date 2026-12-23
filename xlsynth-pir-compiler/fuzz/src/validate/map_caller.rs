@@ -174,7 +174,7 @@ pub(super) fn check(
     {
         let n = b.ins().iconst(types::I64, bytes as i64);
         b.ins().call(r, &[output, results, n]);
-    } else if bytes <= 32 {
+    } else if bytes <= 128 {
         inline_copy(&mut b, output, results, bytes as i32);
     } else {
         return Err(Failure("missing map result copy".into()));
@@ -198,7 +198,7 @@ pub(super) fn check(
 fn inline_copy(b: &mut FuncCursor, output: Value, results: Value, bytes: i32) {
     let mut chunks = vec![];
     let mut offset = 0;
-    for ty in [types::I64, types::I32, types::I16, types::I8] {
+    for ty in [types::I8X16, types::I64, types::I32, types::I16, types::I8] {
         let size = ty.bytes() as i32;
         while offset + size <= bytes {
             let v = b.ins().load(ty, MemFlags::new(), results, offset);
@@ -219,28 +219,40 @@ mod tests {
 
     use super::*;
 
-    /// A short scalar loop with unequal element strides.
-    fn scalar_map() -> PackageClif {
-        let package = Parser::new(
+    /// A scalar loop with unequal element strides.
+    fn scalar_map(count: usize) -> PackageClif {
+        let package = Parser::new(&format!(
             r#"package test
 
-fn shrink(x: bits[17] id=1) -> bits[7] {
+fn shrink(x: bits[17] id=1) -> bits[7] {{
   ret y: bits[7] = bit_slice(x, start=4, width=7, id=2)
-}
+}}
 
-top fn f(xs: bits[17][15] id=3) -> bits[7][15] {
-  ret ys: bits[7][15] = map(xs, to_apply=shrink, id=4)
-}
+top fn f(xs: bits[17][{count}] id=3) -> bits[7][{count}] {{
+  ret ys: bits[7][{count}] = map(xs, to_apply=shrink, id=4)
+}}
 "#,
-        )
+        ))
         .parse_and_validate_package()
         .unwrap();
         lower_package_to_clif(&package).unwrap()
     }
 
     #[test]
+    fn checks_inline_and_libcall_map_result_copies() {
+        // A full vector and every scalar tail size, plus both call boundaries.
+        for count in [31, 32, 33, 127, 128, 129] {
+            let code = scalar_map(count);
+            assert!(matches!(
+                check(&code, count, 17, 7).unwrap(),
+                Target::Scalar(..)
+            ));
+        }
+    }
+
+    #[test]
     fn rejects_wrong_count_stride_scratch_and_call_arguments() {
-        let mut code = scalar_map();
+        let mut code = scalar_map(15);
         assert!(matches!(
             check(&code, 15, 17, 7).unwrap(),
             Target::Scalar(..)
@@ -282,7 +294,7 @@ top fn f(xs: bits[17][15] id=3) -> bits[7][15] {
     /// caller.
     #[test]
     fn batch_caller_checks_runner_kernel_and_stride_order() {
-        let mut code = scalar_map();
+        let mut code = scalar_map(15);
         let original = code.entry_function();
         let mut caller =
             Function::with_name_signature(original.name.clone(), original.signature.clone());

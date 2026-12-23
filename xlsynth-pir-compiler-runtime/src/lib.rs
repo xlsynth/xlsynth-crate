@@ -1602,6 +1602,106 @@ unsafe fn shift_wide_limbs(
     }
 }
 
+/// Negate one limb of a two's-complement value, starting with a carry of one.
+fn negate_limb(limb: u64, carry: &mut bool) -> u64 {
+    let (value, overflow) = (!limb).overflowing_add(u64::from(*carry));
+    *carry = overflow;
+    value
+}
+
+/// Read the magnitude low limb first without allocating a temporary operand.
+fn magnitude_limbs(
+    limbs: &[u64],
+    bit_count: usize,
+    negative: bool,
+) -> impl Iterator<Item = u64> + Clone {
+    let mut carry = true;
+    let mask = top_limb_mask(bit_count);
+    limbs.iter().enumerate().map(move |(i, &limb)| {
+        let word = if negative {
+            negate_limb(limb, &mut carry)
+        } else {
+            limb
+        };
+        // Negating modulo the input width also handles the most negative value.
+        if i + 1 == limbs.len() {
+            word & mask
+        } else {
+            word
+        }
+    })
+}
+
+/// Multiply magnitudes into the destination, discarding partial products above
+/// its width. Even a much wider result needs only one pass to restore its sign.
+///
+/// # Safety
+///
+/// Pointer requirements match [`xlsynth_pir_runtime_wide_binop`].
+unsafe fn multiply_wide_limbs(
+    dst: *mut u64,
+    dst_bit_count: usize,
+    lhs: *const u64,
+    lhs_bit_count: usize,
+    rhs: *const u64,
+    rhs_bit_count: usize,
+    signed: bool,
+) {
+    if dst_bit_count == 0 {
+        return;
+    }
+    let dst_count = dst_bit_count.div_ceil(u64::BITS as usize);
+    // SAFETY: the destination is writable for dst_count limbs. Initialize
+    // all of them before creating a slice or accumulating partial products.
+    unsafe { dst.write_bytes(0, dst_count) };
+    if lhs_bit_count == 0 || rhs_bit_count == 0 {
+        // A zero-width operand can have a null pointer.
+        return;
+    }
+    // SAFETY: all buffers have nonzero lengths and the initialized output is
+    // disjoint from both inputs under the runtime ABI.
+    let (dst, lhs, rhs) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(dst, dst_count),
+            std::slice::from_raw_parts(lhs, lhs_bit_count.div_ceil(u64::BITS as usize)),
+            std::slice::from_raw_parts(rhs, rhs_bit_count.div_ceil(u64::BITS as usize)),
+        )
+    };
+    let negative = |limbs: &[u64], bits: usize| {
+        signed && limbs[limbs.len() - 1] & (1 << ((bits - 1) % u64::BITS as usize)) != 0
+    };
+    let lhs_negative = negative(lhs, lhs_bit_count);
+    let rhs_negative = negative(rhs, rhs_bit_count);
+    let rhs_words = magnitude_limbs(rhs, rhs_bit_count, rhs_negative);
+    for (i, x) in magnitude_limbs(lhs, lhs_bit_count, lhs_negative)
+        .take(dst_count)
+        .enumerate()
+    {
+        if x == 0 {
+            continue;
+        }
+        let row = &mut dst[i..];
+        let mut carry = 0u128;
+        for (word, y) in row.iter_mut().zip(rhs_words.clone()) {
+            // A limb product plus two full limbs still fits in u128.
+            let sum = u128::from(x) * u128::from(y) + u128::from(*word) + carry;
+            *word = sum as u64;
+            carry = sum >> u64::BITS;
+        }
+        // Earlier rows stop before this limb, so no further addition is needed.
+        if let Some(next) = row.get_mut(rhs.len()) {
+            *next = carry as u64;
+        }
+    }
+    if lhs_negative != rhs_negative {
+        let mut carry = true;
+        for word in dst.iter_mut() {
+            *word = negate_limb(*word, &mut carry);
+        }
+    }
+    dst[dst_count - 1] &= top_limb_mask(dst_bit_count);
+}
+
 /// Reads a fixed-width value from least-significant-first native `u64` limbs.
 ///
 /// # Safety
@@ -1699,6 +1799,21 @@ pub unsafe extern "C" fn xlsynth_pir_runtime_wide_binop(
     let Some(operation) = WideBinaryOp::from_abi(operation) else {
         return;
     };
+    if matches!(operation, WideBinaryOp::Umul | WideBinaryOp::Smul) {
+        // SAFETY: forwarded from this callback's pointer contract.
+        unsafe {
+            multiply_wide_limbs(
+                dst,
+                dst_bit_count,
+                lhs,
+                lhs_bit_count,
+                rhs,
+                rhs_bit_count,
+                operation == WideBinaryOp::Smul,
+            )
+        };
+        return;
+    }
     if matches!(
         operation,
         WideBinaryOp::Shll | WideBinaryOp::Shrl | WideBinaryOp::Shra
@@ -1722,11 +1837,6 @@ pub unsafe extern "C" fn xlsynth_pir_runtime_wide_binop(
     // SAFETY: forwarded from this callback's pointer contract.
     let rhs_unsigned = unsafe { read_wide_bits(rhs, rhs_bit_count) };
     let result = match operation {
-        WideBinaryOp::Umul => truncate_unsigned(lhs_unsigned * rhs_unsigned, dst_bit_count),
-        WideBinaryOp::Smul => truncate_signed(
-            as_signed(lhs_unsigned, lhs_bit_count) * as_signed(rhs_unsigned, rhs_bit_count),
-            dst_bit_count,
-        ),
         WideBinaryOp::Udiv => {
             if rhs_unsigned == BigUint::from(0u8) {
                 bit_mask(dst_bit_count)
@@ -1760,8 +1870,12 @@ pub unsafe extern "C" fn xlsynth_pir_runtime_wide_binop(
                 truncate_signed(lhs_signed % rhs_signed, dst_bit_count)
             }
         }
-        WideBinaryOp::Shll | WideBinaryOp::Shrl | WideBinaryOp::Shra => {
-            unreachable!("wide shifts return through the allocation-free limb path")
+        WideBinaryOp::Umul
+        | WideBinaryOp::Smul
+        | WideBinaryOp::Shll
+        | WideBinaryOp::Shrl
+        | WideBinaryOp::Shra => {
+            unreachable!("wide products and shifts return through the allocation-free limb path")
         }
     };
     // SAFETY: forwarded from this callback's pointer contract.
@@ -2719,6 +2833,74 @@ mod tests {
     }
 
     #[test]
+    fn wide_products_match_bigint_reference() {
+        // Include dirty padding, carries across word boundaries, and the
+        // most negative signed value with entire zero limbs below the sign.
+        let operands: &[(usize, &[u64])] = &[
+            (0, &[]),
+            (1, &[1]),
+            (7, &[0xffff_ffff_ffff_ff85]),
+            (64, &[u64::MAX]),
+            (65, &[0, 1]),
+            (127, &[u64::MAX, u64::MAX]),
+            (128, &[0, 1 << 63]),
+            (129, &[7, u64::MAX, u64::MAX - 1]),
+            (191, &[0x4321_9876, 0, 0x4567_1234_9876_5432]),
+            (256, &[u64::MAX; 4]),
+            (321, &[0, 0, 0, 0, 0, 1]),
+        ];
+        for &(lhs_bits, lhs) in operands {
+            for &(rhs_bits, rhs) in operands {
+                assert_eq!(lhs.len(), lhs_bits.div_ceil(64));
+                assert_eq!(rhs.len(), rhs_bits.div_ceil(64));
+                // SAFETY: both inputs have the required number of limbs.
+                let x = unsafe { read_wide_bits(lhs.as_ptr(), lhs_bits) };
+                let y = unsafe { read_wide_bits(rhs.as_ptr(), rhs_bits) };
+                let signed = as_signed(x.clone(), lhs_bits) * as_signed(y.clone(), rhs_bits);
+                let unsigned = x * y;
+                for bits in [
+                    0usize,
+                    1,
+                    63,
+                    64,
+                    65,
+                    127,
+                    128,
+                    193,
+                    lhs_bits + rhs_bits,
+                    1025,
+                ] {
+                    for (op, expected) in [
+                        (
+                            WideBinaryOp::Umul,
+                            truncate_unsigned(unsigned.clone(), bits),
+                        ),
+                        (WideBinaryOp::Smul, truncate_signed(signed.clone(), bits)),
+                    ] {
+                        let mut output = vec![u64::MAX; bits.div_ceil(64)];
+                        // SAFETY: output is a separate buffer sized for the
+                        // result.
+                        unsafe {
+                            xlsynth_pir_runtime_wide_binop(
+                                output.as_mut_ptr(),
+                                bits,
+                                lhs.as_ptr(),
+                                lhs_bits,
+                                rhs.as_ptr(),
+                                rhs_bits,
+                                op as u32,
+                            );
+                        }
+                        let mut digits = expected.to_u64_digits();
+                        digits.resize(output.len(), 0);
+                        assert_eq!(output, digits, "{op:?} {lhs_bits} x {rhs_bits} -> {bits}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn allocation_free_wide_shifts_match_bigint_reference() {
         fn reference_shift(
             lhs: &[u64],
@@ -2842,15 +3024,17 @@ mod tests {
         // SAFETY: zero-width values contain no limbs, so null pointers satisfy
         // the callback storage contract.
         unsafe {
-            xlsynth_pir_runtime_wide_binop(
-                ptr::null_mut(),
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                0,
-                WideBinaryOp::Sdiv as u32,
-            );
+            for operation in [WideBinaryOp::Sdiv, WideBinaryOp::Umul, WideBinaryOp::Smul] {
+                xlsynth_pir_runtime_wide_binop(
+                    ptr::null_mut(),
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    operation as u32,
+                );
+            }
             xlsynth_pir_runtime_wide_mulp(
                 ptr::null_mut(),
                 ptr::null_mut(),
