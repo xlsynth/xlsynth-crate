@@ -1043,6 +1043,30 @@ struct ParsedExpr {
     name_token: Option<usize>,
 }
 
+/// A call operand and the source range that produced it.
+struct ParsedArgument {
+    expr: ParsedExpr,
+    span: SourceSpan,
+}
+
+/// A parsed call before the caller decides whether it is a value expression
+/// or an assertion statement.
+struct ParsedCall {
+    name: String,
+    args: Vec<ParsedArgument>,
+}
+
+impl ParsedCall {
+    fn into_expr(self, parser: &Parser<'_>) -> Result<ParsedExpr, String> {
+        parser.aggregate(self.args.into_iter().map(|arg| arg.expr), |args| {
+            Expr::Call {
+                name: self.name,
+                args,
+            }
+        })
+    }
+}
+
 /// A lambda's value binder and optional type written at its declaration.
 struct LambdaParameter {
     name: String,
@@ -2953,15 +2977,16 @@ impl<'s> Parser<'s> {
         block_labels: Option<&mut HashSet<String>>,
     ) -> Result<(ParsedExpr, Option<String>), String> {
         self.expect("(")?;
-        let (args, starts) = self.ordinary_call(/* assertion_label= */ true)?;
-        let mut args = args.into_iter().zip(starts);
-        let (predicate, _) = args
+        let call = self.ordinary_call("assert!".to_owned(), /* assertion_label= */ true)?;
+        let mut args = call.args.into_iter();
+        let predicate = args
             .next()
-            .ok_or_else(|| self.error("assert! expects a predicate"))?;
-        let label = if let Some((value, start)) = args.next() {
-            let offset = self.tokens[start].start;
-            let literal = self.tokens[start].text;
-            let Expr::ByteString(bytes) = value.value else {
+            .ok_or_else(|| self.error("assert! expects a predicate"))?
+            .expr;
+        let label = if let Some(arg) = args.next() {
+            let offset = arg.span.start;
+            let literal = &self.source[arg.span.start..arg.span.end];
+            let Expr::ByteString(bytes) = arg.expr.value else {
                 return Err(
                     self.error_at(offset, "expected a string literal for the assertion label")
                 );
@@ -2978,11 +3003,8 @@ impl<'s> Parser<'s> {
         } else {
             None
         };
-        if let Some((_, start)) = args.next() {
-            return Err(self.error_at(
-                self.tokens[start].start,
-                "assert! expects one or two arguments",
-            ));
+        if let Some(arg) = args.next() {
+            return Err(self.error_at(arg.span.start, "assert! expects one or two arguments"));
         }
         Ok((predicate, label))
     }
@@ -5006,14 +5028,18 @@ impl<'s> Parser<'s> {
     /// heights.
     fn aggregate(
         &self,
-        items: Vec<ParsedExpr>,
+        items: impl IntoIterator<Item = ParsedExpr>,
         make: impl FnOnce(Vec<Expr>) -> Expr,
     ) -> Result<ParsedExpr, String> {
-        let height = items.iter().map(|item| item.height).max().unwrap_or(0);
-        self.compose(
-            height,
-            make(items.into_iter().map(|item| item.value).collect()),
-        )
+        let mut height = 0;
+        let args = items
+            .into_iter()
+            .map(|item| {
+                height = height.max(item.height);
+                item.value
+            })
+            .collect();
+        self.compose(height, make(args))
     }
 
     /// Parse operators according to DSLX precedence, highest for field access.
@@ -5307,8 +5333,9 @@ impl<'s> Parser<'s> {
                     return self.map_call(name, false, MapOperandSyntax::SpecializeRange);
                 }
             }
-            let (args, _) = self.ordinary_call(/* assertion_label= */ false)?;
-            return self.aggregate(args, |args| Expr::Call { name, args });
+            return self
+                .ordinary_call(name, /* assertion_label= */ false)?
+                .into_expr(self);
         }
         let struct_args = if typed_struct_args.is_some() {
             if self.peek(0) != "{" {
@@ -5472,27 +5499,28 @@ impl<'s> Parser<'s> {
     /// Assertions use this same call parser. The second operand of a standalone
     /// assert! is a literal diagnostic label rather than a DSLX value; retain
     /// argument locations for subsequent assertion-specific validation.
-    fn ordinary_call(
-        &mut self,
-        assertion_label: bool,
-    ) -> Result<(Vec<ParsedExpr>, Vec<usize>), String> {
-        let mut starts = Vec::new();
+    fn ordinary_call(&mut self, name: String, assertion_label: bool) -> Result<ParsedCall, String> {
+        let mut arg_index = 0;
         let args = self.list(")", |p| {
-            if assertion_label {
-                starts.push(p.pos);
-                if starts.len() == 2 {
-                    let literal = p.peek(0);
-                    if !literal.starts_with('"') {
-                        return Err(p.error("expected a string literal for the assertion label"));
-                    }
-                    let bytes = decode_byte_string(literal).map_err(|e| p.error(&e))?;
-                    p.pos += 1;
-                    return Ok(ParsedExpr::leaf(Expr::ByteString(bytes)));
+            let start = p.tokens[p.pos].start;
+            let expr = if assertion_label && arg_index == 1 {
+                let literal = p.peek(0);
+                if !literal.starts_with('"') {
+                    return Err(p.error("expected a string literal for the assertion label"));
                 }
-            }
-            p.expr()
+                let bytes = decode_byte_string(literal).map_err(|e| p.error(&e))?;
+                p.pos += 1;
+                ParsedExpr::leaf(Expr::ByteString(bytes))
+            } else {
+                p.expr()?
+            };
+            arg_index += 1;
+            Ok(ParsedArgument {
+                expr,
+                span: p.span_since(start),
+            })
         })?;
-        Ok((args, starts))
+        Ok(ParsedCall { name, args })
     }
 
     /// Parse the runtime arguments of a call with explicit value arguments.

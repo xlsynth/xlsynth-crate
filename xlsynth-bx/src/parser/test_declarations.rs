@@ -261,11 +261,12 @@ impl Parser<'_> {
 
     pub(super) fn assert_eq_arguments(&mut self) -> Result<(ParsedExpr, ParsedExpr), String> {
         self.expect("(")?;
-        let (args, _) = self.ordinary_call(/* assertion_label= */ false)?;
-        let [actual, expected] = args
+        let call = self.ordinary_call("assert_eq".to_owned(), /* assertion_label= */ false)?;
+        let [actual, expected] = call
+            .args
             .try_into()
             .map_err(|_| self.error("assert_eq expects exactly two arguments"))?;
-        Ok((actual, expected))
+        Ok((actual.expr, expected.expr))
     }
 
     /// Neither a unit-test function nor a function property can drive a clock.
