@@ -61,6 +61,13 @@ Partial writes retain the original array. The JIT can merge identical
 calls, maps and counted loops or remove unused ones when the callee and
 its descendants are known to be free of observable effects.
 
+Conditional specialization propagates assumptions backwards from select
+arms, Boolean operands and array updates. For example, an update's data
+matters only when its indices are in bounds. A forward pass uses ranges
+and known bits to simplify computations under assumptions shared by all
+their uses. An individual use can also bypass a shared select without
+changing the other uses. Calls and events remain unconditional roots.
+
 The JIT then narrows wide additions, subtractions and products. It tracks
 which low bits are needed across all results and checks signed or unsigned
 bounds where the full result matters. Narrowing must save at least one
