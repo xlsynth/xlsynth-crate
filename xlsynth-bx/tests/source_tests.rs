@@ -962,6 +962,99 @@ block counter(clk) -> u8 {
 }
 
 #[test]
+fn cranelift_unit_reports_the_failing_child_instance() -> Result<(), String> {
+    let report = run(r#"block monitor(clk, good: bool) -> bool {
+    reg q: bool = false;
+    assert!(good, "pulse");
+    q := good;
+    q
+}
+
+block pair(clk) -> bool {
+    let left = monitor(true);
+    let right = monitor(false);
+    left && right
+}
+
+#[test] block check_pair() {
+    let out = pair();
+    tick!(rst: true);
+    assert_eq(out, false);
+    tick!();
+}"#)?;
+    // The test harness generates the outer instance name. The rest of the
+    // path identifies which copy of the same assertion failed.
+    let failure = report.tests[0].failure.as_deref().expect("right must fail");
+    assert!(
+        failure.ends_with(".right.pulse' failed: assertion failed at suite.bx:3:5"),
+        "{failure}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cranelift_unit_handles_inverted_reset_and_reports_async_reset() -> Result<(), String> {
+    // Flattening requires child resets to connect directly to parent ports.
+    let mut package = parse_xls_ir_package(
+        r#"package linked
+block leaf(clk: clock, rst_n: bits[1], out: bits[1]) {
+  #![reset(port="rst_n", asynchronous=false, active_low=true)]
+  reg q(bits[1], reset_value=1)
+  rst_n: bits[1] = input_port(name=rst_n, id=1)
+  zero: bits[1] = literal(value=0, id=2)
+  old: bits[1] = register_read(register=q, id=3)
+  w: () = register_write(zero, register=q, reset=rst_n, id=4)
+  out: () = output_port(old, name=out, id=5)
+}
+block bridge(clk: clock, rst: bits[1], out: bits[1]) {
+  #![reset(port="rst", asynchronous=false, active_low=false)]
+  instantiation child(block=leaf, kind=block)
+  rst: bits[1] = input_port(name=rst, id=6)
+  invert: bits[1] = not(rst, id=7)
+  connect: () = instantiation_input(invert, instantiation=child, port_name=rst_n, id=8)
+  value: bits[1] = instantiation_output(instantiation=child, port_name=out, id=9)
+  out: () = output_port(value, name=out, id=10)
+}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let source = r#"extern block bridge(clk, rst) -> bool;
+#[test] block inverted_reset() {
+    let value = bridge();
+    assert_eq(value, false);
+    tick!(rst: true);
+    assert_eq(value, true);
+    tick!();
+    assert_eq(value, false);
+}"#;
+    let run_linked = |package| {
+        run_tests(
+            source,
+            Path::new("linked.bx"),
+            package,
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+        )
+    };
+    assert_eq!(run_linked(package.clone())?.tests[0].failure, None);
+
+    // A non-cycle preparation error must survive. Retrying flat would mask it
+    // with a diagnostic about the inverted reset connection.
+    let leaf = package.get_block_mut("leaf").unwrap();
+    leaf.reset.as_mut().unwrap().asynchronous = true;
+    let report = run_linked(package)?;
+    let failure = report.tests[0]
+        .failure
+        .as_deref()
+        .expect("unsupported reset");
+    assert!(
+        failure.ends_with("has an unsupported asynchronous reset"),
+        "{failure}"
+    );
+    Ok(())
+}
+
+#[test]
 fn clocked_backend_selects_two_or_four_state_power_up() -> Result<(), String> {
     let source = r#"block delay(clk) -> u8 {
     reg q: u8 = u8:7;

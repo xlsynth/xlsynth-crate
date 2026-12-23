@@ -2739,9 +2739,14 @@ the upper nibble `word[4+:u4]` can drive `low` because it depends only on
 `high`. Driving `low` from `word[0+:u4]` creates a cycle. For offsets that
 remain computations or runtime inputs, BX conservatively checks the whole word.
 
-For simulation, `bx-test` can schedule independent fields and bit ranges in
-a flattened copy. The PIR and Cranelift backends keep whole-value dependencies
-when hardware events require eager evaluation.
+For a standalone `#[test] block`, Cranelift first schedules the hierarchy
+with selective inlining. This lets it identify failing block assertions by
+instance path. If whole-value scheduling finds a cycle, `bx-test` retries on
+a flattened copy that can schedule independent fields and bit ranges.
+Clocked QuickChecks and backend comparisons start with a flattened copy so
+they can initialize and compare registers by name. The PIR and Cranelift
+backends keep whole-value dependencies when hardware events require eager
+evaluation.
 
 Inside a block, `unroll_map!` and `unroll_for!` can declare and drive
 wires in the same places where they can instantiate children. Each iteration
