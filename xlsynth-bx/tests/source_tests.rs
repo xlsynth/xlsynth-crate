@@ -962,6 +962,108 @@ block counter(clk) -> u8 {
 }
 
 #[test]
+fn bit_range_feedback_preserves_an_independent_sibling_assertion() -> Result<(), String> {
+    let report = run(r#"#[allow(combinational_block)]
+block pair(clk, high: u4, low: u4) -> u8 { high ++ low }
+
+block route(clk, seed: u4) -> u8 {
+    let feedback: u4;
+    let word = pair(seed, feedback);
+    feedback = word[4+:u4];
+    word
+}
+
+#[allow(combinational_block)]
+block monitor(clk, ok: bool) -> bool {
+    assert!(ok, "sibling_check");
+    ok
+}
+
+#[test] block independent() {
+    reg ok: bool;
+    let word = route(u4:3);
+    let _checked = monitor(ok);
+    tick!(rst: true);
+    ok := true;
+    tick!();
+    assert_eq(word, u8:0x33);
+    ok := false;
+    tick!();
+}"#)?;
+    // The invalid input during reset is masked. The next edge checks the
+    // routed word before the monitor sees the invalid input at tick 2.
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "suite.bx:26:5: test 'independent' at tick 2: IR assertion 'sibling_check' failed: assertion failed at suite.bx:13:5"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn bit_range_feedback_keeps_a_checked_call_in_the_unused_lane() -> Result<(), String> {
+    // Only the high lane reaches the output. Both engines must still run the
+    // check on the low lane after the scheduler bypasses the concat.
+    let package = parse_xls_ir_package(
+        r#"package linked
+fn check(low: bits[4] id=1) -> bits[4] {
+  zero: bits[4] = literal(value=0, id=2)
+  good: bits[1] = ne(low, zero, id=3)
+  t: token = after_all(id=4)
+  checked: token = assert(t, good, message="zero lane", label="nonzero", id=5)
+  ret value: bits[4] = identity(low, id=6)
+}
+block checked_pair(clk: clock, high: bits[4], low: bits[4], out: bits[8]) {
+  high: bits[4] = input_port(name=high, id=7)
+  low: bits[4] = input_port(name=low, id=8)
+  checked: bits[4] = invoke(low, to_apply=check, id=9)
+  word: bits[8] = concat(high, checked, id=10)
+  out: () = output_port(word, name=out, id=11)
+}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let source = r#"extern block checked_pair(clk, high: u4, low: u4) -> u8;
+
+block route(clk, seed: u4) -> u4 {
+    let feedback: u4;
+    let word = checked_pair(seed, feedback);
+    feedback = word[4+:u4];
+    feedback
+}
+
+#[test] block checked_lane() {
+    reg seed: u4;
+    let lane = route(seed);
+    tick!(rst: true);
+    seed := u4:3;
+    tick!();
+    assert_eq(lane, u4:3);
+    seed := u4:0;
+    tick!();
+}"#;
+    let report = run_tests_with_options(
+        source,
+        Path::new("suite.bx"),
+        package,
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+        BxTestOptions {
+            cross_check_backend: Some(BlockBackend::Pir),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "suite.bx:18:5: test 'checked_lane' at tick 2: IR assertion 'nonzero' failed: zero lane"
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn cranelift_unit_reports_the_failing_child_instance() -> Result<(), String> {
     let report = run(r#"block monitor(clk, good: bool) -> bool {
     reg q: bool = false;

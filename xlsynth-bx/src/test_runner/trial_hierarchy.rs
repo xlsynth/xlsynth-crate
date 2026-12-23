@@ -12,8 +12,7 @@ use xlsynth_pir::ir_utils::{ScheduleError, operands};
 
 use super::proof_bounds::executed_callee;
 
-/// Flatten with eager operand dependencies first. Only a pure hierarchy
-/// can retry with independent tuple fields and bit ranges.
+/// Retry with independent wiring only if whole values form a cycle.
 pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package, String> {
     let mut flat = extract_modeled_block_hierarchy(package, top)?;
     match HierarchySchedule::WholeValues.inline_all(&mut flat) {
@@ -24,15 +23,14 @@ pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package
         }
     }
     let hierarchy = extract_modeled_block_hierarchy(package, top)?;
-    let (blocks, schedule) = blocks_for_inlining(&hierarchy)?;
+    let blocks = blocks_for_inlining(&hierarchy)?;
     let mut flat = inline_block_invokes_in_blocks(hierarchy, &blocks)?;
-    schedule.inline_all(&mut flat).map_err(|error| {
-        if schedule == HierarchySchedule::WholeValues {
-            format!("{error} while preserving eager evaluation of hardware events")
-        } else {
-            error.to_string()
-        }
-    })?;
+    // BitRanges projects only cyclic wiring and treats remaining calls as
+    // opaque. Both the PIR transition and Cranelift keep calls and events
+    // as observable roots even when a projection bypasses their results.
+    HierarchySchedule::BitRanges
+        .inline_all(&mut flat)
+        .map_err(|error| error.to_string())?;
     Ok(flat)
 }
 
@@ -45,8 +43,8 @@ fn eager_effect(node: &Node, effectful: &HashSet<&str>) -> bool {
 
 /// Only inline a block's calls if neither their bodies nor their actuals can
 /// contribute an eager effect. Shared definitions combine the inputs of all
-/// instances. Whole-value scheduling preserves any remaining tuple operands.
-fn blocks_for_inlining(package: &Package) -> Result<(Vec<String>, HierarchySchedule), String> {
+/// instances.
+fn blocks_for_inlining(package: &Package) -> Result<Vec<String>, String> {
     let blocks: Vec<_> = package
         .members
         .iter()
@@ -78,10 +76,7 @@ fn blocks_for_inlining(package: &Package) -> Result<(Vec<String>, HierarchySched
         })
         .collect();
     if pending.is_empty() {
-        return Ok((
-            blocks.iter().map(|b| b.name.clone()).collect(),
-            HierarchySchedule::BitRanges,
-        ));
+        return Ok(blocks.iter().map(|b| b.name.clone()).collect());
     }
     // Connect dependencies on the verified block definitions. Propagating
     // through explicit users and both directions of port wiring also catches
@@ -149,12 +144,9 @@ fn blocks_for_inlining(package: &Package) -> Result<(Vec<String>, HierarchySched
             }
         }
     }
-    Ok((
-        blocks
-            .iter()
-            .filter(|b| !affected.contains(b.name.as_str()))
-            .map(|b| b.name.clone())
-            .collect(),
-        HierarchySchedule::WholeValues,
-    ))
+    Ok(blocks
+        .iter()
+        .filter(|b| !affected.contains(b.name.as_str()))
+        .map(|b| b.name.clone())
+        .collect())
 }
