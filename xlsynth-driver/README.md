@@ -1128,7 +1128,7 @@ xlsynth-driver block2fn \
 ### Scoped instance paths
 
 `ir-block-replace` and `ir-block-hoist` resolve
-[scoped instance paths](proto/scoped_instance_path.proto) in the original
+[scoped instance paths](proto/block_transforms.proto) in the original
 hierarchy. Each replacement rule takes one or more `targets`, as shown below.
 Each [hoist](#ir-block-hoist) takes one `target`.
 
@@ -1169,12 +1169,16 @@ name each one separately or omit the scope to search the entire reachable
 hierarchy. Replicas at one site within a parent must all instantiate the
 same concrete block.
 
+If your hoist or replacement spec used a structured `scope`, replace it
+with the PIR block name and regenerate any binary specs.
+
 ### `ir-block-replace`
 
 Change a child's implementation in place. Supply a
-[ReplaceConfig](proto/replacement.proto) with `--spec` as textproto or
-binary protobuf (`.pb` or `.proto`). The command writes a verified package
-to stdout. Use `--top` to override the package top.
+[`xlsynth.block_transforms.ReplaceConfig`](proto/block_transforms.proto)
+with `--spec` as textproto or binary protobuf (`.pb` or `.proto`). The
+command writes a verified package to stdout. Use `--top` to override the
+package top.
 
 For example, take the [BX pair](../xlsynth-bx/README.md#naming-a-child-instance)
 and supply a different delay for just its left input.
@@ -1199,6 +1203,15 @@ xlsynth-driver bx2ir alternate.bx > alternate.ir
 xlsynth-driver bx2ir pair.bx --link-ir alternate.ir > design.ir
 xlsynth-driver ir-block-replace design.ir --spec replace.textproto > replaced.ir
 xlsynth-driver block2sv replaced.ir > replaced.sv
+```
+
+To use `--spec replace.pb` instead, encode the same configuration at the
+repository root.
+
+```shell
+protoc -I xlsynth-driver/proto \
+  --encode=xlsynth.block_transforms.ReplaceConfig block_transforms.proto \
+  < replace.textproto > replace.pb
 ```
 
 Choose one implementation per rule.
@@ -1231,8 +1244,8 @@ or the logic top, regardless of where the match starts.
   choose among multiple blocks.
 - `--logic-top <NAME>` names the remaining logic.
 - `--hoists <FILE>` reads an
-  [`xlsynth.hoist.HoistConfig`](proto/hoist.proto) protobuf. Use
-  `.textproto` for a hand-written spec. The driver reads `.pb` and
+  [`xlsynth.block_transforms.HoistConfig`](proto/block_transforms.proto)
+  protobuf. Use `.textproto` for a hand-written spec. The driver reads `.pb` and
   `.proto` as binary protobuf and all other suffixes as textproto.
   Each entry in `hoists` requires one `target` and a binding for each
   non-clock port. Set `emit_block` to generate an implementation or omit
@@ -1302,7 +1315,8 @@ this command at the repository root and pass `--hoists hoists.pb` to
 `ir-block-hoist`.
 
 ```shell
-protoc -I xlsynth-driver/proto --encode=xlsynth.hoist.HoistConfig hoist.proto \
+protoc -I xlsynth-driver/proto \
+  --encode=xlsynth.block_transforms.HoistConfig block_transforms.proto \
   < hoists.textproto > hoists.pb
 ```
 

@@ -10,7 +10,7 @@ use xlsynth_pir::block_hoist::{HoistSpec, PortBinding, hoist_paths};
 
 use crate::common::{parse_ir_format, select_block_top};
 use crate::ir_block_spec;
-use crate::ir_block_spec::xlsynth::hoist::{HoistConfig, port_binding::Connection};
+use crate::ir_block_spec::proto::{HoistConfig, port_binding::Connection};
 
 /// Define the package-to-package hoisting command.
 pub fn command() -> Command {
@@ -46,7 +46,7 @@ hoists {
                 .required(true)
                 .value_name("FILE")
                 .value_parser(value_parser!(PathBuf))
-                .help("xlsynth.hoist.HoistConfig in textproto or binary protobuf (.pb or .proto) format"),
+                .help("xlsynth.block_transforms.HoistConfig in textproto or binary protobuf (.pb or .proto) format"),
         )
         .arg(
             Arg::new("output-dir")

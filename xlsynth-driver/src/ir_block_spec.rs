@@ -14,7 +14,9 @@ use xlsynth_pir::ir_parser::Parser;
 
 use crate::common::ir_output_args;
 
-include!(concat!(env!("OUT_DIR"), "/block_specs.rs"));
+pub mod proto {
+    include!(concat!(env!("OUT_DIR"), "/xlsynth.block_transforms.rs"));
+}
 
 /// Both commands select a block from a PIR package and emit IR.
 pub fn command(name: &'static str) -> Command {
@@ -52,7 +54,7 @@ pub fn read_config<T: prost::Name + Default>(path: &Path) -> Result<T> {
         return Ok(T::decode(contents.as_slice())?);
     }
     let pool = DescriptorPool::decode(
-        include_bytes!(concat!(env!("OUT_DIR"), "/block_specs.bin")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/block_transforms.bin")).as_slice(),
     )?;
     let descriptor = pool
         .get_message_by_name(&T::full_name())
@@ -63,7 +65,7 @@ pub fn read_config<T: prost::Name + Default>(path: &Path) -> Result<T> {
     )
 }
 
-pub fn target(target: xlsynth::instance::ScopedInstancePath) -> ScopedInstancePath {
+pub fn target(target: proto::ScopedInstancePath) -> ScopedInstancePath {
     ScopedInstancePath {
         scope: target.scope,
         path: target.path,

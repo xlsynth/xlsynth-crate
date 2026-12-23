@@ -2542,7 +2542,7 @@ selectable.
 The [RGB pipeline example](../xlsynth-driver/tests/ir_block_hoist_cli.rs) in
 `RGB_PIPELINE` runs a transform three times on each color channel.
 Save its BX source as `rgb.bx` and the following
-[protobuf configuration](../xlsynth-driver/proto/hoist.proto) as
+[protobuf configuration](../xlsynth-driver/proto/block_transforms.proto) as
 `hoists.textproto`.
 
 ```textproto
