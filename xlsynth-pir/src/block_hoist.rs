@@ -286,7 +286,7 @@ fn apply_block(
                     ChildAction::Retain { implementation } => {
                         let port = &models[&record.model].ports[pin];
                         (
-                            forward_pin(block, last_id, &inst.name, connection, &name, port)?,
+                            forward_pin(block, last_id, &inst.name, connection, &name, port),
                             applied[implementation].bypass.is_external(connection),
                         )
                     }
@@ -350,7 +350,7 @@ fn forward_pin(
     child_port: &str,
     parent_port: &str,
     port: &ModulePort,
-) -> Result<BlockPort, HoistError> {
+) -> BlockPort {
     let instantiation = instance.to_owned();
     let port_name = child_port.to_owned();
     let name = parent_port.to_owned();
@@ -364,7 +364,7 @@ fn forward_pin(
                     name,
                     sv_type: None,
                 },
-            )?;
+            );
             append(
                 Type::nil(),
                 NodePayload::InstantiationInput {
@@ -372,8 +372,8 @@ fn forward_pin(
                     port_name,
                     arg: source,
                 },
-            )?;
-            Ok(BlockPort::Input(source))
+            );
+            BlockPort::Input(source)
         }
         LogicDirection::Input => {
             let source = append(
@@ -382,7 +382,7 @@ fn forward_pin(
                     instantiation,
                     port_name,
                 },
-            )?;
+            );
             let sink = append(
                 Type::nil(),
                 NodePayload::OutputPort {
@@ -390,22 +390,14 @@ fn forward_pin(
                     arg: source,
                     sv_type: None,
                 },
-            )?;
-            Ok(BlockPort::Output(sink))
+            );
+            BlockPort::Output(sink)
         }
     }
 }
 
 /// Append a node and advance the package-wide `last_id` shared by all blocks.
-fn append_node(
-    block: &mut Block,
-    last_id: &mut usize,
-    ty: Type,
-    payload: NodePayload,
-) -> Result<NodeRef, HoistError> {
-    *last_id = last_id
-        .checked_add(1)
-        .ok_or_else(|| HoistError("node ID overflow during hoist".into()))?;
+fn append_node(block: &mut Block, last_id: &mut usize, ty: Type, payload: NodePayload) -> NodeRef {
     let name = match &payload {
         NodePayload::InputPort { name, .. } | NodePayload::OutputPort { name, .. } => {
             Some(name.clone())
@@ -416,11 +408,11 @@ fn append_node(
         index: block.nodes.len(),
     };
     block.nodes.push(Node {
-        text_id: *last_id,
+        text_id: crate::ir_utils::allocate_node_id(last_id),
         name,
         ty,
         payload,
         pos: None,
     });
-    Ok(node)
+    node
 }

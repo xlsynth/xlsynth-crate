@@ -262,15 +262,12 @@ pub fn replace_combinational_block_logic(
             && !matches!(node.payload, NodePayload::Nil)
             && reserved_ids.contains(&node.text_id)
         {
-            last_id = last_id
-                .checked_add(1)
-                .ok_or("replacement node IDs overflow usize")?;
             if node.name.as_deref()
                 == Some(format!("{}.{}", node.payload.get_operator(), node.text_id).as_str())
             {
                 node.name = None;
             }
-            node.text_id = last_id;
+            node.text_id = crate::ir_utils::allocate_node_id(&mut last_id);
         }
     }
     for (old, new) in &port_pairs {
@@ -403,18 +400,11 @@ fn project_block_interface(block: &Block, package: Option<&ir::Package>) -> Resu
         outputs[0]
     } else {
         // A synthetic output tuple must not reuse an ID from a retained helper.
-        let max_id = match package {
+        let mut last_id = match package {
             Some(pkg) => package_max_emitted_node_id(pkg),
-            None => graph
-                .nodes
-                .iter()
-                .map(|node| node.text_id)
-                .max()
-                .unwrap_or(0),
+            None => crate::ir_utils::max_node_text_id(&graph.nodes),
         };
-        let text_id = max_id
-            .checked_add(1)
-            .ok_or("block2fn: node IDs overflow usize")?;
+        let text_id = crate::ir_utils::allocate_node_id(&mut last_id);
         let ty = Type::Tuple(
             outputs
                 .iter()

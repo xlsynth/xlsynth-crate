@@ -44,7 +44,7 @@ pub(super) fn gather_ports(
         }
         removed.extend(port.nodes.iter().copied());
         match port.pin.direction {
-            LogicDirection::Input => pack_output(block, &mut last_id, port)?,
+            LogicDirection::Input => pack_output(block, &mut last_id, port),
             LogicDirection::Output => {
                 unpack_input(block, &mut last_id, &mut literals, port, &replacements)?
             }
@@ -220,7 +220,7 @@ fn plan_ports<'a>(
 }
 
 /// Build the innermost arrays first. The last coordinate varies fastest.
-fn pack_output(block: &mut Block, last_id: &mut usize, port: Port<'_>) -> Result<(), HoistError> {
+fn pack_output(block: &mut Block, last_id: &mut usize, port: Port<'_>) {
     let mut ty = port.pin.ty.clone();
     let mut values: Vec<_> = port
         .nodes
@@ -239,7 +239,7 @@ fn pack_output(block: &mut Block, last_id: &mut usize, port: Port<'_>) -> Result
                     NodePayload::Array(chunk.to_vec()),
                 )
             })
-            .collect::<Result<_, _>>()?;
+            .collect();
     }
     let output = append_node(
         block,
@@ -250,10 +250,8 @@ fn pack_output(block: &mut Block, last_id: &mut usize, port: Port<'_>) -> Result
             arg: values[0],
             sv_type: None,
         },
-    )?;
+    );
     block.ports.push(BlockPort::Output(output));
-
-    Ok(())
 }
 
 /// Use the replica indices in `replacements` to read the new array input.
@@ -278,7 +276,7 @@ fn unpack_input(
             name: port.name.to_owned(),
             sv_type: None,
         },
-    )?;
+    );
     block.ports.push(BlockPort::Input(array));
     for node in port.nodes {
         let indices = replacements[block.port_name(node)]
@@ -309,7 +307,7 @@ fn index_literal(
         return Ok(literal);
     }
     let value = IrValue::make_ubits(64, index as u64).map_err(|e| HoistError(e.to_string()))?;
-    let literal = append_node(block, last_id, Type::Bits(64), NodePayload::Literal(value))?;
+    let literal = append_node(block, last_id, Type::Bits(64), NodePayload::Literal(value));
     literals.insert(index, literal);
     Ok(literal)
 }

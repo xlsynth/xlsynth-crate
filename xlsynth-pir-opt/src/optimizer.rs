@@ -411,10 +411,7 @@ fn replace_top_and_validate(pkg: &mut ir::Package, mut top: ir::Fn) -> Result<()
     // existing IDs stable and move only collisions above both ID ranges.
     for node in &mut top.nodes {
         if !matches!(node.payload, NodePayload::Nil) && occupied_ids.contains(&node.text_id) {
-            max_id = max_id
-                .checked_add(1)
-                .ok_or_else(|| "aug_opt: node ID allocation overflow".to_string())?;
-            node.text_id = max_id;
+            node.text_id = ir_utils::allocate_node_id(&mut max_id);
         }
     }
     let name = top.name.clone();
@@ -1818,19 +1815,18 @@ fn rewrite_eq_priority_sel_to_selector_predicate(
 /// Only the comparison changes: other consumers retain the modular sum.
 fn rewrite_signed_increment_positive(f: &mut ir::Fn) -> usize {
     let mut rewrites = 0;
-    let mut text_id = ir_utils::next_node_text_id(&f.nodes);
+    let mut last_id = ir_utils::max_node_text_id(&f.nodes);
     let mut append = |f: &mut ir::Fn, ty, payload| {
         let result = NodeRef {
             index: f.nodes.len(),
         };
         f.nodes.push(ir::Node {
-            text_id,
+            text_id: ir_utils::allocate_node_id(&mut last_id),
             name: None,
             ty,
             payload,
             pos: None,
         });
-        text_id = text_id.checked_add(1).expect("IR node ID overflow");
         result
     };
     for idx in 0..f.nodes.len() {

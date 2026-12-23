@@ -91,7 +91,7 @@ fn join_instance_paths(prefix: &str, path: &str) -> String {
 pub(super) fn build_hierarchy_event_layouts(
     root: &mut Prepared<BlockEvalGraph>,
     retained: &mut [Prepared<BlockEvalGraph>],
-    fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
+    fresh_id: &mut impl FnMut() -> usize,
 ) -> Result<(), String> {
     let mut plans = HashMap::new();
     for prepared in retained.iter_mut().chain(std::iter::once(&mut *root)) {
@@ -114,7 +114,7 @@ pub(super) fn build_hierarchy_event_layouts(
             let result_id = if prefix.is_empty() {
                 node.text_id
             } else {
-                fresh_id()?
+                fresh_id()
             };
             if !prefix.is_empty() && matches!(node.payload, NodePayload::Cover { .. }) {
                 let origin = prepared.origins[i].as_ref().ok_or("missing cover origin")?;

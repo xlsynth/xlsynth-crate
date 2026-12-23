@@ -138,7 +138,7 @@ pub(super) fn plan_register_storage(
     events: BlockEventLayout,
     updates: &[RegisterUpdate],
     deferred_ram_writes: &[Option<Box<rows::Write>>],
-    id: &mut impl FnMut() -> Result<usize, CompilerError>,
+    id: &mut impl FnMut() -> usize,
     children: &HashMap<String, State>,
 ) -> Result<(LoweredBlock, State), CompilerError> {
     let input_count = graph.params.len() - updates.len();
@@ -210,7 +210,7 @@ pub(super) fn plan_register_storage(
                     continue;
                 }
                 sources.push((current_arg, field.offset));
-                let value = next_value(&mut graph.graph, n, &updates[i], &graph.results, id)?;
+                let value = next_value(&mut graph.graph, n, &updates[i], &graph.results, id);
                 next.push(value);
                 destinations.push(field.offset);
                 field
@@ -278,10 +278,10 @@ fn next_value(
     old: NodeRef,
     update: &RegisterUpdate,
     samples: &[NodeRef],
-    id: &mut impl FnMut() -> Result<usize, CompilerError>,
-) -> Result<NodeRef, CompilerError> {
+    id: &mut impl FnMut() -> usize,
+) -> NodeRef {
     let ty = f.get_node_ty(old).clone();
-    let mut push = |payload| -> Result<NodeRef, CompilerError> {
+    let mut push = |payload| -> NodeRef {
         let n = NodeRef {
             index: f.nodes.len(),
         };
@@ -289,10 +289,10 @@ fn next_value(
             name: None,
             pos: None,
             ty: ty.clone(),
-            text_id: id()?,
+            text_id: id(),
             payload,
         });
-        Ok(n)
+        n
     };
     let mut value = old;
     for w in &update.writes {
@@ -302,13 +302,13 @@ fn next_value(
                 selector: samples[enable],
                 cases: vec![value, data],
                 default: None,
-            })?
+            })
         } else {
             data
         };
     }
     if let Some((reset, low, literal)) = &update.reset {
-        let reset_value = push(P::Literal(literal.clone()))?;
+        let reset_value = push(P::Literal(literal.clone()));
         let cases = if *low {
             vec![reset_value, value]
         } else {
@@ -318,7 +318,7 @@ fn next_value(
             selector: samples[*reset],
             cases,
             default: None,
-        })?;
+        });
     }
-    Ok(value)
+    value
 }

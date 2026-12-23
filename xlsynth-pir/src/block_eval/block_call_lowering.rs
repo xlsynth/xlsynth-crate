@@ -87,7 +87,7 @@ impl BlockEvalGraphBuilder<'_, '_> {
         inst: &Instance<'_>,
         callee: &Prepared<BlockEvalGraph>,
         graph: &mut NodeGraph,
-        fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
+        fresh_id: &mut impl FnMut() -> usize,
     ) -> Result<(), String> {
         let (parent, name) = inst.parent.expect("only child instances are calls");
         let caller = &self.instances[parent];
@@ -121,7 +121,7 @@ impl BlockEvalGraphBuilder<'_, '_> {
                     .map(|r| Box::new(callee.body.get_node_ty(*r).clone()))
                     .collect(),
             ),
-            text_id: fresh_id()?,
+            text_id: fresh_id(),
             payload: P::Invoke {
                 to_apply: callee.body.name.clone(),
                 operands,
@@ -138,7 +138,7 @@ impl BlockEvalGraphBuilder<'_, '_> {
                 name: None,
                 pos: None,
                 ty: callee.body.get_node_ty(source).clone(),
-                text_id: fresh_id()?,
+                text_id: fresh_id(),
                 payload: P::TupleIndex { tuple, index },
             });
         }

@@ -37,7 +37,7 @@ impl FieldNodes {
 pub(crate) fn schedule_with_tuple_fields<G: DerefMut<Target = NodeGraph>, T>(
     graph: &mut G,
     schedule: impl Fn(&mut G) -> Result<T, String>,
-    fresh_id: impl FnMut() -> Result<usize, &'static str>,
+    fresh_id: impl FnMut() -> usize,
 ) -> Result<T, String> {
     schedule(graph).or_else(|error| {
         if error.starts_with(CYCLE_ERROR_PREFIX)
@@ -55,7 +55,7 @@ pub(crate) fn schedule_with_tuple_fields<G: DerefMut<Target = NodeGraph>, T>(
 pub(crate) fn materialize_selected_tuple_fields(
     graph: &mut NodeGraph,
     selected: impl Fn(NodeRef) -> bool,
-    mut fresh_id: impl FnMut() -> Result<usize, &'static str>,
+    mut fresh_id: impl FnMut() -> usize,
 ) -> Result<bool, String> {
     let mut fields = FieldNodes {
         base: graph.nodes.len(),
@@ -143,7 +143,7 @@ pub(crate) fn materialize_selected_tuple_fields(
         graph.nodes.push(Node {
             ty: ty.clone(),
             payload,
-            text_id: fresh_id()?,
+            text_id: fresh_id(),
             name: None,
             pos: None,
         });

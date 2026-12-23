@@ -9,7 +9,7 @@ use crate::ir::{
     self, Block, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Register, Type,
 };
 use crate::ir_rebase_ids::package_max_emitted_node_id;
-use crate::ir_utils::is_observable_effect_root;
+use crate::ir_utils::{allocate_node_id, is_observable_effect_root};
 use crate::ir_verify::{verify_function_in_package, verify_package};
 use crate::live_graph::compact_function;
 
@@ -166,19 +166,16 @@ fn project_transition(package: &Package, block: &Block) -> Result<BlockTransitio
         }
     }
     let mut last_id = package_max_emitted_node_id(package);
-    let mut append = |ty: Type, payload: NodePayload| -> Result<NodeRef, String> {
-        last_id = last_id
-            .checked_add(1)
-            .ok_or("transition node IDs overflow usize")?;
+    let mut append = |ty: Type, payload: NodePayload| {
         let index = graph.nodes.len();
         graph.nodes.push(ir::Node {
-            text_id: last_id,
+            text_id: allocate_node_id(&mut last_id),
             name: None,
             ty,
             payload,
             pos: None,
         });
-        Ok(NodeRef { index })
+        NodeRef { index }
     };
     for register in &block.registers {
         let current = *reads
@@ -197,7 +194,7 @@ fn project_transition(package: &Package, block: &Block) -> Result<BlockTransitio
                     cases: vec![current, next],
                     default: None,
                 },
-            )?;
+            );
         }
         if let Some(selector) = write.reset {
             let reset = block
@@ -208,7 +205,7 @@ fn project_transition(package: &Package, block: &Block) -> Result<BlockTransitio
                 .reset_value
                 .clone()
                 .ok_or("reset write requires a register reset value")?;
-            let literal = append(register.ty.clone(), NodePayload::Literal(reset_value))?;
+            let literal = append(register.ty.clone(), NodePayload::Literal(reset_value));
             let cases = if reset.active_low {
                 vec![literal, next]
             } else {
@@ -221,7 +218,7 @@ fn project_transition(package: &Package, block: &Block) -> Result<BlockTransitio
                     cases,
                     default: None,
                 },
-            )?;
+            );
         }
         results.push(next);
     }
@@ -234,7 +231,7 @@ fn project_transition(package: &Package, block: &Block) -> Result<BlockTransitio
             .map(Box::new)
             .collect(),
     );
-    let result = append(ret_ty.clone(), NodePayload::Tuple(results))?;
+    let result = append(ret_ty.clone(), NodePayload::Tuple(results));
     let function = ir::Fn {
         graph,
         params,

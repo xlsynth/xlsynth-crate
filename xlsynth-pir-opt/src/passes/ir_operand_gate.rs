@@ -71,25 +71,24 @@ fn ancestors(f: &ir::Fn, root: NodeRef) -> Vec<bool> {
 }
 
 /// Appends a well-typed, unnamed node with a fresh function-local textual ID.
-fn append_node(f: &mut ir::Fn, next_id: &mut usize, ty: Type, payload: NodePayload) -> NodeRef {
+fn append_node(f: &mut ir::Fn, last_id: &mut usize, ty: Type, payload: NodePayload) -> NodeRef {
     let nr = NodeRef {
         index: f.nodes.len(),
     };
     f.nodes.push(Node {
-        text_id: *next_id,
+        text_id: ir_utils::allocate_node_id(last_id),
         name: None,
         ty,
         payload,
         pos: None,
     });
-    *next_id += 1;
     nr
 }
 
-fn slice(f: &mut ir::Fn, next_id: &mut usize, arg: NodeRef, start: usize, width: usize) -> NodeRef {
+fn slice(f: &mut ir::Fn, last_id: &mut usize, arg: NodeRef, start: usize, width: usize) -> NodeRef {
     append_node(
         f,
-        next_id,
+        last_id,
         Type::Bits(width),
         NodePayload::BitSlice { arg, start, width },
     )
@@ -197,14 +196,7 @@ fn gate_operands_with_context(
     }
 
     let mut function = original.clone();
-    let mut next_id = original
-        .nodes
-        .iter()
-        .map(|node| node.text_id)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or_else(|| "node ID space exhausted".to_string())?;
+    let mut last_id = ir_utils::max_node_text_id(&original.nodes);
     for ((consumer_index, operand), group) in grouped {
         let consumer = NodeRef {
             index: consumer_index,
@@ -219,7 +211,7 @@ fn gate_operands_with_context(
             if offset < site.start {
                 pieces_low_first.push(slice(
                     &mut function,
-                    &mut next_id,
+                    &mut last_id,
                     source,
                     offset,
                     site.start - offset,
@@ -228,17 +220,17 @@ fn gate_operands_with_context(
             let original_bits = if site.start == 0 && site.width == *source_width {
                 source
             } else {
-                slice(&mut function, &mut next_id, source, site.start, site.width)
+                slice(&mut function, &mut last_id, source, site.start, site.width)
             };
             let constant = append_node(
                 &mut function,
-                &mut next_id,
+                &mut last_id,
                 Type::Bits(site.width),
                 NodePayload::Literal(site.value),
             );
             let gated = append_node(
                 &mut function,
-                &mut next_id,
+                &mut last_id,
                 Type::Bits(site.width),
                 NodePayload::Sel {
                     selector: predicate,
@@ -252,7 +244,7 @@ fn gate_operands_with_context(
         if offset < *source_width {
             pieces_low_first.push(slice(
                 &mut function,
-                &mut next_id,
+                &mut last_id,
                 source,
                 offset,
                 *source_width - offset,
@@ -264,7 +256,7 @@ fn gate_operands_with_context(
         } else {
             append_node(
                 &mut function,
-                &mut next_id,
+                &mut last_id,
                 Type::Bits(*source_width),
                 NodePayload::Nary(NaryOp::Concat, pieces_low_first),
             )
@@ -307,17 +299,10 @@ fn predicate_is_false_property_with_context(
         return Err(format!("predicate {when:?} must have type bits[1]"));
     }
     let mut function = original.clone();
-    let mut next_id = original
-        .nodes
-        .iter()
-        .map(|node| node.text_id)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or_else(|| "node ID space exhausted".to_string())?;
+    let mut last_id = ir_utils::max_node_text_id(&original.nodes);
     let inverted = append_node(
         &mut function,
-        &mut next_id,
+        &mut last_id,
         Type::Bits(1),
         NodePayload::Unop(Unop::Not, predicate),
     );

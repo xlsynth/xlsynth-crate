@@ -21,7 +21,9 @@ use crate::ir_builder::{
     BuilderError, FnBuilder, NaryAddOptions, NaryAddTerm, NormalizeLeftOptions,
 };
 use crate::ir_rebase_ids::{package_max_emitted_node_id, rebase_fn_ids_in_place};
-use crate::ir_utils::{compact_and_toposort_in_place, remap_payload_with};
+use crate::ir_utils::{
+    allocate_node_id, compact_and_toposort_in_place, max_node_text_id, remap_payload_with,
+};
 use crate::math::ceil_log2;
 use crate::{IrBits, IrValue};
 
@@ -981,10 +983,6 @@ fn canonicalize_helper_node_order(helper: &mut Fn) {
     helper.ret_node_ref = helper.ret_node_ref.map(|node| mapping[node.index]);
 }
 
-fn max_text_id_in_graph(f: &NodeGraph) -> usize {
-    f.nodes.iter().map(|node| node.text_id).max().unwrap_or(0)
-}
-
 fn get_or_create_helper_name(
     key: &FfiWrapKey,
     helper_names: &mut BTreeMap<FfiWrapKey, String>,
@@ -997,9 +995,8 @@ fn get_or_create_helper_name(
     }
     let name = make_unique_helper_name(&helper_base_name(key), existing_names);
     let mut helper = make_helper_fn(name.clone(), key)?;
-    rebase_fn_ids_in_place(&mut helper, *current_max_text_id)
-        .map_err(|error| DesugarError::new(error.to_string()))?;
-    *current_max_text_id = max_text_id_in_graph(&helper);
+    rebase_fn_ids_in_place(&mut helper, *current_max_text_id).expect("IR node ID overflow");
+    *current_max_text_id = max_node_text_id(&helper.nodes);
     helper_names.insert(key.clone(), name.clone());
     helper_fns.push(helper);
     Ok(name)
@@ -1362,7 +1359,7 @@ pub fn desugar_extensions_in_fn(f: &mut Fn) -> Result<(), DesugarError> {
 /// names and source positions. New dependencies are appended, so consumers
 /// must traverse the result in topological order rather than storage order.
 pub fn desugar_extensions_in_graph(f: &mut NodeGraph) -> Result<(), DesugarError> {
-    let mut last_id = max_text_id_in_graph(f);
+    let mut last_id = max_node_text_id(&f.nodes);
     desugar_graph(f, &mut last_id)
 }
 
@@ -1390,10 +1387,7 @@ fn desugar_graph(f: &mut NodeGraph, last_id: &mut usize) -> Result<(), DesugarEr
         desugar_ext_nary_add_in_graph(f)?;
         desugar_ext_prio_encode_in_graph(f)?;
         for node in &mut f.nodes[original_len..] {
-            *last_id = last_id.checked_add(1).ok_or_else(|| {
-                DesugarError::new("node ID allocation overflows usize while lowering extensions")
-            })?;
-            node.text_id = *last_id;
+            node.text_id = allocate_node_id(last_id);
         }
         Ok(())
     })();
@@ -1444,35 +1438,34 @@ mod tests {
     use crate::{IrBits, IrValue};
     use std::collections::{BTreeMap, BTreeSet};
 
-    #[test]
-    fn inline_lowering_checks_fresh_ids_across_extensions() {
-        // Carry-out appends six nodes and priority encode appends two. The
-        // largest input ID belongs to the tuple after both extensions.
-        for available in [0, 7, 8] {
-            let max_id = usize::MAX - available;
-            let ir = format!(
-                r#"fn pair(a: bits[8] id=1, b: bits[8] id=2, c: bits[1] id=3) -> (bits[1], bits[4]) {{
+    /// Carry-out appends six nodes and priority encode appends two. The
+    /// largest input ID belongs to the tuple after both extensions.
+    fn extension_pair(max_id: usize) -> crate::ir::Fn {
+        let ir = format!(
+            r#"fn pair(a: bits[8] id=1, b: bits[8] id=2, c: bits[1] id=3) -> (bits[1], bits[4]) {{
   carry: bits[1] = ext_carry_out(a, b, c, id=4)
   index: bits[4] = ext_prio_encode(a, lsb_prio=true, id=5)
   ret result: (bits[1], bits[4]) = tuple(carry, index, id={max_id})
 }}"#
-            );
-            let mut f = Parser::new(&ir).parse_fn().unwrap();
-            let original = f.to_string();
-            let result = super::desugar_extensions_in_fn(&mut f);
-            if available < 8 {
-                assert_eq!(
-                    result.unwrap_err().to_string(),
-                    "DesugarError: node ID allocation overflows usize while lowering extensions"
-                );
-                assert_eq!(f.to_string(), original);
-            } else {
-                result.unwrap();
-                verify_function(&f).unwrap();
-                let ids: BTreeSet<_> = f.nodes.iter().map(|node| node.text_id).collect();
-                assert_eq!(ids, (0..=5).chain(max_id..=usize::MAX).collect());
-            }
-        }
+        );
+        Parser::new(&ir).parse_fn().unwrap()
+    }
+
+    #[test]
+    fn inline_lowering_can_assign_the_last_id() {
+        let max_id = usize::MAX - 8;
+        let mut f = extension_pair(max_id);
+        super::desugar_extensions_in_fn(&mut f).unwrap();
+        verify_function(&f).unwrap();
+        let ids: BTreeSet<_> = f.nodes.iter().map(|node| node.text_id).collect();
+        assert_eq!(ids, (0..=5).chain(max_id..=usize::MAX).collect());
+    }
+
+    #[test]
+    #[should_panic(expected = "IR node ID overflow")]
+    fn inline_lowering_panics_on_the_first_unrepresentable_id() {
+        let mut f = extension_pair(usize::MAX - 7);
+        super::desugar_extensions_in_fn(&mut f).unwrap();
     }
 
     #[test]
@@ -1647,19 +1640,16 @@ mod tests {
     }
 
     #[test]
-    fn ffi_helper_package_id_overflow_is_reported() {
+    #[should_panic(expected = "IR node ID overflow")]
+    fn ffi_helper_panics_on_package_id_overflow() {
         let mut max_text_id = usize::MAX;
-        let error = get_or_create_helper_name(
+        get_or_create_helper_name(
             &FfiWrapKey::ExtCarryOut { width: 1 },
             &mut BTreeMap::new(),
             &mut Vec::new(),
             &mut BTreeSet::new(),
             &mut max_text_id,
         )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "DesugarError: node ID allocation or rebasing overflows usize"
-        );
+        .unwrap();
     }
 }
