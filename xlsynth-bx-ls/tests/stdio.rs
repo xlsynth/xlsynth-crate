@@ -855,6 +855,64 @@ fn hover_ranges_are_utf16_and_exclude_comments() -> TestResult {
 }
 
 #[test]
+fn unannotated_dslx_constant_navigates_to_its_constructor_and_field() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("reader.bx")?;
+    let library = folder.join("wire.x")?;
+    let wire = r#"pub struct Packet { valid: bool }
+pub const DEFAULT = Packet { valid: true };"#;
+    fs::write(dir.path().join("wire.x"), wire)?;
+    let source = "use wire::DEFAULT; fn read() -> bool { DEFAULT.valid }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    for (method, occurrence, declaration) in [
+        ("typeDefinition", "DEFAULT.valid", "Packet {"),
+        ("definition", "valid }", "valid: bool"),
+    ] {
+        let target = editor.query(method, cursor(&uri, source, occurrence))?;
+        assert_eq!(target["uri"], json!(library), "{occurrence}");
+        assert_eq!(
+            target["range"]["start"],
+            cursor(&library, wire, declaration)["position"],
+            "{occurrence}"
+        );
+    }
+    editor.shutdown()
+}
+
+#[test]
+fn field_references_include_imported_dslx_function_bodies() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("reader.bx")?;
+    let library = folder.join("wire.x")?;
+    let wire = r#"pub struct Packet { valid: bool }
+type Byte = u8;
+pub fn read(p: Packet) -> bool {
+    let shifted = Byte:4 >> u32:1;
+    p.valid && shifted == Byte:2
+}
+pub fn other(valid: bool) -> bool { valid }"#;
+    fs::write(dir.path().join("wire.x"), wire)?;
+    let source = "use wire::Packet; fn test(p: Packet) -> bool { p.valid }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    let mut at = cursor(&uri, source, "valid }");
+    at["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", at)?;
+    let refs = refs.as_array().ok_or("expected references")?;
+    assert_eq!(refs.len(), 2, "{refs:?}");
+    assert_eq!(refs[0]["uri"], json!(uri));
+    assert_eq!(refs[1]["uri"], json!(library));
+    assert_eq!(
+        refs[1]["range"]["start"],
+        cursor(&library, wire, "valid &&")["position"]
+    );
+    editor.shutdown()
+}
+
+#[test]
 fn dslx_import_precedes_bx_for_register_and_literal_fields() -> TestResult {
     let dir = tempdir()?;
     let folder = Url::from_directory_path(dir.path()).unwrap();

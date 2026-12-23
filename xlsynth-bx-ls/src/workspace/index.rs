@@ -293,7 +293,7 @@ impl EditorIndex {
             {
                 self.locals.entry("Self".into()).or_default().push(Local {
                     id: owner,
-                    scope: decl.signature_end..decl.extent.end,
+                    scope: target + 1..decl.extent.end,
                 });
             }
         }
@@ -350,12 +350,8 @@ impl EditorIndex {
     /// Follow the written annotation, or the outermost name of an untyped
     /// initializer. A pattern's individual names do not have its aggregate
     /// type.
-    pub fn type_name(&self, source: &str, id: usize) -> Option<usize> {
+    pub fn type_name(&self, id: usize) -> Option<usize> {
         let decl = self.locations.declarations.get(&id)?;
-        if self.kind(id) == DeclarationKind::Local && self.word(source, id) == "self" {
-            let method = &self.locations.declarations[&decl.parent?];
-            return self.locations.declarations[&method.parent?].annotation;
-        }
         if let Some(init) = &decl.initializer {
             if init.pattern != (id..id + 1) {
                 return None;
@@ -402,6 +398,11 @@ impl EditorIndex {
                     })
                 }
             };
+        }
+        // The lexer saw the whole file, but in skipped syntax we don't
+        // know whether an unvisited identifier is bare or a selector.
+        if self.locations.is_unparsed(i) {
+            return None;
         }
         if let Some(local) = self.locals.get(name).and_then(|bindings| {
             bindings
@@ -464,8 +465,7 @@ impl Word {
         assert_eq!(index.kind(method), DeclarationKind::Method);
         assert_eq!(symbol.extent.end, index.locations.tokens.len());
         assert_eq!(
-            &source[index.locations.tokens[symbol.extent.start].start
-                ..index.locations.tokens[symbol.signature_end - 1].end],
+            &source[symbol.signature.start..symbol.signature.end],
             "pub fn get(self) -> Self"
         );
         let selector = index.locations.tokens.len() - 2;
@@ -481,17 +481,93 @@ impl Word {
         };
         assert_eq!(index.word(source, local), "copy");
         assert_eq!(
-            index
-                .type_name(source, local)
-                .map(|i| index.word(source, i)),
+            index.type_name(local).map(|i| index.word(source, i)),
             Some("self")
         );
         Ok(())
     }
 
     #[test]
+    fn unparsed_selectors_do_not_resolve_to_unrelated_globals() -> Result<(), String> {
+        let source =
+            "const valid = true; fn f(p: P) -> bool { let x = valid; let bad = ; p.valid }";
+        let index = EditorIndex::parse(source, Path::new("unfinished.bx"))?;
+        let valid = index.globals["valid"];
+        let uses: Vec<_> = (0..index.locations.tokens.len())
+            .filter(|&i| index.word(source, i) == "valid" && i != valid)
+            .collect();
+        assert!(
+            matches!(index.binding(source, uses[0]), Some(EditorBinding::DefinedHere(id)) if id == valid)
+        );
+        assert!(index.binding(source, uses[1]).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_dslx_body_does_not_hide_later_declarations_or_guess_bindings()
+    -> Result<(), String> {
+        let source = r#"const valid = true;
+fn native(p: Packet) -> bool { let s = `a DSLX string`; p.valid }
+pub const DEFAULT = Packet { valid: true };"#;
+        let index = EditorIndex::parse(source, Path::new("wire.x"))?;
+        let selector = index
+            .locations
+            .tokens
+            .iter()
+            .position(|span| source[span.start..].starts_with("valid }"))
+            .expect("selector");
+        assert!(index.binding(source, selector).is_none());
+        let name = index
+            .type_name(index.globals["DEFAULT"])
+            .expect("constructor");
+        assert_eq!(index.word(source, name), "Packet");
+        Ok(())
+    }
+
+    #[test]
+    fn a_local_named_self_is_not_a_method_receiver() -> Result<(), String> {
+        let source = "struct P { field: u8 } fn read(p: P) -> u8 { let self = p; self.field }";
+        let index = EditorIndex::parse(source, Path::new("local.bx"))?;
+        let local = index.locals["self"][0].id;
+        let name = index.type_name(local).expect("name of initializer");
+        assert_eq!(index.word(source, name), "p");
+        Ok(())
+    }
+
+    #[test]
     fn scoped_names_do_not_capture_unrelated_occurrences() -> Result<(), String> {
         for (source, name, expected) in [
+            // A fold parameter is not in scope in its own annotation.
+            (
+                "fn sum(xs: u8[1]) -> u8 { fold(xs, u8:0, |fold: uN[fold([u32:8], u32:0, step)], x| fold + x) }",
+                "fold",
+                vec![None, Some(1), None, Some(1)],
+            ),
+            // Block callbacks use function identifier rules, so the bang
+            // belongs to the local rather than to an inequality operator.
+            (
+                "block b(clk, xs: u8[2]) -> u8[2] { map(xs, |x| { let a!=x; a! }) }",
+                "a!",
+                vec![Some(0), Some(0)],
+            ),
+            // Derived conversions do not name a free function.
+            (
+                "#[derive(FromBits)] struct S { x: u8 } fn from_bits(x: u8) -> u8 { x } fn decode(x: u8) -> S { S::from_bits(x) }",
+                "from_bits",
+                vec![Some(0), None],
+            ),
+            // Neither a validity projection nor a builtin type attribute is
+            // a reference to a constant of the same name.
+            (
+                "const valid = true; struct P { data: u8, valid: bool } block b(clk, p: P) -> P { p } prove_validity!(b, { out.data when out.valid });",
+                "valid",
+                vec![Some(0), Some(1), None],
+            ),
+            (
+                "const MAX = u8:7; fn f<N: u8>() -> u8 { N } fn g() -> u8 { f<u8::MAX>() }",
+                "MAX",
+                vec![Some(0), None],
+            ),
             // A selector on an unknown receiver is not a parameter reference.
             (
                 "struct Packet { valid: bool } fn f(xs: Packet[1], valid: bool) -> bool { xs[u32:0].valid && valid }",
@@ -523,7 +599,7 @@ impl Word {
                     Some(EditorBinding::DefinedHere(id)) => {
                         Some(occurrences.binary_search(&id).expect("same spelling"))
                     }
-                    None => None,
+                    None | Some(EditorBinding::MemberOf { .. }) => None,
                     _ => panic!("unexpected nonlocal binding for {name} in {source}"),
                 })
                 .collect();

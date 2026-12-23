@@ -50,7 +50,7 @@ impl Source {
     }
 
     pub fn type_name(&self, id: usize) -> Option<usize> {
-        self.index.type_name(&self.text, id)
+        self.index.type_name(id)
     }
 
     pub fn range(&self, span: Range<usize>) -> LspRange {
@@ -108,8 +108,7 @@ impl Source {
     /// Show the declaration as written, followed by any adjacent documentation.
     pub fn hover(&self, id: usize) -> Option<String> {
         let symbol = self.index.locations.declarations.get(&id)?;
-        let start = symbol.extent.start;
-        let span = self.index.locations.span(start..symbol.signature_end);
+        let span = symbol.signature;
         let signature = &self.text[span.start..span.end];
         let mut lines = signature.lines();
         let mut header = lines.by_ref().take(12).collect::<Vec<_>>().join("\n");

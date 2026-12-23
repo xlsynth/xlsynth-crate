@@ -106,11 +106,14 @@ pub struct DeclarationSpans {
     /// The introducing keyword (or test attribute name) of an item. Fields,
     /// variants and lexical bindings have no introducing item keyword.
     pub keyword: Option<usize>,
+    /// Significant tokens overlapping the declaration.
     pub extent: Range<usize>,
-    pub signature_end: usize,
+    /// Exact bytes, since an inner type can end partway through a `>>` token.
+    pub signature: SourceSpan,
     pub parent: Option<usize>,
     pub public: bool,
     /// Final component of a written nominal type, return type, or impl target.
+    /// A method receiver points to the target of its enclosing impl.
     pub annotation: Option<usize>,
     pub initializer: Option<InitializerSpans>,
 }
@@ -121,8 +124,8 @@ pub struct DeclarationSpans {
 pub struct InitializerSpans {
     /// The binding pattern, without the optional type annotation.
     pub pattern: Range<usize>,
-    /// The written type, excluding the colon.
-    pub annotation: Option<Range<usize>>,
+    /// Exact bytes of the written type, excluding the colon and equals sign.
+    pub annotation: Option<SourceSpan>,
     pub value: ExpressionSpans,
 }
 
@@ -168,6 +171,9 @@ pub struct BindingScope {
 #[derive(Debug, Default)]
 pub struct SourceMap {
     pub tokens: Vec<SourceSpan>,
+    /// Unparsed token ranges in source order, including skipped DSLX syntax
+    /// and the suffix of an incomplete file.
+    pub(crate) unparsed: Vec<Range<usize>>,
     /// Keyed by the name token, or the keyword for an impl.
     pub declarations: BTreeMap<usize, DeclarationSpans>,
     pub scopes: Vec<BindingScope>,
@@ -179,6 +185,14 @@ pub struct SourceMap {
 }
 
 impl SourceMap {
+    /// Was this token skipped during recovery rather than parsed as syntax?
+    pub fn is_unparsed(&self, id: usize) -> bool {
+        let next = self.unparsed.partition_point(|range| range.end <= id);
+        self.unparsed
+            .get(next)
+            .is_some_and(|range| range.contains(&id))
+    }
+
     /// Convert a nonempty token range to its original byte range.
     pub fn span(&self, tokens: Range<usize>) -> SourceSpan {
         SourceSpan {

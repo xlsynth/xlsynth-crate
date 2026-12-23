@@ -1687,15 +1687,6 @@ impl<'s> Parser<'s> {
                 imports.insert(name, binding);
             });
             self.locations = locations;
-            if let Err(error) = scan {
-                // Keep locations for the prefix before an unfinished use
-                // without changing the diagnostic from the ordinary parser.
-                if self.locations.is_some() {
-                    self.pos = 0;
-                    let _ = self.module();
-                }
-                return Err(error);
-            }
             for (name, grammar) in templates.into_iter().flatten() {
                 if let Some((head, member)) = name.split_once("::")
                     && let Some(members) = imports.get_mut(head).and_then(|b| b.members.as_mut())
@@ -1705,6 +1696,15 @@ impl<'s> Parser<'s> {
             }
             self.literal_type_heads.extend(imports.keys().cloned());
             self.callable_templates.extend(imports);
+            if let Err(error) = scan {
+                // Parse the prefix with all successfully scanned imports, but
+                // preserve the ordinary parser's error on the unfinished use.
+                if self.locations.is_some() {
+                    self.pos = 0;
+                    let _ = self.module();
+                }
+                return Err(error);
+            }
         }
         self.module()
     }
@@ -2035,16 +2035,22 @@ impl<'s> Parser<'s> {
     }
 
     fn validity_path(&mut self) -> Result<ValidityPath, String> {
-        let start = self.tokens[self.pos].start;
+        let start = self.pos;
         let root = self.ident()?;
         let mut fields = Vec::new();
+        // The root denotes a signal in the referenced block, not a lexical
+        // variable in this scope. Its projections are still field selectors.
+        let mut receiver = None;
         while self.eat(".") {
+            let id = self.pos;
             fields.push(self.field_selector()?);
+            self.record_selector(id, start, receiver, false);
+            receiver = self.source_token(id);
         }
         Ok(ValidityPath {
             root,
             fields,
-            span: self.span_since(start),
+            span: self.span_since(self.tokens[start].start),
         })
     }
 
@@ -2606,7 +2612,7 @@ impl<'s> Parser<'s> {
         self.expect("(")?;
         let params = if let Some(target) = target {
             self.expect("self")?;
-            self.record_parameter(self.pos - 1, None);
+            self.record_receiver(self.pos - 1);
             self.bind_local_name("self");
             self.bind_local("Self", NameKind::LocalType);
             let mut params = vec![Param {
@@ -4897,8 +4903,15 @@ impl<'s> Parser<'s> {
                     },
                 )?;
             } else {
+                // DSLX outlines lex closing angles separately for nested
+                // types. Only adjacent angles in an expression form a shift.
+                let shift = self.dialect == Dialect::Dslx
+                    && self.peek(0) == ">"
+                    && self.peek(1) == ">"
+                    && self.tokens[self.pos].start + 1 == self.tokens[self.pos + 1].start;
+                let spelling = if shift { ">>" } else { self.peek(0) };
                 let Some(op) =
-                    BinaryOp::from_spelling(self.peek(0)).filter(|op| op.precedence() >= min)
+                    BinaryOp::from_spelling(spelling).filter(|op| op.precedence() >= min)
                 else {
                     return if min == 0 {
                         self.range_tail(left, braces)
@@ -4912,7 +4925,7 @@ impl<'s> Parser<'s> {
                 {
                     return Err(self.error("comparison operators cannot be chained"));
                 }
-                self.pos += 1;
+                self.pos += if shift { 2 } else { 1 };
                 let right = self.expr_at(op.precedence() + 1, braces)?;
                 left = self.compose(
                     left.height.max(right.height),
@@ -5056,14 +5069,18 @@ impl<'s> Parser<'s> {
             return Ok(ParsedExpr::leaf(Expr::ByteString(bytes)));
         }
         if let Some(separator) = self.bit_method_separator(0, BitMethodUse::Call) {
+            let start = self.pos;
             let owner = self.bit_method_owner(separator)?;
             self.expect("::")?;
             self.expect("from_bits")?;
-            return self.type_builtin_arguments(
+            self.record_selector(self.pos - 1, start, owner.name_token, true);
+            let mut call = self.type_builtin_arguments(
                 "from_bits".to_owned(),
                 vec![owner.value],
                 owner.depth,
-            );
+            )?;
+            call.name_token = owner.name_token;
+            return Ok(call);
         }
         let name = if fixed_width_qualifier {
             self.pos += 2;
@@ -5387,6 +5404,7 @@ impl<'s> Parser<'s> {
         if (fixed_width(head).is_some() || head == "bool") && self.peek(1) == "::" {
             self.pos += 2;
             let member = self.take_identifier(is_use_identifier)?;
+            self.record_qualified();
             return Ok(ParsedExpr::leaf(Expr::Name(format!("{head}::{member}"))));
         }
         let end = if self.peek(1) == "::" && self.peek(2) != "<" {
@@ -6047,9 +6065,11 @@ impl<'s> Parser<'s> {
         iterable: ParsedExpr,
         separator: usize,
     ) -> Result<ParsedExpr, String> {
+        let start = self.pos;
         let owner = self.bit_method_owner(separator)?;
         self.expect("::")?;
         let name = self.take_identifier(is_function_identifier)?;
+        self.record_selector(self.pos - 1, start, owner.name_token, true);
         let (iterable, height) = iterable.into_iterable();
         let (parameter_type, types) = if name == "to_bits" {
             (Some(owner.value), Vec::new())
@@ -6151,6 +6171,7 @@ impl<'s> Parser<'s> {
         let span = start..self.tokens[callback_end].start;
         let tokens =
             lex(self.source, Dialect::Bx, Some(span)).map_err(|e| self.remember_error(e))?;
+        self.record_callback_tokens(&tokens);
         let outer_tokens = std::mem::replace(&mut self.tokens, tokens);
         let outer_angles = self.saved_angle_tokens.take();
         self.pos = 0;
@@ -6215,10 +6236,10 @@ impl<'s> Parser<'s> {
     ) -> Result<ParsedExpr, String> {
         let (accumulator, element, result_type, body) = if self.eat("|") {
             self.with_name_scope(|p| {
-                let accumulator = p.lambda_parameter()?;
+                let accumulator = p.lambda_parameter(/* visible_in_annotation= */ false)?;
                 p.hide_pattern_name(&accumulator.name);
                 p.expect(",")?;
-                let element = p.lambda_parameter()?;
+                let element = p.lambda_parameter(/* visible_in_annotation= */ false)?;
                 if element.name != "_" && element.name == accumulator.name {
                     return Err(p.error(&format!("duplicate lambda parameter '{}'", element.name)));
                 }
@@ -6283,7 +6304,7 @@ impl<'s> Parser<'s> {
         let (parameter, result_type, body) = self.with_name_scope(|p| {
             // DSLX's map parameter is visible in its own annotation.
             p.bind_local_name(p.peek(0));
-            let parameter = p.lambda_parameter()?;
+            let parameter = p.lambda_parameter(/* visible_in_annotation= */ true)?;
             let (result_type, body) = p.lambda_body(Some(&parameter.name))?;
             Ok((parameter, result_type, body))
         })?;
@@ -6302,11 +6323,17 @@ impl<'s> Parser<'s> {
     }
 
     /// Read a lambda parameter's name and annotation in the supplied scope.
-    fn lambda_parameter(&mut self) -> Result<LambdaParameter, String> {
+    fn lambda_parameter(&mut self, visible_in_annotation: bool) -> Result<LambdaParameter, String> {
         let id = self.pos;
         let name = self.take_identifier(is_use_identifier)?;
         let ty = self.eat(":").then(|| self.annotation()).transpose()?;
-        self.record_parameter(id, ty.as_ref().and_then(|ty| ty.name_token));
+        let visible = if visible_in_annotation { id } else { self.pos };
+        self.record_local(
+            id,
+            id..self.pos,
+            visible,
+            ty.as_ref().and_then(|ty| ty.name_token),
+        );
         Ok(LambdaParameter {
             name,
             ty: ty.map(|ty| ty.value),

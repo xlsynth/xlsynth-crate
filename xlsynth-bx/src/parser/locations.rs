@@ -42,6 +42,23 @@ impl LocationBuilder {
             .partition_point(|span| span.end <= token.start)
     }
 
+    /// The cursor can point into a combined `>>` or `>=` after consuming
+    /// just the first angle. Otherwise stop before any trailing trivia.
+    fn consumed_end(&self, tokens: &[Token<'_>], pos: usize) -> usize {
+        let next = tokens[pos];
+        if self
+            .map
+            .tokens
+            .get(self.token(next))
+            .is_some_and(|span| span.start < next.start)
+        {
+            next.start
+        } else {
+            let last = tokens[pos - 1];
+            last.start + last.text.len()
+        }
+    }
+
     fn current(&mut self) -> Option<&mut DeclarationSpans> {
         self.map.declarations.get_mut(&self.current?)
     }
@@ -150,7 +167,11 @@ impl<'s> Parser<'s> {
         self,
         result: Result<T, String>,
     ) -> Result<Located<T>, LocationError> {
-        let locations = Arc::new(self.locations.expect("source tracking enabled").map);
+        let mut map = self.locations.expect("source tracking enabled").map;
+        if self.pos < map.tokens.len() {
+            map.unparsed.push(self.pos..map.tokens.len());
+        }
+        let locations = Arc::new(map);
         match result {
             Ok(value) => Ok(Located { value, locations }),
             Err(message) => Err(LocationError {
@@ -164,6 +185,31 @@ impl<'s> Parser<'s> {
         self.locations.as_ref().map(|b| b.token(self.tokens[pos]))
     }
 
+    /// Do not interpret names in the skipped tail of a DSLX production as
+    /// if they had been parsed as plain identifiers.
+    pub(super) fn record_unparsed_since(&mut self, start: usize) {
+        if let Some(b) = &mut self.locations
+            && start < self.pos
+        {
+            b.map.unparsed.push(start..self.pos);
+        }
+    }
+
+    /// Block callbacks follow function lexical rules: in `let a!=x;` the
+    /// bang belongs to `a!`, not to the following operator. Preserve token
+    /// IDs while moving that boundary to match the callback lexer.
+    pub(super) fn record_callback_tokens(&mut self, tokens: &[Token<'_>]) {
+        let Some(b) = &mut self.locations else { return };
+        for &token in tokens.iter().filter(|t| t.text.ends_with('!')) {
+            let id = b.token(token);
+            let end = token.start + token.text.len();
+            if b.map.tokens[id].end < end {
+                b.map.tokens[id].end = end;
+                b.map.tokens[id + 1].start = end;
+            }
+        }
+    }
+
     /// Save byte ranges on the node while the parser still knows its bounds.
     /// A callback's local token numbers need not match the file's token IDs.
     pub(super) fn node_location(&self, start: usize, name: usize) -> NodeLocation {
@@ -171,14 +217,13 @@ impl<'s> Parser<'s> {
             return NodeLocation::default();
         };
         let name_token = b.token(self.tokens[name]);
-        let last = self.tokens[self.pos - 1];
         NodeLocation(Some(Arc::new(NodeSpans {
             name: b.map.tokens[name_token],
             name_token,
             leading_comment: b.comments.get(&b.token(self.tokens[start])).cloned(),
             extent: SourceSpan {
                 start: self.tokens[start].start,
-                end: last.start + last.text.len(),
+                end: b.consumed_end(&self.tokens, self.pos),
             },
         })))
     }
@@ -222,7 +267,7 @@ impl<'s> Parser<'s> {
                 leading_comment: b.comments.get(&start).cloned(),
                 keyword: Some(keyword),
                 extent: start..b.map.tokens.len(),
-                signature_end: id + 1,
+                signature: b.map.span(start..id + 1),
                 parent: b.current,
                 public,
                 annotation: None,
@@ -240,7 +285,8 @@ impl<'s> Parser<'s> {
         if let Some(b) = &mut self.locations
             && let Some(item) = b.current()
         {
-            item.signature_end = end;
+            let last = self.tokens[end - 1];
+            item.signature.end = last.start + last.text.len();
             item.annotation = annotation;
         }
     }
@@ -249,7 +295,8 @@ impl<'s> Parser<'s> {
         if let Some(b) = &mut self.locations
             && let Some(item) = b.current()
         {
-            item.signature_end = self.pos;
+            let last = self.tokens[self.pos - 1];
+            item.signature.end = last.start + last.text.len();
         }
     }
 
@@ -272,7 +319,7 @@ impl<'s> Parser<'s> {
                     leading_comment: b.comments.get(&id).cloned(),
                     keyword: None,
                     extent: id..self.pos,
-                    signature_end: self.pos,
+                    signature: b.map.span(id..self.pos),
                     parent: Some(parent),
                     public: false,
                     annotation,
@@ -284,6 +331,17 @@ impl<'s> Parser<'s> {
 
     pub(super) fn record_parameter(&mut self, id: usize, annotation: Option<usize>) {
         self.record_local(id, id..self.pos, id, annotation);
+    }
+
+    /// Only a method's receiver takes its type from the enclosing impl.
+    /// A local named `self` follows the ordinary binding rules.
+    pub(super) fn record_receiver(&mut self, id: usize) {
+        let Some(b) = &self.locations else { return };
+        let target = b
+            .current
+            .and_then(|method| b.map.declarations[&method].parent)
+            .and_then(|parent| b.map.declarations[&parent].annotation);
+        self.record_parameter(id, target);
     }
 
     pub(super) fn record_value_binding(&mut self, id: usize, annotation: Option<usize>) {
@@ -311,7 +369,10 @@ impl<'s> Parser<'s> {
         let token = |pos: usize| b.token(self.tokens[pos]);
         let id = token(id);
         let spans = InitializerSpans {
-            annotation: (pattern.end < equals).then(|| token(pattern.end + 1)..token(equals)),
+            annotation: (pattern.end < equals).then(|| SourceSpan {
+                start: self.tokens[pattern.end + 1].start,
+                end: b.consumed_end(&self.tokens, equals),
+            }),
             pattern: token(pattern.start)..token(pattern.end),
             value: ExpressionSpans {
                 extent: token(equals + 1)..token(self.pos),
@@ -337,7 +398,14 @@ impl<'s> Parser<'s> {
         }
         let token = |pos: usize| b.token(self.tokens[pos]);
         let name = token(id);
-        let extent = token(extent.start)..token(extent.end);
+        let signature = SourceSpan {
+            start: self.tokens[extent.start].start,
+            end: b.consumed_end(&self.tokens, extent.end),
+        };
+        let extent = token(extent.start)
+            ..b.map
+                .tokens
+                .partition_point(|span| span.start < signature.end);
         b.active.push(BindingScope {
             name,
             extent: token(visible)..b.map.tokens.len(),
@@ -347,7 +415,7 @@ impl<'s> Parser<'s> {
             DeclarationSpans {
                 leading_comment: b.comments.get(&extent.start).cloned(),
                 keyword: None,
-                signature_end: extent.end,
+                signature,
                 extent,
                 parent: b.current,
                 public: false,

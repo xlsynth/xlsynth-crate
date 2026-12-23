@@ -30,7 +30,7 @@ pub fn pass(p: Packet) -> Packet { p }"#;
     let function = &map.declarations[&location.name_token];
     let result = function.annotation.expect("written return type");
     assert_eq!(map.tokens[result].start, source.rfind("Packet").unwrap());
-    let signature = map.span(function.extent.start..function.signature_end);
+    let signature = function.signature;
     let extent = location.extent;
     assert_eq!(extent, map.span(function.extent.clone()));
     assert_eq!(
@@ -206,7 +206,8 @@ fn read(p: Packet) -> u8 {
         .find_map(|d| d.initializer.as_ref())
         .expect("let initializer");
     assert_eq!(text(init.pattern.clone()), "q");
-    assert_eq!(text(init.annotation.clone().expect("annotation")), "Packet");
+    let annotation = init.annotation.expect("annotation");
+    assert_eq!(&source[annotation.start..annotation.end], "Packet");
     assert_eq!(text(init.value.extent.clone()), "(p).copy()");
     let operands: Vec<_> = map
         .names
@@ -225,6 +226,51 @@ fn read(p: Packet) -> u8 {
             ("q", "copy", true),
             ("(q.copy())", "value", false)
         ]
+    );
+    Ok(())
+}
+
+#[test]
+fn split_angles_preserve_parameter_and_annotation_boundaries() -> Result<(), String> {
+    let source = r#"use packets::Packet;
+block stage<F: fn(u8) -> Packet<2>>(clk) -> Packet<2> {
+    let empty:Packet<2>=zero!<Packet<2>>();
+    empty
+}"#;
+    let parsed = parse_module_with_locations(source)?;
+    let map = &parsed.locations;
+    let parameter = map
+        .declarations
+        .iter()
+        .find(|(id, _)| map.word(source, **id) == "F")
+        .expect("callback parameter")
+        .1;
+    assert_eq!(
+        &source[parameter.signature.start..parameter.signature.end],
+        "F: fn(u8) -> Packet<2>"
+    );
+    let init = map
+        .declarations
+        .values()
+        .find_map(|decl| decl.initializer.as_ref())
+        .expect("let binding");
+    let annotation = init.annotation.expect("type");
+    assert_eq!(&source[annotation.start..annotation.end], "Packet<2>");
+    Ok(())
+}
+
+#[test]
+fn incomplete_import_retains_earlier_imported_literal_types() -> Result<(), String> {
+    let prefix = "use words::Byte; fn f() -> Byte { Byte:1 } fn complete() {}";
+    let parsed = parse_module_with_locations(prefix)?;
+    let source = format!("{prefix} use more::{{");
+    let error = parse_module_with_locations(&source).unwrap_err();
+    assert_eq!(error.message, parse_module(&source).unwrap_err());
+    let map = error.locations.expect("parsed prefix");
+    assert!(
+        map.declarations
+            .keys()
+            .eq(parsed.locations.declarations.keys())
     );
     Ok(())
 }
