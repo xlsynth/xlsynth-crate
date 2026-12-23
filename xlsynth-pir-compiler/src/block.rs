@@ -29,7 +29,7 @@ pub use prepared::{
     NativeField, NativeRecord, NativeType,
 };
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 use thiserror::Error;
 use xlsynth_pir::IrValue;
@@ -44,7 +44,7 @@ use xlsynth_pir::ir_utils::direct_function_references;
 
 use crate::optimize::optimize_block_graphs_for_jit;
 use crate::{
-    AssumptionFailureKind, Body, CompilerError, ExecutionOptions, ExecutionResult,
+    AssumptionFailureKind, Body, CompilerError, EventKind, ExecutionOptions, ExecutionResult,
     NativeValueLayout, NodeSchedule, PirFunctionCompiler,
 };
 
@@ -56,6 +56,9 @@ pub enum CompiledBlockError {
     Evaluation(#[from] BlockEvalError),
     #[error(transparent)]
     Compiler(#[from] CompilerError),
+    /// An unsuccessful tick may already have modified registers in place.
+    #[error("failed in-place tick: restore a snapshot or create a new simulation")]
+    NeedsRestore,
 }
 
 /// One block graph with native input locations and output and next-state
@@ -67,6 +70,8 @@ pub(super) struct LoweredBlock {
     pub(super) param_layouts: Vec<NativeValueLayout>,
     /// Argument index and byte offset for each port and register read.
     pub(super) sources: Vec<(usize, usize)>,
+    /// Stable register arguments and the fields updated through them.
+    pub(super) indirect: BTreeMap<usize, crate::call_abi::RegisterResult>,
     pub(super) next: Vec<NodeRef>,
     pub(super) graph: BlockEvalGraph,
     pub(super) events: BlockEventLayout,
@@ -181,6 +186,18 @@ impl BlockCompilation {
         let mut id = || ids.next().expect("IR node ID overflow");
         let mut children = HashMap::new();
         let mut states = HashMap::new();
+        let mut summaries = crate::in_place::Summaries::new();
+        for member in &self.package.members {
+            if let ir::PackageMember::Function(f) = member
+                && let Some(root) = f.ret_node_ref
+                && matches!(f.ret_ty, ir::Type::Array(_))
+                && let Some(index) =
+                    crate::in_place::Analysis::new(&f.graph, &f.params, [root], &summaries)
+                        .result_input(root)
+            {
+                summaries.insert(f.name.clone(), index);
+            }
+        }
         for child in self.retained.drain(..) {
             let name = child.name.clone();
             let updates = self
@@ -193,6 +210,7 @@ impl BlockCompilation {
                 updates,
                 &mut id,
                 &states,
+                &mut summaries,
             )?;
             children.insert(name.clone(), lowered);
             if !updates.is_empty() {
@@ -206,6 +224,7 @@ impl BlockCompilation {
             self.plan.register_updates(),
             &mut id,
             &states,
+            &mut summaries,
         )?;
         top.children = children;
         Ok(LoweredBlockProgram {
@@ -283,6 +302,23 @@ impl CompiledBlock {
     /// Sampled outputs in port order.
     pub fn outputs(&self) -> &[BlockEvalField] {
         self.plan.outputs()
+    }
+
+    /// The commit metadata includes reachable callees and the conflict
+    /// checks cover every elaborated register, including retained instances.
+    fn has_edge_checks(&self, commit: &PirFunctionCompiler) -> bool {
+        !self.storage.checked.is_empty()
+            || commit
+                .metadata()
+                .event_sites
+                .iter()
+                .any(|site| matches!(site.kind, EventKind::Assert | EventKind::Assumption(_)))
+    }
+
+    /// Logical bytes updated in place. Event simulations with fallible
+    /// edges also reserve a recovery buffer for these registers.
+    pub fn in_place_register_bytes(&self) -> usize {
+        self.storage.pinned_bytes
     }
 
     /// Registers in declaration order, followed by child instances in preorder.

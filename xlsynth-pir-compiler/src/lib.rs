@@ -8,9 +8,11 @@ pub mod aot;
 mod batch;
 mod call_abi;
 mod function_inlining;
+mod in_place;
 mod literals;
 mod memo;
 mod optimize;
+mod storage;
 /// The map proof generator samples bodies within the JIT's cost budget.
 #[doc(hidden)]
 pub use batch::is_batch_eligible as is_batch_candidate;
@@ -369,6 +371,7 @@ impl CompilerError {
 pub struct PirFunctionCompiler {
     batched_sites: usize,
     memoized_sites: usize,
+    input_for_result: Option<usize>,
     _code: JitCode,
     entrypoint: NativeEntrypoint,
     param_layouts: Vec<NativeValueLayout>,
@@ -471,6 +474,7 @@ impl<'a> Body<'a> {
 struct PlannedFunction<'a> {
     function: Body<'a>,
     abi: CallAbi<'a>,
+    writes: in_place::Writes,
     order: Vec<NodeRef>,
     scratch_plan: ScratchPlan,
     event_sites: HashMap<NodeRef, u32>,
@@ -697,6 +701,7 @@ impl PirFunctionCompiler {
         Ok(Self {
             batched_sites: batches.sites,
             memoized_sites,
+            input_for_result: top_plan.abi.input_for_result,
             _code: code,
             entrypoint,
             param_layouts: top_plan.abi.param_layouts.clone(),
@@ -705,6 +710,75 @@ impl PirFunctionCompiler {
             scratch_byte_count: planned.scratch_byte_count,
             scratch_alignment: planned.scratch_alignment,
         })
+    }
+
+    /// Index of the array parameter that can supply the result allocation.
+    /// Ordinary calls continue to accept disjoint, immutable inputs.
+    pub fn in_place_parameter(&self) -> Option<usize> {
+        self.input_for_result
+    }
+
+    /// Run a prepacked function with one caller-owned array serving as both
+    /// an input and the return value. Omit that input from `other_inputs`.
+    ///
+    /// # Safety
+    /// The array must be initialized, uniquely writable and aligned for the
+    /// result layout. The other inputs and scratch must meet the requirements
+    /// of [`Self::run_native_with_scratch`]. Scratch must be disjoint from
+    /// the mutable array and every other input. Other inputs must not overlap
+    /// the mutable array.
+    pub unsafe fn run_native_in_place(
+        &self,
+        array: *mut u8,
+        other_inputs: &[*const u8],
+        scratch: *mut u8,
+        scratch_byte_count: usize,
+        context: &mut ExecutionContext<'_>,
+    ) -> Result<(), CompilerError> {
+        let index = self.input_for_result.ok_or_else(|| {
+            CompilerError::InvalidArgument("no mutable array parameter for this function".into())
+        })?;
+        if other_inputs.len() != self.param_layouts.len() - 1
+            || array.is_null()
+            || !(array as usize).is_multiple_of(self.result_layout.alignment())
+        {
+            return Err(CompilerError::InvalidArgument(
+                "invalid mutable function arguments".into(),
+            ));
+        }
+        // Build the entry's pointer table without a heap allocation
+        // for common arities. There is no copy of the array payload.
+        let mut stack = [ptr::null(); 16];
+        let mut heap;
+        let count = self.param_layouts.len();
+        let inputs = if count <= stack.len() {
+            &mut stack[..count]
+        } else {
+            heap = vec![ptr::null(); count];
+            heap.as_mut_slice()
+        };
+        let mut rest = other_inputs.iter();
+        for (i, layout) in self.param_layouts.iter().enumerate() {
+            if i == index {
+                inputs[i] = array.cast_const();
+                continue;
+            }
+            let ptr = *rest.next().expect("checked arity");
+            if native_ranges_overlap(
+                array,
+                self.result_layout.byte_count(),
+                ptr,
+                layout.byte_count(),
+            ) {
+                return Err(CompilerError::InvalidArgument(format!(
+                    "mutable array overlaps input {i}"
+                )));
+            }
+            inputs[i] = ptr;
+        }
+        // SAFETY: the compiler verified this exact input/result pair and the
+        // caller supplies the corresponding initialized native layouts.
+        unsafe { self.run_native_entry(inputs, array, scratch, scratch_byte_count, context, None) }
     }
 
     /// Returns the native layouts for function parameters.
@@ -751,8 +825,10 @@ impl PirFunctionCompiler {
     /// Generated code requires the full limb range of a wide bits result
     /// to be disjoint from every input. The `run_native` methods check this
     /// and return [`CompilerError::InvalidArgument`] on overlap before calling
-    /// the generated code. An aggregate identity copy permits identical
-    /// input and output storage, but not partial overlap.
+    /// the generated code. Partial overlap is unsupported for all aggregates.
+    /// Use disjoint buffers except for an aggregate identity copy to the
+    /// identical address. Use [`Self::run_native_in_place`] to share storage
+    /// for an eligible array input and its updated result.
     pub unsafe fn run_native(
         &self,
         inputs: &[*const u8],
@@ -1164,13 +1240,16 @@ fn plan_reachable_functions<'a>(
     let mut plans = HashMap::new();
     let mut metadata = CompiledFunctionMetadata::default();
     let mut block_sites = HashMap::new();
+    let mut summaries = in_place::Summaries::new();
     for function_name in &function_names {
         let function = resolve_function(package, top, function_name)?;
-        let order = reachable_scheduled_order(function, schedule)?;
+        let mut order = reachable_scheduled_order(function, schedule)?;
+        storage::schedule(function, &mut order)?;
+        let writes = in_place::Writes::schedule(function, &mut order, &summaries)?;
         for node_ref in &order {
             NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
         }
-        let mut scratch_plan = ScratchPlan::for_function(function, &order, &plans)?;
+        let mut scratch_plan = ScratchPlan::for_function(function, &order, &plans, &writes)?;
         scratch_byte_count = align_up(scratch_byte_count, scratch_plan.alignment)?;
         let scratch_base = scratch_byte_count;
         scratch_byte_count = scratch_byte_count
@@ -1181,7 +1260,7 @@ fn plan_reachable_functions<'a>(
         scratch_alignment = scratch_alignment.max(scratch_plan.alignment);
         scratch_plan.rebase_offsets(scratch_base)?;
         let event_sites = append_event_metadata(function, &order, &mut metadata, &mut block_sites)?;
-        let abi = CallAbi::plan(
+        let mut abi = CallAbi::plan(
             function,
             &order,
             &plans,
@@ -1190,7 +1269,12 @@ fn plan_reachable_functions<'a>(
             scratch_plan.byte_count != 0,
             !event_sites.is_empty(),
         )?;
+        if let Some(index) = writes.input_for_result {
+            abi.enable_in_place(index);
+            summaries.insert(function_name.clone(), index);
+        }
         let plan = PlannedFunction {
+            writes,
             function,
             abi,
             order,
@@ -1937,6 +2021,7 @@ impl NativeScalar {
 
 #[derive(Debug)]
 struct ScratchPlan {
+    reuse: HashMap<NodeRef, NodeRef>,
     offsets: HashMap<NodeRef, usize>,
     gate_zero_offset: Option<usize>,
     gate_zero_byte_count: usize,
@@ -1973,28 +2058,17 @@ struct TraceScratchPlan {
     scalar_operand_offsets: Vec<Option<usize>>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ScratchSlot {
-    offset: usize,
-    byte_count: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ActiveScratchSlot {
-    slot: ScratchSlot,
-    last_use: usize,
-}
-
 impl ScratchPlan {
     /// Assigns reusable native scratch slots for materialized intermediates.
     fn for_function(
         body: Body<'_>,
         order: &[NodeRef],
         callees: &HashMap<String, PlannedFunction<'_>>,
+        writes: &in_place::Writes,
     ) -> Result<Self, CompilerError> {
         let function = &*body;
-        let (offsets, mut byte_count, mut alignment) =
-            assign_materialized_scratch_offsets(body, order)?;
+        let mut byte_count = 0;
+        let mut alignment = 1;
         let (gate_zero_offset, gate_zero_byte_count) =
             reserve_gate_zero_storage(function, order, &mut byte_count, &mut alignment)?;
         let mut call_sites = HashMap::new();
@@ -2064,6 +2138,11 @@ impl ScratchPlan {
                 alignment = alignment.max(std::mem::align_of::<u64>());
             }
         }
+        // Invokes and maps in one body execute serially. A pointer-table call's
+        // pointer table and scalar arguments expire as soon as it returns.
+        // Its result may outlive the call, so allocate it with the other
+        // intermediates below. Memo entries live outside all temporaries.
+        let arg_base = byte_count;
         for node_ref in order {
             let operands = match &function.get_node(*node_ref).payload {
                 NodePayload::Invoke { operands, to_apply } => {
@@ -2083,13 +2162,14 @@ impl ScratchPlan {
                 NodePayload::Map { array, .. } => std::slice::from_ref(array),
                 _ => continue,
             };
+            let mut arg_end = arg_base;
             let mut scalar_operand_offsets = Vec::with_capacity(operands.len());
             for operand in operands {
                 let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
                 let offset =
                     if matches!(layout, NativeValueLayout::Scalar(_)) && layout.byte_count() != 0 {
                         Some(reserve_scratch_region(
-                            &mut byte_count,
+                            &mut arg_end,
                             &mut alignment,
                             layout.byte_count(),
                             layout.alignment(),
@@ -2112,35 +2192,33 @@ impl ScratchPlan {
                         )
                     })?;
                 Some(reserve_scratch_region(
-                    &mut byte_count,
+                    &mut arg_end,
                     &mut alignment,
                     pointer_array_byte_count,
                     std::mem::align_of::<*const u8>(),
                     "call argument pointer storage size overflow",
                 )?)
             };
-            let result_layout = NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
-            let output_offset = if result_layout.byte_count() == 0 {
-                None
-            } else {
-                Some(reserve_scratch_region(
-                    &mut byte_count,
-                    &mut alignment,
-                    result_layout.byte_count(),
-                    result_layout.alignment(),
-                    "call result storage size overflow",
-                )?)
-            };
+            byte_count = byte_count.max(arg_end);
             call_sites.insert(
                 *node_ref,
                 CallScratchPlan {
                     memo_offset: None,
                     pointer_array_offset,
                     scalar_operand_offsets,
-                    output_offset,
+                    output_offset: None,
                 },
             );
         }
+        let storage::Assignment { offsets, reuse } = storage::assign(
+            body,
+            writes,
+            order,
+            callees,
+            &mut call_sites,
+            &mut byte_count,
+            &mut alignment,
+        )?;
         for node_ref in order {
             let NodePayload::CountedFor {
                 body,
@@ -2233,6 +2311,7 @@ impl ScratchPlan {
         }
         Ok(Self {
             offsets,
+            reuse,
             gate_zero_offset,
             gate_zero_byte_count,
             call_sites,
@@ -2315,139 +2394,6 @@ fn reserve_scratch_region(
         .ok_or_else(|| CompilerError::UnsupportedType(overflow_message.into()))?;
     *alignment = (*alignment).max(region_alignment);
     Ok(offset)
-}
-
-/// Assigns overlapping scratch offsets to materialized values with disjoint
-/// lifetimes.
-fn assign_materialized_scratch_offsets(
-    body: Body<'_>,
-    order: &[NodeRef],
-) -> Result<(HashMap<NodeRef, usize>, usize, usize), CompilerError> {
-    let function = &*body;
-    let return_node = body.return_node();
-    let positions = order
-        .iter()
-        .enumerate()
-        .map(|(position, node_ref)| (*node_ref, position))
-        .collect::<HashMap<_, _>>();
-    let (materialized, owners) = plan_scratch_storage_owners(body, order)?;
-    let mut last_uses = materialized
-        .iter()
-        .map(|node_ref| (*node_ref, positions[node_ref]))
-        .collect::<HashMap<_, _>>();
-    for (position, node_ref) in order.iter().enumerate() {
-        for operand in operands(&function.get_node(*node_ref).payload) {
-            for owner in owners.get(&operand).into_iter().flatten() {
-                // Keep deferred loads live through the consuming instruction,
-                // including scalar views used to construct another aggregate.
-                last_uses
-                    .entry(*owner)
-                    .and_modify(|last_use| *last_use = (*last_use).max(position));
-            }
-        }
-    }
-    // Only a function return is read after the last scheduled node. Block
-    // outputs and writes are stored as soon as their producers run.
-    if let Some(ret) = return_node {
-        for owner in owners.get(&ret).into_iter().flatten() {
-            last_uses
-                .entry(*owner)
-                .and_modify(|last_use| *last_use = (*last_use).max(order.len()));
-        }
-    }
-
-    let mut offsets = HashMap::new();
-    let mut active = Vec::<ActiveScratchSlot>::new();
-    let mut free = Vec::<ScratchSlot>::new();
-    let mut byte_count = 0usize;
-    let mut alignment = 1usize;
-    for (position, node_ref) in order.iter().copied().enumerate() {
-        if !materialized.contains(&node_ref) {
-            continue;
-        }
-        let mut still_active = Vec::with_capacity(active.len());
-        for allocation in active.drain(..) {
-            if allocation.last_use < position {
-                free.push(allocation.slot);
-            } else {
-                still_active.push(allocation);
-            }
-        }
-        active = still_active;
-
-        let node = function.get_node(node_ref);
-        let layout = NativeValueLayout::from_type(&node.ty)?;
-        let layout_alignment = layout.alignment();
-        let layout_byte_count = layout.byte_count();
-        let reusable = free
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| {
-                slot.byte_count >= layout_byte_count && slot.offset % layout_alignment == 0
-            })
-            .min_by_key(|(_, slot)| slot.byte_count)
-            .map(|(index, _)| index);
-        let slot = if let Some(index) = reusable {
-            free.swap_remove(index)
-        } else {
-            byte_count = align_up(byte_count, layout_alignment)?;
-            let slot = ScratchSlot {
-                offset: byte_count,
-                byte_count: layout_byte_count,
-            };
-            byte_count = byte_count.checked_add(layout_byte_count).ok_or_else(|| {
-                CompilerError::UnsupportedType(format!("scratch size overflow for {}", node.ty))
-            })?;
-            slot
-        };
-        offsets.insert(node_ref, slot.offset);
-        active.push(ActiveScratchSlot {
-            slot,
-            last_use: last_uses[&node_ref],
-        });
-        alignment = alignment.max(layout_alignment);
-    }
-    Ok((offsets, byte_count, alignment))
-}
-
-/// Track scratch allocations and their aliases through deferred reads.
-fn plan_scratch_storage_owners(
-    body: Body<'_>,
-    order: &[NodeRef],
-) -> Result<(HashSet<NodeRef>, HashMap<NodeRef, Vec<NodeRef>>), CompilerError> {
-    let mut materialized = HashSet::new();
-    let mut owners = HashMap::<NodeRef, Vec<NodeRef>>::new();
-    for node_ref in order {
-        let node = body.get_node(*node_ref);
-        let layout = NativeValueLayout::from_type(&node.ty)?;
-        let mut node_owners =
-            if !body.has_destination(*node_ref) && needs_materialized_destination(node, &layout) {
-                materialized.insert(*node_ref);
-                vec![*node_ref]
-            } else if layout.is_memory_backed() || scalar_storage_view_payload(&node.payload) {
-                aliased_storage_operands(&node.payload)
-                    .into_iter()
-                    .flat_map(|operand| owners.get(&operand).into_iter().flatten().copied())
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-        node_owners.sort_by_key(|owner| owner.index);
-        node_owners.dedup();
-        owners.insert(*node_ref, node_owners);
-    }
-    Ok((materialized, owners))
-}
-
-/// Returns whether a scalar result can preserve a view into backing storage.
-fn scalar_storage_view_payload(payload: &NodePayload) -> bool {
-    matches!(
-        payload,
-        NodePayload::Unop(Unop::Identity, _)
-            | NodePayload::ArrayIndex { .. }
-            | NodePayload::TupleIndex { .. }
-            | NodePayload::CountedFor { trip_count: 0, .. }
-    )
 }
 
 /// Returns operands whose backing storage is preserved by a memory-backed view.
@@ -3035,6 +2981,7 @@ fn lower_function(
         .map(|(index, parameter)| (parameter, index))
         .collect::<HashMap<_, _>>();
     let mut values = vec![None; function.nodes.len()];
+    let mut writes = in_place::Lowering::default();
 
     for node_ref in order {
         let node = function.get_node(*node_ref);
@@ -3042,7 +2989,26 @@ fn lower_function(
         // Give materializing operations their first destination directly.
         // A block may have several stores for this node. A function's only
         // destination is its ordinary return value.
-        let stores = plan.abi.stores(*node_ref);
+        let stores = if plan.writes.register_roots.contains(node_ref) {
+            &[][..]
+        } else {
+            plan.abi.stores(*node_ref)
+        };
+        let forwarded = if plan.writes.nodes.contains(node_ref) {
+            writes.begin(
+                builder,
+                body,
+                &plan.writes,
+                *node_ref,
+                output_pointer,
+                &mut values,
+            )?;
+            writes.destination
+        } else if let Some(&source) = scratch_plan.reuse.get(node_ref) {
+            Some(address_value_for(&values, source)?)
+        } else {
+            None
+        };
         let result_base = output_pointer;
         let destination = |builder: &mut FunctionBuilder<'_>, store: block::Store| {
             let (base, offset) = match store {
@@ -3212,6 +3178,7 @@ fn lower_function(
                         operands,
                         &mut values,
                         scratch_plan.call_sites.get(node_ref),
+                        forwarded,
                         scratch_pointer,
                         child_next,
                         execution_context,
@@ -3221,6 +3188,7 @@ fn lower_function(
                 } else {
                     lower_call(
                         &callee.abi,
+                        forwarded,
                         builder,
                         function,
                         *node_ref,
@@ -3937,6 +3905,11 @@ fn lower_function(
                     ComputedValue::Address(destination)
                 }
             }
+            NodePayload::Tuple(_) if plan.writes.register_roots.contains(node_ref) => {
+                // This single-use register root was stored field by field
+                // when its terminal array update began.
+                continue;
+            }
             NodePayload::Tuple(args) => {
                 if layout.byte_count() == 0 {
                     ComputedValue::ZeroSized
@@ -4029,6 +4002,7 @@ fn lower_function(
                 ..
             } => lower_array_update(
                 builder,
+                forwarded,
                 function,
                 node,
                 *node_ref,
@@ -4043,6 +4017,9 @@ fn lower_function(
                 &layout,
                 pointer_type,
             )?,
+            NodePayload::Sel { .. } if forwarded.is_some() => {
+                writes.finish_choice(builder, *node_ref)
+            }
             NodePayload::Sel {
                 selector,
                 cases,
@@ -4152,6 +4129,9 @@ fn lower_function(
             }
             _ => return Err(unsupported_node(node)),
         };
+        if plan.writes.preload.contains(node_ref) {
+            value = ComputedValue::Scalar(materialize_scalar(builder, value)?);
+        }
         // Store before releasing the producer or its backing storage. For
         // direct aggregate producers the first field is already populated.
         for (i, &store) in stores.iter().enumerate() {
@@ -4200,6 +4180,7 @@ fn lower_function(
 #[allow(clippy::too_many_arguments)]
 fn lower_call(
     abi: &CallAbi<'_>,
+    forwarded: Option<Value>,
     builder: &mut FunctionBuilder<'_>,
     function: &ir::NodeGraph,
     node_ref: NodeRef,
@@ -4229,9 +4210,11 @@ fn lower_call(
         .pointer_array_offset
         .map(|offset| pointer_at_offset(builder, scratch_pointer, offset))
         .unwrap_or_else(|| builder.ins().iconst(pointer_type, 0));
-    let output_pointer = plan
-        .output_offset
-        .map(|offset| pointer_at_offset(builder, scratch_pointer, offset))
+    let output_pointer = forwarded
+        .or_else(|| {
+            plan.output_offset
+                .map(|offset| pointer_at_offset(builder, scratch_pointer, offset))
+        })
         .unwrap_or_else(|| builder.ins().iconst(pointer_type, 0));
     let target = function_targets.get(to_apply).copied().ok_or_else(|| {
         CompilerError::InvalidFunction(format!("missing lowered function target '{to_apply}'"))
@@ -4241,9 +4224,16 @@ fn lower_call(
             let mut args = Vec::new();
             for (index, operand) in operands.iter().enumerate() {
                 let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
+                let mut value = computed_value_for(values, *operand)?;
+                if forwarded.is_some() && matches!(value, ComputedValue::ScalarAddress { .. }) {
+                    // The pointer-table ABI normally passes this address
+                    // through. Capture a view of the donated array before the
+                    // call.
+                    value = ComputedValue::Scalar(materialize_scalar(builder, value)?);
+                }
                 let pointer = invoke_operand_pointer(
                     builder,
-                    computed_value_for(values, *operand)?,
+                    value,
                     &layout,
                     plan.scalar_operand_offsets[index],
                     scratch_pointer,
@@ -7253,6 +7243,7 @@ fn lower_array_slice(
 #[allow(clippy::too_many_arguments)]
 fn lower_array_update(
     builder: &mut FunctionBuilder<'_>,
+    forwarded: Option<Value>,
     function: &ir::NodeGraph,
     node: &ir::Node,
     node_ref: NodeRef,
@@ -7272,6 +7263,8 @@ fn lower_array_update(
     }
     let destination = if layout.byte_count() == 0 {
         None
+    } else if forwarded.is_some() {
+        forwarded
     } else {
         let destination = materialized_destination(
             builder,

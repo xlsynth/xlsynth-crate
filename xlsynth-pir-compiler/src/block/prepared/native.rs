@@ -77,7 +77,9 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
 
     /// Sample outputs and commit one edge. Identical inputs can reuse the
     /// preceding sample only when no register, memory or event changed.
+    /// Create a new simulation after a failed in-place tick.
     pub fn tick(&mut self) -> Result<BlockCycleEvents, CompiledBlockError> {
+        self.state.check_valid()?;
         if self.idle.as_ref() == Some(&self.inputs) {
             return Ok(BlockCycleEvents::default());
         }
@@ -95,8 +97,7 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
         }
         // SAFETY: new checked each port's shape and alignment. The drives
         // are disjoint from state and remain in place throughout the call.
-        unsafe { self.state.evaluate_native()? };
-        let (events, unchanged) = self.state.apply_edge(true)?;
+        let (events, unchanged) = unsafe { self.state.execute_edge(true)? };
         self.idle = if unchanged { Some(self.inputs) } else { None };
         self.state.publish_outputs();
         Ok(events)
@@ -104,6 +105,7 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
 
     /// Borrow the pre-edge outputs from the last successful tick.
     pub fn outputs(&self) -> Result<&O, CompiledBlockError> {
+        self.state.check_valid()?;
         if !self.state.has_outputs {
             return Err(CompilerError::InvalidArgument("no sampled outputs".into()).into());
         }

@@ -145,6 +145,7 @@ fn bind_phase(
         stateful: commit && original.stateful,
         param_layouts: original.param_layouts.clone(),
         sources: original.sources.clone(),
+        indirect: original.indirect.clone(),
         next,
         graph,
         events: if commit {

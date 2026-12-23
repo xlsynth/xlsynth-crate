@@ -13,7 +13,7 @@ includes the first four arguments, even when a buffer is unused.
 | Slot, in order | Pointer table | Direct |
 | --- | --- | --- |
 | Inputs | One `ptr` to a table of input addresses | One argument per input, in parameter order |
-| Result buffer | Always a `ptr` | A `ptr` only for results returned in memory |
+| Result buffer | Always a `ptr` | A `ptr` only for separate memory results |
 | Scratch | Always a `ptr` | A `ptr` for local temporaries or a callee that takes scratch |
 | Execution context | Always a `ptr` | A `ptr` for local events or a callee that takes a context |
 | Next state | A `ptr` for a stateful block | Same |
@@ -75,3 +75,29 @@ order, native layouts and result placement for both conventions.
 `emit_pointer_table_call` or `emit_direct_call` to assemble its arguments.
 `EntryBuffers::bind` and `CallAbi::bind_parameter` read those same locations
 at the callee’s entry.
+
+## Mutable array arguments
+
+A pure callee can identify one whole-array argument as the storage for
+its updated result. The planner checks layout, aliases and final readers
+on each schedule. A retained block with a single array output can use the
+same convention. The direct ABI uses one writable pointer in that argument
+position and omits the separate result pointer. When the caller cannot
+transfer ownership it initializes the destination from its borrowed input.
+
+Public entry points keep the input pointer table and result address.
+Only `run_native_in_place` opts into exact aliasing for the identified
+parameter. Partial overlap is never supported.
+
+An eligible array register occupies a stable region owned by the
+continuation. The corresponding field in both packed state buffers holds
+its address. Reads in settle and writes in commit resolve that address
+through the same field. Each retained instance has its own region.
+
+For example, a register `(words, read_data)` can use one stable tuple
+address. The descriptor pairs the register argument with its next-state
+slot and array field 0. The JIT stores the old read result into field 1
+before updating an element of field 0. Register snapshots retain the
+original type and ordering. A field that moves to another position, a
+tuple with overlapping sibling moves, or an updated array observed by
+another user can require separate storage.

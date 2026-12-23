@@ -56,15 +56,27 @@ impl<'block> NativeSchedule<'block> {
     }
 }
 
+/// A failed edge cannot publish double-buffered state. In-place state
+/// requires either an undo copy or an explicit restore after failure.
+enum EdgeRecovery {
+    Ready,
+    NeedsRestore,
+    Saved(Box<[u64]>),
+}
+
 /// Cycle-driven simulation. Each tick samples outputs from the old state
 /// and advances registers in one native call. Supply every input, including
 /// reset, on each tick. Output accessors return independent, owned values.
+/// A failed edge that may have written registers in place requires a
+/// successful restore or a new continuation. Rejected drives leave the
+/// simulation usable.
 pub struct BlockTickContinuation<'block> {
     block: &'block CompiledBlock,
     // Only IrValue drives need staging buffers.
     inputs: Vec<NativeValueStorage>,
-    // Registers swap as a unit after event and conflict checks.
+    // Ordinary registers swap after event and conflict checks.
     registers: Registers,
+    recovery: EdgeRecovery,
     next: NativeValueStorage,
     samples: NativeValueStorage,
     last_samples: NativeValueStorage,
@@ -81,6 +93,7 @@ pub struct BlockTickContinuation<'block> {
 /// Committed registers in snapshot order.
 struct Registers {
     current: NativeValueStorage,
+    pinned: NativeValueStorage,
 }
 
 impl Registers {
@@ -92,14 +105,30 @@ impl Registers {
             .get(block.inputs().len())
             .map(NativeValueStorage::zeroed)
             .unwrap_or_else(|| NativeValueStorage { words: Vec::new() });
-        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut current.words);
-        for (field, value) in block.storage.fields.iter().zip(state.values()) {
-            let dest = &mut bytes[field.offset..field.offset + field.layout.byte_count()];
+        let mut pinned = NativeValueStorage {
+            words: vec![0; block.storage.pinned_bytes.div_ceil(size_of::<u64>())],
+        };
+        for (i, (field, value)) in block.storage.fields.iter().zip(state.values()).enumerate() {
+            let (words, offset) = match block.storage.pinned.get(&i) {
+                Some(&offset) => (&mut pinned.words, offset),
+                None => (&mut current.words, field.offset),
+            };
+            let bytes: &mut [u8] = bytemuck::cast_slice_mut(words);
+            let dest = &mut bytes[offset..offset + field.layout.byte_count()];
             // SAFETY: each field's absolute offset respects its alignment
             // within the native tuple. The state was validated by the plan.
             unsafe { write_ir_value_to_native(dest.as_mut_ptr(), &field.layout, value)? };
         }
-        Ok(Self { current })
+        // Both slabs hold the same addresses. No snapshot serializes these
+        // pointers and the allocation stays fixed until restore.
+        let base = pinned.as_mut_ptr();
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut current.words);
+        for (&i, &offset) in &block.storage.pinned {
+            let slot = block.storage.fields[i].offset;
+            bytes[slot..slot + size_of::<usize>()]
+                .copy_from_slice(&base.wrapping_add(offset).expose_provenance().to_ne_bytes());
+        }
+        Ok(Self { current, pinned })
     }
 }
 
@@ -183,8 +212,13 @@ impl CompiledBlock {
         };
         let settle = resolve(code.settle.as_ref())?;
         let commit = resolve(code.commit.as_ref())?;
+        let mut state = self.allocate_state(state, options, commit)?;
+        let words = state.registers.pinned.words.len();
+        if words > 0 && self.has_edge_checks(commit) {
+            state.recovery = EdgeRecovery::Saved(vec![0; words].into_boxed_slice());
+        }
         Ok(BlockEventContinuation {
-            state: self.allocate_state(state, options, commit)?,
+            state,
             settle: NativeSchedule::new(settle, ExecutionOptions::NO_EVENTS),
             settled: false,
         })
@@ -208,7 +242,7 @@ impl CompiledBlock {
     ) -> Result<BlockTickContinuation<'a>, CompiledBlockError> {
         let registers = Registers::from_block_state(state, self)?;
         let next = NativeValueStorage {
-            words: vec![0; registers.current.words.len()],
+            words: registers.current.words.clone(),
         };
         let NativeValueLayout::Tuple { fields, .. } = compiler.result_layout() else {
             return Err(
@@ -219,6 +253,7 @@ impl CompiledBlock {
             block: self,
             inputs: Vec::new(),
             registers,
+            recovery: EdgeRecovery::Ready,
             next,
             samples: NativeValueStorage::zeroed(compiler.result_layout()),
             last_samples: NativeValueStorage::zeroed(compiler.result_layout()),
@@ -317,8 +352,7 @@ impl BlockEventContinuation<'_> {
         }
         // SAFETY: settle saved each validated drive in continuation-owned
         // storage. Every operation that can replace them cancels the edge.
-        unsafe { self.state.evaluate_native()? };
-        self.state.apply_edge(true).map(|(events, _)| events)
+        unsafe { self.state.execute_edge(true) }.map(|(events, _)| events)
     }
 
     /// Sample and advance atomically. Publish outputs only after a successful
@@ -518,6 +552,7 @@ impl<'block> BlockTickContinuation<'block> {
         check_assertions: bool,
         settle: Option<&mut NativeSchedule<'block>>,
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
+        self.check_valid()?;
         // Bindings can change between ticks, so compare by port. A match
         // skips prepare_inputs(), including its input validation. Iterator
         // equality checks the count and IrValue equality includes the type.
@@ -529,13 +564,12 @@ impl<'block> BlockTickContinuation<'block> {
         self.prepare_inputs(inputs, order.clone())?;
         // SAFETY: the saved drives are valid for both phases. Neither phase
         // writes the other phase's region of the result allocation.
-        unsafe {
+        let (events, unchanged) = unsafe {
             if let Some(run) = settle {
                 self.evaluate_schedule(Some(run))?;
             }
-            self.evaluate_native()?;
-        }
-        let (events, unchanged) = self.apply_edge(check_assertions)?;
+            self.execute_edge(check_assertions)?
+        };
         if unchanged {
             let saved = self
                 .idle_inputs
@@ -548,6 +582,46 @@ impl<'block> BlockTickContinuation<'block> {
         }
         self.publish_outputs();
         Ok(events)
+    }
+
+    /// Reject every observation or further edge after a destructive failure.
+    fn check_valid(&self) -> Result<(), CompiledBlockError> {
+        match self.recovery {
+            EdgeRecovery::NeedsRestore => Err(CompiledBlockError::NeedsRestore),
+            _ => Ok(()),
+        }
+    }
+
+    /// Execute one edge, including checks across all retained instances.
+    ///
+    /// # Safety
+    /// Same drive lifetime, alignment and disjointness as evaluate_native.
+    unsafe fn execute_edge(
+        &mut self,
+        check_assertions: bool,
+    ) -> Result<(BlockCycleEvents, bool), CompiledBlockError> {
+        if let EdgeRecovery::Saved(saved) = &mut self.recovery {
+            saved.copy_from_slice(&self.registers.pinned.words);
+        }
+        // SAFETY: the caller validated the drives before the edge.
+        let result =
+            unsafe { self.evaluate_native() }.and_then(|()| self.apply_edge(check_assertions));
+        if result.is_err() && !self.registers.pinned.words.is_empty() {
+            if let EdgeRecovery::Saved(saved) = &self.recovery {
+                // Both state slabs retain raw pointers into this allocation.
+                // Avoid a fresh mutable slice that could invalidate them.
+                let words = &mut self.registers.pinned.words;
+                assert_eq!(saved.len(), words.len());
+                // SAFETY: the allocations are distinct and have the same
+                // initialized length. Native execution has returned.
+                unsafe {
+                    ptr::copy_nonoverlapping(saved.as_ptr(), words.as_mut_ptr(), words.len())
+                };
+            } else {
+                self.recovery = EdgeRecovery::NeedsRestore;
+            }
+        }
+        result
     }
 
     /// Apply pending register writes and report whether a tick
@@ -578,7 +652,8 @@ impl<'block> BlockTickContinuation<'block> {
 
         // Both allocations start zeroed, including padding. A difference in
         // padding can at most prevent an idle cache hit.
-        let unchanged = self.entry.compiler.metadata().event_sites.is_empty()
+        let unchanged = storage.pinned.is_empty()
+            && self.entry.compiler.metadata().event_sites.is_empty()
             && self.registers.current.words == self.next.words;
         mem::swap(&mut self.registers.current, &mut self.next);
 
@@ -593,6 +668,7 @@ impl<'block> BlockTickContinuation<'block> {
 
     /// Reads an owned, typed output from the last successful tick or settle.
     pub fn output(&self, index: usize) -> Result<IrValue, CompiledBlockError> {
+        self.check_valid()?;
         if index >= self.block.plan.outputs().len() {
             return Err(CompilerError::InvalidArgument(format!(
                 "invalid block output index {index}"
@@ -627,10 +703,15 @@ impl<'block> BlockTickContinuation<'block> {
 
     /// Takes an independent typed snapshot of the committed registers.
     pub fn snapshot(&self) -> Result<BlockState, CompiledBlockError> {
+        self.check_valid()?;
         let mut values = Vec::with_capacity(self.block.storage.fields.len());
-        let bytes: &[u8] = bytemuck::cast_slice(&self.registers.current.words);
-        for field in &self.block.storage.fields {
-            let source = &bytes[field.offset..field.offset + field.layout.byte_count()];
+        for (i, field) in self.block.storage.fields.iter().enumerate() {
+            let (words, offset) = match self.block.storage.pinned.get(&i) {
+                Some(&offset) => (&self.registers.pinned.words, offset),
+                None => (&self.registers.current.words, field.offset),
+            };
+            let bytes: &[u8] = bytemuck::cast_slice(words);
+            let source = &bytes[offset..offset + field.layout.byte_count()];
             // SAFETY: the native tuple layout provides an aligned, initialized
             // field within the live register allocation.
             values.push(unsafe { read_ir_value_from_native(source.as_ptr(), &field.layout)? });
@@ -645,6 +726,10 @@ impl<'block> BlockTickContinuation<'block> {
     pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
         self.block.plan.validate_state(state)?;
         self.registers = Registers::from_block_state(state, self.block)?;
+        self.next.words.clone_from(&self.registers.current.words);
+        if matches!(self.recovery, EdgeRecovery::NeedsRestore) {
+            self.recovery = EdgeRecovery::Ready;
+        }
         self.idle_inputs = None;
         self.has_outputs = false;
         Ok(())

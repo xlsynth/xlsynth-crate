@@ -17,9 +17,18 @@ use xlsynth_pir::ir::{NodePayload, NodeRef};
 
 use super::{
     Body, CallScratchPlan, CompilerError, ComputedValue, NativeValueLayout, PlannedFunction,
-    ScalarLayout, address_value_for, block, load_value_from_storage, mask_value, memo,
-    pointer_at_offset, scalar_value_for, zero_sized_computed_value,
+    ScalarLayout, address_value_for, block, emit_nonoverlapping_memory_copy,
+    load_value_from_storage, mask_value, memo, pointer_at_offset, scalar_value_for,
+    zero_sized_computed_value,
 };
+
+/// The next-state slot which reuses a register address. A field index
+/// names the updated array in a tuple whose other fields get ordinary stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RegisterResult {
+    pub slot: usize,
+    pub array_field: Option<usize>,
+}
 
 /// Physical arguments in native signature order. Indices refer to the input
 /// layouts after packing registers. A table contains one pointer per layout.
@@ -28,6 +37,8 @@ pub(super) enum AbiArgument {
     Inputs,
     Scalar(usize),
     Pointer(usize),
+    /// A caller-owned input that also receives the complete result.
+    InPlace(usize),
     Output,
     Scratch,
     Context,
@@ -42,6 +53,9 @@ pub(super) struct CallAbi<'a> {
     pub param_layouts: Vec<NativeValueLayout>,
     pub result_layout: NativeValueLayout,
     pub arguments: Vec<AbiArgument>,
+    /// The planner proved this input can provide the result's storage.
+    /// Pointer-table entries still accept disjoint input and output pointers.
+    pub input_for_result: Option<usize>,
     /// None means the caller supplies a result buffer. An empty vector
     /// means a state-only block with no data results.
     pub returns: Option<Vec<ScalarLayout>>,
@@ -162,9 +176,28 @@ impl<'a> CallAbi<'a> {
             param_layouts,
             result_layout,
             arguments,
+            input_for_result: None,
             returns,
             block,
         })
+    }
+
+    /// Record a whole-buffer update after scheduling all old-value reads.
+    /// A direct call binds both roles to a single pointer. Pointer-table
+    /// signatures keep their argument order and expose the pairing to the
+    /// caller.
+    pub fn enable_in_place(&mut self, index: usize) {
+        let layout = &self.param_layouts[index];
+        assert!(self.input_for_result.is_none() && self.returns.is_none());
+        assert!(layout.is_memory_backed() && layout.byte_count() > 0);
+        assert_eq!(layout.byte_count(), self.result_layout.byte_count());
+        assert_eq!(layout.alignment(), self.result_layout.alignment());
+        self.input_for_result = Some(index);
+        if !self.uses_pointer_table() {
+            assert_eq!(self.arguments[index], AbiArgument::Pointer(index));
+            self.arguments[index] = AbiArgument::InPlace(index);
+            self.arguments.retain(|&arg| arg != AbiArgument::Output);
+        }
     }
 
     pub fn uses_pointer_table(&self) -> bool {
@@ -240,7 +273,17 @@ impl<'a> CallAbi<'a> {
             }
             arg
         };
-        let pointer = pointer_at_offset(builder, pointer, offset);
+        let field = pointer_at_offset(builder, pointer, offset);
+        // A stable in-place register is referenced from the packed state by
+        // address. Both current and next state can refer to that allocation.
+        let pointer = if self
+            .block
+            .is_some_and(|b| b.indirect.contains_key(&parameter))
+        {
+            builder.ins().load(pointer_type, MemFlags::new(), field, 0)
+        } else {
+            field
+        };
         load_value_from_storage(builder, pointer, layout)
     }
 
@@ -275,7 +318,9 @@ impl<'a> CallAbi<'a> {
     }
 
     /// Forward addresses for memory-backed inputs and pass computed scalars
-    /// without allocating temporary storage or an argument pointer table.
+    /// without an argument pointer table. A forwarded result either aliases
+    /// the approved input or names a disjoint destination. For a mutable
+    /// argument, the caller must initialize the forwarded storage first.
     #[allow(clippy::too_many_arguments)]
     pub fn emit_direct_call(
         &self,
@@ -284,6 +329,7 @@ impl<'a> CallAbi<'a> {
         operands: &[NodeRef],
         values: &mut [Option<ComputedValue>],
         site: Option<&CallScratchPlan>,
+        forwarded: Option<Value>,
         scratch: Value,
         next_state: Option<Value>,
         execution_context: Value,
@@ -297,6 +343,26 @@ impl<'a> CallAbi<'a> {
                 "internal call argument count mismatch".into(),
             ));
         }
+        let output = if let Some(destination) = forwarded {
+            debug_assert!(self.returns.is_none());
+            Some(destination)
+        } else if self.returns.is_none() {
+            let pointer = match site.and_then(|s| s.output_offset) {
+                Some(offset) => pointer_at_offset(builder, scratch, offset),
+                None if self.result_layout.byte_count() == 0 => {
+                    let ty = builder.func.dfg.value_type(scratch);
+                    builder.ins().iconst(ty, 0)
+                }
+                None => {
+                    return Err(CompilerError::InvalidFunction(
+                        "missing internal call result storage".into(),
+                    ));
+                }
+            };
+            Some(pointer)
+        } else {
+            None
+        };
         let mut args = Vec::with_capacity(self.arguments.len());
         for &argument in &self.arguments[..operands.len()] {
             let value = match argument {
@@ -314,27 +380,25 @@ impl<'a> CallAbi<'a> {
                     builder.ins().iconst(ty, 0)
                 }
                 AbiArgument::Pointer(i) => address_value_for(values, operands[i])?,
+                AbiArgument::InPlace(i) => {
+                    let destination = output.expect("in-place result buffer");
+                    if forwarded.is_none() {
+                        // The caller still needs the original. Initialize the
+                        // disjoint call-site result slot before the update.
+                        let source = address_value_for(values, operands[i])?;
+                        emit_nonoverlapping_memory_copy(
+                            builder,
+                            destination,
+                            source,
+                            layouts[i].byte_count(),
+                        )?;
+                    }
+                    destination
+                }
                 _ => unreachable!("direct operands precede buffers"),
             };
             args.push(value);
         }
-        let output = if self.returns.is_none() {
-            let pointer = match site.and_then(|s| s.output_offset) {
-                Some(offset) => pointer_at_offset(builder, scratch, offset),
-                None if self.result_layout.byte_count() == 0 => {
-                    let ty = builder.func.dfg.value_type(scratch);
-                    builder.ins().iconst(ty, 0)
-                }
-                None => {
-                    return Err(CompilerError::InvalidFunction(
-                        "missing internal call result storage".into(),
-                    ));
-                }
-            };
-            Some(pointer)
-        } else {
-            None
-        };
         self.append_buffers(
             &mut args,
             EntryBuffers {
@@ -348,7 +412,11 @@ impl<'a> CallAbi<'a> {
         );
         // The top-level block may cache a pure function call. Compare its
         // declared inputs only, excluding the trailing hidden pointers.
-        if let Some(offset) = site.and_then(|s| s.memo_offset) {
+        // Cached outputs must remain in their own persistent call-site slot.
+        if self.input_for_result.is_none()
+            && forwarded.is_none()
+            && let Some(offset) = site.and_then(|s| s.memo_offset)
+        {
             let key = args
                 .iter()
                 .zip(layouts)
@@ -423,6 +491,10 @@ impl EntryBuffers {
         };
         Self {
             output_pointer: argument(AbiArgument::Output)
+                .or_else(|| {
+                    abi.input_for_result
+                        .and_then(|i| argument(AbiArgument::InPlace(i)))
+                })
                 .or(unused)
                 .expect("result buffer"),
             scratch_pointer: argument(AbiArgument::Scratch)

@@ -2,7 +2,8 @@
 
 //! Plan native register addresses and the stores that drive them.
 
-use std::collections::HashMap;
+use crate::in_place::{Analysis, Summaries};
+use std::collections::{BTreeMap, HashMap};
 use xlsynth_pir::block_eval::{BlockEvalGraph, BlockEventLayout, RegisterUpdate};
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Type};
 
@@ -13,8 +14,30 @@ use crate::{CompilerError, NativeTupleFieldLayout, NativeValueLayout};
 #[derive(Default)]
 pub(super) struct Storage {
     pub fields: Vec<NativeTupleFieldLayout>,
+    /// Logical register index to byte offset in the one-copy allocation.
+    /// Its ordinary packed field contains the stable address instead.
+    pub pinned: BTreeMap<usize, usize>,
+    pub pinned_bytes: usize,
     pub checked: Vec<usize>,
     pub write_fields: Vec<Option<NativeTupleFieldLayout>>,
+}
+
+impl Storage {
+    /// Flatten a child field into snapshot order. Pinned fields get a new
+    /// offset per instance even when children share a compiled definition.
+    fn append(&mut self, field: NativeTupleFieldLayout, pinned: bool) -> Result<(), CompilerError> {
+        if pinned {
+            let offset = crate::align_up(self.pinned_bytes, field.layout.alignment())?;
+            self.pinned_bytes = offset
+                .checked_add(field.layout.byte_count())
+                .ok_or_else(|| {
+                    CompilerError::UnsupportedType("register storage overflow".into())
+                })?;
+            self.pinned.insert(self.fields.len(), offset);
+        }
+        self.fields.push(field);
+        Ok(())
+    }
 }
 
 /// Assign result space to ports and controls for conflicting
@@ -124,6 +147,7 @@ pub(super) fn plan_register_storage(
     updates: &[RegisterUpdate],
     id: &mut impl FnMut() -> usize,
     children: &HashMap<String, State>,
+    summaries: &mut Summaries,
 ) -> Result<(LoweredBlock, State), CompilerError> {
     let input_count = graph.params.len() - updates.len();
     let (mut storage, kept) = plan_result_storage(updates, graph.results.len());
@@ -136,19 +160,52 @@ pub(super) fn plan_register_storage(
     let registers = &graph.params[input_count..];
     let grouped = group_registers_by_instance(&mut graph.graph, registers, children)?;
     let mut groups = Vec::new();
+    let mut next = Vec::new();
+    let mut local = Vec::new();
     let mut i = 0;
     while i < registers.len() {
         let child = grouped[i];
         let source = graph.graph.get_node_mut(registers[i]);
         if let Some(child) = child {
             source.ty = child.ty.clone();
+        } else {
+            local.push((i, groups.len()));
+            next.push(next_value(
+                &mut graph.graph,
+                registers[i],
+                &updates[i],
+                &graph.results,
+                id,
+            ));
         }
-        current.push(Box::new(source.ty.clone()));
+        current.push(Box::new(graph.graph.get_node_ty(registers[i]).clone()));
         groups.push((i, child));
         i += child.map_or(1, |c| c.storage.fields.len());
     }
+    let mut indirect = BTreeMap::new();
+    if local
+        .iter()
+        .any(|&(i, _)| match graph.graph.get_node_ty(registers[i]) {
+            Type::Array(_) => true,
+            Type::Tuple(fields) => fields.iter().any(|ty| matches!(**ty, Type::Array(_))),
+            _ => false,
+        })
+    {
+        let roots = kept
+            .iter()
+            .map(|&i| graph.results[i])
+            .chain(next.iter().copied());
+        let analysis = Analysis::new(&graph.graph, &graph.params, roots, summaries);
+        for (slot, &(i, group)) in local.iter().enumerate() {
+            if let Some(result) =
+                analysis.register_result(input_count + i, next[slot], input_count, slot)
+            {
+                indirect.insert(input_count + i, result);
+                current[group] = Box::new(Type::Bits(usize::BITS as usize));
+            }
+        }
+    }
     let ty = Type::Tuple(current);
-    let mut next = Vec::new();
     let mut destinations = Vec::new();
     if !registers.is_empty() {
         let layout = NativeValueLayout::from_type(&ty)?;
@@ -162,29 +219,38 @@ pub(super) fn plan_register_storage(
                 for (j, reg) in child.storage.fields.iter().enumerate() {
                     let offset = field.offset + reg.offset;
                     sources.push((input_count, if j == 0 { field.offset } else { offset }));
-                    storage.fields.push(NativeTupleFieldLayout {
-                        layout: reg.layout.clone(),
-                        offset,
-                    });
+                    storage.append(
+                        NativeTupleFieldLayout {
+                            layout: reg.layout.clone(),
+                            offset,
+                        },
+                        child.storage.pinned.contains_key(&j),
+                    )?;
                 }
             } else {
                 sources.push((input_count, field.offset));
-                let value = next_value(
-                    &mut graph.graph,
-                    registers[i],
-                    &updates[i],
-                    &graph.results,
-                    id,
-                );
-                next.push(value);
                 destinations.push(field.offset);
-                storage.fields.push(field.clone());
+                let pinned = indirect.contains_key(&(input_count + i));
+                let mut logical = field.clone();
+                if pinned {
+                    *logical.layout =
+                        NativeValueLayout::from_type(graph.graph.get_node_ty(registers[i]))?;
+                }
+                storage.append(logical, pinned)?;
             }
         }
         param_layouts.push(layout);
     }
     let operands = std::mem::take(&mut graph.results);
     graph.results = kept.iter().map(|&i| operands[i]).collect();
+    if updates.is_empty()
+        && let [r] = graph.results.as_slice()
+        && matches!(graph.get_node_ty(*r), Type::Array(_))
+        && let Some(index) =
+            Analysis::new(&graph.graph, &graph.params, [*r], summaries).result_input(*r)
+    {
+        summaries.insert(graph.name.clone(), index);
+    }
     let types = graph
         .results
         .iter()
@@ -220,6 +286,7 @@ pub(super) fn plan_register_storage(
             children: HashMap::new(),
             stateful: !updates.is_empty(),
             sources,
+            indirect,
             next,
             param_layouts,
             events,

@@ -309,6 +309,8 @@ top block dut(clk: clock) {
     let compilation = BlockCompilation::prepare(&package, "dut")?;
     assert_eq!(compilation.retained.len(), 1);
     let code = compilation.compile()?;
+    assert_eq!(code.in_place_register_bytes(), 2);
+    assert_eq!(code.tick_code()?.scratch_byte_count(), 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[])?;
     assert_eq!(
@@ -325,6 +327,7 @@ fn retained_memories_observe_old_data_and_commit_together() -> Result {
     let ir = r#"package memories
 block bank(clk: clock, addr: bits[2], data: bits[8], fail: bits[1], q: bits[8]) {
   reg mem(bits[8][3])
+  reg mirror(bits[8][3])
   addr: bits[2] = input_port(name=addr, id=1)
   data: bits[8] = input_port(name=data, id=2)
   fail: bits[1] = input_port(name=fail, id=3)
@@ -342,6 +345,9 @@ block bank(clk: clock, addr: bits[2], data: bits[8], fail: bits[1], q: bits[8]) 
   yes: bits[1] = literal(value=1, id=15)
   w: () = register_write(next, register=mem, load_enable=yes, id=16)
   v: () = register_write(other, register=mem, load_enable=fail, id=17)
+  prev: bits[8][3] = register_read(register=mirror, id=34)
+  updated: bits[8][3] = array_update(prev, merged, indices=[addr], id=35)
+  m: () = register_write(updated, register=mirror, id=36)
   q: () = output_port(row, name=q, id=18)
 }
 top block dut(clk: clock, addr: bits[2], fail: bits[1], a: bits[8], b: bits[8]) {
@@ -367,6 +373,9 @@ top block dut(clk: clock, addr: bits[2], fail: bits[1], a: bits[8], b: bits[8]) 
     let compilation = BlockCompilation::prepare(&package, "dut")?;
     assert_eq!(compilation.retained.len(), 1);
     let code = compilation.compile()?;
+    // Both three-byte mirrors update in place even though another
+    // register in the same child can have conflicting writers.
+    assert!(code.in_place_register_bytes() >= 6);
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let init = RegisterInit::Random { seed: 31 };
     let mut state = oracle.initial_state(init.clone())?;
@@ -384,6 +393,18 @@ top block dut(clk: clock, addr: bits[2], fail: bits[1], a: bits[8], b: bits[8]) 
                     register, first: 16, second: 17,
                 })) if register == "second.mem"
             ));
+            let saved = tick.snapshot()?;
+            assert!(matches!(
+                tick.tick(&inputs),
+                Err(CompiledBlockError::Evaluation(
+                    BlockEvalError::ConflictingWrites { .. }
+                ))
+            ));
+            assert!(matches!(
+                tick.snapshot(),
+                Err(CompiledBlockError::NeedsRestore)
+            ));
+            tick.restore(&saved)?;
         } else {
             let expected = oracle.step(&state, &inputs)?;
             sim.commit()?;

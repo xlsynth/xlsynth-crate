@@ -2,12 +2,15 @@
 
 //! Exercise retained call boundaries directly, independently of JIT inlining.
 
-use cranelift_codegen::ir::{AbiParam, types};
+use cranelift_codegen::ir::{AbiParam, Function, Signature, types};
+use cranelift_codegen::isa::CallConv;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 
+use super::{AbiArgument, CallAbi, EntryBuffers};
 use crate::{
     Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler,
     capture_prepared_clif, compile_package_aot,
@@ -347,5 +350,89 @@ top fn f(x: bits[1] id=13) -> bits[1] {
         .collect();
     counts.sort_unstable();
     assert_eq!(counts, [(2, 2), (6, 2)]);
+    Ok(())
+}
+
+#[test]
+fn mutable_input_is_the_direct_result_but_keeps_the_pointer_table_signature()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package test
+
+top fn update(values: bits[8][4] id=1, x: bits[8] id=2) -> bits[8][4] {
+  idx: bits[2] = literal(value=1, id=3)
+  ret updated: bits[8][4] = array_update(values, x, indices=[idx], id=4)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(package.get_top_fn().unwrap());
+    for is_top in [false, true] {
+        let mut abi = CallAbi::plan(body, &[], &Default::default(), is_top, false, true, true)?;
+        let signature = || Signature::new(CallConv::SystemV);
+        let original = abi.signature(signature(), types::I64);
+        abi.enable_in_place(0);
+        assert_eq!(abi.input_for_result, Some(0));
+        let mut function = Function::new();
+        function.signature = abi.signature(signature(), types::I64);
+        if is_top {
+            assert_eq!(function.signature, original);
+        } else {
+            assert_eq!(
+                abi.arguments,
+                [
+                    AbiArgument::InPlace(0),
+                    AbiArgument::Scalar(1),
+                    AbiArgument::Scratch,
+                    AbiArgument::Context
+                ]
+            );
+            assert!(function.signature.returns.is_empty());
+        }
+        let mut context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut function, &mut context);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let buffers = EntryBuffers::bind(&mut builder, entry, &abi, types::I64);
+        let args = builder.block_params(entry);
+        // The pointer-table entry still takes the ordinary result pointer. The
+        // direct call uses the array address as the destination instead.
+        assert_eq!(
+            buffers.output_pointer,
+            if is_top { args[1] } else { args[0] }
+        );
+        assert_eq!(buffers.scratch_pointer, args[2]);
+        assert_eq!(buffers.execution_context, args[3]);
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_update_preserves_a_shared_input() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package test
+
+fn update(x: bits[8] id=1, values: bits[8][4] id=2) -> bits[8][4] {
+  idx: bits[2] = literal(value=1, id=3)
+  ret updated: bits[8][4] = array_update(values, x, indices=[idx], id=4)
+}
+
+top fn f(x: bits[8] id=5, values: bits[8][4] id=6) -> (bits[8][4], bits[8][4]) {
+  updated: bits[8][4] = invoke(x, values, to_apply=update, id=7)
+  ret pair: (bits[8][4], bits[8][4]) = tuple(updated, values, id=8)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let compiler = compile_retained(&package)?;
+    let args = [
+        IrValue::make_ubits(8, 42)?,
+        IrValue::parse_typed("[bits[8]:1, bits[8]:2, bits[8]:3, bits[8]:4]")?,
+    ];
+    let FnEvalResult::Success(expected) =
+        eval_fn_in_package(&package, package.get_top_fn().unwrap(), &args)
+    else {
+        panic!("evaluation failed");
+    };
+    assert_eq!(compiler.run_ir_values(&args)?, expected.value);
     Ok(())
 }
