@@ -76,8 +76,8 @@ fn check_outputs(
     }
 }
 
-/// Advance three independent states, checking pre-edge outputs and committed
-/// registers.
+/// Check the combined schedule, atomic convenience tick and explicit
+/// settle/commit against the interpreter on the same sequence of edges.
 pub fn compare_block(
     package: &Package,
     top: &str,
@@ -96,7 +96,10 @@ pub fn compare_block(
     let mut oracle_state = interpreter.initial_state(init.clone()).unwrap();
     let mut compiled_state = compiled.initial_state(init.clone()).unwrap();
     let mut instance = compiled.new_continuation(init.clone()).unwrap();
+    let mut split = compiled.new_event_continuation(init.clone()).unwrap();
+    let mut tick = compiled.new_tick_continuation(init.clone()).unwrap();
     let mut last_outputs = None;
+    let mut last_drive: Option<&[IrValue]> = None;
     assert_eq!(compiled_state.values(), oracle_state.values(), "{package}");
     assert_eq!(
         instance.snapshot().unwrap().values(),
@@ -126,19 +129,45 @@ pub fn compare_block(
                 "settle: {context}"
             );
         }
+        // A speculative drive must not commit registers or report events.
+        // The final settle can differ even when all output ports agree.
+        if cycle % 2 == 0
+            && let Some(previous) = last_drive
+        {
+            split.settle(previous).unwrap();
+        }
+        let edge = split.settle(inputs).and_then(|()| {
+            assert_eq!(
+                split.snapshot().unwrap().values(),
+                oracle_state.values(),
+                "{context}"
+            );
+            split.commit()
+        });
+        let combined = tick.tick(inputs);
         let typed = compiled.step(&compiled_state, inputs);
         let prepared = instance.tick(inputs);
         match (oracle, typed, prepared) {
             (Ok(mut expected), Ok(mut typed), Ok(events)) => {
                 assert_eq!(typed.outputs, expected.outputs, "{context}");
-                assert_eq!(events.trace_messages, typed.trace_messages, "{context}");
-                assert_eq!(events.cover_counts, typed.cover_counts, "{context}");
+                check_outputs(&split, compiled.outputs(), Some(&expected.outputs), context);
+                for (i, output) in expected.outputs.iter().enumerate() {
+                    assert_eq!(&tick.output(i).unwrap(), output, "{context}");
+                }
                 if hierarchical {
                     sort_events(&mut expected.trace_messages, &mut expected.cover_counts);
                     sort_events(&mut typed.trace_messages, &mut typed.cover_counts);
                 }
+                for mut observed in [events, edge.unwrap(), combined.unwrap()] {
+                    if hierarchical {
+                        sort_events(&mut observed.trace_messages, &mut observed.cover_counts);
+                    }
+                    assert_eq!(observed.trace_messages, typed.trace_messages, "{context}");
+                    assert_eq!(observed.cover_counts, typed.cover_counts, "{context}");
+                }
                 assert_eq!(typed.trace_messages, expected.trace_messages, "{context}");
                 assert_eq!(typed.cover_counts, expected.cover_counts, "{context}");
+                last_drive = Some(inputs);
                 last_outputs = Some(expected.outputs);
                 compiled_state = typed.next_state;
                 oracle_state = expected.next_state;
@@ -146,12 +175,27 @@ pub fn compare_block(
             (Err(error), Err(typed), Err(prepared)) if expected_error(&error) => {
                 check_error(&error, &typed, hierarchical, context);
                 check_error(&error, &prepared, hierarchical, context);
+                check_error(&error, &edge.unwrap_err(), hierarchical, context);
+                check_error(&error, &combined.unwrap_err(), hierarchical, context);
+                // A destructive tick implementation may invalidate its state
+                // on failure. Explicitly restore before using it again.
+                tick.restore(&compiled_state).unwrap();
             }
             (oracle, typed, prepared) => panic!(
                 "unexpected cycle result: interpreter={oracle:?}, step={typed:?}, tick={prepared:?}\n{context}"
             ),
         }
-        // Failed ticks publish no new outputs or register values.
+        assert_eq!(
+            tick.snapshot().unwrap().values(),
+            oracle_state.values(),
+            "{context}"
+        );
+        assert_eq!(
+            split.snapshot().unwrap().values(),
+            oracle_state.values(),
+            "{context}"
+        );
+        // Failed atomic ticks publish no new outputs or register values.
         check_outputs(
             &instance,
             compiled.outputs(),

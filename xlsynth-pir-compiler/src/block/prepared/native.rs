@@ -6,7 +6,7 @@
 use std::{marker::PhantomData, mem::size_of_val, ops::Range, ptr};
 
 use super::{
-    BlockContinuation, BlockCycleEvents, CompiledBlock, CompiledBlockError, ExecutionOptions,
+    BlockCycleEvents, BlockTickContinuation, CompiledBlock, CompiledBlockError, ExecutionOptions,
     RegisterInit,
 };
 use crate::{CompilerError, NativeValueLayout, bits_bit_count};
@@ -15,7 +15,7 @@ use crate::{CompilerError, NativeValueLayout, bits_bit_count};
 pub struct NativeBlock<'block, I, O> {
     /// Drives persist until changed, including the physical reset input.
     pub inputs: I,
-    state: BlockContinuation<'block>,
+    state: BlockTickContinuation<'block>,
     padding: Vec<Range<usize>>,
     // Save a drive only when the preceding edge can be reused.
     idle: Option<I>,
@@ -30,7 +30,7 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
     ) -> Result<Self, CompiledBlockError> {
         let mut padding = Vec::new();
         check_names::<I>(block.inputs(), "input")?;
-        for (field, layout) in I::FIELDS.iter().zip(block.compiler.param_layouts()) {
+        for (field, layout) in I::FIELDS.iter().zip(block.tick_code()?.param_layouts()) {
             if field
                 .offset
                 .checked_add(layout.byte_count())

@@ -10,7 +10,7 @@ use xlsynth_pir::block_eval::{BlockEvalError, RegisterInit};
 use xlsynth_pir::ir::{Block, Package};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir_compiler::ExecutionOptions;
-use xlsynth_pir_compiler::block::{BlockContinuation, CompiledBlock, CompiledBlockError};
+use xlsynth_pir_compiler::block::{BlockEventContinuation, CompiledBlock, CompiledBlockError};
 
 use super::backends::ConcreteCircuit;
 use super::{ClockedHarness, Observed};
@@ -29,7 +29,7 @@ pub(super) fn compile(
             crate::typed::check_value_materialization(&node.ty)?;
         }
     }
-    match CompiledBlock::compile(flat, top) {
+    match CompiledBlock::compile_for_events(flat, top) {
         Ok(compiled) => Ok(Some(compiled)),
         Err(CompiledBlockError::Compiler(error)) if allow_fallback && error.is_unsupported() => {
             Ok(None)
@@ -42,7 +42,7 @@ pub(super) fn compile(
 /// must settle the current circuit, since tick returns pre-edge outputs.
 pub(super) struct NativeSimulation<'a> {
     compiled: &'a CompiledBlock,
-    continuation: BlockContinuation<'a>,
+    continuation: BlockEventContinuation<'a>,
     ports: HashMap<&'a str, usize>,
     inputs: Vec<IrValue>,
     block: &'a Block,
@@ -52,7 +52,10 @@ pub(super) struct NativeSimulation<'a> {
 impl<'a> NativeSimulation<'a> {
     pub(super) fn new(compiled: &'a CompiledBlock, block: &'a Block) -> Result<Self, String> {
         let continuation = compiled
-            .new_continuation_with_options(RegisterInit::AllZeros, ExecutionOptions::default())
+            .new_event_continuation_with_options(
+                RegisterInit::AllZeros,
+                ExecutionOptions::default(),
+            )
             .map_err(|e| e.to_string())?;
         Ok(Self {
             compiled,

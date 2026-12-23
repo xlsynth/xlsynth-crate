@@ -100,16 +100,40 @@ leave the previous state available for retry. Traces and covers are collected
 by default. Use `step_with_options` or `new_continuation_with_options` to change
 optional observations. The PIR interpreter additionally supports node observers.
 
-For repeated clocks, `new_continuation(init)` creates a `BlockContinuation`
-that reuses input, register, result, and scratch buffers. Call `tick(&inputs)`
-and read selected outputs using `output(index)`. To bind a caller's port order once, use
+## Choosing a simulation schedule
+
+For repeated clocks, use `CompiledBlock::compile` and
+`new_tick_continuation(init)`. Each `BlockTickContinuation::tick(&inputs)`
+executes the combined graph once, sampling outputs from the pre-edge state
+and advancing registers. Read selected outputs using `output(index)`.
+
+For event-driven simulation, use `CompiledBlock::compile_for_events` and
+`new_event_continuation(init)`. Call `settle(&inputs)` after changing any
+drive and `commit()` once at the clock edge. Multiple settles can precede
+a commit. Only the final drives contribute to writes and events. The
+`BlockEventContinuation` also offers an atomic `tick` that publishes the
+new outputs only on success. The existing `new_continuation` and
+`BlockContinuation` names select this API.
+
+Both constructors share one optimized PIR program. Each compiles the
+requested native schedule immediately and caches the other on first use.
+The PIR split follows optimization. The settle graph contains the output
+cone, with event reporting suppressed even in callees. The commit graph
+computes next state, write controls and observable events using the saved
+drives and old registers. Each phase recomputes any shared dependencies.
+A commit requires a fresh successful settle and consumes it even on failure.
+Restoring a snapshot, a failed settle or an intervening tick cancels the
+pending edge. A snapshot always reflects the committed registers.
+
+Both APIs reuse input, register, result and scratch buffers.
+To bind a caller's port order once, use
 `bind_inputs(&names)` with `tick_bound` and `bind_output(name)` with
 `read_output`. Bindings and snapshots belong to the compiled block that made
 them. Output reads return owned values. Wide operations, materializing typed
 outputs, and event collection can allocate.
 
 For [generated BX bindings](../xlsynth-bx/README.md#driving-a-bx-block-from-rust),
-`NativeBlock` wraps the same continuation. At construction it checks the
+`NativeBlock` drives the combined tick schedule. At construction it checks the
 top-level port names and order, field offsets, bit widths and array lengths.
 Nested IR tuples do not retain member names. Each `tick()` passes pointers to the
 fields of `inputs` directly to the JIT, clearing only padding inside ports.
@@ -183,8 +207,9 @@ snapshot clears them until the next tick or settle.
 
 ## Scratch storage and reuse
 
-Each continuation shares one scratch buffer across calls.
-It contains distinct regions for each compiled body's temporaries and each
+Each native schedule reuses one scratch buffer across calls. Settle and
+commit use separate scratch because they can have distinct persistent
+memoization entries. Each buffer has regions for body temporaries and each
 call site's argument and result storage, where needed. Repeated calls share
 the callee's temporaries. The convenience method `step` creates a new
 continuation for each call.

@@ -1164,8 +1164,9 @@ in individual lanes, including the final partial group.
 
 ### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_block_compiler_eval_equiv.rs
 
-Runs random PIR blocks through Cranelift and the PIR block interpreter with
-the same initial state and sequence of inputs. Comparing outputs and committed
+Runs random PIR blocks through the combined tick and split settle/commit
+Cranelift schedules and the PIR block interpreter with the same initial
+state and sequence of inputs. Comparing outputs, events and committed
 registers on every tick can expose incorrect native lowering, helper calls,
 or state updates under reset and load enables.
 [Run the Cranelift block target](xlsynth-pir-compiler/fuzz/FUZZ.md#fuzz_pir_block_compiler_eval_equiv).

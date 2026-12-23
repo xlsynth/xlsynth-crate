@@ -11,8 +11,10 @@ fn settle_commit_matches_tick_with_reset_hold_and_simultaneous_writes() {
         .parse_and_validate_package()
         .unwrap();
     let block = CompiledBlock::compile(&package, "pair").unwrap();
-    let mut split = block.new_continuation(RegisterInit::AllZeros).unwrap();
-    let mut direct = block.new_continuation(RegisterInit::AllZeros).unwrap();
+    let mut split = block
+        .new_event_continuation(RegisterInit::AllZeros)
+        .unwrap();
+    let mut direct = block.new_tick_continuation(RegisterInit::AllZeros).unwrap();
     assert!(split.commit().is_err());
     for control in [0, 5, 7, 1, 4, 3, 2, 6, 7] {
         let inputs = [1, 2, 4].map(|bit| IrValue::bool(control & bit != 0));
@@ -141,5 +143,72 @@ top block dut(clk: clock, addr: bits[1], data: bits[1], out: bits[1]) {
     );
     dut.tick(&idle)?;
     assert_eq!(dut.output(0)?, IrValue::bool(true));
+    Ok(())
+}
+
+/// The output is independent of z. Only the last settle supplies z and
+/// only commit observes the function trace and the register write.
+#[test]
+fn edge_uses_saved_drives_even_when_repeated_settles_have_identical_outputs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package split
+fn tap(x: bits[8] id=11) -> bits[8] {
+  t: token = after_all(id=12)
+  yes: bits[1] = literal(value=1, id=13)
+  tr: token = trace(t, yes, format="value={}", data_operands=[x], verbosity=0, id=14)
+  ret o: bits[8] = identity(x, id=15)
+}
+top block dut(clk: clock, x: bits[8], y: bits[8], z: bits[8], out: bits[8]) {
+  reg acc(bits[8])
+  x: bits[8] = input_port(name=x, id=1)
+  y: bits[8] = input_port(name=y, id=2)
+  z: bits[8] = input_port(name=z, id=3)
+  q: bits[8] = register_read(register=acc, id=4)
+  sum: bits[8] = add(x, y, id=5)
+  data: bits[8] = invoke(sum, to_apply=tap, id=6)
+  product: bits[8] = umul(sum, z, id=7)
+  next: bits[8] = add(q, product, id=8)
+  write: () = register_write(next, register=acc, id=9)
+  out: () = output_port(data, name=out, id=10)
+}"#;
+    let package = Parser::new(ir).parse_and_validate_package()?;
+    let block = CompiledBlock::compile_for_events(&package, "dut")?;
+    let mut sim = block.new_event_continuation(RegisterInit::AllZeros)?;
+    let mut drives = [
+        IrValue::make_ubits(8, 3)?,
+        IrValue::make_ubits(8, 2)?,
+        IrValue::make_ubits(8, 4)?,
+    ];
+    sim.settle(&drives)?;
+    assert_eq!(sim.output(0)?, IrValue::make_ubits(8, 5)?);
+    drives[2] = IrValue::make_ubits(8, 7)?;
+    sim.settle(&drives)?;
+    assert_eq!(sim.output(0)?, IrValue::make_ubits(8, 5)?);
+    assert_eq!(sim.snapshot()?.values(), &[IrValue::make_ubits(8, 0)?]);
+    let final_drives = drives.clone();
+    drives.fill(IrValue::make_ubits(8, 0)?);
+    let mut sim = Box::new(sim);
+    let events = sim.commit()?;
+    assert!(matches!(&events.trace_messages[..],[m] if m.message=="value=5"));
+    assert_eq!(sim.snapshot()?.values(), &[IrValue::make_ubits(8, 35)?]);
+    let mut tick = block.new_tick_continuation(RegisterInit::AllZeros)?;
+    let observed = tick.tick(&final_drives)?;
+    assert_eq!(events.trace_messages, observed.trace_messages);
+    assert_eq!(sim.snapshot()?.values(), tick.snapshot()?.values());
+    assert_eq!(sim.output(0)?, tick.output(0)?);
+    let port = block.bind_output("out")?;
+    tick.restore(&sim.snapshot()?)?;
+    assert!(tick.read_output(&port).is_err());
+    let order = block.bind_inputs(&["z", "x", "y"])?;
+    tick.tick_bound(
+        &order,
+        &[
+            final_drives[2].clone(),
+            final_drives[0].clone(),
+            final_drives[1].clone(),
+        ],
+    )?;
+    assert_eq!(tick.read_output(&port)?, sim.output(0)?);
+    assert_eq!(tick.snapshot()?.values(), &[IrValue::make_ubits(8, 70)?]);
     Ok(())
 }

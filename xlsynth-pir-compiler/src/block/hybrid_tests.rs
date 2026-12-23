@@ -89,7 +89,7 @@ top block dut(clk: clock, x: bits[1]) {
             }
         }
         let code = compilation.compile()?;
-        let [_, NativeValueLayout::Tuple { fields, .. }] = code.compiler.param_layouts() else {
+        let [_, NativeValueLayout::Tuple { fields, .. }] = code.tick_code()?.param_layouts() else {
             panic!("expected a data port and a single state parameter");
         };
         let [_, a, b] = fields.as_slice() else {
@@ -99,8 +99,8 @@ top block dut(clk: clock, x: bits[1]) {
         assert_eq!(a.layout, b.layout);
         assert_eq!(a.offset, a.layout.alignment());
         assert_eq!(b.offset, a.offset + a.layout.byte_count());
-        assert_eq!(code.compiler.result_layout().byte_count(), 0);
-        assert_eq!(code.compiler.scratch_byte_count(), 0);
+        assert_eq!(code.tick_code()?.result_layout().byte_count(), 0);
+        assert_eq!(code.tick_code()?.scratch_byte_count(), 0);
 
         let init = RegisterInit::Random { seed: 91 };
         let mut sim = code.new_continuation(init.clone())?;
@@ -316,7 +316,7 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
     let code = compilation.compile()?;
     // Only the leaf needs scratch for its two-element array. The intermediate
     // block must still pass that pointer on, and both outputs return directly.
-    assert_eq!(code.compiler.scratch_byte_count(), 2);
+    assert_eq!(code.tick_code()?.scratch_byte_count(), 2);
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let init = RegisterInit::Random { seed: 913 };
     let mut sim = code.new_continuation(init.clone())?;

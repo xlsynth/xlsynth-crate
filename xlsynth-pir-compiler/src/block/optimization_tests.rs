@@ -226,7 +226,8 @@ fn wave_boundaries_partial_vectors_and_scalar_fallback() {
         let block = CompiledBlock::compile(&package, "dut").unwrap();
         if crate::batch::SUPPORTED {
             assert_eq!(
-                block.compiler.batched_sites, sites,
+                block.tick_code().unwrap().batched_sites,
+                sites,
                 "{width}-bit {op}, stages={stages}, chained={chain}"
             );
         }
@@ -285,7 +286,7 @@ fn simplify_callees_before_forming_block_and_function_maps()
     let functions = package_with_reachable_callees(&package, plan.function())?;
     let compiler = PirFunctionCompiler::compile_package(&functions)?;
     if crate::batch::SUPPORTED {
-        assert_eq!(block.compiler.batched_sites, 128);
+        assert_eq!(block.tick_code().unwrap().batched_sites, 128);
         assert_eq!(compiler.batched_sites, 128);
     }
     Ok(())
@@ -347,13 +348,13 @@ fn map_reuses_array_storage_instead_of_per_invoke_scratch() {
     let ir = repeated_calls(13, 13, "sub", count, 5, false).unwrap();
     let package = Parser::new(&ir).parse_and_validate_package().unwrap();
     let block = CompiledBlock::compile(&package, "dut").unwrap();
-    assert_eq!(block.compiler.batched_sites, 2 * count);
+    assert_eq!(block.tick_code().unwrap().batched_sites, 2 * count);
     // Two waves of native u32 inputs and u16 results, one final concat,
     // plus one argument pointer and alignment padding per map.
     let arrays = 2 * count * (size_of::<u32>() + size_of::<u16>());
     let concat = (13 * count).div_ceil(64) * size_of::<u64>();
     let overhead = 2 * (size_of::<usize>() + size_of::<u64>());
-    let bytes = block.compiler.scratch_byte_count();
+    let bytes = block.tick_code().unwrap().scratch_byte_count();
     assert!(bytes <= arrays + concat + overhead, "used {bytes} bytes");
 }
 
@@ -376,7 +377,7 @@ top block dut(clk: clock, x: bits[64], y: bits[64], out: bits[64][2]) {
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
-    assert_eq!(code.compiler.scratch_byte_count(), 0);
+    assert_eq!(code.tick_code()?.scratch_byte_count(), 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[IrValue::make_ubits(64, 7)?, IrValue::make_ubits(64, 42)?])?;
     let xy = IrValue::parse_typed("[bits[64]:7, bits[64]:42]")?;
@@ -441,7 +442,7 @@ top block dut(clk: clock, x: bits[8], next: bits[8], prev: bits[8]) {
         .map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
     // Either uninlined tuple return would require a result buffer.
-    assert_eq!(code.compiler.scratch_byte_count(), 0);
+    assert_eq!(code.tick_code()?.scratch_byte_count(), 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let mut state = oracle.initial_state(RegisterInit::AllZeros)?;
