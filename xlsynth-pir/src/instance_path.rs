@@ -2,37 +2,26 @@
 
 //! Match explicit source instantiations in the original, folded PIR hierarchy.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use crate::ir::{Block, Instantiation, InstantiationKind, Package, PackageMember};
 use crate::ir_builder::is_valid_identifier;
 use crate::ir_verify::{InstanceGroup, group_instances_by_source_name};
 
-/// A BX declaration, shared by all of its concrete specializations.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct BlockReference {
-    /// Logical import path, required only to disambiguate declarations.
-    pub source_file: Option<String>,
-    pub block_name: String,
-}
-
-/// Match a contiguous path anywhere under the selected top. A scope anchors
-/// the first step at every use of that declaration. Each step selects all
-/// replicas.
+/// Match a contiguous instance path anywhere under the selected top.
+/// An optional scope anchors it at each use of the named PIR block.
+/// Each step selects all replicas of that instance name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ScopedInstancePath {
-    pub scope: Option<BlockReference>,
+    pub scope: Option<String>,
     pub path: Vec<String>,
 }
 
 impl fmt::Display for ScopedInstancePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(scope) = &self.scope {
-            if let Some(file) = &scope.source_file {
-                write!(f, "{file}:")?;
-            }
-            write!(f, "{}/", scope.block_name)?;
+            write!(f, "{scope}/")?;
         }
         f.write_str(&self.path.join("."))
     }
@@ -102,10 +91,13 @@ pub(crate) fn resolve_targets<'a>(
                 "invalid path '{target}': expected one or more #[instance_name] values"
             ));
         }
-        if let Some(scope) = &target.scope {
-            for root in scope.resolve(&blocks)? {
-                starts.entry(&root.name).or_default().push((index, 0));
+        if let Some(scope) = target.scope.as_deref() {
+            if !reachable.contains(scope) {
+                return Err(format!(
+                    "no reachable block named '{scope}' for path '{target}'"
+                ));
             }
+            starts.entry(scope).or_default().push((index, 0));
         } else {
             let roots = unscoped_roots(&sites, &target.path);
             if roots.is_empty() {
@@ -226,48 +218,6 @@ fn unscoped_roots<'a>(
         }
     }
     roots
-}
-
-impl BlockReference {
-    fn resolve<'p>(&self, blocks: &[&'p Block]) -> Result<Vec<&'p Block>, String> {
-        let name = &self.block_name;
-        if let Some(file) = &self.source_file {
-            crate::ir::OuterAttributeKind::source_block(file, name)?;
-        } else if !crate::ir_utils::is_valid_identifier_name(name) {
-            return Err(format!("invalid scope block name '{name}'"));
-        }
-        let mut candidates = BTreeSet::new();
-        let mut roots = Vec::new();
-        for &block in blocks {
-            if let Some((file, declared)) = block.source_block()
-                && declared == name
-                && self
-                    .source_file
-                    .as_ref()
-                    .is_none_or(|expected| expected == file)
-            {
-                candidates.insert(format!("{file}:{name}"));
-                roots.push(block);
-            }
-        }
-        match candidates.len() {
-            0 => {
-                let file = self
-                    .source_file
-                    .as_ref()
-                    .map(|s| format!("{s}:"))
-                    .unwrap_or_default();
-                Err(format!(
-                    "no reachable declaration for scope '{file}{name}'; scoped selection requires PIR source_block metadata"
-                ))
-            }
-            1 => Ok(roots),
-            _ => Err(format!(
-                "ambiguous scope '{name}': {}. Set scope.source_file to disambiguate",
-                candidates.into_iter().collect::<Vec<_>>().join(", ")
-            )),
-        }
-    }
 }
 
 /// One site must have a single implementation for all of its replicas.

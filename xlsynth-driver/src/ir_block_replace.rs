@@ -24,14 +24,14 @@ pub fn command() -> Command {
         )
         .after_help(
             r#"Paths match contiguous named instances anywhere under the selected top.
-A scope anchors the first step at each use of that BX block declaration.
+A scope anchors the first step at each use of the exact PIR block name.
 Each step matches all replicas of that source_name. Set replacement_block to
 a block in the input package, or external_module to supply an RTL module
 while keeping the original model for evaluation.
 
 Example replace.textproto
 replacements {
-  targets { scope { block_name: "channel" } path: ["step", "bias"] }
+  targets { scope: "channel" path: ["step", "bias"] }
   replacement_block: "fast_bias"
 }"#,
         )

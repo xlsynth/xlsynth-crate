@@ -39,10 +39,10 @@ pub block path_pair(clk, x: u8, y: u8) -> (u8, u8) {
 }
 "#;
 
-/// The same scope selects every tap in both specializations. Incrementing
+/// An unscoped path selects every tap in both specializations. Incrementing
 /// the value once per tap makes the number of replacements observable.
 #[test]
-fn shared_scoped_target_replaces_or_hoists_both_lanes() -> Result<()> {
+fn unscoped_target_replaces_or_hoists_both_lanes() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     fs::write(root.join("stream.bx"), STREAM)?;
@@ -57,7 +57,7 @@ fn shared_scoped_target_replaces_or_hoists_both_lanes() -> Result<()> {
     fs::write(root.join("impl.ir"), run(root, &["bx2ir", "impl.bx"])?)?;
     let input = run(root, &["bx2ir", "stream.bx", "--link-ir=impl.ir"])?;
     fs::write(root.join("stream.ir"), &input)?;
-    let target = r#"{ scope { block_name: "lane" } path: ["tap"] }"#;
+    let target = r#"{ path: ["tap"] }"#;
     fs::write(
         root.join("replace.textproto"),
         format!(r#"replacements {{ targets {target} replacement_block: "increment" }}"#),
@@ -122,23 +122,44 @@ hoists {{
     Ok(())
 }
 
-/// The second pass uses a prelinked implementation unreachable after the first.
+/// The first pass inserts a prelinked block with a named child. The second
+/// pass selects that child and binds it to the displaced implementation.
 #[test]
 fn replace_a_child_introduced_by_a_previous_pass() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     fs::write(
-        root.join("design.ir"),
-        r#"package design
-block leaf() {}
-block alternate() {}
-block lane() {
-  instantiation tap(block=leaf, source_name=tap, kind=block)
+        root.join("lane.bx"),
+        r#"block leaf(clk, x: u8) -> u8 {
+    reg q: u8;
+    q := x;
+    q
 }
-top block design() {
-  instantiation left(block=leaf, source_name=left, kind=block)
+pub block lane(clk, x: u8) -> u8 {
+    #[instance_name("tap")]
+    let y = leaf(x);
+    y
 }
 "#,
+    )?;
+    fs::write(root.join("lane.ir"), run(root, &["bx2ir", "lane.bx"])?)?;
+    fs::write(
+        root.join("design.bx"),
+        r#"block alternate(clk, x: u8) -> u8 {
+    reg q: u8;
+    q := x + u8:1;
+    q
+}
+pub block design(clk, x: u8) -> u8 {
+    #[instance_name("left")]
+    let y = alternate(x);
+    y
+}
+"#,
+    )?;
+    fs::write(
+        root.join("design.ir"),
+        run(root, &["bx2ir", "design.bx", "--link-ir=lane.ir"])?,
     )?;
     fs::write(
         root.join("parent.textproto"),
@@ -183,7 +204,6 @@ block wrapper() {
 block other() {
   instantiation left(block=wrapper, source_name=left, kind=block)
 }
-#[source_block("pair.bx:pair")]
 top block pair() {
   instantiation left(block=lane, source_name=left, kind=block)
   instantiation nested(block=other, kind=block)
@@ -192,7 +212,7 @@ top block pair() {
     )?;
     // The first "left" below nested is only a partial match. The next
     // "left" starts a complete path, while "right" breaks the sequence.
-    for (scope, nested) in [("", true), (r#"scope { block_name: "pair" }"#, false)] {
+    for (scope, nested) in [("", true), (r#"scope: "pair""#, false)] {
         let target = format!(r#"{{ {scope} path: ["left", "tap"] }}"#);
         fs::write(
             root.join("replace.textproto"),
@@ -256,75 +276,24 @@ top block pair() {
 }
 
 #[test]
-fn qualify_the_scope_before_matching_the_child_path() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let root = dir.path();
-    fs::create_dir(root.join("ip"))?;
-    fs::write(
-        root.join("ip/left.bx"),
-        r#"
-block delay(clk, x: u8) -> u8 { reg q: u8; q := x; q }
-pub block lane(clk, sample: u8) -> u8 {
-    #[instance_name("tap")]
-    let a = delay(sample);
-    a
-}
-"#,
-    )?;
-    fs::write(
-        root.join("ip/right.bx"),
-        "pub block lane(clk, sample: u8) -> u8 { reg q: u8; q := sample; q }",
-    )?;
-    fs::write(
-        root.join("mix.bx"),
-        r#"
-use ip::left;
-use ip::right;
-pub block mixed(clk, x: u8, y: u8) -> (u8, u8) {
-    let a = left::lane(x);
-    let b = right::lane(y);
-    (a, b)
-}
-"#,
-    )?;
-    fs::write(root.join("mix.ir"), run(root, &["bx2ir", "mix.bx"])?)?;
-    let args = ["ir-block-replace", "mix.ir", "--spec=mix.textproto"];
-    let replace = |qualification: &str| {
-        fs::write(
-            root.join("mix.textproto"),
-            format!(
-                r#"replacements {{
-                  targets {{ scope {{ block_name: "lane" {qualification} }} path: "tap" }}
-                  external_module: "DelayCell"
-                }}"#
-            ),
-        )?;
-        run(root, &args)
-    };
-
-    // Only the left lane contains a tap, but both declarations match "lane".
-    let error = replace("").unwrap_err().to_string();
-    for expected in ["ambiguous", "ip/left.bx:lane", "ip/right.bx:lane"] {
-        assert!(error.contains(expected), "{error}");
-    }
-    assert!(replace(r#"source_file: "left.bx""#).is_err());
-    let output = replace(r#"source_file: "ip/left.bx""#)?;
-    fs::write(root.join("result.ir"), output)?;
-    assert!(run(root, &["block2sv", "result.ir"])?.contains("DelayCell tap"));
-    Ok(())
-}
-
-#[test]
-fn binary_spec_changes_only_the_selected_rtl_instances() -> Result<()> {
+fn binary_spec_scopes_replacement_to_one_pir_specialization() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     fs::write(root.join("stream.bx"), STREAM)?;
-    fs::write(root.join("stream.ir"), run(root, &["bx2ir", "stream.bx"])?)?;
+    let input = run(root, &["bx2ir", "stream.bx"])?;
+    fs::write(root.join("stream.ir"), &input)?;
+    let package = Parser::new(&input).parse_and_verify_package()?;
+    let top = package.get_top_block().unwrap();
+    let left = top
+        .instantiations
+        .iter()
+        .find(|i| i.name == "left")
+        .unwrap();
     let config = ReplaceConfig {
         replacements: vec![Replacement {
             targets: vec![ScopedInstancePath {
-                scope: None,
-                path: vec!["left".into(), "tap".into()],
+                scope: Some(left.block.clone()),
+                path: vec!["tap".into()],
             }],
             implementation: Some(Implementation::ExternalModule("DelayCell".into())),
         }],
@@ -358,6 +327,10 @@ fn invalid_replacements_report_the_spec_and_write_nothing() -> Result<()> {
         (
             r#"targets { path: "left" }"#,
             "replacement_block or external_module",
+        ),
+        (
+            r#"targets { scope: "missing_lane" path: "tap" } external_module: "Cell""#,
+            "no reachable block",
         ),
         (
             r#"targets { path: "left.tap" } external_module: "Cell""#,

@@ -751,68 +751,6 @@ block circuit(clk, x: u8) -> u8 { let y = stages::identity(x); y }
 }
 
 #[test]
-fn bx2ir_preserves_block_origins_across_linked_modules() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    fs::write(
-        root.join("pipe.bx"),
-        r#"
-pub block delay(clk, d: u8) -> u8 {
-    reg q: u8;
-    q := d;
-    q
-}"#,
-    )?;
-    fs::write(
-        root.join("child.bx"),
-        r#"
-use pipe::delay;
-pub block child(clk, x: u8) -> u8 {
-    #[instance_name("tap")]
-    let y = delay(x);
-    y
-}
-"#,
-    )?;
-    let linked = stdout(root, &["bx2ir", "child.bx", "--module-name=ip.child"])?;
-    fs::write(root.join("child.ir"), &linked)?;
-    fs::write(
-        root.join("parent.bx"),
-        r#"
-use pipe::delay;
-extern block child(clk, x: u8) -> u8;
-pub block parent(clk, d: u8) -> u8 {
-    let x = child(d);
-    let y = delay(x);
-    y
-}
-"#,
-    )?;
-    let input = root.join("parent.bx");
-    let args = ["bx2ir", input.to_str().unwrap(), "--link-ir=child.ir"];
-    let ir = stdout(root, &args)?;
-    assert!(ir.contains(r#"#[source_block("ip/child.bx:child")]"#));
-    assert!(ir.contains(r#"#[source_block("parent.bx:parent")]"#));
-    assert_eq!(ir.matches(r#"#[source_block("pipe.bx:delay")]"#).count(), 2);
-    assert!(!ir.contains(root.to_str().unwrap()));
-    assert!(ir.contains("source_name=tap"));
-    Parser::new(&ir).parse_and_verify_package()?;
-
-    fs::write(
-        root.join("child.ir"),
-        linked.replace("ip/child.bx:child", "parent.bx:parent"),
-    )?;
-    let failure = driver(root, &args)?;
-    assert!(!failure.status.success());
-    let error = String::from_utf8(failure.stderr)?;
-    assert!(
-        error.contains("conflicting BX block declarations for 'parent.bx:parent'"),
-        "{error}"
-    );
-    Ok(())
-}
-
-#[test]
 fn bx2ir_emits_combinational_rtl_with_only_the_declared_ports() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
@@ -827,15 +765,11 @@ pub block adder(a: u8, b: u8) -> Sum {
 }"#,
     )?;
     let ir = stdout(root, &["bx2ir", "adder.bx"])?;
-    let xls = stdout(root, &["bx2ir", "adder.bx", "--ir-format=xls-compatible"])?;
     assert_eq!(
         ir,
-        xls.replace(
-            "top block",
-            "#[source_block(\"adder.bx:adder\")]\ntop block"
-        )
+        stdout(root, &["bx2ir", "adder.bx", "--ir-format=xls-compatible"])?
     );
-    xlsynth::IrPackage::parse_ir(&xls, None)?;
+    xlsynth::IrPackage::parse_ir(&ir, None)?;
     let pir = stdout(root, &["bx2ir", "adder.bx", "--ir-format=pir"])?;
     Parser::new(&pir).parse_and_verify_package()?;
     assert_eq!(pir, ir);
@@ -1218,15 +1152,7 @@ fn step(alt: bits[1], d: bits[8], q: bits[8]) -> (bits[8], (bits[8])) {
     ret selected: (bits[8], (bits[8])) = sel(alt, cases=[keep, flip])
 }"#,
     )?;
-    let ir = stdout(
-        root,
-        &[
-            "bx2ir",
-            "feedback.bx",
-            "--link-ir=helpers.ir",
-            "--ir-format=xls-compatible",
-        ],
-    )?;
+    let ir = stdout(root, &["bx2ir", "feedback.bx", "--link-ir=helpers.ir"])?;
     // Upstream XLS must see that the output depends on q and alt even
     // though step also returns d for the next register value.
     xlsynth::IrPackage::parse_ir(&ir, None)?;
@@ -1896,15 +1822,7 @@ fn __arithmetic__twice(x: bits[8]) -> bits[8] {
   ret sum: bits[8] = add(x, x, pos=[(0,0,28)])
 }"#,
     )?;
-    let from_source = stdout(
-        root,
-        &[
-            "bx2ir",
-            "doubler.bx",
-            "--link-ir=arithmetic.ir",
-            "--ir-format=xls-compatible",
-        ],
-    )?;
+    let from_source = stdout(root, &["bx2ir", "doubler.bx", "--link-ir=arithmetic.ir"])?;
     let package = xlsynth::IrPackage::parse_ir(&from_source, None)?;
     let twice = package.get_function("__arithmetic__twice")?;
     assert_eq!(
@@ -2210,10 +2128,7 @@ block pipeline(clk, x: u2, en: bool) -> u2 {
 
     fs::write(
         root.join("pipeline.ir"),
-        stdout(
-            root,
-            &[&["bx2ir", "--ir-format=xls-compatible"][..], &bx_options].concat(),
-        )?,
+        stdout(root, &[&["bx2ir"][..], &bx_options].concat())?,
     )?;
     fs::write(
         root.join("pipeline.opt.ir"),

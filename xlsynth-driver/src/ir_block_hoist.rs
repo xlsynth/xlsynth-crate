@@ -18,7 +18,7 @@ pub fn command() -> Command {
         .about("Hoist named instances from a block IR package")
         .after_help(
             r#"Paths match contiguous named instances anywhere under the selected top.
-A scope anchors the first step at each use of that BX block declaration.
+A scope anchors the first step at each use of the exact PIR block name.
 Each hoist takes one target, including all replicas of that source path.
 Use separate hoists for distinct paths within the same emitted module.
 Bind each non-clock instance_port once. Set hoisted_port to create a named
