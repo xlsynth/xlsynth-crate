@@ -271,7 +271,7 @@ impl Block {
                 let node_ref = NodeRef {
                     index: block.nodes.len(),
                 };
-                let text_id = block.next_node_id()?;
+                let text_id = crate::ir_utils::next_node_text_id(&block.nodes);
                 block.nodes.push(Node {
                     text_id,
                     name: None,
@@ -431,22 +431,12 @@ impl Block {
         Ok(())
     }
 
-    fn next_node_id(&self) -> Result<usize, String> {
-        self.nodes
-            .iter()
-            .map(|node| node.text_id)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| "block node IDs overflow usize".to_string())
-    }
-
     /// Appends an input node and records it at the end of the port order.
     pub fn add_input_port(&mut self, name: &str, ty: Type) -> Result<NodeRef, String> {
         self.check_new_port_name(name)?;
         ty.checked_bit_count()
             .ok_or_else(|| "input type width overflows usize".to_string())?;
-        let text_id = self.next_node_id()?;
+        let text_id = crate::ir_utils::next_node_text_id(&self.nodes);
         let port = NodeRef {
             index: self.nodes.len(),
         };
@@ -475,7 +465,7 @@ impl Block {
         {
             return Err(format!("output source node {} is invalid", value.index));
         }
-        let text_id = self.next_node_id()?;
+        let text_id = crate::ir_utils::next_node_text_id(&self.nodes);
         let port = NodeRef {
             index: self.nodes.len(),
         };

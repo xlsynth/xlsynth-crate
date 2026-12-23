@@ -10,6 +10,7 @@ use crate::block_field_projections::materialize_selected_tuple_fields;
 use crate::block_invoke_inline::copy_callee;
 use crate::ir::{NodePayload, Package, PackageMember, Unop};
 use crate::ir_rebase_ids::package_max_emitted_node_id;
+use crate::ir_utils::allocate_node_id;
 use crate::ir_verify::{
     verify_cycles_in_hierarchies_with_inouts, verify_package, verify_package_structure,
 };
@@ -48,12 +49,7 @@ fn expose_dependencies(mut package: Package, model: CycleModel) -> Result<Packag
                 if materialize_selected_tuple_fields(
                     package.members[index].graph_mut(),
                     |node| reads.contains(&node.index),
-                    || {
-                        last_id = last_id
-                            .checked_add(1)
-                            .ok_or("node IDs overflow while projecting tuple fields")?;
-                        Ok(last_id)
-                    },
+                    || allocate_node_id(&mut last_id),
                 )? {
                     changed.insert(index);
                     projected = true;

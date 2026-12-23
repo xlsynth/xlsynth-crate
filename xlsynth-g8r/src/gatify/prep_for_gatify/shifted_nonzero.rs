@@ -134,7 +134,7 @@ fn recognize(f: &ir::Fn, uses: &[usize], root: NodeRef) -> Option<Window> {
 /// Appends a bounded replacement without rescanning the function for text IDs.
 struct Builder<'a> {
     f: &'a mut ir::Fn,
-    next_id: usize,
+    last_id: usize,
 }
 
 impl Builder<'_> {
@@ -143,13 +143,12 @@ impl Builder<'_> {
             index: self.f.nodes.len(),
         };
         self.f.nodes.push(ir::Node {
-            text_id: self.next_id,
+            text_id: xlsynth_pir::ir_utils::allocate_node_id(&mut self.last_id),
             name: None,
             ty: Type::Bits(width),
             payload,
             pos: None,
         });
-        self.next_id += 1;
         result
     }
 
@@ -242,8 +241,8 @@ pub(super) fn rewrite(f: &mut ir::Fn) -> usize {
         .filter_map(|index| recognize(f, &uses, NodeRef { index }))
         .collect();
     let count = candidates.len();
-    let next_id = xlsynth_pir::ir_utils::next_node_text_id(&f.nodes);
-    let mut builder = Builder { f, next_id };
+    let last_id = xlsynth_pir::ir_utils::max_node_text_id(&f.nodes);
+    let mut builder = Builder { f, last_id };
     for candidate in candidates {
         builder.replace(candidate);
     }
@@ -274,7 +273,7 @@ mod tests {
         let mut f = fixture();
         let root = f.ret_node_ref.unwrap();
         let mut b = Builder {
-            next_id: xlsynth_pir::ir_utils::next_node_text_id(&f.nodes),
+            last_id: xlsynth_pir::ir_utils::max_node_text_id(&f.nodes),
             f: &mut f,
         };
         let tuple = b.push(1, NodePayload::Nary(NaryOp::And, vec![root, root]));
@@ -293,7 +292,7 @@ mod tests {
                 .expect(name);
             let root = f.ret_node_ref.unwrap();
             let mut b = Builder {
-                next_id: xlsynth_pir::ir_utils::next_node_text_id(&f.nodes),
+                last_id: xlsynth_pir::ir_utils::max_node_text_id(&f.nodes),
                 f: &mut f,
             };
             let shared = b.push(1, NodePayload::Unop(Unop::OrReduce, NodeRef { index: n }));

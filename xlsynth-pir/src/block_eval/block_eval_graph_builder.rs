@@ -49,19 +49,13 @@ impl DerefMut for BlockEvalGraph {
 /// Elaboration wires the same nodes for both backends. Only the interpreter
 /// needs PIR function parameters and a return tuple.
 pub(super) trait CycleBody: DerefMut<Target = NodeGraph> + Sized {
-    fn finish(
-        cycle: BlockEvalGraph,
-        fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
-    ) -> Result<Self, String>;
+    fn finish(cycle: BlockEvalGraph, fresh_id: &mut impl FnMut() -> usize) -> Self;
     fn compact(&mut self) -> Result<Vec<Option<NodeRef>>, ScheduleError>;
 }
 
 impl CycleBody for BlockEvalGraph {
-    fn finish(
-        cycle: BlockEvalGraph,
-        _: &mut impl FnMut() -> Result<usize, &'static str>,
-    ) -> Result<Self, String> {
-        Ok(cycle)
+    fn finish(cycle: BlockEvalGraph, _: &mut impl FnMut() -> usize) -> Self {
+        cycle
     }
 
     fn compact(&mut self) -> Result<Vec<Option<NodeRef>>, ScheduleError> {
@@ -74,10 +68,7 @@ impl CycleBody for BlockEvalGraph {
 }
 
 impl CycleBody for Fn {
-    fn finish(
-        cycle: BlockEvalGraph,
-        fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
-    ) -> Result<Self, String> {
+    fn finish(cycle: BlockEvalGraph, fresh_id: &mut impl FnMut() -> usize) -> Self {
         let BlockEvalGraph {
             mut graph,
             params,
@@ -101,15 +92,15 @@ impl CycleBody for Fn {
             name: None,
             ty: ret_ty.clone(),
             payload: NodePayload::Tuple(results),
-            text_id: fresh_id()?,
+            text_id: fresh_id(),
             pos: None,
         });
-        Ok(Fn {
+        Fn {
             graph,
             params,
             ret_ty,
             ret_node_ref,
-        })
+        }
     }
 
     fn compact(&mut self) -> Result<Vec<Option<NodeRef>>, ScheduleError> {
@@ -434,15 +425,16 @@ impl BlockEvalGraphBuilder<'_, '_> {
 }
 
 /// Allocate distinct IDs for the entire projection, including retained calls.
-/// The source functions keep their original IDs for diagnostics.
-fn fresh_ids(package: &Package) -> impl FnMut() -> Result<usize, &'static str> {
+/// Fill gaps so source functions keep their diagnostic IDs, even at
+/// `usize::MAX`.
+fn fresh_ids(package: &Package) -> impl FnMut() -> usize {
     let used_ids: HashSet<_> = package
         .members
         .iter()
         .flat_map(|member| member.graph().nodes.iter().map(|node| node.text_id))
         .collect();
     let mut ids = (1..=usize::MAX).filter(move |id| !used_ids.contains(id));
-    move || ids.next().ok_or("exhausted PIR node IDs")
+    move || ids.next().expect("IR node ID overflow")
 }
 
 /// Keep all instances visible to the interpreter's node observers.
@@ -540,7 +532,7 @@ pub(super) fn prepare_program(
 fn build_block_eval_graph<G: CycleBody>(
     definitions: &Definitions<'_>,
     block: &Block,
-    fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
+    fresh_id: &mut impl FnMut() -> usize,
 ) -> Result<Prepared<G>, ScheduleError> {
     let mut inline = HashSet::new();
     loop {
@@ -558,7 +550,7 @@ fn build_block_eval_graph<G: CycleBody>(
 fn try_build_block_eval_graph<G: CycleBody>(
     instances: &[Instance<'_>],
     function_name: String,
-    fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
+    fresh_id: &mut impl FnMut() -> usize,
     inline: &mut HashSet<String>,
 ) -> Result<Option<Prepared<G>>, ScheduleError> {
     let block = instances[0].block;
@@ -627,7 +619,7 @@ fn try_build_block_eval_graph<G: CycleBody>(
             graph.nodes.push(Node {
                 name: None,
                 ty: node.ty.clone(),
-                text_id: fresh_id()?,
+                text_id: fresh_id(),
                 pos: node.pos.clone(),
                 // Rewrites may leave removed nodes with their original
                 // annotated types. Preserve those tombstones until compaction
@@ -655,7 +647,7 @@ fn try_build_block_eval_graph<G: CycleBody>(
         graph.nodes.push(Node {
             name: None,
             ty: field.ty.clone(),
-            text_id: fresh_id()?,
+            text_id: fresh_id(),
             pos: None,
             payload: if index < inputs.len() {
                 NodePayload::InputPort {
@@ -677,7 +669,7 @@ fn try_build_block_eval_graph<G: CycleBody>(
             results: builder.result,
         },
         fresh_id,
-    )?;
+    );
     // A parent and a child can each be acyclic alone, but their wiring can
     // close a combinational loop. This also schedules reused instances for a
     // single pass per edge.
@@ -717,6 +709,24 @@ mod tests {
     use crate::IrValue;
     use crate::block_eval::{BlockEvalError, BlockEvaluator, RegisterInit};
     use crate::ir_parser::Parser;
+
+    #[test]
+    fn projection_fills_gaps_even_when_the_maximum_id_is_taken() {
+        let mut pkg = Parser::new(
+            r#"package sparse
+top fn f(x: bits[1] id=2) -> bits[1] {
+  ret y: bits[1] = not(x, id=3)
+}"#,
+        )
+        .parse_and_verify_package()
+        .unwrap();
+        let f = pkg.get_top_fn_mut().unwrap();
+        let ret = f.ret_node_ref.unwrap();
+        f.get_node_mut(ret).text_id = usize::MAX;
+
+        let mut fresh_id = super::fresh_ids(&pkg);
+        assert_eq!([fresh_id(), fresh_id()], [1, 3]);
+    }
 
     #[test]
     fn instance_paths_distinguish_literal_separators_and_attribute_child_failures() {

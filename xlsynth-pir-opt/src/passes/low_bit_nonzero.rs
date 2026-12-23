@@ -161,7 +161,7 @@ fn candidate_with_budget(f: &ir::Fn, remaining: &mut usize) -> Option<(ir::Fn, u
         return None;
     }
     let mut result = f.clone();
-    let mut next_id = f.nodes.iter().map(|node| node.text_id).max().unwrap_or(0);
+    let mut last_id = ir_utils::max_node_text_id(&f.nodes);
     for &Rewrite {
         root, arg, width, ..
     } in &matches
@@ -169,12 +169,11 @@ fn candidate_with_budget(f: &ir::Fn, remaining: &mut usize) -> Option<(ir::Fn, u
         let reduced = if MatchCtx::new(f).bits_width(arg) == Some(width) {
             arg
         } else {
-            next_id = next_id.checked_add(1)?;
             let slice = NodeRef {
                 index: result.nodes.len(),
             };
             result.nodes.push(ir::Node {
-                text_id: next_id,
+                text_id: ir_utils::allocate_node_id(&mut last_id),
                 name: None,
                 ty: Type::Bits(width),
                 payload: NodePayload::BitSlice {
@@ -208,8 +207,11 @@ fn candidate_with_budget(f: &ir::Fn, remaining: &mut usize) -> Option<(ir::Fn, u
 
 /// Installs the rewrite only when whole-function area/delay strictly improve.
 ///
-/// Ties, invalid costs, evaluation errors, and required ID allocation overflow
-/// preserve the input. Retained negation/select consumers block costing.
+/// Ties, invalid costs, and evaluation errors preserve the input.
+/// Retained negation/select consumers block costing.
+///
+/// # Panics
+/// Panics if allocating a new node would overflow the node ID.
 pub fn rewrite_with_evaluator(
     f: &mut ir::Fn,
     evaluator: &mut impl FnMut(&ir::Fn) -> Result<IrCost, String>,
@@ -380,17 +382,25 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_ids_do_not_leak_partial_rewrites() {
+    fn low_prefix_slice_can_use_the_last_id() {
+        let mut f = sample("single");
+        f.nodes.last_mut().unwrap().text_id = usize::MAX - 1;
+        let (rewritten, count) = candidate(&f).unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            rewritten
+                .nodes
+                .iter()
+                .any(|node| node.text_id == usize::MAX)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "IR node ID overflow")]
+    fn low_prefix_slice_panics_on_id_overflow() {
         let mut f = sample("single");
         f.nodes.last_mut().unwrap().text_id = usize::MAX;
-        let before = f.to_string();
-        assert_eq!(
-            rewrite_with_evaluator(&mut f, &mut |_| panic!(
-                "must not cost an incomplete candidate"
-            )),
-            0
-        );
-        assert_eq!(f.to_string(), before);
+        let _ = candidate(&f);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::ir::{
     self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register,
 };
-use crate::ir_utils::{ScheduleError, get_topological, remap_payload_with};
+use crate::ir_utils::{ScheduleError, allocate_node_id, get_topological, remap_payload_with};
 use crate::validity::SignalKind;
 
 /// Blocks and functions occupy separate namespaces in a PIR package.
@@ -438,14 +438,11 @@ fn inline_single_instantiation(
                 // Output sinks are unit-valued and may have ordinary unit
                 // users. The external output wiring still uses
                 // their data operands.
-                max_text_id = max_text_id
-                    .checked_add(1)
-                    .ok_or("block_inline: node IDs overflow usize")?;
                 let new_ref = NodeRef {
                     index: caller.nodes.len(),
                 };
                 caller.nodes.push(ir::Node {
-                    text_id: max_text_id,
+                    text_id: allocate_node_id(&mut max_text_id),
                     name: None,
                     ty: ir::Type::nil(),
                     payload: NodePayload::Tuple(Vec::new()),
@@ -478,11 +475,8 @@ fn inline_single_instantiation(
                         names.insert(label.clone(), 1);
                     }
                 }
-                max_text_id = max_text_id
-                    .checked_add(1)
-                    .ok_or("block_inline: node IDs overflow usize")?;
                 let new_node = ir::Node {
-                    text_id: max_text_id,
+                    text_id: allocate_node_id(&mut max_text_id),
                     name: node.name.as_ref().map(|n| {
                         let base = format!("{}__{}", inst_name, n);
                         uniquify_name(&base, &mut used_node_names)
@@ -560,10 +554,7 @@ fn inline_single_instantiation(
         HierarchySchedule::BitRanges => schedule_wiring(caller, max_text_id),
         HierarchySchedule::TupleFields => {
             schedule_with_tuple_fields(caller, Block::schedule, || {
-                max_text_id = max_text_id
-                    .checked_add(1)
-                    .ok_or("block_inline: node IDs overflow usize")?;
-                Ok(max_text_id)
+                allocate_node_id(&mut max_text_id)
             })
         }
     }

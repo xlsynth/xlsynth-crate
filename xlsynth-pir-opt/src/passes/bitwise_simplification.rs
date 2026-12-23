@@ -75,9 +75,8 @@ fn distribute_over_concat(
                 let result = NodeRef {
                     index: g.nodes.len(),
                 };
-                *last_id += 1;
                 g.nodes.push(Node {
-                    text_id: *last_id,
+                    text_id: xlsynth_pir::ir_utils::allocate_node_id(last_id),
                     name: None,
                     ty: g.get_node_ty(first).clone(),
                     payload: P::Nary(op, parts),
@@ -110,9 +109,7 @@ pub(super) fn simplify(
         return false;
     };
     let mut plans = vec![0; g.nodes.len()];
-    let mut space = max_nodes
-        .saturating_sub(g.nodes.len())
-        .min(usize::MAX - *last_id);
+    let mut space = max_nodes.saturating_sub(g.nodes.len());
     let initial_space = space;
     let mut flattened = false;
     // Walk from roots to leaves. A child consumed here is never expanded
@@ -223,7 +220,8 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_id_space_keeps_the_unsplit_operation() {
+    #[should_panic(expected = "IR node ID overflow")]
+    fn splitting_with_exhausted_node_ids_panics() {
         let mut f = Parser::new(
             r#"fn f(a: bits[8] id=1, b: bits[8] id=2) -> bits[16] {
   lhs: bits[16] = concat(a, b, id=3)
@@ -241,11 +239,6 @@ mod tests {
             &mut id,
             usize::MAX,
         );
-        assert_eq!(id, usize::MAX);
-        assert!(matches!(
-            f.get_node(f.ret_node_ref.unwrap()).payload,
-            P::Nary(N::Xor, _)
-        ));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::block_inline::{
 };
 use crate::block_invoke_inline::inline_block_invokes_in_package;
 use crate::ir::{Block, NaryOp, Node, NodeGraph, NodePayload, NodeRef, Package, Type, Unop};
-use crate::ir_utils::{ScheduleError, get_sccs};
+use crate::ir_utils::{ScheduleError, allocate_node_id, get_sccs};
 use crate::ir_verify::verify_package;
 use crate::{IrBits, IrValue};
 
@@ -42,12 +42,7 @@ pub(crate) fn schedule_wiring(block: &mut Block, mut last_id: usize) -> Result<(
         }
         result => return result,
     }
-    let mut fresh_id = || {
-        last_id = last_id
-            .checked_add(1)
-            .ok_or("block wiring legalization exhausted node IDs")?;
-        Ok(last_id)
-    };
+    let mut fresh_id = || allocate_node_id(&mut last_id);
     let mut cyclic = cyclic_nodes(block)?;
     if materialize_selected_tuple_fields(block, |node| cyclic[node.index], &mut fresh_id)? {
         cyclic = cyclic_nodes(block)?;
@@ -94,7 +89,7 @@ pub(crate) fn schedule_wiring(block: &mut Block, mut last_id: usize) -> Result<(
             }
         };
         block.nodes.push(Node {
-            text_id: fresh_id()?,
+            text_id: fresh_id(),
             name: None,
             ty: Type::Bits(piece.range.width),
             payload,
