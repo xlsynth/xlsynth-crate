@@ -1871,12 +1871,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             TypedExprKind::WidthSlice { value, start } => {
                 let input = self.expr(value)?;
                 let width = self.layouts.lower(&expr.ty)?.bit_count();
-                if let TypedExprKind::Literal(IrValue::Bits(bits)) = &start.kind {
-                    self.slice_at_constant_offset(input, bits, width)
-                } else {
-                    let offset = self.expr(start)?;
-                    self.builder.dynamic_bit_slice(input, offset, width)
-                }
+                self.width_slice(input, start, width)
             }
             TypedExprKind::Tuple(fields) => {
                 let fields = fields
@@ -1970,15 +1965,27 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         }
     }
 
-    /// Expose fixed wiring to cycle analysis and zero-fill past the input.
-    fn slice_at_constant_offset(
+    /// Expose literal offsets as fixed wiring and zero-fill past the input.
+    fn width_slice(
         &mut self,
         input: BValue,
-        start: &IrBits,
+        start: &TypedExpr,
         width: usize,
     ) -> Result<BValue, BuilderError> {
+        let bits = match &start.kind {
+            // Avoid creating an unused IR node for an inline literal.
+            TypedExprKind::Literal(IrValue::Bits(bits)) => bits,
+            _ => {
+                // Local bindings can already refer to a literal in the builder.
+                let offset = self.expr(start)?;
+                let Some(IrValue::Bits(bits)) = self.builder.get_literal(offset)? else {
+                    return self.builder.dynamic_bit_slice(input, offset, width);
+                };
+                bits
+            }
+        };
         let input_width = self.builder.get_type(input)?.bit_count();
-        let low = match ir_bits_to_usize_in_range(start, input_width) {
+        let low = match ir_bits_to_usize_in_range(bits, input_width) {
             Some(offset) if width <= input_width - offset => {
                 return self.builder.bit_slice(input, offset, width);
             }

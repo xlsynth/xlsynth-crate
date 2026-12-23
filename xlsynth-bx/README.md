@@ -2732,11 +2732,12 @@ a pure helper, BX traces each selected field back to the inputs it uses. For
 a ready/valid stage, this lets registered data flow forward while ready flows
 back through the same two instances.
 
-BX also follows slices with literal or `const` offsets across instance ports.
+BX also follows slices across instance ports when the offset lowers to a
+literal. This includes module constants and local bindings like `let i = u3:4;`.
 For example, if a child returns `high ++ low` with two four-bit inputs,
 the upper nibble `word[4+:u4]` can drive `low` because it depends only on
-`high`. Driving `low` from `word[0+:u4]` creates a cycle. A runtime slice
-offset can select either lane, so BX conservatively checks the whole word.
+`high`. Driving `low` from `word[0+:u4]` creates a cycle. For offsets that
+remain computations or runtime inputs, BX conservatively checks the whole word.
 
 For simulation, `bx-test` can schedule independent fields and bit ranges in
 a flattened copy. The PIR and Cranelift backends keep whole-value dependencies
