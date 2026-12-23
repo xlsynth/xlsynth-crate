@@ -30,25 +30,33 @@ use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir::{IrBits, IrValue};
 use xlsynth_pir_opt::analysis::ir_fn_cone_extract::{SinkSelector, extract_fn_cone_to_params};
 
-use crate::ast::{SourcePosition, TestKind};
+use crate::ast::{QuickCheckSignature, SourcePosition, TestKind};
 use crate::lower::{LoweredModule, lower_with_imports};
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior, bx_import, check};
 use simulation::{Observed, Simulation};
 
-/// Concrete trials per clocked property, reproducible from the same seed.
+/// Concrete trials per property, reproducible from the same seed.
 #[derive(Clone, Copy, Debug)]
 pub struct QuickCheckOptions {
+    /// Trials per randomized property unless it declares its own test count.
     pub trials: NonZeroUsize,
+    /// Each property starts its own stream from this suite seed. The default
+    /// draws a fresh seed; any explicit value, including zero, is replayable.
     pub seed: u64,
     /// Legacy Vastly comparison with an additional X run for properties.
     pub cross_check_vastly: bool,
 }
 
+impl QuickCheckOptions {
+    /// Match the default number of randomized cases in DSLX.
+    pub const DEFAULT_TRIALS: NonZeroUsize = NonZeroUsize::new(1_000).unwrap();
+}
+
 impl Default for QuickCheckOptions {
     fn default() -> Self {
         Self {
-            trials: NonZeroUsize::new(100).unwrap(),
-            seed: 0,
+            trials: Self::DEFAULT_TRIALS,
+            seed: rand::random(),
             cross_check_vastly: false,
         }
     }
@@ -133,7 +141,9 @@ impl FourValuedReport {
 /// Trial count and seed for one property, with optional four-valued outcomes.
 #[derive(Clone, Debug)]
 pub struct QuickCheckReport {
+    /// The suite seed, unused when enumerating the entire input domain.
     pub seed: u64,
+    pub exhaustive: bool,
     pub trials: usize,
     pub four_valued: Option<FourValuedReport>,
 }
@@ -240,7 +250,7 @@ pub(crate) struct TestProgram {
     pub(crate) kind: TestKind,
     pub(crate) harness: String,
     pub(crate) steps: Vec<TestStep>,
-    pub(crate) quickcheck_params: Option<Vec<crate::ast::Param>>,
+    pub(crate) quickcheck: Option<QuickCheckSignature>,
     pub(crate) stimulus_names: BTreeMap<usize, String>,
 }
 
@@ -370,12 +380,12 @@ pub fn run_tests_with_options(
                 TestKind::Function => &package.package,
                 TestKind::Block => clocked,
             };
-            if let Some(params) = &program.quickcheck_params {
+            if let Some(signature) = &program.quickcheck {
                 return (
                     program.position,
                     quickcheck::run(
                         &program,
-                        params,
+                        signature,
                         package,
                         &checked,
                         path,
@@ -384,9 +394,18 @@ pub fn run_tests_with_options(
                     ),
                 );
             }
-            let result = run_program(&program, package, reset.active_low, test_options)
-                .err()
-                .map(|f| f.diagnostic(path, &program));
+            let result = match program.kind {
+                TestKind::Function => program
+                    .function(package)
+                    .and_then(|f| Execution::for_function(package, f))
+                    .map_err(|e| program.at_declaration(e))
+                    .and_then(|mut execution| execution.execute(&program.steps)),
+                TestKind::Block => {
+                    backends::run_unit(&program, package, reset.active_low, test_options)
+                }
+            }
+            .err()
+            .map(|f| f.diagnostic(path, &program));
             (
                 program.position,
                 BxTestResult {
@@ -714,6 +733,12 @@ impl From<String> for ExecutionError {
 }
 
 impl TestProgram {
+    fn function<'a>(&self, package: &'a Package) -> Result<&'a Fn, String> {
+        package
+            .get_fn(&self.harness)
+            .ok_or_else(|| format!("missing test function '{}'", self.harness))
+    }
+
     fn at_declaration(&self, message: String) -> Failure {
         Failure {
             position: self.position,
@@ -753,51 +778,46 @@ struct Execution<'a> {
     trace: Option<(&'a BTreeMap<usize, String>, &'a mut quickcheck::TrialTrace)>,
 }
 
-fn run_program(
-    program: &TestProgram,
-    package: &Package,
-    active_low: bool,
-    options: BxTestOptions,
-) -> Result<(), Failure> {
-    let at_declaration = |message| program.at_declaration(message);
-    let harness = match program.kind {
-        TestKind::Function => {
-            let function = package.get_fn(&program.harness).ok_or_else(|| {
-                at_declaration(format!("missing test function '{}'", program.harness))
-            })?;
-            let result = function.ret_node_ref.expect("test harness return value");
-            let NodePayload::Tuple(outputs) = &function.get_node(result).payload else {
-                return Err(at_declaration(
-                    "test harness must return its expression tuple".into(),
-                ));
-            };
-            Harness::Function {
+impl<'a> Execution<'a> {
+    /// Prepare a pure test once, reusing extracted expression cones across
+    /// trials.
+    fn for_function(package: &'a Package, function: &'a Fn) -> Result<Self, String> {
+        let result = function.ret_node_ref.expect("test harness return value");
+        let NodePayload::Tuple(outputs) = &function.get_node(result).payload else {
+            return Err("test harness must return its expression tuple".into());
+        };
+        let inputs = function
+            .param_nodes()
+            .map(|p| {
+                crate::typed::check_value_materialization(&p.ty)?;
+                Ok(zero_ir_value_for_type(&p.ty))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Self {
+            harness: Harness::Function {
                 package,
                 function,
-                inputs: function
-                    .param_nodes()
-                    .map(|p| {
-                        crate::typed::check_value_materialization(&p.ty)?;
-                        Ok(zero_ir_value_for_type(&p.ty))
-                    })
-                    .collect::<Result<_, String>>()
-                    .map_err(at_declaration)?,
+                inputs,
                 outputs,
                 expressions: HashMap::new(),
-            }
-        }
-        TestKind::Block => return backends::run_unit(program, package, active_low, options),
-    };
-    Execution {
-        harness,
-        tick: 0,
-        active_low,
-        trace: None,
+            },
+            tick: 0,
+            active_low: false,
+            trace: None,
+        })
     }
-    .execute(&program.steps)
-}
 
-impl Execution<'_> {
+    /// Parameters occupy the first inputs. Loop variables are driven by their
+    /// enclosing iterations before use, so no values leak between trials.
+    fn execute_trial(&mut self, program: &TestProgram, args: &[IrValue]) -> Result<(), Failure> {
+        for (i, value) in args.iter().enumerate() {
+            self.harness
+                .drive(i, value.clone())
+                .map_err(|e| program.at_declaration(e))?;
+        }
+        self.execute(&program.steps)
+    }
+
     /// Evaluate only the selected test statements, keeping input drives across
     /// edges.
     fn execute(&mut self, steps: &[TestStep]) -> Result<(), Failure> {

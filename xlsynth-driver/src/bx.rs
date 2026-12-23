@@ -264,7 +264,7 @@ fn add_bx_args(command: Command) -> Command {
 
 pub fn bx_test_command() -> Command {
     let command = Command::new("bx-test")
-        .about("Runs unit tests, clocked QuickChecks and invariants in a BX file");
+        .about("Runs unit tests, function and block QuickChecks, and invariants in a BX file");
     add_bx_source_args(command)
         .arg(
             Arg::new("block-backend")
@@ -274,14 +274,17 @@ pub fn bx_test_command() -> Command {
                 .help("Simulator for #[test] and #[quickcheck] blocks"),
         )
         .arg(crate::common::max_rtl_expansion_nodes_arg(Some(
-            BxTestOptions::default().max_rtl_expansion_nodes,
+            xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES,
         )))
         .arg(
             Arg::new("quickcheck-trials")
                 .long("quickcheck-trials")
                 .value_name("COUNT")
                 .value_parser(value_parser!(NonZeroUsize))
-                .help("Random trials per QuickCheck or invariant block (default 100)"),
+                .help(format!(
+                    "Random trials per QuickCheck or invariant without a test_count (default {})",
+                    QuickCheckOptions::DEFAULT_TRIALS
+                )),
         )
         .arg(
             Arg::new("invariant-cycles")
@@ -295,7 +298,7 @@ pub fn bx_test_command() -> Command {
                 .long("seed")
                 .value_name("U64")
                 .value_parser(value_parser!(u64))
-                .help("QuickCheck random seed (default 0)"),
+                .help("Replay randomized properties with this seed (default: fresh seed printed with the results)"),
         )
         .arg(
             Arg::new("cross-check-backend")
@@ -308,7 +311,7 @@ pub fn bx_test_command() -> Command {
             Arg::new("cross-check-vastly")
                 .long("cross-check-vastly")
                 .action(ArgAction::SetTrue)
-                .help("Legacy Vastly cross-check with additional X runs for QuickChecks and invariants"),
+                .help("Legacy Vastly cross-check with additional X runs for block QuickChecks and invariants"),
         )
 }
 
@@ -364,10 +367,10 @@ pub fn bx_prove_validity_command() -> Command {
 
 pub fn bx_prove_quickcheck_command() -> Command {
     let command = Command::new("bx-prove-quickcheck")
-        .about("Proves clocked QuickCheck properties over their bounded tick schedules");
+        .about("Proves BX QuickCheck functions and bounded block properties");
     add_bx_source_args(command)
         .arg(crate::solver_arg_with_toolchain(
-            "SMT solver for the bounded proof",
+            "SMT solver for the QuickCheck proof",
             false,
         ))
         .arg(time_limit_arg())
@@ -785,7 +788,7 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
     Ok(())
 }
 
-/// Runs each unit test in the input file and reports all assertion failures.
+/// Runs the input file's tests and property trials and reports failures.
 pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     with_bx_input(matches, config, |input| {
         let reset = ResetBehavior {
@@ -841,9 +844,18 @@ pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result
         }
         let total = report.tests.len();
         let mut failed = 0;
+        let mut replay_seed = None;
         for test in report.tests {
             if let Some(qc) = test.quickcheck {
-                if report.invariant_names.contains(&test.name) {
+                if !qc.exhaustive && test.failure.is_some() {
+                    replay_seed = Some(qc.seed);
+                }
+                if qc.exhaustive {
+                    write_stdout_line(&format!(
+                        "quickcheck {}: {} exhaustive cases",
+                        test.name, qc.trials
+                    ));
+                } else if report.invariant_names.contains(&test.name) {
                     write_stdout_line(&format!(
                         "invariant {}: {} concrete trials of {invariant_cycles} cycles (seed {})",
                         test.name, qc.trials, qc.seed
@@ -876,6 +888,9 @@ pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result
             }
         }
         write_stdout_line(&format!("{} passed; {failed} failed", total - failed));
+        if let Some(seed) = replay_seed {
+            eprintln!("Replay with the same options and --seed={seed}");
+        }
         if failed != 0 {
             bail!("BX tests failed");
         }
@@ -931,7 +946,7 @@ pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>)
     })
 }
 
-/// Proves each clocked property and reports any solver counterexample.
+/// Proves each QuickCheck property and reports any solver counterexample.
 pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
@@ -951,7 +966,7 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
             eprintln!("{}", warning.display_with_root(input.path));
         }
         if suite.properties.is_empty() {
-            bail!("no #[quickcheck] blocks in {}", input.path.display());
+            bail!("no #[quickcheck] properties in {}", input.path.display());
         }
         let mut proved = 0;
         let mut disproved = 0;

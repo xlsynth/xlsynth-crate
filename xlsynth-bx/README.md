@@ -1388,6 +1388,61 @@ in simulation, write an explicit assertion. BX removes the annotation from
 the simulation RTL it generates for Vastly. Production RTL can still use
 the annotation to omit clamping.
 
+### Function QuickCheck properties
+
+Use a private `#[quickcheck] fn` to check a combinational property. Give
+each parameter a concrete type. The body accepts the same statements as
+`#[test] fn`, followed by a `bool` expression. For example, the `twice`
+function above always produces an even result, including when the sum wraps:
+
+```text
+#[quickcheck]
+fn twice_is_even(x: u8) -> bool {
+    (twice(x) & 1) == 0
+}
+```
+
+```shell
+xlsynth-driver bx-test twice.bx
+xlsynth-driver bx-test twice.bx --seed 42
+xlsynth-driver bx-prove-quickcheck twice.bx
+```
+
+`bx-test` draws fresh arguments for each trial and evaluates the property
+as a pure PIR function, just like a `#[test] fn`. It does not build a block
+or run a simulator. A failure reports the source location, seed, trial
+number and named inputs. Use a `#[quickcheck] block` instead for registers,
+block instances or `tick!`.
+
+`bx-prove-quickcheck` checks the assertions and final expression for every
+legal input, with no clock or initial state. Both commands restrict enum
+arguments to declared members, including enums inside arrays and structs.
+
+### Choosing and replaying QuickCheck inputs
+
+By default, `bx-test` runs 1,000 randomized trials per function, block or
+invariant. It chooses a fresh seed once per run and prints it with each
+randomized result. Each property starts its own stream from that seed, so
+changing the order of properties does not change their inputs. To replay a
+failure, repeat the original command with the reported `--seed` value.
+An explicit seed of zero is reproducible too.
+
+Use `--quickcheck-trials` to change the default trial count. A function or
+block can set its own positive count with `#[quickcheck(test_count=500)]`.
+For a small function, `#[quickcheck(exhaustive)]` instead enumerates every
+legal input tuple once, regardless of the seed or trial count:
+
+```text
+#[quickcheck(exhaustive)]
+fn increment_wraps(x: u4) -> bool {
+    (x + 1 == 0) == (x == 15)
+}
+```
+
+Exhaustive testing accepts at most 48 input bits in total. Its cost grows
+exponentially, so prefer `bx-prove-quickcheck` for wide inputs. Proofs ignore
+trial counts and seeds.
+
 ### Clocked QuickCheck properties
 
 A private `#[quickcheck] block` takes typed stimulus parameters and ends with a
@@ -1416,7 +1471,7 @@ block counter_matches(trace: Drive[4]) -> bool {
 xlsynth-driver bx-test counter.bx --seed 42 --quickcheck-trials 100 --cross-check-backend vastly
 ```
 
-The simulator options determine how each QuickCheck trial runs.
+The simulator options determine how each block QuickCheck trial runs.
 
 | `--block-backend` | `--cross-check-backend` | Concrete trial | Additional run from X |
 | --- | --- | --- | --- |
@@ -1451,8 +1506,8 @@ property harness, including nested body copies.
 `#[invariant]` trials use the PIR interpreter regardless of `--block-backend`.
 They compare against the requested peer. If the peer is PIR, they compare
 against the selected block backend instead. The legacy `--cross-check-vastly`
-option selects Vastly as peer and retains the separate X report for QuickCheck
-and invariants. Use only one cross-check flag.
+option selects Vastly as peer and retains the separate X report for block
+QuickChecks and invariants. Use only one cross-check flag.
 The simulator choice does not affect formal proofs.
 
 ### Bounded proofs for clocked properties

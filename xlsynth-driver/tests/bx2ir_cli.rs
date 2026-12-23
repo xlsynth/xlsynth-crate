@@ -464,6 +464,98 @@ block observes_power_up() -> bool {
 }
 
 #[test]
+fn bx_test_prints_one_replayable_seed_for_all_randomized_properties() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("random.bx"),
+        r#"#[quickcheck] fn pure(x: u8) -> bool { x == x }
+#[quickcheck] block clocked(x: u8) -> bool { tick!(); x == x }
+#[invariant] block stable(clk, x: u8) -> bool { x == x }
+#[quickcheck] fn fails(x: u32) -> bool { x == x + 1 }
+"#,
+    )?;
+    let mut args = vec!["bx-test", "random.bx", "--invariant-cycles=1"];
+    let first = driver(root, &args)?;
+    assert_eq!(first.status.code(), Some(1));
+    let stdout = String::from_utf8(first.stdout)?;
+    let seed: u64 = stdout
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("quickcheck pure: 1000 concrete trials (seed "))
+        .and_then(|line| line.strip_suffix(')'))
+        .context("missing seed")?
+        .parse()?;
+    assert_eq!(
+        stdout,
+        format!(
+            r#"quickcheck pure: 1000 concrete trials (seed {seed})
+test pure ... ok
+quickcheck clocked: 1000 concrete trials (seed {seed})
+test clocked ... ok
+invariant stable: 1000 concrete trials of 1 cycles (seed {seed})
+test stable ... ok
+quickcheck fails: 1 concrete trials (seed {seed})
+test fails ... FAILED
+3 passed; 1 failed
+"#
+        )
+    );
+    let replay_flag = format!("--seed={seed}");
+    args.push(&replay_flag);
+    let replay = driver(root, &args)?;
+    assert_eq!(replay.status, first.status);
+    assert_eq!(replay.stdout, stdout.as_bytes());
+    assert_eq!(replay.stderr, first.stderr);
+    Ok(())
+}
+
+#[test]
+fn bx_quickcheck_case_selectors_override_the_default_trial_budget() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("cases.bx"),
+        r#"enum Mode : u8 { Read = 3, Write = 51 }
+#[quickcheck(test_count=3)] fn counted(x: bool) -> bool { x || !x }
+#[quickcheck(test_count=4)] block clocked() -> bool { tick!(); true }
+#[quickcheck(exhaustive)] fn all(modes: Mode[2], x: u2) -> bool {
+    for mode in modes { assert!(mode == Mode::Read || mode == Mode::Write); }
+    x == x
+}
+#[quickcheck(exhaustive)] fn last(x: u2) -> bool { x != 3 }
+"#,
+    )?;
+    let output = driver(
+        root,
+        &["bx-test", "cases.bx", "--quickcheck-trials=2", "--seed=0"],
+    )?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        r#"quickcheck counted: 3 concrete trials (seed 0)
+test counted ... ok
+quickcheck clocked: 4 concrete trials (seed 0)
+test clocked ... ok
+quickcheck all: 16 exhaustive cases
+test all ... ok
+quickcheck last: 4 exhaustive cases
+test last ... FAILED
+3 passed; 1 failed
+"#
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr)?,
+        r#"cases.bx:8:52: test 'last': assertion failed: quickcheck property returned false
+  exhaustive case 4
+  inputs: [x=bits[2]:3]
+xlsynth-driver: bx-test: BX tests failed
+"#
+    );
+    Ok(())
+}
+
+#[test]
 fn bx_quickcheck_replays_a_concrete_counterexample() -> Result<()> {
     let directory = tempfile::tempdir()?;
     fs::write(

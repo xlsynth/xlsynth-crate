@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Word-level symbolic execution of a clocked QuickCheck's fixed schedule.
+//! Word-level symbolic execution of pure and clocked QuickCheck programs.
 
 use std::collections::HashMap;
 
@@ -8,7 +8,7 @@ use petgraph::algo::toposort;
 use petgraph::graphmap::DiGraphMap;
 use xlsynth_pir::block_inline::reject_reachable_opaque_extern_blocks;
 use xlsynth_pir::block_transition::BlockTransition;
-use xlsynth_pir::ir::{Fn, NodePayload, Package, PackageMember, Type};
+use xlsynth_pir::ir::{Fn, NodePayload, Package, PackageMember, Register, Type};
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder, InvokeSignature};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir::{IrBits, IrValue};
@@ -91,7 +91,7 @@ pub(super) fn tag_counterexample(
     builder.or(holds, wrong_tag)
 }
 
-/// Keep generated proof functions distinct from the block and its callees.
+/// Keep generated proof functions distinct from the harness and its callees.
 pub(super) fn proof_function_name(package: &Package, mut name: String) -> String {
     while package.members.iter().any(|m| m.graph().name == name) {
         name.push('_');
@@ -99,38 +99,50 @@ pub(super) fn proof_function_name(package: &Package, mut name: String) -> String
     name
 }
 
-/// Build a property over stimulus, initial registers and fresh choices.
+/// Original harness inputs before bounds instrumentation adds choice arguments.
+/// Only clocked tests have a reset and register state.
+pub(super) struct HarnessLayout<'a> {
+    pub(super) inputs: Vec<(&'a str, &'a Type)>,
+    pub(super) clocked: Option<&'a BlockTransition>,
+}
+
+impl HarnessLayout<'_> {
+    pub(super) fn registers(&self) -> &[Register] {
+        self.clocked.map_or(&[], |t| &t.registers)
+    }
+}
+
+/// Build a property over stimulus, any initial registers and fresh choices.
 pub(super) fn lower_property(
     program: &TestProgram,
-    transition: &BlockTransition,
+    layout: &HarnessLayout<'_>,
     domains: &[Stimulus],
-    transition_package: &Package,
+    harness_package: &Package,
     checks: &TransitionChecks,
 ) -> Result<Fn, String> {
     let mut work_left = MAX_PROOF_WORK;
     check_schedule(&program.steps, 1, false, &mut work_left).map_err(|e| e.to_string())?;
-    let name = proof_function_name(transition_package, format!("bx_prove_{}", program.harness));
+    let name = proof_function_name(harness_package, format!("bx_prove_{}", program.harness));
     let mut builder = FnBuilder::new(&name);
-    let params = program
-        .quickcheck_params
-        .as_deref()
-        .ok_or("expected a block QuickCheck")?;
-    let input_indices: HashMap<_, _> = transition
+    let params = &program
+        .quickcheck
+        .as_ref()
+        .ok_or("expected a QuickCheck")?
+        .params;
+    let input_indices: HashMap<_, _> = layout
         .inputs
         .iter()
         .enumerate()
-        .map(|(i, port)| (port.name.as_str(), i))
+        .map(|(i, &(name, _))| (name, i))
         .collect();
-    let reset = transition
-        .reset
-        .as_ref()
-        .ok_or("missing test harness reset")?;
-    let reset_index = *input_indices
-        .get(reset.name.as_str())
-        .ok_or("missing reset input")?;
     // Test-port numbers (including snapshot and loop bindings) are contiguous.
     // Their declaration order in a flattened hardware interface is independent.
-    let port_indices = (0..transition.inputs.len() - 1)
+    let port_count = layout
+        .inputs
+        .len()
+        .checked_sub(usize::from(layout.clocked.is_some()))
+        .ok_or("missing reset input")?;
+    let port_indices = (0..port_count)
         .map(|i| {
             let name = input_name(i);
             input_indices
@@ -146,15 +158,12 @@ pub(super) fn lower_property(
             let port = port_indices.get(i).ok_or_else(|| {
                 BuilderError::InvalidOperation("missing QuickCheck parameter port".into())
             })?;
-            builder.param(
-                &format!("bx_qc_arg_{i}"),
-                transition.inputs[*port].ty.clone(),
-            )
+            builder.param(&format!("bx_qc_arg_{i}"), layout.inputs[*port].1.clone())
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    let registers = transition
-        .registers
+    let registers = layout
+        .registers()
         .iter()
         .enumerate()
         .map(|(i, reg)| builder.param(&format!("bx_qc_state_{i}"), reg.ty.clone()))
@@ -168,35 +177,55 @@ pub(super) fn lower_property(
         domains,
         &mut domain_budget,
     )?;
-    let inactive_reset = builder
-        .literal(IrValue::bool(reset.active_low))
-        .map_err(|e| e.to_string())?;
-    let mut drives = vec![None; transition.inputs.len()];
-    drives[reset_index] = Some(inactive_reset);
+    let mut drives = vec![None; layout.inputs.len()];
+    let clock = if let Some(transition) = layout.clocked {
+        let reset = transition
+            .reset
+            .as_ref()
+            .ok_or("missing test harness reset")?;
+        let reset_index = *input_indices
+            .get(reset.name.as_str())
+            .ok_or("missing reset input")?;
+        let inactive_reset = builder
+            .literal(IrValue::bool(reset.active_low))
+            .map_err(|e| e.to_string())?;
+        drives[reset_index] = Some(inactive_reset);
+        Some(Clock {
+            reset_index,
+            inactive_reset,
+            active_low: reset.active_low,
+            input_count: layout.inputs.len(),
+            output_count: transition.outputs.len(),
+        })
+    } else {
+        None
+    };
     for (index, value) in port_indices.iter().zip(formal_values) {
         drives[*index] = Some(value);
     }
     let mut frame = drives
         .into_iter()
-        .zip(&transition.inputs)
-        .map(|(value, input)| match value {
+        .zip(&layout.inputs)
+        .map(|(value, &(_, ty))| match value {
             Some(value) => Ok(value),
             None => {
-                crate::typed::check_value_materialization(&input.ty)
+                crate::typed::check_value_materialization(ty)
                     .map_err(BuilderError::InvalidOperation)?;
-                builder.literal(zero_ir_value_for_type(&input.ty))
+                builder.literal(zero_ir_value_for_type(ty))
             }
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     frame.extend(registers);
-    let transition_fn = transition_package
+    let harness = harness_package
         .get_top_fn()
-        .ok_or("missing proof transition function")?;
-    let mut transition_work = expanded_node_visits(transition_package, &transition_fn.name)?
-        .saturating_add(transition_fn.params.len())
-        .saturating_add(transition.outputs.len())
-        .saturating_add(transition.registers.len());
+        .ok_or("missing proof harness function")?;
+    let Type::Tuple(fields) = &harness.ret_ty else {
+        return Err("expected a harness result tuple".into());
+    };
+    let mut transition_work = expanded_node_visits(harness_package, &harness.name)?
+        .saturating_add(harness.params.len())
+        .saturating_add(fields.len());
     if !checks.choices.is_empty() {
         transition_work = transition_work
             .saturating_mul(2)
@@ -207,13 +236,9 @@ pub(super) fn lower_property(
         frame,
         frame_number: 0,
         port_indices,
-        inactive_reset,
-        reset_index,
-        active_low: reset.active_low,
-        input_count: transition.inputs.len(),
-        output_count: transition.outputs.len(),
+        clock,
         checks,
-        signature: InvokeSignature::from_function(transition_fn).map_err(|e| e.to_string())?,
+        signature: InvokeSignature::from_function(harness).map_err(|e| e.to_string())?,
         settled: None,
         predicates: Vec::new(),
         comparisons: Vec::new(),
@@ -224,7 +249,7 @@ pub(super) fn lower_property(
         .execute(&program.steps, None)
         .map_err(|e| e.to_string())?;
     execution
-        .finish(legal, transition_package)
+        .finish(legal, harness_package)
         .map_err(|e| e.to_string())
 }
 
@@ -343,7 +368,7 @@ fn charge(
 ) -> Result<(), BuilderError> {
     *work_left = work_left.checked_sub(units).ok_or_else(|| {
         BuilderError::InvalidOperation(format!(
-            "{}:{}: block QuickCheck proof exceeds the symbolic unrolling limit of {MAX_PROOF_WORK} work units",
+            "{}:{}: QuickCheck proof exceeds the symbolic unrolling limit of {MAX_PROOF_WORK} work units",
             position.line, position.column
         ))
     })?;
@@ -389,6 +414,16 @@ pub(super) fn invoke_pair(
     })
 }
 
+/// Reset control and the boundaries between data and state in a block call.
+#[derive(Clone, Copy)]
+struct Clock {
+    inactive_reset: BValue,
+    reset_index: usize,
+    active_low: bool,
+    input_count: usize,
+    output_count: usize,
+}
+
 /// Both executions share the drives and current registers. Each sampled
 /// value and every register committed on an edge must agree, so the same
 /// frame represents both executions up to their first difference.
@@ -397,11 +432,7 @@ struct SymbolicExecution<'a> {
     frame: Vec<BValue>,
     frame_number: usize,
     port_indices: Vec<usize>,
-    inactive_reset: BValue,
-    reset_index: usize,
-    active_low: bool,
-    input_count: usize,
-    output_count: usize,
+    clock: Option<Clock>,
     checks: &'a TransitionChecks,
     signature: InvokeSignature,
     settled: Option<Settled>,
@@ -509,12 +540,15 @@ impl SymbolicExecution<'_> {
         asserted: Option<BValue>,
         position: SourcePosition,
     ) -> Result<(), BuilderError> {
+        let clock = self
+            .clock
+            .ok_or_else(|| BuilderError::InvalidOperation("tick! requires a block test".into()))?;
         let reset = match asserted {
-            Some(value) if self.active_low => self.builder.not(value)?,
+            Some(value) if clock.active_low => self.builder.not(value)?,
             Some(value) => value,
-            None => self.inactive_reset,
+            None => clock.inactive_reset,
         };
-        self.set(self.reset_index, reset);
+        self.set(clock.reset_index, reset);
         let sampled = self.settle(position)?;
         if let Some(holds) =
             self.checks
@@ -530,8 +564,8 @@ impl SymbolicExecution<'_> {
                 self.compare(holds, arbitrary, None, position)?;
             }
         }
-        for index in self.input_count..self.frame.len() {
-            let field = self.output_count + (index - self.input_count);
+        for index in clock.input_count..self.frame.len() {
+            let field = clock.output_count + (index - clock.input_count);
             let next = self.builder.tuple_index(sampled.normal, field)?;
             self.set(index, next);
             if let Some(tuple) = sampled.arbitrary {
@@ -543,7 +577,7 @@ impl SymbolicExecution<'_> {
             // The next cycle gets fresh choices even in a register-free DUT.
             self.settled = None;
         }
-        self.set(self.reset_index, self.inactive_reset);
+        self.set(clock.reset_index, clock.inactive_reset);
         Ok(())
     }
 
@@ -648,7 +682,7 @@ impl SymbolicExecution<'_> {
     fn finish(mut self, legal: BValue, package: &Package) -> Result<Fn, BuilderError> {
         if self.predicates.is_empty() {
             return Err(BuilderError::InvalidOperation(
-                "block QuickCheck is missing its final property".into(),
+                "QuickCheck is missing its final property".into(),
             ));
         }
         let ordinary = conjunction(&mut self.builder, self.predicates)?;

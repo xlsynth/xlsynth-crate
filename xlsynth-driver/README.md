@@ -581,10 +581,10 @@ register or instantiates a child that needs reset. Explicit `clk, rst`
 signatures require `#![allow(block_reset_signal)]` in their defining BX file.
 Both reset flags apply to inferred and explicit ports.
 
-### `bx-test` runs BX unit tests, clocked QuickChecks and invariants
+### `bx-test` runs BX unit tests, QuickChecks and invariants
 
-Runs the `#[test] fn`, `#[test] block`, `#[quickcheck] block`, and
-`#[invariant] block` declarations in the input file.
+Runs the `#[test] fn`, `#[test] block`, `#[quickcheck] fn`,
+`#[quickcheck] block`, and `#[invariant] block` declarations in the input file.
 Results are reported in declaration order and each test starts with fresh state.
 Imported modules provide functions, blocks, types, and constants. Run
 `bx-test` on a library's own file to execute its tests.
@@ -600,6 +600,9 @@ xlsynth-driver bx-test design.bx --dslx-path='lib;models' --link-ir=externs.ir
 The command writes each test's result and the pass/fail counts to stdout.
 An assertion failure produces a source diagnostic on stderr. The remaining
 tests still run, and the command exits with a nonzero status if any test fails.
+Function QuickChecks run directly in the PIR interpreter. They use the same
+seed and trial count as block QuickChecks, but ignore simulator selection
+and have no four-valued run.
 
 - `--dslx-path 'dir1;dir2'` sets the BX and DSLX import directories, overriding
   the toolchain search path. The input file's directory is also searched.
@@ -613,7 +616,7 @@ tests still run, and the command exits with a nonzero status if any test fails.
   block hierarchy. The default is active-high. Tests use synchronous reset
   and `tick!(rst: true)` asserts reset at an edge with either polarity.
 - `--block-backend <cranelift|pir|vastly>` selects the primary simulator for
-  clocked unit tests and QuickCheck. The default is Cranelift. `pir` runs
+  clocked unit tests and block QuickChecks. The default is Cranelift. `pir` runs
   the PIR interpreter. `vastly` runs generated SystemVerilog and checks
   unknown power-up state. Unit tests start DUT registers at zero with
   Cranelift or PIR, and at X with Vastly. Sampling an unknown value fails
@@ -628,14 +631,20 @@ tests still run, and the command exits with a nonzero status if any test fails.
   to PIR for unsupported types or operations only when running alone.
   Invariants keep PIR as primary. If the requested peer is PIR, the
   selected block backend becomes the peer for invariants.
-- `--quickcheck-trials <COUNT>` sets the positive number of concrete trials per
-  QuickCheck or invariant block. The default is 100. A concrete failure stops that property.
+- `--quickcheck-trials <COUNT>` sets the default number of random trials per
+  QuickCheck or invariant (positive, default 1,000). A concrete failure stops
+  that property. A function or block may override the count with
+  `#[quickcheck(test_count=N)]`. A function may instead request
+  `#[quickcheck(exhaustive)]` for up to 48 input bits.
 - `--invariant-cycles <COUNT>` sets the positive number of sampled cycles per
   invariant trial. The default is 16.
-- `--seed <U64>` seeds parameter and DUT register generation for each property.
-  The default is 0. Rerun with the same seed and trial count to reproduce a failure.
+- `--seed <U64>` seeds parameter and DUT register generation for each randomized
+  property. By default the command chooses one fresh seed and prints it with
+  each result. To replay a failure, rerun with the same options and the printed
+  seed, for example `xlsynth-driver bx-test design.bx --seed=42`. Zero is a
+  valid explicit seed. Exhaustive cases do not use a seed.
 - `--cross-check-vastly` is a legacy shorthand for selecting Vastly as the
-  peer and also reporting X runs for QuickCheck and invariants. It cannot
+  peer and also reporting X runs for block QuickChecks and invariants. It cannot
   be combined with `--cross-check-backend`.
 - `--max-rtl-expansion-nodes <COUNT>` limits the additional IR nodes used to expand
   maps, counted loops, and nested calls in each test or property run with
@@ -648,7 +657,9 @@ clamping out-of-range reads and skipping out-of-range updates.
 
 See the [BX unit test examples](../xlsynth-bx/README.md#unit-tests) for
 combinational assertions and a clocked test with a table of drive/expect pairs.
-The [clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
+The [function QuickCheck example](../xlsynth-bx/README.md#function-quickcheck-properties)
+checks an arithmetic property. The
+[clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
 checks a counter against a reference using a randomly generated sequence of drives.
 
 ### `bx-prove-validity` checks a block's validity contract
@@ -687,14 +698,15 @@ inconclusive results and errors return a nonzero exit status.
   The default is active-high. Traces print `rst=true` for an asserted reset
   with either polarity.
 
-### `bx-prove-quickcheck` proves bounded clocked properties
+### `bx-prove-quickcheck` proves function and block properties
 
-Proves the `#[quickcheck] block` declarations in a BX file. The command unrolls
-each property's ticks into word-level IR and asks an SMT solver whether any
-legal stimulus and initial DUT register state can fail an assertion or
-return `false`. For `assumed_in_bounds=true`, it also checks whether
+Proves the `#[quickcheck] fn` and `#[quickcheck] block` declarations in a BX file.
+The SMT solver checks whether any legal arguments can make an assertion
+fail or the property return `false`. For a block, the command unrolls the
+ticks into word-level IR and checks all possible initial DUT register values.
+For `assumed_in_bounds=true`, it also checks whether
 substituting arbitrary results for out-of-range accesses can change a
-sampled value, an active hardware assertion or a committed register. A property can
+sampled value, an active hardware assertion or a committed register. A block can
 tick inside a loop over a fixed-size array. Stimulus
 can control reset, load enables, and the values sampled at each edge.
 
@@ -719,15 +731,16 @@ xlsynth-driver bx-prove-quickcheck design.bx --solver=bitwuzla --time-limit-ms=3
 - `--reset-active-low[=true|false]` configures synchronous reset polarity for
   the block hierarchy. The default is active-high.
 
-For a failed reference assertion or property, BX replays the original
-circuit and prints the stimulus trace. If only the bounds observability
-check fails, BX reports the solver's inputs, initial register values and
-arbitrary values for marked accesses without replay. A solver that
-returns unknown, an unsupported property, or a property
-that exceeds the expansion limit yields an inconclusive result. The command
-checks the remaining properties and exits successfully when it finds at least one and proves
-every property for the number of edges specified in its body. A clocked
-counter example and the current proof limits are in the
+For a failed reference assertion or property, BX replays the counterexample
+and reports the failing check and named inputs. For a block, the report
+also includes initial register values and a stimulus trace. If only the
+bounds observability check fails, BX reports the solver's inputs, any initial
+register values and arbitrary values for marked accesses without replay.
+
+The result is inconclusive if the solver returns unknown, the property is
+unsupported or the proof exceeds the expansion limit. The command checks
+the remaining properties and exits successfully only if it finds at least
+one property and proves them all. See the clocked counter example and proof limits in the
 [BX guide](../xlsynth-bx/README.md#bounded-proofs-for-clocked-properties).
 
 ### `bx-prove-invariant` checks per-cycle properties and their helper lemmas

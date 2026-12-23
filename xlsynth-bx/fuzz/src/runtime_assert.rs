@@ -122,8 +122,8 @@ fn compare_first_failure(
         true,
         QuickCheckOptions {
             trials: NonZeroUsize::MIN,
+            seed: 0,
             cross_check_vastly: true,
-            ..Default::default()
         },
     )?;
     let [test] = report.tests.as_slice() else {

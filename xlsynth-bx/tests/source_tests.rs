@@ -8,8 +8,8 @@ use support::search_paths;
 use tempfile::tempdir;
 
 use xlsynth_bx::{
-    BlockBackend, BxTestOptions, BxTestReport, ImportOptions, ResetBehavior, compile,
-    empty_package, run_tests, run_tests_with_options,
+    BlockBackend, BxTestOptions, BxTestReport, ImportOptions, QuickCheckOptions, ResetBehavior,
+    compile, empty_package, run_tests, run_tests_with_options,
 };
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
@@ -464,6 +464,18 @@ fn quickcheck_checks_parameter_types_and_trailing_predicates_only_in_test_mode()
 -> Result<(), String> {
     for (source, expected) in [
         (
+            "#[quickcheck] fn p(x: u8, x: u16) -> bool { true }",
+            "suite.bx:1:18: quickcheck 'p': duplicate name 'x'",
+        ),
+        (
+            "#[quickcheck] fn p(x: u8) -> bool {\n    x\n}",
+            "suite.bx:2:5: test 'p': expected bool, got u8",
+        ),
+        (
+            "type Word = u8;\n#[quickcheck] fn p() -> Word { true }",
+            "suite.bx:2:18: quickcheck 'p': BX quickcheck functions must return bool, got u8",
+        ),
+        (
             "#[quickcheck] block p(x: u8, x: u16) -> bool { true }",
             "suite.bx:1:21: quickcheck 'p': duplicate name 'x'",
         ),
@@ -488,6 +500,35 @@ fn quickcheck_checks_parameter_types_and_trailing_predicates_only_in_test_mode()
 }
 
 #[test]
+fn quickcheck_functions_obey_pure_call_scope() {
+    for (source, expected) in [
+        (
+            r#"fn id(x: bool) -> bool { x }
+#[quickcheck] fn p(id: bool) -> bool {
+    id(id)
+}"#,
+            "suite.bx:3:5: test 'p': 'id' names a local value here",
+        ),
+        (
+            r#"block child(clk, x: bool) -> bool { x }
+#[quickcheck] fn p(x: bool) -> bool {
+    child(x)
+}"#,
+            "suite.bx:3:5: test 'p': pure function cannot call block 'child'",
+        ),
+        (
+            r#"#[quickcheck] fn p(x: bool) -> bool {
+    later(x)
+}
+fn later(x: bool) -> bool { x }"#,
+            "suite.bx:2:5: test 'p': function 'later' is declared later in the module",
+        ),
+    ] {
+        assert_eq!(run(source).unwrap_err(), expected);
+    }
+}
+
+#[test]
 fn quickcheck_accepts_local_and_imported_predicate_type_aliases() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     fs::write(dir.path().join("types.bx"), "pub type Flag = bool;")?;
@@ -499,6 +540,7 @@ type Pred = bool;
 #[quickcheck] block local(v: Pred) -> Pred { v || !v }
 #[quickcheck] block imported(v: types::Flag) -> types::Flag { v || !v }
 #[quickcheck] block dslx(v: native::Flag) -> native::Flag { v || !v }
+#[quickcheck] fn pure(v: types::Flag) -> native::Flag { v || !v }
 "#;
     let report = run_tests(
         source,
@@ -508,7 +550,7 @@ type Pred = bool;
         &search_paths(&[dir.path()]),
         true,
     )?;
-    assert_eq!(report.tests.len(), 3);
+    assert_eq!(report.tests.len(), 4);
     for test in report.tests {
         assert_eq!(test.failure, None, "{}", test.name);
     }
@@ -746,6 +788,10 @@ fn clocked_backends_replay_the_same_seeded_quickcheck_trial() -> Result<(), Stri
             true,
             BxTestOptions {
                 block_backend,
+                quickcheck: QuickCheckOptions {
+                    seed: 0,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )?;
