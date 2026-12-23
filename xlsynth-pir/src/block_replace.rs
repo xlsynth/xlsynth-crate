@@ -178,7 +178,7 @@ fn assemble_package(
     verify_package(&result).map_err(|e| e.to_string())?;
 
     // Changing a child's combinational paths can create feedback in a caller.
-    let mut hierarchy = BlockHierarchy::default();
+    let mut hierarchy = BlockHierarchy::wiring();
     let get_block = |name: &str| result.get_block(name);
     let get_fn = |name: &str| result.get_fn(name);
     for member in &result.members {
