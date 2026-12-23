@@ -19,7 +19,7 @@ use super::{
     Smt, isle_to_smt,
 };
 
-/// Bind immediates to the register form. The four direct adapters lack a
+/// Bind immediates to the register form. The direct adapters lack a
 /// functional ISLE result and follow Cranelift's instruction definitions.
 fn scalar(s: &mut Smt, data: &InstructionData, width: usize, mut args: Vec<Bv>) -> Option<Bv> {
     let op = data.opcode();
@@ -36,6 +36,13 @@ fn scalar(s: &mut Smt, data: &InstructionData, width: usize, mut args: Vec<Bv>) 
         }
         (Opcode::Bitrev, [x]) => Some(s.reverse(x)),
         (Opcode::Ireduce, [x]) => Some(s.slice(x, 0, width)),
+        (Opcode::Umulhi | Opcode::Smulhi, [x, y]) => {
+            let signed = op == Opcode::Smulhi;
+            let lhs = s.extend(x, width, signed);
+            let rhs = s.extend(y, width, signed);
+            let product = s.mul(&lhs, &rhs);
+            Some(s.slice(&product, width, width))
+        }
         _ => {
             let name = op.to_string();
             let mut term = name.as_str();
@@ -114,7 +121,11 @@ fn execute_body(
             return Err(unsupported());
         };
         let ty = d.value_type(*res);
-        if !matches!(ty, types::I8 | types::I16 | types::I32 | types::I64) {
+        // Inline copies move 16 raw bytes at a time. Model a vector load
+        // as a single bitvector and leave vector computation unsupported.
+        if !(matches!(ty, types::I8 | types::I16 | types::I32 | types::I64)
+            || (op == Opcode::Load && ty == types::I8X16))
+        {
             return Err(unsupported());
         }
         let width = ty.bits() as usize;

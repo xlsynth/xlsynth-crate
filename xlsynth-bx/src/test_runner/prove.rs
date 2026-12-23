@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Prepare word-level, fixed-schedule properties for a function prover.
+//! Prepare pure and fixed-schedule BX properties for a function prover.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,9 +10,10 @@ use xlsynth_pir::call_graph::package_with_reachable_callees;
 use xlsynth_pir::ir::Package;
 
 use super::{TestProgram, compile_tests, proof, proof_bounds, quickcheck, trial_hierarchy};
-use crate::{BxWarning, ImportOptions, ResetBehavior};
+use crate::ast::TestKind;
+use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
 
-/// The clocked properties declared in a BX file, in source order.
+/// The QuickCheck properties declared in a BX file, in source order.
 pub struct BxProofSuite {
     pub warnings: Vec<BxWarning>,
     pub properties: Vec<BxProofCase>,
@@ -35,22 +36,88 @@ pub struct BxQuickCheckProof {
     domains: Vec<quickcheck::Stimulus>,
     register_names: Vec<String>,
     choices: Vec<proof_bounds::Choice>,
-    /// All properties share the original hardware for concrete replay.
-    replay_hardware: Arc<Package>,
+    /// Uninstrumented function or block harnesses shared across properties.
+    replay_package: Arc<Package>,
     path: PathBuf,
     active_low: bool,
 }
 
 impl BxQuickCheckProof {
+    /// Use the original pure function directly. Only block properties need
+    /// hierarchy flattening and a transition function for each clock edge.
+    fn prepare(
+        program: TestProgram,
+        replay_package: Arc<Package>,
+        checked: &CheckedModule,
+        path: &Path,
+        active_low: bool,
+    ) -> Result<Self, String> {
+        let params = &program
+            .quickcheck
+            .as_ref()
+            .ok_or("expected a QuickCheck")?
+            .params;
+        let transition;
+        let (mut callees, layout) = match program.kind {
+            TestKind::Function => {
+                let function = program.function(&replay_package)?;
+                let layout = proof::HarnessLayout {
+                    inputs: function
+                        .param_nodes()
+                        .map(|p| (p.param_name(), &p.ty))
+                        .collect(),
+                    clocked: None,
+                };
+                (
+                    package_with_reachable_callees(&replay_package, function)?,
+                    layout,
+                )
+            }
+            TestKind::Block => {
+                proof::check_block_expansion(&replay_package, &program.harness)?;
+                let flat = trial_hierarchy::flatten_for_trials(&replay_package, &program.harness)?;
+                transition = lower_block_transition(&flat, &program.harness)?;
+                let layout = proof::HarnessLayout {
+                    inputs: transition
+                        .inputs
+                        .iter()
+                        .map(|p| (p.name.as_str(), &p.ty))
+                        .collect(),
+                    clocked: Some(&transition),
+                };
+                (
+                    package_with_reachable_callees(&flat, &transition.function)?,
+                    layout,
+                )
+            }
+        };
+        let checks = proof_bounds::TransitionChecks::prepare(&mut callees)?;
+        let domains =
+            quickcheck::Stimulus::for_params(params, layout.inputs.iter().copied(), checked)?;
+        let predicate = proof::lower_property(&program, &layout, &domains, &callees, &checks)?;
+        let register_names = layout.registers().iter().map(|r| r.name.clone()).collect();
+        Ok(Self {
+            package: package_with_reachable_callees(&callees, &predicate)?,
+            program,
+            domains,
+            register_names,
+            choices: checks.choices,
+            replay_package,
+            path: path.to_owned(),
+            active_low,
+        })
+    }
+
     /// Given a solver counterexample, replay an ordinary failure for source
     /// diagnostics or report a bounds-only model directly using the query tag.
     pub fn replay(&self, inputs: &[IrValue]) -> Result<String, String> {
         let predicate = self.package.get_top_fn().ok_or("missing proof predicate")?;
-        let params = self
+        let params = &self
             .program
-            .quickcheck_params
-            .as_deref()
-            .ok_or("expected a block QuickCheck")?;
+            .quickcheck
+            .as_ref()
+            .ok_or("expected a QuickCheck")?
+            .params;
         let names = &self.register_names;
         if inputs.len() != predicate.params.len() || inputs.len() < params.len() + names.len() {
             return Err(format!(
@@ -96,12 +163,12 @@ impl BxQuickCheckProof {
                 proof::describe_choices(&self.choices, values),
             ));
         }
-        trial.replay_counterexample(&self.replay_hardware, &self.path)
+        trial.replay_counterexample(&self.replay_package, &self.path)
     }
 }
 
-/// Lower each block QuickCheck to a word-level predicate over stimulus and
-/// initial state.
+/// Lower each QuickCheck to a word-level predicate over its arguments and,
+/// for blocks, the initial register state.
 pub fn prepare_quickcheck_proofs(
     source: &str,
     path: &Path,
@@ -111,63 +178,38 @@ pub fn prepare_quickcheck_proofs(
     warnings_as_errors: bool,
 ) -> Result<BxProofSuite, String> {
     let compiled = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
-    let hardware = Arc::new(compiled.clocked_package.unwrap_or(compiled.package).package);
+    let package = Arc::new(compiled.package.package);
+    let clocked = compiled.clocked_package.map(|m| Arc::new(m.package));
     let mut properties = Vec::new();
     for program in compiled.suite.programs {
-        let Some(params) = &program.quickcheck_params else {
+        if program.quickcheck.is_none() {
             continue;
-        };
-        let prepare = || -> Result<_, String> {
-            proof::check_block_expansion(&hardware, &program.harness)?;
-            let flat = trial_hierarchy::flatten_for_trials(&hardware, &program.harness)?;
-            let transition = lower_block_transition(&flat, &program.harness)?;
-            let mut callees = package_with_reachable_callees(&flat, &transition.function)?;
-            let checks = proof_bounds::TransitionChecks::prepare(&mut callees)?;
-            let domains = quickcheck::Stimulus::for_params(
-                params,
-                transition.inputs.iter().map(|p| (p.name.as_str(), &p.ty)),
-                &compiled.checked,
-            )?;
-            let predicate =
-                proof::lower_property(&program, &transition, &domains, &callees, &checks)?;
-            Ok((
-                package_with_reachable_callees(&callees, &predicate)?,
-                domains,
-                transition.registers.into_iter().map(|r| r.name).collect(),
-                checks.choices,
-            ))
+        }
+        let replay_package = match program.kind {
+            TestKind::Function => &package,
+            TestKind::Block => clocked.as_ref().unwrap_or(&package),
         };
         let name = program.name.clone();
-        let proof = prepare()
-            .map_err(|message| {
-                if message.starts_with(|c: char| c.is_ascii_digit()) {
-                    format!(
-                        "{}:{message} (QuickCheck '{}')",
-                        path.display(),
-                        program.name
-                    )
-                } else {
-                    format!(
-                        "{}:{}:{}: QuickCheck '{}': {message}",
-                        path.display(),
-                        program.position.line,
-                        program.position.column,
-                        program.name
-                    )
-                }
-            })
-            .map(
-                |(package, domains, register_names, choices)| BxQuickCheckProof {
-                    package,
-                    program,
-                    domains,
-                    register_names,
-                    choices,
-                    replay_hardware: Arc::clone(&hardware),
-                    path: path.to_owned(),
-                    active_low: reset.active_low,
-                },
-            );
+        let position = program.position;
+        let proof = BxQuickCheckProof::prepare(
+            program,
+            Arc::clone(replay_package),
+            &compiled.checked,
+            path,
+            reset.active_low,
+        )
+        .map_err(|message| {
+            if message.starts_with(|c: char| c.is_ascii_digit()) {
+                format!("{}:{message} (QuickCheck '{name}')", path.display())
+            } else {
+                format!(
+                    "{}:{}:{}: QuickCheck '{name}': {message}",
+                    path.display(),
+                    position.line,
+                    position.column,
+                )
+            }
+        });
         properties.push(BxProofCase { name, proof });
     }
     Ok(BxProofSuite {
@@ -179,7 +221,8 @@ pub fn prepare_quickcheck_proofs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::empty_package;
+    use crate::{QuickCheckOptions, empty_package, run_tests_with_quickcheck};
+    use std::num::NonZeroUsize;
     use xlsynth_pir::IrBits;
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
     use xlsynth_pir::ir_parser::parse_xls_ir_package;
@@ -219,6 +262,85 @@ fn lookup(i: bits[8] id=1) -> bits[8] {
             return Err("symbolic predicate failed to evaluate".into());
         };
         Ok(result.value.bits_equals_u64_value(1))
+    }
+
+    #[test]
+    fn pure_quickcheck_reuses_expressions_but_not_inputs_across_trials() -> Result<(), String> {
+        let source = r#"#[quickcheck] fn cleared(enable: bool, xs: bool[2]) -> bool {
+    if enable {
+        for x in xs {
+            assert_eq(x, false);
+        }
+    }
+    true
+}"#;
+        let report = run_tests_with_quickcheck(
+            source,
+            Path::new("pure.bx"),
+            empty_package("pure"),
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+            QuickCheckOptions {
+                seed: 38,
+                trials: NonZeroUsize::new(10).unwrap(),
+                cross_check_vastly: true,
+            },
+        )?;
+        let test = &report.tests[0];
+        let qc = test.quickcheck.as_ref().unwrap();
+        assert_eq!(qc.trials, 2);
+        assert!(qc.four_valued.is_none());
+        assert_eq!(
+            test.failure.as_deref(),
+            Some(
+                r#"pure.bx:4:13: test 'cleared': assert_eq failed: actual bits[1]:1, expected bits[1]:0
+  seed 38, trial 2
+  inputs: [enable=bits[1]:1, xs=[bits[1]:1, bits[1]:1]]"#
+            )
+        );
+
+        let [proof] = linked_proofs("pure.bx", source, "package pure")?;
+        let harness = &proof.program.harness;
+        assert!(proof.replay_package.get_fn(harness).is_some());
+        assert!(proof.replay_package.get_block(harness).is_none());
+        // The loop binder is internal, not an extra solver input.
+        assert_eq!(proof.package.get_top_fn().unwrap().params.len(), 2);
+        let xs = IrValue::make_array(&[IrValue::bool(false), IrValue::bool(true)]).unwrap();
+        assert!(holds(&proof, &[IrValue::bool(false), xs.clone()])?);
+        let model = [IrValue::bool(true), xs];
+        assert!(!holds(&proof, &model)?);
+        assert_eq!(
+            proof.replay(&model)?,
+            r#"pure.bx:4:13: test 'cleared': assert_eq failed: actual bits[1]:1, expected bits[1]:0
+  inputs: [enable=bits[1]:1, xs=[bits[1]:0, bits[1]:1]]"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pure_quickcheck_checks_only_reached_bounds_observations() -> Result<(), String> {
+        let source = r#"extern fn lookup(i: u8) -> u8;
+#[quickcheck] fn guarded(check: bool) -> bool {
+    if check { assert_eq(lookup(2), 7); }
+    true
+}"#;
+        let [proof] = linked_proofs("bounds.bx", source, LOOKUP)?;
+        let mut model = [
+            IrValue::bool(false),
+            IrValue::make_ubits(8, 0).unwrap(),
+            IrValue::bool(true),
+        ];
+        assert!(holds(&proof, &model)?);
+        model[0] = IrValue::bool(true);
+        assert!(!holds(&proof, &model)?);
+        assert_eq!(
+            proof.replay(&model)?,
+            r#"bounds.bx: test 'guarded': observable assumed_in_bounds violation
+  inputs: [check=bits[1]:1]
+  arbitrary values: [frame 0 node 3=bits[8]:0]"#
+        );
+        Ok(())
     }
 
     #[test]
@@ -308,7 +430,7 @@ block store(clk, input: Op) -> Op {
         );
 
         // Removing the original circuit makes accidental replay impossible.
-        proof.replay_hardware = Arc::new(empty_package("missing"));
+        proof.replay_package = Arc::new(empty_package("missing"));
         model[0] = IrValue::bool(true);
         model[3] = IrValue::bool(true);
         assert_eq!(

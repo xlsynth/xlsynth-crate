@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Seeded concrete execution of clocked BX properties.
+//! Randomized and exhaustive concrete execution of BX properties.
+
+mod exhaustive;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -19,7 +21,7 @@ use super::{
     BxTestOptions, BxTestResult, ClockedHarness, Execution, ExecutionError, Failure,
     FourValuedReport, Harness, QuickCheckReport, TestProgram, input_name,
 };
-use crate::ast::{Param, Type};
+use crate::ast::{Param, QuickCheckCases, QuickCheckSignature, TestKind, Type};
 use crate::typed::CheckedModule;
 
 /// Legal QuickCheck stimulus values, including enum members inside aggregates.
@@ -35,7 +37,7 @@ pub(super) enum Stimulus {
 }
 
 impl Stimulus {
-    /// Resolve BX stimulus domains against the flattened harness input layout.
+    /// Resolve BX stimulus domains against the harness input layout.
     pub(super) fn for_params<'a>(
         params: &[Param],
         inputs: impl Iterator<Item = (&'a str, &'a IrType)>,
@@ -194,14 +196,23 @@ impl<'a> Trial<'a> {
     /// and the exact stimulus trace through the failing action.
     pub(super) fn replay_counterexample(
         &self,
-        hardware: &Package,
+        package: &Package,
         path: &Path,
     ) -> Result<String, String> {
-        let flat = flatten_for_trials(hardware, &self.program.harness)?;
-        let mut pir = PirCircuit::new(&flat, &self.program.harness)?;
         let mut trace = TrialTrace::default();
-        pir.reset_trial(&self.registers)?;
-        match self.execute(&mut pir, Some(&mut trace)) {
+        let replay = match self.program.kind {
+            TestKind::Function => {
+                Execution::for_function(package, self.program.function(package)?)?
+                    .execute_trial(self.program, &self.args)
+            }
+            TestKind::Block => {
+                let flat = flatten_for_trials(package, &self.program.harness)?;
+                let mut pir = PirCircuit::new(&flat, &self.program.harness)?;
+                pir.reset_trial(&self.registers)?;
+                self.execute(&mut pir, Some(&mut trace))
+            }
+        };
+        match replay {
             Err(failure) if matches!(failure.error, ExecutionError::Assertion(_)) => Ok(format!(
                 "{}\n{}",
                 failure.diagnostic(path, self.program),
@@ -220,18 +231,13 @@ impl<'a> Trial<'a> {
         circuit: &mut dyn ClockedHarness,
         trace: Option<&mut TrialTrace>,
     ) -> Result<(), Failure> {
-        for (i, value) in self.args.iter().enumerate() {
-            circuit
-                .drive(&input_name(i), value)
-                .map_err(|e| self.program.at_declaration(e))?;
-        }
         Execution {
             harness: Harness::Block(circuit),
             tick: 0,
             active_low: self.active_low,
             trace: trace.map(|t| (&self.program.stimulus_names, t)),
         }
-        .execute(&self.program.steps)
+        .execute_trial(self.program, &self.args)
     }
 
     fn execute_concrete(
@@ -283,22 +289,22 @@ impl<'a> Trial<'a> {
     /// Format the driven values and edges shared by random and solver
     /// witnesses.
     fn describe_stimulus(&self, from_x: bool, trace: &TrialTrace) -> String {
+        let inputs = self.describe_inputs(from_x);
+        if self.program.kind == TestKind::Function {
+            return inputs;
+        }
         format!(
-            "{}\n  stimulus trace: [{}]",
-            self.describe_inputs(from_x),
+            "{inputs}\n  stimulus trace: [{}]",
             trace.describe(&self.program.stimulus_names)
         )
     }
 
     /// Describe a trial's starting point without executing the circuit.
     pub(super) fn describe_inputs(&self, from_x: bool) -> String {
-        let inputs = self
-            .params
-            .iter()
-            .zip(&self.args)
-            .map(|(p, v)| format!("{}={v}", p.name))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let inputs = describe_arguments(self.params, &self.args);
+        if self.program.kind == TestKind::Function {
+            return inputs;
+        }
         let initial = if from_x {
             "initial registers: X".to_owned()
         } else {
@@ -310,7 +316,7 @@ impl<'a> Trial<'a> {
                 .join(", ");
             format!("concrete initial registers: [{registers}]")
         };
-        format!("  inputs: [{inputs}]\n  {initial}")
+        format!("{inputs}\n  {initial}")
     }
 
     /// Accumulate the all-X outcomes independently of the concrete property.
@@ -333,10 +339,26 @@ impl<'a> Trial<'a> {
     }
 }
 
-/// Generate trials and execute each property against its prepared transition.
+/// Draw parameters in declaration order, before any hardware register values.
+fn draw_arguments(stimuli: &[Stimulus], rng: &mut Pcg64Mcg) -> Result<Vec<IrValue>, String> {
+    stimuli.iter().map(|s| s.draw(rng)).collect()
+}
+
+/// Format only source parameters, never the harness's loop or snapshot inputs.
+fn describe_arguments(params: &[Param], args: &[IrValue]) -> String {
+    let inputs = params
+        .iter()
+        .zip(args)
+        .map(|(p, v)| format!("{}={v}", p.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("  inputs: [{inputs}]")
+}
+
+/// Generate and execute trials against one prepared function or circuit.
 pub(super) fn run(
     program: &TestProgram,
-    params: &[Param],
+    signature: &QuickCheckSignature,
     package: &Package,
     checked: &CheckedModule,
     path: &Path,
@@ -344,14 +366,52 @@ pub(super) fn run(
     test_options: BxTestOptions,
 ) -> BxTestResult {
     let options = test_options.quickcheck;
+    let params = &signature.params;
+    let trials = match signature.cases {
+        QuickCheckCases::Counted(count) => count,
+        QuickCheckCases::Default | QuickCheckCases::Exhaustive => options.trials,
+    };
     let mut report = QuickCheckReport {
         seed: options.seed,
+        exhaustive: signature.cases == QuickCheckCases::Exhaustive,
         trials: 0,
-        four_valued: test_options
-            .should_run_four_valued_execution()
-            .then(FourValuedReport::default),
+        four_valued: (program.kind == TestKind::Block
+            && test_options.should_run_four_valued_execution())
+        .then(FourValuedReport::default),
     };
     let result = (|| -> Result<Option<String>, String> {
+        let mut rng = Pcg64Mcg::seed_from_u64(options.seed);
+        if program.kind == TestKind::Function {
+            let function = program.function(package)?;
+            let mut execution = Execution::for_function(package, function)?;
+            let stimuli = Stimulus::for_params(
+                params,
+                function.param_nodes().map(|p| (p.param_name(), &p.ty)),
+                checked,
+            )?;
+            let arguments: Box<dyn Iterator<Item = _>> = if report.exhaustive {
+                Box::new(exhaustive::arguments(stimuli)?)
+            } else {
+                Box::new((0..trials.get()).map(move |_| draw_arguments(&stimuli, &mut rng)))
+            };
+            for args in arguments {
+                let args = args?;
+                report.trials += 1;
+                if let Err(failure) = execution.execute_trial(program, &args) {
+                    let case = if report.exhaustive {
+                        format!("exhaustive case {}", report.trials)
+                    } else {
+                        format!("seed {}, trial {}", report.seed, report.trials)
+                    };
+                    return Ok(Some(format!(
+                        "{}\n  {case}\n{}",
+                        failure.diagnostic(path, program),
+                        describe_arguments(params, &args),
+                    )));
+                }
+            }
+            return Ok(None);
+        }
         let package = flatten_for_trials(package, &program.harness)?;
         let block = package.get_top_block().ok_or("missing QuickCheck block")?;
         let compiled = test_options.compile(&package, &program.harness)?;
@@ -363,12 +423,8 @@ pub(super) fn run(
                 .map(|p| (block.port_name(p), block.port_type(p))),
             checked,
         )?;
-        let mut rng = Pcg64Mcg::seed_from_u64(options.seed);
-        for number in 1..=options.trials.get() {
-            let args = stimuli
-                .iter()
-                .map(|s| s.draw(&mut rng))
-                .collect::<Result<Vec<_>, _>>()?;
+        for number in 1..=trials.get() {
+            let args = draw_arguments(&stimuli, &mut rng)?;
             let registers = block
                 .registers
                 .iter()

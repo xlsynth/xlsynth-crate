@@ -26,7 +26,8 @@ pub struct ImportStats {
 ///
 /// The native frontend retains checked imports and generated probes until
 /// the session is dropped or its context is discarded. Checked modules can be
-/// lowered independently, even after the session is dropped.
+/// lowered independently, even after the session is dropped. Concrete struct
+/// calls use a separate context for at most eight compatible batches.
 pub struct CompilationSession<'a> {
     options: ImportOptions<'a>,
     sources: SourceCache,
@@ -64,8 +65,15 @@ impl<'a> CompilationSession<'a> {
         self.native.stats.set(ImportStats::default());
         let (module, imports) =
             bx_import::read_in_session(source, &self.options, &mut self.sources, &mut self.native)?;
-        check::check_sources_with_tests(&module, imports, &self.options, None, on_import, None)
-            .map_err(bx_import::diagnostic)
+        check::check_sources_with_roots(
+            &module,
+            imports,
+            &self.options,
+            check::CheckRoots::Module,
+            on_import,
+            None,
+        )
+        .map_err(bx_import::diagnostic)
     }
 
     /// Like [`crate::compile_with_options`], including package verification
@@ -84,6 +92,7 @@ impl<'a> CompilationSession<'a> {
 mod tests {
     use super::*;
     use crate::import_structs::probe_function;
+    use std::collections::BTreeSet;
     use std::error::Error;
     use std::fs;
     use xlsynth::dslx::Function;
@@ -111,6 +120,61 @@ mod tests {
         let shared = graph.get_callee(&root, 0).ok_or("missing dependency")?;
         assert_eq!(shared.get_identifier(), "double");
         Ok(shared)
+    }
+
+    #[test]
+    fn concrete_batches_do_not_inherit_ordinary_invocations() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("words.x"),
+            r#"
+pub struct Word<N: u32> { data: uN[N] }
+fn inner<N: u32>(x: uN[N]) -> u32 { N + (x as u32) }
+pub fn ordinary<N: u32>(x: uN[N]) -> u32 { inner(x) }
+pub fn read<N: u32>(x: Word<N>) -> u32 { inner(x.data) }
+"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let mut session = CompilationSession::new(&options);
+        session.check_source("use words; pub block A(clk, x: u8) -> u32 { words::ordinary(x) }")?;
+        let mut batch = None;
+        session.check_with_imports(
+            "use words; pub block B(clk, x: words::Word<16>) -> u32 { words::read(x) }",
+            |checked| batch = Some(checked),
+        )?;
+        let batch = batch.ok_or("missing concrete batch")?;
+        let graph = batch
+            .get_type_info()
+            .build_function_call_graph(&batch.get_module())?;
+        let read = graph
+            .get_callee(&probe_function(&batch)?, 0)
+            .ok_or("missing read")?;
+        let inner = graph.get_callee(&read, 0).ok_or("missing inner")?;
+        let info = batch
+            .get_type_info_for_module(&inner.get_body().get_owner_module())
+            .ok_or("missing words type info")?;
+        let sites = info
+            .get_all_invocation_callee_data(&inner)
+            .ok_or("missing sites")?;
+        let mut widths = BTreeSet::new();
+        for i in 0..sites.len() {
+            let bindings = sites
+                .get(i)
+                .and_then(|site| site.callee_bindings())
+                .ok_or("missing bindings")?;
+            widths.insert(
+                bindings
+                    .get_binding(0)
+                    .ok_or("missing width")?
+                    .1
+                    .to_string(),
+            );
+        }
+        assert_eq!(widths, BTreeSet::from(["u32:16".to_owned()]));
+        Ok(())
     }
 
     #[test]

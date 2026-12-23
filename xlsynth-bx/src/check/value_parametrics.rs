@@ -1034,6 +1034,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let callees = std::mem::take(&mut self.local_callees);
         let outer_erased = self.in_erased_operand;
         self.in_erased_operand |= retain_operand;
+        let unit_test = std::mem::take(&mut self.unit_test);
         self.enable_constant_functions();
         let result = self.with_parametric_context(|checker| {
             let value = checker.dslx_argument(expr, ty)?;
@@ -1048,6 +1049,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.discard_temporary_statements(first);
         }
         self.in_erased_operand = outer_erased;
+        self.unit_test = unit_test;
         self.local_callees = callees;
         if !had_functions {
             self.constant_functions = None;
@@ -1462,6 +1464,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 callback_params: callbacks,
                 callback_indices: self.decls.value_template_callbacks[f.name.as_str()].clone(),
                 local: true,
+                public: f.public,
             },
         })
     }

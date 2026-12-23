@@ -17,8 +17,8 @@ fn clockless_block_checks_each_enabled_assertion_and_preserves_its_output()
 -> Result<(), Box<dyn Error>> {
     let source = r#"pub block inspect(valid: bool, value: u8) -> u8 {
     if valid {
-        assert!(value != u8:0, "nonzero_payload");
-        if value != u8:1 { assert!(value < u8:8); }
+        assert!(value != u8:0, "nonzero_payload",);
+        if value != u8:1 { assert!(value < u8:8,); }
     }
     value
 }"#;

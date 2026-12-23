@@ -517,6 +517,18 @@ impl<'m> BindingInference<'_, 'm> {
         if !self.resolver.has_public_type(&subject, &member) {
             return None;
         }
+        // A constructor can still get its arguments from context, but a bare
+        // type witness has no such evidence. Leave diagnostics to checking.
+        if self
+            .resolver
+            .struct_template_arity(&subject, &member)
+            .is_some()
+            && !self
+                .resolver
+                .has_struct_argument_defaults(&subject, &member, 0)
+        {
+            return None;
+        }
         self.reflected_import(ImportedTypeLookup {
             subject,
             member,
@@ -833,7 +845,7 @@ impl<'m> BindingInference<'_, 'm> {
                     }
                 }
             }
-            for (Param { name, ty }, &arg) in params.iter().zip(args) {
+            for (Param { name, ty, .. }, &arg) in params.iter().zip(args) {
                 bindings.unavailable.insert(name);
                 let formal = self.formal(ty, &bindings);
                 self.same(arg, formal);
@@ -1492,8 +1504,16 @@ impl<'m> BindingInference<'_, 'm> {
                 }
                 StructArgumentRef::Type(_) => return None,
             };
-            let value = self.dimension(Some(expr), formal, outer).operand?;
-            values.push((*value).clone());
+            let operand = self.dimension(Some(expr), formal, outer).operand?;
+            // Use the formal's type for the native witness: a forwarded u1
+            // is compatible with bool but has a different DSLX spelling.
+            if !crate::check::compatible(&ty, &operand.ty) {
+                return None;
+            }
+            values.push(BoundParametricValue {
+                ty,
+                value: operand.value.clone(),
+            });
         }
         if let Some(ty) = self
             .resolver

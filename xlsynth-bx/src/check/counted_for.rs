@@ -168,10 +168,12 @@ impl BodyChecker<'_, '_> {
         let id = self.next_counted_loop;
         self.next_counted_loop += 1;
         let element = Param {
+            location: Default::default(),
             name: format!("$for_element_{id}"),
             ty: iteration.ty,
         };
         let accumulator = Param {
+            location: Default::default(),
             name: format!("$for_carry_{id}"),
             ty: seed.ty.clone(),
         };

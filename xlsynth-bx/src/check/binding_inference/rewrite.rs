@@ -309,7 +309,8 @@ macro_rules! annotation_walk {
                             let origin = std::ptr::from_ref(expr);
                             match expr {
                                 Expr::Literal { ty: ty @ None, .. } => return Some((AnnotationSite::Literal, origin, ty)),
-                                Expr::Tuple(items) | Expr::Array(items) | Expr::Call { args: items, .. } => pending.extend(items.$iter().map(Self::Value)),
+                                Expr::Tuple(items) | Expr::Array(items) | Expr::Call { args: items, .. }
+                                | Expr::MethodCall { args: items, .. } => pending.extend(items.$iter().map(Self::Value)),
                                 Expr::ArrayLiteral { members, annotation, .. } => {
                                     pending.extend(members.$iter().map(Self::Value));
                                     pending.extend(annotation.$iter().map(Self::Annotation));
@@ -377,6 +378,10 @@ macro_rules! annotation_walk {
                                                 pending.extend(definition.ty.$iter().map(Self::Annotation));
                                             }
                                             ScopeStatement::ConstAssert(assertion) => pending.push(Self::Value(&$($mut)? assertion.predicate)),
+                                            ScopeStatement::TestAssert { actual, expected, .. } => {
+                                                pending.extend(expected.$iter().map(Self::Value));
+                                                pending.push(Self::Value(actual));
+                                            }
                                             ScopeStatement::TypeAlias(alias) => pending.push(Self::Annotation(&$($mut)? alias.ty)),
                                         }
                                     }

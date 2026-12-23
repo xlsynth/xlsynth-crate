@@ -126,7 +126,7 @@ pub(crate) struct ImportResolver {
     ids: HashMap<CallInputs, usize>,
     binding_types: BTreeMap<(String, String, FunctionAnnotation), FunctionAnnotationCache>,
     context_types: HashMap<value_parametrics::ContextInputs, Vec<Type>>,
-    data_signatures: HashMap<value_parametrics::SignatureInputs, Option<FixedNativeSignature>>,
+    data_signatures: HashMap<value_parametrics::SignatureInputs, FixedNativeSignature>,
     data_signature_probes: usize,
     calls: Vec<ImportedCall>,
     constant_calls: HashMap<ConstantCall, IrValue>,
@@ -305,19 +305,26 @@ impl ImportResolver {
             .fold(witness.expr.len() + witness.imports.len(), |total, arg| {
                 total.saturating_add(crate::typed::constant_work(arg))
             });
-        self.reserve_constant_work(input_work)?;
-        let call = &self.calls[id];
         let result_ty = call.result.clone();
         let callee = format!("{}::{}", call.module, call.function);
+        let diagnostic = |structs: &ImportedStructs, error| {
+            format!(
+                "constexpr call to '{callee}': {}",
+                structs.remap_diagnostic(error)
+            )
+        };
+        // Inference inherits call IDs but not result layouts. A missing
+        // layout is retryable and hasn't touched the native context.
+        self.imports.as_ref().map_err(Clone::clone)?;
+        let layout = self
+            .structs
+            .constant_layout(&result_ty)
+            .map_err(|e| diagnostic(&self.structs, e))?;
+        self.reserve_constant_work(input_work)?;
         let value = self.with_imports(|structs, data| {
             structs
-                .evaluate_constant_call(&result_ty, &witness, data)
-                .map_err(|error| {
-                    format!(
-                        "constexpr call to '{callee}': {}",
-                        structs.remap_diagnostic(error)
-                    )
-                })
+                .evaluate_constant_call(&result_ty, &layout, &witness, data)
+                .map_err(|e| diagnostic(structs, e))
         })?;
         self.reserve_constant_work(crate::typed::constant_work(&value))?;
         self.constant_calls.insert(key, value.clone());
@@ -802,7 +809,8 @@ impl ImportResolver {
                 .fold(0usize, |sum, ty| sum.saturating_add(source_type_nodes(ty)));
             // The call table and cache key each retain the input types and
             // bindings.
-            self.reserve_explicit_probe(self.explicit_count, &key.parametrics, work, 2)?;
+            self.explicit_work =
+                self.explicit_probe_work(self.explicit_count, &key.parametrics, work, 2)?;
             self.explicit_count += 1;
         }
         let id = self.calls.len();
@@ -885,16 +893,15 @@ fn probe_{id}({}) {{ capture({}) }}
         })
     }
 
-    /// Reserve memory for a new explicit invocation or literal-context probe
-    /// before generating native source or asking libxls to specialize the
-    /// callee.
-    fn reserve_explicit_probe(
-        &mut self,
+    /// Check the expansion limit before rendering native source. Commit the
+    /// returned total only for probes we actually run or retain.
+    fn explicit_probe_work(
+        &self,
         count: usize,
         parametrics: &[BoundParametricArgument],
         data_work: usize,
         copies: usize,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         if count >= MAX_SPECIALIZATIONS {
             return Err(format!(
                 "native DSLX function specialization limit of {MAX_SPECIALIZATIONS} exceeded"
@@ -910,8 +917,7 @@ fn probe_{id}({}) {{ capture({}) }}
                 "native DSLX parametric bindings exceed the function specialization expansion limit of {MAX_TYPE_SIZE}"
             ));
         }
-        self.explicit_work = total;
-        Ok(())
+        Ok(total)
     }
 
     /// Compile each imported module's requested specializations together.
@@ -949,21 +955,22 @@ fn probe_{id}({}) {{ capture({}) }}
                     .any(|ty| self.structs.contains_parametric_instance(ty));
                 groups.entry((&call.module, concrete)).or_default().push(id);
             }
+            let reuse = session.is_some()
+                && groups.keys().any(|(_, concrete)| *concrete)
+                && self.structs.can_reuse_concrete();
             for (index, ((subject, concrete), ids)) in groups.into_iter().enumerate() {
-                // Keep invocation metadata for the supported concrete instances
-                // independent of earlier type probes and ordinary imports.
-                let mut isolated = concrete.then(|| self.structs.fresh_import_data());
                 let (batch, checked) = compile_batch(
                     BatchRoots {
                         subject,
                         call_ids: ids,
                         has_instances: concrete,
+                        reuse,
                     },
                     index,
                     &self.calls,
-                    isolated.as_mut().unwrap_or(&mut data),
+                    &mut data,
                     &self.stdlib_path,
-                    &self.structs,
+                    &mut self.structs,
                 )
                 .map_err(|e| {
                     format!(
@@ -1208,6 +1215,7 @@ struct BatchRoots<'a> {
     subject: &'a str,
     call_ids: Vec<usize>,
     has_instances: bool,
+    reuse: bool,
 }
 
 /// Recover each specialization's exact IR symbol from its generated probe.
@@ -1220,12 +1228,13 @@ fn compile_batch(
     calls: &[ImportedCall],
     imports: &mut ImportData,
     stdlib_path: &Path,
-    structs: &ImportedStructs,
+    structs: &mut ImportedStructs,
 ) -> Result<(ImportBatch, TypecheckedModule), String> {
     let BatchRoots {
         subject,
         call_ids,
         has_instances,
+        reuse,
     } = roots;
     let mut probe_imports = ProbeImports::default();
     let mut probes = String::new();
@@ -1243,7 +1252,6 @@ fn compile_batch(
     }
     let source = probe_imports.declarations() + &probes;
     let module = format!("0bx_batch_{index}");
-    let checked = structs.check_probe(&source, &module, imports)?;
     let explicit_values = call_ids.iter().any(|&id| !calls[id].parametrics.is_empty());
     let type_parameters = structs.import_features(subject).type_parameters;
     // The probe imports the selected subject and the public spellings of
@@ -1253,20 +1261,53 @@ fn compile_batch(
             .aliases
             .keys()
             .any(|owner| structs.import_features(owner).numeric_enums);
-    if has_instances || type_parameters || explicit_values {
-        conversion_guard::check(
-            &checked,
-            &structs.effect_sources(),
-            if has_instances {
-                conversion_guard::GuardMode::ConcreteStructs
-            } else if enum_specializations {
-                conversion_guard::GuardMode::NumericEnums
-            } else {
-                conversion_guard::GuardMode::TypeBindings
-            },
-            explicit_values,
-        )?;
-    }
+    let checked = if has_instances {
+        // Never share concrete invocation metadata with inference or ordinary
+        // imports. Even an unused declaration in an earlier root can have
+        // specialized a nested call site in a shared dependency.
+        let mut context = structs.concrete_context(reuse);
+        let check = |data: &mut ImportData| {
+            let checked = structs.check_probe(&source, &module, data)?;
+            let scope = conversion_guard::check(
+                &checked,
+                &structs.effect_sources(),
+                conversion_guard::GuardMode::ConcreteStructs,
+                explicit_values,
+            )?;
+            Ok::<_, String>((checked, scope))
+        };
+        match check(&mut context.data) {
+            Ok((checked, conversion_guard::InvocationScope::WrapperOnly)) => {
+                if reuse {
+                    structs.recycle_concrete(context);
+                }
+                checked
+            }
+            result if context.is_reused() => {
+                // Neither convert nested sites nor report diagnostics from a
+                // potentially contaminated context. Retry once in isolation.
+                drop(result);
+                drop(context);
+                check(&mut structs.source_files().import_data())?.0
+            }
+            result => result?.0,
+        }
+    } else {
+        let checked = structs.check_probe(&source, &module, imports)?;
+        if type_parameters || explicit_values {
+            conversion_guard::check(
+                &checked,
+                &structs.effect_sources(),
+                if enum_specializations {
+                    conversion_guard::GuardMode::NumericEnums
+                } else {
+                    conversion_guard::GuardMode::TypeBindings
+                },
+                explicit_values,
+            )?;
+        }
+        checked
+    };
     let files = structs.source_files();
     let ir = with_native_dslx_stack(|| checked.to_ir_text())
         .map_err(|e| files.remap_diagnostic(e.to_string()))?;
@@ -1418,6 +1459,128 @@ pub fn identity(x: u8) -> u8 { x }"#,
         assert!(live.struct_defs().is_empty());
         assert_eq!(live.resolve("wire", "word", vec![word])?.0, 1);
         assert_eq!(live.finish()?.batches[0].call_ids, [0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn inference_retries_an_inherited_constexpr_call_after_registering_its_layout()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("wire.x"),
+            r#"pub struct Byte { x: u8 }
+pub struct Size { width: u32 }
+pub fn make() -> Size { Size { width: 8 } }"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let uses = crate::parse_module("use wire;")?.uses;
+        let mut live = ImportResolver::new(&uses, &options)?;
+        let (id, size) = live.resolve("wire", "make", vec![])?;
+        let mut probe = live.for_inference_probe();
+        probe.resolve_named("wire", "Byte")?;
+        assert_eq!(probe.structs.type_witnesses(), 1);
+        let work = probe.constant_work;
+        for _ in 0..3 {
+            assert_eq!(
+                probe.evaluate_constant_call(id, vec![]).unwrap_err(),
+                "constexpr call to 'wire::make': unknown struct 'wire::Size'"
+            );
+        }
+        assert_eq!(probe.constant_work, work);
+        assert_eq!(probe.resolve_named("wire", "Size")?, size);
+        assert_eq!(
+            probe.evaluate_constant_call(id, vec![])?,
+            IrValue::make_tuple(&[IrValue::u32(8)])
+        );
+        probe.recycle_inference();
+
+        let mut next = live.for_inference_probe();
+        next.resolve_named("wire", "Byte")?;
+        assert_eq!(next.structs.type_witnesses(), 0);
+
+        // A failed native call still takes precedence over a missing layout.
+        let error = next
+            .resolve("wire", "make", vec![Type::unsigned(8)])
+            .unwrap_err();
+        assert_eq!(next.evaluate_constant_call(id, vec![]).unwrap_err(), error);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_inference_retries_an_unrenderable_signature_without_losing_declarations()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("wire.x"),
+            r#"pub struct Byte { x: u8 }
+pub struct Packet<N: u32> { data: uN[N] }
+pub fn payload<N: u32, M: u32 = {N + u32:1}>(p: Packet<N>)
+    -> uN[if true { let w = M; w } else { M }] { p.data as uN[M] }"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let uses = crate::parse_module("use wire;")?.uses;
+        let mut session = NativeSession::default();
+        let live = ImportResolver::with_bindings(
+            &uses,
+            &options,
+            None,
+            DslxSourceLoader::new(
+                xlsynth::default_dslx_stdlib_path(),
+                &options.additional_search_paths,
+            ),
+            ImportBackend::Native,
+            Some(&mut session),
+        )
+        .map_err(|failure| failure.message)?
+        .ok_or("missing native imports")?;
+        let mut outer = live.for_inference_probe();
+        let width = u32_args(&[8]);
+        let packet = outer.resolve_applied("wire", "Packet", &width)?;
+        let mut nested = outer.for_inference_probe();
+        nested.resolve_named("wire", "Byte")?;
+        assert_eq!(nested.structs.type_witnesses(), 1);
+
+        // The outer probe knows this specialization, but the nested probe
+        // cannot spell it until it has reflected the same layout itself.
+        let data = vec![Some(packet.clone())];
+        // The local let requires native capture analysis, but only once.
+        let contexts = session.stats.get().native_contexts;
+        let work = nested.explicit_work;
+        for _ in 0..3 {
+            assert!(
+                nested
+                    .signature_from_known_data("wire", "payload", vec![], data.clone())
+                    .is_none()
+            );
+        }
+        assert_eq!(session.stats.get().native_contexts, contexts + 1);
+        assert_eq!(nested.data_signature_probes, 0);
+        assert_eq!(nested.explicit_work, work);
+
+        // Overriding M removes its dependency on N, so the result no longer
+        // needs a spelling for Packet or a value for the first formal.
+        let explicit = BoundParametricArgument::Value(width[0].clone());
+        let overridden = nested
+            .signature_from_known_data("wire", "payload", vec![None, Some(explicit)], data.clone())
+            .ok_or("missing independent signature")?;
+        assert_eq!(overridden.result, Some(Type::unsigned(8)));
+        assert_eq!(nested.resolve_applied("wire", "Packet", &width)?, packet);
+        let signature = nested
+            .signature_from_known_data("wire", "payload", vec![], data)
+            .ok_or("missing signature after registering Packet")?;
+        assert_eq!(signature.result, Some(Type::unsigned(9)));
+        nested.recycle_inference();
+
+        let mut next = outer.for_inference_probe();
+        next.resolve_named("wire", "Byte")?;
+        assert_eq!(next.structs.type_witnesses(), 0);
+        assert_eq!(outer.struct_defs().len(), 1);
         Ok(())
     }
 
@@ -1661,16 +1824,28 @@ pub struct Generic<N: u32, T: type = u8> { x: T }
             "f(); } fn injected() {",
         ] {
             let declaration = UsePath {
+                location: Default::default(),
                 components: vec![name.to_owned()],
+                alias: None,
             };
             assert!(ImportResolver::new(&[declaration], &ImportOptions::default()).is_err());
         }
+        let mut module = crate::parse_module("use std as lib;").unwrap();
+        module.uses[0].alias = Some("bad::alias".into());
+        assert_eq!(
+            crate::check_module(&module).unwrap_err(),
+            "invalid use alias 'bad::alias'"
+        );
         let empty = UsePath {
+            location: Default::default(),
             components: Vec::new(),
+            alias: None,
         };
         assert!(ImportResolver::new(&[empty], &ImportOptions::default()).is_err());
         let deep = UsePath {
+            location: Default::default(),
             components: vec!["x".into(); MAX_SYNTAX_DEPTH + 1],
+            alias: None,
         };
         let Err(error) = ImportResolver::new(&[deep], &ImportOptions::default()) else {
             panic!("expected an excessive use path to fail");

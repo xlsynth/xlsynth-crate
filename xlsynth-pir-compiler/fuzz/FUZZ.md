@@ -75,9 +75,10 @@ shift guard and narrowing a shift count before the bounds check.
   Output bytes start arbitrary. Scalar padding bits must end zero. C
   struct alignment gaps and tail padding have no XLS value and are not
   observed. The ABI model derives offsets and access bounds from the PIR
-  signature independently of the lowering. It permits whole scalar or
-  wide limb loads and bounded output accesses at static offsets. Reads
-  from read-only data symbols use the bytes captured from the compiler.
+  signature independently of the lowering. It permits in-bounds reads of
+  whole bytes from input carriers and read-only data, including split loads
+  of small tuple literals. Output accesses use bounded static offsets.
+  Reads from read-only data symbols use the bytes captured from the compiler.
   The model checks accesses against each symbol's size and rejects stores
   to these addresses. Scratch accesses must fit the allocation reported
   by the compiler. Every scratch byte read must have been written by the
@@ -102,8 +103,10 @@ shift guard and narrowing a shift count before the bounds check.
   It checks requirements statically and implements ISLE's `popcnt`, `clz`
   and `rev` primitives. The `ctz` specification composes `clz` with `rev`.
 - [CLIF to SMT](src/validate/clif_to_smt.rs) connects SSA operands and results,
-  binds immediates and dispatches memory operations. Four local scalar
-  adapters handle `iconst`, `ireduce`, `select` and `bitrev`.
+  binds immediates and dispatches memory operations. Local scalar adapters
+  handle `iconst`, `ireduce`, `select`, `bitrev`, `umulhi` and `smulhi`.
+  The executor treats a 16-byte SIMD copy as a load and store of the
+  same 128 bits.
 - [ABI](src/validate/abi.rs) maps parameters and return fields to native
   storage. The executor receives symbolic inputs and an arbitrary output
   buffer. It never receives the expected result.
@@ -287,11 +290,11 @@ Main additional failure modes surfaced:
 
 - Incorrect little-endian `u64` limb storage or high-limb masking.
 - Incorrect direct limb lowering for wide bitwise, comparison, slice, concat,
-  selection, or add-family operations.
+  selection, add-family operations, or products up to 128 bits.
 - Incorrect cross-limb shifts, sign fill, or overshift handling when the
   value or shift amount is wider than 64 bits.
 - Incorrect direct lowering of dynamic bit updates, encoding, or extensions.
-- Incorrect runtime-helper semantics for wide multiply, partial products,
+- Incorrect runtime-helper semantics for larger products, partial products,
   division, or remainder.
 - Incorrect recursive layout or copying of aggregates containing wide leaves.
 - Divergent assertion, trace, or cover callback behavior involving wide data.

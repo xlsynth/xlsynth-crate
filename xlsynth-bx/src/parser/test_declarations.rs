@@ -1,35 +1,106 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Parse source tests and their procedural control flow.
+//! Parse unit tests as functions and clocked tests and properties as
+//! procedures.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
-use super::{Braces, Parser, PatternSite, ValueContext, is_identifier};
-use crate::ast::{Expr, QuickCheckSignature, TestDecl, TestKind, TestStmt, TestStmtKind, Type};
+use super::{
+    Braces, ParsedExpr, Parser, PatternSite, ValueContext, ValueScopeKind, is_canonical_decimal,
+    is_identifier,
+};
+use crate::ast::{
+    Expr, QuickCheckCases, QuickCheckSignature, TestDecl, TestKind, TestStmt, TestStmtKind, Type,
+};
 
 impl Parser<'_> {
+    /// Accept one DSLX case selector or leave the trial count to the runner.
+    pub(super) fn quickcheck_cases(&mut self) -> Result<QuickCheckCases, String> {
+        if !self.eat("(") {
+            return Ok(QuickCheckCases::Default);
+        }
+        let cases = if self.eat("exhaustive") {
+            QuickCheckCases::Exhaustive
+        } else if self.eat("test_count") {
+            self.expect("=")?;
+            let text = self.peek(0);
+            let count = text
+                .parse::<NonZeroUsize>()
+                .ok()
+                .filter(|n| is_canonical_decimal(text) && i64::try_from(n.get()).is_ok())
+                .ok_or_else(|| self.error("expected a positive decimal QuickCheck test count"))?;
+            self.pos += 1;
+            QuickCheckCases::Counted(count)
+        } else {
+            return Err(self.error("expected 'test_count' or 'exhaustive' in QuickCheck attribute"));
+        };
+        self.expect(")")?;
+        Ok(cases)
+    }
+
     /// Parse a test using its declaration's normal expression dialect.
-    pub(super) fn test_declaration(&mut self, quickcheck: bool) -> Result<TestDecl, String> {
-        let kind = if !quickcheck && self.eat("fn") {
+    pub(super) fn test_declaration(
+        &mut self,
+        quickcheck: Option<QuickCheckCases>,
+        keyword: usize,
+    ) -> Result<TestDecl, String> {
+        let kind = if self.eat("fn") {
             self.value_context = ValueContext::DslxItem;
             TestKind::Function
+        } else if self.peek(0) == "block" && quickcheck == Some(QuickCheckCases::Exhaustive) {
+            return Err(self.error("exhaustive QuickCheck requires a function"));
         } else if self.eat("block") {
             // A clocked test checks its input types and actions in block scope.
             self.forward_callables = true;
             TestKind::Block
-        } else if quickcheck {
-            return Err(self.error("expected private block after #[quickcheck]"));
+        } else if quickcheck.is_some() {
+            return Err(self.error("expected private fn or block after #[quickcheck]"));
         } else {
             return Err(self.error("expected private fn or block after #[test]"));
         };
+        self.begin_item_at(self.pos - 1, self.pos, false, keyword);
         let position = self.position_at(self.tokens[self.pos].start);
+        if kind == TestKind::Function && quickcheck.is_none() {
+            // Test diagnostics always need statement positions.
+            let retain_sources = std::mem::replace(&mut self.retain_sources, true);
+            self.in_unit_test = true;
+            let function = self.function(false, None)?;
+            self.in_unit_test = false;
+            self.retain_sources = retain_sources;
+            self.value_context = ValueContext::Block;
+            if function.has_inferred_parametrics() || !function.callback_params.is_empty() {
+                return Err(
+                    self.error_at_position(position, "BX tests cannot have parametric bindings")
+                );
+            }
+            if !function.params.is_empty() {
+                return Err(self.error_at_position(position, "BX tests take no arguments"));
+            }
+            if function.result != Type::Tuple(Vec::new()) {
+                return Err(self.error_at_position(position, "BX tests must return unit"));
+            }
+            return Ok(TestDecl {
+                location: function.location.clone(),
+                name: function.name.clone(),
+                kind,
+                position,
+                quickcheck: None,
+                function: Some(Box::new(function)),
+                statements: Vec::new(),
+                overwritten_literal_types: std::mem::take(&mut self.overwritten_literal_types),
+            });
+        }
         let name = self.ident()?;
         if self.peek(0) == "<" {
             return Err(self.error("BX tests cannot have parametric bindings"));
         }
         self.expect("(")?;
-        let signature = if quickcheck {
-            let params = self.list(")", Self::param)?;
+        let signature = if let Some(cases) = quickcheck {
+            let params = match kind {
+                TestKind::Function => self.list(")", Self::function_param)?,
+                TestKind::Block => self.list(")", Self::local_param)?,
+            };
             for param in &params {
                 self.shadow_callable(&param.name);
             }
@@ -41,10 +112,14 @@ impl Parser<'_> {
             {
                 return Err(self.error_at(
                     result_offset,
-                    &format!("BX quickcheck blocks must return bool, got {result}"),
+                    &format!("BX quickcheck {kind}s must return bool, got {result}"),
                 ));
             }
-            Some(QuickCheckSignature { params, result })
+            Some(QuickCheckSignature {
+                params,
+                result,
+                cases,
+            })
         } else {
             if !self.eat(")") {
                 return Err(self.error("BX tests take no arguments"));
@@ -54,22 +129,25 @@ impl Parser<'_> {
             }
             None
         };
+        self.record_signature(None);
         self.expect("{")?;
-        let statements = self.test_body(kind, quickcheck)?;
+        let statements = self.test_body(kind, quickcheck.is_some())?;
         self.value_context = ValueContext::Block;
         self.forward_callables = false;
         self.needs_block_source = false;
         Ok(TestDecl {
+            location: self.item_location(),
             kind,
             name,
             position,
             quickcheck: signature,
+            function: None,
             statements,
             overwritten_literal_types: std::mem::take(&mut self.overwritten_literal_types),
         })
     }
 
-    /// Parse procedural statements and, at quickcheck block scope, the final
+    /// Parse procedural statements and, at QuickCheck body scope, the final
     /// property in the same lexical scope as the preceding statements.
     fn test_body(
         &mut self,
@@ -89,9 +167,20 @@ impl Parser<'_> {
                     "if" => self.try_trailing_property(),
                     "for" if self.starts_counted_for() => self.try_trailing_property(),
                     "assert_eq" if self.peek(1) == "(" => self.try_trailing_property(),
-                    "for" if self.peek(1) == "(" => None,
-                    "for" | "reg" if is_identifier(self.peek(1)) => None,
-                    "let" | "tick!" | "assert!" => None,
+                    "for" if self.peek(1) == "(" || self.identifier_predicate()(self.peek(1)) => {
+                        None
+                    }
+                    "reg" if is_identifier(self.peek(1)) => None,
+                    "let" => None,
+                    // Bang names can also be ordinary, visible DSLX helpers.
+                    // A standalone statement still denotes the test action.
+                    name @ ("tick!" | "assert!") if self.peek(1) == "(" => {
+                        if self.is_visible_value(name) {
+                            self.try_trailing_property()
+                        } else {
+                            None
+                        }
+                    }
                     _ if self.peek(1) == ":=" => None,
                     _ => Some(self.expr()?.value),
                 };
@@ -122,14 +211,16 @@ impl Parser<'_> {
             body.push(TestStmt { position, kind });
         }
         if property_required {
-            return Err(self.error("BX quickcheck block requires a final bool expression"));
+            return Err(self.error(&format!(
+                "BX quickcheck {test} requires a final bool expression"
+            )));
         }
         self.expect("}")?;
         Ok(body)
     }
 
     /// For syntax shared with a test statement, accept the expression grammar
-    /// only when it consumes the whole tail of the quickcheck block.
+    /// only when it consumes the whole tail of the QuickCheck body.
     fn try_trailing_property(&mut self) -> Option<Expr> {
         let start = self.pos;
         let position_cursor = self.position_cursor;
@@ -152,27 +243,67 @@ impl Parser<'_> {
         None
     }
 
+    /// A visible helper can supply a value, but must not suppress a trailing
+    /// assertion in a test, conditional, or seedless table.
+    pub(super) fn starts_test_assertion(&self, kind: ValueScopeKind) -> bool {
+        if !matches!(self.peek(0), "assert!" | "assert_eq") || self.peek(1) != "(" {
+            return false;
+        }
+        let Some(end) = self.after_delimited(2, "(", ")") else {
+            return false;
+        };
+        match self.peek(end) {
+            ";" => true,
+            "}" => !self.is_visible_value(self.peek(0)) || kind == ValueScopeKind::StatementBody,
+            _ => false,
+        }
+    }
+
+    pub(super) fn assert_eq_arguments(&mut self) -> Result<(ParsedExpr, ParsedExpr), String> {
+        self.expect("(")?;
+        let call = self.ordinary_call("assert_eq".to_owned(), /* assertion_label= */ false)?;
+        let [actual, expected] = call
+            .args
+            .try_into()
+            .map_err(|_| self.error("assert_eq expects exactly two arguments"))?;
+        Ok((actual.expr, expected.expr))
+    }
+
+    /// Neither a unit-test function nor a function property can drive a clock.
+    pub(super) fn reject_clocked_stimulus(&self) -> Result<(), String> {
+        // In a value scope these can also start an ordinary DSLX expression.
+        // A procedural QuickCheck has already parsed its trailing expression.
+        let clocked = match self.peek(0) {
+            "reg" if self.in_unit_test => is_identifier(self.peek(1)),
+            "reg" => self.peek(1) != "(",
+            "tick!" => !self.in_unit_test || !self.is_visible_value("tick!"),
+            _ => false,
+        };
+        if clocked || self.peek(1) == ":=" {
+            return Err(self.error("clocked stimulus requires a #[test] or #[quickcheck] block"));
+        }
+        Ok(())
+    }
+
     /// Parse one test action, keeping loop binders and branch lets in their own
     /// scopes.
     fn test_statement(&mut self, test: TestKind) -> Result<TestStmtKind, String> {
-        if test == TestKind::Function
-            && (self.peek(0) == "tick!"
-                || self.peek(1) == ":="
-                || self.peek(0) == "reg" && self.peek(1) != "(")
-        {
-            return Err(self.error("clocked stimulus requires a #[test] block"));
+        if test == TestKind::Function {
+            self.reject_clocked_stimulus()?;
         }
         if self.eat("reg") {
+            let id = self.pos;
             let param = self.param()?;
             let init = if self.eat("=") {
                 Some(self.expr()?.value)
             } else {
                 None
             };
+            self.record_value_binding(id, param.ty.name_token);
             self.shadow_callable(&param.name);
             return Ok(TestStmtKind::Reg {
                 name: param.name,
-                ty: param.ty,
+                ty: param.ty.value,
                 init,
             });
         }
@@ -200,18 +331,20 @@ impl Parser<'_> {
         }
         if self.eat("assert!") {
             let (predicate, label) = self.assert_arguments(None)?;
-            return Ok(TestStmtKind::Assert { predicate, label });
+            return Ok(TestStmtKind::Assert {
+                predicate: predicate.value,
+                label,
+            });
         }
         if self.eat("assert_eq") {
-            self.expect("(")?;
-            let actual = self.expr()?.value;
-            self.expect(",")?;
-            let expected = self.expr()?.value;
-            self.expect(")")?;
-            return Ok(TestStmtKind::AssertEq { actual, expected });
+            let (actual, expected) = self.assert_eq_arguments()?;
+            return Ok(TestStmtKind::AssertEq {
+                actual: actual.value,
+                expected: expected.value,
+            });
         }
         if self.eat("for") {
-            let mut names = BTreeSet::new();
+            let mut names = BTreeMap::new();
             let pattern = self.binding_pattern(
                 &mut names,
                 self.identifier_predicate(),
@@ -222,9 +355,7 @@ impl Parser<'_> {
             self.expect("{")?;
             let body = self.nested(|p| {
                 p.with_name_scope(|p| {
-                    for name in names {
-                        p.shadow_callable(&name);
-                    }
+                    p.bind_loop_names(names);
                     p.test_body(test, false)
                 })
             })?;
@@ -259,8 +390,13 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::ast::{BindingPattern, Expr, ForIterable, SourcePosition, TestKind, TestStmtKind};
-    use crate::parse_module;
+    use std::num::NonZeroUsize;
+
+    use crate::ast::{
+        BindingPattern, Expr, ForIterable, ForSyntax, Param, QuickCheckCases, QuickCheckSignature,
+        ScopeStatement, SourcePosition, TestKind, TestStmtKind, Type,
+    };
+    use crate::{parse_module, parse_module_with_locations};
 
     #[test]
     fn tests_keep_procedural_order_and_original_locations() -> Result<(), String> {
@@ -286,9 +422,10 @@ fn twice(x: u8) -> u8 { x + x }
         assert_eq!(module.functions.len(), 1);
         assert!(module.blocks.is_empty());
         assert_eq!(module.tests[0].kind, TestKind::Function);
-        assert!(
-            matches!(&module.tests[0].statements[0].kind, TestStmtKind::Assert { label: Some(label), .. } if label == "two twice")
-        );
+        let function = module.tests[0].function.as_ref().expect("test function");
+        assert_eq!(function.result, Type::Tuple(vec![]));
+        assert!(matches!(&function.body, Expr::Scope { statements, .. }
+            if matches!(&statements[..], [ScopeStatement::TestAssert { label: Some(label), .. }] if label == "two twice")));
         let block = &module.tests[1];
         assert_eq!(
             block.position,
@@ -363,7 +500,6 @@ fn twice(x: u8) -> u8 { x + x }
             "#[test] fn t() { reg x: u8; }",
             "#[test] fn t() { tick!(); }",
             "#[test] fn t() { x := u8:3; }",
-            "#[test] fn t() { u8:1 }",
             "#[test] block t() { tick!(true); }",
             "#[test] fn t() {} #[test] block t() {}",
             "#[test] fn t() {} fn t() {}",
@@ -373,9 +509,193 @@ fn twice(x: u8) -> u8 { x + x }
     }
 
     #[test]
-    fn quickcheck_requires_a_private_concrete_block_with_a_trailing_value() {
+    fn trailing_test_assertion_takes_precedence_over_visible_helper() -> Result<(), String> {
+        let module = parse_module(
+            r#"fn assert_eq(x: u8, y: u8) -> bool { x == y }
+#[test] fn t() { assert_eq({ assert_eq(0, 0) }, false) }"#,
+        )?;
+        let function = module.tests[0].function.as_ref().expect("test function");
+        let Expr::Scope { statements, .. } = &function.body else {
+            panic!("expected a test assertion");
+        };
+        assert!(matches!(&statements[..], [ScopeStatement::TestAssert {
+            actual: Expr::Call { name, .. }, expected: Some(Expr::Bool(false)), ..
+        }] if name == "assert_eq"));
+        Ok(())
+    }
+
+    #[test]
+    fn table_and_conditional_tails_keep_test_assertions() -> Result<(), String> {
+        let module = parse_module(
+            r#"fn assert_eq(x: u8, y: u8) {}
+#[test] fn t() {
+    for x in [u8:1] { assert_eq(x, 2) }
+    if true { assert_eq(u8:1, 2) } else { assert_eq(u8:3, 4) }
+}"#,
+        )?;
+        let function = module.tests[0].function.as_ref().expect("test function");
+        let Expr::Scope { statements, result } = &function.body else {
+            panic!("expected a table and a conditional");
+        };
+        let ScopeStatement::Expression(Expr::For(table)) = &statements[0] else {
+            panic!("expected a table");
+        };
+        let Expr::If {
+            then_value,
+            else_value,
+            ..
+        } = result.as_ref()
+        else {
+            panic!("expected a conditional");
+        };
+        for body in [&table.body, then_value.as_ref(), else_value.as_ref()] {
+            assert!(matches!(body, Expr::Scope { statements, .. }
+                if matches!(&statements[..], [ScopeStatement::TestAssert { .. }])));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_loop_bodies_can_start_with_clocked_action_names() -> Result<(), String> {
+        parse_module(
+            r#"fn tick!(x: bool) -> bool { x }
+#[test] fn names() {
+    let reg = true;
+    assert!(for (_, _) in u8:0..2 { reg }(false));
+    assert!(for (_, a) in u8:0..2 { tick!(a) }(true));
+}"#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn quickcheck_function_uses_function_syntax_and_stays_test_only() -> Result<(), String> {
+        let module = parse_module(
+            r#"#[quickcheck] fn p(x': (bool)) -> bool {
+    let value = x'.0;
+    for bit' in [value] { assert_eq(bit', value); }
+    if value { true } else { !value }
+}"#,
+        )?;
+        assert!(module.functions.is_empty());
+        assert!(module.blocks.is_empty());
+        let [test] = module.tests.as_slice() else {
+            panic!("expected one QuickCheck");
+        };
+        assert_eq!(test.kind, TestKind::Function);
+        assert_eq!(
+            test.quickcheck,
+            Some(QuickCheckSignature {
+                params: vec![Param {
+                    location: Default::default(),
+                    name: "x'".into(),
+                    ty: Type::Tuple(vec![Type::Bool]),
+                }],
+                result: Type::Bool,
+                cases: QuickCheckCases::Default,
+            })
+        );
+        assert!(matches!(test.statements[0].kind, TestStmtKind::Let(_)));
+        assert!(matches!(test.statements[1].kind, TestStmtKind::For { .. }));
+        assert!(matches!(
+            test.statements[2].kind,
+            TestStmtKind::Property(Expr::If { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn quickcheck_function_distinguishes_bang_names_from_actions() -> Result<(), String> {
+        for name in ["tick!", "assert!"] {
+            let module = parse_module(&format!(
+                "#[quickcheck] fn p({name}: bool) -> bool {{ {name} }}"
+            ))?;
+            assert_eq!(
+                module.tests[0].statements[0].kind,
+                TestStmtKind::Property(Expr::Name(name.into())),
+            );
+            let module = parse_module(&format!(
+                r#"fn {name}(x: bool) -> bool {{ x }}
+#[quickcheck] fn p(x: bool) -> bool {{
+    assert!(true);
+    {name}(x) || !x
+}}"#
+            ))?;
+            assert!(matches!(
+                module.tests[0].statements[0].kind,
+                TestStmtKind::Assert { .. }
+            ));
+            assert!(matches!(
+                module.tests[0].statements[1].kind,
+                TestStmtKind::Property(Expr::Binary { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quickcheck_case_selectors_are_per_property_and_do_not_bind_names() -> Result<(), String> {
+        let module = parse_module(
+            r#"#[quickcheck(test_count = 17)] fn map(x: bool) -> bool { x }
+#[quickcheck(exhaustive)] fn all(x: bool) -> bool { x }
+#[quickcheck(test_count=3)] block clocked(x: bool) -> bool { tick!(); x }
+#[quickcheck] block ordinary(x: bool) -> bool { x }
+block mapped(clk, xs: u8[2]) -> u8[2] { map(xs, |x| x + x) }"#,
+        )?;
+        let cases: Vec<_> = module
+            .tests
+            .iter()
+            .map(|test| test.quickcheck.as_ref().unwrap().cases)
+            .collect();
+        assert_eq!(
+            cases,
+            [
+                QuickCheckCases::Counted(NonZeroUsize::new(17).unwrap()),
+                QuickCheckCases::Exhaustive,
+                QuickCheckCases::Counted(NonZeroUsize::new(3).unwrap()),
+                QuickCheckCases::Default,
+            ]
+        );
+        assert!(matches!(module.blocks[0].output, Expr::Map(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn quickcheck_rejects_invalid_or_combined_case_selectors() {
+        for arguments in [
+            "",
+            "test_count",
+            "test_count=0",
+            "test_count=-1",
+            "test_count=9223372036854775808",
+            "test_count=0x10",
+            "test_count=1+1",
+            "test_count=N",
+            "test_count=1,",
+            "test_count=1, test_count=2",
+            "exhaustive, test_count=1",
+            "exhaustive=true",
+            "trials=10",
+        ] {
+            let source = format!("#[quickcheck({arguments})] fn p() -> bool {{ true }}");
+            assert!(parse_module(&source).is_err(), "{source}");
+        }
+        assert_eq!(
+            parse_module("#[quickcheck(exhaustive)] block p() -> bool { true }").unwrap_err(),
+            "1:27: exhaustive QuickCheck requires a function, found 'block'"
+        );
+    }
+
+    #[test]
+    fn quickcheck_requires_a_private_concrete_declaration_with_a_trailing_value() {
         for source in [
-            "#[quickcheck] fn p(x: bool) -> bool { x }",
+            "#[quickcheck] pub fn p(x: bool) -> bool { x }",
+            "#[quickcheck] fn p<T>(x: T) -> bool { true }",
+            "#[quickcheck] fn p(x: bool) { x }",
+            "#[quickcheck] fn p(x: bool) -> bool { x; }",
+            "#[quickcheck] fn p() -> bool { reg x: bool; true }",
+            "#[quickcheck] fn p() -> bool { if false { tick!(); } true }",
+            "#[quickcheck] fn p(x: bool) -> bool { x := true; x }",
             "#[quickcheck] pub block p(x: bool) -> bool { x }",
             "#[quickcheck] block p<T>(x: T) -> bool { true }",
             "#[quickcheck] block p(clk) -> bool { true }",
@@ -391,6 +711,14 @@ fn twice(x: u8) -> u8 { x + x }
         assert_eq!(
             parse_module("#[quickcheck] block p() -> u8 { true }").unwrap_err(),
             "1:28: BX quickcheck blocks must return bool, got u8"
+        );
+        assert_eq!(
+            parse_module("#[quickcheck] fn p() -> u8 { true }").unwrap_err(),
+            "1:25: BX quickcheck functions must return bool, got u8"
+        );
+        assert_eq!(
+            parse_module("#[quickcheck] fn p() -> bool {}").unwrap_err(),
+            "1:31: BX quickcheck function requires a final bool expression, found '}'"
         );
     }
 
@@ -427,9 +755,11 @@ block mapped(clk, xs: u8[2]) -> u8[2] { map(xs, |x| x + x) }
     }
 
     #[test]
-    fn test_names_do_not_shadow_hardware_builtins() -> Result<(), String> {
+    fn test_names_do_not_shadow_builtins() -> Result<(), String> {
         let module = parse_module(
-            "#[test] fn map() {} block demo(clk, xs: u8[2]) -> u8[2] { map(xs, |x| x + x) }",
+            r#"#[test] fn map() {}
+#[test] fn fold() { assert_eq(fold([u8:1], u8:0, |a, x| a + x), 1); }
+block demo(clk, xs: u8[2]) -> u8[2] { map(xs, |x| x + x) }"#,
         )?;
         assert!(matches!(module.blocks[0].output, Expr::Map(_)));
         Ok(())
@@ -489,18 +819,129 @@ struct Wrap<T: type> { v: T }
     }
 
     #[test]
+    fn assertions_accept_one_optional_trailing_comma() -> Result<(), String> {
+        for kind in ["fn", "block"] {
+            for (plain, trailing) in [
+                ("assert_eq(u8:1, u8:1)", "assert_eq(u8:1, u8:1,)"),
+                ("assert!(true)", "assert!(true,)"),
+                (r#"assert!(true, "ok")"#, r#"assert!(true, "ok",)"#),
+                (r#"assert!(true, "")"#, r#"assert!(true, "",)"#),
+            ] {
+                let plain = parse_module(&format!("#[test] {kind} t() {{ {plain}; }}"))?;
+                let trailing = parse_module(&format!("#[test] {kind} t() {{ {trailing}; }}"))?;
+                if kind == "fn" {
+                    assert_eq!(
+                        plain.tests[0].function.as_ref().unwrap().body,
+                        trailing.tests[0].function.as_ref().unwrap().body
+                    );
+                } else {
+                    assert_eq!(
+                        plain.tests[0].statements[0].kind,
+                        trailing.tests[0].statements[0].kind
+                    );
+                }
+            }
+            for invalid in [
+                "assert_eq(u8:1,)",
+                "assert_eq(u8:1, u8:1,,)",
+                "assert_eq(u8:1, u8:1, u8:1)",
+                "assert!(,)",
+                "assert!(true,,)",
+                r#"assert!(true, "ok",,)"#,
+                r#"assert!(true, "ok", "extra")"#,
+            ] {
+                let source = format!("#[test] {kind} t() {{ {invalid}; }}");
+                assert!(parse_module(&source).is_err(), "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn counted_for_in_assertions_retains_its_accumulator_and_seed() -> Result<(), String> {
         for kind in ["fn", "block"] {
             let module = parse_module(&format!(
                 "#[test] {kind} fold_test() {{ assert_eq(for (i, acc) in u8:1..u8:4 {{ acc + i }}(u8:0), u8:6); }}"
             ))?;
-            assert!(matches!(
-                &module.tests[0].statements[0].kind,
-                TestStmtKind::AssertEq { actual: Expr::For(fold), .. }
+            let test = &module.tests[0];
+            let actual = if let Some(f) = &test.function {
+                let Expr::Scope { statements, .. } = &f.body else {
+                    panic!("expected function body")
+                };
+                let ScopeStatement::TestAssert { actual, .. } = &statements[0] else {
+                    panic!("expected assertion")
+                };
+                actual
+            } else {
+                let TestStmtKind::AssertEq { actual, .. } = &test.statements[0].kind else {
+                    panic!("expected test action")
+                };
+                actual
+            };
+            assert!(matches!(actual, Expr::For(fold)
                     if fold.accumulator == BindingPattern::Name("acc".into())
-                    && matches!(&fold.seed, Expr::Literal { text, .. } if text == "0")
-            ));
+                    && matches!(&fold.seed, Expr::Literal { text, .. } if text == "0")));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_folds_and_procedural_table_loops_share_a_prefix() -> Result<(), String> {
+        let module = parse_module(
+            r#"#[test] fn checks() {
+    for (i, a): (u8, u8) in 0..3 {
+        assert!(i == a, "carry");
+        a + 1
+    }(0);
+    for (x, y) in [(true, true)] { assert_eq(x, y); }
+}"#,
+        )?;
+        let function = module.tests[0].function.as_ref().expect("test function");
+        let Expr::Scope {
+            statements: checks,
+            result,
+        } = &function.body
+        else {
+            panic!("expected function scope")
+        };
+        let ScopeStatement::Expression(Expr::For(fold)) = &checks[0] else {
+            panic!("expected a discarded fold")
+        };
+        assert!(matches!(&fold.syntax, ForSyntax::Counted(Some(_))));
+        let Expr::Scope { statements, .. } = &fold.body else {
+            panic!("expected a value scope")
+        };
+        assert!(matches!(&statements[..], [ScopeStatement::TestAssert {
+            position: SourcePosition { line: 3, column: 9 },
+            expected: None,
+            label: Some(label),
+            ..
+        }] if label == "carry"));
+        assert!(matches!(result.as_ref(), Expr::Tuple(fields) if fields.is_empty()));
+        assert!(
+            matches!(&checks[1], ScopeStatement::Expression(Expr::For(table))
+            if matches!(&table.element, BindingPattern::Tuple(fields) if fields.len()==2)
+            && matches!(&table.seed, Expr::Tuple(fields) if fields.is_empty()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_and_fold_patterns_each_record_their_bindings_once() -> Result<(), String> {
+        let source = r#"#[test] fn checks() {
+    for (x, y) in [(true, true)] { assert_eq(x, y); }
+    for (i, sum) in [u8:1] { sum + i }(u8:0);
+}"#;
+        let located = parse_module_with_locations(source)?;
+        assert_eq!(located.value, parse_module(source)?);
+        let map = located.locations;
+        let mut names: Vec<_> = map
+            .scopes
+            .iter()
+            .map(|s| map.word(source, s.name))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["i", "sum", "x", "y"]);
         Ok(())
     }
 }

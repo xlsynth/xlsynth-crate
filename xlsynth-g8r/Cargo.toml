@@ -1,6 +1,6 @@
 [package]
 name = "xlsynth-g8r"
-version = "0.96.0"
+version = "0.97.0"
 edition = "2024"
 authors = ["Christopher D. Leary <cdleary@gmail.com>"]
 description = "XLS IR to gate mapping"
@@ -12,16 +12,14 @@ documentation = "https://docs.rs/xlsynth"
 workspace = true
 
 [dependencies]
-xlsynth = { path = "../xlsynth", version = "0.96.0" }
-xlsynth-vast = { path = "../xlsynth-vast", version = "0.96.0" }
-xlsynth-pir = { path = "../xlsynth-pir", version = "0.96.0" }
-xlsynth-pir-opt = { path = "../xlsynth-pir-opt", version = "0.96.0" }
-xlsynth-prover = { path = "../xlsynth-prover", version = "0.96.0" }
-xlsynth-mcmc = { path = "../xlsynth-mcmc", version = "0.96.0" }
+xlsynth = { path = "../xlsynth", version = "0.97.0" }
+xlsynth-vast = { path = "../xlsynth-vast", version = "0.97.0" }
+xlsynth-pir = { path = "../xlsynth-pir", version = "0.97.0" }
+xlsynth-pir-opt = { path = "../xlsynth-pir-opt", version = "0.97.0" }
+xlsynth-prover = { path = "../xlsynth-prover", version = "0.97.0" }
 env_logger = "0.11"
 log = "0.4"
 clap = { version = "4.5.21", features = ["derive"] }
-num_cpus = "1.16"
 tempfile = "3.20"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -42,11 +40,6 @@ prost-types = "0.14.4"
 prost-reflect = { version = "0.16.5", features = ["text-format"] }
 string-interner = "0.15"
 anyhow = "1.0.86"
-rand_pcg = "0.3.1"
-ctrlc = { version = "3.4.4", features = ["termination"] }
-libc = "0.2"
-colored.workspace = true
-atty = "0.2"
 bincode = "1.3"
 arbitrary = { version = "1.3", features = ["derive"] }
 bitvec = "1.0.1"
@@ -62,12 +55,13 @@ anyhow = "1.0.86"
 arbitrary = { version = "1.3", features = ["derive"] }
 criterion.workspace = true
 pretty_assertions = "1.4.1"
+rand_pcg = "0.3.1"
 regex = "1.10.5"
 test-case = "3.3.1"
 maplit = "1.0.2"
 prost-build = "0.14.4"
 tempfile = "3.20"
-xlsynth-test-helpers = { path = "../xlsynth-test-helpers", version = "0.96.0" }
+xlsynth-test-helpers = { path = "../xlsynth-test-helpers", version = "0.97.0" }
 
 [build-dependencies]
 prost-build = "0.14.4"
@@ -94,10 +88,6 @@ name = "try-parse-liberty"
 path = "src/liberty/try_parse.rs"
 
 [[bin]]
-name = "mcmc-driver"
-path = "src/bin/mcmc-driver.rs"
-
-[[bin]]
 name = "gen-cut-db"
 path = "src/bin/gen-cut-db.rs"
 
@@ -107,10 +97,6 @@ harness = false
 
 [[bench]]
 name = "gatify_bench"
-harness = false
-
-[[bench]]
-name = "mcmc_benchmark"
 harness = false
 
 [[bench]]

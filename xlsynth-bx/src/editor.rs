@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::ast::BodySpans;
+use crate::ast::{BodySpans, UsePath};
 use crate::{EditorDiagnostic, ImportOptions, bx_import, check};
 
 /// Diagnostics from a single check and paths whose creation or modification
@@ -117,6 +117,67 @@ impl<'a> EditorFiles<'a> {
     }
 }
 
+/// Search the opened document's directory after configured roots.
+fn editor_options<'a>(path: &'a Path, options: &ImportOptions<'a>) -> ImportOptions<'a> {
+    let mut options = options.clone();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && !options.additional_search_paths.contains(&parent)
+    {
+        options.additional_search_paths.push(parent);
+    }
+    options
+}
+
+/// Unresolved imports belong to a file. Their targets depend on the root
+/// document and the open buffers at the time of the request.
+pub enum EditorUse {
+    Bx { path: UsePath, offset: usize },
+    DslxModule(String),
+    DslxUse(Vec<String>),
+}
+
+impl EditorUse {
+    /// An import only shadows a builtin at its declaration.
+    pub fn visible_at(&self, offset: usize) -> bool {
+        match self {
+            Self::Bx {
+                path,
+                offset: start,
+            } if offset < *start => {
+                let name = path.binding().expect("parsed use");
+                name != "map" && !crate::check::is_call_builtin(name)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// One import target in the current editor snapshot.
+#[derive(Clone)]
+pub struct EditorImport {
+    pub path: PathBuf,
+    pub member: Option<String>,
+}
+
+/// Share open file identities across all root documents in a single search.
+pub struct EditorResolver<'a>(EditorFiles<'a>);
+
+impl<'a> EditorResolver<'a> {
+    pub fn new(root: &'a Path, open: &'a BTreeMap<PathBuf, String>) -> Option<Self> {
+        Some(Self(EditorFiles::new(root, open.get(root)?, open)))
+    }
+
+    /// Use the same root and search order throughout a transitive lookup.
+    pub fn resolve(
+        &self,
+        import: &EditorUse,
+        root: &Path,
+        options: &ImportOptions<'_>,
+    ) -> Option<EditorImport> {
+        bx_import::editor_import(import, &editor_options(root, options), &self.0)
+    }
+}
+
 /// Check a BX buffer with the same import precedence as the BX CLI. Import
 /// search includes the document's parent after the configured directories.
 /// Open BX files supply the current text even before their first save.
@@ -127,12 +188,7 @@ pub fn check_editor_source(
     open_bx: &BTreeMap<PathBuf, String>,
 ) -> EditorCheck {
     let files = EditorFiles::new(path, source, open_bx);
-    let mut options = options.clone();
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && !options.additional_search_paths.contains(&parent)
-    {
-        options.additional_search_paths.push(parent);
-    }
+    let options = editor_options(path, options);
     let result = bx_import::read_editor(source, &options, &files)
         .map_err(|error| {
             files

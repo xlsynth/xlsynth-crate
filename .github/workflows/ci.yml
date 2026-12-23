@@ -182,36 +182,36 @@ jobs:
           no-cache-filters: validation
 
   # -----------------------------------------------------------
-  # 2) iverilog-backed test lane
+  # 2) Specialized tests run in parallel with the Ubuntu workspace matrix.
   # -----------------------------------------------------------
-  iverilog-tests:
-    name: iverilog-backed tests
-    runs-on: ubuntu-latest
+  ubuntu-aux-tests:
+    name: Ubuntu 24.04 aux tests (Lean, Icarus, Yosys, fuzz crates)
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Check out code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Resolve XLS release tag
-        id: resolve-xls-tag-iverilog
+        id: resolve-xls-tag-aux
         run: |
           TAG=$(python3 scripts/get_required_libxls_dso_and_tools_release_tag.py)
           echo "tag=$TAG" >> $GITHUB_OUTPUT
 
       - name: Cache xlsynth tools and DSO
-        id: cache-xlsynth-tools-iverilog
+        id: cache-xlsynth-tools-aux
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: xlsynth_tools
-          key: ${{ runner.os }}-xls-tools-${{ steps.resolve-xls-tag-iverilog.outputs.tag }}-ubuntu2004-with-dso
+          key: ${{ runner.os }}-xls-tools-${{ steps.resolve-xls-tag-aux.outputs.tag }}-ubuntu2004-with-dso
 
       - name: Download xlsynth binaries and DSO
-        if: steps.cache-xlsynth-tools-iverilog.outputs.cache-hit != 'true'
+        if: steps.cache-xlsynth-tools-aux.outputs.cache-hit != 'true'
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |
           python3 -m pip install -r requirements.txt
-          TAG='${{ steps.resolve-xls-tag-iverilog.outputs.tag }}'
+          TAG='${{ steps.resolve-xls-tag-aux.outputs.tag }}'
           echo "Resolved XLS release tag: ${TAG}"
           python3 scripts/download_release.py -p ubuntu2004 -o xlsynth_tools -v ${TAG} -d
 
@@ -225,10 +225,10 @@ jobs:
           echo "DSLX_STDLIB_PATH=${XLSYNTH_TOOLS}/xls/dslx/stdlib" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=${XLSYNTH_TOOLS}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" >> "$GITHUB_ENV"
 
-      - name: Install CMake and iverilog
+      - name: Install CMake
         run: |
           sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" update
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends cmake iverilog
+          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends cmake
 
       - name: Set up Rust
         uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1
@@ -240,10 +240,11 @@ jobs:
       - name: Install protobuf compiler
         uses: ./.github/actions/setup-protoc
 
-      - name: Check iverilog reference simulator
-        run: |
-          iverilog -V
-          vvp -V
+      - name: Set up Bitwuzla
+        uses: ./.github/actions/setup-bitwuzla-linux
+
+      - name: Install pinned iverilog and vvp
+        run: python3 scripts/install_ci_iverilog.py
 
       - name: Cache Slang by pinned digest
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -265,21 +266,60 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust
-          key: iverilog-${{ hashFiles('**/Cargo.lock') }}
+          cache-on-failure: true
+          key: ubuntu-aux-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Run iverilog-backed tests
+      - name: Install pinned Lean release and build the tactic library
+        working-directory: ${{ runner.temp }}
         run: |
-          cargo test -p xlsynth-vastly --features xlsynth-vastly/iverilog-tests
-          cargo test -p xlsynth-driver --test invoke_test \
-            --features xlsynth-driver/iverilog-tests _iverilog
-          cargo test -p xlsynth-g8r --lib \
-            --features xlsynth-g8r/iverilog-tests _iverilog
-          cargo test -p xlsynth-test-helpers --lib \
-            --features xlsynth-test-helpers/iverilog-tests test_simulate_simple_adder_tb
-          cargo test -p xlsynth-test-helpers --test rtl_sim_iverilog_test \
-            --features xlsynth-test-helpers/iverilog-tests
-          cargo test -p xlsynth-test-helpers --test rtl_syntax_iverilog_test \
-            --features xlsynth-test-helpers/iverilog-tests
+          lean_toolchain=$(cat "$GITHUB_WORKSPACE/xlsynth-lean/lean/lean-toolchain")
+          lean_tag=${lean_toolchain#leanprover/lean4:}
+          lean_dir="lean-${lean_tag#v}-linux"
+          curl --fail --location --retry 3 --output "$lean_dir.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/$lean_tag/$lean_dir.tar.zst"
+          sha256sum --check "$GITHUB_WORKSPACE/scripts/lean_linux_x64.sha256"
+          tar --zstd -xf "$lean_dir.tar.zst"
+          rm "$lean_dir.tar.zst"
+          "$RUNNER_TEMP/$lean_dir/bin/lean" --version
+          echo "XLSYNTH_LEAN=$RUNNER_TEMP/$lean_dir/bin/lean" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/$lean_dir/bin/lake" -d "$GITHUB_WORKSPACE/xlsynth-lean/lean" build
+
+      - name: Install pinned Yosys
+        run: |
+          python3 scripts/install_ci_yosys.py "$RUNNER_TEMP/codegen-eda"
+          echo "XLSYNTH_YOSYS_PATH=$RUNNER_TEMP/codegen-eda/oss-cad-suite/bin/yosys" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/codegen-eda/oss-cad-suite/bin/yosys" -V
+
+      - name: Run Lean tests
+        run: |
+          cargo test -p xlsynth-lean --features lean-tests
+
+      - name: Run driver and RTL integration tests
+        # The BX driver test also checks the RTL handshake when Icarus is enabled.
+        run: |
+          cargo test -p xlsynth-driver -p xlsynth-codegen -p xlsynth-test-helpers -p xlsynth-vastly \
+            --features lean-tests,iverilog-tests,yosys-tests \
+            --test bx_contract --test g8r_lean_test --test bx2ir_cli \
+            --test '*_iverilog*' --test '*_yosys*' --test '*_reference_sim'
+
+      - name: Run Icarus tests in mixed test suites
+        # Only run the simulation cases in the larger unit and driver suites.
+        run: |
+          cargo test -p xlsynth-driver -p xlsynth-g8r -p xlsynth-test-helpers \
+            --features lean-tests,iverilog-tests --lib --test invoke_test \
+            -- _iverilog test_simulate_simple_adder_tb
+
+      - name: Run Rust tests in fuzz crates
+        # Reuse compatible builds from the tests above. Codegen's
+        # preflight tests need external-yosys to build the mapping binaries.
+        run: |
+          python3 scripts/run_all_fuzz_tests.py --rust-tests-only \
+            --features with-bitwuzla-system,external-yosys \
+            --target-dir "$GITHUB_WORKSPACE/target"
+          # The generic runner skips ignored tests. Check workarounds only against the CI pin.
+          cargo test --manifest-path xlsynth-vastly/fuzz/Cargo.toml \
+            --features with-bitwuzla-system --target-dir "$GITHUB_WORKSPACE/target" \
+            --lib icarus_workarounds -- --ignored
 
   # -----------------------------------------------------------
   # 3) Build/test on Ubuntu 22.04 and 24.04
@@ -343,19 +383,8 @@ jobs:
       - name: Install protobuf compiler
         uses: ./.github/actions/setup-protoc
 
-      - name: Download Bitwuzla shared library (rocky8)
-        run: |
-          BASE_URL="https://github.com/xlsynth/boolector-build/releases/download/bitwuzla-binaries-b29041fbbe6318cb4c19a6e11c7616efc4cb4d32"
-          for lib in bitwuzla bitwuzlabb bitwuzlabv bitwuzlals cadical; do
-            src="lib${lib}-rocky8.so"
-            python3 scripts/download_and_verify.py elf "${src}" "${BASE_URL}/${src}"
-            sudo install -m 0644 "${src}" "/usr/lib/lib${lib}.so"
-          done
-          sudo ldconfig || true
-          echo "LIBRARY_PATH=/usr/lib:$LIBRARY_PATH" >> $GITHUB_ENV
-
-      - name: Install pinned iverilog and vvp
-        run: python3 scripts/install_ci_iverilog.py
+      - name: Set up Bitwuzla
+        uses: ./.github/actions/setup-bitwuzla-linux
 
       - name: Set up Rust
         uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1
@@ -395,36 +424,6 @@ jobs:
           echo "LD_LIBRARY_PATH=/usr/lib:$LD_LIBRARY_PATH" >> $GITHUB_ENV
           echo "LIBRARY_PATH=/usr/lib:$LIBRARY_PATH" >> $GITHUB_ENV
 
-      - name: Install pinned Lean release and build the tactic library
-        if: matrix.os == 'ubuntu-24.04'
-        working-directory: ${{ runner.temp }}
-        run: |
-          lean_toolchain=$(cat "$GITHUB_WORKSPACE/xlsynth-lean/lean/lean-toolchain")
-          lean_tag=${lean_toolchain#leanprover/lean4:}
-          lean_dir="lean-${lean_tag#v}-linux"
-          curl --fail --location --retry 3 --output "$lean_dir.tar.zst" \
-            "https://github.com/leanprover/lean4/releases/download/$lean_tag/$lean_dir.tar.zst"
-          sha256sum --check "$GITHUB_WORKSPACE/scripts/lean_linux_x64.sha256"
-          tar --zstd -xf "$lean_dir.tar.zst"
-          rm "$lean_dir.tar.zst"
-          "$RUNNER_TEMP/$lean_dir/bin/lean" --version
-          echo "XLSYNTH_LEAN=$RUNNER_TEMP/$lean_dir/bin/lean" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/$lean_dir/bin/lake" -d "$GITHUB_WORKSPACE/xlsynth-lean/lean" build
-
-      - name: Install pinned Yosys and select external-tool tests
-        if: matrix.os == 'ubuntu-24.04'
-        run: |
-          python3 scripts/install_ci_yosys.py "$RUNNER_TEMP/codegen-eda"
-          echo "XLSYNTH_YOSYS_PATH=$RUNNER_TEMP/codegen-eda/oss-cad-suite/bin/yosys" >> "$GITHUB_ENV"
-          echo "EXTERNAL_TEST_FEATURES=iverilog-tests,yosys-tests,xlsynth-driver/lean-tests" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/codegen-eda/oss-cad-suite/bin/yosys" -V
-          iverilog -V
-          vvp -V
-
-      - name: Test codegen goldens through the standalone library
-        if: matrix.os == 'ubuntu-24.04'
-        run: cargo test -p xlsynth-codegen --test block2sv_goldens
-
       - name: Test crate
         env:
           BOOLECTOR_LIB_DIR: /usr/lib
@@ -437,28 +436,7 @@ jobs:
             ls -l /usr/lib | grep boolector || true
             exit 1
           fi
-          cargo test --features "with-boolector-system,with-z3-system,with-bitwuzla-system,with-easy-smt,with-z3-binary-test${EXTERNAL_TEST_FEATURES:+,$EXTERNAL_TEST_FEATURES}" --workspace --exclude sample-usage
-
-      - name: Test PIR to Cranelift translation validation and replay
-        if: matrix.os == 'ubuntu-24.04'
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: |
-          cargo test --manifest-path xlsynth-pir-compiler/fuzz/Cargo.toml \
-            --features with-bitwuzla-system --lib --example replay_clif
-          cargo run --manifest-path xlsynth-pir-compiler/fuzz/Cargo.toml \
-            --features with-bitwuzla-system --example replay_clif -- --seed 0 --count 2
-
-      - name: Check codegen fuzz targets, native simulation, and preflight
-        if: matrix.os == 'ubuntu-24.04'
-        env:
-          # The fuzz manifest is a separate workspace. Reuse compatible dependencies.
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: |
-          cargo check --manifest-path xlsynth-codegen/fuzz/Cargo.toml --all-targets --features external-yosys
-          cargo test --manifest-path xlsynth-codegen/fuzz/Cargo.toml --lib --test preflight_test --features external-yosys
-          cargo run --manifest-path xlsynth-codegen/fuzz/Cargo.toml --example coverage -- --samples 8 --bytes 256 --seed 1 --check
-
+          cargo test --features "with-boolector-system,with-z3-system,with-bitwuzla-system,with-easy-smt,with-z3-binary-test" --workspace --exclude sample-usage
 
   # -----------------------------------------------------------
   # 4) Ubuntu 20.04 job (no Slang download)
@@ -621,7 +599,7 @@ jobs:
       - name: Install Icarus Verilog (prebuilt for rocky8)
         run: |
           mkdir -p artifacts
-          BASE_URL="https://github.com/xlsynth/boolector-build/releases/download/iverilog-binaries-ea26587b5ef485f2ca82a3e4364e58ec3307240f"
+          BASE_URL="https://github.com/xlsynth/boolector-build/releases/download/iverilog-binaries-eb2f75a2a2dc3ef110a323b0e32b08f162b05eae"
           python3 scripts/download_and_verify.py elf artifacts/iverilog-rocky8 "${BASE_URL}/iverilog-rocky8" --sha256-url "${BASE_URL}/iverilog-rocky8.sha256"
           python3 scripts/download_and_verify.py elf artifacts/vvp-rocky8 "${BASE_URL}/vvp-rocky8" --sha256-url "${BASE_URL}/vvp-rocky8.sha256"
           python3 scripts/download_and_verify.py tar-gz artifacts/ivl-rocky8.tar.gz "${BASE_URL}/ivl-rocky8.tar.gz" --sha256-url "${BASE_URL}/ivl-rocky8.tar.gz.sha256"
@@ -1000,16 +978,8 @@ jobs:
       - name: Download and set up Boolector
         uses: ./.github/actions/setup-boolector-linux
 
-      - name: Download Bitwuzla shared library (rocky8)
-        run: |
-          BASE_URL="https://github.com/xlsynth/boolector-build/releases/download/bitwuzla-binaries-b29041fbbe6318cb4c19a6e11c7616efc4cb4d32"
-          for lib in bitwuzla bitwuzlabb bitwuzlabv bitwuzlals cadical; do
-            src="lib${lib}-rocky8.so"
-            python3 scripts/download_and_verify.py elf "${src}" "${BASE_URL}/${src}"
-            sudo install -m 0644 "${src}" "/usr/lib/lib${lib}.so"
-          done
-          sudo ldconfig || true
-          echo "LIBRARY_PATH=/usr/lib:$LIBRARY_PATH" >> $GITHUB_ENV
+      - name: Set up Bitwuzla
+        uses: ./.github/actions/setup-bitwuzla-linux
 
       - name: Install pinned iverilog and vvp
         run: python3 scripts/install_ci_iverilog.py
@@ -1029,32 +999,21 @@ jobs:
           echo "Resolved XLS release tag: ${TAG}"
           python3 scripts/download_release.py -p rocky8 -v "${TAG}" -d -o /tmp/xlsynth_tools_smoke
 
-      - name: Install xlsynth DSO for fuzzing
+      - name: Install xlsynth DSO and configure the fuzz environment
         run: |
           sudo install -m 0644 /tmp/xlsynth_tools_smoke/libxls-rocky8.so /usr/lib/libxls-rocky8.so
           sudo ldconfig
+          {
+            echo "XLSYNTH_TOOLS=/tmp/xlsynth_tools_smoke"
+            echo "XLS_DSO_PATH=/usr/lib/libxls-rocky8.so"
+            echo "DSLX_STDLIB_PATH=/tmp/xlsynth_tools_smoke/xls/dslx/stdlib"
+          } >> "$GITHUB_ENV"
 
       - name: Install cargo-fuzz
         run: |
           cargo install --locked --version 0.13.2 cargo-fuzz
 
-      - name: Audit priority-result fusion coverage
-        env:
-          XLSYNTH_TOOLS: /tmp/xlsynth_tools_smoke
-          XLS_DSO_PATH: /usr/lib/libxls-rocky8.so
-          DSLX_STDLIB_PATH: /tmp/xlsynth_tools_smoke/xls/dslx/stdlib
-        # With no corpus arguments, the example proves its deterministic matrix
-        # and fails if required semantic coverage is missing or inconclusive.
-        run: |
-          cargo run --release --manifest-path xlsynth-pir-opt/fuzz/Cargo.toml \
-            --features with-bitwuzla-system --example priority_result_fusion_coverage \
-            --target-dir "$GITHUB_WORKSPACE/target/fuzz-ci"
-
       - name: Build fuzz packages and run each target for 5 seconds
-        env:
-          XLSYNTH_TOOLS: /tmp/xlsynth_tools_smoke
-          XLS_DSO_PATH: /usr/lib/libxls-rocky8.so
-          DSLX_STDLIB_PATH: /tmp/xlsynth_tools_smoke/xls/dslx/stdlib
         run: |
           python3 scripts/run_all_fuzz_tests.py \
             --target-dir "$GITHUB_WORKSPACE/target/fuzz-ci" \
@@ -1080,8 +1039,8 @@ jobs:
 
       - name: Install benchmark build dependencies
         run: |
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" update
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends cmake libclang-dev libz3-dev z3
+          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" --ubuntu-only update
+          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" --ubuntu-only install --no-install-recommends cmake libclang-dev libz3-dev z3
 
       - name: Install protobuf compiler
         uses: ./.github/actions/setup-protoc
@@ -1112,16 +1071,8 @@ jobs:
           cache-on-failure: true
           key: benches-compile-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Download Bitwuzla shared library (rocky8)
-        run: |
-          BASE_URL="https://github.com/xlsynth/boolector-build/releases/download/bitwuzla-binaries-b29041fbbe6318cb4c19a6e11c7616efc4cb4d32"
-          for lib in bitwuzla bitwuzlabb bitwuzlabv bitwuzlals cadical; do
-            src="lib${lib}-rocky8.so"
-            python3 scripts/download_and_verify.py elf "${src}" "${BASE_URL}/${src}"
-            sudo install -m 0644 "${src}" "/usr/lib/lib${lib}.so"
-          done
-          sudo ldconfig || true
-          echo "LIBRARY_PATH=/usr/lib:$LIBRARY_PATH" >> $GITHUB_ENV
+      - name: Set up Bitwuzla
+        uses: ./.github/actions/setup-bitwuzla-linux
 
       - name: Ensure benches compile
         # Let Cargo expand the glob to all named benchmarks and skip implicit lib/bin harnesses.

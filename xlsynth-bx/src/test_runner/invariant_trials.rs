@@ -380,6 +380,7 @@ pub(super) fn run(
     let qc = options.quickcheck;
     let mut report = QuickCheckReport {
         seed: qc.seed,
+        exhaustive: false,
         trials: 0,
         four_valued: qc.cross_check_vastly.then(FourValuedReport::default),
     };

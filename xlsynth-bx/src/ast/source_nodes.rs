@@ -3,13 +3,98 @@
 //! Traverse source annotations and expressions with optional lexical scope
 //! tracking.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    BindingPattern, Expr, ForIterable, ForSyntax, LetBinding, ScopeStatement, Stmt, StructArgument,
-    TestStmt, TestStmtKind, Type, WidthSliceType,
+    BindingPattern, Expr, ForIterable, ForSyntax, Function, LetBinding, Module, ScopeStatement,
+    Stmt, StructArgument, TestStmt, TestStmtKind, Type, WidthSliceType,
 };
 use SourceNode::{Annotation, Expression, Iterable, Statement, TestStatement};
+
+/// Nominal types available before elaboration for declaration order and
+/// layout dependencies. Leave generic results to the ordinary type checker.
+#[derive(Default)]
+pub(crate) struct ReceiverTypes<'m> {
+    records: BTreeMap<&'m str, &'m str>,
+}
+
+impl<'m> ReceiverTypes<'m> {
+    pub(crate) fn new(module: &'m Module) -> Self {
+        let mut types = Self::default();
+        if !module.functions.iter().any(|f| f.receiver_type().is_some()) {
+            return types;
+        }
+        for def in &module.structs {
+            if !def.is_parametric() {
+                types.records.insert(&def.name, &def.name);
+            }
+        }
+        for alias in &module.type_aliases {
+            if let Type::Named(name) = &alias.ty
+                && let Some(record) = types.get(name)
+            {
+                types.records.insert(&alias.name, record);
+            }
+        }
+        for f in &module.functions {
+            if f.has_inferred_parametrics() {
+                continue;
+            }
+            let record = match &f.result {
+                Type::Named(name) if name == "Self" => f.receiver_type(),
+                Type::Named(name) => types.get(name),
+                _ => None,
+            };
+            if let Some(record) = record {
+                types.records.insert(&f.name, record);
+            }
+        }
+        for c in &module.constants {
+            let record = match &c.ty {
+                Some(Type::Named(name)) => types.get(name),
+                Some(_) => None,
+                None => types.receiver(&c.value, |name| types.get(name)),
+            };
+            if let Some(record) = record {
+                types.records.insert(&c.name, record);
+            }
+        }
+        types
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&'m str> {
+        self.records.get(name).copied()
+    }
+
+    /// Resolve a bounded receiver chain using each method's declared result.
+    pub(crate) fn receiver(
+        &self,
+        mut expr: &Expr,
+        lookup: impl Fn(&str) -> Option<&'m str>,
+    ) -> Option<&'m str> {
+        let mut methods = Vec::new();
+        while let Expr::MethodCall { name, args } = expr {
+            methods.push(name);
+            expr = args.first()?;
+        }
+        let mut record = match expr {
+            Expr::Name(name)
+            | Expr::Struct { name, .. }
+            | Expr::Call { name, .. }
+            | Expr::Zero(Type::Named(name)) => lookup(name),
+            Expr::TypeBuiltin { name, types, .. }
+                if matches!(name.as_str(), "from_bits" | "all_ones!") =>
+            {
+                lookup(types.first()?.constructor_head()?)
+            }
+            _ => None,
+        }?;
+        for method in methods.into_iter().rev() {
+            record = self.get(&Function::method_name(record, method))?;
+        }
+        Some(record)
+    }
+}
 
 /// A source node whose children can contain value expressions.
 #[derive(Clone, Copy)]
@@ -178,7 +263,10 @@ impl<'a> SourceNode<'a> {
                 Expr::Range { start, limit, .. } => {
                     pending.extend([limit.as_ref(), start.as_ref()].map(Expression));
                 }
-                Expr::Array(args) | Expr::Tuple(args) | Expr::Call { args, .. } => {
+                Expr::Array(args)
+                | Expr::Tuple(args)
+                | Expr::Call { args, .. }
+                | Expr::MethodCall { args, .. } => {
                     pending.extend(args.iter().map(Expression));
                 }
                 Expr::ArrayLiteral {
@@ -280,6 +368,12 @@ impl<'a> SourceNode<'a> {
                             }
                             ScopeStatement::ConstAssert(assertion) => {
                                 pending.push(Expression(&assertion.predicate));
+                            }
+                            ScopeStatement::TestAssert {
+                                actual, expected, ..
+                            } => {
+                                pending.extend(expected.iter().map(Expression));
+                                pending.push(Expression(actual));
                             }
                             ScopeStatement::Expression(expr) => pending.push(Expression(expr)),
                         }

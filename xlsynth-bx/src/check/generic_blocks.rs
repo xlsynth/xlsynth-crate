@@ -183,6 +183,7 @@ impl BlockPortTypes {
                 .iter()
                 .zip(&self.params)
                 .map(|(src, p)| Param {
+                    location: src.location.clone(),
                     name: p.name.clone(),
                     ty: minimum_type(&src.ty, &p.ty, formals),
                 })

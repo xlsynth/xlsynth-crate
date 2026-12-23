@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Resolve each occurrence to a declaration in the current editor snapshot.
+//! Disk sources are cached for one request, so a subsequent request sees edits.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use lsp_server::{ErrorCode, Request, Response};
+use lsp_types::request::{
+    DocumentSymbolRequest, GotoDefinition, GotoTypeDefinition, HoverRequest, References,
+    Request as _,
+};
+use lsp_types::{
+    DocumentSymbolParams, Location, Range, ReferenceParams, TextDocumentPositionParams, Url,
+};
+use serde_json::json;
+use walkdir::WalkDir;
+use xlsynth_bx::{EditorImport, EditorResolver, editor_file_identity};
+
+use super::index::{DeclarationKind, EditorBinding};
+use super::symbols::Source;
+use super::{Workspace, file_path};
+
+/// A module target has no name token in its own file.
+struct Target {
+    file: Arc<Source>,
+    id: Option<usize>,
+}
+
+impl Target {
+    fn location(&self) -> Option<Location> {
+        let uri = Url::from_file_path(&self.file.path).ok()?;
+        let range = self
+            .id
+            .map_or_else(Range::default, |i| self.file.range(i..i + 1));
+        Some(Location::new(uri, range))
+    }
+}
+
+/// The open buffers and all imports visited while answering one request.
+struct Lookup<'a> {
+    workspace: &'a Workspace,
+    root: PathBuf,
+    resolver: Option<EditorResolver<'a>>,
+    imports: BTreeMap<(PathBuf, String), Option<EditorImport>>,
+    files: BTreeMap<PathBuf, Arc<Source>>,
+}
+
+impl Workspace {
+    pub(crate) fn navigation(&self, request: Request, cancelled: impl Fn() -> bool) -> Response {
+        let mut lookup = Lookup {
+            workspace: self,
+            root: PathBuf::new(),
+            resolver: None,
+            imports: BTreeMap::new(),
+            files: BTreeMap::new(),
+        };
+        let params = request.params;
+        let result = match request.method.as_str() {
+            DocumentSymbolRequest::METHOD => serde_json::from_value::<DocumentSymbolParams>(params)
+                .map(|p| {
+                    lookup
+                        .open(&p.text_document.uri)
+                        .map(|file| file.document_symbols())
+                }),
+            References::METHOD => serde_json::from_value::<ReferenceParams>(params).map(|p| {
+                let (target, _) = lookup.selection(p.text_document_position)?;
+                Some(json!(lookup.references(
+                    target,
+                    p.context.include_declaration,
+                    cancelled
+                )))
+            }),
+            GotoDefinition::METHOD => serde_json::from_value(params).map(|p| {
+                let (target, _) = lookup.selection(p)?;
+                Some(json!(target.location()?))
+            }),
+            GotoTypeDefinition::METHOD => serde_json::from_value(params).map(|p| {
+                let (target, _) = lookup.selection(p)?;
+                Some(json!(lookup.ty(target, 0)?.location()?))
+            }),
+            HoverRequest::METHOD => serde_json::from_value(params).map(|p| {
+                let (target, range) = lookup.selection(p)?;
+                let content = target.file.hover(target.id?)?;
+                Some(json!({
+                    "contents": {"kind": "markdown", "value": content},
+                    "range": range
+                }))
+            }),
+            method => {
+                return Response::new_err(
+                    request.id,
+                    ErrorCode::MethodNotFound as i32,
+                    format!("Unsupported method '{method}'"),
+                );
+            }
+        };
+        match result {
+            Ok(value) => Response::new_ok(request.id, value),
+            Err(e) => Response::new_err(request.id, ErrorCode::InvalidParams as i32, e.to_string()),
+        }
+    }
+}
+
+// Bound cyclic aliases and self-referential bindings in partially typed files.
+const MAX_LOOKUP_DEPTH: usize = 48;
+
+impl Lookup<'_> {
+    fn open(&mut self, uri: &Url) -> Option<Arc<Source>> {
+        let path = file_path(uri)?;
+        self.workspace.texts.get(&path)?;
+        self.source(&path, None)
+    }
+
+    fn selection(&mut self, p: TextDocumentPositionParams) -> Option<(Target, Range)> {
+        let file = self.open(&p.text_document.uri)?;
+        let i = file.at(p.position)?;
+        let (root, _) = self.workspace.texts.get_key_value(&file.path)?;
+        self.root = root.clone();
+        self.resolver = EditorResolver::new(root, &self.workspace.texts);
+        Some((self.resolve(&file, i, 0)?, file.range(i..i + 1)))
+    }
+
+    /// Only cache syntax. Resolve imports relative to the requesting root,
+    /// even if the imported file also has its own open editor.
+    fn source(&mut self, path: &Path, contains: Option<&str>) -> Option<Arc<Source>> {
+        if let Some(doc) = self.workspace.documents.get(path) {
+            return doc
+                .index
+                .get_or_init(|| {
+                    Source::parse(path.to_owned(), self.workspace.texts[path].clone()).map(Arc::new)
+                })
+                .clone();
+        }
+        if let Some(file) = self.files.get(path) {
+            return Some(file.clone());
+        }
+        let text = match self.workspace.texts.get(path) {
+            Some(text) => text.clone(),
+            None => fs::read_to_string(path).ok()?,
+        };
+        if contains.is_some_and(|name| !text.contains(name)) {
+            return None;
+        }
+        let file = Arc::new(Source::parse(path.to_owned(), text)?);
+        // Cache imports, but do not retain every file with a matching word
+        // for the duration of a workspace-wide reference search.
+        if contains.is_none() {
+            self.files.insert(path.to_owned(), file.clone());
+        }
+        Some(file)
+    }
+
+    /// Follow named types, return types, aliases and simple field projections.
+    fn ty(&mut self, target: Target, depth: usize) -> Option<Target> {
+        if depth >= MAX_LOOKUP_DEPTH {
+            return None;
+        }
+        let file = &target.file;
+        let kind = file.index.kind(target.id?);
+        if matches!(kind, DeclarationKind::Struct | DeclarationKind::Enum) {
+            return Some(target);
+        }
+        let resolved = file
+            .type_name(target.id?)
+            .and_then(|i| self.resolve(file, i, depth + 1))
+            .and_then(|t| self.ty(t, depth + 1));
+        if resolved.is_none() && kind == DeclarationKind::TypeAlias {
+            Some(target)
+        } else {
+            resolved
+        }
+    }
+
+    fn resolve(&mut self, file: &Arc<Source>, i: usize, depth: usize) -> Option<Target> {
+        if depth >= MAX_LOOKUP_DEPTH {
+            return None;
+        }
+        match file.binding(i)? {
+            EditorBinding::DefinedHere(id) => Some(Target {
+                file: file.clone(),
+                id: Some(id),
+            }),
+            EditorBinding::Imported { name, import } => {
+                let resolver = self.resolver.as_ref()?;
+                // Two aliased imports may have identical final path tokens.
+                let key = (file.path.clone(), name.to_owned());
+                let import = self
+                    .imports
+                    .entry(key)
+                    .or_insert_with(|| {
+                        self.workspace.settings.with_imports(
+                            &self.workspace.folders,
+                            &self.root,
+                            |options| resolver.resolve(import, &self.root, options),
+                        )
+                    })
+                    .clone()?;
+                let path = std::path::absolute(&import.path).ok()?;
+                let file = self.source(&path, None)?;
+                let id = match &import.member {
+                    Some(member) => Some(*file.index.globals.get(member)?),
+                    None => None,
+                };
+                Some(Target { file, id })
+            }
+            EditorBinding::MemberOf { receiver, method } => {
+                let name = file.word(i);
+                let owner = self.resolve(file, receiver, depth + 1)?;
+                let (file, id) = if owner.id.is_none() {
+                    let id = *owner.file.index.globals.get(name)?;
+                    (owner.file, id)
+                } else {
+                    let ty = self.ty(owner, depth + 1)?;
+                    let id = ty.file.index.member(ty.id?, name, method)?;
+                    (ty.file, id)
+                };
+                Some(Target { file, id: Some(id) })
+            }
+        }
+    }
+
+    /// A public alias may expose fields or variants of a private type.
+    /// Filter by spelling first, then require the same source and name token.
+    fn references(
+        &mut self,
+        target: Target,
+        include: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Vec<Location> {
+        let Some(id) = target.id else {
+            return Vec::new();
+        };
+        let name = target.file.word(id);
+        let target_path = editor_file_identity(&target.file.path);
+        let mut paths = BTreeMap::from([(target_path.clone(), target.file.path.clone())]);
+        let symbol = &target.file.index.locations.declarations[&id];
+        if symbol.public
+            || matches!(
+                target.file.index.kind(id),
+                DeclarationKind::Field | DeclarationKind::EnumMember
+            )
+        {
+            for path in self.workspace.texts.keys() {
+                if cancelled() {
+                    return Vec::new();
+                }
+                paths.insert(editor_file_identity(path), path.clone());
+            }
+            for folder in &self.workspace.folders {
+                let entries = WalkDir::new(folder).into_iter().filter_entry(|entry| {
+                    let name = entry.file_name().to_string_lossy();
+                    entry.depth() == 0
+                        || !name.starts_with('.')
+                            && !matches!(name.as_ref(), "target" | "node_modules")
+                });
+                for entry in entries.flatten() {
+                    if cancelled() {
+                        return Vec::new();
+                    }
+                    if entry.file_type().is_file()
+                        && entry.path().extension().is_some_and(|e| e == "bx")
+                    {
+                        paths
+                            .entry(editor_file_identity(entry.path()))
+                            .or_insert_with(|| entry.into_path());
+                    }
+                }
+            }
+        }
+        let mut locations = Vec::new();
+        for (identity, path) in paths {
+            if cancelled() {
+                return Vec::new();
+            }
+            if self.root.parent() != path.parent() {
+                self.imports.clear();
+            }
+            self.root.clone_from(&path);
+            let Some(file) = self.source(&path, Some(name)) else {
+                continue;
+            };
+            let Ok(uri) = Url::from_file_path(&path) else {
+                continue;
+            };
+            for i in file.occurrences(name) {
+                if !include && identity == target_path && i == id {
+                    continue;
+                }
+                if let Some(found) = self.resolve(&file, i, 0)
+                    && found.id == Some(id)
+                    && (found.file.path == target.file.path
+                        || editor_file_identity(&found.file.path) == target_path)
+                {
+                    locations.push(Location::new(uri.clone(), file.range(i..i + 1)));
+                }
+            }
+        }
+        locations
+    }
+}

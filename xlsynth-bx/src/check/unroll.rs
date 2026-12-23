@@ -2179,6 +2179,14 @@ impl BodyChecker<'_, '_> {
                         ScopeStatement::ConstAssert(assertion) => {
                             self.check_expr_names(&assertion.predicate, &names)?;
                         }
+                        ScopeStatement::TestAssert {
+                            actual, expected, ..
+                        } => {
+                            self.check_expr_names(actual, &names)?;
+                            if let Some(expected) = expected {
+                                self.check_expr_names(expected, &names)?;
+                            }
+                        }
                         ScopeStatement::Expression(expr) => self.check_expr_names(expr, &names)?,
                     }
                 }
@@ -2234,6 +2242,7 @@ impl BodyChecker<'_, '_> {
             Expr::Tuple(items)
             | Expr::Array(items)
             | Expr::ArrayLiteral { members: items, .. }
+            | Expr::MethodCall { args: items, .. }
             | Expr::Call { args: items, .. }
             | Expr::MapBeforeUse { args: items, .. } => {
                 if let Expr::ArrayLiteral {

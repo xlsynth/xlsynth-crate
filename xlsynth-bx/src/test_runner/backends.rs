@@ -230,7 +230,7 @@ pub(super) fn run_unit(
             active_low,
             trace: None,
         }
-        .execute(&program.steps)
+        .execute(program.steps())
     };
     let top = &program.harness;
     let from_x = options.block_backend == BlockBackend::Vastly;

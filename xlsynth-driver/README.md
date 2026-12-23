@@ -67,10 +67,8 @@ the optimizer returns PIR, so the requested lowering applies.
 Conversion uses the PIR parser for functions and blocks. For pipeline
 block dumps, `--output_block_ir_path` requires a toolchain with `codegen_main`.
 
-Only generated IR results are formatted. Input copies, replay state,
-temporary compiler files and cost measurements keep their original
-representation. The separate `ir-mcmc-opt --extension-costing-mode`
-option controls how optimization candidates are scored.
+Only generated IR results are formatted. Input copies, temporary compiler
+files and cost measurements keep their original representation.
 
 ## Subcommands
 
@@ -592,10 +590,52 @@ register or instantiates a child that needs reset. Explicit `clk, rst`
 signatures require `#![allow(block_reset_signal)]` in their defining BX file.
 Both reset flags apply to inferred and explicit ports.
 
-### `bx-test` runs BX unit tests, clocked QuickChecks and invariants
+### `bx-fn-eval` evaluates a BX function over an input file
 
-Runs the `#[test] fn`, `#[test] block`, `#[quickcheck] block`, and
-`#[invariant] block` declarations in the input file.
+Evaluates a function once per `.irvals` record and prints one typed XLS IR
+result per line, in input order. For example, given this `math.bx`:
+
+```text
+fn add(a: u8, b: u8) -> u8 { a + b }
+```
+
+```shell
+cat > inputs.irvals <<EOF
+(bits[8]:1, bits[8]:2)
+(bits[8]:3, bits[8]:4)
+EOF
+xlsynth-driver bx-fn-eval math.bx --top add --input-ir-path inputs.irvals
+# bits[8]:3
+# bits[8]:7
+```
+
+- `--top <FUNCTION>` (required) names an ordinary, non-parametric free
+  function defined in the input file. It can be private or `pub`. Blocks,
+  methods, tests, properties, externs, and imported functions are not entry
+  points. A concrete wrapper can call a parametric helper.
+- `--input-ir-path <PATH>` (required) reads either positional tuples or named
+  argument sets. Use one form throughout the file. Named records must supply
+  each BX parameter exactly once, in any order: `{b: bits[8]:2, a: bits[8]:1}`
+  is equivalent to the first tuple above. A single positional argument still
+  needs parentheses, for example `(bits[8]:42)`.
+- `--eval-mode <interp|pir-interp|jit>` defaults to `interp`, as in
+  `dslx-fn-eval`. In BX, `interp` and `pir-interp` both use the native PIR
+  interpreter. `jit` compiles once with Cranelift for the entire file and
+  fails for unsupported types such as zero-length arrays rather than falling
+  back to the interpreter.
+- `--link-ir <PACKAGE>` supplies IR implementations of BX externs. Only
+  externs reached by the selected function need implementations. The default
+  is an empty package.
+- `--dslx-path 'dir1;dir2'` and `--dslx-stdlib-path <DIR>` override toolchain
+  import paths as in [`bx2ir`](#bx2ir-bx-to-block-ir). The input file's
+  directory is also searched.
+- `--warnings-as-errors[=true|false]` defaults to `true`. Set it to `false`
+  to print BX warnings to stderr and continue.
+
+### `bx-test` runs BX unit tests, QuickChecks and invariants
+
+Runs the `#[test] fn`, `#[test] block`, `#[quickcheck] fn`,
+`#[quickcheck] block`, and `#[invariant] block` declarations in the input file.
 Results are reported in declaration order and each test starts with fresh state.
 Imported modules provide functions, blocks, types, and constants. Run
 `bx-test` on a library's own file to execute its tests.
@@ -611,6 +651,9 @@ xlsynth-driver bx-test design.bx --dslx-path='lib;models' --link-ir=externs.ir
 The command writes each test's result and the pass/fail counts to stdout.
 An assertion failure produces a source diagnostic on stderr. The remaining
 tests still run, and the command exits with a nonzero status if any test fails.
+Function QuickChecks run directly in the PIR interpreter. They use the same
+seed and trial count as block QuickChecks, but ignore simulator selection
+and have no four-valued run.
 
 - `--dslx-path 'dir1;dir2'` sets the BX and DSLX import directories, overriding
   the toolchain search path. The input file's directory is also searched.
@@ -624,7 +667,7 @@ tests still run, and the command exits with a nonzero status if any test fails.
   block hierarchy. The default is active-high. Tests use synchronous reset
   and `tick!(rst: true)` asserts reset at an edge with either polarity.
 - `--block-backend <cranelift|pir|vastly>` selects the primary simulator for
-  clocked unit tests and QuickCheck. The default is Cranelift. `pir` runs
+  clocked unit tests and block QuickChecks. The default is Cranelift. `pir` runs
   the PIR interpreter. `vastly` runs generated SystemVerilog and checks
   unknown power-up state. Unit tests start DUT registers at zero with
   Cranelift or PIR, and at X with Vastly. Sampling an unknown value fails
@@ -639,14 +682,20 @@ tests still run, and the command exits with a nonzero status if any test fails.
   to PIR for unsupported types or operations only when running alone.
   Invariants keep PIR as primary. If the requested peer is PIR, the
   selected block backend becomes the peer for invariants.
-- `--quickcheck-trials <COUNT>` sets the positive number of concrete trials per
-  QuickCheck or invariant block. The default is 100. A concrete failure stops that property.
+- `--quickcheck-trials <COUNT>` sets the default number of random trials per
+  QuickCheck or invariant (positive, default 1,000). A concrete failure stops
+  that property. A function or block may override the count with
+  `#[quickcheck(test_count=N)]`. A function may instead request
+  `#[quickcheck(exhaustive)]` for up to 48 input bits.
 - `--invariant-cycles <COUNT>` sets the positive number of sampled cycles per
   invariant trial. The default is 16.
-- `--seed <U64>` seeds parameter and DUT register generation for each property.
-  The default is 0. Rerun with the same seed and trial count to reproduce a failure.
+- `--seed <U64>` seeds parameter and DUT register generation for each randomized
+  property. By default the command chooses one fresh seed and prints it with
+  each result. To replay a failure, rerun with the same options and the printed
+  seed, for example `xlsynth-driver bx-test design.bx --seed=42`. Zero is a
+  valid explicit seed. Exhaustive cases do not use a seed.
 - `--cross-check-vastly` is a legacy shorthand for selecting Vastly as the
-  peer and also reporting X runs for QuickCheck and invariants. It cannot
+  peer and also reporting X runs for block QuickChecks and invariants. It cannot
   be combined with `--cross-check-backend`.
 - `--max-rtl-expansion-nodes <COUNT>` limits the additional IR nodes used to expand
   maps, counted loops, and nested calls in each test or property run with
@@ -659,7 +708,9 @@ clamping out-of-range reads and skipping out-of-range updates.
 
 See the [BX unit test examples](../xlsynth-bx/README.md#unit-tests) for
 combinational assertions and a clocked test with a table of drive/expect pairs.
-The [clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
+The [function QuickCheck example](../xlsynth-bx/README.md#function-quickcheck-properties)
+checks an arithmetic property. The
+[clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
 checks a counter against a reference using a randomly generated sequence of drives.
 
 ### `bx-prove-validity` checks a block's validity contract
@@ -698,14 +749,15 @@ inconclusive results and errors return a nonzero exit status.
   The default is active-high. Traces print `rst=true` for an asserted reset
   with either polarity.
 
-### `bx-prove-quickcheck` proves bounded clocked properties
+### `bx-prove-quickcheck` proves function and block properties
 
-Proves the `#[quickcheck] block` declarations in a BX file. The command unrolls
-each property's ticks into word-level IR and asks an SMT solver whether any
-legal stimulus and initial DUT register state can fail an assertion or
-return `false`. For `assumed_in_bounds=true`, it also checks whether
+Proves the `#[quickcheck] fn` and `#[quickcheck] block` declarations in a BX file.
+The SMT solver checks whether any legal arguments can make an assertion
+fail or the property return `false`. For a block, the command unrolls the
+ticks into word-level IR and checks all possible initial DUT register values.
+For `assumed_in_bounds=true`, it also checks whether
 substituting arbitrary results for out-of-range accesses can change a
-sampled value, an active hardware assertion or a committed register. A property can
+sampled value, an active hardware assertion or a committed register. A block can
 tick inside a loop over a fixed-size array. Stimulus
 can control reset, load enables, and the values sampled at each edge.
 
@@ -730,15 +782,16 @@ xlsynth-driver bx-prove-quickcheck design.bx --solver=bitwuzla --time-limit-ms=3
 - `--reset-active-low[=true|false]` configures synchronous reset polarity for
   the block hierarchy. The default is active-high.
 
-For a failed reference assertion or property, BX replays the original
-circuit and prints the stimulus trace. If only the bounds observability
-check fails, BX reports the solver's inputs, initial register values and
-arbitrary values for marked accesses without replay. A solver that
-returns unknown, an unsupported property, or a property
-that exceeds the expansion limit yields an inconclusive result. The command
-checks the remaining properties and exits successfully when it finds at least one and proves
-every property for the number of edges specified in its body. A clocked
-counter example and the current proof limits are in the
+For a failed reference assertion or property, BX replays the counterexample
+and reports the failing check and named inputs. For a block, the report
+also includes initial register values and a stimulus trace. If only the
+bounds observability check fails, BX reports the solver's inputs, any initial
+register values and arbitrary values for marked accesses without replay.
+
+The result is inconclusive if the solver returns unknown, the property is
+unsupported or the proof exceeds the expansion limit. The command checks
+the remaining properties and exits successfully only if it finds at least
+one property and proves them all. See the clocked counter example and proof limits in the
 [BX guide](../xlsynth-bx/README.md#bounded-proofs-for-clocked-properties).
 
 ### `bx-prove-invariant` checks per-cycle properties and their helper lemmas
@@ -3158,157 +3211,6 @@ xlsynth-driver --toolchain ~/xlsynth-toolchain.toml ir-inline \
   --top main \
   --unroll=true
 ```
-
-### `ir-mcmc-opt`: optimize PIR IR with MCMC
-
-Runs the PIR MCMC optimizer and emits optimization artifacts to an output
-directory (`best.ir`, `best.opt.ir`, `best.g8r`, `best.stats.json`,
-`orig.ir`, `orig.opt.ir`, `orig.g8r`, `orig.stats.json`,
-`trajectory.cNNN.jsonl`). Supported unconstrained runs also emit
-a minimizable raw winning-provenance artifact under `winning-lineage/`
-(`manifest.json` plus inspectable raw state packages in `states/`).
-
-This subcommand is the user-facing CLI for PIR MCMC optimization.
-
-- Required:
-  - `<input_path>` – input PIR `.ir` file.
-  - `-n, --iters <ITERS>` – MCMC iterations.
-- Common options:
-  - `-o, --output <OUTPUT_DIR>` – artifact directory (temporary directory if omitted).
-  - `--top <TOP>` – optional top override, matching `ir2g8r`.
-  - `--metric <nodes|g8r-nodes|g8r-nodes-times-depth|g8r-nodes-times-depth-times-toggles|g8r-le-graph|g8r-le-graph-times-nodes|g8r-le-graph-times-product|g8r-weighted-switching|g8r-nodes-times-weighted-switching-no-depth-regress|g8r-post-and-nodes|g8r-post-and-nodes-times-depth|g8r-post-and-nodes-times-depth-times-toggles|g8r-post-le-graph|g8r-post-le-graph-times-and-nodes|g8r-post-le-graph-times-product|g8r-post-weighted-switching|g8r-post-and-nodes-times-weighted-switching-no-depth-regress>` – objective (default: `nodes`).
-  - `--extension-costing-mode <preserve|desugar>` – controls how PIR extension ops are projected before XLS optimization and g8r costing (default: `preserve`). Use `desugar` when the run should score and record best artifacts through standard non-extension XLS IR, which is more source-grounded for DSLX follow-up.
-  - `--g8r-postprocess-program <PATH>` – external postprocessor for the `g8r-post-*` metric family. It is invoked as `<PATH> <input.aig> --output-path <output.aig>`, where the input is binary AIGER and the output may be ASCII or binary AIGER. Diagnostics should go to stderr.
-  - Gate-lowering flags are shared with `ir2g8r` / `ir2gates`, with the same defaults: `--fold`, `--hash`, `--track-pir-node-ids`, `--enable-rewrite-carry-out`, `--enable-rewrite-prio-encode`, `--enable-rewrite-nary-add`, `--enable-rewrite-mask-low`, `--enable-formal-array-alias-analysis`, `--unsafe-gatify-gate-operation`, `--adder-mapping`, `--mul-adder-mapping`, `--fraig`, `--reassociation`, `--cut-db-rewrite`, `--cut-db-enable-large-cone-bottom-up-rewrite`, `--max-fraig-sim-samples`, `--gate-formal-backend`, `--cadical-terminate-limit`, `--compute-graph-logical-effort`, `--graph-logical-effort-beta1`, `--graph-logical-effort-beta2`, `--toggle-sample-count`, and `--toggle-seed`.
-  - `--verify-origin-alignment` – rerun the exact scored origin package through the external canonical flow (`ir2g8r`, optional postprocessor, then `aig-stats`) and compare it with the in-process MCMC origin score. It writes that `scored.ir`, the exact commands, plus `raw.*`, `post.*`, and `comparison.json` artifacts under `<output>/origin-alignment/`.
-  - `--max-delay <LEVELS>` – optional hard cap on gate depth for gate-based objectives. It applies to raw `g8r_depth` for `g8r-*` metrics and postprocessed depth for `g8r-post-*` metrics. When the starting design violates the cap, the search runs in feasibility-first mode until it reaches the feasible region.
-  - `--max-area <GATES>` – optional hard cap on gate count for gate-based objectives. It applies to raw `g8r_nodes` for `g8r-*` metrics and postprocessed AND-node count for `g8r-post-*` metrics.
-  - At most one of `--max-delay` and `--max-area` may be specified. `--max-area` is also incompatible with `g8r-nodes-times-weighted-switching-no-depth-regress` and `g8r-post-and-nodes-times-weighted-switching-no-depth-regress`, because those objectives already impose a depth cap.
-  - `--toggle-stimulus <IRVALS_PATH>` – `.irvals` file containing one positional tuple or named argument set per line; named entries must exactly match the selected IR function's parameter names. This is required for toggle/stimulus-based metrics (`g8r-nodes-times-depth-times-toggles`, `g8r-weighted-switching`, `g8r-nodes-times-weighted-switching-no-depth-regress`, `g8r-post-and-nodes-times-depth-times-toggles`, `g8r-post-weighted-switching`, and `g8r-post-and-nodes-times-weighted-switching-no-depth-regress`) and invalid with other metrics.
-  - `--switching-beta1 <BETA1>` – linear load coefficient for weighted-switching objectives (default: `1.0`).
-  - `--switching-beta2 <BETA2>` – quadratic load coefficient for weighted-switching objectives (default: `0.0`).
-  - `--switching-primary-output-load <LOAD>` – additional load per primary-output use for weighted-switching objectives (default: `1.0`).
-  - `--threads <THREADS>` – number of parallel chains (default: host CPU count).
-  - `--chain-strategy <independent|explore-exploit>` – multi-chain policy (default: `independent`).
-  - `--checkpoint-iters <N>` – synchronization/checkpoint interval (default: `5000`).
-  - `--progress-iters <N>` – progress log interval; `0` disables (default: `1000`).
-  - `-S, --seed <SEED>` – RNG seed (default: `1`).
-  - `--initial-temperature <TEMP>` – MCMC initial temperature (default: `5.0`).
-  - `--formal-oracle <true|false>` – enable formal equivalence oracle (default: `true`).
-
-Example:
-
-```shell
-xlsynth-driver ir-mcmc-opt my_design.ir \
-  --iters 20000 \
-  --metric g8r-nodes-times-depth \
-  --extension-costing-mode desugar \
-  --threads 8 \
-  --output /tmp/pir-mcmc-artifacts
-```
-
-Postprocessed-g8r example:
-
-```shell
-xlsynth-driver ir-mcmc-opt my_design.ir \
-  --iters 20000 \
-  --metric g8r-post-and-nodes-times-depth \
-  --g8r-postprocess-program ./g8r-abc \
-  --threads 8 \
-  --output /tmp/pir-mcmc-artifacts
-```
-
-When `--g8r-postprocess-program` is set, the artifact directory also includes
-postprocessed AIGER snapshots and stats such as `orig.post.aig`,
-`orig.post.stats.json`, `best.post.aig`, and `best.post.stats.json`.
-
-Toggle-aware objective example:
-
-```shell
-xlsynth-driver ir-mcmc-opt my_design.ir \
-  --iters 20000 \
-  --metric g8r-nodes-times-depth-times-toggles \
-  --toggle-stimulus my_design.irvals \
-  --threads 8 \
-  --output /tmp/pir-mcmc-artifacts
-```
-
-Weighted switching + node-count objective (without depth regression) example:
-
-```shell
-xlsynth-driver ir-mcmc-opt my_design.ir \
-  --iters 20000 \
-  --metric g8r-nodes-times-weighted-switching-no-depth-regress \
-  --toggle-stimulus my_design.irvals \
-  --switching-beta1 1.0 \
-  --switching-beta2 0.0 \
-  --switching-primary-output-load 1.0 \
-  --threads 8 \
-  --output /tmp/pir-mcmc-artifacts
-```
-
-Area minimization under a delay cap example:
-
-```shell
-xlsynth-driver ir-mcmc-opt my_design.ir \
-  --iters 20000 \
-  --metric g8r-nodes \
-  --max-delay 180 \
-  --threads 8 \
-  --output /tmp/pir-mcmc-artifacts
-```
-
-Only newly recorded unconstrained runs can be minimized. Explicit area/delay
-caps and objectives with implicit feasibility caps still run normally, but do
-not emit `winning-lineage/`.
-
-### `ir-mcmc-minimize`: minimize stored PIR MCMC winning provenance
-
-Loads the `winning-lineage/` provenance artifact from a previous `ir-mcmc-opt` output
-directory and emits minimized witness artifacts to a separate directory.
-Schema 5 records whether bottom-up area rewriting was enabled when the run scored
-its circuits. For schema 4 manifests that omit this setting, the minimizer
-disables the bottom-up pass.
-
-- Required:
-  - `<run_dir>` - prior `ir-mcmc-opt` output directory containing `winning-lineage/`.
-  - `-o, --output <OUTPUT_DIR>` - directory for minimized witness artifacts.
-- Prefix mode:
-  - `--retain-win-fraction <FRACTION>` - select the earliest historical prefix that retains the requested fraction of the discovered objective win, in `[0, 1]`.
-- Guided frontier mode:
-  - `--budget-step <N>` - provenance-action spacing for requested budgets.
-  - `--max-actions <N>` - largest requested provenance-action budget.
-  - `--rollouts-per-budget <N>` - guided short rollouts attempted per requested budget.
-  - `--seed <SEED>` - optional frontier RNG seed override; defaults to the source artifact seed.
-  - `--witness-kind-boost <BOOST>` - extra proposal weight per occurrence of a transform kind in the long witness (default: `4.0`).
-  - `--proposal-attempts-per-rewrite <N>` - proposal-attempt cap per accepted rewrite in each rollout (default: `64`).
-- External-postprocessor artifacts:
-  - `--allow-artifact-postprocess-program` - opt in to executing the external g8r postprocessor path recorded in `winning-lineage/manifest.json`. Required when minimizing a run produced with `--g8r-postprocess-program`.
-
-Prefix example:
-
-```shell
-xlsynth-driver ir-mcmc-minimize /tmp/pir-mcmc-artifacts \
-  --retain-win-fraction 0.8 \
-  --output /tmp/pir-mcmc-minimized
-```
-
-Guided frontier example:
-
-```shell
-xlsynth-driver ir-mcmc-minimize /tmp/pir-mcmc-artifacts \
-  --budget-step 4 \
-  --max-actions 16 \
-  --rollouts-per-budget 256 \
-  --output /tmp/pir-mcmc-frontier
-```
-
-Prefix mode writes `witness.ir`, `witness.opt.ir`, `witness.g8r`,
-`witness.stats.json`, and `summary.json`. Guided frontier mode writes one
-`budget-NNNN/` witness subtree per requested budget plus a top-level
-`summary.json` comparing the guided result against the historical-prefix
-baseline at each budget. Frontier search currently supports only objectives that
-can be recomputed from the durable artifact without external stimulus.
 
 ### `ir2pipeline`: IR to pipelined Verilog
 

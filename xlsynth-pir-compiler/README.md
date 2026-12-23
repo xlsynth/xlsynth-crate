@@ -47,6 +47,14 @@ The same local passes run on standalone functions and block graphs. Block
 scheduling retains output, register-write and event roots. CLIF capture
 uses the JIT pipeline. AOT compilation keeps its original call graph.
 
+During Cranelift lowering, scalar values have zero bits above their PIR
+width. This lets bitwise AND, OR, XOR and concat omit a final mask. A
+one-bit selector can serve directly as the condition for a two-way select.
+Wide concats assemble each 64-bit word before storing it. Signed and
+unsigned products up to 128 bits use native instructions. Larger products
+use an allocation-free runtime loop over 64-bit words that stops at the
+requested width.
+
 Use `initial_state(RegisterInit::AllZeros)`, seeded `Random`, or `Supplied`
 register values to start. Pass the state and one `IrValue` per data input to
 `step`. The `inputs()`, `outputs()`, and `registers()` slices describe the
@@ -68,6 +76,14 @@ and read selected outputs using `output(index)`. To bind a caller's port order o
 `read_output`. Bindings and snapshots belong to the compiled block that made
 them. Output reads return owned values. Wide operations, materializing typed
 outputs, and event collection can allocate.
+
+For [generated BX bindings](../xlsynth-bx/README.md#driving-a-bx-block-from-rust),
+`NativeBlock` wraps the same continuation. At construction it checks the
+top-level port names and order, field offsets, bit widths and array lengths.
+Nested IR tuples do not retain member names. Each `tick()` passes pointers to the
+fields of `inputs` directly to the JIT, clearing only padding inside ports.
+`outputs()?` borrows the sampled output record. Neither operation requires
+converting the ports to `IrValue`.
 
 Ordinary registers occupy two aligned buffers with identical layouts.
 Each retained stateful child receives one pointer into the current buffer

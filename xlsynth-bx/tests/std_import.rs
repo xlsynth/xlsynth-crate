@@ -107,11 +107,13 @@ block products(clk, valid: bool, a: u8, b: u5, c: u12) -> Results {
 fn aggregate_and_wide_results_survive_separate_checking_and_lowering() {
     let source = r#"
 use std;
+// A compound expression can still supply its own width, unlike a bare literal.
+const_assert!(std::sizeof(1 + 2) == u32:2);
 block indices(clk, xs: (sN[80],)[2]) -> (u32, (sN[80],))[2] {
     std::enumerate(xs)
 }
 block rounding(clk, x: u32) -> u32 {
-    std::round_up_to_nearest(x, u32:4)
+    std::round_up_to_nearest(x, 4)
 }"#;
     let checked = check_module(&parse_module(source).unwrap()).unwrap();
     let enumerate = checked
@@ -144,7 +146,7 @@ fn invalid_imported_calls_report_the_function_and_the_reason() {
         (
             "std::umul(x, 3)",
             "std::umul",
-            "literal '3' requires a concrete bit type",
+            "Could not infer parametric(s): M",
         ),
     ] {
         let bx = format!("use std; block b(clk, x: u8) -> u8 {{ let unused = {expression}; x }}");

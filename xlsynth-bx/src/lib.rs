@@ -11,6 +11,7 @@ mod dslx_import;
 mod editor;
 mod editor_diagnostic;
 mod effect_diagnostic;
+mod function_eval;
 mod import_link;
 mod import_structs;
 mod infer_literal;
@@ -23,6 +24,7 @@ mod ir_timing_tests;
 mod layout;
 pub mod lower;
 pub mod parser;
+mod rust_bindings;
 mod session;
 mod test_runner;
 mod typed;
@@ -31,15 +33,19 @@ mod warnings;
 pub use bx_import::library_item;
 pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
-pub use editor::{EditorCheck, check_editor_source, editor_file_identity};
+pub use editor::{
+    EditorCheck, EditorImport, EditorResolver, EditorUse, check_editor_source, editor_file_identity,
+};
 pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
+pub use function_eval::{FunctionEvalMode, FunctionEvaluator};
 pub use import_structs::{ImportNames, LinkedTypes, LinkedTypes as LinkedStructs};
 pub use lower::{BlockSymbols, SourceTracking, lower_module};
 pub use parser::outline::{
     DslxOutline, OutlineDecl, OutlineFunctionParametric, OutlineKind, OutlineShape, OutlineType,
-    parse_dslx_outline,
+    parse_dslx_outline, parse_dslx_outline_with_locations,
 };
-pub use parser::parse_module;
+pub use parser::{parse_module, parse_module_with_locations};
+pub use rust_bindings::emit_rust_bindings;
 pub use session::{CompilationSession, ImportStats};
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
@@ -323,11 +329,11 @@ fn check_linked_source(
         .libraries
         .as_ref()
         .map(|linked| linked.module.clone());
-    let checked = check::check_sources_with_tests(
+    let checked = check::check_sources_with_roots(
         &source,
         libraries,
         options,
-        None,
+        check::CheckRoots::Module,
         on_import,
         Some((capture, &mut sources)),
     )

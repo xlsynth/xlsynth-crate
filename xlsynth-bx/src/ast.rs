@@ -6,14 +6,20 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     hash::{Hash, Hasher},
+    num::NonZeroUsize,
     path::PathBuf,
     sync::Arc,
 };
 
 use crate::BxWarningKind;
 
+mod locations;
+pub use locations::{
+    BindingScope, DeclarationSpans, ExpressionSpans, InitializerSpans, LeadingComment, Located,
+    LocationError, NameSpans, NodeLocation, NodeSpans, SourceMap,
+};
 mod source_nodes;
-pub(crate) use source_nodes::{ScopedSourceNodes, SourceNode};
+pub(crate) use source_nodes::{ReceiverTypes, ScopedSourceNodes, SourceNode};
 
 // Generate both directions of the spelling map from the same operator list.
 macro_rules! operator_enum {
@@ -223,6 +229,7 @@ impl Type {
 /// A typed name in a parameter list or struct declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Param {
+    pub location: NodeLocation,
     pub name: String,
     pub ty: Type,
 }
@@ -230,6 +237,7 @@ pub struct Param {
 /// A named aggregate, with fields in declaration order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StructDef {
+    pub location: NodeLocation,
     pub name: String,
     pub public: bool,
     /// The declaration requests a derived DSLX `to_bits` method. Its concrete
@@ -289,6 +297,7 @@ impl StructParametricRef<'_> {
 /// One named value in a numeric enum, before constant evaluation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumMember {
+    pub location: NodeLocation,
     pub name: String,
     pub value: Expr,
 }
@@ -296,6 +305,7 @@ pub struct EnumMember {
 /// A name for a value type in its declaring scope.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct TypeAlias {
+    pub location: NodeLocation,
     pub name: String,
     pub public: bool,
     pub ty: Type,
@@ -304,6 +314,7 @@ pub struct TypeAlias {
 /// A nominal bits-backed type with ordered member initializers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumDef {
+    pub location: NodeLocation,
     pub name: String,
     pub public: bool,
     pub underlying: Option<Type>,
@@ -313,6 +324,7 @@ pub struct EnumDef {
 /// A named value evaluated at compile time in its declaring scope.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ConstDef {
+    pub location: NodeLocation,
     pub name: String,
     pub public: bool,
     pub ty: Option<Type>,
@@ -322,6 +334,7 @@ pub struct ConstDef {
 /// The source signature and optional package symbol for an external function.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExternFn {
+    pub location: NodeLocation,
     /// Source name, spelled either `function` or `module::function`.
     pub name: String,
     pub params: Vec<Param>,
@@ -369,6 +382,14 @@ pub enum ScopeStatement {
     Const(ConstDef),
     TypeAlias(TypeAlias),
     ConstAssert(ConstAssert),
+    /// A runtime check in a test's value scope. An expected operand denotes
+    /// `assert_eq`; otherwise the actual operand is a Boolean predicate.
+    TestAssert {
+        position: SourcePosition,
+        actual: Expr,
+        expected: Option<Expr>,
+        label: Option<String>,
+    },
     /// A value expression followed by a semicolon. DSLX requires its value
     /// when evaluating the enclosing scope as a constant expression.
     Expression(Expr),
@@ -528,6 +549,7 @@ impl MatchPattern {
 /// A combinational function defined in this source module.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Function {
+    pub location: NodeLocation,
     /// Source snapshot and function-body ranges when source mapping is enabled.
     pub source: Option<(SourceFile, BodySpans)>,
     pub name: String,
@@ -614,6 +636,21 @@ pub enum FunctionParametricRef<'a> {
 }
 
 impl Function {
+    /// A dot cannot occur in a source identifier. Qualifying this symbol
+    /// during import also qualifies its receiver, e.g. `$bx$lib$Pos.next`.
+    pub(crate) fn method_name(record: &str, method: &str) -> String {
+        format!("{record}.{method}")
+    }
+
+    /// Only a method can declare a leading `self` parameter.
+    pub fn receiver_type(&self) -> Option<&str> {
+        self.params
+            .first()
+            .filter(|p| p.name == "self")?
+            .ty
+            .constructor_head()
+    }
+
     /// Whether a call must bind type or value parameters to specialize this
     /// function.
     pub fn has_inferred_parametrics(&self) -> bool {
@@ -689,6 +726,7 @@ pub struct CallbackParam {
 /// The BX signature of a block supplied by the linked IR package.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExternBlock {
+    pub location: NodeLocation,
     /// Exact block name in the linked package.
     pub name: String,
     pub clock: Option<String>,
@@ -798,6 +836,11 @@ pub enum Expr {
     Field {
         value: Box<Expr>,
         name: String,
+    },
+    /// A call awaiting the nominal type of its first argument (`self`).
+    MethodCall {
+        name: String,
+        args: Vec<Expr>,
     },
     Index {
         value: Box<Expr>,
@@ -1260,20 +1303,44 @@ pub enum TestKind {
     Block,
 }
 
-/// A property block's random inputs and its source-level predicate result type.
+impl fmt::Display for TestKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Function => "function",
+            Self::Block => "block",
+        })
+    }
+}
+
+/// How a property selects concrete cases. Proofs always cover every legal
+/// input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuickCheckCases {
+    Default,
+    Counted(NonZeroUsize),
+    Exhaustive,
+}
+
+/// A property's inputs, source-level predicate result type and trial policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuickCheckSignature {
     pub params: Vec<Param>,
     pub result: Type,
+    pub cases: QuickCheckCases,
 }
 
-/// A source test with its declared name and ordered procedural body.
+/// A source test, kept separate from the callable declarations in a design.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TestDecl {
+    pub location: NodeLocation,
     pub name: String,
     pub kind: TestKind,
     pub position: SourcePosition,
     pub quickcheck: Option<QuickCheckSignature>,
+    /// A `#[test] fn` has an ordinary function body, but isn't a callable
+    /// declaration in the design's namespace.
+    pub function: Option<Box<Function>>,
+    /// Clocked tests and QuickChecks have a procedural stimulus schedule.
     pub statements: Vec<TestStmt>,
     /// Module names referenced in annotations replaced by an outer annotation.
     pub overwritten_literal_types: BTreeSet<String>,
@@ -1313,7 +1380,7 @@ pub struct TestStmt {
 /// Procedural operations available inside BX test declarations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TestStmtKind {
-    /// The trailing boolean expression of a quickcheck block.
+    /// The trailing boolean expression of a QuickCheck function or block.
     Property(Expr),
     Reg {
         name: String,
@@ -1472,6 +1539,7 @@ pub struct ValidityRule {
 /// A block definition, including its ports, hardware declarations, and output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Block {
+    pub location: NodeLocation,
     pub name: String,
     /// Location of the declared name, when parsed from a source file.
     pub name_position: Option<SourcePosition>,
@@ -1615,17 +1683,24 @@ impl Block {
     }
 }
 
-/// One leaf of a BX or DSLX module import. Its final component is bound in BX.
+/// One leaf of a BX or DSLX import, with its lookup path separate from its
+/// local binding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UsePath {
+    pub location: NodeLocation,
     /// All path components in order, including the prefixes of enclosing
     /// groups.
     pub components: Vec<String>,
+    /// The local name in a BX module import written with `as`.
+    pub alias: Option<String>,
 }
 
 impl UsePath {
     pub fn binding(&self) -> Option<&str> {
-        self.components.last().map(String::as_str)
+        self.alias
+            .as_ref()
+            .or(self.components.last())
+            .map(String::as_str)
     }
 }
 

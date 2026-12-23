@@ -56,6 +56,8 @@ mod numeric_enums;
 mod range_values;
 #[path = "frontend/scalar_match.rs"]
 mod scalar_match;
+#[path = "frontend/struct_methods.rs"]
+mod struct_methods;
 #[path = "frontend/tuple_match.rs"]
 mod tuple_match;
 #[path = "frontend/typed_array_literals.rs"]

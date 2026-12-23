@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod index;
+mod navigation;
+mod symbols;
+
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lsp_types::{
     Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, InitializeParams, Position,
@@ -14,11 +20,39 @@ use xlsynth_bx::{
 };
 
 /// Search paths supplied by the editor at initialization.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Settings {
     import_paths: Vec<PathBuf>,
     stdlib_path: Option<PathBuf>,
+}
+
+impl Settings {
+    /// Resolve client settings identically for diagnostics and navigation.
+    fn with_imports<T>(
+        &self,
+        folders: &[PathBuf],
+        path: &Path,
+        f: impl FnOnce(&ImportOptions<'_>) -> T,
+    ) -> T {
+        let base = folders
+            .iter()
+            .filter(|folder| path.starts_with(folder))
+            .max_by_key(|folder| folder.components().count())
+            .map(PathBuf::as_path)
+            .or_else(|| path.parent())
+            .unwrap_or(path);
+        let paths = self
+            .import_paths
+            .iter()
+            .map(|p| base.join(p))
+            .collect::<Vec<_>>();
+        let stdlib = self.stdlib_path.as_ref().map(|p| base.join(p));
+        f(&ImportOptions {
+            additional_search_paths: paths.iter().map(PathBuf::as_path).collect(),
+            dslx_stdlib_path: stdlib.as_deref(),
+        })
+    }
 }
 
 /// The editor's URI and version for a buffer, and the diagnostics it
@@ -26,15 +60,18 @@ struct Settings {
 struct Document {
     uri: Url,
     version: i32,
+    /// Build the navigation index only when an editor asks for it.
+    index: OnceCell<Option<Arc<symbols::Source>>>,
     dependencies: BTreeSet<PathBuf>,
     diagnostics: BTreeMap<PathBuf, Vec<Diagnostic>>,
 }
 
 /// Current editor-owned BX text and the last reports sent to the client.
+#[derive(Default)]
 pub(crate) struct Workspace {
     settings: Settings,
     folders: Vec<PathBuf>,
-    texts: BTreeMap<PathBuf, String>,
+    texts: Arc<BTreeMap<PathBuf, String>>,
     documents: BTreeMap<PathBuf, Document>,
     published: BTreeMap<PathBuf, PublishDiagnosticsParams>,
     /// Files whose previous contributions were removed on document close.
@@ -65,11 +102,33 @@ impl Workspace {
         Ok(Self {
             settings,
             folders,
-            texts: BTreeMap::new(),
-            documents: BTreeMap::new(),
-            published: BTreeMap::new(),
-            cleared: BTreeSet::new(),
+            ..Self::default()
         })
+    }
+
+    /// Reference searches run off the request thread on the exact buffers
+    /// visible when the request arrived. Diagnostics stay on the main thread.
+    pub(crate) fn reference_snapshot(&self) -> Self {
+        Self {
+            settings: self.settings.clone(),
+            folders: self.folders.clone(),
+            texts: Arc::clone(&self.texts),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn folders_changed(
+        &mut self,
+        event: lsp_types::WorkspaceFoldersChangeEvent,
+    ) -> Vec<Url> {
+        for removed in event.removed {
+            if let Some(path) = file_path(&removed.uri) {
+                self.folders.retain(|p| p != &path);
+            }
+        }
+        self.folders
+            .extend(event.added.iter().filter_map(|f| file_path(&f.uri)));
+        self.documents.values().map(|doc| doc.uri.clone()).collect()
     }
 
     pub(crate) fn open(&mut self, item: TextDocumentItem) -> Vec<Url> {
@@ -79,12 +138,13 @@ impl Workspace {
         let Some(path) = file_path(&item.uri) else {
             return Vec::new();
         };
-        self.texts.insert(path.clone(), item.text);
+        Arc::make_mut(&mut self.texts).insert(path.clone(), item.text);
         if let Some(previous) = self.documents.insert(
             path,
             Document {
                 uri: item.uri.clone(),
                 version: item.version,
+                index: OnceCell::new(),
                 dependencies: BTreeSet::new(),
                 diagnostics: BTreeMap::new(),
             },
@@ -109,7 +169,8 @@ impl Workspace {
             return Vec::new();
         }
         doc.version = params.text_document.version;
-        self.texts.insert(path, change.text);
+        doc.index.take();
+        Arc::make_mut(&mut self.texts).insert(path, change.text);
         vec![uri]
     }
 
@@ -119,7 +180,7 @@ impl Workspace {
                 self.cleared.extend(doc.diagnostics.into_keys());
                 self.cleared.insert(path.clone());
             }
-            self.texts.remove(&path);
+            Arc::make_mut(&mut self.texts).remove(&path);
         }
         vec![uri.clone()]
     }
@@ -141,26 +202,9 @@ impl Workspace {
             if !changed.contains(path) && doc.dependencies.is_disjoint(&changed) {
                 continue;
             }
-            let base = self
-                .folders
-                .iter()
-                .filter(|folder| path.starts_with(folder))
-                .max_by_key(|folder| folder.components().count())
-                .map(PathBuf::as_path)
-                .or_else(|| path.parent())
-                .unwrap_or(path);
-            let paths = self
-                .settings
-                .import_paths
-                .iter()
-                .map(|p| base.join(p))
-                .collect::<Vec<_>>();
-            let stdlib = self.settings.stdlib_path.as_ref().map(|p| base.join(p));
-            let options = ImportOptions {
-                additional_search_paths: paths.iter().map(PathBuf::as_path).collect(),
-                dslx_stdlib_path: stdlib.as_deref(),
-            };
-            let checked = check_editor_source(&self.texts[path], path, &options, &self.texts);
+            let checked = self.settings.with_imports(&self.folders, path, |options| {
+                check_editor_source(&self.texts[path], path, options, &self.texts)
+            });
             affected.extend(doc.diagnostics.keys().cloned());
             doc.diagnostics = render_diagnostics(checked.diagnostics, &self.texts);
             doc.dependencies = checked.dependencies;
@@ -264,7 +308,11 @@ fn render_diagnostics(
                         &disk_text
                     }
                 };
-                positions_at(text, offsets)
+                let mut position = position_reader(text);
+                offsets
+                    .into_iter()
+                    .map(|offset| (offset, position(offset)))
+                    .collect()
             };
             let rendered = diagnostics
                 .into_iter()
@@ -301,27 +349,24 @@ fn file_path(uri: &Url) -> Option<PathBuf> {
 
 /// Convert sorted byte offsets to LSP UTF-16 positions in one pass over the
 /// text.
-fn positions_at(text: &str, offsets: BTreeSet<usize>) -> BTreeMap<usize, Position> {
+fn position_reader(text: &str) -> impl FnMut(usize) -> Position + '_ {
     let mut characters = text.char_indices().peekable();
     let mut position = Position::default();
     let mut after_cr = false;
-    offsets
-        .into_iter()
-        .map(|offset| {
-            while let Some((_, c)) = characters.next_if(|&(i, c)| i + c.len_utf8() <= offset) {
-                match c {
-                    '\n' if after_cr => { /* CRLF already advanced the line. */ }
-                    '\r' | '\n' => {
-                        position.line += 1;
-                        position.character = 0;
-                    }
-                    _ => position.character += c.len_utf16() as u32,
+    move |offset| {
+        while let Some((_, c)) = characters.next_if(|&(i, c)| i + c.len_utf8() <= offset) {
+            match c {
+                '\n' if after_cr => { /* CRLF already advanced the line. */ }
+                '\r' | '\n' => {
+                    position.line += 1;
+                    position.character = 0;
                 }
-                after_cr = c == '\r';
+                _ => position.character += c.len_utf16() as u32,
             }
-            (offset, position)
-        })
-        .collect()
+            after_cr = c == '\r';
+        }
+        position
+    }
 }
 
 #[cfg(test)]

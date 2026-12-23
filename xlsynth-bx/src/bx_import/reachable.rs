@@ -49,9 +49,12 @@ impl CheckedModule {
         }
     }
 
-    /// Retain root definitions and the library bodies, specializations, and
-    /// externs reached by emitted code. Return their DSLX call IDs.
-    pub(crate) fn retain_reachable_dependencies(&mut self) -> BTreeSet<usize> {
+    /// Retain either the whole root module or a single function, plus the
+    /// dependencies of emitted code. Return their DSLX call IDs.
+    pub(crate) fn retain_reachable_dependencies(
+        &mut self,
+        function_root: Option<&str>,
+    ) -> BTreeSet<usize> {
         let roots = self
             .blocks
             .iter()
@@ -63,7 +66,10 @@ impl CheckedModule {
                     && !self.specialized_functions.contains(name)
             });
         let mut used = Dependencies {
-            named: roots.map(str::to_owned).collect(),
+            named: match function_root {
+                Some(name) => BTreeSet::from([name.to_owned()]),
+                None => roots.map(str::to_owned).collect(),
+            },
             ..Default::default()
         };
         // Both collections are already in dependency order. Visit each
@@ -83,7 +89,9 @@ impl CheckedModule {
             .retain(|name| used.named.contains(name));
         self.specialized_functions
             .retain(|name| used.named.contains(name));
-        let needed_extern = |name: &str| library_item(name).is_none() || used.named.contains(name);
+        let needed_extern = |name: &str| {
+            (function_root.is_none() && library_item(name).is_none()) || used.named.contains(name)
+        };
         self.externs.retain(|f| needed_extern(&f.name));
         self.extern_blocks.retain(|b| needed_extern(&b.name));
         used.dslx
@@ -191,6 +199,7 @@ impl Dependencies {
                 } => {
                     pending.extend([value.as_ref(), index.as_ref()]);
                 }
+                K::TestAssert(check) => pending.extend(check.inputs()),
                 K::TupleIndex { value, .. }
                 | K::Unary { value, .. }
                 | K::Cast { value }

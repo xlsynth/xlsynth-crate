@@ -17,6 +17,15 @@ pub(super) struct BxUse {
     pub member: Option<String>,
 }
 
+/// Physical source selected for an import before native DSLX linking.
+pub(super) enum ResolvedUse {
+    Bx(BxUse),
+    Dslx {
+        path: PathBuf,
+        member: Option<String>,
+    },
+}
+
 /// File lookup decisions shared by all BX modules in one compilation.
 pub(super) struct UseLookup<'a> {
     pub(super) native: DslxSourceLoader<'a>,
@@ -37,6 +46,11 @@ pub(crate) fn validate_use_path(path: &UsePath) -> Result<(), String> {
     if !path.components.iter().all(|name| is_use_identifier(name)) {
         return Err(format!("invalid DSLX use path {:?}", path.components));
     }
+    if let Some(alias) = &path.alias
+        && !is_use_identifier(alias)
+    {
+        return Err(format!("invalid use alias '{alias}'"));
+    }
     Ok(())
 }
 
@@ -53,7 +67,7 @@ impl<'a> UseLookup<'a> {
 
     /// Prefer a full module to a member of its parent, matching DSLX use
     /// semantics. For each subject, an existing DSLX source takes precedence.
-    pub(super) fn resolve(&mut self, path: &UsePath) -> Result<Option<BxUse>, String> {
+    pub(super) fn resolve(&mut self, path: &UsePath) -> Result<Option<ResolvedUse>, String> {
         validate_use_path(path)?;
         let (leaf, parent) = path.components.split_last().expect("validated use path");
         for (components, member) in [(path.components.as_slice(), None), (parent, Some(leaf))] {
@@ -61,19 +75,29 @@ impl<'a> UseLookup<'a> {
                 continue;
             }
             let subject = components.join(".");
-            if self.native.has_dslx_file(&subject) {
-                return Ok(None);
+            if let Some(file) = self.native.dslx_file(&subject) {
+                return Ok(Some(ResolvedUse::Dslx {
+                    path: file.to_owned(),
+                    member: member.cloned(),
+                }));
             }
             if let Some(path) = self
                 .bx_files
                 .entry(subject.clone())
                 .or_insert_with(|| self.native.bx_file(&subject))
             {
-                return Ok(Some(BxUse {
+                return Ok(Some(ResolvedUse::Bx(BxUse {
                     subject,
                     path: path.clone(),
                     member: member.cloned(),
-                }));
+                })));
+            }
+            // An aliased import cannot fall back to a member of the parent.
+            if let Some(alias) = &path.alias {
+                return Err(format!(
+                    "could not resolve module '{}' for alias '{alias}': only modules can be aliased",
+                    path.components.join("::")
+                ));
             }
         }
         // The native import pass diagnoses a missing source after the checker

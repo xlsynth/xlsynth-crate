@@ -3,8 +3,8 @@
 use super::conditions::ScalarConstant;
 use super::{BindingInference, InferredLiteral, Member, StructUse, Term};
 use crate::ast::{
-    BinaryOp, BindingPattern, Expr, ForIterable, ForLoop, ForSyntax, LetBinding, MatchPattern,
-    ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
+    BinaryOp, BindingPattern, Expr, ForIterable, ForLoop, ForSyntax, Function, LetBinding,
+    MatchPattern, ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
 };
 use crate::infer_literal::has_common_bit_type;
 use crate::typed::{TypedExpr, TypedExprKind};
@@ -614,6 +614,22 @@ impl BindingInference<'_, '_> {
                             let term = this.expr(&assertion.predicate, None);
                             this.require(term, &Type::Bool);
                         }
+                        ScopeStatement::TestAssert {
+                            actual, expected, ..
+                        } => {
+                            // An assertion can anchor an implicit seed through
+                            // the accumulator. Preserve that result type: the
+                            // loop checks its seed before entering the body.
+                            this.initializer_needs_result |=
+                                binding.is_some() && !this.initializer_literals.is_empty();
+                            let actual = this.expr(actual, None);
+                            if let Some(expected) = expected {
+                                let expected = this.expr(expected, None);
+                                this.same(actual, expected);
+                            } else {
+                                this.require(actual, &Type::Bool);
+                            }
+                        }
                         ScopeStatement::Expression(expr) => {
                             this.expr(expr, None);
                         }
@@ -705,6 +721,22 @@ impl BindingInference<'_, '_> {
                     .map(Member::Tuple)
                     .unwrap_or_else(|_| Member::Field(name.clone()));
                 self.member(tuple, field)
+            }
+            Expr::MethodCall { name, args } => {
+                let terms = args
+                    .iter()
+                    .map(|arg| self.expr(arg, None))
+                    .collect::<Vec<_>>();
+                let Some(&receiver) = terms.first() else {
+                    return self.fresh();
+                };
+                let root = self.root(receiver);
+                let result = self.fresh();
+                if let Some(Type::Named(record)) = &self.nodes[root.0].nominal {
+                    let callee = Function::method_name(record, name);
+                    self.call(&callee, &[], &terms, Some((expr, args)), result);
+                }
+                result
             }
             Expr::Call { name, args } | Expr::MapBeforeUse { name, args, .. }
                 if self.visible_map(name) =>

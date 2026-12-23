@@ -124,7 +124,7 @@ mod tests {
     use super::*;
     use crate::aig::gate::{AigBitVector, GateFn};
     use crate::gate_builder::GateBuilderOptions;
-    use crate::mcmc_logic::oracle_equiv_sat;
+    use crate::prove_gate_fn_equiv_sat::oracle_equiv_sat;
 
     /// Gives each adder input its own controllable arrival and polarity.
     fn inputs(gb: &mut GateBuilder, delays: [usize; 3], negations: usize) -> [AigOperand; 3] {

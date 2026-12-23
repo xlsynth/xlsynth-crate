@@ -439,7 +439,8 @@ names the assertion in Block IR and generated SystemVerilog. Choose a name
 unique within the block, such as `reserved_payload`. It must start with an
 ASCII letter or underscore and contain only ASCII letters, digits, and
 underscores. SystemVerilog keywords are reserved.
-You can also write `assert!(predicate);`. Failures report the BX line and column
+You can also write `assert!(predicate);`. A trailing comma is optional in
+either form. Failures report the BX line and column
 and include the source filename when available.
 
 ```text
@@ -760,6 +761,63 @@ Each nested struct that the decoder constructs must also derive
 DSLX compiler cannot yet derive `FromBits` inside DSLX code. To use a
 handwritten DSLX decoder from BX, call an exported DSLX wrapper function.
 
+### Driving a BX block from Rust
+
+A BX testbench can name a field like `bus.requests[1].tag`. After lowering,
+IR knows the tuple positions and widths but not the field names. Generate
+the Rust interface from the checked BX block, before lowering.
+
+For example, the [exchange block](tests/rust_bindings.rs) has this input:
+
+```text
+pub struct Request { tag: u3, delta: s5, payload: uN[67] }
+pub struct Bus { valid: u2, requests: Request[2] }
+```
+
+In `build.rs`, use `xlsynth-bx` as a build dependency:
+
+```rust,no_run
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use xlsynth_bx::{ImportOptions, check_source_with_options, emit_rust_bindings};
+
+println!("cargo:rerun-if-changed=exchange.bx");
+let source = std::fs::read_to_string("exchange.bx")?;
+let module = check_source_with_options(&source, &ImportOptions::default())?;
+let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+std::fs::write(out.join("exchange.rs"), emit_rust_bindings(&module, "exchange")?)?;
+# Ok(())
+# }
+```
+
+Include the generated file in its own module. The client needs
+`xlsynth-pir-compiler` and `xlsynth-pir-compiler-runtime`. Given a compiled
+`exchange` block and a `Request`, drive the second request like this:
+
+```rust,ignore
+mod exchange {
+    include!(concat!(env!("OUT_DIR"), "/exchange.rs"));
+}
+
+let mut sim = exchange::Simulation::new(&block, RegisterInit::AllZeros)?;
+sim.inputs.bus.requests[1] = request;
+sim.inputs.bus.valid.set(1);
+sim.tick()?;
+assert_eq!(sim.outputs()?.selected.tag, request.tag);
+sim.inputs.bus.valid.clear(1);
+```
+
+The clock is implicit. Inputs, including any reset pin, start at zero and
+hold until changed. A tick samples outputs before advancing the registers.
+Borrow the last successful sample with `outputs()?` or copy a field to
+keep it across ticks.
+
+The generator preserves named structs, fixed-size arrays, booleans, and
+nonzero-width signed and unsigned bit vectors. A packed bit vector stays
+a bit vector: only a BX array declares an element type and count.
+[Struct methods](#struct-methods) run in the compiled block. For example,
+Rust drives the two requests and the mask. BX calls `bus.selected()` to
+choose which request appears on the output.
+
 ### Struct updates
 
 Use `..base` at the end of a struct literal to copy fields that the literal
@@ -892,6 +950,55 @@ wider call, but its interpreter can retain the narrower value and IR conversion
 can fail on the mismatched signature.
 
 Define a helper before the functions that call it, as in DSLX. By default, a BX block can call a local function declared anywhere in the file. Calls in value expressions become XLS IR `invoke` nodes. Functions can also call imported DSLX functions and declared externs. Registers, register writes, and child instances belong in blocks. The checker rejects direct and indirect recursion.
+
+### Evaluating a function
+
+Use `xlsynth-driver bx-fn-eval math.bx --top add --input-ir-path inputs.irvals`
+to call a function without a block or test harness. For example, with
+`fn add(a: u8, b: u8) -> u8 { a + b }`, the record
+`{b: bits[8]:22, a: bits[8]:20}` prints `bits[8]:42`. The input file can
+instead contain positional tuples such as `(bits[8]:20, bits[8]:22)`.
+
+The entry point must be a concrete free function in the input file. To call
+a parametric helper, define a non-parametric wrapper that supplies its
+bindings. BX checks the module but only lowers the selected function and
+its dependencies. Use `--eval-mode=jit` to compile once with Cranelift
+instead of interpreting PIR for each record.
+
+In Rust, use `FunctionEvaluator::prepare` to resolve the function,
+`parse_inputs` to bind records by parameter name or position, and
+`evaluate` to call it with an argument tuple.
+
+### Struct methods
+
+Use an `impl` block to define combinational helpers on a struct. The first
+parameter, `self`, is an immutable value of the enclosing type (`Self`).
+Return a new value to update a field.
+
+```text
+struct Pos { row: u8, col: u8 }
+
+impl Pos {
+    fn next_row(self, stride: u8) -> Self {
+        Self { row: self.row + stride, ..self }
+    }
+
+    fn is_legal(self) -> bool { self.row < u8:16 && self.col < u8:16 }
+}
+
+fn can_advance(pos: Pos, stride: u8) -> bool {
+    pos.next_row(stride).is_legal()
+}
+```
+
+BX resolves the method on the receiver's struct type and passes the
+receiver once as the first argument of an ordinary function call. Methods
+follow the same purity and declaration order rules as functions. Use
+`pub fn` to expose a method to other BX modules.
+
+Declare the struct earlier in the same module. Both the struct and the
+method must be non-parametric. The name `to_bits` is reserved for
+[`#[derive(ToBits)]`](#packing-a-struct-with-tobits).
 
 ### Module declaration order
 
@@ -1198,9 +1305,10 @@ xlsynth-driver block2sv checksum.ir > checksum.sv
 ## Unit tests
 
 Put a `#[test] fn` beside the function it exercises. A test takes no
-arguments. Its body can bind values with `let`, iterate over a table with
-`for`, and check values with `assert_eq(actual, expected)` or
-`assert!(condition)`.
+arguments and returns `()` (the default when you omit `-> ()`). Its body
+uses ordinary function scope and type inference. You can check results with
+`assert_eq(actual, expected)` and `assert!(condition)`. Both assertion forms
+allow an optional trailing comma after the last argument.
 
 ```text
 fn twice(x: u8) -> u8 { x + x }
@@ -1211,6 +1319,40 @@ fn twice_wraps() {
     assert!(twice(u8:3) == u8:6);
 }
 ```
+
+As in an ordinary function, a seeded `for` is an expression.
+The binder annotation is optional, and the accumulator
+can be any value type, including a tuple, array, struct, or `()`. Use the
+result in an expression or discard it with `;`. Assertions still run in
+each reached iteration. A trailing `;` inside the body makes its result
+`()`, so use `()` as the seed too.
+
+```text
+#[test]
+fn running_sum() {
+    let sum = for (i, acc): (u8, u16) in 0..4 {
+        assert!(acc <= 6);
+        acc + (i as u16)
+    }(0);
+    assert_eq(sum, 6);
+    for (x, _) in [u8:1, u8:2] {
+        assert!(x != 0);
+    }(());
+}
+```
+
+BX lowers a whole `#[test] fn` to one private, parameterless PIR function
+and runs it once with the Cranelift JIT, falling back to the PIR interpreter
+for unsupported operations or types. A table loop without a seed is a fold
+with a `()` accumulator. Both arms of a runtime conditional can compute
+values, but only assertions in the selected arm can fail. Loop assertions
+run directly in the PIR `counted_for` body. A failed `assert_eq` traces its
+operands there. The loop carries the user accumulator, an ordering token,
+and a bit that suppresses diagnostics after the first failure. It never
+carries assertion operands. The test function returns `()`.
+
+In clocked tests, use a loop without a seed (`for row in rows { ... }`)
+to drive inputs or tick the clock.
 
 A `#[test] block` can drive data inputs, advance the clock, and check
 outputs. Declare stimulus registers and wire child blocks with `let` at the
@@ -1300,6 +1442,62 @@ in simulation, write an explicit assertion. BX removes the annotation from
 the simulation RTL it generates for Vastly. Production RTL can still use
 the annotation to omit clamping.
 
+### Function QuickCheck properties
+
+Use a private `#[quickcheck] fn` to check a combinational property. Give
+each parameter a concrete type. Before the final `bool` expression, you can
+use `let` bindings, assertions, procedural `if` statements and seedless table
+loops. For example, the `twice` function above always produces an even result,
+including when the sum wraps:
+
+```text
+#[quickcheck]
+fn twice_is_even(x: u8) -> bool {
+    (twice(x) & 1) == 0
+}
+```
+
+```shell
+xlsynth-driver bx-test twice.bx
+xlsynth-driver bx-test twice.bx --seed 42
+xlsynth-driver bx-prove-quickcheck twice.bx
+```
+
+`bx-test` draws fresh arguments for each trial and evaluates the property
+using PIR. It does not build a block or run a clocked simulator.
+A failure reports the source location, seed, trial
+number and named inputs. Use a `#[quickcheck] block` instead for registers,
+block instances or `tick!`.
+
+`bx-prove-quickcheck` checks the assertions and final expression for every
+legal input, with no clock or initial state. Both commands restrict enum
+arguments to declared members, including enums inside arrays and structs.
+
+### Choosing and replaying QuickCheck inputs
+
+By default, `bx-test` runs 1,000 randomized trials per function, block or
+invariant. It chooses a fresh seed once per run and prints it with each
+randomized result. Each property starts its own stream from that seed, so
+changing the order of properties does not change their inputs. To replay a
+failure, repeat the original command with the reported `--seed` value.
+An explicit seed of zero is reproducible too.
+
+Use `--quickcheck-trials` to change the default trial count. A function or
+block can set its own positive count with `#[quickcheck(test_count=500)]`.
+For a small function, `#[quickcheck(exhaustive)]` instead enumerates every
+legal input tuple once, regardless of the seed or trial count:
+
+```text
+#[quickcheck(exhaustive)]
+fn increment_wraps(x: u4) -> bool {
+    (x + 1 == 0) == (x == 15)
+}
+```
+
+Exhaustive testing accepts at most 48 input bits in total. Its cost grows
+exponentially, so prefer `bx-prove-quickcheck` for wide inputs. Proofs ignore
+trial counts and seeds.
+
 ### Clocked QuickCheck properties
 
 A private `#[quickcheck] block` takes typed stimulus parameters and ends with a
@@ -1328,7 +1526,7 @@ block counter_matches(trace: Drive[4]) -> bool {
 xlsynth-driver bx-test counter.bx --seed 42 --quickcheck-trials 100 --cross-check-backend vastly
 ```
 
-The simulator options determine how each QuickCheck trial runs.
+The simulator options determine how each block QuickCheck trial runs.
 
 | `--block-backend` | `--cross-check-backend` | Concrete trial | Additional run from X |
 | --- | --- | --- | --- |
@@ -1363,8 +1561,8 @@ property harness, including nested body copies.
 `#[invariant]` trials use the PIR interpreter regardless of `--block-backend`.
 They compare against the requested peer. If the peer is PIR, they compare
 against the selected block backend instead. The legacy `--cross-check-vastly`
-option selects Vastly as peer and retains the separate X report for QuickCheck
-and invariants. Use only one cross-check flag.
+option selects Vastly as peer and retains the separate X report for block
+QuickChecks and invariants. Use only one cross-check flag.
 The simulator choice does not affect formal proofs.
 
 ### Bounded proofs for clocked properties
@@ -1611,6 +1809,21 @@ accepted transactions and check the head through stalls as in the
 
 Use `parse_module` to inspect BX syntax without reading imports. For a source file with library imports, `parse_module_with_options` uses the exported declarations to distinguish multi-callback template calls from comma-separated comparisons. It also resolves whether the qualifier in `head::from_bits(x)` or `map(xs, head::to_bits)` denotes a directly imported type or a module exporting a function. Pass the parsed module and the same search paths to `check_module_with_options` to inspect its checked declarations. The checker resolves BX and DSLX module imports and accepts signatures for prelinked externs. Pass the checked result to `lower_module`, or use `compile` for all three stages. Supply a PIR package containing your externs, or `empty_package("design")` when all calls use local definitions or imports.
 
+For source-aware tools, `parse_module_with_locations` returns a module in
+`value` and a token index in `locations`. Named declarations, parameters,
+fields, variants and use leaves carry their own `location`. For example,
+`function.location.as_ref()` gives the original UTF-8 byte ranges of the
+name and declaration. The ranges follow the node when cloned or reordered
+and do not affect equality or hashing. The index preserves written syntax
+such as separate `impl` blocks, lexical scopes, initializers and selectors.
+A syntax error retains locations for the parsed prefix.
+
+`function.location.doc_comment()` returns the normalized text and original
+byte range of adjacent `///` or `/** ... */` documentation. Outer attributes
+may appear between the documentation and the declaration. A blank line breaks
+the association. The more general `leading_comment` field also retains ordinary
+standalone `//` comments, with `is_doc` set to false.
+
 ```rust
 use xlsynth_bx::{compile, ResetBehavior};
 use xlsynth_pir::ir_parser::Parser;
@@ -1640,7 +1853,7 @@ The linker checks argument order, widths, aggregate shapes, and result type befo
 
 ### BX warnings
 
-`compile`, `compile_with_options`, `bx-test`, `bx2ir`, and `bx2gv` treat BX warnings as
+`compile`, `compile_with_options`, `bx-fn-eval`, `bx-test`, `bx2ir`, and `bx2gv` treat BX warnings as
 errors by default. The `combinational_block` warning points to a block that
 only computes a value. Prefer a `fn` for this kind of helper. A block with a
 register, a child instance, or a runtime assertion already serves a hardware
@@ -1712,6 +1925,22 @@ searches the input file's directory. Use `--dslx-path` to add a library
 directory. Library API callers supply directories in
 `ImportOptions::additional_search_paths`.
 
+Use `as` to give a BX or DSLX module a local name. For example, these imports
+bind two modules whose paths both end in `register_scoreboard`:
+
+```text
+use vector_backend::register_scoreboard as scoreboard;
+use scalar_backend::register_scoreboard as scalar;
+
+type Port = scoreboard::Release;
+type ScalarPort = scalar::Release;
+```
+
+Only the alias is bound in the importing file. Use it to qualify any public
+member, including constants, enum variants and parametric functions. Lookup,
+type identity, specialization and IR linkage still use the original module
+path. The `as` syntax applies to modules, not individual members.
+
 To use the [BX standard library](../xlsynth-bx-stdlib/README.md#using-the-bx-routines)
 without a repository checkout, export it once and add the directory to the
 search path. For example, a design can import the Bedrock round-robin arbiter
@@ -1724,7 +1953,16 @@ xlsynth-driver bx2ir design.bx --dslx-path third_party/bx-stdlib
 
 ### Using DSLX modules and members
 
-`use arithmetic;` resolves `arithmetic.x` on DSLX's module search path. For a nested module, `use ip::arithmetic;` makes its public functions, constants, structs, and numeric enums available as `arithmetic::name`. To bind individual members, write `use ip::arithmetic::clamp;` or group several under the same path, as in `use ip::arithmetic::{clamp, Limits};`. Each leaf binds its final name in the BX module. To migrate an aliased import, use the module’s final name or select the member directly. If two modules export the same member name, qualify it with distinct module bindings. If the module names also collide, bind one module and the other member directly. For example, `use a::math; use b::math::clamp;` gives you `math::clamp(...)` and `clamp(...)`. BX checks every `use` declaration, including unused ones. A direct DSLX member import requires a public declaration in the selected module.
+`use arithmetic;` resolves `arithmetic.x` on DSLX's module search path. For a
+nested module, `use ip::arithmetic;` makes its public members available as
+`arithmetic::name`. To translate DSLX's `import ip.arithmetic as math;`, write
+`use ip::arithmetic as math;` and keep references such as `math::clamp(x)`.
+
+To bind individual members, write `use ip::arithmetic::clamp;` or group several
+under the same path, as in `use ip::arithmetic::{clamp, Limits};`. Each member
+binds its final name in the BX module. BX checks every `use` declaration,
+including unused ones. A direct DSLX member import requires a public
+declaration in the selected module.
 
 DSLX evaluates each imported `pub const` in its declaring module. BX reads its
 typed value, including signedness and the identity of any structs or numeric
@@ -1860,7 +2098,13 @@ fn as_header(x: Payload) -> Header { x }
 
 `compile_with_source` checks imports with the native DSLX frontend so it can return the original checked type annotations alongside the lowered package. For native checking, BX gives DSLX a private copy of the snapshot with relocated import paths, so DSLX evaluates dimensions and specializes functions against the selected modules. Emitted IR uses the original module names and source positions. For separate checking and lowering, pass the same options to `check_module_with_options`. The checked module retains the imported type definitions and function implementations, so `lower_module` uses the sources resolved at check time.
 
-BX checks the arguments, then asks the DSLX typechecker to infer the concrete function signature. Here `std::umul` returns `u13` because its result width is the sum of the operand widths. A call with `u8` and `u12` in the same block gets a separate `u20` specialization. Write a standalone integer argument with its type, as in `std::round_up_to_nearest(x, u32:4)`.
+BX asks the DSLX typechecker to infer the concrete function signature. Here `std::umul` returns `u13` because its result width is the sum of the operand widths. A call with `u8` and `u12` in the same block gets a separate `u20` specialization.
+
+A bare integer argument takes its width and signedness from the parameter.
+For example, `std::round_up_to_nearest(x, 4)` takes a `u32` as its second
+argument. For a parametric function, another argument can determine the type:
+in `std::ceil_div(x, 4)`, both arguments have the same unsigned width.
+If the width is independent, specify it explicitly, as in `std::umul(x, u5:3)`.
 
 An imported DSLX function accepts an explicit prefix of type and value
 parametrics in declaration order. This DSLX helper returns the supplied

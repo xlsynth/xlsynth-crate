@@ -2,7 +2,12 @@
 
 //! Exercises combinational SystemVerilog compilation and evaluation in Vastly.
 
+#[path = "common/vastly.rs"]
+mod vastly;
+
 use std::collections::BTreeMap;
+use vastly::check_combinational_rtl_with_vastly;
+use xlsynth_test_helpers::rtl_sim::bindings;
 use xlsynth_vastly::CoverageCounters;
 use xlsynth_vastly::LogicBit;
 use xlsynth_vastly::Signedness;
@@ -1034,72 +1039,15 @@ module divmod_mod_v(
 endmodule
 "#;
 
-    let m = compile_combo_module(dut).unwrap();
-    let plan = plan_combo_eval(&m).unwrap();
-
-    let out_pos_neg = eval_combo(
-        &m,
-        &plan,
-        &[
-            ("a".to_string(), vbits(8, Signedness::Signed, "00001101")),
-            ("b".to_string(), vbits(8, Signedness::Signed, "11111011")),
-        ]
-        .into_iter()
-        .collect::<BTreeMap<_, _>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        out_pos_neg["out"].to_bit_string_msb_first(),
-        "1111111000000011"
-    );
-
-    let out_neg_pos = eval_combo(
-        &m,
-        &plan,
-        &[
-            ("a".to_string(), vbits(8, Signedness::Signed, "11110011")),
-            ("b".to_string(), vbits(8, Signedness::Signed, "00000101")),
-        ]
-        .into_iter()
-        .collect::<BTreeMap<_, _>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        out_neg_pos["out"].to_bit_string_msb_first(),
-        "1111111011111101"
-    );
-
-    let out_neg_neg = eval_combo(
-        &m,
-        &plan,
-        &[
-            ("a".to_string(), vbits(8, Signedness::Signed, "11110011")),
-            ("b".to_string(), vbits(8, Signedness::Signed, "11111011")),
-        ]
-        .into_iter()
-        .collect::<BTreeMap<_, _>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        out_neg_neg["out"].to_bit_string_msb_first(),
-        "0000001011111101"
-    );
-
-    let out_div0 = eval_combo(
-        &m,
-        &plan,
-        &[
-            ("a".to_string(), vbits(8, Signedness::Signed, "00001101")),
-            ("b".to_string(), vbits(8, Signedness::Signed, "00000000")),
-        ]
-        .into_iter()
-        .collect::<BTreeMap<_, _>>(),
-    )
-    .unwrap();
-    assert_eq!(
-        out_div0["out"].to_bit_string_msb_first(),
-        "xxxxxxxxxxxxxxxx"
-    );
+    // Each result packs the signed quotient above the signed remainder.
+    let cases = [
+        ("00001101", "11111011", "1111111000000011"), //  13 / -5 = -2, remainder  3
+        ("11110011", "00000101", "1111111011111101"), // -13 /  5 = -2, remainder -3
+        ("11110011", "11111011", "0000001011111101"), // -13 / -5 =  2, remainder -3
+        ("00001101", "00000000", "xxxxxxxxxxxxxxxx"),
+    ]
+    .map(|(a, b, out)| (bindings(&[("a", a), ("b", b)]), bindings(&[("out", out)])));
+    check_combinational_rtl_with_vastly(dut, &cases);
 }
 
 #[test]
@@ -1114,34 +1062,12 @@ module mul_mod_v(
 endmodule
 "#;
 
-    let m = compile_combo_module(dut).unwrap();
-    let plan = plan_combo_eval(&m).unwrap();
-
-    let out_small_rhs = eval_combo(
-        &m,
-        &plan,
-        &[
-            ("a".to_string(), vbits(4, Signedness::Signed, "1101")),
-            ("b".to_string(), vbits(8, Signedness::Unsigned, "00000010")),
-        ]
-        .into_iter()
-        .collect::<BTreeMap<_, _>>(),
-    )
-    .unwrap();
-    assert_eq!(out_small_rhs["p"].to_bit_string_msb_first(), "00011010");
-
-    let out_wrap_rhs = eval_combo(
-        &m,
-        &plan,
-        &[
-            ("a".to_string(), vbits(4, Signedness::Signed, "1101")),
-            ("b".to_string(), vbits(8, Signedness::Unsigned, "11111110")),
-        ]
-        .into_iter()
-        .collect::<BTreeMap<_, _>>(),
-    )
-    .unwrap();
-    assert_eq!(out_wrap_rhs["p"].to_bit_string_msb_first(), "11100110");
+    let cases = [
+        ("1101", "00000010", "00011010"),
+        ("1101", "11111110", "11100110"),
+    ]
+    .map(|(a, b, p)| (bindings(&[("a", a), ("b", b)]), bindings(&[("p", p)])));
+    check_combinational_rtl_with_vastly(dut, &cases);
 }
 
 #[test]
@@ -1156,21 +1082,13 @@ module mixed_ctx_arith_v(
 endmodule
 "#;
 
-    let m = compile_combo_module(dut).unwrap();
-    let plan = plan_combo_eval(&m).unwrap();
-
-    let out = eval_combo(
-        &m,
-        &plan,
-        &[
-            ("a".to_string(), vbits(4, Signedness::Signed, "1101")),
-            ("b".to_string(), vbits(8, Signedness::Unsigned, "00000010")),
-        ]
-        .into_iter()
-        .collect::<BTreeMap<_, _>>(),
-    )
-    .unwrap();
-    assert_eq!(out["p_mul"].to_bit_string_msb_first(), "00011010");
+    check_combinational_rtl_with_vastly(
+        dut,
+        &[(
+            bindings(&[("a", "1101"), ("b", "00000010")]),
+            bindings(&[("p_mul", "00011010")]),
+        )],
+    );
 }
 
 #[test]

@@ -70,6 +70,7 @@ pub(super) fn check_blocks(
     // by the lemmas. Passing just "out" makes check_outputs visit field 0
     // even if a lemma reads a stage-1 register.
     let predicate_port = [Param {
+        location: Default::default(),
         name: "out".into(),
         ty: Type::Bool,
     }];
@@ -788,6 +789,7 @@ impl<'a> StageChecker<'a> {
             K::Unary { value, .. } | K::Cast { value } if self.case.is_some() => {
                 walk.schedule([Step::Expr(value, scope, fields), Step::Unary(expr)]);
             }
+            K::TestAssert(_) => unreachable!("unit tests have no pipeline timing"),
             K::Unary { value, .. } | K::Cast { value } | K::Sequence { result: value, .. } => {
                 walk.pending.push(Step::Expr(value, scope, fields));
             }
