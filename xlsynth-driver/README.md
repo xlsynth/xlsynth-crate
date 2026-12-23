@@ -1127,8 +1127,11 @@ xlsynth-driver block2fn \
 
 ### Scoped instance paths
 
-`ir-block-replace` and `ir-block-hoist` select the same children from the
-original hierarchy. Give each rule one or more [targets](proto/scoped_instance_path.proto).
+`ir-block-replace` and `ir-block-hoist` resolve
+[scoped instance paths](proto/scoped_instance_path.proto) in the original
+hierarchy. Each replacement rule takes one or more `targets`, as shown below.
+Each [hoist](#ir-block-hoist) takes one `target`.
+
 Keep the default PIR output from `bx2ir` until after selection. Each path
 component matches an explicit BX `#[instance_name("...")]`, including all
 replicas of that site in unrolled loops. Generated names and result bindings
@@ -1233,15 +1236,26 @@ or the logic top, regardless of where the match starts.
   [`xlsynth.hoist.HoistConfig`](proto/hoist.proto) protobuf. Use
   `.textproto` for a hand-written spec. The driver reads `.pb` and
   `.proto` as binary protobuf and all other suffixes as textproto.
-  Each entry in `hoists` requires at least one `targets` entry and a
-  binding for each non-clock port. Set `emit_block` to generate one shared
-  implementation for the listed instances. Omit it to supply their
-  implementations externally.
+  Each entry in `hoists` requires one `target` and a binding for each
+  non-clock port. Set `emit_block` to generate an implementation or omit
+  it to supply the implementation externally.
 - `--output-dir <DIR>` receives a version 5 `manifest.json` and one
   `<NAME>.block.ir` file for the logic top and each distinct `emit_block`.
 - [IR output options](#ir-output-formats) apply to the emitted blocks
   after path resolution. The default is PIR. Use
   `--ir-format=xls-compatible` for upstream XLS tools.
+
+Within each destination module, a hoist must resolve to a single source
+path relative to that module, ignoring replica indices. This rule applies
+even when all ports are external or share drivers.
+
+For example, suppose `pair` instantiates `left` and `right`, each with a
+child named `tap`. If both taps land in the same logic top, use separate
+hoists targeting `["left", "tap"]` and `["right", "tap"]` and give their
+independent outputs distinct port names. If each parent has its own
+emitted module, one `target { path: ["tap"] }` works across both modules.
+A loop instantiating several replicas of `lane` also needs only one
+[hoist for `lane.tap`](#replicated-ports-in-the-manifest).
 
 Each `ports` entry identifies one `instance_port` on the original child.
 Specify exactly one of these two alternatives.
@@ -1256,8 +1270,7 @@ Specify exactly one of these two alternatives.
   rejects `external: false`.
 
 Bind every non-clock port exactly once, including reset when present.
-Each request applies the same bindings to all its paths and replicas.
-Split paths into separate requests if they need different bindings.
+Each request applies the same bindings to every match of its target.
 
 All hoisted pins on one net must agree on whether it is external.
 For example, if `a.out` drives `b.in`, mark both external to wire them
@@ -1275,7 +1288,7 @@ directly to the wrapper.
 xlsynth-driver bx2ir pair.bx > pair.ir
 cat > hoists.textproto <<'EOF'
 hoists {
-  targets { path: ["left"] }
+  target { path: ["left"] }
   ports { instance_port: "data" external: true }
   ports { instance_port: "out" external: true }
 }
@@ -1285,8 +1298,10 @@ xlsynth-driver ir-block-hoist pair.ir --logic-top pair_logic \
 xlsynth-driver block2sv out/pair_logic.block.ir > out/pair_logic.sv
 ```
 
-To encode the same configuration as `hoists.pb`, run this command at the
-repository root and pass `--hoists hoists.pb` to `ir-block-hoist`.
+To migrate a hoist with repeated `targets`, create one `hoists` entry
+per `target` and regenerate any binary specs. To encode `hoists.pb`, run
+this command at the repository root and pass `--hoists hoists.pb` to
+`ir-block-hoist`.
 
 ```shell
 protoc -I xlsynth-driver/proto --encode=xlsynth.hoist.HoistConfig hoist.proto \
@@ -1330,7 +1345,7 @@ This request selects all six instances.
 
 ```textproto
 hoists {
-  targets { path: ["lane", "tap"] }
+  target { path: ["lane", "tap"] }
   ports { instance_port: "x" hoisted_port: "tap_input" }
   ports { instance_port: "out" hoisted_port: "tap_output" }
 }

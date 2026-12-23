@@ -10,19 +10,16 @@ use xlsynth_pir::ir::{IrFormat, Type};
 use xlsynth_pir::ir_parser::Parser;
 
 fn hoist(
-    instance_paths: &[&str],
+    path: &str,
     emit_block: Option<&str>,
     external: &[&str],
     hoisted: &[(&str, &str)],
 ) -> HoistSpec {
     HoistSpec {
-        targets: instance_paths
-            .iter()
-            .map(|path| ScopedInstancePath {
-                scope: None,
-                path: path.split('.').map(str::to_owned).collect(),
-            })
-            .collect(),
+        target: ScopedInstancePath {
+            scope: None,
+            path: path.split('.').map(str::to_owned).collect(),
+        },
         emit_block: emit_block.map(str::to_owned),
         ports: external
             .iter()
@@ -49,7 +46,7 @@ fn direct_hoist_preserves_feedback_and_fanout() {
         );
     let package = Parser::new(&source).parse_and_validate_package().unwrap();
     let before = package.to_string();
-    let spec = hoist(&["lane"], None, &["d", "out"], &[]);
+    let spec = hoist("lane", None, &["d", "out"], &[]);
     let (modules, manifest) = hoist_paths(&package, "pair", "pair_logic", &[spec]).unwrap();
     let logic = &modules["pair_logic"];
     let pair = &manifest.modules["pair_logic"];
@@ -99,8 +96,8 @@ top block parent(x: bits[8], result: bits[8], first: bits[8]) {
     .unwrap();
     let pins = &[("d", "broadcast"), ("q", "results")];
     let hoists = [
-        hoist(&["lane"], None, &[], pins),
-        hoist(&["tap"], None, &[], &[("d", "to_tap")]),
+        hoist("lane", None, &[], pins),
+        hoist("tap", None, &[], &[("d", "to_tap")]),
     ];
     let (modules, manifest) = hoist_paths(&package, "parent", "core", &hoists).unwrap();
     let logic = &manifest.modules["core"];
@@ -157,7 +154,10 @@ top block parent() {
         hoist_paths(&package, "parent", "core", specs)
     };
     let shared = &[("d", "shared")];
-    let grouped = [hoist(&["lane", "tap"], None, &[], shared)];
+    let grouped = [
+        hoist("lane", None, &[], shared),
+        hoist("tap", None, &[], shared),
+    ];
     let (_, manifest) = run(source, &grouped).unwrap();
     let logic = &manifest.modules["core"];
     assert_eq!(logic.logic_ports.len(), 1);
@@ -167,8 +167,8 @@ top block parent() {
         assert!(instance.wiring.connections["d"].indices.is_empty());
     }
     let split = [
-        hoist(&["lane"], None, &[], shared),
-        hoist(&["tap"], None, &[], &[("d", "other")]),
+        hoist("lane", None, &[], shared),
+        hoist("tap", None, &[], &[("d", "other")]),
     ];
     let err = run(source, &split).unwrap_err().to_string();
     assert!(err.contains("conflicting port names"), "{err}");
@@ -214,12 +214,12 @@ top block parent(x: bits[8], value: bits[8]) {
     .parse_and_validate_package()
     .unwrap();
     // The forwarded output also feeds adders in both retained blocks.
-    let external = hoist(&["child.unit"], None, &["q"], &[("d", "doubled")]);
+    let external = hoist("child.unit", None, &["q"], &[("d", "doubled")]);
     let err = hoist_paths(&package, "parent", "core", &[external]).unwrap_err();
     assert!(err.to_string().contains("external"), "{err}");
 
     let spec = hoist(
-        &["child.unit"],
+        "child.unit",
         None,
         &[],
         &[("d", "doubled"), ("q", "received")],
@@ -271,8 +271,8 @@ top block parent(clk: clock, rst: bits[1], valid: bits[1]) {{
         );
         let package = Parser::new(&ir).parse_and_validate_package().unwrap();
         let run = |specs: &[HoistSpec]| hoist_paths(&package, "parent", "core", specs);
-        let spec = hoist(&["child", "sibling"], None, &["rst"], &[]);
-        let (modules, manifest) = run(&[spec]).unwrap();
+        let specs = ["child", "sibling"].map(|path| hoist(path, None, &["rst"], &[]));
+        let (modules, manifest) = run(&specs).unwrap();
         for child in &manifest.modules["core"].instances {
             assert_eq!(child.wiring.connections["rst"].port, "rst");
         }
@@ -289,13 +289,14 @@ top block parent(clk: clock, rst: bits[1], valid: bits[1]) {{
 
         // Identity leaves both sinks on the same net.
         let mixed = [
-            hoist(&["child"], None, &["rst"], &[]),
-            hoist(&["sibling"], None, &[], &[("rst", "reset_out")]),
+            hoist("child", None, &["rst"], &[]),
+            hoist("sibling", None, &[], &[("rst", "reset_out")]),
         ];
         let err = run(&mixed).unwrap_err();
         assert!(err.to_string().contains("external"), "{err}");
-        let shared = hoist(&["child", "sibling"], None, &[], &[("rst", "reset_out")]);
-        let (modules, manifest) = run(&[shared]).unwrap();
+        let shared =
+            ["child", "sibling"].map(|path| hoist(path, None, &[], &[("rst", "reset_out")]));
+        let (modules, manifest) = run(&shared).unwrap();
         let block = modules["core"].get_top_block().unwrap();
         assert_eq!(block.output_ports().count(), 1);
         assert!(block.get_output_port("reset_out").is_some());
@@ -350,12 +351,37 @@ top block pair(clk: clock, rst_n: bits[1], a__acc__q: bits[8], b_in: bits[8], x:
 
 const ACC_PORTS: &[(&str, &str)] = &[("rst", "clear"), ("unused", "next_value")];
 
-fn stage_hoist(paths: &[&str], emit_block: Option<&str>) -> HoistSpec {
-    hoist(paths, emit_block, &["rst_n", "data", "result"], &[])
+fn stage_hoist(path: &str, emit_block: Option<&str>) -> HoistSpec {
+    hoist(path, emit_block, &["rst_n", "data", "result"], &[])
 }
 
-fn acc_hoist(paths: &[&str], emit_block: Option<&str>) -> HoistSpec {
-    hoist(paths, emit_block, &["d", "q"], ACC_PORTS)
+fn acc_hoist(path: &str, emit_block: Option<&str>) -> HoistSpec {
+    hoist(path, emit_block, &["d", "q"], ACC_PORTS)
+}
+
+#[test]
+fn independent_paths_require_separate_hoists_even_with_all_pins_external() {
+    let source = ARITHMETIC.replace("not(rst_n,", "identity(rst_n,");
+    let package = Parser::new(&source).parse_and_validate_package().unwrap();
+    let external = |path| hoist(path, None, &["rst", "d", "q", "unused"], &[]);
+    // An overlapping, narrower request cannot disambiguate the broad one.
+    for requests in [
+        vec![external("accumulate")],
+        vec![external("first.accumulate"), external("accumulate")],
+    ] {
+        let err = hoist_paths(&package, "pair", "core", &requests)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("first.accumulate")
+                && err.contains("second.accumulate")
+                && err.contains("separate hoists"),
+            "{err}"
+        );
+    }
+    let split = [external("first.accumulate"), external("second.accumulate")];
+    let (_, manifest) = hoist_paths(&package, "pair", "core", &split).unwrap();
+    assert_eq!(manifest.modules["core"].instances.len(), 2);
 }
 
 #[test]
@@ -365,13 +391,13 @@ fn repeated_child_forwards_clock_derived_reset_unused_output_and_unique_data() {
         .unwrap();
     let hoists = [
         hoist(
-            &["first.accumulate"],
+            "first.accumulate",
             Some("adder"),
             &["d", "q"],
             &[("rst", "clear_a"), ("unused", "next_a")],
         ),
         hoist(
-            &["second.accumulate"],
+            "second.accumulate",
             Some("adder"),
             &["d", "q"],
             &[("rst", "clear_b"), ("unused", "next_b")],
@@ -543,8 +569,8 @@ top block reduction(clk: clock, p: bits[8], q: bits[8], a: bits[8], b: bits[8], 
         "add_pair",
         "pair_logic",
         &[
-            hoist(&["alpha"], None, &["sample", "offset"], alpha_ports),
-            hoist(&["beta"], None, &["sample", "offset"], beta_ports),
+            hoist("alpha", None, &["sample", "offset"], alpha_ports),
+            hoist("beta", None, &["sample", "offset"], beta_ports),
         ],
     )
     .unwrap();
@@ -567,8 +593,8 @@ top block reduction(clk: clock, p: bits[8], q: bits[8], a: bits[8], b: bits[8], 
         "reduction",
         "sum_logic",
         &[
-            hoist(&["pair.alpha"], None, &["sample", "offset"], alpha_ports),
-            hoist(&["pair.beta"], None, &["sample", "offset"], beta_ports),
+            hoist("pair.alpha", None, &["sample", "offset"], alpha_ports),
+            hoist("pair.beta", None, &["sample", "offset"], beta_ports),
         ],
     )
     .unwrap();
@@ -663,7 +689,7 @@ top block parent(result: bits[8][2][2]) {
     )
     .parse_and_validate_package()
     .unwrap();
-    let spec = hoist(&["lane"], None, &[], &[("d", "samples"), ("q", "replies")]);
+    let spec = hoist("lane", None, &[], &[("d", "samples"), ("q", "replies")]);
     let (modules, manifest) = hoist_paths(&package, "parent", "core", &[spec]).unwrap();
     let logic = &modules["core"];
     let records = &manifest.modules["core"].instances;
@@ -717,7 +743,7 @@ top block grid() {
     )
     .parse_and_verify_package()
     .unwrap();
-    let spec = hoist(&["lane.lane"], None, &[], &[]);
+    let spec = hoist("lane.lane", None, &[], &[]);
     let (_, manifest) = hoist_paths(&package, "grid", "core", &[spec]).unwrap();
     let records = &manifest.modules["core"].instances;
     assert_eq!(records.len(), 2);
@@ -743,7 +769,7 @@ top block parent() {{
 "#
     );
     let package = Parser::new(&source).parse_and_validate_package().unwrap();
-    let spec = hoist(&["lane"], None, &[], &[("x", "inputs")]);
+    let spec = hoist("lane", None, &[], &[("x", "inputs")]);
     let error = hoist_paths(&package, "parent", "core", &[spec]).unwrap_err();
     assert!(
         error.to_string().contains("64 replica dimensions"),
@@ -758,7 +784,7 @@ fn rejects_hoisting_through_external_instances() {
         "block=delay_model, source_name=delay,",
     );
     let package = Parser::new(&source).parse_and_validate_package().unwrap();
-    let spec = hoist(&["delay"], None, &["rst_n", "d", "q"], &[]);
+    let spec = hoist("delay", None, &["rst_n", "d", "q"], &[]);
     let err = hoist_paths(&package, "top", "core", &[spec]).unwrap_err();
     assert_eq!(
         err.to_string(),
@@ -793,8 +819,8 @@ top block connect() {
     .parse_and_validate_package()
     .unwrap();
     let run = |specs: &[HoistSpec]| hoist_paths(&package, "connect", "connect", specs);
-    let src = hoist(&["src"], None, &["y"], &[]);
-    let dst = hoist(&["dst"], None, &["x"], &[]);
+    let src = hoist("src", None, &["y"], &[]);
+    let dst = hoist("dst", None, &["x"], &[]);
     let (modules, manifest) = run(&[src.clone(), dst.clone()]).unwrap();
     let logic = &modules["connect"];
     assert_eq!(logic.members.len(), 1);
@@ -811,8 +837,8 @@ top block connect() {
         module.instances[1].wiring.connections["x"]
     );
 
-    let from_src = hoist(&["src"], None, &[], &[("y", "from_src")]);
-    let to_dst = hoist(&["dst"], None, &[], &[("x", "to_dst")]);
+    let from_src = hoist("src", None, &[], &[("y", "from_src")]);
+    let to_dst = hoist("dst", None, &[], &[("x", "to_dst")]);
     let (modules, manifest) = run(&[from_src.clone(), to_dst.clone()]).unwrap();
     let instances = &manifest.modules["connect"].instances;
     assert_eq!(instances[0].wiring.connections["y"].port, "from_src");
@@ -831,7 +857,7 @@ top block connect() {
             "unknown instance port 'dst.typo' in module 'connect'",
         ),
     ] {
-        let invalid = hoist(&["dst"], None, &pins, &[]);
+        let invalid = hoist("dst", None, &pins, &[]);
         assert_eq!(
             run(&[src.clone(), invalid]).unwrap_err().to_string(),
             expected
@@ -886,7 +912,7 @@ top block root() {
         ),
     ] {
         let package = Parser::new(source).parse_and_validate_package().unwrap();
-        let spec = hoist(&["unit"], None, &[], &[]);
+        let spec = hoist("unit", None, &[], &[]);
         let error = hoist_paths(&package, "root", "core", &[spec]).unwrap_err();
         assert_eq!(error.to_string(), expected);
     }
@@ -899,8 +925,9 @@ fn nested_hoists_share_implementations_and_preserve_original_interfaces() {
         .unwrap();
     let before = package.to_string();
     let hoists = [
-        stage_hoist(&["first", "second"], Some("unit_logic")),
-        acc_hoist(&["first.accumulate", "second.accumulate"], None),
+        stage_hoist("first", Some("unit_logic")),
+        stage_hoist("second", Some("unit_logic")),
+        acc_hoist("accumulate", None),
     ];
     let (logic, manifest) = hoist_paths(&package, "pair", "core", &hoists).unwrap();
     assert_eq!(package.to_string(), before);
@@ -964,11 +991,11 @@ fn one_specialization_can_be_emitted_with_independent_port_names() {
         .parse_and_validate_package()
         .unwrap();
     let hoists = [
-        stage_hoist(&["first"], Some("unit_a")),
-        stage_hoist(&["second"], Some("unit_b")),
-        acc_hoist(&["first.accumulate"], None),
+        stage_hoist("first", Some("unit_a")),
+        stage_hoist("second", Some("unit_b")),
+        acc_hoist("first.accumulate", None),
         hoist(
-            &["second.accumulate"],
+            "second.accumulate",
             None,
             &["d", "q"],
             &[("rst", "reset_b"), ("unused", "value_b")],
@@ -997,9 +1024,9 @@ fn siblings_of_the_same_model_can_be_cut_or_retained_independently() {
         .parse_and_validate_package()
         .unwrap();
     for hoist_accumulators in [false, true] {
-        let mut hoists = vec![stage_hoist(&["first"], Some("unit"))];
+        let mut hoists = vec![stage_hoist("first", Some("unit"))];
         if hoist_accumulators {
-            hoists.push(acc_hoist(&["first.accumulate", "second.accumulate"], None));
+            hoists.push(acc_hoist("accumulate", None));
         }
         let (logic, manifest) = hoist_paths(&package, "pair", "core", &hoists).unwrap();
         let core = &logic["core"];
@@ -1039,7 +1066,7 @@ fn aggregate_port_keeps_its_type_and_reports_packed_width() {
         "parent",
         "core",
         &[hoist(
-            &["entry"],
+            "entry",
             Some("lookup_logic"),
             &["vals", "idx", "out"],
             &[],
@@ -1084,19 +1111,16 @@ fn hoist_order_and_repeated_paths_do_not_change_module_wiring() {
     };
     assert_eq!(
         run(&[
-            stage_hoist(&["first", "second"], Some("unit")),
-            acc_hoist(
-                &["first.accumulate", "second.accumulate"],
-                Some("sum_logic")
-            ),
+            stage_hoist("first", Some("unit")),
+            stage_hoist("second", Some("unit")),
+            acc_hoist("accumulate", Some("sum_logic")),
         ]),
         run(&[
-            acc_hoist(
-                &["second.accumulate", "first.accumulate"],
-                Some("sum_logic")
-            ),
-            stage_hoist(&["second", "first"], Some("unit")),
-            acc_hoist(&["first.accumulate"], Some("sum_logic")),
+            acc_hoist("second.accumulate", Some("sum_logic")),
+            acc_hoist("first.accumulate", Some("sum_logic")),
+            stage_hoist("second", Some("unit")),
+            stage_hoist("first", Some("unit")),
+            acc_hoist("first.accumulate", Some("sum_logic")),
         ])
     );
 }
@@ -1112,8 +1136,8 @@ fn nested_hoists_leave_other_uses_of_the_same_model_intact() {
         "pair",
         "core",
         &[
-            stage_hoist(&["second"], Some("unit")),
-            acc_hoist(&["second.accumulate"], None),
+            stage_hoist("second", Some("unit")),
+            acc_hoist("second.accumulate", None),
         ],
     )
     .unwrap();
@@ -1154,7 +1178,7 @@ top block pair() {
 }
 "#;
     let package = Parser::new(source).parse_and_verify_package().unwrap();
-    let spec = hoist(&["left.delay"], None, &[], &[]);
+    let spec = hoist("left.delay", None, &[], &[]);
     let (modules, _) = hoist_paths(&package, "pair", "core", &[spec]).unwrap();
     let core = &modules["core"];
     let lanes = &core.get_top_block().unwrap().instantiations;
@@ -1181,7 +1205,7 @@ top block pair() {
 }
 "#;
     let package = Parser::new(source).parse_and_verify_package().unwrap();
-    let run = |path| hoist_paths(&package, "pair", "core", &[hoist(&[path], None, &[], &[])]);
+    let run = |path| hoist_paths(&package, "pair", "core", &[hoist(path, None, &[], &[])]);
     for path in ["unit", "unit.tap"] {
         assert_eq!(
             run(path).unwrap_err().to_string(),
@@ -1200,13 +1224,13 @@ fn nested_siblings_choose_independent_feedthroughs_and_can_leave_outputs_unused(
         .unwrap();
     let specs = [
         hoist(
-            &["first.accumulate"],
+            "first.accumulate",
             None,
             &["d", "q", "unused"],
             &[("rst", "clear_a")],
         ),
         hoist(
-            &["second.accumulate"],
+            "second.accumulate",
             None,
             &["unused"],
             &[("rst", "clear_b"), ("d", "to_acc"), ("q", "from_acc")],
@@ -1259,13 +1283,13 @@ fn nested_feedthroughs_preserve_driver_identity_across_helpers() {
         );
     let package = Parser::new(&source).parse_and_validate_package().unwrap();
     let first = hoist(
-        &["first.accumulate"],
+        "first.accumulate",
         None,
         &["q", "unused"],
         &[("rst", "clear_a"), ("d", "payload")],
     );
     let mut second = hoist(
-        &["second.accumulate"],
+        "second.accumulate",
         None,
         &["d", "q", "unused"],
         &[("rst", "clear_b")],
@@ -1292,18 +1316,8 @@ fn validates_all_bindings_before_wiring_nested_instances() {
         .parse_and_validate_package()
         .unwrap();
     // The first reset is driven by a NOT gate and cannot be external.
-    let first = hoist(
-        &["first.accumulate"],
-        None,
-        &["rst", "d", "q", "unused"],
-        &[],
-    );
-    let second = hoist(
-        &["second.accumulate"],
-        None,
-        &["d", "q"],
-        &[("rst", "clear")],
-    );
+    let first = hoist("first.accumulate", None, &["rst", "d", "q", "unused"], &[]);
+    let second = hoist("second.accumulate", None, &["d", "q"], &[("rst", "clear")]);
     let err = hoist_paths(&package, "pair", "core", &[first, second]).unwrap_err();
     assert_eq!(
         err.to_string(),
@@ -1317,7 +1331,7 @@ fn instance_port_bindings_must_match_the_wiring() {
         .parse_and_validate_package()
         .unwrap();
     let check = |external: &[&str], hoisted: &[(&str, &str)], reason: &str| {
-        let spec = hoist(&["accumulate"], None, external, hoisted);
+        let spec = hoist("accumulate", None, external, hoisted);
         let err = hoist_paths(&package, "stage_unit", "unit", &[spec])
             .unwrap_err()
             .to_string();
@@ -1354,7 +1368,7 @@ fn rejects_system_verilog_keywords_as_module_names() {
         .parse_and_validate_package()
         .unwrap();
     for (logic_top, emit_block) in [("logic", None), ("core", Some("wire"))] {
-        let spec = stage_hoist(&["first"], emit_block);
+        let spec = stage_hoist("first", emit_block);
         let err = hoist_paths(&package, "pair", logic_top, &[spec]).unwrap_err();
         let invalid = emit_block.unwrap_or(logic_top);
         assert_eq!(
@@ -1376,36 +1390,41 @@ fn rejects_invalid_conflicting_and_unreachable_hoists() {
         assert!(err.contains(expected), "{err}");
     };
     check(&[], "at least one");
-    check(&[hoist(&[], None, &[], &[])], "at least one");
+    let mut empty = stage_hoist("first", None);
+    empty.target.path.clear();
+    check(&[empty], "invalid path");
     check(
-        &[hoist(&["first..accumulate"], None, &[], &[])],
+        &[hoist("first..accumulate", None, &[], &[])],
         "invalid path",
     );
     check(
-        &[stage_hoist(&["first", "typo"], None)],
+        &[stage_hoist("first", None), stage_hoist("typo", None)],
         "matches no reachable",
     );
     check(
         &[
-            stage_hoist(&["first", "second"], Some("unit")),
-            acc_hoist(&["first.accumulate"], None),
+            stage_hoist("first", Some("unit")),
+            stage_hoist("second", Some("unit")),
+            acc_hoist("first.accumulate", None),
         ],
         "different nested hoists",
     );
     check(
         &[
-            stage_hoist(&["first", "second"], Some("unit")),
-            acc_hoist(&["first.accumulate"], Some("sum_logic")),
-            acc_hoist(&["second.accumulate"], Some("other_logic")),
+            stage_hoist("first", Some("unit")),
+            stage_hoist("second", Some("unit")),
+            acc_hoist("first.accumulate", Some("sum_logic")),
+            acc_hoist("second.accumulate", Some("other_logic")),
         ],
         "different nested hoists",
     );
     check(
         &[
-            stage_hoist(&["first", "second"], Some("unit")),
-            acc_hoist(&["first.accumulate"], None),
+            stage_hoist("first", Some("unit")),
+            stage_hoist("second", Some("unit")),
+            acc_hoist("first.accumulate", None),
             hoist(
-                &["second.accumulate"],
+                "second.accumulate",
                 None,
                 &["d", "q"],
                 &[("rst", "different"), ("unused", "next_value")],
@@ -1416,26 +1435,30 @@ fn rejects_invalid_conflicting_and_unreachable_hoists() {
     for emit_block in [None, Some("other")] {
         check(
             &[
-                stage_hoist(&["first", "second"], Some("unit")),
-                stage_hoist(&["first"], emit_block),
+                stage_hoist("first", Some("unit")),
+                stage_hoist("second", Some("unit")),
+                stage_hoist("first", emit_block),
             ],
             "conflicting hoists",
         );
     }
     check(
-        &[stage_hoist(&["first", "first.accumulate"], None)],
+        &[
+            stage_hoist("first", None),
+            acc_hoist("first.accumulate", None),
+        ],
         "first.accumulate",
     );
     check(
         &[
-            stage_hoist(&["first"], Some("unit")),
-            acc_hoist(&["first.accumulate"], Some("unit")),
+            stage_hoist("first", Some("unit")),
+            acc_hoist("first.accumulate", Some("unit")),
         ],
         "would emit both",
     );
-    check(&[stage_hoist(&["first"], Some("core"))], "would emit both");
+    check(&[stage_hoist("first", Some("core"))], "would emit both");
     check(
-        &[stage_hoist(&["first"], Some("../unit"))],
+        &[stage_hoist("first", Some("../unit"))],
         "invalid logic module name",
     );
 }
@@ -1459,8 +1482,8 @@ top block design() {
   instantiation b(block=lane_b, kind=block)
 }
 "#;
-    let mut spec = hoist(&["tap"], None, &[], &[]);
-    spec.targets[0].scope = Some(xlsynth_pir::instance_path::BlockReference {
+    let mut spec = hoist("tap", None, &[], &[]);
+    spec.target.scope = Some(xlsynth_pir::instance_path::BlockReference {
         block_name: "Lane".to_string(),
         source_file: None,
     });
@@ -1468,13 +1491,18 @@ top block design() {
         let package = Parser::new(text).parse_and_verify_package().unwrap();
         hoist_paths(&package, "design", "core", std::slice::from_ref(&spec))
     };
-    let (_, manifest) = run(source).unwrap();
+    let single = source.replace("  instantiation b(block=lane_b, kind=block)", "");
+    let (_, manifest) = run(&single).unwrap();
     let instances = &manifest.modules["core"].instances;
-    assert_eq!(instances.len(), 2);
+    assert_eq!(instances.len(), 1);
     assert_eq!(instances[0].instance_path, "a.tap");
     assert_eq!(instances[0].wiring.path, ["a", "first"]);
-    assert_eq!(instances[1].instance_path, "b.tap");
-    assert_eq!(instances[1].wiring.path, ["b", "second"]);
+
+    let error = run(source).unwrap_err().to_string();
+    assert!(
+        error.contains("a.tap") && error.contains("b.tap") && error.contains("separate hoists"),
+        "{error}"
+    );
 
     let missing = source.replace("second(block=leaf, source_name=tap,", "second(block=leaf,");
     let error = run(&missing).unwrap_err().to_string();

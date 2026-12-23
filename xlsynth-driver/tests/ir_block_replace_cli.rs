@@ -57,10 +57,10 @@ fn shared_scoped_target_replaces_or_hoists_both_lanes() -> Result<()> {
     fs::write(root.join("impl.ir"), run(root, &["bx2ir", "impl.bx"])?)?;
     let input = run(root, &["bx2ir", "stream.bx", "--link-ir=impl.ir"])?;
     fs::write(root.join("stream.ir"), &input)?;
-    let target = r#"targets { scope { block_name: "lane" } path: ["tap"] }"#;
+    let target = r#"{ scope { block_name: "lane" } path: ["tap"] }"#;
     fs::write(
         root.join("replace.textproto"),
-        format!(r#"replacements {{ {target} replacement_block: "increment" }}"#),
+        format!(r#"replacements {{ targets {target} replacement_block: "increment" }}"#),
     )?;
     let args = ["ir-block-replace", "stream.ir", "--spec=replace.textproto"];
     let output = run(root, &args)?;
@@ -80,7 +80,7 @@ fn shared_scoped_target_replaces_or_hoists_both_lanes() -> Result<()> {
         rules.push_str(&format!(
             r#"
 hoists {{
-  targets {{ path: "{side}" }}
+  target {{ path: "{side}" }}
   emit_block: "{side}_impl"
   ports {{ instance_port: "sample" external: true }}
   ports {{ instance_port: "out" external: true }}
@@ -91,7 +91,7 @@ hoists {{
     rules.push_str(&format!(
         r#"
 hoists {{
-  {target}
+  target {target}
   ports {{ instance_port: "x" hoisted_port: "to_taps" }}
   ports {{ instance_port: "out" hoisted_port: "from_taps" }}
 }}
@@ -193,10 +193,10 @@ top block pair() {
     // The first "left" below nested is only a partial match. The next
     // "left" starts a complete path, while "right" breaks the sequence.
     for (scope, nested) in [("", true), (r#"scope { block_name: "pair" }"#, false)] {
-        let target = format!(r#"targets {{ {scope} path: ["left", "tap"] }}"#);
+        let target = format!(r#"{{ {scope} path: ["left", "tap"] }}"#);
         fs::write(
             root.join("replace.textproto"),
-            format!(r#"replacements {{ {target} replacement_block: "alternate" }}"#),
+            format!(r#"replacements {{ targets {target} replacement_block: "alternate" }}"#),
         )?;
         let output = run(
             root,
@@ -224,9 +224,9 @@ top block pair() {
 
         fs::write(
             root.join("hoists.textproto"),
-            format!("hoists {{ {target} }}"),
+            format!("hoists {{ target {target} }}"),
         )?;
-        run(
+        let result = run(
             root,
             &[
                 "ir-block-hoist",
@@ -235,15 +235,22 @@ top block pair() {
                 "--hoists=hoists.textproto",
                 "--output-dir=out",
             ],
-        )?;
+        );
+        if nested {
+            // The path restriction also applies to blocks without ports.
+            let error = result.unwrap_err().to_string();
+            for expected in ["left.tap", "nested.left.left.tap", "separate hoists"] {
+                assert!(error.contains(expected), "{error}");
+            }
+            assert!(!root.join("out").exists());
+            continue;
+        }
+        result?;
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("out/manifest.json"))?)?;
         let taps = manifest["modules"]["core"]["instances"].as_array().unwrap();
-        assert_eq!(taps.len(), if nested { 2 } else { 1 });
+        assert_eq!(taps.len(), 1);
         assert_eq!(taps[0]["instance_path"], "left.tap");
-        if nested {
-            assert_eq!(taps[1]["instance_path"], "nested.left.left.tap");
-        }
     }
     Ok(())
 }

@@ -12,15 +12,17 @@ message HoistConfig {
 }
 
 message HoistSpec {
-  reserved 1, 3;
-  reserved "instance_paths", "port_names";
+  reserved 1, 3, 5;
+  reserved "instance_paths", "port_names", "targets";
 
-  repeated xlsynth.instance.ScopedInstancePath targets = 5;
+  // One source path per enclosing emitted module, including all replicas.
+  // Use separate hoists for distinct paths within the same module.
+  xlsynth.instance.ScopedInstancePath target = 6;
 
   // Omit this field when the caller supplies the implementation.
   optional string emit_block = 2;
 
-  // Bind each non-clock port once. The same bindings apply to every path.
+  // Bind each non-clock port once. All replicas share these bindings.
   repeated PortBinding ports = 4;
 }
 

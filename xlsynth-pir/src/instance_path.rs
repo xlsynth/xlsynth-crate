@@ -68,7 +68,7 @@ type Requests = Vec<(usize, usize)>;
 pub(crate) fn resolve_targets<'a>(
     package: &Package,
     top: &str,
-    targets: impl IntoIterator<Item = (usize, &'a ScopedInstancePath)>,
+    targets: impl IntoIterator<Item = &'a ScopedInstancePath>,
 ) -> Result<Selection, String> {
     let mut reachable = HashSet::from([top]);
     let mut blocks = Vec::new();
@@ -94,7 +94,7 @@ pub(crate) fn resolve_targets<'a>(
     let mut starts = HashMap::<&str, Requests>::new();
     // Request indices determine the order of variants of a shared block.
     // Keep generated names stable when a caller reorders the rules.
-    let mut targets = targets.into_iter().collect::<Vec<_>>();
+    let mut targets = targets.into_iter().enumerate().collect::<Vec<_>>();
     targets.sort_by_key(|&(_, target)| target);
     for (index, &(_, target)) in targets.iter().enumerate() {
         if target.path.is_empty() || target.path.iter().any(|s| !is_valid_identifier(s)) {

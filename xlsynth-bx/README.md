@@ -2546,20 +2546,24 @@ Save its BX source as `rgb.bx` and the following
 
 ```textproto
 hoists {
-  targets { path: ["red"] }
+  target { path: ["red"] }
   emit_block: "channel_impl"
   ports { instance_port: "x" external: true }
   ports { instance_port: "out" hoisted_port: "red_result" }
 }
 hoists {
-  targets { path: ["blue"] }
+  target { path: ["blue"] }
   emit_block: "channel_impl"
   ports { instance_port: "x" external: true }
   ports { instance_port: "out" hoisted_port: "blue_result" }
 }
 hoists {
-  targets { path: ["red", "step", "bias"] }
-  targets { path: ["blue", "step", "bias"] }
+  target { path: ["red", "step", "bias"] }
+  ports { instance_port: "x" hoisted_port: "bias_input" }
+  ports { instance_port: "out" hoisted_port: "bias_output" }
+}
+hoists {
+  target { path: ["blue", "step", "bias"] }
   ports { instance_port: "x" hoisted_port: "bias_input" }
   ports { instance_port: "out" hoisted_port: "bias_output" }
 }
@@ -2570,13 +2574,14 @@ only the top instantiates `red` and `blue`. The first two entries hoist
 `red` and `blue` and share one `channel_impl` definition. Each names a
 different input on the remaining mixer logic, `red_result` or
 `blue_result`. The channel inputs come directly from the wrapper, so
-they need no new logic ports. The green channel stays intact.
+they need no new logic ports.
 
 Bind each non-clock `instance_port` exactly once. Here `external: true`
 connects `x` to the original wrapper input. That input can also feed the
 remaining mixer logic. The `hoisted_port` on `out` creates a mixer input
-for the channel result. The third request uses the same bindings for the
-increment ports inside both channels.
+for the channel result. The last two requests both select `step.bias`
+relative to `channel_impl` and use the same port names there. Including
+`red` or `blue` in each target keeps the green channel's increments intact.
 
 `emit_block` independently controls who supplies the implementation.
 Omitting it leaves the increment implementation to the caller.
@@ -2608,9 +2613,8 @@ List order has no effect. Each instance is exposed at the nearest
 enclosing emitted module, or at the top if none is selected. Paths
 sharing an emitted module name must resolve to the same concrete block
 with the same nested hoists and port bindings. Use separate module
-names for different implementations. Separate paths in a hoist without
-`emit_block` may select different block specializations. Unmatched paths
-and conflicting hoists fail the build.
+names for different implementations. Unmatched paths and conflicting
+hoists fail the build.
 
 The version 5 manifest in `out/manifest.json` describes how to reconnect
 each entry in `modules`.
@@ -2652,7 +2656,7 @@ a block that returns `y`. The wrapper connects both data ports directly.
 
 ```textproto
 hoists {
-  targets { path: ["pipe"] }
+  target { path: ["pipe"] }
   ports { instance_port: "d" external: true }
   ports { instance_port: "out" external: true }
 }
