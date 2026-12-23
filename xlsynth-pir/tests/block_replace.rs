@@ -252,6 +252,39 @@ block extra(d: bits[8], q: bits[8], en: bits[1]) {{
 }
 
 #[test]
+fn replacement_checks_feedback_through_the_selected_bit() {
+    let source = r#"package feedback
+block zero(d: bits[2], q: bits[1]) {
+  d: bits[2] = input_port(name=d, id=1)
+  z: bits[1] = literal(value=0, id=2)
+  q: () = output_port(z, name=q, id=3)
+}
+block low_bit(d: bits[2], q: bits[1]) {
+  d: bits[2] = input_port(name=d, id=4)
+  low: bits[1] = bit_slice(d, start=0, width=1, id=5)
+  q: () = output_port(low, name=q, id=6)
+}
+top block parent(seed: bits[1], result: bits[1]) {
+  instantiation first(block=zero, source_name=first, kind=block)
+  seed: bits[1] = input_port(name=seed, id=7)
+  a: bits[1] = instantiation_output(instantiation=first, port_name=q, id=8)
+  x: bits[2] = concat(a, seed, id=9)
+  drive: () = instantiation_input(x, instantiation=first, port_name=d, id=10)
+  result: () = output_port(a, name=result, id=11)
+}
+"#;
+    let rules = [replace(&["first"], "low_bit")];
+    let package = Parser::new(source).parse_and_verify_package().unwrap();
+    replace_instances(&package, "parent", &rules).unwrap();
+
+    // Moving the feedback to bit zero closes the loop through low_bit.
+    let cyclic = source.replace("concat(a, seed", "concat(seed, a");
+    let package = Parser::new(&cyclic).parse_and_verify_package().unwrap();
+    let err = replace_instances(&package, "parent", &rules).unwrap_err();
+    assert!(err.contains("combinational cycle"), "{err}");
+}
+
+#[test]
 fn detects_combinational_feedback_introduced_by_replacement() {
     let source = test_fixtures::SIBLING_STATE
         .replace("left(block=leaf,", "left(block=leaf, source_name=left,")
