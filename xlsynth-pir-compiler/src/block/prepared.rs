@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod native;
+pub use native::{NativeBlock, NativeField, NativeRecord, NativeType};
+
 use std::{mem, ptr};
 
 use xlsynth_pir::IrValue;
@@ -69,6 +72,7 @@ impl Samples<'_> {
 /// values that remain valid across later operations.
 pub struct BlockContinuation<'block> {
     block: &'block CompiledBlock,
+    // Only IrValue drives need staging buffers.
     inputs: Vec<NativeValueStorage>,
     // Ordinary registers swap as a unit. Indexed RAMs have one copy and
     // are updated only after the edge has passed every conflict check.
@@ -156,8 +160,19 @@ impl CompiledBlock {
         state: &BlockState,
         options: ExecutionOptions,
     ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
+        let mut continuation = self.native_continuation(state, options)?;
+        let inputs = &self.compiler.param_layouts()[..self.inputs().len()];
+        continuation.inputs = inputs.iter().map(NativeValueStorage::zeroed).collect();
+        Ok(continuation)
+    }
+
+    /// Allocate registers and samples without allocating input buffers.
+    fn native_continuation(
+        &self,
+        state: &BlockState,
+        options: ExecutionOptions,
+    ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
         let compiler = &self.compiler;
-        let inputs = &compiler.param_layouts()[..self.inputs().len()];
         let updates = self.plan.register_updates();
         let resets = self
             .storage
@@ -185,7 +200,7 @@ impl CompiledBlock {
         };
         Ok(BlockContinuation {
             block: self,
-            inputs: inputs.iter().map(NativeValueStorage::zeroed).collect(),
+            inputs: Vec::new(),
             registers,
             next,
             sources: vec![BlockRegisterSource::Hold; self.storage.checked.len()],
@@ -342,9 +357,20 @@ impl BlockContinuation<'_> {
             }
             self.pointers[index] = self.inputs[index].as_ptr();
         }
+        // SAFETY: all input pointers refer to the validated storage above.
+        unsafe { self.evaluate_native() }
+    }
+
+    /// Run the block with the prepared data pointers.
+    ///
+    /// # Safety
+    /// Each data pointer must remain valid for its aligned, initialized
+    /// native layout until this call returns, disjoint from all writes.
+    unsafe fn evaluate_native(&mut self) -> Result<(), CompiledBlockError> {
+        let compiler = &self.block.compiler;
         // A successful tick swaps current and next. Restore can replace
         // both input allocations, so always refresh their base addresses.
-        let mut state_args = self.pointers[self.inputs.len()..].iter_mut();
+        let mut state_args = self.pointers[self.block.inputs().len()..].iter_mut();
         if self.block.storage.has_ram {
             *state_args.next().expect("RAM parameter") = self.registers.ram.as_ptr();
         }

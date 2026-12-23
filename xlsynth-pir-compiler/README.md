@@ -69,6 +69,14 @@ and read selected outputs using `output(index)`. To bind a caller's port order o
 them. Output reads return owned values. Wide operations, materializing typed
 outputs, and event collection can allocate.
 
+For [generated BX bindings](../xlsynth-bx/README.md#driving-a-bx-block-from-rust),
+`NativeBlock` wraps the same continuation. At construction it checks the
+top-level port names and order, field offsets, bit widths and array lengths.
+Nested IR tuples do not retain member names. Each `tick()` passes pointers to the
+fields of `inputs` directly to the JIT, clearing only padding inside ports.
+`outputs()?` borrows the sampled output record. Neither operation requires
+converting the ports to `IrValue`.
+
 Ordinary registers occupy two aligned buffers with identical layouts.
 Each retained stateful child receives one pointer into the current buffer
 and one into the next buffer, both at the same fixed byte offset. The JIT

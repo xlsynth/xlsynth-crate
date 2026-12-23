@@ -110,6 +110,17 @@ result, next state or status. This can expose incorrect shift guards,
 width conversions and ABI accesses. See the [proof scope and replay commands](xlsynth-pir-compiler/fuzz/FUZZ.md#symbolic-translation-validation).
 Enable `with-bitwuzla-system` or `with-bitwuzla-built` for this target.
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_rust_bindings.rs
+
+Drives the generated Rust bindings and the `IrValue` interface of the same
+Cranelift block for 32 clocks. The first eight bytes seed the register state
+and input values. The next eight control which clocks hold reset or the bus
+steady. Checking both the selected request and the entire previous bus on
+every tick catches stale outputs, incorrect padding or array strides, and
+lost bits around the 64- and 128-bit boundaries.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_rust_bindings -- -max_len=16 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_expr_eval_equiv.rs
 
 Generates typed expressions in the common BX and DSLX syntax, including

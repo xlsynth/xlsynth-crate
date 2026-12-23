@@ -760,6 +760,63 @@ Each nested struct that the decoder constructs must also derive
 DSLX compiler cannot yet derive `FromBits` inside DSLX code. To use a
 handwritten DSLX decoder from BX, call an exported DSLX wrapper function.
 
+### Driving a BX block from Rust
+
+A BX testbench can name a field like `bus.requests[1].tag`. After lowering,
+IR knows the tuple positions and widths but not the field names. Generate
+the Rust interface from the checked BX block, before lowering.
+
+For example, the [exchange block](tests/rust_bindings.rs) has this input:
+
+```text
+pub struct Request { tag: u3, delta: s5, payload: uN[67] }
+pub struct Bus { valid: u2, requests: Request[2] }
+```
+
+In `build.rs`, use `xlsynth-bx` as a build dependency:
+
+```rust,no_run
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use xlsynth_bx::{ImportOptions, check_source_with_options, emit_rust_bindings};
+
+println!("cargo:rerun-if-changed=exchange.bx");
+let source = std::fs::read_to_string("exchange.bx")?;
+let module = check_source_with_options(&source, &ImportOptions::default())?;
+let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+std::fs::write(out.join("exchange.rs"), emit_rust_bindings(&module, "exchange")?)?;
+# Ok(())
+# }
+```
+
+Include the generated file in its own module. The client needs
+`xlsynth-pir-compiler` and `xlsynth-pir-compiler-runtime`. Given a compiled
+`exchange` block and a `Request`, drive the second request like this:
+
+```rust,ignore
+mod exchange {
+    include!(concat!(env!("OUT_DIR"), "/exchange.rs"));
+}
+
+let mut sim = exchange::Simulation::new(&block, RegisterInit::AllZeros)?;
+sim.inputs.bus.requests[1] = request;
+sim.inputs.bus.valid.set(1);
+sim.tick()?;
+assert_eq!(sim.outputs()?.selected.tag, request.tag);
+sim.inputs.bus.valid.clear(1);
+```
+
+The clock is implicit. Inputs, including any reset pin, start at zero and
+hold until changed. A tick samples outputs before advancing the registers.
+Borrow the last successful sample with `outputs()?` or copy a field to
+keep it across ticks.
+
+The generator preserves named structs, fixed-size arrays, booleans, and
+nonzero-width signed and unsigned bit vectors. A packed bit vector stays
+a bit vector: only a BX array declares an element type and count.
+[Struct methods](#struct-methods) run in the compiled block. For example,
+Rust drives the two requests and the mask. BX calls `bus.selected()` to
+choose which request appears on the output.
+
 ### Struct updates
 
 Use `..base` at the end of a struct literal to copy fields that the literal

@@ -24,7 +24,10 @@ mod block_inlining;
 mod prepared;
 mod registers;
 mod rows;
-pub use prepared::{BlockContinuation, BlockInputBinding, BlockOutputPort};
+pub use prepared::{
+    BlockContinuation, BlockInputBinding, BlockOutputPort, NativeBlock, NativeField, NativeRecord,
+    NativeType,
+};
 
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
