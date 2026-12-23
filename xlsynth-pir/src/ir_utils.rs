@@ -594,15 +594,31 @@ pub fn get_topological_nodes(nodes: &[Node]) -> Vec<NodeRef> {
     topo_from_nodes(nodes)
 }
 
+/// Allocate a fresh PIR text ID only when inserting a node. Keeping the last
+/// assigned ID lets the final representable ID be used without overflow.
+///
+/// # Panics
+///
+/// Panics if no higher ID is representable.
+pub fn allocate_node_id(last_id: &mut usize) -> usize {
+    *last_id = last_id.checked_add(1).expect("IR node ID overflow");
+    *last_id
+}
+
+/// Largest text ID in a graph, or zero for an empty graph.
+pub fn max_node_text_id(nodes: &[Node]) -> usize {
+    nodes.iter().map(|n| n.text_id).max().unwrap_or(0)
+}
+
 /// Returns one plus the package's largest text ID, or 1 if empty.
 pub fn next_text_id(pkg: &Package) -> usize {
-    pkg.members
+    let mut last_id = pkg
+        .members
         .iter()
-        .flat_map(|member| &member.graph().nodes)
-        .map(|n| n.text_id)
+        .map(|member| max_node_text_id(&member.graph().nodes))
         .max()
-        .unwrap_or(0)
-        + 1
+        .unwrap_or(0);
+    allocate_node_id(&mut last_id)
 }
 
 /// Looks up a parameter node by its position, starting at zero.
@@ -906,15 +922,10 @@ pub fn compute_users(f: &NodeGraph) -> Users {
     Users { users }
 }
 
-/// Returns the next function-local text ID, saturating at the largest ID.
-/// Callers that must detect exhaustion should use checked addition instead.
+/// Returns the next function-local text ID. Panics on ID overflow.
 pub fn next_node_text_id(nodes: &[Node]) -> usize {
-    nodes
-        .iter()
-        .map(|n| n.text_id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
+    let mut last_id = max_node_text_id(nodes);
+    allocate_node_id(&mut last_id)
 }
 
 /// Appends an unnamed IR node with a fresh function-local text ID.
@@ -1988,6 +1999,23 @@ fn main(x: bits[8] id=1) -> bits[8] {
         );
         // And ret should be last in topo (since it depends on a3 only).
         assert_eq!(order.last().unwrap().index, f.nodes.len() - 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "IR node ID overflow")]
+    fn allocating_after_the_last_node_id_panics() {
+        let mut last_id = usize::MAX - 1;
+        assert_eq!(allocate_node_id(&mut last_id), usize::MAX);
+        allocate_node_id(&mut last_id);
+    }
+
+    #[test]
+    #[should_panic(expected = "IR node ID overflow")]
+    fn pushing_a_node_never_reuses_an_exhausted_id() {
+        let mut f = parse_fn("fn f(x: bits[1] id=1) -> bits[1] { ret y: bits[1] = not(x, id=2) }");
+        f.nodes.last_mut().unwrap().text_id = usize::MAX;
+        let x = f.params[0];
+        push_node(&mut f, Type::Bits(1), NodePayload::Unop(ir::Unop::Not, x));
     }
 
     #[test]

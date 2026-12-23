@@ -153,9 +153,6 @@ impl<'a> Inliner<'a> {
             node.payload = remap_payload_with(&node.payload, |(_, arg)| aliases[arg.index]);
             let result = if let P::Invoke { to_apply, operands } = &node.payload
                 && let Some(callee) = self.find_callee_to_inline(to_apply, operands, &nodes)
-                // A sparse input ID can exhaust the ID space. Keep the call
-                // when we cannot assign fresh IDs to the whole body.
-                && self.last_id.checked_add(count_body_ops(callee)).is_some()
             {
                 append_callee_body(callee, operands, &mut nodes, &mut self.last_id, |_, _| {
                     Ok(())
@@ -181,6 +178,7 @@ mod tests {
     use super::*;
     use crate::optimize::optimize_package_for_jit;
     use std::fmt::Write;
+    use xlsynth_pir::ir::Package;
     use xlsynth_pir::ir_parser::Parser;
     use xlsynth_pir::ir_verify::verify_package;
 
@@ -345,9 +343,8 @@ top fn f(x: bits[32] id={}) -> bits[32] {{
         Ok(())
     }
 
-    #[test]
-    fn exhausting_node_ids_keeps_the_call_and_rewires_its_arguments()
-    -> Result<(), Box<dyn std::error::Error>> {
+    /// Inline two dependent calls that each need two fresh IDs.
+    fn inline_two_calls(last_id: usize) -> Result<Package, Box<dyn std::error::Error>> {
         let mut p = Parser::new(
             r#"package calls
 fn twice(x: bits[8] id=1) -> bits[8] {
@@ -363,15 +360,29 @@ top fn f(x: bits[8] id=4) -> bits[8] {
         .map_err(|e| e.to_string())?;
         let f = p.get_fn_mut("f").unwrap();
         let ret = f.ret_node_ref.unwrap();
-        f.get_node_mut(ret).text_id = usize::MAX - 2;
+        f.get_node_mut(ret).text_id = last_id;
         let p = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?;
-        let f = p.get_top_fn().unwrap();
-        let P::Invoke { operands, .. } = &f.get_node(f.ret_node_ref.unwrap()).payload else {
-            panic!("second invoke should remain");
-        };
-        assert_eq!(f.get_node(operands[0]).text_id, usize::MAX);
         verify_package(&p)?;
+        Ok(p)
+    }
+
+    #[test]
+    fn inlining_can_use_the_last_node_id() -> Result<(), Box<dyn std::error::Error>> {
+        let p = inline_two_calls(usize::MAX - 4)?;
+        let f = p.get_top_fn().unwrap();
+        assert_eq!(f.get_node(f.ret_node_ref.unwrap()).text_id, usize::MAX);
+        assert!(
+            !f.nodes
+                .iter()
+                .any(|n| matches!(n.payload, P::Invoke { .. }))
+        );
         Ok(())
+    }
+
+    #[test]
+    #[should_panic(expected = "IR node ID overflow")]
+    fn inlining_panics_when_the_second_call_runs_out_of_ids() {
+        inline_two_calls(usize::MAX - 3).unwrap();
     }
 
     #[test]

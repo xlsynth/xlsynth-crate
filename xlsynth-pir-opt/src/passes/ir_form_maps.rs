@@ -12,7 +12,8 @@ use xlsynth_pir::ir::{
 use xlsynth_pir::ir_eval::evaluation_order;
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
 use xlsynth_pir::ir_utils::{
-    compact_and_toposort_in_place, is_observable_effect_root, operands, remap_payload_with,
+    allocate_node_id, compact_and_toposort_in_place, is_observable_effect_root, operands,
+    remap_payload_with,
 };
 
 /// Scalar nodes run first. Calls in this wave can read those nodes or
@@ -267,7 +268,7 @@ fn map_calls<'a>(
     if bodies.is_empty() {
         return Ok(None);
     }
-    let mut next = package_max_emitted_node_id(package);
+    let mut last_id = package_max_emitted_node_id(package);
     let mut taken: BTreeSet<_> = package
         .members
         .iter()
@@ -276,13 +277,9 @@ fn map_calls<'a>(
     for graph in std::iter::once(top).chain(siblings) {
         taken.insert(graph.name.clone());
         for node in &graph.nodes {
-            next = next.max(node.text_id);
+            last_id = last_id.max(node.text_id);
         }
     }
-    let mut fresh = || {
-        next = next.checked_add(1).ok_or("exhausted node ids")?;
-        Ok::<_, String>(next)
-    };
     for (&name, unary) in &mut bodies {
         let body = &mut unary.body;
         if body.name != name {
@@ -292,7 +289,7 @@ fn map_calls<'a>(
             for n in body.nodes.iter_mut().skip(1) {
                 // A cloned default name such as add.42 may carry a stale id.
                 n.name = matches!(n.payload, P::Param).then(|| "map_input".to_string());
-                n.text_id = fresh()?;
+                n.text_id = allocate_node_id(&mut last_id);
             }
         }
     }
@@ -309,16 +306,16 @@ fn map_calls<'a>(
         for (name, calls) in wave.calls {
             let UnaryBody { body, args } = &bodies[name];
             let element = body.get_node_ty(body.params[0]).clone();
-            let mut add = |ty: Type, payload: P| -> Result<NodeRef, String> {
+            let mut add = |ty: Type, payload: P| {
                 let index = nodes.len();
                 nodes.push(Node {
-                    text_id: fresh()?,
+                    text_id: allocate_node_id(&mut last_id),
                     ty,
                     payload,
                     name: None,
                     pos: None,
                 });
-                Ok(NodeRef { index })
+                NodeRef { index }
             };
             let mut rows = Vec::with_capacity(calls.len());
             for call in &calls {
@@ -335,7 +332,7 @@ fn map_calls<'a>(
                 rows.push(if fields.len() == 1 {
                     fields[0]
                 } else {
-                    add(element.clone(), P::Nary(NaryOp::Concat, fields))?
+                    add(element.clone(), P::Nary(NaryOp::Concat, fields))
                 });
             }
             let element_count = rows.len();
@@ -345,7 +342,7 @@ fn map_calls<'a>(
                     element_count,
                 })
             };
-            let array = add(array_ty(element), P::Array(rows))?;
+            let array = add(array_ty(element), P::Array(rows));
             let result = body.ret_ty.clone();
             let out = add(
                 array_ty(result.clone()),
@@ -353,7 +350,7 @@ fn map_calls<'a>(
                     array,
                     to_apply: body.name.clone(),
                 },
-            )?;
+            );
             // Each old call becomes a read of its own row. The largest index
             // is element_count - 1, so 64 calls need only six index bits.
             let w = (usize::BITS - (element_count - 1).leading_zeros()) as usize;
@@ -361,7 +358,7 @@ fn map_calls<'a>(
                 let idx = add(
                     Type::Bits(w),
                     P::Literal(IrValue::make_ubits(w, i as u64).map_err(|e| e.to_string())?),
-                )?;
+                );
                 alias[call.index] = add(
                     result.clone(),
                     P::ArrayIndex {
@@ -369,7 +366,7 @@ fn map_calls<'a>(
                         indices: vec![idx],
                         assumed_in_bounds: false,
                     },
-                )?;
+                );
             }
         }
     }

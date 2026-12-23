@@ -415,26 +415,20 @@ fn predicate_group_is_exclusive(
         .is_some_and(|ret| cone[ret.index] && !surviving_roots[ret.index])
 }
 
-/// Allocates helper text IDs once so wide wiring maps remain linear in size.
+/// Tracks the last ID so wiring a wide result takes one scan for fresh IDs.
 struct NodeAppender {
-    next_text_id: Option<usize>,
+    last_id: usize,
 }
 
 impl NodeAppender {
     fn new(f: &ir::Fn) -> Self {
         Self {
-            next_text_id: f
-                .nodes
-                .iter()
-                .map(|n| n.text_id)
-                .max()
-                .unwrap_or(0)
-                .checked_add(1),
+            last_id: ir_utils::max_node_text_id(&f.nodes),
         }
     }
 
-    fn push(&mut self, f: &mut ir::Fn, ty: Type, payload: NodePayload) -> Option<NodeRef> {
-        let text_id = self.next_text_id?;
+    fn push(&mut self, f: &mut ir::Fn, ty: Type, payload: NodePayload) -> NodeRef {
+        let text_id = ir_utils::allocate_node_id(&mut self.last_id);
         let result = NodeRef {
             index: f.nodes.len(),
         };
@@ -445,8 +439,7 @@ impl NodeAppender {
             payload,
             pos: None,
         });
-        self.next_text_id = text_id.checked_add(1);
-        Some(result)
+        result
     }
 }
 
@@ -456,8 +449,8 @@ fn wired_result(
     builder: &mut NodeAppender,
     hot: NodeRef,
     output_sources: &[Vec<usize>],
-) -> Option<NodeRef> {
-    let zero = builder.push(f, Type::Bits(1), NodePayload::Literal(IrValue::bool(false)))?;
+) -> NodeRef {
+    let zero = builder.push(f, Type::Bits(1), NodePayload::Literal(IrValue::bool(false)));
     let mut bits = Vec::with_capacity(output_sources.len());
     for sources in output_sources.iter().rev() {
         let inputs: Vec<_> = sources
@@ -473,11 +466,11 @@ fn wired_result(
                     },
                 )
             })
-            .collect::<Option<Vec<_>>>()?;
+            .collect();
         bits.push(match inputs.as_slice() {
             [] => zero,
             [bit] => *bit,
-            _ => builder.push(f, Type::Bits(1), NodePayload::Nary(NaryOp::Or, inputs))?,
+            _ => builder.push(f, Type::Bits(1), NodePayload::Nary(NaryOp::Or, inputs)),
         });
     }
     builder.push(
@@ -688,14 +681,14 @@ fn aligned_zero_prefix(
                 start,
                 width,
             },
-        )?;
+        );
         let reduced_block =
-            builder.push(f, Type::Bits(1), NodePayload::Unop(Unop::OrReduce, slice))?;
+            builder.push(f, Type::Bits(1), NodePayload::Unop(Unop::OrReduce, slice));
         let block = builder.push(
             f,
             Type::Bits(1),
             NodePayload::Unop(Unop::Not, reduced_block),
-        )?;
+        );
         reduced = Some(if let Some(prefix) = reduced {
             // A left fold matches the shared Brent-Kung prefixes used by
             // one_hot. AND of zero-block predicates also keeps g8r preparation
@@ -705,7 +698,7 @@ fn aligned_zero_prefix(
                 f,
                 Type::Bits(1),
                 NodePayload::Nary(NaryOp::And, vec![prefix, block]),
-            )?
+            )
         } else {
             block
         });
@@ -756,12 +749,12 @@ fn wired_predicate(
                     start: bit,
                     width: 1,
                 },
-            )?;
+            );
             builder.push(
                 f,
                 Type::Bits(1),
                 NodePayload::Nary(NaryOp::And, vec![zero_prefix, selected]),
-            )?
+            )
         } else {
             let slice = builder.push(
                 f,
@@ -771,18 +764,18 @@ fn wired_predicate(
                     start: input.start,
                     width: input.width,
                 },
-            )?;
-            builder.push(f, Type::Bits(1), NodePayload::Unop(Unop::OrReduce, slice))?
+            );
+            builder.push(f, Type::Bits(1), NodePayload::Unop(Unop::OrReduce, slice))
         }
     } else {
         let sources = if complement { rejected } else { accepted };
-        wired_result(f, builder, index.hot, &[sources])?
+        wired_result(f, builder, index.hot, &[sources])
     };
-    if complement {
+    Some(if complement {
         builder.push(f, Type::Bits(1), NodePayload::Unop(Unop::Not, wired))
     } else {
-        Some(wired)
-    }
+        wired
+    })
 }
 
 /// Scalar consumers of one encoded count, with their surviving one-hot input.
@@ -847,9 +840,8 @@ fn rewrite_priority_predicates(f: &mut ir::Fn) -> Option<usize> {
     Some(rewrites.len())
 }
 
-/// Rewrites exclusive affine-index decoders, returning None if text IDs run
-/// out. The caller must discard the partially rewritten function on exhaustion.
-fn rewrite_priority_results(f: &mut ir::Fn) -> Option<usize> {
+/// Rewrites exclusive affine-index decoders and returns their count.
+fn rewrite_priority_results(f: &mut ir::Fn) -> usize {
     let mut rewrites = 0;
     let mut builder = NodeAppender::new(f);
     for index in 0..f.nodes.len() {
@@ -884,13 +876,13 @@ fn rewrite_priority_results(f: &mut ir::Fn) -> Option<usize> {
         if !complete {
             continue;
         }
-        let wired = wired_result(f, &mut builder, index_expr.hot, &sources)?;
+        let wired = wired_result(f, &mut builder, index_expr.hot, &sources);
         f.nodes[root.index].payload = if let Some(predicate) = predicate {
             let one = builder.push(
                 f,
                 Type::Bits(width),
                 NodePayload::Literal(IrValue::make_ubits(width, 1).expect("nonzero width")),
-            )?;
+            );
             NodePayload::Sel {
                 selector: predicate,
                 cases: vec![one, wired],
@@ -901,7 +893,7 @@ fn rewrite_priority_results(f: &mut ir::Fn) -> Option<usize> {
         };
         rewrites += 1;
     }
-    Some(rewrites)
+    rewrites
 }
 
 /// A basis-IR alternative and the number of decoded priority results it
@@ -914,7 +906,7 @@ struct PriorityResultCandidate {
 fn candidate(f: &ir::Fn) -> Option<PriorityResultCandidate> {
     let mut function = f.clone();
     let rewrites =
-        rewrite_priority_results(&mut function)? + rewrite_priority_predicates(&mut function)?;
+        rewrite_priority_results(&mut function) + rewrite_priority_predicates(&mut function)?;
     if rewrites == 0 {
         return None;
     }
@@ -924,9 +916,12 @@ fn candidate(f: &ir::Fn) -> Option<PriorityResultCandidate> {
 
 /// Installs a strictly profitable basis-IR candidate.
 ///
-/// Unsupported shapes, retained intermediate indices, exhausted IDs, invalid
-/// costs, and cost errors preserve the input. The caller may cost prepared
-/// clones, but preparation never escapes into the returned function.
+/// Unsupported shapes, retained intermediate indices, invalid costs, and cost
+/// errors preserve the input. The caller may cost prepared clones, but
+/// preparation never escapes into the returned function.
+///
+/// # Panics
+/// Panics if allocating a new node would overflow the node ID.
 pub fn rewrite_with_evaluator(
     f: &mut ir::Fn,
     evaluator: &mut impl FnMut(&ir::Fn) -> Result<IrCost, String>,
@@ -1209,7 +1204,7 @@ top fn main(x: bits[{n}] id=1, p: bits[1] id=2) -> bits[{width}] {{
                         let mut rewritten = package.get_top_fn().unwrap().clone();
                         assert_eq!(
                             rewrite_priority_results(&mut rewritten),
-                            Some(1),
+                            1,
                             "{n} {low} {form} {masked}"
                         );
                         ir_utils::compact_and_toposort_in_place(&mut rewritten).unwrap();
@@ -1263,7 +1258,7 @@ top fn main(x: bits[4] id=1) -> bits[4] {
                 let source = source.replace("lsb_prio=true", &format!("lsb_prio={low}"));
                 let package = Parser::new(&source).parse_and_validate_package().unwrap();
                 let mut rewritten = package.get_top_fn().unwrap().clone();
-                assert_eq!(rewrite_priority_results(&mut rewritten), Some(1));
+                assert_eq!(rewrite_priority_results(&mut rewritten), 1);
                 ir_utils::compact_and_toposort_in_place(&mut rewritten).unwrap();
                 let result = rewritten;
                 check_equivalence_via_toolchain(
@@ -1275,7 +1270,7 @@ top fn main(x: bits[4] id=1) -> bits[4] {
                 let reversed = source.replace("bit0, complement", "complement, bit0");
                 let package = Parser::new(&reversed).parse_and_validate_package().unwrap();
                 let mut rewritten = package.get_top_fn().unwrap().clone();
-                assert_eq!(rewrite_priority_results(&mut rewritten), Some(0));
+                assert_eq!(rewrite_priority_results(&mut rewritten), 0);
             }
         }
     }
@@ -1291,7 +1286,7 @@ top fn main(x: bits[4] id=1) -> bits[4] {
             );
         let package = Parser::new(&source).parse_and_validate_package().unwrap();
         let mut f = package.get_top_fn().unwrap().clone();
-        assert_eq!(rewrite_priority_results(&mut f), Some(1));
+        assert_eq!(rewrite_priority_results(&mut f), 1);
         let shared_count = source
             .replace("(bits[11], bits[1])", "(bits[11], bits[4])")
             .replace("tuple(decoded, p,", "tuple(decoded, count,");
@@ -1299,57 +1294,33 @@ top fn main(x: bits[4] id=1) -> bits[4] {
             .parse_and_validate_package()
             .unwrap();
         let mut f = package.get_top_fn().unwrap().clone();
-        assert_eq!(rewrite_priority_results(&mut f), Some(0));
+        assert_eq!(rewrite_priority_results(&mut f), 0);
     }
 
     #[test]
-    fn exhausted_text_ids_preserve_input() {
-        let cases = [
-            (
-                r#"package exhausted
+    fn maximum_id_requires_no_allocation_when_there_is_no_match() {
+        let package = Parser::new(
+            r#"package exhausted
 top fn main(x: bits[32] id=1) -> bits[32] {
   ret out: bits[32] = identity(x, id=2)
 }
 "#,
-                false,
-            ),
-            (
-                r#"package exhausted
-top fn main(x: bits[32] id=1) -> bits[33] {
-  hot: bits[33] = one_hot(x, lsb_prio=false, id=2)
-  count: bits[6] = encode(hot, id=3)
-  ret out: bits[33] = decode(count, width=33, id=4)
-}
-"#,
-                true,
-            ),
-        ];
-        for (source, matches) in cases {
-            for largest_id in [usize::MAX - 1, usize::MAX] {
-                let package = Parser::new(source).parse_and_validate_package().unwrap();
-                let mut f = package.get_top_fn().unwrap().clone();
-                let param_index = f.params[0].index;
-                f.nodes[param_index].text_id = largest_id;
-                let original = f.to_string();
-                let mut partial = f.clone();
-                assert_eq!(
-                    rewrite_priority_results(&mut partial),
-                    if matches { None } else { Some(0) },
-                    "matches={matches}, largest_id={largest_id}"
-                );
-                // With one ID left, allocation succeeds once before exhaustion;
-                // run must discard that partially emitted candidate as well.
-                if matches && largest_id == usize::MAX - 1 {
-                    assert_eq!(partial.nodes.len(), f.nodes.len() + 1);
-                    assert_eq!(partial.nodes.last().unwrap().text_id, usize::MAX);
-                }
-                assert_eq!(
-                    rewrite_with_evaluator(&mut f, &mut |_| panic!("no candidate to cost")),
-                    0
-                );
-                assert_eq!(f.to_string(), original);
-            }
-        }
+        )
+        .parse_and_validate_package()
+        .unwrap();
+        let mut f = package.get_top_fn().unwrap().clone();
+        f.graph.nodes[f.params[0].index].text_id = usize::MAX;
+        assert!(candidate(&f).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "IR node ID overflow")]
+    fn decoder_panics_when_wiring_needs_more_than_the_last_id() {
+        let source = affine_case(8, true, "widen_before", true);
+        let package = Parser::new(&source).parse_and_validate_package().unwrap();
+        let mut f = package.get_top_fn().unwrap().clone();
+        f.graph.nodes[f.params[0].index].text_id = usize::MAX - 1;
+        rewrite_priority_results(&mut f);
     }
 
     #[test]
@@ -1768,7 +1739,7 @@ top fn main(x: bits[8] id=1) -> (bits[1], bits[1], bits[4], bits[1]) {
     }
 
     #[test]
-    fn scalar_predicates_allow_shared_onehot_but_preserve_input_on_id_exhaustion() {
+    fn scalar_predicates_allow_shared_onehot() {
         let source = scalar_case(8, false, "identity", "or_slice")
             .replace("-> bits[1]", "-> (bits[1], bits[9])")
             .replace("ret out:", "out:")
@@ -1783,17 +1754,15 @@ top fn main(x: bits[8] id=1) -> (bits[1], bits[1], bits[4], bits[1]) {
         ir_utils::compact_and_toposort_in_place(&mut rewritten).unwrap();
         check_equivalence_via_toolchain(&source, &format!("package result\n\ntop {rewritten}"))
             .unwrap();
-        for largest_id in [usize::MAX - 1, usize::MAX] {
-            let mut rewritten = original.clone();
-            rewritten.nodes[original.params[0].index].text_id = largest_id;
-            let before = rewritten.to_string();
-            assert_eq!(
-                rewrite_with_evaluator(&mut rewritten, &mut |_| panic!(
-                    "exhausted candidate must not be costed"
-                )),
-                0
-            );
-            assert_eq!(rewritten.to_string(), before);
-        }
+    }
+
+    #[test]
+    #[should_panic(expected = "IR node ID overflow")]
+    fn scalar_predicate_panics_on_id_overflow() {
+        let source = scalar_case(8, false, "identity", "or_slice");
+        let package = Parser::new(&source).parse_and_validate_package().unwrap();
+        let mut f = package.get_top_fn().unwrap().clone();
+        f.graph.nodes[f.params[0].index].text_id = usize::MAX;
+        let _ = rewrite_priority_predicates(&mut f);
     }
 }

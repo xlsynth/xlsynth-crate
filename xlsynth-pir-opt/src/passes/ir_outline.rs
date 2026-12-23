@@ -11,7 +11,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use xlsynth_pir::ir::{Fn as IrFn, Node, NodePayload, NodeRef, Package, PackageMember, Type};
 use xlsynth_pir::ir_utils::{
-    get_topological, get_topological_nodes, next_node_text_id, operands, remap_payload_with,
+    allocate_node_id, get_topological, get_topological_nodes, max_node_text_id, operands,
+    remap_payload_with,
 };
 
 #[derive(Debug, Clone)]
@@ -314,7 +315,7 @@ pub fn outline_with_ordering(
     }];
     let mut ext_ref_to_inner_ref: HashMap<usize, NodeRef> = HashMap::new();
     let mut outlined_to_inner: HashMap<usize, NodeRef> = HashMap::new();
-    let mut next_inner_text_id: usize = next_node_text_id(&outer.nodes);
+    let mut last_inner_id = max_node_text_id(&outer.nodes);
 
     // A selected Param still becomes an inner signature parameter;
     // preserving its source text id retains stable emitted IR while keeping
@@ -328,9 +329,7 @@ pub fn outline_with_ordering(
         let text_id = if is_selected_param {
             src_node.text_id
         } else {
-            let result = next_inner_text_id;
-            next_inner_text_id += 1;
-            result
+            allocate_node_id(&mut last_inner_id)
         };
         inner_nodes.push(Node {
             text_id,
@@ -440,13 +439,12 @@ pub fn outline_with_ordering(
         }
     }
 
-    #[allow(unused_assignments)]
     let (inner_ret_ref, inner_ret_ty) = if ret_elem_refs.len() == 1 {
         (Some(ret_elem_refs[0]), ret_elem_tys.remove(0))
     } else {
         let tuple_ty = Type::Tuple(ret_elem_tys.into_iter().map(Box::new).collect());
         let tuple_node = Node {
-            text_id: next_inner_text_id,
+            text_id: allocate_node_id(&mut last_inner_id),
             name: None,
             ty: tuple_ty.clone(),
             payload: NodePayload::Tuple(ret_elem_refs.clone()),
@@ -456,7 +454,6 @@ pub fn outline_with_ordering(
         let rref = Some(NodeRef {
             index: inner_nodes.len() - 1,
         });
-        next_inner_text_id += 1;
         (rref, tuple_ty)
     };
 
@@ -515,12 +512,12 @@ pub fn outline_with_ordering(
     }
 
     // Create the invoke node in outer
-    let mut next_outer_text_id: usize = next_node_text_id(&outer_nodes);
+    let mut last_outer_id = max_node_text_id(&outer_nodes);
     let invoke_operands_for_node = invoke_operands.clone();
     let invoke_node_index = {
         let ret_ty = inner_fn.ret_ty.clone();
         let new_node = Node {
-            text_id: next_outer_text_id,
+            text_id: allocate_node_id(&mut last_outer_id),
             name: None,
             ty: ret_ty,
             payload: NodePayload::Invoke {
@@ -530,7 +527,6 @@ pub fn outline_with_ordering(
             pos: None,
         };
         outer_nodes.push(new_node);
-        next_outer_text_id += 1;
         outer_nodes.len() - 1
     };
     let invoke_ref = NodeRef {
@@ -547,7 +543,7 @@ pub fn outline_with_ordering(
             let ty = outer.nodes[r.node.index].ty.clone();
             let name = r.rename.clone();
             let tidx = Node {
-                text_id: next_outer_text_id,
+                text_id: allocate_node_id(&mut last_outer_id),
                 name,
                 ty,
                 payload: NodePayload::TupleIndex {
@@ -561,7 +557,6 @@ pub fn outline_with_ordering(
                 index: outer_nodes.len() - 1,
             };
             return_value_refs.push(new_ref);
-            next_outer_text_id += 1;
         }
     }
 

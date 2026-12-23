@@ -27,6 +27,7 @@ use xlsynth::{
 };
 use xlsynth_pir::ir::{NodePayload, PackageMember, Type};
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir::ir_utils::allocate_node_id;
 use xlsynth_pir_compiler_runtime::{
     AssumptionFailureKind, EventKind, EventSiteMetadata, TraceTupleFieldLayout, TraceValueLayout,
 };
@@ -691,16 +692,15 @@ fn append_implicit_token_entrypoint_wrapper(
 
     let user_params: Vec<_> = callee.param_nodes().skip(2).collect();
     let user_return_type = return_elements[1].as_ref();
-    let first_wrapper_id = package_max_text_id(&package) + 1;
+    let mut last_id = package_max_text_id(&package);
     let params = user_params
         .iter()
-        .enumerate()
-        .map(|(index, param)| {
+        .map(|param| {
             format!(
                 "{}: {} id={}",
                 param.param_name(),
                 param.ty,
-                first_wrapper_id + index
+                allocate_node_id(&mut last_id)
             )
         })
         .collect::<Vec<_>>()
@@ -714,10 +714,10 @@ fn append_implicit_token_entrypoint_wrapper(
         .chain(user_args.iter().copied())
         .collect::<Vec<_>>()
         .join(", ");
-    let token_id = first_wrapper_id + user_params.len();
-    let activated_id = first_wrapper_id + user_params.len() + 1;
-    let invoke_id = first_wrapper_id + user_params.len() + 2;
-    let return_id = first_wrapper_id + user_params.len() + 3;
+    let token_id = allocate_node_id(&mut last_id);
+    let activated_id = allocate_node_id(&mut last_id);
+    let invoke_id = allocate_node_id(&mut last_id);
+    let return_id = allocate_node_id(&mut last_id);
     let wrapper = format!(
         r#"fn {wrapper_top}({params}) -> {user_return_type} {{
   __xlsynth_token: token = after_all(id={token_id})

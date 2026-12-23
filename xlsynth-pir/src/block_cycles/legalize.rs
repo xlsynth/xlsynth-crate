@@ -10,7 +10,7 @@ use crate::block_field_projections::materialize_selected_tuple_fields;
 use crate::block_inline::{collect_block_hierarchy, inline_and_schedule_blocks};
 use crate::block_invoke_inline::inline_block_invokes_in_package;
 use crate::ir::{Block, NaryOp, Node, NodeGraph, NodePayload, NodeRef, Package, Type, Unop};
-use crate::ir_utils::{CYCLE_ERROR_PREFIX, get_sccs};
+use crate::ir_utils::{CYCLE_ERROR_PREFIX, allocate_node_id, get_sccs};
 use crate::ir_verify::verify_package;
 use crate::{IrBits, IrValue};
 
@@ -38,12 +38,7 @@ fn schedule_wiring(block: &mut Block, mut last_id: usize) -> Result<(), String> 
         Err(error) if error.starts_with(CYCLE_ERROR_PREFIX) => {}
         result => return result,
     }
-    let mut fresh_id = || {
-        last_id = last_id
-            .checked_add(1)
-            .ok_or("block wiring legalization exhausted node IDs")?;
-        Ok(last_id)
-    };
+    let mut fresh_id = || allocate_node_id(&mut last_id);
     let mut cyclic = cyclic_nodes(block)?;
     if materialize_selected_tuple_fields(block, |node| cyclic[node.index], &mut fresh_id)? {
         cyclic = cyclic_nodes(block)?;
@@ -90,7 +85,7 @@ fn schedule_wiring(block: &mut Block, mut last_id: usize) -> Result<(), String> 
             }
         };
         block.nodes.push(Node {
-            text_id: fresh_id()?,
+            text_id: fresh_id(),
             name: None,
             ty: Type::Bits(piece.range.width),
             payload,

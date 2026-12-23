@@ -173,10 +173,7 @@ impl BlockCompilation {
                 .collect();
             move |id| !used.contains(id)
         });
-        let mut id = || {
-            ids.next()
-                .ok_or_else(|| CompilerError::InvalidFunction("exhausted PIR node IDs".into()))
-        };
+        let mut id = || ids.next().expect("IR node ID overflow");
         let mut children = HashMap::new();
         let mut states = HashMap::new();
         for child in self.retained.drain(..) {

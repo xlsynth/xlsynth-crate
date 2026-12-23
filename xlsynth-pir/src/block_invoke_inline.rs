@@ -11,7 +11,9 @@ use crate::ir::{
     Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
 };
 use crate::ir_rebase_ids::package_max_emitted_node_id;
-use crate::ir_utils::{callees_in_node_order, compact_and_toposort_in_place, remap_payload_with};
+use crate::ir_utils::{
+    allocate_node_id, callees_in_node_order, compact_and_toposort_in_place, remap_payload_with,
+};
 use crate::ir_verify::{
     verify_cycles_in_hierarchies_with_inouts, verify_package, verify_package_structure,
 };
@@ -359,19 +361,16 @@ pub fn expand_iterations(
     nodes: &mut Vec<Node>,
     last_id: &mut usize,
 ) -> Result<NodePayload, String> {
-    let mut append = |ty: Type, payload: NodePayload| -> Result<NodeRef, String> {
-        *last_id = last_id
-            .checked_add(1)
-            .ok_or("node IDs overflow while unrolling block calls")?;
+    let mut append = |ty: Type, payload: NodePayload| {
         let index = nodes.len();
         nodes.push(Node {
-            text_id: *last_id,
+            text_id: allocate_node_id(last_id),
             ty,
             payload,
             name: None,
             pos: call.pos.clone(),
         });
-        Ok(NodeRef { index })
+        NodeRef { index }
     };
     let invoke = |operands| NodePayload::Invoke {
         to_apply: function.name.clone(),
@@ -385,7 +384,7 @@ pub fn expand_iterations(
             let index_width = crate::math::ceil_log2(layout.element_count).max(1);
             let mut values = Vec::with_capacity(layout.element_count);
             for i in 0..layout.element_count {
-                let index = append(Type::Bits(index_width), index_literal(i, index_width)?)?;
+                let index = append(Type::Bits(index_width), index_literal(i, index_width)?);
                 let element = append(
                     function.get_param(0).ty.clone(),
                     NodePayload::ArrayIndex {
@@ -393,8 +392,8 @@ pub fn expand_iterations(
                         indices: vec![index],
                         assumed_in_bounds: true,
                     },
-                )?;
-                values.push(append(function.ret_ty.clone(), invoke(vec![element]))?);
+                );
+                values.push(append(function.ret_ty.clone(), invoke(vec![element])));
             }
             Ok(NodePayload::Array(values))
         }
@@ -413,11 +412,11 @@ pub fn expand_iterations(
                 let induction = i
                     .checked_mul(*stride)
                     .ok_or("counted_for induction overflow")?;
-                let index = append(Type::Bits(width), index_literal(induction, width)?)?;
+                let index = append(Type::Bits(width), index_literal(induction, width)?);
                 let mut operands = Vec::with_capacity(2 + invariant_args.len());
                 operands.extend([index, carry]);
                 operands.extend(invariant_args);
-                carry = append(function.ret_ty.clone(), invoke(operands))?;
+                carry = append(function.ret_ty.clone(), invoke(operands));
             }
             Ok(NodePayload::Unop(Unop::Identity, carry))
         }
@@ -498,11 +497,8 @@ pub fn append_callee_body(
         .filter(|(_, node)| !matches!(node.payload, NodePayload::Nil | NodePayload::Param))
     {
         mapping[index] = NodeRef { index: nodes.len() };
-        *last_id = last_id
-            .checked_add(1)
-            .ok_or("node IDs overflow while inlining invoke")?;
         let mut copy = Node {
-            text_id: *last_id,
+            text_id: allocate_node_id(last_id),
             name: None,
             ty: source.ty.clone(),
             payload: remap_payload_with(&source.payload, |(_, arg)| mapping[arg.index]),
