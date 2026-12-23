@@ -9,7 +9,8 @@ use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 
 use crate::{
-    Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler, capture_prepared_clif,
+    Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler,
+    capture_prepared_clif, compile_package_aot,
 };
 
 /// Skip call-site optimizations while using the normal signature and scratch
@@ -199,14 +200,17 @@ top fn f(values: bits[8][2] id=3) -> bits[8][2] {
         .expect("test PIR package should parse and validate");
     let compiler = compile_retained(&package).expect("package should compile");
     let values = IrValue::parse_typed("[bits[8]:0x12, bits[8]:0xa5]").unwrap();
-    let expected =
-        match eval_fn_in_package(&package, package.get_top_fn().unwrap(), &[values.clone()]) {
-            FnEvalResult::Success(success) => success.value,
-            other => panic!("PIR evaluation failed: {other:?}"),
-        };
+    let expected = match eval_fn_in_package(
+        &package,
+        package.get_top_fn().unwrap(),
+        std::slice::from_ref(&values),
+    ) {
+        FnEvalResult::Success(success) => success.value,
+        other => panic!("PIR evaluation failed: {other:?}"),
+    };
     assert_eq!(
         compiler
-            .run_ir_values(&[values.clone()])
+            .run_ir_values(std::slice::from_ref(&values))
             .expect("execute aggregate invoke"),
         expected
     );
@@ -231,4 +235,53 @@ top fn f(x: bits[0] id=3) -> bits[8] {
     let compiler = compile_retained(&package).unwrap();
     assert_eq!(compiler.scratch_byte_count(), 0);
     assert_eq!(compiler.run_u64(&[0]).expect("execute empty invoke"), 0);
+}
+
+#[test]
+fn checked_map_and_invoke_share_a_signature_and_return_status()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package test
+
+fn negate(x: bits[8] id=1) -> bits[8] {
+  ret y: bits[8] = neg(x, id=2)
+}
+
+fn call_negate(x: bits[8] id=3) -> bits[8] {
+  ret y: bits[8] = invoke(x, to_apply=negate, id=4)
+}
+
+top fn f(xs: bits[8][2] id=5, x: bits[8] id=6) -> (bits[8][2], bits[8]) {
+  ys: bits[8][2] = map(xs, to_apply=negate, id=7)
+  y: bits[8] = invoke(x, to_apply=call_negate, id=8)
+  ret both: (bits[8][2], bits[8]) = tuple(ys, y, id=9)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let top = package.get_top_fn().unwrap();
+    let clif = capture_prepared_clif(Some(&package), top)?;
+    assert_eq!(clif.functions.len(), 3);
+    let pointer = clif.entry_function().signature.params[0];
+    for f in clif.functions.values() {
+        assert_eq!(f.signature.params, [pointer; 4]);
+        assert_eq!(f.signature.returns, [AbiParam::new(types::I32)]);
+    }
+
+    let compiler = compile_retained(&package)?;
+    let aot = compile_package_aot(&package, "f", "test_entry")?;
+    assert_eq!(aot.param_layouts, compiler.param_layouts());
+    assert_eq!(&aot.result_layout, compiler.result_layout());
+    assert_eq!(&aot.metadata, compiler.metadata());
+    assert_eq!(aot.scratch_byte_count, clif.scratch_bytes);
+    assert_eq!(aot.scratch_alignment, compiler.scratch_alignment());
+
+    let args = [
+        IrValue::parse_typed("[bits[8]:1, bits[8]:2]")?,
+        IrValue::make_ubits(8, 3)?,
+    ];
+    let FnEvalResult::Success(expected) = eval_fn_in_package(&package, top, &args) else {
+        panic!("evaluation failed");
+    };
+    assert_eq!(compiler.run_ir_values(&args)?, expected.value);
+    Ok(())
 }

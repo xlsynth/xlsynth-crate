@@ -6,8 +6,8 @@
 
 pub mod aot;
 mod batch;
+mod call_abi;
 mod function_inlining;
-mod internal_abi;
 mod literals;
 mod memo;
 mod optimize;
@@ -23,6 +23,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ptr;
 
+use call_abi::{CallAbi, EntryBuffers};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     AbiParam, ExtFuncData, ExternalName, FuncRef, GlobalValue, GlobalValueData, InstBuilder,
@@ -34,7 +35,6 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataId, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use internal_abi::{EntryBuffers, InternalCallAbi};
 use literals::LiteralPool;
 use optimize::optimize_package_for_jit;
 use target_lexicon::{OperatingSystem, Triple, Vendor};
@@ -479,14 +479,10 @@ impl<'a> Body<'a> {
 /// Per-function lowering work prepared before native code emission.
 struct PlannedFunction<'a> {
     function: Body<'a>,
-    param_layouts: Vec<NativeValueLayout>,
-    result_layout: NativeValueLayout,
+    abi: CallAbi<'a>,
     order: Vec<NodeRef>,
     scratch_plan: ScratchPlan,
     event_sites: HashMap<NodeRef, u32>,
-    internal_abi: Option<InternalCallAbi>,
-    /// Only retained block calls with instance-specific events take an index.
-    takes_event_base: bool,
 }
 
 /// Package-reachable lowering work shared by JIT and AOT compilation.
@@ -696,9 +692,9 @@ impl PirFunctionCompiler {
 
         let function_id = function_ids[&top.name];
         let entrypoint_ptr = module.get_finalized_function(function_id);
-        // SAFETY: jit_module uses the same condition to select the exact
+        // SAFETY: the entry ABI determines both the declaration and the
         // four- or five-pointer C signature for this finalized symbol.
-        let entrypoint = if top.has_state() {
+        let entrypoint = if top_plan.abi.takes_next_state() {
             NativeEntrypoint::Cycle(unsafe {
                 std::mem::transmute::<*const u8, CycleEntrypoint>(entrypoint_ptr)
             })
@@ -712,8 +708,8 @@ impl PirFunctionCompiler {
             memoized_sites,
             _code: code,
             entrypoint,
-            param_layouts: top_plan.param_layouts.clone(),
-            result_layout: top_plan.result_layout.clone(),
+            param_layouts: top_plan.abi.param_layouts.clone(),
+            result_layout: top_plan.abi.result_layout.clone(),
             metadata: planned.metadata,
             scratch_byte_count: planned.scratch_byte_count,
             scratch_alignment: planned.scratch_alignment,
@@ -1012,20 +1008,10 @@ impl PirFunctionCompiler {
 
 /// Keep JIT, captured CLIF and both object emitters on the same ABI.
 fn compiled_function_signature<M: Module>(module: &M, plan: &PlannedFunction<'_>) -> Signature {
-    let pointer = module.target_config().pointer_type();
-    let mut signature = module.make_signature();
-    if let Some(abi) = &plan.internal_abi {
-        return abi.signature(plan, signature, pointer);
-    }
-    // Inputs, output, scratch, execution context, optional next state
-    // and an optional final index for calls to retained blocks.
-    let count = if plan.function.has_state() { 5 } else { 4 };
-    signature.params.resize(count, AbiParam::new(pointer));
-    if plan.takes_event_base {
-        signature.params.push(AbiParam::new(types::I32));
-    }
-    signature.returns.push(AbiParam::new(types::I32));
-    signature
+    plan.abi.signature(
+        module.make_signature(),
+        module.target_config().pointer_type(),
+    )
 }
 
 /// PIR functions and data have different placement guarantees in JIT and object
@@ -1193,8 +1179,6 @@ fn plan_reachable_functions<'a>(
     let mut block_sites = HashMap::new();
     for function_name in &function_names {
         let function = resolve_function(package, top, function_name)?;
-        let param_layouts = function.param_layouts()?;
-        let result_layout = function.result_layout()?;
         let order = reachable_scheduled_order(function, schedule)?;
         for node_ref in &order {
             NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
@@ -1210,21 +1194,22 @@ fn plan_reachable_functions<'a>(
         scratch_alignment = scratch_alignment.max(scratch_plan.alignment);
         scratch_plan.rebase_offsets(scratch_base)?;
         let event_sites = append_event_metadata(function, &order, &mut metadata, &mut block_sites)?;
-        let takes_event_base = function_name != &top.name
-            && matches!(function, Body::Block(b) if !b.events.offsets.is_empty());
-        let mut plan = PlannedFunction {
+        let abi = CallAbi::plan(
             function,
-            param_layouts,
-            result_layout,
+            &order,
+            &plans,
+            function_name == &top.name,
+            checked_targets.contains(function_name),
+            scratch_plan.byte_count != 0,
+            !event_sites.is_empty(),
+        )?;
+        let plan = PlannedFunction {
+            function,
+            abi,
             order,
             scratch_plan,
             event_sites,
-            internal_abi: None,
-            takes_event_base,
         };
-        if function_name != &top.name && !checked_targets.contains(function_name) {
-            plan.internal_abi = InternalCallAbi::plan(&plan, &plans);
-        }
         plans.insert(function_name.clone(), plan);
     }
     // Function sites have absolute IDs shared across all calls. Block slots
@@ -1484,8 +1469,8 @@ pub fn compile_aot_package(
                 })?;
             Ok(AotEntrypointArtifact {
                 entrypoint_symbol: planned_entrypoint.entrypoint_symbol,
-                param_layouts: top_plan.param_layouts.clone(),
-                result_layout: top_plan.result_layout.clone(),
+                param_layouts: top_plan.abi.param_layouts.clone(),
+                result_layout: top_plan.abi.result_layout.clone(),
                 metadata: planned_entrypoint.planned.metadata,
                 scratch_byte_count: planned_entrypoint.planned.scratch_byte_count,
                 scratch_alignment: planned_entrypoint.planned.scratch_alignment,
@@ -1617,8 +1602,8 @@ fn compile_reachable_aot(
     Ok(AotArtifact {
         object_code,
         entrypoint_symbol: entrypoint_symbol.to_string(),
-        param_layouts: top_plan.param_layouts.clone(),
-        result_layout: top_plan.result_layout.clone(),
+        param_layouts: top_plan.abi.param_layouts.clone(),
+        result_layout: top_plan.abi.result_layout.clone(),
         metadata: planned.metadata,
         scratch_byte_count: planned.scratch_byte_count,
         scratch_alignment: planned.scratch_alignment,
@@ -2104,7 +2089,8 @@ impl ScratchPlan {
         for node_ref in order {
             let operands = match &function.get_node(*node_ref).payload {
                 NodePayload::Invoke { operands, to_apply } => {
-                    if let Some(abi) = &callees[to_apply].internal_abi {
+                    let abi = &callees[to_apply].abi;
+                    if !abi.is_checked() {
                         if abi.returns.is_some() {
                             // Direct arguments and results occupy no call-site
                             // scratch.
@@ -2186,7 +2172,7 @@ impl ScratchPlan {
             else {
                 continue;
             };
-            let induction_layout = callees[body].param_layouts.first().ok_or_else(|| {
+            let induction_layout = callees[body].abi.param_layouts.first().ok_or_else(|| {
                 CompilerError::InvalidFunction(format!(
                     "counted_for body '{body}' has no induction parameter"
                 ))
@@ -3189,17 +3175,14 @@ fn lower_function(
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     builder.seal_block(entry);
-    let direct_results = plan
-        .internal_abi
-        .as_ref()
-        .is_some_and(|abi| abi.returns.is_some());
+    let direct_results = plan.abi.returns.is_some();
     let EntryBuffers {
         output_pointer,
         scratch_pointer,
         execution_context,
         next_state,
         event_base,
-    } = EntryBuffers::bind(builder, entry, plan, pointer_type);
+    } = EntryBuffers::bind(builder, entry, &plan.abi, pointer_type);
     let event_base = match body {
         Body::Block(b) if !b.events.sites.is_empty() => {
             let first = planned.metadata.event_sites.len() - b.events.sites.len();
@@ -3230,14 +3213,7 @@ fn lower_function(
         // Give materializing operations their first destination directly.
         // A block may have several stores for this node. A function's only
         // destination is its ordinary return value.
-        let stores = match body {
-            Body::Block(c) => c
-                .stores
-                .get(node_ref)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-            Body::Function(_) => &[],
-        };
+        let stores = plan.abi.stores(*node_ref);
         let result_base = output_pointer;
         let destination = |builder: &mut FunctionBuilder<'_>, store: block::Store| {
             let (base, offset) = match store {
@@ -3270,31 +3246,8 @@ fn lower_function(
                         node.text_id
                     ))
                 })?;
-                let (param_index, offset) = match body {
-                    Body::Function(_) => (param_index, 0),
-                    Body::Block(c) => c.sources[param_index],
-                };
-                if plan.internal_abi.is_some() {
-                    let arg = builder.block_params(entry)[param_index];
-                    // A scalar register read can still be a field of a packed
-                    // state pointer. Consult the argument's native layout.
-                    if let Some(scalar) = plan.param_layouts[param_index].as_scalar() {
-                        ComputedValue::Scalar(mask_value(builder, arg, scalar))
-                    } else {
-                        let pointer = pointer_at_offset(builder, arg, offset);
-                        load_value_from_storage(builder, pointer, &layout)
-                    }
-                } else {
-                    let inputs_pointer = builder.block_params(entry)[0];
-                    let param_pointer = builder.ins().load(
-                        pointer_type,
-                        MemFlags::new(),
-                        inputs_pointer,
-                        (param_index * std::mem::size_of::<*const u8>()) as i32,
-                    );
-                    let pointer = pointer_at_offset(builder, param_pointer, offset);
-                    load_value_from_storage(builder, pointer, &layout)
-                }
+                plan.abi
+                    .bind_parameter(builder, entry, param_index, &layout, pointer_type)
             }
             NodePayload::Literal(literal) => match &layout {
                 NativeValueLayout::Scalar(scalar) => {
@@ -3374,8 +3327,8 @@ fn lower_function(
             }
             NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
                 let callee = &planned.plans[to_apply];
-                let child_next = if callee.function.has_state() {
-                    let Body::Block(caller) = body else {
+                let child_next = if callee.abi.takes_next_state() {
+                    let Body::Block(_) = body else {
                         return Err(CompilerError::InvalidFunction(
                             "only blocks can call stateful blocks".into(),
                         ));
@@ -3394,7 +3347,7 @@ fn lower_function(
                         .ok_or_else(|| {
                             CompilerError::InvalidFunction("missing child state".into())
                         })?;
-                    let (_, offset) = caller.sources[*src];
+                    let (_, offset) = plan.abi.source(*src);
                     Some(pointer_at_offset(
                         builder,
                         next_state.expect("stateful caller"),
@@ -3403,7 +3356,7 @@ fn lower_function(
                 } else {
                     None
                 };
-                let child_base = if callee.takes_event_base {
+                let child_base = if callee.abi.takes_event_base() {
                     let Body::Block(caller) = body else {
                         return Err(CompilerError::InvalidFunction(
                             "only blocks may call blocks".into(),
@@ -3418,16 +3371,15 @@ fn lower_function(
                 } else {
                     None
                 };
-                if let Some(abi) = &callee.internal_abi {
+                if !callee.abi.is_checked() {
                     let NodePayload::Invoke { operands, .. } = &node.payload else {
                         return Err(CompilerError::InvalidFunction(
                             "map requires a pointer-table callee".into(),
                         ));
                     };
-                    abi.emit_call(
+                    callee.abi.emit_direct_call(
                         builder,
                         function_targets[to_apply],
-                        callee,
                         operands,
                         &mut values,
                         scratch_plan.call_sites.get(node_ref),
@@ -3439,6 +3391,7 @@ fn lower_function(
                     )?
                 } else {
                     lower_call(
+                        &callee.abi,
                         builder,
                         function,
                         *node_ref,
@@ -3476,7 +3429,7 @@ fn lower_function(
                 scratch_pointer,
                 execution_context,
                 scratch_plan,
-                &planned.plans[body].param_layouts[0],
+                &planned.plans[body].abi,
                 function_targets,
                 pointer_type,
             )?,
@@ -4183,7 +4136,9 @@ fn lower_function(
                 // projections.
                 let source = function.get_node(*tuple);
                 let tuple_layout = match &source.payload {
-                    NodePayload::Invoke { to_apply, .. } => &planned.plans[to_apply].result_layout,
+                    NodePayload::Invoke { to_apply, .. } => {
+                        &planned.plans[to_apply].abi.result_layout
+                    }
                     _ => &NativeValueLayout::from_type(&source.ty)?,
                 };
                 lower_tuple_index(
@@ -4390,15 +4345,15 @@ fn lower_function(
 
     if let Some(ret) = body.return_node()
         && !direct_results
-        && plan.result_layout.byte_count() != 0
+        && plan.abi.result_layout.byte_count() != 0
     {
         let result = computed_value_for(&values, ret)?;
         // A wide concat can already have written every limb to the result.
         if !matches!(result, ComputedValue::Address(src) if src == output_pointer) {
-            store_value_to_storage(builder, output_pointer, result, &plan.result_layout)?;
+            store_value_to_storage(builder, output_pointer, result, &plan.abi.result_layout)?;
         }
     }
-    if plan.internal_abi.is_some() {
+    if !plan.abi.is_checked() {
         let mut results = Vec::new();
         if direct_results {
             let sources = match body {
@@ -4420,6 +4375,7 @@ fn lower_function(
 /// Calls a compiled callee once per invocation or per array element.
 #[allow(clippy::too_many_arguments)]
 fn lower_call(
+    abi: &CallAbi<'_>,
     builder: &mut FunctionBuilder<'_>,
     function: &ir::NodeGraph,
     node_ref: NodeRef,
@@ -4480,15 +4436,17 @@ fn lower_call(
                 );
             }
             let invoke = |b: &mut FunctionBuilder<'_>| {
-                emit_checked_compiled_function_call(
+                abi.emit_checked_call(
                     b,
                     target,
                     inputs_pointer,
-                    output_pointer,
-                    scratch_pointer,
-                    execution_context,
-                    next_state,
-                    event_base,
+                    EntryBuffers {
+                        output_pointer,
+                        scratch_pointer,
+                        execution_context,
+                        next_state,
+                        event_base,
+                    },
                 )
             };
             if let Some(mut entry) = memo {
@@ -4575,15 +4533,17 @@ fn lower_call(
             builder
                 .ins()
                 .store(MemFlags::new(), input_element, inputs_pointer, 0);
-            emit_checked_compiled_function_call(
+            abi.emit_checked_call(
                 builder,
                 target,
                 inputs_pointer,
-                output_element,
-                scratch_pointer,
-                execution_context,
-                None,
-                None,
+                EntryBuffers {
+                    output_pointer: output_element,
+                    scratch_pointer,
+                    execution_context,
+                    next_state: None,
+                    event_base: None,
+                },
             );
             let next = builder.ins().iadd_imm(index, 1);
             builder.ins().jump(header, &[next.into()]);
@@ -4615,7 +4575,7 @@ fn lower_counted_for(
     scratch_pointer: Value,
     execution_context: Value,
     scratch_plan: &ScratchPlan,
-    induction_layout: &NativeValueLayout,
+    abi: &CallAbi<'_>,
     function_targets: &HashMap<String, FuncRef>,
     pointer_type: ClifType,
 ) -> Result<ComputedValue, CompilerError> {
@@ -4704,16 +4664,23 @@ fn lower_counted_for(
     } else {
         builder.ins().imul_imm(iteration, stride as i64)
     };
-    store_unsigned_i64_to_bits_storage(builder, induction_pointer, induction, induction_layout)?;
-    emit_checked_compiled_function_call(
+    store_unsigned_i64_to_bits_storage(
+        builder,
+        induction_pointer,
+        induction,
+        &abi.param_layouts[0],
+    )?;
+    abi.emit_checked_call(
         builder,
         target,
         inputs_pointer,
-        output_pointer,
-        scratch_pointer,
-        execution_context,
-        None,
-        None,
+        EntryBuffers {
+            output_pointer,
+            scratch_pointer,
+            execution_context,
+            next_state: None,
+            event_base: None,
+        },
     );
     let next_carry = load_value_from_storage(builder, output_pointer, result_layout);
     store_nonoverlapping_value_to_storage(builder, carry_pointer, next_carry, result_layout)?;
@@ -4728,39 +4695,6 @@ fn lower_counted_for(
         output_pointer,
         result_layout,
     ))
-}
-
-fn emit_checked_compiled_function_call(
-    builder: &mut FunctionBuilder<'_>,
-    target: FuncRef,
-    inputs_pointer: Value,
-    output_pointer: Value,
-    scratch_pointer: Value,
-    execution_context: Value,
-    next_state: Option<Value>,
-    event_base: Option<Value>,
-) {
-    let mut args = Vec::with_capacity(6);
-    args.extend([
-        inputs_pointer,
-        output_pointer,
-        scratch_pointer,
-        execution_context,
-    ]);
-    args.extend(next_state);
-    args.extend(event_base);
-    let call = builder.ins().call(target, &args);
-    let status = builder.inst_results(call)[0];
-    let failed = builder.ins().icmp_imm(IntCC::NotEqual, status, 0);
-    let return_status = builder.create_block();
-    let after = builder.create_block();
-    builder.set_cold_block(return_status);
-    builder.ins().brif(failed, return_status, &[], after, &[]);
-    builder.switch_to_block(return_status);
-    builder.seal_block(return_status);
-    builder.ins().return_(&[status]);
-    builder.switch_to_block(after);
-    builder.seal_block(after);
 }
 
 fn invoke_operand_pointer(
