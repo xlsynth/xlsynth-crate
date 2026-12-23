@@ -554,7 +554,7 @@ top block dut(clk: clock, rst_n: bits[1], a: bits[1], b: bits[1], q: bits[7][2])
   wa: () = register_write(u, register=mem, load_enable=a, reset=rst_n, id=8)
   wb: () = register_write(v, register=mem, load_enable=b, reset=rst_n, id=9)
   q: () = output_port(old, name=q, id=10)
-  // Copying mem into mirror forces fallback after the first arm was projected.
+  // The mirror receives either an indexed update or the old memory.
   before: bits[7][2] = register_read(register=mirror, id=11)
   row: bits[7][2] = array_update(before, data, indices=[a], id=12)
   next: bits[7][2] = sel(b, cases=[row, old], id=13)

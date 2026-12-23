@@ -25,9 +25,8 @@ fitting `i8`, `i16`, `i32` or `i64` carrier. A zero-bit input uses an
 `i8` zero. Other inputs use addresses, even for small tuples.
 
 For a stateful block, the last input is the address of packed current
-state. If the root has a separate indexed RAM buffer, it
-comes just before current state. A child uses the same byte offset in
-the current and next-state buffers.
+state. A child uses the same byte offset in the current and next-state
+buffers.
 
 A direct function can return one scalar of 1–64 bits. A direct block can
 return one or two such fields, including any write-conflict controls.

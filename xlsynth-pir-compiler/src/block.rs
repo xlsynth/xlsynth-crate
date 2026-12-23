@@ -24,7 +24,6 @@ mod block_inlining;
 mod phases;
 mod prepared;
 mod registers;
-mod rows;
 pub use prepared::{
     BlockEventContinuation, BlockInputBinding, BlockOutputPort, BlockTickContinuation, NativeBlock,
     NativeField, NativeRecord, NativeType,
@@ -107,11 +106,10 @@ fn callees(
     })
 }
 
-/// Lowered block hierarchy and the storage and RAM writes needed at runtime.
+/// Lowered block hierarchy and the storage needed at runtime.
 struct LoweredBlockProgram {
     top: LoweredBlock,
     storage: registers::Storage,
-    deferred_ram_writes: Vec<Option<Box<rows::Write>>>,
 }
 
 /// A validated cycle plan and its reachable functions, ready for JIT
@@ -151,15 +149,10 @@ impl BlockCompilation {
 
     /// Optimize once, keeping the full graph for any later schedule request.
     fn optimize(mut self) -> Result<CompiledBlock, CompiledBlockError> {
-        let LoweredBlockProgram {
-            top,
-            storage,
-            deferred_ram_writes,
-        } = self.lower_blocks()?;
+        let LoweredBlockProgram { top, storage } = self.lower_blocks()?;
         Ok(CompiledBlock {
             storage,
             plan: self.plan,
-            deferred_ram_writes,
             package: self.package,
             top,
             tick: OnceLock::new(),
@@ -170,7 +163,6 @@ impl BlockCompilation {
     /// Bind child layouts before scheduling the caller that owns their state.
     fn lower_blocks(&mut self) -> Result<LoweredBlockProgram, CompilerError> {
         let mut graph = self.plan.graph().clone();
-        let deferred_ram_writes = rows::project(&self.plan, &mut graph);
         optimize_block_graphs_for_jit(&mut self.package, &mut graph, &mut self.retained)?;
         let mut ids = (1..=usize::MAX).filter({
             let used: HashSet<_> = std::iter::once(&graph)
@@ -199,7 +191,6 @@ impl BlockCompilation {
                 child,
                 self.plan.event_layout(&name),
                 updates,
-                &[],
                 &mut id,
                 &states,
             )?;
@@ -213,7 +204,6 @@ impl BlockCompilation {
             graph,
             events,
             self.plan.register_updates(),
-            &deferred_ram_writes,
             &mut id,
             &states,
         )?;
@@ -221,7 +211,6 @@ impl BlockCompilation {
         Ok(LoweredBlockProgram {
             top,
             storage: state.into_storage(),
-            deferred_ram_writes,
         })
     }
 }
@@ -233,7 +222,6 @@ pub struct CompiledBlock {
     top: LoweredBlock,
     tick: OnceLock<Result<PirFunctionCompiler, CompilerError>>,
     events: OnceLock<Result<phases::EventCode, CompilerError>>,
-    deferred_ram_writes: Vec<Option<Box<rows::Write>>>,
     storage: registers::Storage,
 }
 

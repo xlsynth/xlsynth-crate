@@ -42,7 +42,7 @@ top block dut(clk: clock, out: bits[1]) {
 }
 
 /// A whole-register write selects the reset image directly, even when
-/// the array is too wide for an immediate and is not an indexed RAM.
+/// the array is too wide for an immediate.
 #[test]
 fn packed_array_reset_needs_no_scratch() -> Result<(), Box<dyn std::error::Error>> {
     let ir = r#"package packed
@@ -57,7 +57,6 @@ top block dut(clk: clock, rst: bits[1], d: bits[32][3], out: bits[32][3]) {
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
-    assert_eq!(code.storage.ram, [false]);
     assert_eq!(code.tick_code()?.scratch_byte_count(), 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     let data = IrValue::parse_typed("[bits[32]:1, bits[32]:2, bits[32]:4]")?;
@@ -72,8 +71,8 @@ top block dut(clk: clock, rst: bits[1], d: bits[32][3], out: bits[32][3]) {
     Ok(())
 }
 
-/// A RAM occupies its own allocation. Reset and indexed writes leave both
-/// scalar fields intact, including a field held by a disabled write.
+/// Reset and indexed writes leave both surrounding scalar fields intact,
+/// including a field held by a disabled write.
 #[test]
 fn reset_and_update_a_ram_between_scalars() -> Result<(), Box<dyn std::error::Error>> {
     let ir = r#"package packed
@@ -96,16 +95,6 @@ top block dut(clk: clock, rst: bits[1], x: bits[1]) {
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
-    assert_eq!(
-        code.storage
-            .fields
-            .iter()
-            .map(|r| r.offset)
-            .collect::<Vec<_>>(),
-        [0, 0, 1]
-    );
-    assert_eq!(code.storage.ram, [false, true, false]);
-    assert_eq!(code.deferred_ram_writes.iter().flatten().count(), 1);
     let mut sim = code.new_continuation(RegisterInit::Supplied(vec![
         IrValue::bool(false),
         IrValue::parse_typed("[bits[8]:0, bits[8]:0]")?,
@@ -129,8 +118,8 @@ top block dut(clk: clock, rst: bits[1], x: bits[1]) {
     Ok(())
 }
 
-/// A whole-array port shares the projected RAM's allocation. A second
-/// array written only as a whole belongs in ordinary double-buffered state.
+/// A second register captures the old array on both indexed and whole-array
+/// writes.
 #[test]
 fn whole_and_indexed_writes_share_one_ram() -> Result<(), Box<dyn std::error::Error>> {
     let ir = r#"package ports
@@ -151,7 +140,6 @@ top block dut(clk: clock, row: bits[1], full: bits[1], value: bits[8][2], y: bit
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
-    assert_eq!(code.storage.ram, [true, false]);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let mut state = oracle.initial_state(RegisterInit::AllZeros)?;

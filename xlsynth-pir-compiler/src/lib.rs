@@ -1938,7 +1938,6 @@ impl NativeScalar {
 #[derive(Debug)]
 struct ScratchPlan {
     offsets: HashMap<NodeRef, usize>,
-    in_place_array_updates: HashSet<NodeRef>,
     gate_zero_offset: Option<usize>,
     gate_zero_byte_count: usize,
     call_sites: HashMap<NodeRef, CallScratchPlan>,
@@ -1986,14 +1985,6 @@ struct ActiveScratchSlot {
     last_use: usize,
 }
 
-/// Identifies the storage an address-valued node can return at runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackingStorageOrigin {
-    MaterializedScratch(NodeRef),
-    NonReusable(NodeRef),
-    SharedGateZero,
-}
-
 impl ScratchPlan {
     /// Assigns reusable native scratch slots for materialized intermediates.
     fn for_function(
@@ -2002,7 +1993,7 @@ impl ScratchPlan {
         callees: &HashMap<String, PlannedFunction<'_>>,
     ) -> Result<Self, CompilerError> {
         let function = &*body;
-        let (offsets, in_place_array_updates, mut byte_count, mut alignment) =
+        let (offsets, mut byte_count, mut alignment) =
             assign_materialized_scratch_offsets(body, order)?;
         let (gate_zero_offset, gate_zero_byte_count) =
             reserve_gate_zero_storage(function, order, &mut byte_count, &mut alignment)?;
@@ -2242,7 +2233,6 @@ impl ScratchPlan {
         }
         Ok(Self {
             offsets,
-            in_place_array_updates,
             gate_zero_offset,
             gate_zero_byte_count,
             call_sites,
@@ -2332,7 +2322,7 @@ fn reserve_scratch_region(
 fn assign_materialized_scratch_offsets(
     body: Body<'_>,
     order: &[NodeRef],
-) -> Result<(HashMap<NodeRef, usize>, HashSet<NodeRef>, usize, usize), CompilerError> {
+) -> Result<(HashMap<NodeRef, usize>, usize, usize), CompilerError> {
     let function = &*body;
     let return_node = body.return_node();
     let positions = order
@@ -2340,9 +2330,7 @@ fn assign_materialized_scratch_offsets(
         .enumerate()
         .map(|(position, node_ref)| (*node_ref, position))
         .collect::<HashMap<_, _>>();
-    let direct_last_uses = direct_last_uses(function, order, return_node);
-    let (materialized, in_place_array_updates, owners) =
-        plan_scratch_storage_owners(body, order, &direct_last_uses)?;
+    let (materialized, owners) = plan_scratch_storage_owners(body, order)?;
     let mut last_uses = materialized
         .iter()
         .map(|node_ref| (*node_ref, positions[node_ref]))
@@ -2350,16 +2338,11 @@ fn assign_materialized_scratch_offsets(
     for (position, node_ref) in order.iter().enumerate() {
         for operand in operands(&function.get_node(*node_ref).payload) {
             for owner in owners.get(&operand).into_iter().flatten() {
-                let owner_last_use =
-                    if aggregate_construction_preloads_scalar_operand(function, *node_ref, operand)
-                    {
-                        position.saturating_sub(1)
-                    } else {
-                        position
-                    };
+                // Keep deferred loads live through the consuming instruction,
+                // including scalar views used to construct another aggregate.
                 last_uses
                     .entry(*owner)
-                    .and_modify(|last_use| *last_use = (*last_use).max(owner_last_use));
+                    .and_modify(|last_use| *last_use = (*last_use).max(position));
             }
         }
     }
@@ -2424,168 +2407,36 @@ fn assign_materialized_scratch_offsets(
         });
         alignment = alignment.max(layout_alignment);
     }
-    Ok((offsets, in_place_array_updates, byte_count, alignment))
+    Ok((offsets, byte_count, alignment))
 }
 
-/// Returns whether lowering reads a scalar operand before writing aggregate
-/// destination storage, allowing its backing scratch slot to be reused.
-fn aggregate_construction_preloads_scalar_operand(
-    function: &ir::NodeGraph,
-    node_ref: NodeRef,
-    operand: NodeRef,
-) -> bool {
-    matches!(
-        function.get_node(node_ref).payload,
-        NodePayload::Array(_) | NodePayload::Tuple(_)
-    ) && matches!(
-        NativeValueLayout::from_type(&function.get_node(operand).ty),
-        Ok(NativeValueLayout::Scalar(_))
-    )
-}
-
-/// Returns the final use position for each node value.
-fn direct_last_uses(
-    function: &ir::NodeGraph,
-    order: &[NodeRef],
-    return_node: Option<NodeRef>,
-) -> HashMap<NodeRef, usize> {
-    let mut last_uses = order
-        .iter()
-        .enumerate()
-        .map(|(position, node_ref)| (*node_ref, position))
-        .collect::<HashMap<_, _>>();
-    for (position, node_ref) in order.iter().enumerate() {
-        for operand in operands(&function.get_node(*node_ref).payload) {
-            last_uses
-                .entry(operand)
-                .and_modify(|last_use| *last_use = (*last_use).max(position));
-        }
-    }
-    if let Some(ret) = return_node {
-        last_uses.insert(ret, order.len());
-    }
-    last_uses
-}
-
-/// Resolves scratch allocations and storage aliases, including array updates
-/// that can consume a dead scratch-owned input in place.
+/// Track scratch allocations and their aliases through deferred reads.
 fn plan_scratch_storage_owners(
     body: Body<'_>,
     order: &[NodeRef],
-    direct_last_uses: &HashMap<NodeRef, usize>,
-) -> Result<
-    (
-        HashSet<NodeRef>,
-        HashSet<NodeRef>,
-        HashMap<NodeRef, Vec<NodeRef>>,
-    ),
-    CompilerError,
-> {
+) -> Result<(HashSet<NodeRef>, HashMap<NodeRef, Vec<NodeRef>>), CompilerError> {
     let mut materialized = HashSet::new();
-    let mut in_place_array_updates = HashSet::new();
     let mut owners = HashMap::<NodeRef, Vec<NodeRef>>::new();
-    let mut storage_origins = HashMap::<NodeRef, Vec<BackingStorageOrigin>>::new();
-    for (position, node_ref) in order.iter().enumerate() {
+    for node_ref in order {
         let node = body.get_node(*node_ref);
         let layout = NativeValueLayout::from_type(&node.ty)?;
-        let destination = body.has_destination(*node_ref);
-        // Block producers with a dedicated destination write straight to it.
-        // The destination must stay live even after the final graph use.
-        // Function returns still support forwarding a dead scratch array.
-        let can_update_in_place = match &node.payload {
-            NodePayload::ArrayUpdate { array, indices, .. }
-                if !indices.is_empty()
-                    && layout.byte_count() != 0
-                    && !(destination && matches!(body, Body::Block(_))) =>
-            {
-                if let Some([BackingStorageOrigin::MaterializedScratch(owner)]) =
-                    storage_origins.get(array).map(Vec::as_slice)
-                {
-                    scratch_owner_is_dead_after_position(
-                        *owner,
-                        position,
-                        &owners,
-                        direct_last_uses,
-                    )
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-        if can_update_in_place {
-            in_place_array_updates.insert(*node_ref);
-        } else if !destination && needs_materialized_destination(node, &layout) {
-            materialized.insert(*node_ref);
-        }
-        let mut node_owners = if materialized.contains(node_ref) {
-            vec![*node_ref]
-        } else if can_update_in_place {
-            let NodePayload::ArrayUpdate { array, .. } = &node.payload else {
-                unreachable!("in-place update decision requires array_update")
+        let mut node_owners =
+            if !body.has_destination(*node_ref) && needs_materialized_destination(node, &layout) {
+                materialized.insert(*node_ref);
+                vec![*node_ref]
+            } else if layout.is_memory_backed() || scalar_storage_view_payload(&node.payload) {
+                aliased_storage_operands(&node.payload)
+                    .into_iter()
+                    .flat_map(|operand| owners.get(&operand).into_iter().flatten().copied())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
             };
-            owners.get(array).cloned().unwrap_or_default()
-        } else if layout.is_memory_backed() || scalar_storage_view_payload(&node.payload) {
-            aliased_storage_operands(&node.payload)
-                .into_iter()
-                .flat_map(|operand| owners.get(&operand).into_iter().flatten().copied())
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
         node_owners.sort_by_key(|owner| owner.index);
         node_owners.dedup();
         owners.insert(*node_ref, node_owners);
-
-        let mut node_storage_origins = if materialized.contains(node_ref) {
-            vec![BackingStorageOrigin::MaterializedScratch(*node_ref)]
-        } else if can_update_in_place {
-            let NodePayload::ArrayUpdate { array, .. } = &node.payload else {
-                unreachable!("in-place update decision requires array_update")
-            };
-            storage_origins.get(array).cloned().unwrap_or_default()
-        } else if layout.is_memory_backed() || scalar_storage_view_payload(&node.payload) {
-            let mut origins = aliased_backing_storage_operands(&node.payload)
-                .into_iter()
-                .flat_map(|operand| storage_origins.get(&operand).into_iter().flatten().copied())
-                .collect::<Vec<_>>();
-            if layout.is_memory_backed()
-                && matches!(node.payload, NodePayload::Binop(Binop::Gate, _, _))
-            {
-                // A false gate can return the buffer shared by every gate.
-                origins.push(BackingStorageOrigin::SharedGateZero);
-            }
-            if origins.is_empty() && layout.is_memory_backed() {
-                // Inputs, read-only literals, call results, and return
-                // destinations must never be reused for in-place updates, even
-                // through aliases.
-                origins.push(BackingStorageOrigin::NonReusable(*node_ref));
-            }
-            origins
-        } else {
-            Vec::new()
-        };
-        node_storage_origins.sort_by_key(|origin| match origin {
-            BackingStorageOrigin::MaterializedScratch(owner) => (0, owner.index),
-            BackingStorageOrigin::NonReusable(owner) => (1, owner.index),
-            BackingStorageOrigin::SharedGateZero => (2, 0),
-        });
-        node_storage_origins.dedup();
-        storage_origins.insert(*node_ref, node_storage_origins);
     }
-    Ok((materialized, in_place_array_updates, owners))
-}
-
-/// Returns whether no existing view of a scratch owner survives an update.
-fn scratch_owner_is_dead_after_position(
-    owner: NodeRef,
-    position: usize,
-    owners: &HashMap<NodeRef, Vec<NodeRef>>,
-    direct_last_uses: &HashMap<NodeRef, usize>,
-) -> bool {
-    owners.iter().all(|(node_ref, node_owners)| {
-        !node_owners.contains(&owner) || direct_last_uses[node_ref] <= position
-    })
+    Ok((materialized, owners))
 }
 
 /// Returns whether a scalar result can preserve a view into backing storage.
@@ -2628,15 +2479,6 @@ fn aliased_storage_operands(payload: &NodePayload) -> Vec<NodeRef> {
             operands
         }
         _ => Vec::new(),
-    }
-}
-
-/// Returns only operands whose backing storage is preserved by a memory-backed
-/// view.
-fn aliased_backing_storage_operands(payload: &NodePayload) -> Vec<NodeRef> {
-    match payload {
-        NodePayload::ArrayIndex { array, .. } => vec![*array],
-        _ => aliased_storage_operands(payload),
     }
 }
 
@@ -7430,8 +7272,6 @@ fn lower_array_update(
     }
     let destination = if layout.byte_count() == 0 {
         None
-    } else if scratch_plan.in_place_array_updates.contains(&node_ref) {
-        Some(address_value_for(values, array)?)
     } else {
         let destination = materialized_destination(
             builder,
