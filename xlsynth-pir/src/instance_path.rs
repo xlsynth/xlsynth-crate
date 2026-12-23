@@ -18,6 +18,40 @@ pub struct ScopedInstancePath {
     pub path: Vec<String>,
 }
 
+/// Parse the same `[block/]instance.child` notation used in diagnostics.
+impl std::str::FromStr for ScopedInstancePath {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (scope, path) = match text.split_once('/') {
+            Some((block, path)) => (Some(block.to_owned()), path),
+            None => (None, text),
+        };
+        let target = Self {
+            scope,
+            path: path.split('.').map(str::to_owned).collect(),
+        };
+        target.validate()?;
+        Ok(target)
+    }
+}
+
+impl ScopedInstancePath {
+    fn validate(&self) -> Result<(), String> {
+        if self.scope.as_deref() == Some("") {
+            return Err(format!(
+                "invalid path '{self}': expected a block name before '/'"
+            ));
+        }
+        if self.path.is_empty() || self.path.iter().any(|s| !is_valid_identifier(s)) {
+            return Err(format!(
+                "invalid path '{self}': expected one or more #[instance_name] values"
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for ScopedInstancePath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(scope) = &self.scope {
@@ -86,11 +120,7 @@ pub(crate) fn resolve_targets<'a>(
     let mut targets = targets.into_iter().enumerate().collect::<Vec<_>>();
     targets.sort_by_key(|&(_, target)| target);
     for (index, &(_, target)) in targets.iter().enumerate() {
-        if target.path.is_empty() || target.path.iter().any(|s| !is_valid_identifier(s)) {
-            return Err(format!(
-                "invalid path '{target}': expected one or more #[instance_name] values"
-            ));
-        }
+        target.validate()?;
         if let Some(scope) = target.scope.as_deref() {
             if !reachable.contains(scope) {
                 return Err(format!(

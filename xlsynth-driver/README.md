@@ -1174,14 +1174,17 @@ with the PIR block name and regenerate any binary specs.
 
 ### `ir-block-replace`
 
-Change a child's implementation in place. Supply a
-[`xlsynth.block_transforms.ReplaceConfig`](proto/block_transforms.proto)
-with `--spec` as textproto or binary protobuf (`.pb` or `.proto`). The
-command writes a verified package to stdout. Use `--top` to override the
-package top.
+Change a child's implementation in place and write the verified package to
+stdout. Use `--top` to override the package top.
 
-For example, take the [BX pair](../xlsynth-bx/README.md#naming-a-child-instance)
-and supply a different delay for just its left input.
+For one implementation, repeat `--target=[BLOCK/]INSTANCE[.CHILD...]` for
+each [path](#scoped-instance-paths) and supply exactly one of
+`--replacement-block=NAME` or `--external-module=NAME`. For example,
+`--target=left.tap` matches anywhere under the selected top.
+`--target=pair/left.tap` starts only at uses of the PIR block `pair`.
+
+Save the [BX pair](../xlsynth-bx/README.md#naming-a-child-instance) as
+`pair.bx` and supply a different delay for just its left input.
 
 ```sh
 cat > alternate.bx <<'EOF'
@@ -1193,16 +1196,35 @@ pub block alternate(clk, data: u8) -> u8 {
     hi ++ lo
 }
 EOF
+xlsynth-driver bx2ir alternate.bx > alternate.ir
+xlsynth-driver bx2ir pair.bx --link-ir alternate.ir > design.ir
+xlsynth-driver ir-block-replace design.ir \
+  --target=left --replacement-block=alternate > replaced.ir
+xlsynth-driver block2sv replaced.ir > replaced.sv
+```
+
+This scoped example binds the same delay to a supplied RTL module and
+keeps the original behavioral model.
+
+```sh
+xlsynth-driver ir-block-replace design.ir \
+  --target=pair/left --external-module=DelayCell > external.ir
+```
+
+For multiple implementations in one pass, supply a
+[`xlsynth.block_transforms.ReplaceConfig`](proto/block_transforms.proto)
+with `--spec` as textproto or binary protobuf (`.pb` or `.proto`). The
+`--spec` flag conflicts with `--target`, `--replacement-block`, and
+`--external-module`. This configuration reproduces the first replacement.
+
+```sh
 cat > replace.textproto <<'EOF'
 replacements {
   targets { path: ["left"] }
   replacement_block: "alternate"
 }
 EOF
-xlsynth-driver bx2ir alternate.bx > alternate.ir
-xlsynth-driver bx2ir pair.bx --link-ir alternate.ir > design.ir
 xlsynth-driver ir-block-replace design.ir --spec replace.textproto > replaced.ir
-xlsynth-driver block2sv replaced.ir > replaced.sv
 ```
 
 To use `--spec replace.pb` instead, encode the same configuration at the

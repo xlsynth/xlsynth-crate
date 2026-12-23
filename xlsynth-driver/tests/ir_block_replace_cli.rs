@@ -63,6 +63,15 @@ fn unscoped_target_replaces_or_hoists_both_lanes() -> Result<()> {
     )?;
     let args = ["ir-block-replace", "stream.ir", "--spec=replace.textproto"];
     let output = run(root, &args)?;
+    // Two disjoint flags select the same taps as the unscoped rule.
+    let flags = [
+        "ir-block-replace",
+        "stream.ir",
+        "--target=left.tap",
+        "--target=path_pair/right.tap",
+        "--replacement-block=increment",
+    ];
+    assert_eq!(run(root, &flags)?, output);
     fs::write(root.join("result.ir"), &output)?;
     let package = Parser::new(&output).parse_and_verify_package()?;
     assert_eq!(package.get_top_block().unwrap().name, "path_pair");
@@ -305,6 +314,13 @@ fn binary_spec_scopes_replacement_to_one_pir_specialization() -> Result<()> {
         "--top=path_pair",
     ];
     let output = run(root, &args)?;
+    let flags = [
+        "ir-block-replace",
+        "stream.ir",
+        &format!("--target={}/tap", left.block),
+        "--external-module=DelayCell",
+    ];
+    assert_eq!(run(root, &flags)?, output);
     fs::write(root.join("result.ir"), &output)?;
     assert_eq!(evaluate(root, "result.ir")?, evaluate(root, "stream.ir")?);
     let sv = run(root, &["block2sv", "result.ir"])?;
@@ -357,6 +373,50 @@ fn invalid_replacements_report_the_spec_and_write_nothing() -> Result<()> {
         assert!(
             message.contains("bad.textproto") && message.contains(expected),
             "{message}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_replacement_flags_report_the_problem_and_write_nothing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(root.join("stream.bx"), STREAM)?;
+    fs::write(root.join("stream.ir"), run(root, &["bx2ir", "stream.bx"])?)?;
+    fs::write(
+        root.join("valid.textproto"),
+        r#"replacements { targets { path: "tap" } external_module: "DelayCell" }"#,
+    )?;
+    let spec = "--spec=valid.textproto";
+    let target = "--target=tap";
+    let block = "--replacement-block=delay";
+    let external = "--external-module=DelayCell";
+    for (flags, expected) in [
+        (&[][..], "--target"),
+        (&[target], "--replacement-block"),
+        (&[block], "--target"),
+        (&[external], "--target"),
+        (&[target, block, external], "--external-module"),
+        (&[spec, target], "--target"),
+        (&[spec, target, block], "--target"),
+        (&[spec, block], "--replacement-block"),
+        (&[spec, external], "--external-module"),
+        (&["--target=", external], "--target"),
+        (&["--target=/tap", external], "/tap"),
+        (&["--target=path_pair/", external], "path_pair/"),
+        (
+            &["--target=path_pair/left/tap", external],
+            "path_pair/left/tap",
+        ),
+        (&["--target=left..tap", external], "left..tap"),
+        (&["--target=left.missing", external], "left.missing"),
+    ] {
+        let args = [&["ir-block-replace", "stream.ir"][..], flags].concat();
+        let message = run(root, &args).unwrap_err().to_string();
+        assert!(
+            message.contains(expected) && !message.contains("panicked"),
+            "{flags:?}: {message}"
         );
     }
     Ok(())
