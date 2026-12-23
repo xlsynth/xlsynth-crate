@@ -962,6 +962,7 @@ fn main() {
         .subcommand(bx::extern_to_lean_command())
         .subcommand(bx::verify_ir_command())
         .subcommand(bx::bx2gv_command())
+        .subcommand(bx::bx_fn_eval_command())
         .subcommand(bx::bx_test_command())
         .subcommand(bx::bx_prove_quickcheck_command())
         .subcommand(bx::bx_prove_validity_command())
@@ -4263,6 +4264,11 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         Some(("bx2gv", subm)) => {
             if let Err(error) = bx::bx2gv(subm, &config) {
                 report_cli_error_and_exit(&format!("{error:#}"), Some("bx2gv"), vec![]);
+            }
+        }
+        Some(("bx-fn-eval", subm)) => {
+            if let Err(error) = bx::bx_fn_eval(subm, &config) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some("bx-fn-eval"), vec![]);
             }
         }
         Some(("bx-test", subm)) => {

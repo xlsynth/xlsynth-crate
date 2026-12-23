@@ -65,8 +65,15 @@ impl<'a> CompilationSession<'a> {
         self.native.stats.set(ImportStats::default());
         let (module, imports) =
             bx_import::read_in_session(source, &self.options, &mut self.sources, &mut self.native)?;
-        check::check_sources_with_tests(&module, imports, &self.options, None, on_import, None)
-            .map_err(bx_import::diagnostic)
+        check::check_sources_with_roots(
+            &module,
+            imports,
+            &self.options,
+            check::CheckRoots::Module,
+            on_import,
+            None,
+        )
+        .map_err(bx_import::diagnostic)
     }
 
     /// Like [`crate::compile_with_options`], including package verification

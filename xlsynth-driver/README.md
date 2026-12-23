@@ -581,6 +581,48 @@ register or instantiates a child that needs reset. Explicit `clk, rst`
 signatures require `#![allow(block_reset_signal)]` in their defining BX file.
 Both reset flags apply to inferred and explicit ports.
 
+### `bx-fn-eval` evaluates a BX function over an input file
+
+Evaluates a function once per `.irvals` record and prints one typed XLS IR
+result per line, in input order. For example, given this `math.bx`:
+
+```text
+fn add(a: u8, b: u8) -> u8 { a + b }
+```
+
+```shell
+cat > inputs.irvals <<EOF
+(bits[8]:1, bits[8]:2)
+(bits[8]:3, bits[8]:4)
+EOF
+xlsynth-driver bx-fn-eval math.bx --top add --input-ir-path inputs.irvals
+# bits[8]:3
+# bits[8]:7
+```
+
+- `--top <FUNCTION>` (required) names an ordinary, non-parametric free
+  function defined in the input file. It can be private or `pub`. Blocks,
+  methods, tests, properties, externs, and imported functions are not entry
+  points. A concrete wrapper can call a parametric helper.
+- `--input-ir-path <PATH>` (required) reads either positional tuples or named
+  argument sets. Use one form throughout the file. Named records must supply
+  each BX parameter exactly once, in any order: `{b: bits[8]:2, a: bits[8]:1}`
+  is equivalent to the first tuple above. A single positional argument still
+  needs parentheses, for example `(bits[8]:42)`.
+- `--eval-mode <interp|pir-interp|jit>` defaults to `interp`, as in
+  `dslx-fn-eval`. In BX, `interp` and `pir-interp` both use the native PIR
+  interpreter. `jit` compiles once with Cranelift for the entire file and
+  fails for unsupported types such as zero-length arrays rather than falling
+  back to the interpreter.
+- `--link-ir <PACKAGE>` supplies IR implementations of BX externs. Only
+  externs reached by the selected function need implementations. The default
+  is an empty package.
+- `--dslx-path 'dir1;dir2'` and `--dslx-stdlib-path <DIR>` override toolchain
+  import paths as in [`bx2ir`](#bx2ir-bx-to-block-ir). The input file's
+  directory is also searched.
+- `--warnings-as-errors[=true|false]` defaults to `true`. Set it to `false`
+  to print BX warnings to stderr and continue.
+
 ### `bx-test` runs BX unit tests, QuickChecks and invariants
 
 Runs the `#[test] fn`, `#[test] block`, `#[quickcheck] fn`,

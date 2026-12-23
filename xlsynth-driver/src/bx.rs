@@ -14,9 +14,9 @@ use xlsynth_bx::invariant_prover::{
     InvariantMode, InvariantResult, InvariantSelection, InvariantTactic, check_invariant_suite,
 };
 use xlsynth_bx::{
-    BlockBackend, BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior,
-    SourceTracking, compile_source_file_with_import_paths, empty_package,
-    prepare_quickcheck_proofs, prepare_selected_block_assertion_proof,
+    BlockBackend, BxTestOptions, CompiledFile, FunctionEvalMode, FunctionEvaluator, ImportOptions,
+    QuickCheckOptions, ResetBehavior, SourceTracking, compile_source_file_with_import_paths,
+    empty_package, prepare_quickcheck_proofs, prepare_selected_block_assertion_proof,
     prepare_selected_invariant_proofs, run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
@@ -259,6 +259,36 @@ fn add_bx_args(command: Command) -> Command {
                 .long("top")
                 .value_name("BLOCK")
                 .help("Select the top block (defaults to the sole BX block or unique pub block)"),
+        )
+}
+
+/// Function evaluation uses the BX frontend and linker but has no block reset.
+pub fn bx_fn_eval_command() -> Command {
+    let command = Command::new("bx-fn-eval")
+        .about("Evaluates a BX function for each .irvals record and prints one result per line");
+    add_bx_input_args(command)
+        .arg(link_ir_arg())
+        .arg(
+            Arg::new("top")
+                .long("top")
+                .value_name("FUNCTION")
+                .required(true)
+                .help("Non-parametric free function defined in the input BX file"),
+        )
+        .arg(
+            Arg::new("input-ir-path")
+                .long("input-ir-path")
+                .value_name("PATH")
+                .required(true)
+                .value_parser(value_parser!(PathBuf))
+                .help("Path to an .irvals file with one positional tuple or named argument set per line"),
+        )
+        .arg(
+            Arg::new("eval-mode")
+                .long("eval-mode")
+                .value_parser(["interp", "pir-interp", "jit"])
+                .default_value("interp")
+                .help("Use the native PIR interpreter (interp or pir-interp) or the Cranelift JIT"),
         )
 }
 
@@ -786,6 +816,61 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
     }
     write_stdout(&ir);
     Ok(())
+}
+
+/// Prepares one BX function and evaluates all input records in file order.
+pub fn bx_fn_eval(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    let top = matches.get_one::<String>("top").expect("required --top");
+    let path = matches
+        .get_one::<PathBuf>("input-ir-path")
+        .expect("required --input-ir-path");
+    let mode = match matches
+        .get_one::<String>("eval-mode")
+        .expect("clap supplies a default --eval-mode")
+        .as_str()
+    {
+        "interp" | "pir-interp" => FunctionEvalMode::PirInterp,
+        "jit" => FunctionEvalMode::Jit,
+        _ => unreachable!("clap validates --eval-mode"),
+    };
+    with_bx_input(matches, config, |input| {
+        let evaluator = FunctionEvaluator::prepare(
+            &input.source,
+            input.path,
+            &input.imports,
+            input.package,
+            top,
+            mode,
+        )
+        .map_err(|error| {
+            // Keep parser locations in the same file:line:column form as
+            // bx-test.
+            let space = if error.starts_with(|c: char| c.is_ascii_digit()) {
+                ""
+            } else {
+                " "
+            };
+            anyhow!("{}:{space}{error}", input.path.display())
+        })?;
+        report_warnings(input.path, input.warnings_as_errors, evaluator.warnings())?;
+
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("failed to read IR values file '{}'", path.display()))?;
+        let records = evaluator
+            .parse_inputs(&text)
+            .map_err(|error| anyhow!("{}: {error}", path.display()))?;
+        for (index, tuple) in records.into_iter().enumerate() {
+            let result = evaluator.evaluate(&tuple).map_err(|error| {
+                anyhow!(
+                    "{}: input record {} for '{top}': {error}",
+                    path.display(),
+                    index + 1
+                )
+            })?;
+            write_stdout_line(&result.to_string());
+        }
+        Ok(())
+    })
 }
 
 /// Runs the input file's tests and property trials and reports failures.

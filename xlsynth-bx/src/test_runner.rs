@@ -473,10 +473,16 @@ fn compile_tests(
         format!("{}:{space}{message}", path.display())
     };
     let (root, imports) = bx_import::read_for_tests(source, options).map_err(at_file)?;
-    let mut checked =
-        check::check_sources_with_tests(&root, imports, options, Some(&mut suite), |_| {}, None)
-            .map_err(bx_import::diagnostic)
-            .map_err(at_file)?;
+    let mut checked = check::check_sources_with_roots(
+        &root,
+        imports,
+        options,
+        check::CheckRoots::WithTests(&mut suite),
+        |_| {},
+        None,
+    )
+    .map_err(bx_import::diagnostic)
+    .map_err(at_file)?;
     for block in &mut checked.blocks {
         if let Some(source) = &mut block.source {
             source.path.get_or_insert_with(|| path.to_owned());
@@ -553,7 +559,7 @@ struct TestExpression {
 
 /// Check the values PIR constructs in an evaluation, including intermediates
 /// in invoked functions and bodies of nonempty maps and loops.
-fn check_evaluation_layouts(package: &Package, function: &Fn) -> Result<(), String> {
+pub(crate) fn check_evaluation_layouts(package: &Package, function: &Fn) -> Result<(), String> {
     fn check_nodes<'a>(function: &'a Fn, callees: &mut Vec<&'a str>) -> Result<(), String> {
         for node in &function.nodes {
             crate::typed::check_value_materialization(&node.ty)?;
@@ -581,7 +587,7 @@ fn check_evaluation_layouts(package: &Package, function: &Fn) -> Result<(), Stri
         if checked.insert(name) {
             let callee = functions
                 .get(name)
-                .ok_or_else(|| format!("missing test callee '{name}'"))?;
+                .ok_or_else(|| format!("missing callee '{name}'"))?;
             check_nodes(callee, &mut callees)?;
         }
     }

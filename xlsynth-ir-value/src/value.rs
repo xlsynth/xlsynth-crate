@@ -778,17 +778,30 @@ impl IrValue {
 
     /// Bound recursive aggregate parsing and the total bit storage requested
     /// by typed literals, including widths encoded in a few decimal digits.
+    /// With finite limits, hinted arrays may not exceed their declared length:
+    /// even a zero-bit element can own a large type descriptor.
     pub fn parse_typed_with_limits(
         text: &str,
         hint: Option<&Type>,
         max_depth: usize,
-        max_bits: usize,
+        mut max_bits: usize,
+    ) -> Result<Self, ValueError> {
+        Self::parse_typed_with_budget(text, hint, max_depth, &mut max_bits)
+    }
+
+    /// Share one bit budget across separately parsed values in a named record.
+    pub(crate) fn parse_typed_with_budget(
+        text: &str,
+        hint: Option<&Type>,
+        max_depth: usize,
+        remaining_bits: &mut usize,
     ) -> Result<Self, ValueError> {
         let mut parser = TypedValueParser {
             text,
             offset: 0,
             remaining_depth: max_depth,
-            remaining_bits: max_bits,
+            remaining_bits: *remaining_bits,
+            bound_arrays: max_depth != usize::MAX || *remaining_bits != usize::MAX,
         };
         let value = parser.parse_value(hint)?;
         parser.skip_whitespace();
@@ -797,6 +810,9 @@ impl IrValue {
                 "unexpected trailing text in typed value: {:?}",
                 parser.remaining()
             )));
+        }
+        if *remaining_bits != usize::MAX {
+            *remaining_bits = parser.remaining_bits;
         }
         Ok(value)
     }
@@ -1040,11 +1056,13 @@ fn group_from_right(digits: &str) -> String {
     groups.join("_")
 }
 
+/// Cursor and remaining resource limits for a single typed value.
 struct TypedValueParser<'a> {
     text: &'a str,
     offset: usize,
     remaining_depth: usize,
     remaining_bits: usize,
+    bound_arrays: bool,
 }
 
 impl<'a> TypedValueParser<'a> {
@@ -1076,9 +1094,9 @@ impl<'a> TypedValueParser<'a> {
     }
 
     fn parse_array(&mut self, hint: Option<&Type>) -> Result<IrValue, ValueError> {
-        let element_hint = match hint {
-            Some(Type::Array(array)) => Some(array.element_type.as_ref()),
-            _ => None,
+        let (element_hint, limit) = match hint {
+            Some(Type::Array(array)) => (Some(array.element_type.as_ref()), array.element_count),
+            _ => (None, usize::MAX),
         };
         self.expect_char('[')?;
         self.skip_whitespace();
@@ -1092,6 +1110,11 @@ impl<'a> TypedValueParser<'a> {
         }
         let mut elements = Vec::new();
         loop {
+            if self.bound_arrays && elements.len() == limit {
+                return Err(ValueError(format!(
+                    "array exceeds the expected length of {limit}"
+                )));
+            }
             elements.push(self.parse_value(element_hint)?);
             self.skip_whitespace();
             if self.consume_char(']') {

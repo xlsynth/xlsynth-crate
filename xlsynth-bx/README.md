@@ -950,6 +950,24 @@ can fail on the mismatched signature.
 
 Define a helper before the functions that call it, as in DSLX. By default, a BX block can call a local function declared anywhere in the file. Calls in value expressions become XLS IR `invoke` nodes. Functions can also call imported DSLX functions and declared externs. Registers, register writes, and child instances belong in blocks. The checker rejects direct and indirect recursion.
 
+### Evaluating a function
+
+Use `xlsynth-driver bx-fn-eval math.bx --top add --input-ir-path inputs.irvals`
+to call a function without a block or test harness. For example, with
+`fn add(a: u8, b: u8) -> u8 { a + b }`, the record
+`{b: bits[8]:22, a: bits[8]:20}` prints `bits[8]:42`. The input file can
+instead contain positional tuples such as `(bits[8]:20, bits[8]:22)`.
+
+The entry point must be a concrete free function in the input file. To call
+a parametric helper, define a non-parametric wrapper that supplies its
+bindings. BX checks the module but only lowers the selected function and
+its dependencies. Use `--eval-mode=jit` to compile once with Cranelift
+instead of interpreting PIR for each record.
+
+In Rust, use `FunctionEvaluator::prepare` to resolve the function,
+`parse_inputs` to bind records by parameter name or position, and
+`evaluate` to call it with an argument tuple.
+
 ### Struct methods
 
 Use an `impl` block to define combinational helpers on a struct. The first
@@ -1798,7 +1816,7 @@ The linker checks argument order, widths, aggregate shapes, and result type befo
 
 ### BX warnings
 
-`compile`, `compile_with_options`, `bx-test`, `bx2ir`, and `bx2gv` treat BX warnings as
+`compile`, `compile_with_options`, `bx-fn-eval`, `bx-test`, `bx2ir`, and `bx2gv` treat BX warnings as
 errors by default. The `combinational_block` warning points to a block that
 only computes a value. Prefer a `fn` for this kind of helper. A block with a
 register, a child instance, or a runtime assertion already serves a hardware
