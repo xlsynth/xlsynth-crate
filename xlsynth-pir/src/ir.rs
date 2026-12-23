@@ -1091,17 +1091,22 @@ pub struct Node {
 }
 
 impl Node {
+    /// An explicit `operator.<id>` spelling is regenerated when copying a node
+    /// to a new ID or changing its operator.
+    pub(crate) fn assigned_name(&self) -> Option<&str> {
+        let name = self.name.as_deref()?;
+        let automatic = name
+            .strip_prefix(self.payload.get_operator())
+            .and_then(|suffix| suffix.strip_prefix('.'))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+        (!automatic).then_some(name)
+    }
+
     /// Replaces an operator, preserving its ID, source positions and any
     /// user-assigned name. Explicit `operator.<id>` names follow the new
     /// operator.
     pub fn replace_payload(&mut self, replacement: NodePayload) {
-        if self
-            .name
-            .as_deref()
-            .and_then(|name| name.strip_prefix(self.payload.get_operator()))
-            .and_then(|suffix| suffix.strip_prefix('.'))
-            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-        {
+        if self.assigned_name().is_none() {
             self.name = None;
         }
         self.payload = replacement;

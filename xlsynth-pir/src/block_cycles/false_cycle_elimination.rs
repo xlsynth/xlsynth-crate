@@ -8,7 +8,7 @@ use super::CycleModel;
 use super::false_cycle_analysis::{BlockNodeSites, find_false_cycle_sites};
 use crate::block_field_projections::materialize_selected_tuple_fields;
 use crate::block_invoke_inline::copy_callee;
-use crate::ir::{NodePayload, Package, PackageMember, Unop};
+use crate::ir::{Block, Fn, NodePayload, Package, PackageMember, Unop};
 use crate::ir_rebase_ids::package_max_emitted_node_id;
 use crate::ir_utils::allocate_node_id;
 use crate::ir_verify::{
@@ -119,23 +119,49 @@ fn inline_selected_calls(
         }
     }
     for (index, block) in targets {
-        let mut names = block.occupied_names();
-        for &node in &calls[&index] {
-            let call = block.nodes[node].clone();
-            let NodePayload::Invoke { to_apply, operands } = &call.payload else {
-                unreachable!("selected an invoke");
-            };
-            let result = copy_callee(
-                functions[to_apply.as_str()],
-                operands,
-                &call,
-                &mut block.nodes,
-                &mut names,
-                last_id,
-                source_positions.entry(index).or_default(),
-            )?;
-            block.nodes[node].replace_payload(NodePayload::Unop(Unop::Identity, result));
-        }
+        let sites = calls[&index]
+            .iter()
+            .map(|&site| {
+                let NodePayload::Invoke { to_apply, .. } = &block.nodes[site].payload else {
+                    unreachable!("selected an invoke");
+                };
+                (site, functions[to_apply.as_str()])
+            })
+            .collect::<Vec<_>>();
+        inline_call_sites(
+            block,
+            sites,
+            last_id,
+            source_positions.entry(index).or_default(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Expand one level at the selected sites, keeping existing references valid
+/// until the caller reschedules the graph.
+pub(super) fn inline_call_sites<'a>(
+    block: &mut Block,
+    sites: impl IntoIterator<Item = (usize, &'a Fn)>,
+    last_id: &mut usize,
+    source_positions: &mut usize,
+) -> Result<(), String> {
+    let mut names = block.occupied_names();
+    for (node, function) in sites {
+        let call = block.nodes[node].clone();
+        let NodePayload::Invoke { operands, .. } = &call.payload else {
+            unreachable!("selected an invoke");
+        };
+        let result = copy_callee(
+            function,
+            operands,
+            &call,
+            &mut block.nodes,
+            &mut names,
+            last_id,
+            source_positions,
+        )?;
+        block.nodes[node].replace_payload(NodePayload::Unop(Unop::Identity, result));
     }
     Ok(())
 }

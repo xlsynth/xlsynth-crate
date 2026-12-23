@@ -23,8 +23,8 @@ mod wiring_dependencies;
 
 pub use false_cycle_elimination::{eliminate_false_block_cycles, expose_block_wiring};
 use field_dependencies::{FunctionDependencies, Projection};
+pub(crate) use legalize::WiringSchedule;
 pub use legalize::legalize_block_wiring;
-pub(crate) use legalize::schedule_wiring;
 
 use crate::ir::{self, Block, BlockPort, InstantiationKind, NodePayload, NodeRef, Package};
 use crate::ir_builder::BuilderError;
