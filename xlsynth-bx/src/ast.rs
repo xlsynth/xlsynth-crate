@@ -382,6 +382,14 @@ pub enum ScopeStatement {
     Const(ConstDef),
     TypeAlias(TypeAlias),
     ConstAssert(ConstAssert),
+    /// A runtime check in a test's value scope. An expected operand denotes
+    /// `assert_eq`; otherwise the actual operand is a Boolean predicate.
+    TestAssert {
+        position: SourcePosition,
+        actual: Expr,
+        expected: Option<Expr>,
+        label: Option<String>,
+    },
     /// A value expression followed by a semicolon. DSLX requires its value
     /// when evaluating the enclosing scope as a constant expression.
     Expression(Expr),
@@ -1321,7 +1329,7 @@ pub struct QuickCheckSignature {
     pub cases: QuickCheckCases,
 }
 
-/// A source test with its declared name and ordered procedural body.
+/// A source test, kept separate from the callable declarations in a design.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TestDecl {
     pub location: NodeLocation,
@@ -1329,6 +1337,10 @@ pub struct TestDecl {
     pub kind: TestKind,
     pub position: SourcePosition,
     pub quickcheck: Option<QuickCheckSignature>,
+    /// A `#[test] fn` has an ordinary function body, but isn't a callable
+    /// declaration in the design's namespace.
+    pub function: Option<Box<Function>>,
+    /// Clocked tests and QuickChecks have a procedural stimulus schedule.
     pub statements: Vec<TestStmt>,
     /// Module names referenced in annotations replaced by an outer annotation.
     pub overwritten_literal_types: BTreeSet<String>,

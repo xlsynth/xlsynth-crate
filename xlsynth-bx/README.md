@@ -1304,9 +1304,9 @@ xlsynth-driver block2sv checksum.ir > checksum.sv
 ## Unit tests
 
 Put a `#[test] fn` beside the function it exercises. A test takes no
-arguments. Its body can bind values with `let`, iterate over a table with
-`for`, and check values with `assert_eq(actual, expected)` or
-`assert!(condition)`.
+arguments and returns `()` (the default when you omit `-> ()`). Its body
+uses ordinary function scope and type inference. You can check results with
+`assert_eq(actual, expected)` and `assert!(condition)`.
 
 ```text
 fn twice(x: u8) -> u8 { x + x }
@@ -1317,6 +1317,40 @@ fn twice_wraps() {
     assert!(twice(u8:3) == u8:6);
 }
 ```
+
+As in an ordinary function, a seeded `for` is an expression.
+The binder annotation is optional, and the accumulator
+can be any value type, including a tuple, array, struct, or `()`. Use the
+result in an expression or discard it with `;`. Assertions still run in
+each reached iteration. A trailing `;` inside the body makes its result
+`()`, so use `()` as the seed too.
+
+```text
+#[test]
+fn running_sum() {
+    let sum = for (i, acc): (u8, u16) in 0..4 {
+        assert!(acc <= 6);
+        acc + (i as u16)
+    }(0);
+    assert_eq(sum, 6);
+    for (x, _) in [u8:1, u8:2] {
+        assert!(x != 0);
+    }(());
+}
+```
+
+BX lowers a whole `#[test] fn` to one private, parameterless PIR function
+and runs it once with the Cranelift JIT, falling back to the PIR interpreter
+for unsupported operations or types. A table loop without a seed is a fold
+with a `()` accumulator. Both arms of a runtime conditional can compute
+values, but only assertions in the selected arm can fail. Loop assertions
+run directly in the PIR `counted_for` body. A failed `assert_eq` traces its
+operands there. The loop carries the user accumulator, an ordering token,
+and a bit that suppresses diagnostics after the first failure. It never
+carries assertion operands. The test function returns `()`.
+
+In clocked tests, use a loop without a seed (`for row in rows { ... }`)
+to drive inputs or tick the clock.
 
 A `#[test] block` can drive data inputs, advance the clock, and check
 outputs. Declare stimulus registers and wire child blocks with `let` at the
@@ -1409,9 +1443,10 @@ the annotation to omit clamping.
 ### Function QuickCheck properties
 
 Use a private `#[quickcheck] fn` to check a combinational property. Give
-each parameter a concrete type. The body accepts the same statements as
-`#[test] fn`, followed by a `bool` expression. For example, the `twice`
-function above always produces an even result, including when the sum wraps:
+each parameter a concrete type. Before the final `bool` expression, you can
+use `let` bindings, assertions, procedural `if` statements and seedless table
+loops. For example, the `twice` function above always produces an even result,
+including when the sum wraps:
 
 ```text
 #[quickcheck]
@@ -1427,8 +1462,8 @@ xlsynth-driver bx-prove-quickcheck twice.bx
 ```
 
 `bx-test` draws fresh arguments for each trial and evaluates the property
-as a pure PIR function, just like a `#[test] fn`. It does not build a block
-or run a simulator. A failure reports the source location, seed, trial
+using PIR. It does not build a block or run a clocked simulator.
+A failure reports the source location, seed, trial
 number and named inputs. Use a `#[quickcheck] block` instead for registers,
 block instances or `tick!`.
 

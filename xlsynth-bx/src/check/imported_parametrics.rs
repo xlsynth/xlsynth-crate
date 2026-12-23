@@ -81,6 +81,7 @@ impl BodyChecker<'_, '_> {
                         }
                         ScopeStatement::TypeAlias(_)
                         | ScopeStatement::ConstAssert(_)
+                        | ScopeStatement::TestAssert { .. }
                         | ScopeStatement::Expression(_) => { /* No new value binding. */ }
                     }
                 }

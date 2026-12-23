@@ -121,7 +121,7 @@ pub(super) fn lower_property(
     checks: &TransitionChecks,
 ) -> Result<Fn, String> {
     let mut work_left = MAX_PROOF_WORK;
-    check_schedule(&program.steps, 1, false, &mut work_left).map_err(|e| e.to_string())?;
+    check_schedule(program.steps(), 1, false, &mut work_left).map_err(|e| e.to_string())?;
     let name = proof_function_name(harness_package, format!("bx_prove_{}", program.harness));
     let mut builder = FnBuilder::new(&name);
     let params = &program
@@ -246,7 +246,7 @@ pub(super) fn lower_property(
         work_left,
     };
     execution
-        .execute(&program.steps, None)
+        .execute(program.steps(), None)
         .map_err(|e| e.to_string())?;
     execution
         .finish(legal, harness_package)

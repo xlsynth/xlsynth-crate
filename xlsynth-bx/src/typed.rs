@@ -530,13 +530,15 @@ pub enum TypedIterable {
     Array(TypedExpr),
 }
 
-/// A pure counted fold with one checked body shared by all iterations.
+/// A counted fold with one checked body shared by all iterations.
 #[derive(Clone, Debug)]
 pub struct TypedFor {
     pub element: Param,
     pub accumulator: Param,
     pub iterable: TypedIterable,
     pub trip_count: usize,
+    /// Sequence runtime test checks with an IR token, never operand data.
+    pub(super) has_assertions: bool,
     /// Visit elements from the end of the iterable for an `rfold`.
     pub reverse: bool,
     pub seed: TypedExpr,
@@ -553,6 +555,7 @@ pub struct TypedFor {
 pub struct TypedMap {
     pub array: TypedExpr,
     pub element: Param,
+    pub(super) has_assertions: bool,
     pub bindings: Vec<CheckedBinding>,
     pub output: TypedExpr,
     pub(super) captures: BTreeMap<String, CaptureUse>,
@@ -576,6 +579,31 @@ impl CaptureUse {
     pub(super) fn runtime(self, evaluate_test_discards: bool) -> bool {
         self.0 & Self::SYNTHESIS.0 != 0
             || evaluate_test_discards && self.0 & Self::TEST_DISCARD.0 != 0
+    }
+}
+
+/// A check in a lexical test body. Its branch predicate is an ordinary
+/// operand so nested loops capture it alongside the compared values.
+#[derive(Clone, Debug)]
+pub struct TestAssertion {
+    /// Ordinals of enclosing structural unrolls, outermost first.
+    pub(super) iterations: Vec<usize>,
+    pub position: SourcePosition,
+    pub label: Option<String>,
+    pub active: Option<TypedExpr>,
+    pub actual: TypedExpr,
+    pub expected: Option<TypedExpr>,
+}
+
+impl TestAssertion {
+    pub(super) fn ir_label(&self) -> String {
+        format!("bx_check_{}_{}", self.position.line, self.position.column)
+    }
+
+    pub(super) fn inputs(&self) -> impl Iterator<Item = &TypedExpr> {
+        std::iter::once(&self.actual)
+            .chain(&self.expected)
+            .chain(&self.active)
     }
 }
 
@@ -652,6 +680,7 @@ pub enum TypedExprKind {
     Cast {
         value: Box<TypedExpr>,
     },
+    TestAssert(Box<TestAssertion>),
     If {
         condition: Box<TypedExpr>,
         then_value: Box<TypedExpr>,
@@ -1265,6 +1294,19 @@ impl CountedWork<'_> {
     }
 }
 
+impl TypedExprKind {
+    /// Assertions and calls containing them are always lexical bindings.
+    /// A nested body has already summarized its own effects.
+    pub(super) fn has_assertions(&self) -> bool {
+        match self {
+            K::TestAssert(_) => true,
+            K::For(fold) => fold.has_assertions,
+            K::Map(map) => map.has_assertions,
+            _ => false,
+        }
+    }
+}
+
 /// Collect free value names in source order so a let can read an enclosing
 /// binding before introducing its own. Nested bodies supply their captures.
 fn body_inputs(bindings: &[CheckedBinding], output: &TypedExpr) -> BTreeMap<String, CaptureUse> {
@@ -1315,6 +1357,8 @@ impl TypedFor {
             accumulator,
             iterable,
             trip_count,
+            has_assertions: trip_count != 0
+                && bindings.iter().any(|b| b.value.kind.has_assertions()),
             reverse,
             seed,
             bindings,
@@ -1402,6 +1446,7 @@ impl TypedMap {
         Self {
             array,
             element,
+            has_assertions: bindings.iter().any(|b| b.value.kind.has_assertions()),
             bindings,
             output,
             captures,
@@ -1667,7 +1712,11 @@ impl TypedExpr {
 
     /// Visit the value dependencies of an expression, with lexical binders
     /// removed from nested loop and map bodies.
-    fn all_inputs(&self, branches: bool, accept: &mut dyn FnMut(&str, CaptureUse) -> bool) -> bool {
+    pub(super) fn all_inputs(
+        &self,
+        branches: bool,
+        accept: &mut dyn FnMut(&str, CaptureUse) -> bool,
+    ) -> bool {
         match &self.kind {
             K::Sequence {
                 operands, result, ..
@@ -1723,6 +1772,7 @@ impl TypedExpr {
             | K::ImportedCall { args: items, .. } => {
                 items.iter().all(|item| item.all_inputs(branches, accept))
             }
+            K::TestAssert(check) => check.inputs().all(|e| e.all_inputs(branches, accept)),
             K::TupleIndex { value, .. } | K::Cast { value } | K::Unary { value, .. } => {
                 value.all_inputs(branches, accept)
             }
@@ -2093,7 +2143,7 @@ impl TypedExpr {
             }
             K::Call { name, args } => remaining.call(name, args, names),
             K::ImportedCall { id, args } => remaining.imported_call(*id, args, names),
-            K::InstanceOutput { .. } => None,
+            K::InstanceOutput { .. } | K::TestAssert(_) => None,
             K::Match { subject, arms } => {
                 let outer = std::mem::replace(&mut remaining.inside_match, true);
                 let result = (|| {

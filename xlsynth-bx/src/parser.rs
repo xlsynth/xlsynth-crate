@@ -756,6 +756,8 @@ struct Parser<'s> {
     instance_names: Option<HashSet<String>>,
     /// A function body and its nested scopes accept compile-time declarations.
     in_function_body: bool,
+    /// Enable runtime checks and table-loop shorthand only in `#[test] fn`.
+    in_unit_test: bool,
     /// Pure operands such as counted-loop iterables and map inputs permit
     /// lexical value scopes while keeping the enclosing identifier dialect.
     expression_grammar: ExpressionGrammar,
@@ -883,6 +885,14 @@ enum ExpressionGrammar {
     Block,
     BlockScope,
     DslxOperand,
+}
+
+/// Where a value scope occurs determines its let and trailing-call syntax.
+#[derive(Clone, Copy, PartialEq)]
+enum ValueScopeKind {
+    StatementBody,
+    Nested,
+    BlockExpression,
 }
 
 /// The depth of a parsed type includes both tuple and array constructors.
@@ -1239,6 +1249,7 @@ impl<'s> Parser<'s> {
             forward_callables: false,
             instance_names: None,
             in_function_body: false,
+            in_unit_test: false,
             expression_grammar: ExpressionGrammar::Block,
             block_map_shadowed: false,
             forward_map_import: false,
@@ -2658,13 +2669,18 @@ impl<'s> Parser<'s> {
         let result = self.function_result()?;
         self.record_signature(result.name_token);
         self.expect("{")?;
-        self.bind_local_name(&name);
+        // Test names are not callable, even inside their own bodies.
+        if !self.in_unit_test {
+            self.bind_local_name(&name);
+        }
         for param in &params {
             self.shadow_callable(&param.name);
         }
         self.in_function_body = true;
         let mut locations = (self.retain_sources || self.editor_spans.is_some()).then(Vec::new);
-        let body = self.with_name_scope(|p| p.value_scope_contents(false, locations.as_mut()));
+        let body = self.with_name_scope(|p| {
+            p.value_scope_contents(ValueScopeKind::StatementBody, locations.as_mut())
+        });
         self.in_function_body = false;
         let body = body?.value;
         let body_spans = locations.map(|mut locations| {
@@ -2790,12 +2806,12 @@ impl<'s> Parser<'s> {
     /// Read a DSLX value block after its opening brace. A trailing semicolon
     /// discards the preceding expression and supplies unit as the result.
     fn value_scope(&mut self) -> Result<ParsedExpr, String> {
-        self.with_name_scope(|p| p.value_scope_contents(false, None))
+        self.with_name_scope(|p| p.value_scope_contents(ValueScopeKind::Nested, None))
     }
 
     fn value_scope_contents(
         &mut self,
-        dslx_tuple_patterns: bool,
+        kind: ValueScopeKind,
         mut spans: Option<&mut Vec<SourceSpan>>,
     ) -> Result<ParsedExpr, String> {
         let mut statements = Vec::new();
@@ -2808,8 +2824,11 @@ impl<'s> Parser<'s> {
                 }
                 break ParsedExpr::leaf(Expr::Tuple(Vec::new()));
             }
+            if self.in_unit_test {
+                self.reject_clocked_stimulus()?;
+            }
             if self.eat("let") {
-                let head = self.let_head(dslx_tuple_patterns)?;
+                let head = self.let_head(kind == ValueScopeKind::BlockExpression)?;
                 let equals = self.pos;
                 let (binding, initializer_height) = self.let_initializer(head, None)?;
                 height = height.max(initializer_height);
@@ -2841,16 +2860,58 @@ impl<'s> Parser<'s> {
                 height = height.max(predicate_height);
                 statements.push(ScopeStatement::ConstAssert(assertion));
                 self.expect(";")?;
+            } else if self.in_unit_test && self.starts_test_assertion(kind) {
+                let position = self.position_at(start);
+                let (actual, expected, label) = if self.eat("assert_eq") {
+                    let (actual, expected) = self.assert_eq_arguments()?;
+                    height = height.max(expected.height);
+                    (actual, Some(expected.value), None)
+                } else {
+                    self.expect("assert!")?;
+                    let (predicate, label) = self.assert_arguments(None)?;
+                    (predicate, None, label)
+                };
+                height = height.max(actual.height);
+                statements.push(ScopeStatement::TestAssert {
+                    position,
+                    actual: actual.value,
+                    expected,
+                    label,
+                });
+                if self.peek(0) != "}" {
+                    self.expect(";")?;
+                }
             } else {
-                let value = self.expr()?;
+                // Only a standalone conditional inherits the surrounding
+                // test's assertion syntax. In a let initializer, an arm
+                // can still return a value from a helper named assert_eq.
+                let value =
+                    if self.in_unit_test && kind == ValueScopeKind::StatementBody && self.eat("if")
+                    {
+                        let keyword = self.pos - 1;
+                        self.nested(|p| {
+                            let value = p.if_expr(ConditionalKind::Runtime, true)?;
+                            p.expr_tail(keyword, value, 0, Braces::Struct)
+                        })?
+                    } else {
+                        self.expr()?
+                    };
+                // A seedless table is shorthand for a unit-valued
+                // statement. Both it and a test conditional can omit ';'.
+                let braced = self.in_unit_test && self.tokens[self.pos - 1].text == "}";
+                let table = braced && matches!(value.value, Expr::For(_));
                 let span = self.span_since(start);
-                if self.eat("}") {
+                if !table && self.eat("}") {
                     if let Some(spans) = spans.as_deref_mut() {
                         spans.push(span);
                     }
                     break value;
                 }
-                self.expect(";")?;
+                if table || braced && matches!(value.value, Expr::If { .. }) {
+                    self.eat(";");
+                } else {
+                    self.expect(";")?;
+                }
                 height = height.max(value.height);
                 statements.push(ScopeStatement::Expression(value.value));
             }
@@ -2890,9 +2951,9 @@ impl<'s> Parser<'s> {
     fn assert_arguments(
         &mut self,
         block_labels: Option<&mut HashSet<String>>,
-    ) -> Result<(Expr, Option<String>), String> {
+    ) -> Result<(ParsedExpr, Option<String>), String> {
         self.expect("(")?;
-        let predicate = self.expr()?.value;
+        let predicate = self.expr()?;
         let label = if self.eat(",") {
             let literal = self.peek(0);
             if !literal.starts_with('"') {
@@ -3864,7 +3925,7 @@ impl<'s> Parser<'s> {
                 let (predicate, label) = self.assert_arguments(Some(assertion_labels))?;
                 self.needs_block_source = true;
                 statements.push(Stmt::Assert {
-                    predicate,
+                    predicate: predicate.value,
                     label,
                     position,
                 });
@@ -3894,7 +3955,8 @@ impl<'s> Parser<'s> {
                 self.expect("{")?;
                 if self.delimited_followed_by(0, "{", "}", "else") {
                     let then_value = self.nested(Self::expression_scope)?;
-                    let expr = self.if_tail(condition, then_value, ConditionalKind::Runtime)?;
+                    let expr =
+                        self.if_tail(condition, then_value, ConditionalKind::Runtime, false)?;
                     let output = self.expr_tail(keyword, expr, 0, Braces::Struct)?;
                     let span = self.span_since(start);
                     self.expect("}")?;
@@ -3963,18 +4025,24 @@ impl<'s> Parser<'s> {
     /// Look past the contents of a delimited group to distinguish an expression
     /// from a block statement. The offset starts just past the opening token.
     fn delimited_followed_by(&self, offset: usize, open: &str, close: &str, after: &str) -> bool {
+        self.after_delimited(offset, open, close)
+            .is_some_and(|end| self.peek(end) == after)
+    }
+
+    /// Return the offset after the matching delimiter, starting just inside it.
+    fn after_delimited(&self, offset: usize, open: &str, close: &str) -> Option<usize> {
         let mut depth = 0;
         for (i, token) in self.tokens[self.pos + offset..].iter().enumerate() {
             if token.text == open {
                 depth += 1;
             } else if token.text == close {
                 if depth == 0 {
-                    return self.peek(offset + i + 1) == after;
+                    return Some(offset + i + 1);
                 }
                 depth -= 1;
             }
         }
-        false
+        None
     }
 
     /// Parse a driver in a block or structural unroll, preserving the height
@@ -4214,10 +4282,19 @@ impl<'s> Parser<'s> {
         self.peek(0) == "const" && self.peek(1) == "if"
     }
 
-    fn if_expr(&mut self, kind: ConditionalKind) -> Result<ParsedExpr, String> {
+    fn if_expr(&mut self, kind: ConditionalKind, statement: bool) -> Result<ParsedExpr, String> {
         let condition = self.condition()?;
-        let then_value = self.expression_scope()?;
-        self.if_tail(condition, then_value, kind)
+        let then_value = self.if_arm(statement)?;
+        self.if_tail(condition, then_value, kind, statement)
+    }
+
+    /// Test conditionals retain the assertion syntax of a statement body.
+    fn if_arm(&mut self, statement: bool) -> Result<ParsedExpr, String> {
+        if statement {
+            self.with_name_scope(|p| p.value_scope_contents(ValueScopeKind::StatementBody, None))
+        } else {
+            self.expression_scope()
+        }
     }
 
     /// Enable DSLX tuple lets in a block's pure expression scope while
@@ -4227,7 +4304,8 @@ impl<'s> Parser<'s> {
             return self.value_scope();
         }
         let outer = std::mem::replace(&mut self.expression_grammar, ExpressionGrammar::BlockScope);
-        let result = self.with_name_scope(|p| p.value_scope_contents(true, None));
+        let result =
+            self.with_name_scope(|p| p.value_scope_contents(ValueScopeKind::BlockExpression, None));
         self.expression_grammar = outer;
         result
     }
@@ -4567,18 +4645,27 @@ impl<'s> Parser<'s> {
         self.with_value_grammar(Self::counted_for_contents)
     }
 
-    /// Parse the two patterns and annotation before introducing their names.
+    /// A test table can bind an entire tuple as its element. Keep that
+    /// pattern intact until we know whether the body is followed by a seed.
     fn loop_head(&mut self, site: PatternSite) -> Result<LoopHead, String> {
-        self.expect("(")?;
         let mut names = BTreeMap::new();
+        let possible_table = self.in_unit_test && matches!(site, PatternSite::Binding);
+        if !possible_table {
+            self.expect("(")?;
+        }
         let dslx = self.dslx_value_grammar();
         let element =
             self.binding_pattern(&mut names, self.pattern_identifier_predicate(dslx), site)?;
-        self.expect(",")?;
-        let accumulator =
-            self.binding_pattern(&mut names, self.pattern_identifier_predicate(dslx), site)?;
-        self.eat(",");
-        self.expect(")")?;
+        let accumulator = if possible_table {
+            BindingPattern::Name("_".into())
+        } else {
+            self.expect(",")?;
+            let accumulator =
+                self.binding_pattern(&mut names, self.pattern_identifier_predicate(dslx), site)?;
+            self.eat(",");
+            self.expect(")")?;
+            accumulator
+        };
         let annotation = self.loop_annotation(&names)?;
         self.expect("in")?;
         Ok(LoopHead {
@@ -4589,17 +4676,51 @@ impl<'s> Parser<'s> {
         })
     }
 
-    fn counted_for_contents(&mut self) -> Result<ParsedExpr, String> {
-        let head = self.loop_head(PatternSite::Binding)?;
-        let (iterable, height) = self.for_iterable(Braces::Body)?.into_iterable();
-        self.expect("{")?;
-        let body = self.with_name_scope(|p| {
-            p.bind_loop_names(head.names);
-            p.value_scope()
-        })?;
+    /// An empty `()` after a table is the next expression, not a seed.
+    fn has_counted_seed(&self, offset: usize) -> bool {
+        self.peek(offset) == "(" && self.peek(offset + 1) != ")"
+    }
+
+    /// A seedless table is a fold with a wildcard accumulator and unit seed.
+    fn counted_seed(&mut self, head: &mut LoopHead) -> Result<ParsedExpr, String> {
+        if self.in_unit_test {
+            if !self.has_counted_seed(0) {
+                if head.annotation.is_some() {
+                    return Err(self.error("an annotated for requires an initial accumulator"));
+                }
+                return Ok(ParsedExpr::leaf(Expr::Tuple(Vec::new())));
+            }
+            let BindingPattern::Tuple(fields) = &mut head.element else {
+                return Err(self.error("expected (element, accumulator) for a seeded loop"));
+            };
+            [head.element, head.accumulator] = std::mem::take(fields)
+                .try_into()
+                .map_err(|_| self.error("expected (element, accumulator) for a seeded loop"))?;
+        }
         self.expect("(")?;
         let seed = self.expr()?;
         self.expect(")")?;
+        Ok(seed)
+    }
+
+    fn counted_for_contents(&mut self) -> Result<ParsedExpr, String> {
+        let mut head = self.loop_head(PatternSite::Binding)?;
+        let (iterable, height) = self.for_iterable(Braces::Body)?.into_iterable();
+        self.expect("{")?;
+        let body = self.with_name_scope(|p| {
+            p.bind_loop_names(std::mem::take(&mut head.names));
+            // Local lets can shadow assertion helpers inside the body.
+            // A seedless table still has statement syntax at its tail.
+            if p.in_unit_test
+                && p.after_delimited(0, "{", "}")
+                    .is_some_and(|end| !p.has_counted_seed(end))
+            {
+                p.with_name_scope(|p| p.value_scope_contents(ValueScopeKind::StatementBody, None))
+            } else {
+                p.value_scope()
+            }
+        })?;
+        let seed = self.counted_seed(&mut head)?;
         self.compose(
             height.max(body.height).max(seed.height),
             Expr::For(Box::new(ForLoop {
@@ -4683,8 +4804,11 @@ impl<'s> Parser<'s> {
     /// In blocks, `for` is also a legal legacy name. A parenthesized binder
     /// followed by `in` or a type annotation identifies the counted loop.
     fn starts_counted_for(&self) -> bool {
-        if self.peek(0) != "for" || self.peek(1) != "(" {
+        if self.peek(0) != "for" {
             return false;
+        }
+        if self.peek(1) != "(" {
+            return self.in_unit_test && self.identifier_predicate()(self.peek(1));
         }
         if self.dslx_value_grammar() {
             return true;
@@ -4818,13 +4942,14 @@ impl<'s> Parser<'s> {
         condition: ParsedExpr,
         then_value: ParsedExpr,
         kind: ConditionalKind,
+        statement: bool,
     ) -> Result<ParsedExpr, String> {
         let else_value = if self.eat("else") {
             if self.eat("if") {
-                self.nested(|p| p.if_expr(kind))?
+                self.nested(|p| p.if_expr(kind, statement))?
             } else {
                 self.expect("{")?;
-                self.expression_scope()?
+                self.if_arm(statement)?
             }
         } else if kind == ConditionalKind::Const || self.in_value_body() {
             ParsedExpr::leaf(Expr::Tuple(Vec::new()))
@@ -5024,11 +5149,11 @@ impl<'s> Parser<'s> {
             return Ok(expr);
         }
         if self.eat("if") {
-            return self.if_expr(ConditionalKind::Runtime);
+            return self.if_expr(ConditionalKind::Runtime, false);
         }
         if self.starts_const_if() {
             self.pos += 2;
-            return self.if_expr(ConditionalKind::Const);
+            return self.if_expr(ConditionalKind::Const, false);
         }
         if text == "const" && self.peek(1) == "match" {
             self.pos += 2;
@@ -5282,7 +5407,7 @@ impl<'s> Parser<'s> {
             return self.expr_at(11, braces);
         };
         self.nested(|p| {
-            let mut conditional = p.if_expr(kind)?;
+            let mut conditional = p.if_expr(kind, false)?;
             if kind == ConditionalKind::Runtime && !p.unary_conditional_has_range_tail(braces) {
                 return p.expr_tail(start, conditional, 11, braces);
             }

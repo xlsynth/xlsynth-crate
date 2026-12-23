@@ -614,6 +614,22 @@ impl BindingInference<'_, '_> {
                             let term = this.expr(&assertion.predicate, None);
                             this.require(term, &Type::Bool);
                         }
+                        ScopeStatement::TestAssert {
+                            actual, expected, ..
+                        } => {
+                            // An assertion can anchor an implicit seed through
+                            // the accumulator. Preserve that result type: the
+                            // loop checks its seed before entering the body.
+                            this.initializer_needs_result |=
+                                binding.is_some() && !this.initializer_literals.is_empty();
+                            let actual = this.expr(actual, None);
+                            if let Some(expected) = expected {
+                                let expected = this.expr(expected, None);
+                                this.same(actual, expected);
+                            } else {
+                                this.require(actual, &Type::Bool);
+                            }
+                        }
                         ScopeStatement::Expression(expr) => {
                             this.expr(expr, None);
                         }

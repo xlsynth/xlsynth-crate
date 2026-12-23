@@ -199,6 +199,7 @@ impl Dependencies {
                 } => {
                     pending.extend([value.as_ref(), index.as_ref()]);
                 }
+                K::TestAssert(check) => pending.extend(check.inputs()),
                 K::TupleIndex { value, .. }
                 | K::Unary { value, .. }
                 | K::Cast { value }

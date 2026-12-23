@@ -631,6 +631,14 @@ impl BodyChecker<'_, '_> {
                 ScopeStatement::ConstAssert(assertion) => {
                     return self.check_const_assert(assertion);
                 }
+                ScopeStatement::TestAssert {
+                    position,
+                    actual,
+                    expected,
+                    label,
+                } => {
+                    return self.check_test_assertion(*position, actual, expected.as_ref(), label);
+                }
                 ScopeStatement::Expression(expr) => {
                     let init = self.binding_initializer(expr, None, |checker, expr| {
                         checker.elaborate_result(expr, None, false)
@@ -1046,6 +1054,18 @@ impl BodyChecker<'_, '_> {
         mode: PrepareOperands,
         before_scope: &mut dyn FnMut(&mut Self) -> Result<(), String>,
     ) -> Result<Cow<'e, Expr>, String> {
+        // Resolve match binders to lexical aliases first. On re-entry, leave
+        // the arm scopes intact until the selector can guard their checks.
+        if self.unit_test
+            && matches!(expr, Expr::If { .. } | Expr::Match { .. })
+            && !expr.needs_scope_preparation()
+            && (super::test_assertions::is_unit_conditional(expr)
+                || super::test_assertions::assertion_sites(expr)
+                    .next()
+                    .is_some())
+        {
+            return Ok(Cow::Borrowed(expr));
+        }
         if let Expr::ConstIf {
             condition,
             then_value,
@@ -2336,6 +2356,14 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
                     }
                     ScopeStatement::ConstAssert(assertion) => {
                         capture_names(&mut assertion.predicate, aliases)
+                    }
+                    ScopeStatement::TestAssert {
+                        actual, expected, ..
+                    } => {
+                        capture_names(actual, aliases);
+                        if let Some(expected) = expected {
+                            capture_names(expected, aliases);
+                        }
                     }
                     ScopeStatement::Expression(expr) => capture_names(expr, aliases),
                 }

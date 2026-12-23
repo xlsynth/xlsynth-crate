@@ -426,6 +426,7 @@ pub(super) fn outline_from_tokens<'s>(source: &'s str, tokens: Vec<Token<'s>>) -
         forward_callables: false,
         instance_names: None,
         in_function_body: false,
+        in_unit_test: false,
         expression_grammar: ExpressionGrammar::Block,
         type_params: BTreeSet::new(),
         forward_function_types: BTreeSet::new(),

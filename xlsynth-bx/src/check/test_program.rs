@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Check test expressions in their declaring module and compile the circuit
-//! once. The runner drives typed inputs for stimulus, loop rows and snapshots.
+//! Compile each unit test function as a single expression graph. Clocked tests
+//! and QuickChecks instead expose ports for stimulus, loop rows and snapshots.
 
 use std::collections::BTreeMap;
 
@@ -13,7 +13,9 @@ use super::{
 use crate::ast::{
     BindingPattern, Param, QuickCheckSignature, TestDecl, TestKind, TestStmt, TestStmtKind, Type,
 };
-use crate::test_runner::{TestAction, TestIterable, TestProgram, TestStep, TestSuite, input_name};
+use crate::test_runner::{
+    TestAction, TestBody, TestIterable, TestProgram, TestStep, TestSuite, input_name,
+};
 use crate::typed::is_constexpr_only_name;
 
 /// The synthetic harness interface and the source registers that can be driven.
@@ -106,7 +108,7 @@ impl TestPorts {
 
 impl<'m> BodyChecker<'_, 'm> {
     /// Use normal BX type inference, specialization and block call elaboration
-    /// for test code. Only the sequence of actions is interpreted separately.
+    /// for test code. Only clocked tests and properties need a step schedule.
     pub(super) fn check_test(
         &mut self,
         test: &'m TestDecl,
@@ -115,6 +117,36 @@ impl<'m> BodyChecker<'_, 'm> {
         functions: &mut Vec<CheckedFunction>,
         blocks: &mut Vec<CheckedBlock>,
     ) -> Result<(), String> {
+        if let Some(function) = &test.function {
+            // The parser already checked the fixed () -> () signature.
+            // Tests need no entry in the design's callable interface table.
+            self.unit_test = true;
+            let mut checked = self
+                .check_function_body(function, &function.params, &function.result)
+                .map_err(|error| {
+                    let message = format!("test '{}': {error}", test.name);
+                    match (&function.source, self.origin) {
+                        (Some((source, _)), Some(span)) => {
+                            crate::parser::diagnostic(&source.text, span.start, &message)
+                        }
+                        _ => format!("{}: {message}", test.position.location(None)),
+                    }
+                })?;
+            checked.name.clone_from(&harness);
+            let sites =
+                super::test_assertions::order_assertions(&function.body, &mut checked.bindings);
+            functions.push(checked);
+            suite.programs.push(TestProgram {
+                name: test.name.clone(),
+                position: test.position,
+                kind: test.kind,
+                quickcheck: None,
+                stimulus_names: BTreeMap::new(),
+                harness,
+                body: TestBody::UnitFunction(sites),
+            });
+            return Ok(());
+        }
         let mut ports = TestPorts {
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -131,7 +163,8 @@ impl<'m> BodyChecker<'_, 'm> {
                     test.position.line, test.position.column, test.name
                 )
             })?;
-        let steps = self.test_steps(test, &test.statements, &mut ports, true)?;
+        let body =
+            TestBody::Procedure(self.test_steps(test, &test.statements, &mut ports, true)?);
         let result = Type::Tuple(
             ports
                 .outputs
@@ -199,7 +232,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 .map(|(name, port)| (port, name))
                 .collect(),
             harness,
-            steps,
+            body,
         });
         Ok(())
     }

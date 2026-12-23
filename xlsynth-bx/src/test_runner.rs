@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Execute test control flow over typed BX expressions and clocked hardware.
+//! Evaluate whole unit-test functions and run clocked tests and properties.
 
 mod backends;
 mod interpreted;
@@ -16,6 +16,7 @@ mod prove;
 mod quickcheck;
 mod simulation;
 mod trial_hierarchy;
+mod unit_function;
 
 pub use prove::{BxProofCase, BxProofSuite, BxQuickCheckProof, prepare_quickcheck_proofs};
 
@@ -243,13 +244,34 @@ impl TestSuite {
     }
 }
 
-/// Expressions are output positions on the compiled function or block.
+/// Boolean checks use the same diagnostic in a unit function or a procedure.
+pub(crate) fn assertion_message(label: Option<&str>) -> String {
+    match label {
+        Some(label) => format!("assertion failed: {label}"),
+        None => "assertion failed".into(),
+    }
+}
+
+/// A retained check has either a static diagnostic or an equality trace.
+pub(crate) struct AssertionSite {
+    pub(crate) position: SourcePosition,
+    pub(crate) message: Option<String>,
+}
+
+/// Unit functions have no runtime steps: just source sites for decoding
+/// failures. Clocked tests and QuickChecks retain their stimulus schedule.
+pub(crate) enum TestBody {
+    UnitFunction(BTreeMap<String, AssertionSite>),
+    Procedure(Vec<TestStep>),
+}
+
+/// The private test harness and the information needed to run it.
 pub(crate) struct TestProgram {
     pub(crate) name: String,
     pub(crate) position: SourcePosition,
     pub(crate) kind: TestKind,
     pub(crate) harness: String,
-    pub(crate) steps: Vec<TestStep>,
+    pub(crate) body: TestBody,
     pub(crate) quickcheck: Option<QuickCheckSignature>,
     pub(crate) stimulus_names: BTreeMap<usize, String>,
 }
@@ -395,11 +417,7 @@ pub fn run_tests_with_options(
                 );
             }
             let result = match program.kind {
-                TestKind::Function => program
-                    .function(package)
-                    .and_then(|f| Execution::for_function(package, f))
-                    .map_err(|e| program.at_declaration(e))
-                    .and_then(|mut execution| execution.execute(&program.steps)),
+                TestKind::Function => unit_function::run(&program, package),
                 TestKind::Block => {
                     backends::run_unit(&program, package, reset.active_low, test_options)
                 }
@@ -739,6 +757,13 @@ impl From<String> for ExecutionError {
 }
 
 impl TestProgram {
+    fn steps(&self) -> &[TestStep] {
+        let TestBody::Procedure(steps) = &self.body else {
+            unreachable!("only blocks and QuickChecks have test steps")
+        };
+        steps
+    }
+
     fn function<'a>(&self, package: &'a Package) -> Result<&'a Fn, String> {
         package
             .get_fn(&self.harness)
@@ -785,8 +810,8 @@ struct Execution<'a> {
 }
 
 impl<'a> Execution<'a> {
-    /// Prepare a pure test once, reusing extracted expression cones across
-    /// trials.
+    /// Prepare a pure QuickCheck once, reusing extracted expression cones
+    /// across trials.
     fn for_function(package: &'a Package, function: &'a Fn) -> Result<Self, String> {
         let result = function.ret_node_ref.expect("test harness return value");
         let NodePayload::Tuple(outputs) = &function.get_node(result).payload else {
@@ -821,7 +846,7 @@ impl<'a> Execution<'a> {
                 .drive(i, value.clone())
                 .map_err(|e| program.at_declaration(e))?;
         }
-        self.execute(&program.steps)
+        self.execute(program.steps())
     }
 
     /// Evaluate only the selected test statements, keeping input drives across
@@ -886,10 +911,7 @@ impl<'a> Execution<'a> {
                 }
                 TestAction::Assert { predicate, label } => {
                     if !output(*predicate)?.bits_equals_u64_value(1) {
-                        let message = label.as_ref().map_or_else(
-                            || "assertion failed".to_owned(),
-                            |label| format!("assertion failed: {label}"),
-                        );
+                        let message = assertion_message(label.as_deref());
                         return Err(at_step(ExecutionError::Assertion(message)));
                     }
                 }

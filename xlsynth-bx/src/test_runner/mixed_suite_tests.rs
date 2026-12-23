@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Exercise shared lowering and execution across pure and clocked BX tests.
+
 use std::num::NonZeroUsize;
 use std::path::Path;
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
@@ -144,10 +146,21 @@ fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
 }
 
 #[test]
-fn concrete_tests_check_intermediates_only_in_executed_callees() -> Result<(), String> {
+fn concrete_tests_check_intermediates_in_lowered_callees() -> Result<(), String> {
     let source = r#"
 extern fn select_first(x: u8) -> u8;
-#[test] fn skipped() { if false { assert_eq(select_first(u8:3), u8:3); } }
+#[test] fn skipped() {
+    if false {
+        let _ = select_first(u8:3);
+        assert_eq(select_first(u8:3), u8:3);
+        for x in [u8:4] { assert_eq(select_first(x), x); }
+    }
+}
+#[test] fn dynamic() {
+    for i in u8:0..2 {
+        if i > 1 { assert_eq(select_first(i), i); }
+    }
+}
 #[test] fn sampled() { assert_eq(select_first(u8:3), u8:3); }
 #[quickcheck] block clocked(x: u8) -> bool { select_first(x) == x }
 "#;
@@ -173,12 +186,15 @@ fn select_first(x: bits[8] id=1) -> bits[8] {
             ..Default::default()
         },
     )?;
-    let [skipped, sampled, clocked] = report.tests.as_slice() else {
-        panic!("expected three tests");
+    let [skipped, dynamic, sampled, clocked] = report.tests.as_slice() else {
+        panic!("expected four tests");
     };
     assert_eq!(skipped.failure, None);
+    // A runtime select predicates the assertion, not its data operands.
+    // The safety check must reject the oversized intermediate before the
+    // ordinary interpreter or JIT tries to construct it.
     let expected = "value of type bits[8][1048576] exceeds the materialization limit of 1048576";
-    for test in [sampled, clocked] {
+    for test in [dynamic, sampled, clocked] {
         assert!(
             test.failure.as_deref().unwrap().contains(expected),
             "{test:?}"

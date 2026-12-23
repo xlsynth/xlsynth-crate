@@ -369,6 +369,12 @@ impl<'a> SourceNode<'a> {
                             ScopeStatement::ConstAssert(assertion) => {
                                 pending.push(Expression(&assertion.predicate));
                             }
+                            ScopeStatement::TestAssert {
+                                actual, expected, ..
+                            } => {
+                                pending.extend(expected.iter().map(Expression));
+                                pending.push(Expression(actual));
+                            }
                             ScopeStatement::Expression(expr) => pending.push(Expression(expr)),
                         }
                     }

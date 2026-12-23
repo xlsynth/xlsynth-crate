@@ -161,8 +161,20 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         });
     }
     for def in &module.functions {
-        let at = position(&def.name);
-        let mut scope = Scope::new(names, at, &def.name);
+        let mut scope = Scope::new(names, position(&def.name), &def.name);
+        out.functions.push(scope.function(def)?);
+    }
+    let hardware_callees = hardware_callees(module);
+    for def in &module.blocks {
+        out.blocks
+            .push(qualify_block(def, names, &hardware_callees)?);
+    }
+    Ok(out)
+}
+
+impl<'a> Scope<'a> {
+    /// Resolve ordinary and test functions with the same lexical scope rules.
+    fn function(&mut self, def: &'a Function) -> Result<Function, String> {
         // Value and callback annotations see every function type parameter.
         // A type default sees only the prefix at its own declaration.
         let type_parametric_declarations = if def
@@ -170,7 +182,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             .iter()
             .any(|d| d.default.is_some())
         {
-            let mut prefix = Scope::new(names, at, &def.name);
+            let mut prefix = Scope::new(self.names, self.at, &def.name);
             let mut declarations = Vec::with_capacity(def.type_params.len());
             for formal in def.all_parametric_bindings() {
                 match formal {
@@ -194,29 +206,29 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             def.type_parametric_declarations.clone()
         };
         for name in &def.type_params {
-            scope.bind_as(name, Local::TypeFormal);
+            self.bind_as(name, Local::TypeFormal);
         }
         let mut callback_params = Vec::with_capacity(def.callback_params.len());
         let mut value_parametrics = Vec::with_capacity(def.value_parametrics.len());
         for formal in def.parametric_bindings() {
             match formal {
                 FunctionParametricRef::Value(value) => {
-                    value_parametrics.push(scope.value_parametric(value)?);
+                    value_parametrics.push(self.value_parametric(value)?);
                 }
                 FunctionParametricRef::Callback(callback) => {
-                    callback_params.push(scope.callback(callback)?);
+                    callback_params.push(self.callback(callback)?);
                 }
             }
         }
         if let Some(target) = def.receiver_type() {
-            scope.bind_record("Self", Local::TypeAlias, names.receivers.get(target));
+            self.bind_record("Self", Local::TypeAlias, self.names.receivers.get(target));
         }
-        let params = scope.params(&def.params, Local::Lexical)?;
-        let result = scope.ty(&def.result)?;
-        out.functions.push(Function {
+        let params = self.params(&def.params, Local::Lexical)?;
+        let result = self.ty(&def.result)?;
+        Ok(Function {
             location: def.location.clone(),
             source: def.source.clone(),
-            name: names.declared(&def.name),
+            name: self.names.declared(&def.name),
             public: def.public,
             type_params: def.type_params.clone(),
             type_parametric_declarations,
@@ -224,15 +236,9 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             value_parametrics,
             params,
             result,
-            body: scope.expr(&def.body)?,
-        });
+            body: self.expr(&def.body)?,
+        })
     }
-    let hardware_callees = hardware_callees(module);
-    for def in &module.blocks {
-        out.blocks
-            .push(qualify_block(def, names, &hardware_callees)?);
-    }
-    Ok(out)
 }
 
 fn hardware_callees(module: &Module) -> BTreeSet<&str> {
@@ -281,6 +287,11 @@ pub(super) fn qualify_tests(module: &Module, names: &Names) -> Result<Vec<TestDe
                 name: test.name.clone(),
                 position: test.position,
                 quickcheck,
+                function: test
+                    .function
+                    .as_deref()
+                    .map(|f| scope.function(f).map(Box::new))
+                    .transpose()?,
                 statements: scope.test_body(&test.statements, 0)?,
                 overwritten_literal_types: test.overwritten_literal_types.clone(),
             })
@@ -1257,6 +1268,17 @@ impl<'a> Scope<'a> {
                             ScopeStatement::ConstAssert(assertion) => scope
                                 .const_assert(assertion)
                                 .map(ScopeStatement::ConstAssert),
+                            ScopeStatement::TestAssert {
+                                position,
+                                actual,
+                                expected,
+                                label,
+                            } => Ok(ScopeStatement::TestAssert {
+                                position: *position,
+                                actual: scope.expr(actual)?,
+                                expected: expected.as_ref().map(|e| scope.expr(e)).transpose()?,
+                                label: label.clone(),
+                            }),
                             ScopeStatement::Expression(expr) => {
                                 scope.expr(expr).map(ScopeStatement::Expression)
                             }
