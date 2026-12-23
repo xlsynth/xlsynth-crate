@@ -5,8 +5,8 @@
 //! slots.
 
 use super::{
-    append_operation, bit_scan_conversion, bitvector_wiring, bitwise_simplification, cse, dce,
-    rebuild_graph_with_insertions,
+    append_operation, bit_scan_conversion, bit_slice_update_coalescing, bitvector_wiring,
+    bitwise_simplification, cse, dce, rebuild_graph_with_insertions,
 };
 use smallvec::SmallVec;
 use xlsynth_pir::ir::{
@@ -940,6 +940,7 @@ pub fn optimize_graph_with_pure_callees(
         changed |= apply_expansions(g, params, roots, last_id, &mut expansions);
         changed |= cse::eliminate(g, roots, &is_pure);
         changed |= bit_scan_conversion::recognize_bit_scans(g);
+        changed |= bit_slice_update_coalescing::simplify(g, params, roots, last_id, max_nodes);
         changed |= bitvector_wiring::simplify(g, params, roots, last_id, &mut slice_edges);
         changed |= bitwise_simplification::simplify(g, params, roots, last_id, max_nodes);
         changed |= dce::remove_dead_graph_nodes(g, params, roots, &is_pure);

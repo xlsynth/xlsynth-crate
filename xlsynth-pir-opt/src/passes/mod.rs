@@ -8,6 +8,7 @@ use xlsynth_pir::ir_utils::remap_payload_with;
 pub mod arithmetic_narrowing;
 pub mod array_alias_rewrite;
 pub mod bit_scan_conversion;
+mod bit_slice_update_coalescing;
 mod bitvector_wiring;
 mod bitwise_simplification;
 pub mod constant_shift_choices;
