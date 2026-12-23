@@ -164,25 +164,9 @@ pub fn deep_or_ir_values_for_type(ty: &ir::Type, lhs: &IrValue, rhs: &IrValue) -
     }
 }
 
-/// Converts an `IrBits` value to `usize` when all set bits are representable on
-/// the current host width, and returns `None` when any set bit lies above the
-/// host `usize` width.
+/// Converts the unsigned value to `usize` if it fits, regardless of bit width.
 pub fn ir_bits_to_usize(bits: &IrBits) -> Option<usize> {
-    let usize_width = usize::BITS as usize;
-    for i in usize_width..bits.get_bit_count() {
-        if bits.get_bit(i).expect("bit index is in bounds") {
-            return None;
-        }
-    }
-
-    let mut value = 0usize;
-    let low_width = std::cmp::min(bits.get_bit_count(), usize_width);
-    for i in 0..low_width {
-        if bits.get_bit(i).expect("bit index is in bounds") {
-            value |= 1usize << i;
-        }
-    }
-    Some(value)
+    usize::try_from(bits.to_u64().ok()?).ok()
 }
 
 /// Converts an `IrBits` value to `usize` when it is strictly less than the
@@ -384,6 +368,18 @@ mod tests {
     use crate::IrBits;
     use bitvec::vec::BitVec;
     use rand::SeedableRng;
+
+    #[test]
+    fn ir_bits_to_usize_accepts_zero_padding_and_rejects_overflow() {
+        assert_eq!(ir_bits_to_usize(&IrBits::zero(0)), Some(0));
+        let padded = IrBits::make_ubits(129, usize::MAX as u64).unwrap();
+        assert_eq!(ir_bits_to_usize(&padded), Some(usize::MAX));
+
+        for high_bit in [usize::BITS as usize, 128] {
+            let overflow = IrBits::from_lsb_fn(129, |i| i == high_bit);
+            assert_eq!(ir_bits_to_usize(&overflow), None);
+        }
+    }
 
     #[test]
     fn zero_sized_aggregate_helpers_preserve_types() {
