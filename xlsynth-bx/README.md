@@ -1888,6 +1888,22 @@ searches the input file's directory. Use `--dslx-path` to add a library
 directory. Library API callers supply directories in
 `ImportOptions::additional_search_paths`.
 
+Use `as` to give a BX or DSLX module a local name. For example, these imports
+bind two modules whose paths both end in `register_scoreboard`:
+
+```text
+use vector_backend::register_scoreboard as scoreboard;
+use scalar_backend::register_scoreboard as scalar;
+
+type Port = scoreboard::Release;
+type ScalarPort = scalar::Release;
+```
+
+Only the alias is bound in the importing file. Use it to qualify any public
+member, including constants, enum variants and parametric functions. Lookup,
+type identity, specialization and IR linkage still use the original module
+path. The `as` syntax applies to modules, not individual members.
+
 To use the [BX standard library](../xlsynth-bx-stdlib/README.md#using-the-bx-routines)
 without a repository checkout, export it once and add the directory to the
 search path. For example, a design can import the Bedrock round-robin arbiter
@@ -1900,7 +1916,16 @@ xlsynth-driver bx2ir design.bx --dslx-path third_party/bx-stdlib
 
 ### Using DSLX modules and members
 
-`use arithmetic;` resolves `arithmetic.x` on DSLX's module search path. For a nested module, `use ip::arithmetic;` makes its public functions, constants, structs, and numeric enums available as `arithmetic::name`. To bind individual members, write `use ip::arithmetic::clamp;` or group several under the same path, as in `use ip::arithmetic::{clamp, Limits};`. Each leaf binds its final name in the BX module. To migrate an aliased import, use the module’s final name or select the member directly. If two modules export the same member name, qualify it with distinct module bindings. If the module names also collide, bind one module and the other member directly. For example, `use a::math; use b::math::clamp;` gives you `math::clamp(...)` and `clamp(...)`. BX checks every `use` declaration, including unused ones. A direct DSLX member import requires a public declaration in the selected module.
+`use arithmetic;` resolves `arithmetic.x` on DSLX's module search path. For a
+nested module, `use ip::arithmetic;` makes its public members available as
+`arithmetic::name`. To translate DSLX's `import ip.arithmetic as math;`, write
+`use ip::arithmetic as math;` and keep references such as `math::clamp(x)`.
+
+To bind individual members, write `use ip::arithmetic::clamp;` or group several
+under the same path, as in `use ip::arithmetic::{clamp, Limits};`. Each member
+binds its final name in the BX module. BX checks every `use` declaration,
+including unused ones. A direct DSLX member import requires a public
+declaration in the selected module.
 
 DSLX evaluates each imported `pub const` in its declaring module. BX reads its
 typed value, including signedness and the identity of any structs or numeric

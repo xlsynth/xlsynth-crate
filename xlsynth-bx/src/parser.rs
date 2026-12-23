@@ -1679,8 +1679,8 @@ impl<'s> Parser<'s> {
             // Only the actual parse produces source annotations. The pre-scan
             // may see later uses even when an earlier declaration is invalid.
             let locations = self.locations.take();
-            let scan = self.scan_module_bindings(|mut path, start| {
-                let name = path.components.pop().expect("parsed use leaf");
+            let scan = self.scan_module_bindings(|path, start| {
+                let name = path.binding().expect("parsed use leaf").to_owned();
                 let binding = TemplateBinding {
                     direct: templates
                         .map_or(Some(CallArgumentGrammar::Mixed), |known| {
@@ -2179,14 +2179,15 @@ impl<'s> Parser<'s> {
         })
     }
 
-    /// Flatten one DSLX use tree in source order. BX additionally bounds the
-    /// path depth and rejects duplicate leaf bindings in its own namespace.
+    /// Flatten a use tree in source order. BX also permits module aliases,
+    /// bounds path depth and rejects duplicate local bindings.
     fn use_tree(
         &mut self,
         paths: &mut Vec<UsePath>,
         mut bx_bindings: Option<&mut BTreeSet<String>>,
     ) -> Result<(), String> {
         let use_keyword = self.pos - 1;
+        let mut path_start = self.pos;
         let mut prefix = Vec::new();
         let mut groups = Vec::new();
         loop {
@@ -2195,30 +2196,45 @@ impl<'s> Parser<'s> {
                     self.error(&format!("syntax nesting exceeds {MAX_SYNTAX_DEPTH} levels"))
                 );
             }
-            let offset = self.tokens[self.pos].start;
-            let name = self.take_identifier(is_use_identifier)?;
-            let id = self.pos - 1;
-            let has_children = self.eat("::");
-            if !has_children
-                && let Some(bindings) = &mut bx_bindings
-                && !bindings.insert(name.clone())
-            {
-                return Err(self.error_at(offset, &format!("duplicate use binding '{name}'")));
-            }
+            let id = self.pos;
+            // During editor recovery an unfinished path or alias must not
+            // resolve through an earlier import with the same name.
+            self.take_identifier(is_use_identifier)
+                .inspect_err(|_| self.record_unparsed_since(path_start))?;
             prefix.push(id);
-            if has_children {
+            if self.eat("::") {
                 if self.eat("{") {
                     groups.push(prefix.len());
                 }
                 continue;
             }
-            self.record_use_path(use_keyword, id, &prefix);
+            let alias = if bx_bindings.is_some() && self.eat("as") {
+                Some(
+                    self.take_identifier(is_use_identifier)
+                        .inspect_err(|_| self.record_unparsed_since(path_start))?,
+                )
+            } else {
+                None
+            };
+            let binding = self.pos - 1;
+            let name = self.tokens[binding].text;
+            if let Some(bindings) = &mut bx_bindings
+                && !bindings.insert(name.to_owned())
+            {
+                self.record_unparsed_since(path_start);
+                return Err(self.error_at(
+                    self.tokens[binding].start,
+                    &format!("duplicate use binding '{name}'"),
+                ));
+            }
+            self.record_use_path(use_keyword, binding, &prefix);
             paths.push(UsePath {
-                location: self.node_location(id, id),
+                location: self.node_location(id, binding),
                 components: prefix
                     .iter()
                     .map(|&i| self.tokens[i].text.to_owned())
                     .collect(),
+                alias,
             });
             loop {
                 let Some(&parent) = groups.last() else {
@@ -2229,6 +2245,7 @@ impl<'s> Parser<'s> {
                 } else {
                     self.expect(",")?;
                     prefix.truncate(parent);
+                    path_start = self.pos;
                     break;
                 }
             }
@@ -8630,7 +8647,7 @@ block wrapped(clk, xs:u8[2])->u8[2] {
     -> Result<(), String> {
         let source = r#"
 extern fn hardware::use(x:u8) -> u8;
-use lib;
+use ip::helpers as lib;
 use other::{apply, K};
 fn invoke(x: u8) -> u8 { lib::compose<left,right>(apply<left,right>(x)) }
 fn compare(a:u8, b:u8, x:u8) -> (bool,bool) { (lib::K<a,b>(x)) }
@@ -9134,10 +9151,15 @@ fn f(x: ((bool,), (), u8)) -> bool {
     }
 
     #[test]
-    fn use_trees_bind_each_leaf_and_preserve_its_full_path() {
-        let module =
-            parse_module("use std; use device::{math::{mac, Header'}, constants::BIAS, timing};")
-                .unwrap();
+    fn use_trees_bind_each_leaf_and_preserve_its_full_path() -> Result<(), String> {
+        let source = r#"use std as bits_lib;
+use device::{math::{mac, Header'}, constants::BIAS, timing as clock};"#;
+        let module = parse_module(source)?;
+        assert_eq!(module_uses(source)?, module.uses);
+        assert_eq!(
+            module.declaration_order,
+            ["bits_lib", "mac", "Header'", "BIAS", "clock"]
+        );
         let paths: Vec<_> = module
             .uses
             .iter()
@@ -9146,13 +9168,14 @@ fn f(x: ((bool,), (), u8)) -> bool {
         assert_eq!(
             paths,
             [
-                ("std".into(), "std"),
+                ("std".into(), "bits_lib"),
                 ("device::math::mac".into(), "mac"),
                 ("device::math::Header'".into(), "Header'"),
                 ("device::constants::BIAS".into(), "BIAS"),
-                ("device::timing".into(), "timing"),
+                ("device::timing".into(), "clock"),
             ]
         );
+        Ok(())
     }
 
     #[test]
@@ -9170,7 +9193,11 @@ fn f(x: ((bool,), (), u8)) -> bool {
             ("use ::a;", "expected identifier"),
             ("use a::*;", "expected identifier"),
             ("use foo.bar;", "expected ';'"),
-            ("use foo as f;", "expected ';'"),
+            ("use foo as ;", "expected identifier"),
+            ("use foo as fn;", "expected identifier"),
+            ("use foo as a::b;", "expected ';'"),
+            ("use foo as f; use bar as f;", "duplicate use binding 'f'"),
+            ("use foo as f; use pkg::f;", "duplicate use binding 'f'"),
             ("use lib::fn;", "expected identifier"),
             ("use lib::u64;", "expected identifier"),
             ("use std", "expected ';'"),

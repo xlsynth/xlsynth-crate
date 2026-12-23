@@ -152,6 +152,7 @@ pub enum NameSpans {
         constructor: usize,
     },
     Use {
+        /// The final path component or its alias, not a shared prefix.
         leaf: bool,
     },
 }
@@ -178,7 +179,8 @@ pub struct SourceMap {
     pub declarations: BTreeMap<usize, DeclarationSpans>,
     pub scopes: Vec<BindingScope>,
     pub names: BTreeMap<usize, NameSpans>,
-    /// Each use leaf and its path components, including shared group prefixes.
+    /// Local use binding token to path components, including shared group
+    /// prefixes but excluding any `as` alias.
     pub uses: BTreeMap<usize, Vec<usize>>,
     /// Local DSLX import name to the written module path (before any alias).
     pub imports: BTreeMap<usize, Range<usize>>,

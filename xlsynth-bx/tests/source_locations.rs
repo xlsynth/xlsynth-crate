@@ -84,7 +84,7 @@ fn grouped_use_leaves_retain_their_own_name_and_shared_prefix() -> Result<(), St
     let source = r#"/// Shared helpers.
 use device::{math::{mac, Header},
     /// Clock configuration.
-    timing};"#;
+    timing as clock};"#;
     let parsed = parse_module_with_locations(source)?;
     let map = &parsed.locations;
     for path in &parsed.value.uses {
@@ -94,7 +94,7 @@ use device::{math::{mac, Header},
         let comment = path.location.doc_comment().expect("use docs");
         assert_eq!(
             comment.text,
-            if name == "timing" {
+            if name == "clock" {
                 "Clock configuration."
             } else {
                 "Shared helpers."

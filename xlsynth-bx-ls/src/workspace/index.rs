@@ -34,8 +34,14 @@ pub(super) enum DeclarationKind {
 /// A local definition or a link for the caller to follow across modules.
 pub(super) enum EditorBinding<'a> {
     DefinedHere(usize),
-    Imported(&'a EditorUse),
-    MemberOf { receiver: usize, method: bool },
+    Imported {
+        name: &'a str,
+        import: &'a EditorUse,
+    },
+    MemberOf {
+        receiver: usize,
+        method: bool,
+    },
 }
 
 /// A lexical definition with one contiguous region of visibility.
@@ -192,6 +198,7 @@ impl EditorIndex {
                 EditorUse::Bx {
                     path: UsePath {
                         components,
+                        alias: (path.last() != Some(&id)).then(|| self.word(source, id).to_owned()),
                         location: Default::default(),
                     },
                     offset: self.locations.tokens[id].start,
@@ -372,11 +379,17 @@ impl EditorIndex {
         }
         if let Some(reference) = self.locations.names.get(&i) {
             return match reference {
-                NameSpans::Use { leaf } => self
-                    .imports
-                    .get(name)
-                    .filter(|_| *leaf)
-                    .map(EditorBinding::Imported),
+                NameSpans::Use { leaf } => {
+                    if !leaf {
+                        return None;
+                    }
+                    // The binding key is this token or the alias immediately
+                    // following it. No other use can occur between them.
+                    let (&binding, _) = self.locations.uses.range(i..).next()?;
+                    self.imports
+                        .get_key_value(self.word(source, binding))
+                        .map(|(name, import)| EditorBinding::Imported { name, import })
+                }
                 NameSpans::Selector { receiver, call } => Some(EditorBinding::MemberOf {
                     receiver: receiver.name?,
                     method: *call,
@@ -416,9 +429,15 @@ impl EditorIndex {
             return Some(EditorBinding::DefinedHere(id));
         }
         self.imports
-            .get(name)
-            .filter(|import| import.visible_at(token.start))
-            .map(EditorBinding::Imported)
+            .get_key_value(name)
+            .filter(|(_, import)| {
+                // A later import can qualify a block call even when a bare
+                // call at the same position still refers to a builtin.
+                import.visible_at(token.start)
+                    || matches!(self.locations.names.get(&(i + 2)),
+                        Some(NameSpans::Qualified { head }) if *head == i)
+            })
+            .map(|(name, import)| EditorBinding::Imported { name, import })
     }
 }
 

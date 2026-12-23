@@ -1184,6 +1184,21 @@ fn builtins_ignore_test_names_and_later_imports() -> TestResult {
             .query("definition", cursor(&uri, source, "map(xs"))?
             .is_null()
     );
+    let source = r#"fn reverse(x: u8) -> u8 { rev(x) }
+#[allow(combinational_block)]
+block demo(x: u8) -> u8 { reverse(x) + rev::map() }
+use ops as rev;"#;
+    editor.change(&uri, 3, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    assert!(
+        editor
+            .query("definition", cursor(&uri, source, "rev("))?
+            .is_null()
+    );
+    assert_eq!(
+        editor.query("definition", cursor(&uri, source, "map()"))?["uri"],
+        json!(folder.join("ops.bx")?)
+    );
     editor.shutdown()
 }
 
@@ -1221,6 +1236,53 @@ fn transitive_imports_keep_the_callers_root_and_follow_dslx_aliases() -> TestRes
     editor.change(&uri, 2, source)?;
     let def = editor.query("definition", cursor(&uri, source, "valid"))?;
     assert_eq!(def["uri"], json!(folder.join("src/leaf.x")?));
+    editor.shutdown()
+}
+
+#[test]
+fn aliased_modules_navigate_by_binding_even_in_an_unfinished_file() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let caller = folder.join("reader.bx")?;
+    for path in ["a/bus.bx", "b/bus.x"] {
+        let file = dir.path().join(path);
+        fs::create_dir(file.parent().unwrap())?;
+        fs::write(file, "pub struct Packet { valid: bool }")?;
+    }
+    let source = r#"use a::bus as left;
+use b::bus as right;
+fn read(p: left::Packet, q: right::Packet) -> bool { p.valid && q.valid }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&caller, 1, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    for incomplete in [false, true] {
+        if incomplete {
+            editor.change(&caller, 2, &format!("{source}\nfn"))?;
+        }
+        for (path, occurrences) in [
+            ("a/bus.bx", ["bus as left", "left;", "left::", "valid &&"]),
+            ("b/bus.x", ["bus as right", "right;", "right::", "valid }"]),
+        ] {
+            for needle in occurrences {
+                let def = editor.query("definition", cursor(&caller, source, needle))?;
+                assert_eq!(def["uri"], json!(folder.join(path)?), "{needle}");
+            }
+        }
+    }
+    // An unfinished or conflicting import must not resolve through the
+    // first import just because it has a matching name.
+    for (version, source, needle) in [
+        (3, "use a::bus;\nuse b::bus as ", "bus as"),
+        (4, "use a::bus;\nuse b::bus as bus;", "bus as"),
+        (5, "use a::bus as left;\nuse b::left::", "left::"),
+    ] {
+        editor.change(&caller, version, source)?;
+        assert!(
+            editor
+                .query("definition", cursor(&caller, source, needle))?
+                .is_null()
+        );
+    }
     editor.shutdown()
 }
 
