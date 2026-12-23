@@ -22,7 +22,6 @@ xlsynth-g8r = { path = "../xlsynth-g8r", version = "0.97.0" }
 xlsynth-lean = { path = "../xlsynth-lean", version = "0.97.0" }
 xlsynth-pir = { path = "../xlsynth-pir", version = "0.97.0" }
 xlsynth-pir-opt = { path = "../xlsynth-pir-opt", version = "0.97.0" }
-xlsynth-mcmc-pir = { path = "../xlsynth-mcmc-pir", version = "0.97.0" }
 xlsynth-autocov = { path = "../xlsynth-autocov", version = "0.97.0" }
 xlsynth-prover = { path = "../xlsynth-prover", version = "0.97.0" }
 clap = { version = "4.5.21", features = ["derive"] }

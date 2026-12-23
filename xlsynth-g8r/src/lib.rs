@@ -44,7 +44,6 @@ pub mod liberty_model {
 pub mod result_proto {
     include!(concat!(env!("OUT_DIR"), "/g8r_results.rs"));
 }
-pub mod mcmc_logic;
 pub mod netlist;
 pub mod process_ir_path;
 pub mod propose_equiv;

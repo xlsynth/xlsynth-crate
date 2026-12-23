@@ -121,8 +121,6 @@ mod ir_ged;
 mod ir_hoist;
 mod ir_inline;
 mod ir_localized_eco;
-mod ir_mcmc_minimize;
-mod ir_mcmc_opt;
 mod ir_op_histo;
 mod ir_prove_operand_gate;
 mod ir_query;
@@ -1150,26 +1148,6 @@ fn main() {
                         .num_args(1)
                         .help("Recover split additions within aug-opt (default: true)"),
                 ),
-        )
-        .subcommand(
-            xlsynth_mcmc_pir::driver_cli::add_pir_mcmc_args(
-                clap::Command::new("ir-mcmc-opt")
-                    .args(common::ir_output_args())
-                    .about("Optimizes PIR IR with MCMC and emits best artifacts"),
-            )
-            .arg(
-                clap::Arg::new("verify_origin_alignment")
-                    .long("verify-origin-alignment")
-                    .help("Verify origin g8r metrics against the external ir2g8r -> postprocess -> aig-stats flow")
-                    .action(clap::ArgAction::SetTrue),
-            ),
-        )
-        .subcommand(
-            xlsynth_mcmc_pir::driver_cli::add_pir_mcmc_minimize_args(
-                clap::Command::new("ir-mcmc-minimize")
-                    .args(common::ir_output_args())
-                    .about("Minimizes a stored PIR MCMC winning lineage to an earlier prefix"),
-            ),
         )
         // ir2pipeline subcommand
         // requires a delay model flag
@@ -4307,12 +4285,6 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         }
         Some(("ir-inline", subm)) => {
             ir_inline::handle_ir_inline(subm, &config);
-        }
-        Some(("ir-mcmc-opt", subm)) => {
-            ir_mcmc_opt::handle_ir_mcmc_opt(subm);
-        }
-        Some(("ir-mcmc-minimize", subm)) => {
-            ir_mcmc_minimize::handle_ir_mcmc_minimize(subm);
         }
         Some(("ir2pipeline", subm)) => {
             ir2pipeline::handle_ir2pipeline(subm, &config);

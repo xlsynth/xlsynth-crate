@@ -9,7 +9,6 @@ crates = [
     "xlsynth-pir-opt",
     "xlsynth-pir-compiler-runtime",
     "xlsynth-pir-compiler",
-    "xlsynth-mcmc",
     "xlsynth-prover",
     "xlsynth-test-helpers",
     "xlsynth-vastly",
@@ -20,7 +19,6 @@ crates = [
     "xlsynth-bx-stdlib",
     "xlsynth-lean",
     "xlsynth-estimator",
-    "xlsynth-mcmc-pir",
     "xlsynth-autocov",
     "xlsynth-driver",
 ]
