@@ -4,11 +4,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::block_cycles::verify_block_combinational_cycles;
-use crate::block_inline::{extract_modeled_block_hierarchy, uniquify_name};
+use crate::block_cycles::BlockHierarchy;
+use crate::block_inline::uniquify_name;
 use crate::instance_path::{ScopedInstancePath, Selection, resolve_targets};
 use crate::ir::{
-    Block, BlockPort, InstantiationKind, Package, PackageMember, ResetAttribute, Type,
+    Block, BlockPort, Instantiation, InstantiationKind, MemberType, Package, PackageMember,
+    ResetAttribute, Type,
 };
 use crate::ir_rebase_ids::{package_max_emitted_node_id, rebase_block_ids_in_place};
 use crate::ir_verify::verify_package;
@@ -30,7 +31,8 @@ pub enum Implementation {
 }
 
 /// Resolve all selections on the input hierarchy and return a verified package
-/// rooted at `top`. Matching interfaces do not guarantee matching behavior.
+/// rooted at `top`. Keep other definitions available for subsequent passes.
+/// Matching interfaces do not guarantee matching behavior.
 pub fn replace_instances(
     package: &Package,
     top: &str,
@@ -81,10 +83,8 @@ pub fn replace_instances(
     }
     let selection = resolve_targets(package, top, targets.iter().map(|t| t.0).enumerate())?;
     check_selection(&selection, &blocks, &targets, top)?;
-    let mut result = package.clone();
-    result
-        .members
-        .retain(|m| !matches!(m, PackageMember::Block(b) if b.name == top));
+
+    let mut rewritten = Vec::new();
     let mut last_id = package_max_emitted_node_id(package);
     let mut variants = Vec::<String>::new();
     let mut cache = HashMap::new();
@@ -135,14 +135,61 @@ pub fn replace_instances(
         }
         variants.push(block.name.clone());
         cache.insert(key, block.name.clone());
-        result.members.push(PackageMember::Block(block));
+        rewritten.push(PackageMember::Block(block));
     }
+    assemble_package(package, top, rewritten)
+}
 
-    // Keep prelinked implementations and their dependencies available until
-    // all references have been rewritten.
-    let result = extract_modeled_block_hierarchy(&result, top)?;
-    verify_block_combinational_cycles(result.get_block(top).unwrap(), &result)
-        .map_err(|e| e.to_string())?;
+fn assemble_package(
+    package: &Package,
+    top: &str,
+    rewritten: Vec<PackageMember>,
+) -> Result<Package, String> {
+    // A replacement can follow the selected top in the input. Emit the
+    // rewritten top after its new dependencies and before all its callers.
+    let mut result = Package {
+        name: package.name.clone(),
+        file_table: package.file_table.clone(),
+        members: Vec::with_capacity(package.members.len()),
+        top: Some((top.to_owned(), MemberType::Block)),
+    };
+    let mut affected = HashSet::from([top]);
+    let mut callers = Vec::new();
+    for member in &package.members {
+        if let PackageMember::Block(block) = member {
+            if block.name == top {
+                continue;
+            }
+            if block
+                .instantiations
+                .iter()
+                .filter_map(Instantiation::referenced_block)
+                .any(|name| affected.contains(name))
+            {
+                affected.insert(block.name.as_str());
+                callers.push(member.clone());
+                continue;
+            }
+        }
+        result.members.push(member.clone());
+    }
+    result.members.extend(rewritten);
+    result.members.extend(callers);
+    verify_package(&result).map_err(|e| e.to_string())?;
+
+    // Changing a child's combinational paths can create feedback in a caller.
+    let mut hierarchy = BlockHierarchy::default();
+    let get_block = |name: &str| result.get_block(name);
+    let get_fn = |name: &str| result.get_fn(name);
+    for member in &result.members {
+        if let PackageMember::Block(block) = member
+            && affected.contains(block.name.as_str())
+        {
+            hierarchy
+                .check(block, &get_block, &get_fn)
+                .map_err(|e| e.to_string())?;
+        }
+    }
     Ok(result)
 }
 
