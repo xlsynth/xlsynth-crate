@@ -3,6 +3,7 @@
 //! Resolve each occurrence to a declaration in the current editor snapshot.
 //! Disk sources are cached for one request, so a subsequent request sees edits.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -112,6 +113,7 @@ impl Lookup<'_> {
     fn open(&mut self, uri: &Url) -> Option<Arc<Source>> {
         let path = file_path(uri)?;
         self.workspace.texts.get(&path)?;
+        self.root.clone_from(&path);
         self.source(&path, None)
     }
 
@@ -119,33 +121,37 @@ impl Lookup<'_> {
         let file = self.open(&p.text_document.uri)?;
         let i = file.at(p.position)?;
         let (root, _) = self.workspace.texts.get_key_value(&file.path)?;
-        self.root = root.clone();
         self.resolver = EditorResolver::new(root, &self.workspace.texts);
         Some((self.resolve(&file, i, 0)?, file.range(i..i + 1)))
     }
 
-    /// Only cache syntax. Resolve imports relative to the requesting root,
-    /// even if the imported file also has its own open editor.
+    /// Prefer the parse from the requesting root's check. A disk import can
+    /// change without a watch notification, so verify its text before reuse.
     fn source(&mut self, path: &Path, contains: Option<&str>) -> Option<Arc<Source>> {
-        if let Some(doc) = self.workspace.documents.get(path) {
-            return doc
-                .index
-                .get_or_init(|| {
-                    Source::parse(path.to_owned(), self.workspace.texts[path].clone()).map(Arc::new)
-                })
-                .clone();
-        }
         if let Some(file) = self.files.get(path) {
             return Some(file.clone());
         }
         let text = match self.workspace.texts.get(path) {
-            Some(text) => text.clone(),
-            None => fs::read_to_string(path).ok()?,
+            Some(text) => Cow::Borrowed(text.as_str()),
+            None => Cow::Owned(fs::read_to_string(path).ok()?),
         };
         if contains.is_some_and(|name| !text.contains(name)) {
             return None;
         }
-        let file = Arc::new(Source::parse(path.to_owned(), text)?);
+        let imported = self
+            .workspace
+            .sources
+            .get(&self.root)
+            .and_then(|checked| checked.imports.get(path));
+        let file = if let Some((original, syntax)) = imported
+            && text == *original
+        {
+            syntax.source(path, &text)?
+        } else if let Some(checked) = self.workspace.sources.get(path) {
+            checked.root.source(path, &text)?
+        } else {
+            Arc::new(Source::parse(path.to_owned(), text.into_owned())?)
+        };
         // Cache imports, but do not retain every file with a matching word
         // for the duration of a workspace-wide reference search.
         if contains.is_none() {
@@ -272,15 +278,29 @@ impl Lookup<'_> {
             }
         }
         let mut locations = Vec::new();
+        let caller = self.root.clone();
         for (identity, path) in paths {
             if cancelled() {
                 return Vec::new();
             }
-            if self.root.parent() != path.parent() {
+            // Keep the declaration in the context that resolved it. Only
+            // unchecked files in the same directory share a disk-only cache.
+            let defining_file = identity == target_path;
+            let root = if defining_file { &caller } else { &path };
+            if self.root != *root
+                && (self.root.parent() != root.parent()
+                    || self.workspace.sources.contains_key(&self.root)
+                    || self.workspace.sources.contains_key(root))
+            {
                 self.imports.clear();
+                self.files.clear();
             }
-            self.root.clone_from(&path);
-            let Some(file) = self.source(&path, Some(name)) else {
+            self.root.clone_from(root);
+            let file = if defining_file {
+                Arc::clone(&target.file)
+            } else if let Some(file) = self.source(&path, Some(name)) {
+                file
+            } else {
                 continue;
             };
             let Ok(uri) = Url::from_file_path(&path) else {

@@ -7,15 +7,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::ast::{BodySpans, UsePath};
+use crate::ast::{BodySpans, Located, LocationError, Module, UsePath};
 use crate::{EditorDiagnostic, ImportOptions, bx_import, check};
 
 /// Diagnostics from a single check and paths whose creation or modification
 /// could change that result, including unsuccessful import candidates.
 #[derive(Debug)]
 pub struct EditorCheck {
+    /// The unqualified root used for checking. Syntax errors retain locations
+    /// for the parsed prefix; linking and type errors keep the whole tree.
+    pub parsed: Result<Located<Module>, LocationError>,
+    /// Imported BX syntax belongs to this root's import search context.
+    pub imports: BTreeMap<PathBuf, EditorSource>,
     pub diagnostics: Vec<EditorDiagnostic>,
     pub dependencies: BTreeSet<PathBuf>,
+}
+
+/// A BX dependency as parsed in the importing document's namespace.
+#[derive(Debug)]
+pub struct EditorSource {
+    pub text: String,
+    pub parsed: Result<Located<Module>, LocationError>,
 }
 
 /// One open BX buffer with its import identity and the client's filename.
@@ -30,7 +42,7 @@ pub(crate) struct EditorFiles<'a> {
     pub(crate) root: &'a Path,
     open: BTreeMap<PathBuf, (&'a Path, &'a str)>,
     dependencies: RefCell<BTreeSet<PathBuf>>,
-    imported_sources: RefCell<BTreeMap<PathBuf, String>>,
+    imported_sources: RefCell<BTreeMap<PathBuf, EditorSource>>,
     pub(crate) body_spans: RefCell<BTreeMap<String, BodySpans>>,
     diagnostic: OnceCell<EditorDiagnostic>,
 }
@@ -110,7 +122,7 @@ impl<'a> EditorFiles<'a> {
             .get_or_init(|| EditorDiagnostic::error(path, bx_import::diagnostic(error.to_owned())));
     }
 
-    pub(crate) fn remember_source(&self, path: &Path, source: String) {
+    pub(crate) fn remember_source(&self, path: &Path, source: EditorSource) {
         self.imported_sources
             .borrow_mut()
             .insert(path.to_owned(), source);
@@ -189,23 +201,31 @@ pub fn check_editor_source(
 ) -> EditorCheck {
     let files = EditorFiles::new(path, source, open_bx);
     let options = editor_options(path, options);
-    let result = bx_import::read_editor(source, &options, &files)
-        .map_err(|error| {
-            files
-                .diagnostic
-                .get()
-                .cloned()
-                .unwrap_or_else(|| EditorDiagnostic::error(path, bx_import::diagnostic(error)))
-        })
-        .and_then(|(module, imports)| {
-            check::check_sources_for_editor(
-                &module,
-                imports,
-                &options,
-                path,
-                &files.body_spans.borrow(),
-            )
-        });
+    let diagnostic = |error: String| {
+        files
+            .diagnostic
+            .get()
+            .cloned()
+            .unwrap_or_else(|| EditorDiagnostic::error(path, bx_import::diagnostic(error)))
+    };
+    let (parsed, result) = match bx_import::read_editor(source, &options, &files) {
+        Ok(root) => {
+            let result = root.imports.map_err(diagnostic).and_then(|imports| {
+                check::check_sources_for_editor(
+                    &root.parsed.value,
+                    imports,
+                    &options,
+                    path,
+                    &files.body_spans.borrow(),
+                )
+            });
+            (Ok(root.parsed), result)
+        }
+        Err(error) => {
+            let problem = diagnostic(error.message.clone());
+            (Err(error), Err(problem))
+        }
+    };
     let diagnostics = match result {
         Err(error) => vec![error],
         Ok(checked) => {
@@ -215,7 +235,7 @@ pub fn check_editor_source(
                 .iter()
                 .map(|warning| {
                     let text = warning.file.as_ref().map_or(source, |p| {
-                        imported.get(p).map(String::as_str).unwrap_or("")
+                        imported.get(p).map_or("", |source| source.text.as_str())
                     });
                     EditorDiagnostic::from_warning(warning, path, text)
                 })
@@ -223,6 +243,8 @@ pub fn check_editor_source(
         }
     };
     EditorCheck {
+        parsed,
+        imports: files.imported_sources.into_inner(),
         diagnostics,
         dependencies: files.dependencies.into_inner(),
     }
@@ -277,6 +299,7 @@ mod tests {
         let failed = check_editor_source(source, &root, &options, &open);
         assert_eq!(failed.diagnostics.len(), 1);
         assert!(failed.dependencies.contains(&missing));
+        assert_eq!(failed.parsed?.value.functions[0].name, "main");
         open.insert(missing.clone(), "pub fn get() -> u8 { u8:0 }".into());
         assert_eq!(
             check_editor_source(source, &root, &options, &open).diagnostics,
@@ -292,6 +315,7 @@ mod tests {
         assert_eq!(diagnostic.severity, EditorSeverity::Error);
         let span = diagnostic.span.expect("BX syntax error has a source range");
         assert_eq!(&broken[span.start..span.end], "€");
+        assert_eq!(failed.parsed?.value.functions[0].name, "main");
         Ok(())
     }
 

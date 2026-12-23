@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Keep checked BX snapshots and their diagnostics current across buffer and
+//! import changes. Reference workers share immutable snapshots, not reports.
+
 mod index;
 mod navigation;
 mod symbols;
 
-use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -60,10 +62,15 @@ impl Settings {
 struct Document {
     uri: Url,
     version: i32,
-    /// Build the navigation index only when an editor asks for it.
-    index: OnceCell<Option<Arc<symbols::Source>>>,
     dependencies: BTreeSet<PathBuf>,
     diagnostics: BTreeMap<PathBuf, Vec<Diagnostic>>,
+}
+
+/// A root and the BX dependencies parsed with its import search paths.
+/// Another open root can see different template signatures for the same file.
+struct CheckedSources {
+    root: symbols::SourceSnapshot,
+    imports: BTreeMap<PathBuf, (String, symbols::SourceSnapshot)>,
 }
 
 /// Current editor-owned BX text and the last reports sent to the client.
@@ -72,6 +79,7 @@ pub(crate) struct Workspace {
     settings: Settings,
     folders: Vec<PathBuf>,
     texts: Arc<BTreeMap<PathBuf, String>>,
+    sources: Arc<BTreeMap<PathBuf, Arc<CheckedSources>>>,
     documents: BTreeMap<PathBuf, Document>,
     published: BTreeMap<PathBuf, PublishDiagnosticsParams>,
     /// Files whose previous contributions were removed on document close.
@@ -113,6 +121,7 @@ impl Workspace {
             settings: self.settings.clone(),
             folders: self.folders.clone(),
             texts: Arc::clone(&self.texts),
+            sources: Arc::clone(&self.sources),
             ..Self::default()
         }
     }
@@ -144,7 +153,6 @@ impl Workspace {
             Document {
                 uri: item.uri.clone(),
                 version: item.version,
-                index: OnceCell::new(),
                 dependencies: BTreeSet::new(),
                 diagnostics: BTreeMap::new(),
             },
@@ -169,7 +177,6 @@ impl Workspace {
             return Vec::new();
         }
         doc.version = params.text_document.version;
-        doc.index.take();
         Arc::make_mut(&mut self.texts).insert(path, change.text);
         vec![uri]
     }
@@ -181,6 +188,7 @@ impl Workspace {
                 self.cleared.insert(path.clone());
             }
             Arc::make_mut(&mut self.texts).remove(&path);
+            Arc::make_mut(&mut self.sources).remove(&path);
         }
         vec![uri.clone()]
     }
@@ -205,6 +213,21 @@ impl Workspace {
             let checked = self.settings.with_imports(&self.folders, path, |options| {
                 check_editor_source(&self.texts[path], path, options, &self.texts)
             });
+            // Imported signatures can change the grammar of an unchanged root.
+            let sources = CheckedSources {
+                root: symbols::SourceSnapshot::new(checked.parsed),
+                imports: checked
+                    .imports
+                    .into_iter()
+                    .map(|(path, source)| {
+                        (
+                            path,
+                            (source.text, symbols::SourceSnapshot::new(source.parsed)),
+                        )
+                    })
+                    .collect(),
+            };
+            Arc::make_mut(&mut self.sources).insert(path.clone(), Arc::new(sources));
             affected.extend(doc.diagnostics.keys().cloned());
             doc.diagnostics = render_diagnostics(checked.diagnostics, &self.texts);
             doc.dependencies = checked.dependencies;

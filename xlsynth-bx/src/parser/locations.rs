@@ -4,11 +4,12 @@
 //! Nodes and the source map share comments from the original lexer stream.
 
 use super::{
-    Dialect, LexedComment, Parser, Token, is_dslx_member_name, lex_with_comments, outline,
+    Dialect, ImportGrammar, LexedComment, ParsedModule, Parser, SyntaxError, Token,
+    is_dslx_member_name, lex_with_comments, outline,
 };
 use crate::ast::{
     BindingScope, DeclarationSpans, ExpressionSpans, InitializerSpans, LeadingComment, Located,
-    LocationError, Module, NameSpans, NodeLocation, NodeSpans, SourceMap, SourceSpan,
+    LocationError, Module, NameSpans, NodeLocation, NodeSpans, SourceMap, SourceSpan, UsePath,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -18,7 +19,33 @@ use std::sync::Arc;
 /// The value is the same semantic AST returned by `parse_module`.
 pub fn parse_module_with_locations(source: &str) -> Result<Located<Module>, LocationError> {
     let mut parser = Parser::with_locations(source, Dialect::Bx)?;
-    let value = parser.module_with_imports(None);
+    let value = parser.module_with_imports(|_| None);
+    parser.finish_locations(value)
+}
+
+impl From<SyntaxError> for LocationError {
+    fn from(error: SyntaxError) -> Self {
+        error.to_string().into()
+    }
+}
+
+/// Collect checker statement spans and source annotations in the same parse.
+pub(crate) fn parse_module_diagnostic(
+    source: &str,
+    resolve: impl FnOnce(&[UsePath]) -> Option<ImportGrammar>,
+    report: impl Fn(&SyntaxError),
+) -> Result<Located<ParsedModule>, LocationError> {
+    let mut parser = Parser::with_locations(source, Dialect::Bx).inspect_err(&report)?;
+    parser.editor_spans = Some(BTreeMap::new());
+    let value = parser
+        .module_with_imports(resolve)
+        .map_err(|message| parser.failure(message))
+        .inspect_err(report)
+        .map_err(String::from)
+        .map(|module| ParsedModule {
+            module,
+            body_spans: parser.editor_spans.take().unwrap_or_default(),
+        });
     parser.finish_locations(value)
 }
 
@@ -136,7 +163,7 @@ fn leading_comment(
 
 impl<'s> Parser<'s> {
     /// Save original spans before the parser can split a combined ">>".
-    pub(super) fn with_locations(source: &'s str, dialect: Dialect) -> Result<Self, String> {
+    pub(super) fn with_locations(source: &'s str, dialect: Dialect) -> Result<Self, SyntaxError> {
         let mut builder = LocationBuilder::default();
         let mut comments = Vec::new();
         let tokens = lex_with_comments(source, dialect, None, Some(&mut comments))?;

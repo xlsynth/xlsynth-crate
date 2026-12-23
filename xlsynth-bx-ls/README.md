@@ -30,9 +30,10 @@ Use `///` immediately above a declaration for Markdown documentation. A bare
 comments where BX permits them and adjacent `//` comments in existing files.
 Leave a blank line to keep a comment separate from the declaration.
 
-Navigation reads the BX AST and its source locations without parsing the
-tokens again. If an edit leaves a body incomplete, declarations recorded
-before the error remain available. The server follows named types, fields and
+Navigation and diagnostics share the same parsed BX tree and source locations.
+Changing an imported signature refreshes both, even if the caller's text is
+unchanged. If an edit leaves a body incomplete, declarations recorded before
+the error remain available. The server follows named types, fields and
 the return types of functions and methods. It can miss members whose receiver
 needs full type inference.
 
