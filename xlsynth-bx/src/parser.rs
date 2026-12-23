@@ -2953,28 +2953,8 @@ impl<'s> Parser<'s> {
         block_labels: Option<&mut HashSet<String>>,
     ) -> Result<(ParsedExpr, Option<String>), String> {
         self.expect("(")?;
-        let mut arg_index = 0;
-        let mut args = self
-            .list(")", |p| {
-                let start = p.pos;
-                let value = if arg_index == 1 {
-                    // A diagnostic label is not a DSLX value. In particular,
-                    // an empty test label is valid even though an empty DSLX
-                    // string expression is not.
-                    let literal = p.peek(0);
-                    if !literal.starts_with('"') {
-                        return Err(p.error("expected a string literal for the assertion label"));
-                    }
-                    let bytes = decode_byte_string(literal).map_err(|e| p.error(&e))?;
-                    p.pos += 1;
-                    ParsedExpr::leaf(Expr::ByteString(bytes))
-                } else {
-                    p.expr()?
-                };
-                arg_index += 1;
-                Ok((value, start))
-            })?
-            .into_iter();
+        let (args, starts) = self.ordinary_call(/* assertion_label= */ true)?;
+        let mut args = args.into_iter().zip(starts);
         let (predicate, _) = args
             .next()
             .ok_or_else(|| self.error("assert! expects a predicate"))?;
@@ -5327,7 +5307,7 @@ impl<'s> Parser<'s> {
                     return self.map_call(name, false, MapOperandSyntax::SpecializeRange);
                 }
             }
-            let args = self.list(")", Self::expr)?;
+            let (args, _) = self.ordinary_call(/* assertion_label= */ false)?;
             return self.aggregate(args, |args| Expr::Call { name, args });
         }
         let struct_args = if typed_struct_args.is_some() {
@@ -5485,6 +5465,34 @@ impl<'s> Parser<'s> {
             self.expect(",")?;
         }
         Ok(StructMembers { fields, base: None })
+    }
+
+    /// Parse the ordinary call syntax after its opening parenthesis.
+    ///
+    /// Assertions use this same call parser. The second operand of a standalone
+    /// assert! is a literal diagnostic label rather than a DSLX value; retain
+    /// argument locations for subsequent assertion-specific validation.
+    fn ordinary_call(
+        &mut self,
+        assertion_label: bool,
+    ) -> Result<(Vec<ParsedExpr>, Vec<usize>), String> {
+        let mut starts = Vec::new();
+        let args = self.list(")", |p| {
+            if assertion_label {
+                starts.push(p.pos);
+                if starts.len() == 2 {
+                    let literal = p.peek(0);
+                    if !literal.starts_with('"') {
+                        return Err(p.error("expected a string literal for the assertion label"));
+                    }
+                    let bytes = decode_byte_string(literal).map_err(|e| p.error(&e))?;
+                    p.pos += 1;
+                    return Ok(ParsedExpr::leaf(Expr::ByteString(bytes)));
+                }
+            }
+            p.expr()
+        })?;
+        Ok((args, starts))
     }
 
     /// Parse the runtime arguments of a call with explicit value arguments.

@@ -261,8 +261,8 @@ impl Parser<'_> {
 
     pub(super) fn assert_eq_arguments(&mut self) -> Result<(ParsedExpr, ParsedExpr), String> {
         self.expect("(")?;
-        let [actual, expected] = self
-            .list(")", Self::expr)?
+        let (args, _) = self.ordinary_call(/* assertion_label= */ false)?;
+        let [actual, expected] = args
             .try_into()
             .map_err(|_| self.error("assert_eq expects exactly two arguments"))?;
         Ok((actual, expected))
