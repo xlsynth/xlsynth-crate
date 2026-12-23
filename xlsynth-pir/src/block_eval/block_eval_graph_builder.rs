@@ -13,10 +13,7 @@ use crate::block_inline::collect_block_hierarchy;
 use crate::ir::{
     Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
 };
-use crate::ir_utils::{
-    compact_and_toposort_with_mapping_in_place, compact_graph_and_toposort_with_mapping_in_place,
-    remap_payload_with,
-};
+use crate::ir_utils::{ScheduleError, remap_payload_with, schedule_function, schedule_graph};
 
 use super::block_call_lowering::{self, Definitions};
 use super::{BlockEvalField, BlockEvalSite, BlockEventLayout, events};
@@ -56,7 +53,7 @@ pub(super) trait CycleBody: DerefMut<Target = NodeGraph> + Sized {
         cycle: BlockEvalGraph,
         fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
     ) -> Result<Self, String>;
-    fn compact(&mut self) -> Result<Vec<Option<NodeRef>>, String>;
+    fn compact(&mut self) -> Result<Vec<Option<NodeRef>>, ScheduleError>;
 }
 
 impl CycleBody for BlockEvalGraph {
@@ -67,8 +64,8 @@ impl CycleBody for BlockEvalGraph {
         Ok(cycle)
     }
 
-    fn compact(&mut self) -> Result<Vec<Option<NodeRef>>, String> {
-        let mapping = compact_graph_and_toposort_with_mapping_in_place(&mut self.graph)?;
+    fn compact(&mut self) -> Result<Vec<Option<NodeRef>>, ScheduleError> {
+        let mapping = schedule_graph(&mut self.graph)?;
         for node in self.params.iter_mut().chain(&mut self.results) {
             *node = mapping[node.index].ok_or("cycle interface refers to a removed node")?;
         }
@@ -115,8 +112,8 @@ impl CycleBody for Fn {
         })
     }
 
-    fn compact(&mut self) -> Result<Vec<Option<NodeRef>>, String> {
-        compact_and_toposort_with_mapping_in_place(self)
+    fn compact(&mut self) -> Result<Vec<Option<NodeRef>>, ScheduleError> {
+        schedule_function(self)
     }
 }
 
@@ -449,7 +446,10 @@ fn fresh_ids(package: &Package) -> impl FnMut() -> Result<usize, &'static str> {
 }
 
 /// Keep all instances visible to the interpreter's node observers.
-pub(super) fn prepare<G: CycleBody>(package: &Package, top: &str) -> Result<Prepared<G>, String> {
+pub(super) fn prepare<G: CycleBody>(
+    package: &Package,
+    top: &str,
+) -> Result<Prepared<G>, ScheduleError> {
     let block = package
         .get_block(top)
         .ok_or_else(|| format!("block '{top}' not found"))?;
@@ -461,7 +461,7 @@ pub(super) fn prepare_program(
     package: &Package,
     top: &str,
     plan_block_inlining: impl FnOnce(&Package) -> HashSet<&str>,
-) -> Result<(Prepared<BlockEvalGraph>, Vec<BlockEvalGraph>), String> {
+) -> Result<(Prepared<BlockEvalGraph>, Vec<BlockEvalGraph>), ScheduleError> {
     let block = package
         .get_block(top)
         .ok_or_else(|| format!("block '{top}' not found"))?;
@@ -469,13 +469,14 @@ pub(super) fn prepare_program(
         return Ok((prepare(package, top)?, Vec::new()));
     }
     // A child prepared in isolation reports paths relative to its own root.
-    // On failure prefer the original top-relative diagnostic, if available.
-    let diagnostic = |error| {
+    // A top-relative diagnostic must not change whether the caller retries.
+    let diagnostic = |error: ScheduleError| {
         prepare::<BlockEvalGraph>(package, top)
             .err()
+            .filter(|top_error| top_error.is_cycle() == error.is_cycle())
             .unwrap_or(error)
     };
-    let hierarchy = collect_block_hierarchy(package, top).map_err(diagnostic)?;
+    let hierarchy = collect_block_hierarchy(package, top).map_err(|e| diagnostic(e.into()))?;
     // Use definition order regardless of the policy's selection order.
     let names = plan_block_inlining(&hierarchy);
     let retained: Vec<_> = hierarchy
@@ -540,7 +541,7 @@ fn build_block_eval_graph<G: CycleBody>(
     definitions: &Definitions<'_>,
     block: &Block,
     fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
-) -> Result<Prepared<G>, String> {
+) -> Result<Prepared<G>, ScheduleError> {
     let mut inline = HashSet::new();
     loop {
         let instances = elaborate(definitions, block, &inline)?;
@@ -559,7 +560,7 @@ fn try_build_block_eval_graph<G: CycleBody>(
     function_name: String,
     fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
     inline: &mut HashSet<String>,
-) -> Result<Option<Prepared<G>>, String> {
+) -> Result<Option<Prepared<G>>, ScheduleError> {
     let block = instances[0].block;
     let fields = |port| BlockEvalField {
         name: block.port_name(port).to_owned(),
@@ -682,10 +683,14 @@ fn try_build_block_eval_graph<G: CycleBody>(
     // single pass per edge.
     let mapping = match schedule_with_tuple_fields(&mut body, G::compact, fresh_id) {
         Ok(mapping) => mapping,
-        Err(_) if block_call_lowering::expand_feedback(&body, instances, inline)? => {
+        Err(ScheduleError::Cycle(_))
+            if block_call_lowering::expand_feedback(&body, instances, inline)? =>
+        {
             return Ok(None);
         }
-        Err(e) => return Err(format!("cannot schedule block '{}': {e}", block.name)),
+        Err(e) => {
+            return Err(e.with_context(format_args!("cannot schedule block '{}'", block.name)));
+        }
     };
     let mut sorted = vec![None; body.nodes.len()];
     for (origin, new_ref) in origins.into_iter().zip(mapping) {
@@ -855,8 +860,11 @@ top block feedback(clk: clock, rst: bits[1], out: bits[1]) {
         let invalid = ir.replace("output_port(old, name=out", "output_port(d, name=out");
         let pkg = Parser::new(&invalid).parse_and_validate_package().unwrap();
         match BlockEvaluator::prepare(&pkg, "feedback") {
-            Err(BlockEvalError::Preparation(error)) => {
-                assert!(error.contains("cycle detected"), "{error}")
+            Err(BlockEvalError::SchedulingCycle(message)) => {
+                assert!(
+                    message.starts_with("cannot schedule block 'feedback': cycle detected:"),
+                    "{message}"
+                );
             }
             _ => panic!("expected a combinational cycle during preparation"),
         }

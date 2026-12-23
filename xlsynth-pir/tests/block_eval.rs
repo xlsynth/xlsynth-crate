@@ -226,6 +226,11 @@ fn reachable_opaque_instance_reports_qualified_path_before_inout_rejection() {
 
     package.set_top_block("wrapper").unwrap();
     let before = package.to_string();
+    let error = HierarchySchedule::WholeValues
+        .inline_all(&mut package)
+        .unwrap_err();
+    assert!(!error.is_cycle());
+    assert_eq!(error.to_string(), expected);
     assert_eq!(
         inline_all_blocks_in_package(&mut package).unwrap_err(),
         expected
@@ -291,6 +296,10 @@ top block connected(control: bits[2], result: bits[2]) {
         let package = Parser::new(&source).parse_and_verify_package().unwrap();
         let evaluator = BlockEvaluator::prepare(&package, "connected").unwrap();
         let mut flat = extract_modeled_block_hierarchy(&package, "connected").unwrap();
+        let error = HierarchySchedule::WholeValues
+            .inline_all(&mut flat.clone())
+            .unwrap_err();
+        assert!(error.is_cycle(), "{error}");
         inline_all_blocks_with_scheduling(&mut flat, HierarchySchedule::TupleFields).unwrap();
         let flat_eval = BlockEvaluator::prepare(&flat, "connected").unwrap();
         let state = evaluator.initial_state(RegisterInit::AllZeros).unwrap();
@@ -333,7 +342,7 @@ top block connected(control: bits[2], result: bits[2]) {
             let package = Parser::new(&cyclic).parse_and_verify_package().unwrap();
             assert!(matches!(
                 BlockEvaluator::prepare(&package, "connected"),
-                Err(BlockEvalError::Preparation(error)) if error.contains("cycle detected")
+                Err(BlockEvalError::SchedulingCycle(_))
             ));
             assert!(
                 flatten_block_hierarchy(&package, "connected")

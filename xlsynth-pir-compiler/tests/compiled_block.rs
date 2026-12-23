@@ -5,10 +5,11 @@ mod block_equiv;
 
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use xlsynth_pir::IrValue;
+use xlsynth_pir::block_cycles::legalize_block_wiring;
 use xlsynth_pir::block_eval::{BlockEvalError, BlockEvaluator, RegisterInit, test_fixtures};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir_compiler::ExecutionOptions;
-use xlsynth_pir_compiler::block::{CompiledBlock, CompiledBlockError};
+use xlsynth_pir_compiler::block::{BlockCompilation, CompiledBlock, CompiledBlockError};
 
 /// Hand-written clocks include invalid inputs and conflicting writes.
 fn compare_clocks(source: &str, top: &str, init: RegisterInit, clocks: &[Vec<IrValue>]) {
@@ -377,6 +378,36 @@ fn instances_restore_typed_snapshots_and_reject_foreign_states() {
 }
 
 #[test]
+fn preparation_reports_a_scheduling_cycle_for_independent_bit_ranges() {
+    // The low lane is driven by the high lane of the same instance.
+    let ir = r#"package lanes
+block pair(high: bits[4], low: bits[4], result: bits[8]) {
+  high: bits[4] = input_port(name=high, id=1)
+  low: bits[4] = input_port(name=low, id=2)
+  word: bits[8] = concat(high, low, id=3)
+  result: () = output_port(word, name=result, id=4)
+}
+top block route(seed: bits[4], result: bits[8]) {
+  instantiation u(block=pair, kind=block)
+  seed: bits[4] = input_port(name=seed, id=5)
+  word: bits[8] = instantiation_output(instantiation=u, port_name=result, id=6)
+  upper: bits[4] = bit_slice(word, start=4, width=4, id=7)
+  hi: () = instantiation_input(seed, instantiation=u, port_name=high, id=8)
+  lo: () = instantiation_input(upper, instantiation=u, port_name=low, id=9)
+  result: () = output_port(word, name=result, id=10)
+}"#;
+    let package = Parser::new(ir).parse_and_verify_package().unwrap();
+    assert!(matches!(
+        BlockCompilation::prepare(&package, "route"),
+        Err(CompiledBlockError::Evaluation(
+            BlockEvalError::SchedulingCycle(_)
+        ))
+    ));
+    let flat = legalize_block_wiring(&package, "route").unwrap();
+    BlockCompilation::prepare(&flat, "route").unwrap();
+}
+
+#[test]
 fn preparation_preserves_reachable_unsupported_block_errors() {
     let asynchronous =
         test_fixtures::MIXED_RESET.replace("asynchronous=false", "asynchronous=true");
@@ -392,6 +423,13 @@ fn preparation_preserves_reachable_unsupported_block_errors() {
         let package = Parser::new(source).parse_package().unwrap();
         let expected = BlockEvaluator::prepare(&package, top).err().unwrap();
         let actual = CompiledBlock::compile(&package, top).err().unwrap();
+        assert!(
+            matches!(
+                actual,
+                CompiledBlockError::Evaluation(BlockEvalError::Preparation(_))
+            ),
+            "{actual}"
+        );
         block_equiv::check_error(&expected, &actual, false, source);
     }
     compare_clocks(

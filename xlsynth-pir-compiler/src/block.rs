@@ -122,6 +122,9 @@ pub struct BlockCompilation {
 
 impl BlockCompilation {
     /// Resolve hierarchy wiring while preserving independent block sinks.
+    /// If whole values cannot be scheduled, the evaluation error is
+    /// [`BlockEvalError::SchedulingCycle`]. Other failures do not warrant
+    /// retrying with a finer schedule.
     pub fn prepare(package: &Package, top: &str) -> Result<Self, CompiledBlockError> {
         let (plan, retained) =
             BlockEvalPlan::prepare_program(package, top, block_inlining::plan_block_inlining)?;

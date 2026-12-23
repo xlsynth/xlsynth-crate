@@ -12,7 +12,7 @@ use crate::block_inline::{
 };
 use crate::block_invoke_inline::inline_block_invokes_in_package;
 use crate::ir::{Block, NaryOp, Node, NodeGraph, NodePayload, NodeRef, Package, Type, Unop};
-use crate::ir_utils::{CYCLE_ERROR_PREFIX, get_sccs};
+use crate::ir_utils::{ScheduleError, get_sccs};
 use crate::ir_verify::verify_package;
 use crate::{IrBits, IrValue};
 
@@ -35,9 +35,11 @@ pub fn legalize_block_wiring(package: &Package, top: &str) -> Result<Package, St
 
 /// Only a failed whole-node sort requires projections. Expose fields first
 /// so bit slices can follow the selected producers through tuple boundaries.
-pub(crate) fn schedule_wiring(block: &mut Block, mut last_id: usize) -> Result<(), String> {
-    match block.compact_and_toposort() {
-        Err(error) if error.starts_with(CYCLE_ERROR_PREFIX) => {}
+pub(crate) fn schedule_wiring(block: &mut Block, mut last_id: usize) -> Result<(), ScheduleError> {
+    match block.schedule() {
+        Err(ScheduleError::Cycle(_)) => {
+            // Finer dependencies may break a whole-node cycle.
+        }
         result => return result,
     }
     let mut fresh_id = || {
@@ -103,7 +105,7 @@ pub(crate) fn schedule_wiring(block: &mut Block, mut last_id: usize) -> Result<(
     for (index, payload) in edits {
         block.nodes[index].replace_payload(payload);
     }
-    block.compact_and_toposort()
+    block.schedule()
 }
 
 /// After substitution the feedback edges are explicit IR operands.

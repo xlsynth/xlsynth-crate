@@ -4,13 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use xlsynth_pir::block_inline::{
-    HierarchySchedule, extract_modeled_block_hierarchy, inline_all_blocks_with_scheduling,
-};
+use xlsynth_pir::block_inline::{HierarchySchedule, extract_modeled_block_hierarchy};
 use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_blocks;
 use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{Node, NodePayload, NodeRef, Package, PackageMember};
-use xlsynth_pir::ir_utils::operands;
+use xlsynth_pir::ir_utils::{ScheduleError, operands};
 
 use super::proof_bounds::executed_callee;
 
@@ -18,21 +16,21 @@ use super::proof_bounds::executed_callee;
 /// can retry with independent tuple fields and bit ranges.
 pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package, String> {
     let mut flat = extract_modeled_block_hierarchy(package, top)?;
-    match inline_all_blocks_with_scheduling(&mut flat, HierarchySchedule::WholeValues) {
+    match HierarchySchedule::WholeValues.inline_all(&mut flat) {
         Ok(()) => return Ok(flat),
-        Err(error) if error.starts_with("block_inline: compaction failed: cycle detected:") => {
-            // Retry only a wiring cycle. Other diagnostics belong to the input.
+        Err(ScheduleError::Other(error)) => return Err(error),
+        Err(ScheduleError::Cycle(_)) => {
+            // Retry with finer dependencies on a fresh copy of the hierarchy.
         }
-        Err(error) => return Err(error),
     }
     let hierarchy = extract_modeled_block_hierarchy(package, top)?;
     let (blocks, schedule) = blocks_for_inlining(&hierarchy)?;
     let mut flat = inline_block_invokes_in_blocks(hierarchy, &blocks)?;
-    inline_all_blocks_with_scheduling(&mut flat, schedule).map_err(|error| {
+    schedule.inline_all(&mut flat).map_err(|error| {
         if schedule == HierarchySchedule::WholeValues {
             format!("{error} while preserving eager evaluation of hardware events")
         } else {
-            error
+            error.to_string()
         }
     })?;
     Ok(flat)

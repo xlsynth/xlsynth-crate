@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ops::DerefMut;
 
 use crate::ir::{Node, NodeGraph, NodePayload, NodeRef, Type, Unop};
-use crate::ir_utils::{CYCLE_ERROR_PREFIX, remap_payload_with};
+use crate::ir_utils::{ScheduleError, remap_payload_with};
 
 /// Allocates one graph node per demanded (producer, field path). A reference is
 /// available before following its operands, including on real feedback paths.
@@ -36,13 +36,11 @@ impl FieldNodes {
 /// fields and check the resulting graph for actual cycles.
 pub(crate) fn schedule_with_tuple_fields<G: DerefMut<Target = NodeGraph>, T>(
     graph: &mut G,
-    schedule: impl Fn(&mut G) -> Result<T, String>,
+    schedule: impl Fn(&mut G) -> Result<T, ScheduleError>,
     fresh_id: impl FnMut() -> Result<usize, &'static str>,
-) -> Result<T, String> {
+) -> Result<T, ScheduleError> {
     schedule(graph).or_else(|error| {
-        if error.starts_with(CYCLE_ERROR_PREFIX)
-            && materialize_selected_tuple_fields(graph, |_| true, fresh_id)?
-        {
+        if error.is_cycle() && materialize_selected_tuple_fields(graph, |_| true, fresh_id)? {
             schedule(graph)
         } else {
             Err(error)
