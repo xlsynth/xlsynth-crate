@@ -70,6 +70,7 @@ pub(super) fn check_blocks(
     // by the lemmas. Passing just "out" makes check_outputs visit field 0
     // even if a lemma reads a stage-1 register.
     let predicate_port = [Param {
+        location: Default::default(),
         name: "out".into(),
         ty: Type::Bool,
     }];

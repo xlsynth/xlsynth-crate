@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::ast::{BodySpans, SourceSpan, UsePath};
+use crate::ast::{BodySpans, UsePath};
 use crate::{EditorDiagnostic, ImportOptions, bx_import, check};
 
 /// Diagnostics from a single check and paths whose creation or modification
@@ -150,23 +150,6 @@ impl EditorUse {
             _ => true,
         }
     }
-}
-
-/// Token numbers always refer to the original lexer stream, without EOF.
-#[derive(Default)]
-pub struct EditorIndex {
-    pub tokens: Vec<SourceSpan>,
-    pub imports: BTreeMap<String, EditorUse>,
-    /// Matched type and parametric arguments, including combined closers.
-    pub angles: BTreeMap<usize, usize>,
-    /// Top-level declarations end just after their bodies or semicolons.
-    pub item_ends: BTreeMap<usize, usize>,
-    /// Tests and invariants are outlines, never call targets.
-    pub tests: BTreeSet<usize>,
-    /// Bound names in a struct pattern, excluding type names and field labels.
-    pub struct_bindings: BTreeMap<usize, Vec<usize>>,
-    /// Lambda parameters and the exclusive end of their lexical scope.
-    pub callbacks: BTreeMap<usize, usize>,
 }
 
 /// One import target in the current editor snapshot.

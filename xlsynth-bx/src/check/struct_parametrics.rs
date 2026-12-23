@@ -1583,6 +1583,7 @@ impl<'m> BodyChecker<'_, 'm> {
                         &mut Some(TypeArgumentCopies::default()),
                     )?;
                     Ok(Param {
+                        location: field.location.clone(),
                         name: field.name.clone(),
                         ty,
                     })
@@ -1590,6 +1591,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 .collect::<Result<_, String>>()?;
             self.structs.update_imports(self.resolver)?;
             let def = StructDef {
+                location: template.location.clone(),
                 name: name.clone(),
                 public: template.public,
                 derives_to_bits: template.derives_to_bits,

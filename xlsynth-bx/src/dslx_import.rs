@@ -1824,15 +1824,18 @@ pub struct Generic<N: u32, T: type = u8> { x: T }
             "f(); } fn injected() {",
         ] {
             let declaration = UsePath {
+                location: Default::default(),
                 components: vec![name.to_owned()],
             };
             assert!(ImportResolver::new(&[declaration], &ImportOptions::default()).is_err());
         }
         let empty = UsePath {
+            location: Default::default(),
             components: Vec::new(),
         };
         assert!(ImportResolver::new(&[empty], &ImportOptions::default()).is_err());
         let deep = UsePath {
+            location: Default::default(),
             components: vec!["x".into(); MAX_SYNTAX_DEPTH + 1],
         };
         let Err(error) = ImportResolver::new(&[deep], &ImportOptions::default()) else {

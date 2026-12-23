@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Source ranges follow the declarations they describe without changing
+//! semantic equality or hashing.
+
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
+use xlsynth_bx::ast::NameSpans;
+use xlsynth_bx::{parse_module, parse_module_with_locations};
+
+#[test]
+fn signature_and_result_type_use_original_byte_offsets() -> Result<(), String> {
+    let source = r#"struct Packet { valid: bool }
+// 🦀 Pass a packet through.
+pub fn pass(p: Packet) -> Packet { p }"#;
+    let parsed = parse_module_with_locations(source)?;
+    assert_eq!(parsed.value, parse_module(source)?);
+    let map = &parsed.locations;
+    let pass = &parsed.value.functions[0];
+    assert_eq!(pass.name, "pass");
+    let location = pass.location.as_ref().expect("pass declaration");
+    assert_eq!(&source[location.name.start..location.name.end], "pass");
+    assert_eq!(location.name.start, source.find("pass(").unwrap());
+    assert_eq!(map.tokens[location.name_token], location.name);
+    let parameter = pass.params[0].location.as_ref().expect("parameter");
+    assert_eq!(
+        &source[parameter.extent.start..parameter.extent.end],
+        "p: Packet"
+    );
+    let function = &map.declarations[&location.name_token];
+    let result = function.annotation.expect("written return type");
+    assert_eq!(map.tokens[result].start, source.rfind("Packet").unwrap());
+    let signature = function.signature;
+    let extent = location.extent;
+    assert_eq!(extent, map.span(function.extent.clone()));
+    assert_eq!(
+        &source[signature.start..signature.end],
+        "pub fn pass(p: Packet) -> Packet"
+    );
+    assert_eq!(
+        &source[extent.start..extent.end],
+        "pub fn pass(p: Packet) -> Packet { p }"
+    );
+    Ok(())
+}
+
+#[test]
+fn locations_follow_cloned_nodes_but_do_not_affect_identity() -> Result<(), String> {
+    let source = "type Byte = u8; type Word = u32;";
+    let plain = parse_module(source)?;
+    let parsed = parse_module_with_locations(source)?;
+    assert_eq!(plain, parsed.value);
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    assert_eq!(
+        hasher.hash_one(&plain.type_aliases),
+        hasher.hash_one(&parsed.value.type_aliases)
+    );
+    assert!(
+        plain
+            .type_aliases
+            .iter()
+            .all(|a| a.location.as_ref().is_none())
+    );
+
+    let mut aliases = parsed.value.type_aliases.clone();
+    aliases.reverse();
+    let declarations: Vec<_> = aliases
+        .iter()
+        .map(|alias| {
+            let location = alias.location.as_ref().expect("type declaration");
+            let span = location.extent;
+            (alias.name.as_str(), &source[span.start..span.end])
+        })
+        .collect();
+    assert_eq!(
+        declarations,
+        [("Word", "type Word = u32;"), ("Byte", "type Byte = u8;")]
+    );
+    Ok(())
+}
+
+#[test]
+fn grouped_use_leaves_retain_their_own_name_and_shared_prefix() -> Result<(), String> {
+    let source = r#"/// Shared helpers.
+use device::{math::{mac, Header},
+    /// Clock configuration.
+    timing};"#;
+    let parsed = parse_module_with_locations(source)?;
+    let map = &parsed.locations;
+    for path in &parsed.value.uses {
+        let location = path.location.as_ref().expect("use leaf");
+        let name = &source[location.name.start..location.name.end];
+        assert_eq!(path.binding(), Some(name));
+        let comment = path.location.doc_comment().expect("use docs");
+        assert_eq!(
+            comment.text,
+            if name == "timing" {
+                "Clock configuration."
+            } else {
+                "Shared helpers."
+            }
+        );
+        let tokens = &map.uses[&location.name_token];
+        let components: Vec<_> = tokens.iter().map(|&id| map.word(source, id)).collect();
+        assert_eq!(components, path.components);
+    }
+    assert_eq!(parsed.value.uses.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn separate_impls_survive_method_flattening() -> Result<(), String> {
+    let source = r#"struct Word { value: u8 }
+impl Word { fn value(self) -> u8 { self.value } }
+impl Word { fn copy(self) -> Self { self } }"#;
+    let grouped = r#"struct Word { value: u8 }
+impl Word {
+    fn value(self) -> u8 { self.value }
+    fn copy(self) -> Self { self }
+}"#;
+    let parsed = parse_module_with_locations(source)?;
+    assert_eq!(parsed.value, parse_module(grouped)?);
+
+    let map = &parsed.locations;
+    let definition = &parsed.value.structs[0];
+    let word = definition.location.as_ref().expect("struct").name_token;
+    let field = definition.fields[0]
+        .location
+        .as_ref()
+        .expect("field")
+        .name_token;
+    assert_eq!(map.word(source, word), "Word");
+    assert_eq!(map.word(source, field), "value");
+    assert_eq!(map.declarations[&field].parent, Some(word));
+
+    let methods: Vec<_> = parsed
+        .value
+        .functions
+        .iter()
+        .map(|f| {
+            let id = f.location.as_ref().expect("method").name_token;
+            let parent = map.declarations[&id].parent.expect("enclosing impl");
+            assert_eq!(map.word(source, parent), "impl");
+            let span = map.span(map.declarations[&parent].extent.clone());
+            (
+                f.name.as_str(),
+                map.word(source, id),
+                &source[span.start..span.end],
+            )
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            ("Word.value", "value", source.lines().nth(1).unwrap()),
+            ("Word.copy", "copy", source.lines().nth(2).unwrap()),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn function_locations_exclude_externs_and_tests() -> Result<(), String> {
+    let source = r#"extern fn hw::load() -> u8;
+fn first() -> u8 { u8:1 }
+#[test] fn smoke() {}
+fn second() -> u8 { first() }"#;
+    let parsed = parse_module_with_locations(source)?;
+    let map = &parsed.locations;
+    let external = parsed.value.externs[0].location.as_ref().expect("extern");
+    let test = parsed.value.tests[0].location.as_ref().expect("test");
+    assert_eq!(map.word(source, external.name_token), "load");
+    assert_eq!(map.word(source, test.name_token), "smoke");
+    let names: Vec<_> = parsed
+        .value
+        .functions
+        .iter()
+        .map(|f| {
+            let id = f.location.as_ref().expect("function").name_token;
+            assert_eq!(map.declarations[&id].parent, None);
+            assert_eq!(map.word(source, id), f.name);
+            f.name.as_str()
+        })
+        .collect();
+    assert_eq!(names, ["first", "second"]);
+    Ok(())
+}
+
+#[test]
+fn initializer_and_receiver_locations_include_grouping() -> Result<(), String> {
+    let source = r#"struct Packet { value: u8 }
+impl Packet { fn copy(self) -> Self { self } }
+fn read(p: Packet) -> u8 {
+    let q: Packet = (p).copy();
+    (q.copy()).value
+}"#;
+    let parsed = parse_module_with_locations(source)?;
+    let map = &parsed.locations;
+    let text = |range| {
+        let span = map.span(range);
+        &source[span.start..span.end]
+    };
+    let init = map
+        .declarations
+        .values()
+        .find_map(|d| d.initializer.as_ref())
+        .expect("let initializer");
+    assert_eq!(text(init.pattern.clone()), "q");
+    let annotation = init.annotation.expect("annotation");
+    assert_eq!(&source[annotation.start..annotation.end], "Packet");
+    assert_eq!(text(init.value.extent.clone()), "(p).copy()");
+    let operands: Vec<_> = map
+        .names
+        .iter()
+        .filter_map(|(&id, site)| {
+            let NameSpans::Selector { receiver, call } = site else {
+                return None;
+            };
+            Some((text(receiver.extent.clone()), map.word(source, id), *call))
+        })
+        .collect();
+    assert_eq!(
+        operands,
+        [
+            ("(p)", "copy", true),
+            ("q", "copy", true),
+            ("(q.copy())", "value", false)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn split_angles_preserve_parameter_and_annotation_boundaries() -> Result<(), String> {
+    let source = r#"use packets::Packet;
+block stage<F: fn(u8) -> Packet<2>>(clk) -> Packet<2> {
+    let empty:Packet<2>=zero!<Packet<2>>();
+    empty
+}"#;
+    let parsed = parse_module_with_locations(source)?;
+    let map = &parsed.locations;
+    let parameter = map
+        .declarations
+        .iter()
+        .find(|(id, _)| map.word(source, **id) == "F")
+        .expect("callback parameter")
+        .1;
+    assert_eq!(
+        &source[parameter.signature.start..parameter.signature.end],
+        "F: fn(u8) -> Packet<2>"
+    );
+    let init = map
+        .declarations
+        .values()
+        .find_map(|decl| decl.initializer.as_ref())
+        .expect("let binding");
+    let annotation = init.annotation.expect("type");
+    assert_eq!(&source[annotation.start..annotation.end], "Packet<2>");
+    Ok(())
+}
+
+#[test]
+fn incomplete_import_retains_earlier_imported_literal_types() -> Result<(), String> {
+    let prefix = "use words::Byte; fn f() -> Byte { Byte:1 } fn complete() {}";
+    let parsed = parse_module_with_locations(prefix)?;
+    let source = format!("{prefix} use more::{{");
+    let error = parse_module_with_locations(&source).unwrap_err();
+    assert_eq!(error.message, parse_module(&source).unwrap_err());
+    let map = error.locations.expect("parsed prefix");
+    assert!(
+        map.declarations
+            .keys()
+            .eq(parsed.locations.declarations.keys())
+    );
+    Ok(())
+}
+
+#[test]
+fn location_tracking_preserves_syntax_errors() {
+    let source = "fn pass(x: u8) -> u8 { x } use pkg::{Word,";
+    assert_eq!(
+        parse_module_with_locations(source).unwrap_err().message,
+        parse_module(source).unwrap_err()
+    );
+}
+
+#[test]
+fn outer_docs_preserve_original_bytes_across_attributes_and_crlf() -> Result<(), String> {
+    let source = r#"//! Module notes 🦀.
+/// A packet.
+/// Sent over the bus.
+///
+/// Ready within 1 µs.
+#[derive(ToBits)]
+pub struct Packet {
+    /// The payload is ready.
+    ready: bool,
+}
+/**
+ * Forward the packet.
+ * Keep its contents intact.
+ */
+block forward(clk, p: Packet) -> Packet { p }"#
+        .replace('\n', "\r\n");
+    let parsed = parse_module_with_locations(&source)?;
+    assert_eq!(parsed.value, parse_module(&source)?);
+    let packet = &parsed.value.structs[0];
+    let doc = packet.location.doc_comment().expect("packet docs");
+    assert!(doc.is_doc);
+    assert_eq!(
+        doc.text,
+        "A packet.\nSent over the bus.\n\nReady within 1 µs."
+    );
+    assert_eq!(
+        &source[doc.span.start..doc.span.end],
+        "/// A packet.\r\n/// Sent over the bus.\r\n///\r\n/// Ready within 1 µs."
+    );
+    let field = packet.fields[0].location.doc_comment().expect("field docs");
+    assert_eq!(field.text, "The payload is ready.");
+    assert_eq!(
+        &source[field.span.start..field.span.end],
+        "/// The payload is ready."
+    );
+    let block = parsed.value.blocks[0]
+        .location
+        .doc_comment()
+        .expect("block docs");
+    assert_eq!(block.text, "Forward the packet.\nKeep its contents intact.");
+    assert_eq!(
+        &source[block.span.start..block.span.end],
+        "/**\r\n * Forward the packet.\r\n * Keep its contents intact.\r\n */"
+    );
+    Ok(())
+}
+
+#[test]
+fn only_adjacent_outer_docs_document_a_declaration() -> Result<(), String> {
+    let source = r#"//! Module documentation.
+type First = u8; /// Trailing comment.
+type Second = u16;
+/// Detached documentation.
+
+type Third = u32;
+// An ordinary comment.
+type Fourth = u64;"#;
+    let parsed = parse_module_with_locations(source)?;
+    for alias in &parsed.value.type_aliases {
+        assert!(alias.location.doc_comment().is_none(), "{}", alias.name);
+    }
+    let location = parsed.value.type_aliases[3]
+        .location
+        .as_ref()
+        .expect("alias");
+    let ordinary = location
+        .leading_comment
+        .as_deref()
+        .expect("ordinary comment");
+    assert!(!ordinary.is_doc);
+    assert_eq!(ordinary.text, "An ordinary comment.");
+    Ok(())
+}
+
+#[test]
+fn unfinished_declaration_retains_its_documentation() {
+    let source = "/// Read the packet.\nfn read(p: Packet) -> u8 {";
+    let error = parse_module_with_locations(source).unwrap_err();
+    let map = error.locations.expect("parsed prefix");
+    let function = map
+        .declarations
+        .iter()
+        .find_map(|(&id, decl)| (map.word(source, id) == "read").then_some(decl))
+        .expect("function");
+    let doc = function.leading_comment.as_deref().expect("function docs");
+    assert!(doc.is_doc);
+    assert_eq!(doc.text, "Read the packet.");
+}

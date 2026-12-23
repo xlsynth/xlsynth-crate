@@ -12,6 +12,11 @@ use std::{
 
 use crate::BxWarningKind;
 
+mod locations;
+pub use locations::{
+    BindingScope, DeclarationSpans, ExpressionSpans, InitializerSpans, LeadingComment, Located,
+    LocationError, NameSpans, NodeLocation, NodeSpans, SourceMap,
+};
 mod source_nodes;
 pub(crate) use source_nodes::{ReceiverTypes, ScopedSourceNodes, SourceNode};
 
@@ -223,6 +228,7 @@ impl Type {
 /// A typed name in a parameter list or struct declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Param {
+    pub location: NodeLocation,
     pub name: String,
     pub ty: Type,
 }
@@ -230,6 +236,7 @@ pub struct Param {
 /// A named aggregate, with fields in declaration order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StructDef {
+    pub location: NodeLocation,
     pub name: String,
     pub public: bool,
     /// The declaration requests a derived DSLX `to_bits` method. Its concrete
@@ -289,6 +296,7 @@ impl StructParametricRef<'_> {
 /// One named value in a numeric enum, before constant evaluation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumMember {
+    pub location: NodeLocation,
     pub name: String,
     pub value: Expr,
 }
@@ -296,6 +304,7 @@ pub struct EnumMember {
 /// A name for a value type in its declaring scope.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct TypeAlias {
+    pub location: NodeLocation,
     pub name: String,
     pub public: bool,
     pub ty: Type,
@@ -304,6 +313,7 @@ pub struct TypeAlias {
 /// A nominal bits-backed type with ordered member initializers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumDef {
+    pub location: NodeLocation,
     pub name: String,
     pub public: bool,
     pub underlying: Option<Type>,
@@ -313,6 +323,7 @@ pub struct EnumDef {
 /// A named value evaluated at compile time in its declaring scope.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ConstDef {
+    pub location: NodeLocation,
     pub name: String,
     pub public: bool,
     pub ty: Option<Type>,
@@ -322,6 +333,7 @@ pub struct ConstDef {
 /// The source signature and optional package symbol for an external function.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExternFn {
+    pub location: NodeLocation,
     /// Source name, spelled either `function` or `module::function`.
     pub name: String,
     pub params: Vec<Param>,
@@ -528,6 +540,7 @@ impl MatchPattern {
 /// A combinational function defined in this source module.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Function {
+    pub location: NodeLocation,
     /// Source snapshot and function-body ranges when source mapping is enabled.
     pub source: Option<(SourceFile, BodySpans)>,
     pub name: String,
@@ -621,7 +634,7 @@ impl Function {
     }
 
     /// Only a method can declare a leading `self` parameter.
-    pub(crate) fn receiver_type(&self) -> Option<&str> {
+    pub fn receiver_type(&self) -> Option<&str> {
         self.params
             .first()
             .filter(|p| p.name == "self")?
@@ -704,6 +717,7 @@ pub struct CallbackParam {
 /// The BX signature of a block supplied by the linked IR package.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExternBlock {
+    pub location: NodeLocation,
     /// Exact block name in the linked package.
     pub name: String,
     pub clock: Option<String>,
@@ -1290,6 +1304,7 @@ pub struct QuickCheckSignature {
 /// A source test with its declared name and ordered procedural body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TestDecl {
+    pub location: NodeLocation,
     pub name: String,
     pub kind: TestKind,
     pub position: SourcePosition,
@@ -1492,6 +1507,7 @@ pub struct ValidityRule {
 /// A block definition, including its ports, hardware declarations, and output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Block {
+    pub location: NodeLocation,
     pub name: String,
     /// Location of the declared name, when parsed from a source file.
     pub name_position: Option<SourcePosition>,
@@ -1638,6 +1654,7 @@ impl Block {
 /// One leaf of a BX or DSLX module import. Its final component is bound in BX.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UsePath {
+    pub location: NodeLocation,
     /// All path components in order, including the prefixes of enclosing
     /// groups.
     pub components: Vec<String>,

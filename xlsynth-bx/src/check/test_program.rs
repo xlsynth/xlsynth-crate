@@ -28,6 +28,7 @@ impl TestPorts {
         let index = self.inputs.len();
         let name = input_name(index);
         self.inputs.push(Param {
+            location: Default::default(),
             name: name.clone(),
             ty: ty.clone(),
         });
@@ -217,6 +218,7 @@ impl<'m> BodyChecker<'_, 'm> {
             let (_, input) = ports.input(ty.clone());
             self.function_values.insert(param.name.clone(), input);
             checked.push(Param {
+                location: param.location.clone(),
                 name: param.name.clone(),
                 ty,
             });

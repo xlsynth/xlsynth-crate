@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use lsp_server::{Message, Notification, Request, Response};
 use lsp_types::{
-    DiagnosticSeverity, FileChangeType, Position, PublishDiagnosticsParams, Range, Url,
+    DiagnosticSeverity, DocumentSymbol, FileChangeType, Position, PublishDiagnosticsParams, Range,
+    SymbolKind, Url,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -557,6 +558,58 @@ fn current(s: Status) -> Status { s }
 }
 
 #[test]
+fn document_symbols_classify_declarations_and_omit_locals() -> TestResult {
+    fn outline(symbol: &DocumentSymbol) -> Value {
+        let children: Vec<_> = symbol.children.iter().flatten().map(outline).collect();
+        json!([symbol.name, symbol.kind, children])
+    }
+
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("outline.bx")?;
+    let source = r#"type Word = u8;
+const STEP = u8:1;
+struct Counter { count: Word }
+impl Counter { fn get(self) -> Word { self.count } }
+enum Mode: u1 { Hold = 0, Advance = 1 }
+fn increment(c: Counter) -> Word { let n = c.get(); n + STEP }
+block stage(clk, x: Word) -> Word { reg saved: Word; saved := x; saved }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    let reply = editor.query("documentSymbol", json!({"textDocument":{"uri":uri}}))?;
+    let symbols: Vec<DocumentSymbol> = serde_json::from_value(reply)?;
+    assert_eq!(
+        Value::Array(symbols.iter().map(outline).collect()),
+        json!([
+            ["Word", SymbolKind::CLASS, []],
+            ["STEP", SymbolKind::CONSTANT, []],
+            [
+                "Counter",
+                SymbolKind::STRUCT,
+                [["count", SymbolKind::FIELD, []]]
+            ],
+            [
+                "impl Counter",
+                SymbolKind::OBJECT,
+                [["get", SymbolKind::METHOD, []]]
+            ],
+            [
+                "Mode",
+                SymbolKind::ENUM,
+                [
+                    ["Hold", SymbolKind::ENUM_MEMBER, []],
+                    ["Advance", SymbolKind::ENUM_MEMBER, []],
+                ]
+            ],
+            ["increment", SymbolKind::FUNCTION, []],
+            ["stage", SymbolKind::FUNCTION, []],
+        ])
+    );
+    editor.shutdown()
+}
+
+#[test]
 fn methods_follow_the_receiver_across_unsaved_impl_edits() -> TestResult {
     let dir = tempdir()?;
     let folder = Url::from_directory_path(dir.path()).unwrap();
@@ -650,6 +703,57 @@ impl Selection { fn north_word(self) -> u8 { self.word } }
 }
 
 #[test]
+fn grouped_receiver_distinguishes_a_method_from_its_namesake_field() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("word.bx")?;
+    let source = r#"struct Word { value: u8 }
+impl Word { fn value(self) -> Self { self } }
+fn read(x: Word) -> u8 { (x).value().value }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    let at = |needle| cursor(&uri, source, needle);
+    for (site, decl) in [("value().", "value(self)"), ("value }", "value: u8")] {
+        let def = editor.query("definition", at(site))?;
+        assert_eq!(def["range"]["start"], at(decl)["position"], "{site}");
+    }
+    editor.shutdown()
+}
+
+#[test]
+fn match_patterns_distinguish_constant_uses_from_arm_local_bindings() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("patterns.bx")?;
+    let source = r#"const TAG = u8:3;
+fn pick(p: (u8, u8)) -> u8 {
+    match p {
+        (TAG, byte) => byte,
+        (_, byte) => byte + u8:1,
+    }
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    let at = |needle| cursor(&uri, source, needle);
+    for (site, decl) in [
+        ("TAG,", "TAG ="),
+        ("byte,", "byte) => byte,"),
+        ("byte +", "byte) => byte +"),
+    ] {
+        let def = editor.query("definition", at(site))?;
+        assert_eq!(def["range"]["start"], at(decl)["position"], "{site}");
+    }
+    let mut params = at("byte) => byte,");
+    params["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", params)?;
+    assert_eq!(refs.as_array().unwrap().len(), 1);
+    assert_eq!(refs[0]["range"]["start"], at("byte,")["position"]);
+    editor.shutdown()
+}
+
+#[test]
 fn references_resolve_across_files_and_respect_shadowing() -> TestResult {
     let dir = tempdir()?;
     let folder = Url::from_directory_path(dir.path()).unwrap();
@@ -688,6 +792,43 @@ fn references_resolve_across_files_and_respect_shadowing() -> TestResult {
 }
 
 #[test]
+fn hover_distinguishes_block_docs_from_comment_contents() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("comments.bx")?;
+    let source = r#"/**
+ * One **packet**.
+ *
+ * Ready for transfer.
+ */
+#[derive(ToBits)]
+pub struct Packet { valid: bool }
+/** **Ready** for a transfer. */
+pub struct Ready { valid: bool }
+/* Ordinary block comment.
+/// This is not a doc comment. */
+pub struct Status { valid: bool }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    for (name, expected) in [
+        (
+            "Packet",
+            "```bx\npub struct Packet\n```\n\nOne **packet**.\n\nReady for transfer.",
+        ),
+        (
+            "Ready {",
+            "```bx\npub struct Ready\n```\n\n**Ready** for a transfer.",
+        ),
+        ("Status", "```bx\npub struct Status\n```"),
+    ] {
+        let hover = editor.query("hover", cursor(&uri, source, name))?;
+        assert_eq!(hover["contents"]["value"], expected, "{name}");
+    }
+    editor.shutdown()
+}
+
+#[test]
 fn hover_ranges_are_utf16_and_exclude_comments() -> TestResult {
     let dir = tempdir()?;
     let folder = Url::from_directory_path(dir.path()).unwrap();
@@ -710,6 +851,64 @@ fn hover_ranges_are_utf16_and_exclude_comments() -> TestResult {
     editor.change(&uri, 2, &changed)?;
     let hover = editor.query("hover", cursor(&uri, &changed, "x }"))?;
     assert_eq!(hover["contents"]["value"], "```bx\nx:u16\n```");
+    editor.shutdown()
+}
+
+#[test]
+fn unannotated_dslx_constant_navigates_to_its_constructor_and_field() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("reader.bx")?;
+    let library = folder.join("wire.x")?;
+    let wire = r#"pub struct Packet { valid: bool }
+pub const DEFAULT = Packet { valid: true };"#;
+    fs::write(dir.path().join("wire.x"), wire)?;
+    let source = "use wire::DEFAULT; fn read() -> bool { DEFAULT.valid }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    for (method, occurrence, declaration) in [
+        ("typeDefinition", "DEFAULT.valid", "Packet {"),
+        ("definition", "valid }", "valid: bool"),
+    ] {
+        let target = editor.query(method, cursor(&uri, source, occurrence))?;
+        assert_eq!(target["uri"], json!(library), "{occurrence}");
+        assert_eq!(
+            target["range"]["start"],
+            cursor(&library, wire, declaration)["position"],
+            "{occurrence}"
+        );
+    }
+    editor.shutdown()
+}
+
+#[test]
+fn field_references_include_imported_dslx_function_bodies() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("reader.bx")?;
+    let library = folder.join("wire.x")?;
+    let wire = r#"pub struct Packet { valid: bool }
+type Byte = u8;
+pub fn read(p: Packet) -> bool {
+    let shifted = Byte:4 >> u32:1;
+    p.valid && shifted == Byte:2
+}
+pub fn other(valid: bool) -> bool { valid }"#;
+    fs::write(dir.path().join("wire.x"), wire)?;
+    let source = "use wire::Packet; fn test(p: Packet) -> bool { p.valid }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    let mut at = cursor(&uri, source, "valid }");
+    at["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", at)?;
+    let refs = refs.as_array().ok_or("expected references")?;
+    assert_eq!(refs.len(), 2, "{refs:?}");
+    assert_eq!(refs[0]["uri"], json!(uri));
+    assert_eq!(refs[1]["uri"], json!(library));
+    assert_eq!(
+        refs[1]["range"]["start"],
+        cursor(&library, wire, "valid &&")["position"]
+    );
     editor.shutdown()
 }
 
