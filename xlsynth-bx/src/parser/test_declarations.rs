@@ -261,11 +261,12 @@ impl Parser<'_> {
 
     pub(super) fn assert_eq_arguments(&mut self) -> Result<(ParsedExpr, ParsedExpr), String> {
         self.expect("(")?;
-        let actual = self.expr()?;
-        self.expect(",")?;
-        let expected = self.expr()?;
-        self.expect(")")?;
-        Ok((actual, expected))
+        let call = self.ordinary_call("assert_eq".to_owned(), /* assertion_label= */ false)?;
+        let [actual, expected] = call
+            .args
+            .try_into()
+            .map_err(|_| self.error("assert_eq expects exactly two arguments"))?;
+        Ok((actual.expr, expected.expr))
     }
 
     /// Neither a unit-test function nor a function property can drive a clock.
@@ -814,6 +815,45 @@ struct Wrap<T: type> { v: T }
         )?;
         assert!(matches!(&module.tests[0].statements[1].kind,
             TestStmtKind::Property(Expr::Name(name)) if name == "assert_eq"));
+        Ok(())
+    }
+
+    #[test]
+    fn assertions_accept_one_optional_trailing_comma() -> Result<(), String> {
+        for kind in ["fn", "block"] {
+            for (plain, trailing) in [
+                ("assert_eq(u8:1, u8:1)", "assert_eq(u8:1, u8:1,)"),
+                ("assert!(true)", "assert!(true,)"),
+                (r#"assert!(true, "ok")"#, r#"assert!(true, "ok",)"#),
+                (r#"assert!(true, "")"#, r#"assert!(true, "",)"#),
+            ] {
+                let plain = parse_module(&format!("#[test] {kind} t() {{ {plain}; }}"))?;
+                let trailing = parse_module(&format!("#[test] {kind} t() {{ {trailing}; }}"))?;
+                if kind == "fn" {
+                    assert_eq!(
+                        plain.tests[0].function.as_ref().unwrap().body,
+                        trailing.tests[0].function.as_ref().unwrap().body
+                    );
+                } else {
+                    assert_eq!(
+                        plain.tests[0].statements[0].kind,
+                        trailing.tests[0].statements[0].kind
+                    );
+                }
+            }
+            for invalid in [
+                "assert_eq(u8:1,)",
+                "assert_eq(u8:1, u8:1,,)",
+                "assert_eq(u8:1, u8:1, u8:1)",
+                "assert!(,)",
+                "assert!(true,,)",
+                r#"assert!(true, "ok",,)"#,
+                r#"assert!(true, "ok", "extra")"#,
+            ] {
+                let source = format!("#[test] {kind} t() {{ {invalid}; }}");
+                assert!(parse_module(&source).is_err(), "{source}");
+            }
+        }
         Ok(())
     }
 

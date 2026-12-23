@@ -28,6 +28,30 @@ fn run(source: &str) -> Result<BxTestReport, String> {
 }
 
 #[test]
+fn source_test_assertions_accept_trailing_commas() -> Result<(), String> {
+    let report = run(r#"
+#[test] fn pure() {
+    assert_eq(
+        u8:2 + u8:3,
+        u8:5,
+    );
+    assert!(true,);
+    assert!(true, "pure",)
+}
+#[test] block clocked() {
+    tick!();
+    assert_eq(true, true,);
+    assert!(true, "clocked",);
+}
+"#)?;
+    assert_eq!(report.tests.len(), 2);
+    for test in &report.tests {
+        assert_eq!(test.failure, None, "{}", test.name);
+    }
+    Ok(())
+}
+
+#[test]
 fn one_edge_advances_all_children_and_procedural_lets_take_snapshots() -> Result<(), String> {
     let source = r#"
 struct Sample { data: u8, valid: bool }

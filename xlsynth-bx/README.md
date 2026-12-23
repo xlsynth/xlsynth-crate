@@ -439,7 +439,8 @@ names the assertion in Block IR and generated SystemVerilog. Choose a name
 unique within the block, such as `reserved_payload`. It must start with an
 ASCII letter or underscore and contain only ASCII letters, digits, and
 underscores. SystemVerilog keywords are reserved.
-You can also write `assert!(predicate);`. Failures report the BX line and column
+You can also write `assert!(predicate);`. A trailing comma is optional in
+either form. Failures report the BX line and column
 and include the source filename when available.
 
 ```text
@@ -1306,7 +1307,8 @@ xlsynth-driver block2sv checksum.ir > checksum.sv
 Put a `#[test] fn` beside the function it exercises. A test takes no
 arguments and returns `()` (the default when you omit `-> ()`). Its body
 uses ordinary function scope and type inference. You can check results with
-`assert_eq(actual, expected)` and `assert!(condition)`.
+`assert_eq(actual, expected)` and `assert!(condition)`. Both assertion forms
+allow an optional trailing comma after the last argument.
 
 ```text
 fn twice(x: u8) -> u8 { x + x }
