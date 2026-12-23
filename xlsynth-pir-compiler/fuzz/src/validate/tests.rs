@@ -127,6 +127,28 @@ fn reference(x: bits[33] id=6) -> (bits[34], bits[6], bits[6]) {
     expect_counterexample(f, &clif);
 }
 
+/// Switching just the high half of a signed multiply to unsigned must fail.
+#[test]
+fn high_product_preserves_operand_signedness() {
+    let package = Parser::new(
+        r#"package multiply
+fn f(x: bits[64] id=1, y: bits[2] id=2) -> bits[128] {
+  ret product: bits[128] = smul(x, y, id=3)
+}
+"#,
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let f = package.get_fn("f").unwrap();
+    let mut clif = lower_to_clif(f).unwrap().entry_function().clone();
+    check(f, &clif, 0..0).unwrap();
+    let high = unique_inst(&clif, Opcode::Smulhi);
+    let args = clif.dfg.inst_args(high);
+    let (x, y) = (args[0], args[1]);
+    clif.dfg.replace(high).umulhi(x, y);
+    expect_counterexample(f, &clif);
+}
+
 #[test]
 fn removing_shift_guard_exposes_native_modulo_count() {
     for function in shift_samples(32, 32, 32) {
@@ -354,6 +376,40 @@ top fn f(xs: bits[65][3] id=5) -> bits[65][3] {
     assert!(matches!(
         super::check(f, code.entry_function(), 0..code.scratch_bytes, &code.literal_data),
         Err(Finding::Failure(msg)) if msg.starts_with("counterexample")
+    ));
+}
+
+#[test]
+fn vector_load_checks_the_entire_literal() {
+    let package = Parser::new(
+        r#"package wide
+fn fields() -> (bits[64], bits[64]) {
+  a: bits[64] = literal(value=0x1234, id=1)
+  b: bits[64] = literal(value=0x5678, id=2)
+  ret result: (bits[64], bits[64]) = tuple(a, b, id=3)
+}
+"#,
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let f = package.get_fn("fields").unwrap();
+    let code = lower_to_clif(f).unwrap();
+    let verify = |clif: &Function| super::check(f, clif, 0..code.scratch_bytes, &code.literal_data);
+    let mut clif = code.entry_function().clone();
+    verify(&clif).unwrap();
+    let copy = unique_inst(&clif, Opcode::Load);
+    assert_eq!(
+        clif.dfg.value_type(clif.dfg.first_result(copy)),
+        types::I8X16
+    );
+    // A one-byte displacement makes only the last byte out of bounds.
+    let InstructionData::Load { offset, .. } = &mut clif.dfg.insts[copy] else {
+        unreachable!();
+    };
+    *offset = 1.into();
+    assert!(matches!(
+        verify(&clif),
+        Err(Finding::Failure(msg)) if msg.starts_with("ABI access out of bounds")
     ));
 }
 

@@ -50,6 +50,19 @@ fn wide_bits(text: &str) -> IrValue {
     IrValue::parse_typed(text).unwrap()
 }
 
+/// Inspect the emitted CLIF before Cranelift's own optimization passes.
+fn lowered_opcodes(ir: &str) -> Vec<Opcode> {
+    let package = Parser::new(ir).parse_and_validate_package().unwrap();
+    let clif = lower_to_clif(package.get_fn("f").unwrap()).unwrap();
+    let function = clif.entry_function();
+    function
+        .layout
+        .blocks()
+        .flat_map(|block| function.layout.block_insts(block))
+        .map(|inst| function.dfg.insts[inst].opcode())
+        .collect()
+}
+
 fn array(width: usize, values: &[u64]) -> IrValue {
     IrValue::make_array(
         &values
@@ -1149,6 +1162,49 @@ fn f(x: bits[3] id=1, y: bits[3] id=2) -> bits[3] {
 }
 
 #[test]
+fn scalar_bitwise_and_concat_preserve_padding_without_remasking() {
+    let ir = r#"package test
+
+fn f(x: bits[5] id=1, y: bits[5] id=2) -> bits[15] {
+  both: bits[5] = and(x, y, id=3)
+  either: bits[5] = or(x, y, id=4)
+  different: bits[5] = xor(x, y, id=5)
+  ret joined: bits[15] = concat(both, either, different, id=6)
+}
+"#;
+    assert_matches_evaluator(
+        ir,
+        &[
+            vec![bits(5, 31), bits(5, 10)],
+            vec![bits(5, 0), bits(5, 31)],
+        ],
+    );
+    // Only the two input loads need masks.
+    let ops = lowered_opcodes(ir);
+    assert_eq!(ops.iter().filter(|&&op| op == Opcode::BandImm).count(), 2);
+}
+
+#[test]
+fn inverted_bits_do_not_spill_into_adjacent_concat_fields() {
+    assert_matches_evaluator(
+        r#"package test
+
+fn f(x: bits[65] id=1, y: bits[3] id=2, z: bits[3] id=3) -> bits[13] {
+  index: bits[7] = encode(x, id=4)
+  a: bits[3] = nand(y, z, id=5)
+  b: bits[3] = nor(y, z, id=6)
+  ret joined: bits[13] = concat(index, a, b, id=7)
+}
+"#,
+        &[vec![
+            wide_bits("bits[65]:0x1_0000_0000_0000_0002"),
+            bits(3, 7),
+            bits(3, 7),
+        ]],
+    );
+}
+
+#[test]
 fn lowers_bitwise_comparison_extension_and_slice_nodes() {
     let compiler = compile(
         r#"package test
@@ -1361,6 +1417,50 @@ fn f(lhs: bits[10] id=1, rhs: bits[9] id=2) -> bits[6] {
             vec![bits(10, 0x201), bits(9, 0x1ff)],
         ],
     );
+}
+
+#[test]
+fn scalar_select_compares_only_nonfallback_cases() {
+    for (width, cases, comparisons) in [
+        (1, "cases=[a, b]", 0),
+        (1, "cases=[a], default=b", 0),
+        (2, "cases=[a, b, c, d]", 3),
+        (3, "cases=[a, b, c], default=d", 3),
+    ] {
+        let ir = format!(
+            r#"package test
+
+fn f(s: bits[{width}] id=1, a: bits[8] id=2, b: bits[8] id=3, c: bits[8] id=4, d: bits[8] id=5) -> bits[8] {{
+  ret chosen: bits[8] = sel(s, {cases}, id=6)
+}}
+"#
+        );
+        let args = (0..1 << width)
+            .map(|s| {
+                vec![
+                    bits(width, s),
+                    bits(8, 1),
+                    bits(8, 2),
+                    bits(8, 3),
+                    bits(8, 4),
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_matches_evaluator(&ir, &args);
+        let ops = lowered_opcodes(&ir);
+        assert_eq!(
+            ops.iter()
+                .filter(|&&op| matches!(op, Opcode::Icmp | Opcode::IcmpImm))
+                .count(),
+            comparisons,
+            "{cases}"
+        );
+        assert_eq!(
+            ops.iter().filter(|&&op| op == Opcode::Select).count(),
+            comparisons.max(1),
+            "{cases}"
+        );
+    }
 }
 
 #[test]
@@ -2425,6 +2525,45 @@ fn f(x: bits[129] id=1, y: bits[129] id=2, c: bits[1] id=3) -> (bits[129], bits[
     );
 }
 
+/// Padding a scalar to two limbs should only write the scalar and a zero.
+#[test]
+fn wide_concat_skips_literal_zero_padding_and_stores_each_limb_once() {
+    let ir = r#"package test
+
+fn f(x: bits[32] id=1) -> bits[128] {
+  pad: bits[96] = literal(value=0, id=2)
+  ret result: bits[128] = concat(pad, x, id=3)
+}
+"#;
+    assert_matches_evaluator(ir, &[vec![bits(32, 0xcafe_babe)]]);
+    let ops = lowered_opcodes(ir);
+    assert!(
+        !ops.contains(&Opcode::Bor),
+        "zero padding should require no merges"
+    );
+    assert_eq!(ops.iter().filter(|&&op| op == Opcode::Store).count(), 2);
+}
+
+#[test]
+fn wide_concat_carries_unaligned_limbs_across_fields() {
+    assert_matches_evaluator(
+        r#"package test
+
+fn f(hi: bits[129] id=1, mid: bits[64] id=2, empty: bits[0] id=3, a: bits[33] id=4, b: bits[31] id=5) -> bits[353] {
+  pad: bits[96] = literal(value=0, id=6)
+  ret result: bits[353] = concat(hi, mid, pad, a, empty, b, id=7)
+}
+"#,
+        &[vec![
+            wide_bits("bits[129]:0x1_0123_4567_89ab_cdef_fedc_ba98_7654_3210"),
+            bits(64, 0xdead_beef_0123_4567),
+            bits(0, 0),
+            bits(33, 0x1_1234_5678),
+            bits(31, 0x7654_3210),
+        ]],
+    );
+}
+
 #[test]
 fn wide_runtime_backed_operations_match_evaluator() {
     assert_matches_evaluator(
@@ -2474,6 +2613,54 @@ fn assert_direct_lowering(ir: &str) {
         }
     }
     assert_eq!(clif.scratch_bytes, 0);
+}
+
+/// Direct products must not reserve runtime scratch or call a helper, even
+/// when only a low portion of a much wider input can affect the result.
+#[test]
+fn wide_multiply_matches_evaluator_across_limb_boundaries() {
+    for (lhs, rhs, width) in [
+        (64, 64, 128),
+        (63, 47, 97),
+        (1, 64, 65),
+        (0, 65, 128),
+        (65, 7, 128),
+        (64, 65, 127),
+        (99, 73, 128),
+        (128, 128, 65),
+        (191, 11, 37),
+        (65, 65, 0),
+        (65, 64, 129),
+        (129, 97, 257),
+    ] {
+        let inputs = |bits| {
+            [
+                IrValue::all_ones_bits(bits),
+                IrValue::from_bits(&IrBits::from_lsb_fn(bits, |i| i + 1 == bits)),
+                IrValue::from_bits(&IrBits::from_lsb_fn(bits, |i| i % 3 == 0 && i + 1 < bits)),
+            ]
+        };
+        let mut args = Vec::new();
+        for x in inputs(lhs) {
+            for y in inputs(rhs) {
+                args.push(vec![x.clone(), y]);
+            }
+        }
+        for op in ["umul", "smul"] {
+            let ir = format!(
+                r#"package test
+
+fn f(x: bits[{lhs}] id=1, y: bits[{rhs}] id=2) -> bits[{width}] {{
+  ret product: bits[{width}] = {op}(x, y, id=3)
+}}
+"#
+            );
+            assert_matches_evaluator(&ir, &args);
+            if width <= 128 {
+                assert_direct_lowering(&ir);
+            }
+        }
+    }
 }
 
 /// A scalar one_hot needs at most one select for the all-zero sentinel.

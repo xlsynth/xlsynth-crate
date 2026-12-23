@@ -47,6 +47,14 @@ The same local passes run on standalone functions and block graphs. Block
 scheduling retains output, register-write and event roots. CLIF capture
 uses the JIT pipeline. AOT compilation keeps its original call graph.
 
+During Cranelift lowering, scalar values have zero bits above their PIR
+width. This lets bitwise AND, OR, XOR and concat omit a final mask. A
+one-bit selector can serve directly as the condition for a two-way select.
+Wide concats assemble each 64-bit word before storing it. Signed and
+unsigned products up to 128 bits use native instructions. Larger products
+use an allocation-free runtime loop over 64-bit words that stops at the
+requested width.
+
 Use `initial_state(RegisterInit::AllZeros)`, seeded `Random`, or `Supplied`
 register values to start. Pass the state and one `IrValue` per data input to
 `step`. The `inputs()`, `outputs()`, and `registers()` slices describe the

@@ -2750,6 +2750,7 @@ fn needs_materialized_destination(node: &ir::Node, layout: &NativeValueLayout) -
 enum ComputedValue {
     /// The block builder only consumes these via tuple_index projections.
     BlockResults(cranelift_codegen::ir::Inst),
+    /// Bits above the PIR width in the CLIF integer are always zero.
     Scalar(Value),
     ScalarAddress {
         pointer: Value,
@@ -3756,6 +3757,20 @@ fn lower_function(
                     node_destination,
                 )?
             }
+            NodePayload::Binop(op @ (Binop::Umul | Binop::Smul), lhs, rhs)
+                if use_limb_multiply(function, node) =>
+            {
+                lower_limb_multiply(
+                    builder,
+                    computed_value_for(&values, *lhs)?,
+                    &NativeValueLayout::from_type(&function.get_node(*lhs).ty)?,
+                    computed_value_for(&values, *rhs)?,
+                    &NativeValueLayout::from_type(&function.get_node(*rhs).ty)?,
+                    *op == Binop::Smul,
+                    &layout,
+                    node_destination,
+                )?
+            }
             NodePayload::Binop(
                 op @ (Binop::Umul
                 | Binop::Smul
@@ -4383,7 +4398,10 @@ fn lower_function(
         && plan.result_layout.byte_count() != 0
     {
         let result = computed_value_for(&values, ret)?;
-        store_value_to_storage(builder, output_pointer, result, &plan.result_layout)?;
+        // A wide concat can already have written every limb to the result.
+        if !matches!(result, ComputedValue::Address(src) if src == output_pointer) {
+            store_value_to_storage(builder, output_pointer, result, &plan.result_layout)?;
+        }
     }
     if plan.internal_abi.is_some() {
         let mut results = Vec::new();
@@ -4928,6 +4946,19 @@ fn layout_contains_wide_bits(layout: &NativeValueLayout) -> bool {
     }
 }
 
+/// Keep scalar multiplies on the scalar path. When a wide value is
+/// involved, emit at most two result limbs directly, even for wider inputs.
+fn use_limb_multiply(function: &ir::NodeGraph, node: &ir::Node) -> bool {
+    let NodePayload::Binop(Binop::Umul | Binop::Smul, lhs, rhs) = node.payload else {
+        return false;
+    };
+    let is_wide = |ty: &Type| matches!(ty, Type::Bits(width) if *width > LIMB_BITS);
+    matches!(node.ty, Type::Bits(width) if width <= 2 * LIMB_BITS)
+        && (is_wide(&node.ty)
+            || is_wide(&function.get_node(lhs).ty)
+            || is_wide(&function.get_node(rhs).ty))
+}
+
 /// Returns whether lowering needs scratch storage for a runtime bits callback.
 fn function_uses_runtime_bits_callback(
     function: &ir::NodeGraph,
@@ -4950,7 +4981,7 @@ fn function_uses_runtime_bits_callback(
                 _
             )
         );
-        if !may_call_runtime {
+        if !may_call_runtime || use_limb_multiply(function, node) {
             continue;
         }
         let result_layout = NativeValueLayout::from_type(&node.ty)?;
@@ -5863,6 +5894,44 @@ fn lower_wide_nary(
     Ok(())
 }
 
+/// Multiply modulo the result width. A pair of scalar inputs only needs
+/// the low and high halves of one machine multiply. For wider inputs the
+/// two cross products contribute only their low halves to the high limb.
+#[allow(clippy::too_many_arguments)]
+fn lower_limb_multiply<'a>(
+    builder: &mut FunctionBuilder<'a>,
+    lhs: ComputedValue,
+    lhs_layout: &NativeValueLayout,
+    rhs: ComputedValue,
+    rhs_layout: &NativeValueLayout,
+    signed: bool,
+    result_layout: &NativeValueLayout,
+    destination: impl FnOnce(&mut FunctionBuilder<'a>) -> Result<Value, CompilerError>,
+) -> Result<ComputedValue, CompilerError> {
+    let a = load_extended_bits_limb(builder, lhs.clone(), lhs_layout, 0, signed)?;
+    let b = load_extended_bits_limb(builder, rhs.clone(), rhs_layout, 0, signed)?;
+    lower_bits_from_limbs(builder, result_layout, destination, |builder, limb| {
+        if limb == 0 {
+            return Ok(builder.ins().imul(a, b));
+        }
+        debug_assert_eq!(limb, 1);
+        if signed && !is_wide_bits(lhs_layout) && !is_wide_bits(rhs_layout) {
+            return Ok(builder.ins().smulhi(a, b));
+        }
+        // In base 2^64 the low digits are unsigned even for signed operands.
+        // Sign extension is already present in the high digits.
+        let mut high = builder.ins().umulhi(a, b);
+        for (value, layout, other) in [(&lhs, lhs_layout, b), (&rhs, rhs_layout, a)] {
+            if signed || is_wide_bits(layout) {
+                let digit = load_extended_bits_limb(builder, value.clone(), layout, 1, signed)?;
+                let cross = builder.ins().imul(digit, other);
+                high = builder.ins().iadd(high, cross);
+            }
+        }
+        Ok(high)
+    })
+}
+
 fn lower_wide_add_sub(
     builder: &mut FunctionBuilder<'_>,
     destination: Value,
@@ -6016,6 +6085,7 @@ fn lower_wide_comparison(
         .select(signs_differ, signed_if_different, unsigned))
 }
 
+/// Assemble each concat limb from low to high in SSA, storing it only once.
 fn lower_wide_concat(
     builder: &mut FunctionBuilder<'_>,
     function: &ir::NodeGraph,
@@ -6024,55 +6094,58 @@ fn lower_wide_concat(
     values: &[Option<ComputedValue>],
     result_layout: WideBitsLayout,
 ) -> Result<(), CompilerError> {
-    write_zero_value_to_storage(
-        builder,
-        destination,
-        &NativeValueLayout::WideBits(result_layout),
-    )?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    let mut partial = zero;
     let mut offset = 0usize;
-    for arg in args.iter().rev() {
-        let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
+    for &arg in args.iter().rev() {
+        let node = function.get_node(arg);
+        let arg_layout = NativeValueLayout::from_type(&node.ty)?;
         let arg_width = bits_bit_count(&arg_layout)?;
-        let arg_value = computed_value_for(values, *arg)?;
-        for source_limb in 0..arg_width.div_ceil(64) {
-            let value = load_raw_bits_limb(builder, arg_value.clone(), &arg_layout, source_limb)?;
-            let destination_limb = (offset / 64) + source_limb;
-            let shift = offset % 64;
-            if destination_limb < result_layout.limb_count {
-                let current = load_wide_limb(builder, destination, destination_limb);
-                let positioned = if shift == 0 {
-                    value
-                } else {
-                    builder.ins().ishl_imm(value, shift as i64)
-                };
-                let combined = builder.ins().bor(current, positioned);
-                store_wide_limb(
-                    builder,
-                    destination,
-                    result_layout,
-                    destination_limb,
-                    combined,
-                );
-            }
-            if shift != 0 && destination_limb + 1 < result_layout.limb_count {
-                let current = load_wide_limb(builder, destination, destination_limb + 1);
-                let positioned = builder.ins().ushr_imm(value, (64 - shift) as i64);
-                let combined = builder.ins().bor(current, positioned);
-                store_wide_limb(
-                    builder,
-                    destination,
-                    result_layout,
-                    destination_limb + 1,
-                    combined,
-                );
-            }
+        if arg_width == 0 {
+            continue;
         }
-        offset += arg_width;
+        if matches!(&node.payload, NodePayload::Literal(v) if v.bits_equals_u64_value(0)) {
+            // Padding can complete a partial limb and fill further limbs.
+            let end = offset + arg_width;
+            for limb in offset / LIMB_BITS..end / LIMB_BITS {
+                store_wide_limb(builder, destination, result_layout, limb, partial);
+                partial = zero;
+            }
+            offset = end;
+            continue;
+        }
+        let arg_value = computed_value_for(values, arg)?;
+        for source_limb in 0..arg_width.div_ceil(LIMB_BITS) {
+            let value = load_raw_bits_limb(builder, arg_value.clone(), &arg_layout, source_limb)?;
+            let shift = offset % LIMB_BITS;
+            let width = (arg_width - source_limb * LIMB_BITS).min(LIMB_BITS);
+            partial = if shift == 0 {
+                value
+            } else {
+                let low = builder.ins().ishl_imm(value, shift as i64);
+                builder.ins().bor(partial, low)
+            };
+            if shift + width >= LIMB_BITS {
+                let limb = offset / LIMB_BITS;
+                store_wide_limb(builder, destination, result_layout, limb, partial);
+                // Only a straddling source limb has a high part to carry.
+                partial = if shift + width > LIMB_BITS {
+                    builder.ins().ushr_imm(value, (LIMB_BITS - shift) as i64)
+                } else {
+                    zero
+                };
+            }
+            offset += width;
+        }
     }
     if offset != result_layout.bit_count {
         return Err(CompilerError::InvalidFunction(
             "concat operands do not fill wide result type".into(),
         ));
+    }
+    if !offset.is_multiple_of(LIMB_BITS) {
+        let limb = offset / LIMB_BITS;
+        store_wide_limb(builder, destination, result_layout, limb, partial);
     }
     Ok(())
 }
@@ -6207,11 +6280,12 @@ fn lower_nary(
             NaryOp::Concat => unreachable!("concat is handled before bitwise reduction"),
         };
     }
-    result = match op {
-        NaryOp::Nand | NaryOp::Nor => builder.ins().bnot(result),
-        _ => result,
-    };
-    Ok(mask_value(builder, result, layout))
+    // AND, OR and XOR preserve zero padding. Only inversion sets those bits.
+    if matches!(op, NaryOp::Nand | NaryOp::Nor) {
+        let inverted = builder.ins().bnot(result);
+        result = mask_value(builder, inverted, layout);
+    }
+    Ok(result)
 }
 
 /// Share comparison semantics between the scalar and bit-sliced emitters.
@@ -6430,7 +6504,8 @@ fn lower_concat(
             node.text_id
         )));
     }
-    Ok(mask_value(builder, result, layout))
+    // The zero-padded operands occupy exactly the declared result bits.
+    Ok(result)
 }
 
 /// Lowers a zero-filled dynamic bit slice without allowing a backend overshift.
@@ -7557,9 +7632,17 @@ fn lower_sel(
     values: &mut [Option<ComputedValue>],
     layout: &NativeValueLayout,
 ) -> Result<ComputedValue, CompilerError> {
-    let initial = default
-        .or_else(|| cases.last().copied())
-        .ok_or_else(|| CompilerError::InvalidFunction("sel requires a case or default".into()))?;
+    // Without a default, the verifier guarantees exhaustive cases. Use
+    // the last one as the fallback and omit its comparison.
+    let (initial, cases) = match default {
+        Some(default) => (default, cases),
+        None => {
+            let (&last, rest) = cases.split_last().ok_or_else(|| {
+                CompilerError::InvalidFunction("sel requires a case or default".into())
+            })?;
+            (last, rest)
+        }
+    };
     let mut result = computed_value_for(values, initial)?;
     if cases.is_empty() || layout.byte_count() == 0 {
         // Scalar selects own register values, not storage aliases. In
@@ -7573,17 +7656,38 @@ fn lower_sel(
         };
     }
     let selector_layout = NativeValueLayout::from_type(&function.get_node(selector).ty)?;
-    let selector_index = lower_dynamic_bit_offset(
-        builder,
-        computed_value_for(values, selector)?,
-        &selector_layout,
-        cases.len(),
-    )?;
+    let (index_value, in_bounds) = if let NativeValueLayout::Scalar(scalar) = selector_layout {
+        let value = scalar_value_for(builder, values, selector)?;
+        if scalar.bit_count == 1 {
+            // Case zero is the false value. The fallback is case one.
+            return selected_value(
+                builder,
+                scratch_pointer,
+                scratch_plan,
+                value,
+                result,
+                Some(computed_value_for(values, cases[0])?),
+                layout,
+            );
+        }
+        (value, None)
+    } else {
+        // A wide selector must not match a case on its low limb alone.
+        let offset = lower_dynamic_bit_offset(
+            builder,
+            computed_value_for(values, selector)?,
+            &selector_layout,
+            cases.len(),
+        )?;
+        (offset.low_bits, Some(offset.in_bounds))
+    };
     for (index, case) in cases.iter().enumerate().rev() {
-        let selected = builder
+        let mut selected = builder
             .ins()
-            .icmp_imm(IntCC::Equal, selector_index.low_bits, index as i64);
-        let selected = builder.ins().band(selector_index.in_bounds, selected);
+            .icmp_imm(IntCC::Equal, index_value, index as i64);
+        if let Some(in_bounds) = in_bounds {
+            selected = builder.ins().band(in_bounds, selected);
+        }
         result = selected_value(
             builder,
             scratch_pointer,
@@ -8252,7 +8356,11 @@ fn pointer_at_offset(builder: &mut FunctionBuilder<'_>, pointer: Value, offset: 
     }
 }
 
-const INLINE_MEMORY_COPY_MAX_BYTE_COUNT: usize = 32;
+/// Load at most eight full SIMD chunks before the first store.
+const INLINE_MEMORY_COPY_MAX_BYTE_COUNT: usize = 128;
+// A 128-byte copy adds sixteen load/store instructions. Limit code growth
+// in large unrolled functions by keeping only the smallest copies inline.
+const INLINE_COPY_INSTRUCTION_LIMIT: usize = 1024;
 
 #[derive(Clone, Copy)]
 enum MemoryCopyOverlap {
@@ -8304,7 +8412,10 @@ fn emit_memory_copy_with_overlap(
     if byte_count == 0 {
         return Ok(());
     }
-    if byte_count <= INLINE_MEMORY_COPY_MAX_BYTE_COUNT {
+    if byte_count <= 32
+        || (byte_count <= INLINE_MEMORY_COPY_MAX_BYTE_COUNT
+            && builder.func.dfg.num_insts() < INLINE_COPY_INSTRUCTION_LIMIT)
+    {
         return emit_inline_memory_copy(builder, destination, source, byte_count);
     }
     let pointer_type = builder.func.dfg.value_type(destination);
@@ -8348,7 +8459,9 @@ fn emit_inline_memory_copy(
     let mut offset = 0usize;
     while offset < byte_count {
         let remaining = byte_count - offset;
-        let ty = if remaining >= 8 {
+        let ty = if remaining >= 16 {
+            types::I8X16
+        } else if remaining >= 8 {
             types::I64
         } else if remaining >= 4 {
             types::I32
