@@ -1699,6 +1699,21 @@ accepted transactions and check the head through stalls as in the
 
 Use `parse_module` to inspect BX syntax without reading imports. For a source file with library imports, `parse_module_with_options` uses the exported declarations to distinguish multi-callback template calls from comma-separated comparisons. It also resolves whether the qualifier in `head::from_bits(x)` or `map(xs, head::to_bits)` denotes a directly imported type or a module exporting a function. Pass the parsed module and the same search paths to `check_module_with_options` to inspect its checked declarations. The checker resolves BX and DSLX module imports and accepts signatures for prelinked externs. Pass the checked result to `lower_module`, or use `compile` for all three stages. Supply a PIR package containing your externs, or `empty_package("design")` when all calls use local definitions or imports.
 
+For source-aware tools, `parse_module_with_locations` returns a module in
+`value` and a token index in `locations`. Named declarations, parameters,
+fields, variants and use leaves carry their own `location`. For example,
+`function.location.as_ref()` gives the original UTF-8 byte ranges of the
+name and declaration. The ranges follow the node when cloned or reordered
+and do not affect equality or hashing. The index preserves written syntax
+such as separate `impl` blocks, lexical scopes, initializers and selectors.
+A syntax error retains locations for the parsed prefix.
+
+`function.location.doc_comment()` returns the normalized text and original
+byte range of adjacent `///` or `/** ... */` documentation. Outer attributes
+may appear between the documentation and the declaration. A blank line breaks
+the association. The more general `leading_comment` field also retains ordinary
+standalone `//` comments, with `is_doc` set to false.
+
 ```rust
 use xlsynth_bx::{compile, ResetBehavior};
 use xlsynth_pir::ir_parser::Parser;
@@ -1948,7 +1963,13 @@ fn as_header(x: Payload) -> Header { x }
 
 `compile_with_source` checks imports with the native DSLX frontend so it can return the original checked type annotations alongside the lowered package. For native checking, BX gives DSLX a private copy of the snapshot with relocated import paths, so DSLX evaluates dimensions and specializes functions against the selected modules. Emitted IR uses the original module names and source positions. For separate checking and lowering, pass the same options to `check_module_with_options`. The checked module retains the imported type definitions and function implementations, so `lower_module` uses the sources resolved at check time.
 
-BX checks the arguments, then asks the DSLX typechecker to infer the concrete function signature. Here `std::umul` returns `u13` because its result width is the sum of the operand widths. A call with `u8` and `u12` in the same block gets a separate `u20` specialization. Write a standalone integer argument with its type, as in `std::round_up_to_nearest(x, u32:4)`.
+BX asks the DSLX typechecker to infer the concrete function signature. Here `std::umul` returns `u13` because its result width is the sum of the operand widths. A call with `u8` and `u12` in the same block gets a separate `u20` specialization.
+
+A bare integer argument takes its width and signedness from the parameter.
+For example, `std::round_up_to_nearest(x, 4)` takes a `u32` as its second
+argument. For a parametric function, another argument can determine the type:
+in `std::ceil_div(x, 4)`, both arguments have the same unsigned width.
+If the width is independent, specify it explicitly, as in `std::umul(x, u5:3)`.
 
 An imported DSLX function accepts an explicit prefix of type and value
 parametrics in declaration order. This DSLX helper returns the supplied

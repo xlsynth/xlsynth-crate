@@ -2,14 +2,18 @@
 
 //! Parse source tests and their procedural control flow.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use super::{Braces, Parser, PatternSite, ValueContext, is_identifier};
 use crate::ast::{Expr, QuickCheckSignature, TestDecl, TestKind, TestStmt, TestStmtKind, Type};
 
 impl Parser<'_> {
     /// Parse a test using its declaration's normal expression dialect.
-    pub(super) fn test_declaration(&mut self, quickcheck: bool) -> Result<TestDecl, String> {
+    pub(super) fn test_declaration(
+        &mut self,
+        quickcheck: bool,
+        keyword: usize,
+    ) -> Result<TestDecl, String> {
         let kind = if !quickcheck && self.eat("fn") {
             self.value_context = ValueContext::DslxItem;
             TestKind::Function
@@ -22,6 +26,7 @@ impl Parser<'_> {
         } else {
             return Err(self.error("expected private fn or block after #[test]"));
         };
+        self.begin_item_at(self.pos - 1, self.pos, false, keyword);
         let position = self.position_at(self.tokens[self.pos].start);
         let name = self.ident()?;
         if self.peek(0) == "<" {
@@ -29,7 +34,7 @@ impl Parser<'_> {
         }
         self.expect("(")?;
         let signature = if quickcheck {
-            let params = self.list(")", Self::param)?;
+            let params = self.list(")", Self::local_param)?;
             for param in &params {
                 self.shadow_callable(&param.name);
             }
@@ -54,12 +59,14 @@ impl Parser<'_> {
             }
             None
         };
+        self.record_signature(None);
         self.expect("{")?;
         let statements = self.test_body(kind, quickcheck)?;
         self.value_context = ValueContext::Block;
         self.forward_callables = false;
         self.needs_block_source = false;
         Ok(TestDecl {
+            location: self.item_location(),
             kind,
             name,
             position,
@@ -163,16 +170,18 @@ impl Parser<'_> {
             return Err(self.error("clocked stimulus requires a #[test] block"));
         }
         if self.eat("reg") {
+            let id = self.pos;
             let param = self.param()?;
             let init = if self.eat("=") {
                 Some(self.expr()?.value)
             } else {
                 None
             };
+            self.record_value_binding(id, param.ty.name_token);
             self.shadow_callable(&param.name);
             return Ok(TestStmtKind::Reg {
                 name: param.name,
-                ty: param.ty,
+                ty: param.ty.value,
                 init,
             });
         }
@@ -211,7 +220,7 @@ impl Parser<'_> {
             return Ok(TestStmtKind::AssertEq { actual, expected });
         }
         if self.eat("for") {
-            let mut names = BTreeSet::new();
+            let mut names = BTreeMap::new();
             let pattern = self.binding_pattern(
                 &mut names,
                 self.identifier_predicate(),
@@ -222,9 +231,7 @@ impl Parser<'_> {
             self.expect("{")?;
             let body = self.nested(|p| {
                 p.with_name_scope(|p| {
-                    for name in names {
-                        p.shadow_callable(&name);
-                    }
+                    p.bind_loop_names(names);
                     p.test_body(test, false)
                 })
             })?;

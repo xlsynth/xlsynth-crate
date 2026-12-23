@@ -25,6 +25,7 @@ pub fn emit_rust_bindings(module: &CheckedModule, block_name: &str) -> Result<St
     let mut inputs = Vec::new();
     if let Some(name) = &block.reset {
         inputs.push(Param {
+            location: Default::default(),
             name: name.clone(),
             ty: Type::Bool,
         });

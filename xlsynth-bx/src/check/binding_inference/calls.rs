@@ -845,7 +845,7 @@ impl<'m> BindingInference<'_, 'm> {
                     }
                 }
             }
-            for (Param { name, ty }, &arg) in params.iter().zip(args) {
+            for (Param { name, ty, .. }, &arg) in params.iter().zip(args) {
                 bindings.unavailable.insert(name);
                 let formal = self.formal(ty, &bindings);
                 self.same(arg, formal);

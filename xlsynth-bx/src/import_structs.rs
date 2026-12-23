@@ -1504,7 +1504,11 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
                     depth + 1,
                 )
                 .map_err(|e| format!("DSLX struct field '{label}.{name}': {e}"))?;
-            fields.push(Param { name, ty });
+            fields.push(Param {
+                location: Default::default(),
+                name,
+                ty,
+            });
         }
         let index = self.definitions.len();
         let public = path.is_some();
@@ -1569,6 +1573,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
             self.pending_to_bits.insert(name.clone(), witness.clone());
         }
         self.definitions.push(StructDef {
+            location: Default::default(),
             type_params: Vec::new(),
             name: name.clone(),
             public,
@@ -2192,10 +2197,12 @@ pub type Header = Outer;"#,
             outer.fields,
             [
                 Param {
+                    location: Default::default(),
                     name: "nested".into(),
                     ty: Type::Named(leaf.name.clone())
                 },
                 Param {
+                    location: Default::default(),
                     name: "empty".into(),
                     ty: Type::Array {
                         element: Box::new(Type::Tuple(vec![

@@ -14,14 +14,14 @@ use lsp_types::request::{
     Request as _,
 };
 use lsp_types::{
-    DocumentSymbolParams, Location, Range, ReferenceParams, SymbolKind, TextDocumentPositionParams,
-    Url,
+    DocumentSymbolParams, Location, Range, ReferenceParams, TextDocumentPositionParams, Url,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use walkdir::WalkDir;
 use xlsynth_bx::{EditorImport, EditorResolver, editor_file_identity};
 
-use super::symbols::{Binding, Source};
+use super::index::{DeclarationKind, EditorBinding};
+use super::symbols::Source;
 use super::{Workspace, file_path};
 
 /// A module target has no name token in its own file.
@@ -61,7 +61,11 @@ impl Workspace {
         let params = request.params;
         let result = match request.method.as_str() {
             DocumentSymbolRequest::METHOD => serde_json::from_value::<DocumentSymbolParams>(params)
-                .map(|p| lookup.open(&p.text_document.uri).map(|file| symbols(&file))),
+                .map(|p| {
+                    lookup
+                        .open(&p.text_document.uri)
+                        .map(|file| file.document_symbols())
+                }),
             References::METHOD => serde_json::from_value::<ReferenceParams>(params).map(|p| {
                 let (target, _) = lookup.selection(p.text_document_position)?;
                 Some(json!(lookup.references(
@@ -156,15 +160,15 @@ impl Lookup<'_> {
             return None;
         }
         let file = &target.file;
-        let sym = file.symbols.get(&target.id?)?;
-        if matches!(sym.kind, SymbolKind::STRUCT | SymbolKind::ENUM) {
+        let kind = file.index.kind(target.id?);
+        if matches!(kind, DeclarationKind::Struct | DeclarationKind::Enum) {
             return Some(target);
         }
-        let i = file.type_name(sym)?;
-        let resolved = self
-            .resolve(file, i, depth + 1)
+        let resolved = file
+            .type_name(target.id?)
+            .and_then(|i| self.resolve(file, i, depth + 1))
             .and_then(|t| self.ty(t, depth + 1));
-        if resolved.is_none() && sym.kind == SymbolKind::CLASS {
+        if resolved.is_none() && kind == DeclarationKind::TypeAlias {
             Some(target)
         } else {
             resolved
@@ -176,11 +180,11 @@ impl Lookup<'_> {
             return None;
         }
         match file.binding(i)? {
-            Binding::DefinedHere(id) => Some(Target {
+            EditorBinding::DefinedHere(id) => Some(Target {
                 file: file.clone(),
                 id: Some(id),
             }),
-            Binding::Imported(import) => {
+            EditorBinding::Imported(import) => {
                 let resolver = self.resolver.as_ref()?;
                 let key = (file.path.clone(), file.word(i).to_owned());
                 let import = self
@@ -197,20 +201,20 @@ impl Lookup<'_> {
                 let path = std::path::absolute(&import.path).ok()?;
                 let file = self.source(&path, None)?;
                 let id = match &import.member {
-                    Some(member) => Some(*file.globals.get(member)?),
+                    Some(member) => Some(*file.index.globals.get(member)?),
                     None => None,
                 };
                 Some(Target { file, id })
             }
-            Binding::MemberOf(receiver) => {
+            EditorBinding::MemberOf { receiver, method } => {
                 let name = file.word(i);
                 let owner = self.resolve(file, receiver, depth + 1)?;
                 let (file, id) = if owner.id.is_none() {
-                    let id = *owner.file.globals.get(name)?;
+                    let id = *owner.file.index.globals.get(name)?;
                     (owner.file, id)
                 } else {
                     let ty = self.ty(owner, depth + 1)?;
-                    let id = ty.file.member(ty.id?, name)?;
+                    let id = ty.file.index.member(ty.id?, name, method)?;
                     (ty.file, id)
                 };
                 Some(Target { file, id: Some(id) })
@@ -232,8 +236,13 @@ impl Lookup<'_> {
         let name = target.file.word(id);
         let target_path = editor_file_identity(&target.file.path);
         let mut paths = BTreeMap::from([(target_path.clone(), target.file.path.clone())]);
-        let symbol = &target.file.symbols[&id];
-        if symbol.public || symbol.parent.is_some() {
+        let symbol = &target.file.index.locations.declarations[&id];
+        if symbol.public
+            || matches!(
+                target.file.index.kind(id),
+                DeclarationKind::Field | DeclarationKind::EnumMember
+            )
+        {
             for path in self.workspace.texts.keys() {
                 if cancelled() {
                     return Vec::new();
@@ -291,35 +300,4 @@ impl Lookup<'_> {
         }
         locations
     }
-}
-
-/// Declaration ranges include bodies. Selection ranges cover only names.
-fn symbols(file: &Source) -> Value {
-    let entry = |id: usize| {
-        let def = &file.symbols[&id];
-        json!({
-            "name": file.declaration_name(id),
-            "kind": def.kind,
-            "range": file.range(def.extent.clone()),
-            "selectionRange": file.range(id..id+1)
-        })
-    };
-    let mut symbols = Vec::new();
-    for (&id, def) in &file.symbols {
-        if def.parent.is_some() || def.kind == SymbolKind::VARIABLE {
-            continue;
-        }
-        let mut symbol = entry(id);
-        let children: Vec<_> = file
-            .symbols
-            .range(def.extent.clone())
-            .filter(|(_, child)| child.parent == Some(id))
-            .map(|(&i, _)| entry(i))
-            .collect();
-        if !children.is_empty() {
-            symbol["children"] = Value::Array(children);
-        }
-        symbols.push(symbol);
-    }
-    Value::Array(symbols)
 }
