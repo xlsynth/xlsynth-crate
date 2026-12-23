@@ -201,7 +201,7 @@ pub(super) fn plan_register_storage(
                 analysis.register_result(input_count + i, next[slot], input_count, slot)
             {
                 indirect.insert(input_count + i, result);
-                current[group] = Box::new(Type::Bits(usize::BITS as usize));
+                *current[group] = Type::Bits(usize::BITS as usize);
             }
         }
     }

@@ -31,6 +31,7 @@ pub(super) struct Analysis<'a> {
     summaries: &'a Summaries,
 }
 
+/// Which input buffers a memory-backed value can still reference.
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Origin {
     #[default]
@@ -68,6 +69,7 @@ struct TupleStore {
 }
 
 impl<'a> Analysis<'a> {
+    /// Collect uses and possible aliases once for this graph snapshot.
     pub fn new(
         graph: &'a NodeGraph,
         params: &'a [NodeRef],
@@ -445,6 +447,7 @@ pub(super) struct Lowering {
 }
 
 impl Lowering {
+    /// Set up the first write, sampling tuple siblings before any mutation.
     pub fn begin(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
@@ -541,6 +544,7 @@ impl Lowering {
         Ok(())
     }
 
+    /// Rejoin a guard with its hold or replacement at the same address.
     pub fn finish_choice(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
