@@ -86,10 +86,6 @@ impl Conditions {
         self.0.is_empty()
     }
 
-    pub(crate) fn constrains(&self, r: NodeRef) -> bool {
-        self.0.iter().any(|(node, _)| *node == r)
-    }
-
     /// A missing or differing fact on another use weakens the common context.
     fn meet(&mut self, incoming: &Self) {
         self.0.retain(|fact| incoming.0.contains(fact));

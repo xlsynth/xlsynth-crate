@@ -96,6 +96,36 @@ fn count_intervals_respect_signed_comparisons_and_wrap() {
 }
 
 #[test]
+fn unsigned_remainder_bounds_hold_without_guards() {
+    let f = check(
+        r#"fn f(x: bits[8] id=1) -> bits[1] {
+  ten: bits[8] = literal(value=10, id=2)
+  remainder: bits[8] = umod(x, ten, id=3)
+  ret fits: bits[1] = ult(remainder, ten, id=4)
+}"#,
+    );
+    assert_eq!(
+        f.get_node(f.ret_node_ref.unwrap()).payload,
+        P::Literal(IrValue::bool(true))
+    );
+}
+
+#[test]
+fn zero_extension_limits_an_unconstrained_input() {
+    let f = check(
+        r#"fn f(x: bits[1] id=1) -> bits[1] {
+  wide: bits[32] = zero_ext(x, new_bit_count=32, id=2)
+  two: bits[32] = literal(value=2, id=3)
+  ret matches: bits[1] = eq(wide, two, id=4)
+}"#,
+    );
+    assert_eq!(
+        f.get_node(f.ret_node_ref.unwrap()).payload,
+        P::Literal(IrValue::bool(false))
+    );
+}
+
+#[test]
 fn outer_guards_eliminate_a_priority_decoder() {
     let f = check(
         r#"fn f(x: bits[4] id=1) -> bits[4] {

@@ -118,38 +118,22 @@ impl<'g> ConditionalRanges<'g> {
             }
             _ => return None,
         }
-        let args = operands(&node.payload);
-        // Bit scans bound their result even for a completely unknown input.
-        // Elsewhere, wait for a fact to arrive before allocating intervals.
-        let seed = matches!(node.payload, P::ExtClz { .. } | P::ExtPrioEncode { .. });
-        if !seed
-            && *budget == 0
-            && !args
-                .iter()
-                .any(|&arg| self.facts[arg.index].is_some() || guards.constrains(arg))
-        {
-            return None;
-        }
         // A conditional operand (e.g. a select case) can use its cached
         // range here: whenever it is outside that range, the parent ignores
         // its value. Supply a nonempty range even for an unreachable case.
         let mut inputs = SmallVec::<[(NodeRef, RangeValue); 2]>::new();
-        let mut useful = seed;
-        for arg in args {
+        for arg in operands(&node.payload) {
             let Type::Bits(width) = self.graph.get_node_ty(arg) else {
                 return None;
             };
             let refined = self.refine(arg, guards, budget);
-            useful |=
-                refined.is_some() && !matches!(self.graph.get_node(arg).payload, P::Literal(_));
             inputs.push((
                 arg,
                 RangeValue::Bits(refined.unwrap_or_else(|| IntervalSet::full(*width))),
             ));
         }
-        if !useful {
-            return None;
-        }
+        // An operation can bound its result even with unconstrained inputs.
+        // For example, x % 10 is in [0, 9] for any unsigned x.
         let value = eval::evaluate(node, |r| {
             inputs.iter().find(|(arg, _)| *arg == r).map(|(_, v)| v)
         })

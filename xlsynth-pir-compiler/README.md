@@ -65,8 +65,10 @@ Conditional specialization propagates assumptions backwards from select
 arms, Boolean operands and array updates. For example, an update's data
 matters only when its indices are in bounds. A forward pass uses ranges
 and known bits to simplify computations under assumptions shared by all
-their uses. An individual use can also bypass a shared select without
-changing the other uses. Calls and events remain unconditional roots.
+their uses. It also derives bounds when there are no assumptions. For
+example, `x % 10` is in `[0, 9]` for any unsigned `x`. An individual use can
+bypass a shared select without changing the other uses. Calls and events
+remain unconditional roots.
 
 The JIT then narrows wide additions, subtractions and products. It tracks
 which low bits are needed across all results and checks signed or unsigned
