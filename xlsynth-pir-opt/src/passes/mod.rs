@@ -5,6 +5,7 @@
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload, NodeRef, PosData, Type};
 use xlsynth_pir::ir_utils::remap_payload_with;
 
+pub mod arithmetic_narrowing;
 pub mod array_alias_rewrite;
 pub mod bit_scan_conversion;
 mod bitvector_wiring;

@@ -47,6 +47,17 @@ contributing fields can be reused without extra slices.
 
 The local simplifier recognizes leading- and trailing-zero counts and
 finds highest-set-bit indices.
+It replaces single-use chains of constant-index writes covering a whole
+array with an array constructor. Later writes to the same index win.
+Partial writes retain the original array. Duplicate invokes can share a
+result, and unused calls, maps and loops can be removed, only when the
+callee and its descendants are known to be free of observable effects.
+
+The JIT then narrows wide additions, subtractions and products. It tracks
+which low bits are needed across all results and checks signed or unsigned
+bounds where the full result matters. Narrowing must save at least one
+64-bit word. Local simplification cleans up the new slices and extensions
+before the compiler sizes each body for its callers.
 
 The normal inlining limits are 64 operations for shared functions and 128
 for single-use functions, with a separate bound on operand lists. This

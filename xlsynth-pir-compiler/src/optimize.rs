@@ -10,9 +10,12 @@ use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{
     FileTable, Fn, MemberType, NodeGraph, NodePayload, NodeRef, Package, PackageMember,
 };
+use xlsynth_pir_opt::passes::arithmetic_narrowing::narrow_arithmetic;
 use xlsynth_pir_opt::passes::ir_form_maps::{form_maps_in_graph, is_map_candidate};
 use xlsynth_pir_opt::passes::loop_unrolling::unroll_counted_loops;
-use xlsynth_pir_opt::passes::simplify::{optimize_graph, simplify_callee_for_map, simplify_graph};
+use xlsynth_pir_opt::passes::simplify::{
+    optimize_graph_with_pure_callees, simplify_callee_for_map, simplify_graph,
+};
 
 use crate::{CompilerError, batch, function_inlining::Inliner};
 
@@ -143,6 +146,22 @@ pub(super) fn optimize_block_graphs_for_jit(
 
 const MAX_UNROLL_TRIP_COUNT: usize = 65_536;
 
+/// Narrow wide arithmetic after simplification exposes constants.
+/// Revisit the graph only when narrowing rewrites it.
+fn optimize_local_graph(
+    graph: &mut NodeGraph,
+    params: &mut [NodeRef],
+    results: &mut [NodeRef],
+    last_id: &mut usize,
+    pure: &HashSet<String>,
+) {
+    let is_pure = |name: &str| pure.contains(name);
+    optimize_graph_with_pure_callees(graph, params, results, last_id, is_pure);
+    if narrow_arithmetic(graph, params, results, last_id) {
+        optimize_graph_with_pure_callees(graph, params, results, last_id, is_pure);
+    }
+}
+
 /// Collect pure functions in callee-first order. A call with an unused result
 /// can still produce an event, including in a map or loop body.
 fn optimize_program(
@@ -160,7 +179,6 @@ fn optimize_program(
         .max()
         .unwrap_or(0);
     let mut pure = HashMap::<&str, &Fn>::new();
-    let mut eligible = Vec::new();
     for member in &mut package.members {
         let PackageMember::Function(f) = member else {
             continue;
@@ -181,7 +199,6 @@ fn optimize_program(
             |name| pure.get(name).copied(),
         )
         .map_err(CompilerError::InvalidFunction)?;
-        eligible.push(can_copy);
         if can_copy {
             pure.insert(&f.name, f);
         }
@@ -197,6 +214,7 @@ fn optimize_program(
         )
         .map_err(CompilerError::InvalidFunction)?;
     }
+    let pure: HashSet<String> = pure.into_keys().map(str::to_owned).collect();
     let graphs = package
         .members
         .iter()
@@ -210,7 +228,8 @@ fn optimize_program(
             PackageMember::Function(f) => Some(f),
             _ => None,
         });
-    for (f, can_copy) in functions.zip(eligible) {
+    for f in functions {
+        let can_copy = pure.contains(&f.name);
         if inliner.is_batch_body(f) {
             continue;
         }
@@ -218,11 +237,12 @@ fn optimize_program(
         if can_copy {
             inliner.inline_calls(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice())?;
         }
-        optimize_graph(
+        optimize_local_graph(
             &mut f.graph,
             &mut f.params,
             f.ret_node_ref.as_mut_slice(),
             &mut inliner.last_id,
+            &pure,
         );
         if can_copy && f.ret_node_ref.is_some() {
             inliner.consider_callee(f);
@@ -231,11 +251,12 @@ fn optimize_program(
     // Every output and register-write operand is an independent result slot.
     for block in retained.iter_mut().chain(top) {
         inliner.inline_calls(&mut block.graph, &mut block.params, &mut block.results)?;
-        optimize_graph(
+        optimize_local_graph(
             &mut block.graph,
             &mut block.params,
             &mut block.results,
             &mut inliner.last_id,
+            &pure,
         );
     }
     Ok(())
@@ -387,6 +408,80 @@ top fn f(x: bits[8] id=8) -> bits[8] {
                 .count(),
             3 * 39 + 1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_duplicate_invokes_only_when_their_descendants_are_pure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Two equal invokes can share a map only when the map body is pure.
+        // The caller has a cover so the ordinary inliner leaves both calls
+        // intact. The two invokes can then be compared directly.
+        let ir = r#"package effects
+fn leaf(x: bits[1] id=1) -> bits[1] {
+  EFFECT
+  ret inverted: bits[1] = not(x, id=3)
+}
+fn wrap(xs: bits[1][32] id=4) -> bits[1][32] {
+  ret mapped: bits[1][32] = map(xs, to_apply=leaf, id=5)
+}
+top fn f(xs: bits[1][32] id=6, flag: bits[1] id=10) -> (bits[1][32], bits[1][32]) {
+  caller: () = cover(flag, label="caller", id=11)
+  a: bits[1][32] = invoke(xs, to_apply=wrap, id=7)
+  b: bits[1][32] = invoke(xs, to_apply=wrap, id=8)
+  ret pair: (bits[1][32], bits[1][32]) = tuple(a, b, id=9)
+}"#;
+        for (effect, expected_calls) in [("", 1), (r#"hit: () = cover(x, label="hit", id=2)"#, 2)] {
+            let source = ir.replace("EFFECT", effect);
+            let mut package = Parser::new(&source)
+                .parse_and_verify_package()
+                .map_err(|e| e.to_string())?;
+            optimize_program(&mut package, &mut [], None)?;
+            verify_package(&package)?;
+            let top = package.get_top_fn().unwrap();
+            assert_eq!(
+                top.nodes
+                    .iter()
+                    .filter(|n| matches!(n.payload, P::Invoke { .. }))
+                    .count(),
+                expected_calls
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prune_unused_calls_only_when_transitively_pure() -> Result<(), Box<dyn std::error::Error>> {
+        // Keep the loop out of line to test DCE through multiple call kinds,
+        // independently of whether their bodies can be copied.
+        let ir = r#"package effects
+fn leaf(i: bits[32] id=1, x: bits[1] id=2) -> bits[1] {
+  EFFECT
+  ret y: bits[1] = identity(x, id=4)
+}
+fn run(x: bits[1] id=5) -> bits[1] {
+  ret loop_result: bits[1] = counted_for(x, trip_count=65537, stride=1, body=leaf, id=6)
+}
+top fn f(x: bits[1] id=7) -> bits[1] {
+  unused: bits[1] = invoke(x, to_apply=run, id=8)
+  ret result: bits[1] = not(x, id=9)
+}"#;
+        for (effect, retained) in [
+            ("", false),
+            (r#"hit: () = cover(x, label="hit", id=3)"#, true),
+        ] {
+            let source = ir.replace("EFFECT", effect);
+            let mut package = Parser::new(&source)
+                .parse_and_verify_package()
+                .map_err(|e| e.to_string())?;
+            optimize_program(&mut package, &mut [], None)?;
+            verify_package(&package)?;
+            let top = package.get_top_fn().unwrap();
+            assert_eq!(
+                top.nodes.iter().any(|n| n.payload.callee_name().is_some()),
+                retained
+            );
+        }
         Ok(())
     }
 

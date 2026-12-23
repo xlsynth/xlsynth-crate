@@ -8,7 +8,7 @@
 //! This analysis does not invoke XLS, a solver, or any external executable.
 
 use xlsynth_pir::ir::{self, NodeGraph, NodePayload, NodeRef, Type};
-use xlsynth_pir::{IrValue, ir_utils, ir_verify};
+use xlsynth_pir::{IrValue, ir_verify};
 
 pub use crate::analysis::AnalysisError;
 
@@ -255,41 +255,10 @@ fn analyze_graph<'a>(
     graph: &'a NodeGraph,
     scalar_roots: Option<&[NodeRef]>,
 ) -> Result<KnownBitsAnalysis<'a>, AnalysisError> {
-    ir_verify::verify_graph_for_analysis(graph)?;
     let mut values = vec![None; graph.nodes.len()];
-    let mut order = ir_utils::get_topological(graph);
-    if let Some(roots) = scalar_roots {
-        let mut needed = vec![false; graph.nodes.len()];
-        for root in roots {
-            if !graph
-                .nodes
-                .get(root.index)
-                .is_some_and(|node| matches!(node.ty, Type::Bits(_)))
-            {
-                return Err(AnalysisError::new("scalar analysis requires bits roots"));
-            }
-            needed[root.index] = true;
-        }
-        for &reference in order.iter().rev() {
-            if !needed[reference.index] {
-                continue;
-            }
-            let node = graph.get_node(reference);
-            let operands = ir_utils::operands(&node.payload);
-            if operands
-                .iter()
-                .any(|&arg| !matches!(graph.get_node_ty(arg), Type::Bits(_)))
-            {
-                values[reference.index] = Some(KnownValue::unknown(&node.ty));
-                needed[reference.index] = false;
-            } else {
-                for arg in operands {
-                    needed[arg.index] = true;
-                }
-            }
-        }
-        order.retain(|r| needed[r.index]);
-    }
+    let order = super::analysis_order(graph, scalar_roots, |r| {
+        values[r.index] = Some(KnownValue::unknown(graph.get_node_ty(r)));
+    })?;
     for reference in order {
         let node = &graph.nodes[reference.index];
         if matches!(node.payload, NodePayload::Nil) {

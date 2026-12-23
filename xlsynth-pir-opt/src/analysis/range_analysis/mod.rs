@@ -11,7 +11,7 @@
 //! Signed operations interpret those bit patterns in two's-complement order.
 
 use xlsynth_pir::ir::{self, NodeGraph, NodePayload, NodeRef, Type};
-use xlsynth_pir::{IrValue, ir_utils, ir_verify};
+use xlsynth_pir::{IrValue, ir_verify};
 
 mod eval;
 mod extensions;
@@ -221,7 +221,7 @@ pub fn analyze_fn(function: &ir::Fn) -> Result<RangeAnalysis<'_>, AnalysisError>
             "function return does not match its signature",
         ));
     }
-    analyze_graph(&function.graph)
+    analyze_graph(&function.graph, None)
 }
 
 /// Analyzes block dataflow over arbitrary inputs and current register values.
@@ -238,17 +238,42 @@ pub fn analyze_block(block: &ir::Block) -> Result<RangeAnalysis<'_>, AnalysisErr
             "block graph must start with a Nil sentinel",
         ));
     }
-    analyze_graph(&block.graph)
+    analyze_graph(&block.graph, None)
 }
 
-/// Validates local graph contracts before evaluating all nodes once.
-fn analyze_graph(graph: &NodeGraph) -> Result<RangeAnalysis<'_>, AnalysisError> {
-    ir_verify::verify_graph_for_analysis(graph)?;
+/// Analyzes only the scalar cones feeding the requested bits nodes. Treat
+/// aggregate inputs and large selects as unknown to bound the work for JIT
+/// optimization. Nodes outside the cones have no facts.
+pub fn analyze_scalar_cones<'a>(
+    graph: &'a NodeGraph,
+    roots: &[NodeRef],
+) -> Result<RangeAnalysis<'a>, AnalysisError> {
+    analyze_graph(graph, Some(roots))
+}
+
+/// Validates local graph contracts before evaluating selected nodes once.
+fn analyze_graph<'a>(
+    graph: &'a NodeGraph,
+    scalar_roots: Option<&[NodeRef]>,
+) -> Result<RangeAnalysis<'a>, AnalysisError> {
     let mut values = vec![None; graph.nodes.len()];
-    for reference in ir_utils::get_topological(graph) {
+    let order = super::analysis_order(graph, scalar_roots, |r| {
+        values[r.index] = Some(RangeValue::unknown(graph.get_node_ty(r)));
+    })?;
+    for reference in order {
         let node = &graph.nodes[reference.index];
         if matches!(node.payload, NodePayload::Nil) {
             // Transforms leave typed holes; these are not operations or values.
+            continue;
+        }
+        if scalar_roots.is_some()
+            && matches!(
+                &node.payload,
+                NodePayload::Sel { cases, .. } | NodePayload::PrioritySel { cases, .. }
+                    if cases.len() > policy::MAX_SCALAR_SELECT_CASES
+            )
+        {
+            values[reference.index] = Some(RangeValue::unknown(&node.ty));
             continue;
         }
         let value = eval::evaluate(node, &values).map_err(|e| {
@@ -268,4 +293,61 @@ fn analyze_graph(graph: &NodeGraph) -> Result<RangeAnalysis<'_>, AnalysisError> 
         values[reference.index] = Some(value);
     }
     Ok(RangeAnalysis { graph, values })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xlsynth_pir::ir_parser::Parser;
+
+    #[test]
+    fn only_scalar_cones_limit_large_selects() {
+        let limit = policy::MAX_SCALAR_SELECT_CASES;
+        for op in ["sel", "priority_sel"] {
+            for count in [limit, limit + 1] {
+                let cases = vec!["x"; count].join(", ");
+                let source = format!(
+                    r#"fn f(s: bits[{count}] id=1) -> bits[128] {{
+  x: bits[128] = literal(value=7, id=2)
+  ret y: bits[128] = {op}(s, cases=[{cases}], default=x, id=3)
+}}"#
+                );
+                let f = Parser::new(&source).parse_fn().unwrap();
+                let out = f.ret_node_ref.unwrap();
+                let full = analyze_fn(&f).unwrap();
+                let scalar = analyze_scalar_cones(&f.graph, &[out]).unwrap();
+                assert!(full.bits(out).unwrap().singleton_value().is_some());
+                if count > limit {
+                    assert!(scalar.bits(out).unwrap().is_full());
+                } else {
+                    assert_eq!(scalar.bits(out), full.bits(out));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_cones_stop_at_aggregate_inputs() {
+        let f = Parser::new(
+            r#"fn f(x: bits[6][1024] id=1, i: bits[10] id=2) -> bits[128] {
+  read: bits[6] = array_index(x, indices=[i], id=3)
+  ret wide: bits[128] = zero_ext(read, new_bit_count=128, id=4)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        let out = f.ret_node_ref.unwrap();
+        let facts = analyze_scalar_cones(&f.graph, &[out]).unwrap();
+        assert!(facts.get(f.params[0]).is_none());
+        assert!(facts.get(f.params[1]).is_none());
+        assert!(
+            facts
+                .bits(out)
+                .unwrap()
+                .unsigned_max()
+                .unwrap()
+                .equals_u64_value(63)
+        );
+        assert!(analyze_scalar_cones(&f.graph, &f.params).is_err());
+    }
 }

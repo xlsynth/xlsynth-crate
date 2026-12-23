@@ -19,9 +19,15 @@ pub(super) fn remove_dead_graph_nodes(
     g: &mut NodeGraph,
     params: &mut [NodeRef],
     roots: &mut [NodeRef],
+    is_pure: impl std::ops::Fn(&str) -> bool,
 ) -> bool {
     let effects = g.nodes.iter().enumerate().filter_map(|(index, node)| {
-        is_observable_effect_root(&node.payload).then_some(NodeRef { index })
+        (node.payload.is_side_effecting()
+            || node
+                .payload
+                .callee_name()
+                .is_some_and(|name| !is_pure(name)))
+        .then_some(NodeRef { index })
     });
     let live = live_nodes(g, params.iter().chain(roots.iter()).copied().chain(effects));
     // Slot zero is the reserved Nil sentinel.

@@ -634,6 +634,26 @@ fn eval_pure(n: &ir::Node, operand_values: &[&IrValue]) -> IrValue {
             let sum_w1_ci = sum_w1.add(&c_in_w1);
             IrValue::bool(sum_w1_ci.get_bit(w).unwrap())
         }
+        P::Decode { .. } => {
+            // An index outside the annotated width produces all zeros.
+            let width = n.ty.bit_count();
+            let index = ir_bits_to_usize_in_range(operand_values[0].as_bits().unwrap(), width);
+            IrValue::Bits(IrBits::from_lsb_fn(width, |i| Some(i) == index))
+        }
+        P::Encode { .. } => {
+            // XLS ORs the indices of *all* set bits. For example, bits 2 and
+            // 5 set in a six-bit input yield 7 in a three-bit result.
+            let arg = operand_values[0].as_bits().unwrap();
+            let mut encoded = 0usize;
+            for i in 0..arg.get_bit_count() {
+                if arg.get_bit(i).unwrap() {
+                    encoded |= i;
+                }
+            }
+            IrValue::Bits(IrBits::from_lsb_fn(n.ty.bit_count(), |i| {
+                i < usize::BITS as usize && encoded & (1 << i) != 0
+            }))
+        }
         ir::NodePayload::ExtPrioEncode { lsb_prio, .. } => {
             let bits: IrBits = operand_values[0].to_bits().unwrap();
             let n = bits.get_bit_count();
@@ -1160,9 +1180,6 @@ fn coerce_result(node: &ir::Node, value: IrValue) -> IrValue {
     match node.payload {
         P::Binop(ir::Binop::Smul, ..) => IrValue::Bits(eval_sign_resize_bits(bits, *width)),
         P::Binop(ir::Binop::Umul, ..) => IrValue::Bits(eval_zero_resize_bits(bits, *width)),
-        P::Decode { .. } if bits.get_bit_count() > *width => {
-            IrValue::Bits(bits.width_slice(0, *width as i64))
-        }
         _ => value,
     }
 }
@@ -1177,6 +1194,8 @@ pub fn fold_literal_node(graph: &ir::NodeGraph, node: &ir::Node) -> Option<IrVal
             | P::Nary(..)
             | P::Sel { .. }
             | P::OneHot { .. }
+            | P::Encode { .. }
+            | P::Decode { .. }
             | P::OneHotSel { .. }
             | P::PrioritySel {
                 default: Some(_),
@@ -2403,58 +2422,6 @@ fn eval_fn_impl<'a, 'ir>(
                     &start_bits,
                     &upd_bits,
                 ))
-            }
-            P::Decode { arg, width: _ } => {
-                // Produce a one-hot vector of the node's annotated width,
-                // setting bit[arg].
-                let arg_bits = env
-                    .get(arg)
-                    .expect("arg must be evaluated")
-                    .to_bits()
-                    .unwrap();
-                let expected_w = match node.ty {
-                    ir::Type::Bits(w) => w,
-                    _ => 0,
-                };
-                let mut outs: Vec<bool> = vec![false; expected_w];
-                if let Some(arg_u) = ir_bits_to_usize_in_range(&arg_bits, expected_w) {
-                    outs[arg_u] = true;
-                }
-                let out_bits = IrBits::from_lsb_is_0(&outs);
-                IrValue::from_bits(&out_bits)
-            }
-            P::Encode { arg } => {
-                // XLS `encode`: converts a bits-typed argument (commonly
-                // one-hot) into a compact bits value (the
-                // selected index). The output width is taken from
-                // the node's annotated type.
-                let arg_bits = env
-                    .get(arg)
-                    .expect("arg must be evaluated")
-                    .to_bits()
-                    .unwrap();
-                let in_w = arg_bits.get_bit_count();
-                let expected_w = match node.ty {
-                    ir::Type::Bits(w) => w,
-                    _ => 0,
-                };
-                if expected_w == 0 {
-                    IrValue::make_ubits(0, 0).expect("make ubits[0]")
-                } else {
-                    // XLS encode semantics: bitwise-OR together the indices of
-                    // all set bits.
-                    //
-                    // Example: for a 6-bit input, indices 5 (0b101) and 2
-                    // (0b010) set yields output 0b111 (7)
-                    // in bits[3].
-                    let mut encoded: u64 = 0;
-                    for i in 0..in_w {
-                        if arg_bits.get_bit(i).unwrap() {
-                            encoded |= i as u64;
-                        }
-                    }
-                    IrValue::make_ubits(expected_w, encoded).expect("make encoded ubits")
-                }
             }
             P::ArrayIndex { array, indices, .. } => {
                 // XLS semantics: out-of-bounds indices are clamped to the
