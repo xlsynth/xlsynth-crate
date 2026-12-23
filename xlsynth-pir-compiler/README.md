@@ -53,7 +53,8 @@ aligned slices. This runs before map formation as well as during local
 simplification.
 
 The local simplifier recognizes leading- and trailing-zero counts and
-finds highest-set-bit indices.
+highest-set-bit indices, projects selected tuples and eliminates redundant
+select conditions.
 It replaces single-use chains of constant-index writes covering a whole
 array with an array constructor. Later writes to the same index win.
 Partial writes retain the original array. The JIT can merge identical
