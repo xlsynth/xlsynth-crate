@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Parse source tests and their procedural control flow.
+//! Parse unit tests as functions and clocked tests and properties as
+//! procedures.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
-use super::{Braces, Parser, PatternSite, ValueContext, is_canonical_decimal, is_identifier};
+use super::{
+    Braces, ParsedExpr, Parser, PatternSite, ValueContext, ValueScopeKind, is_canonical_decimal,
+    is_identifier,
+};
 use crate::ast::{
     Expr, QuickCheckCases, QuickCheckSignature, TestDecl, TestKind, TestStmt, TestStmtKind, Type,
 };
@@ -57,6 +61,36 @@ impl Parser<'_> {
         };
         self.begin_item_at(self.pos - 1, self.pos, false, keyword);
         let position = self.position_at(self.tokens[self.pos].start);
+        if kind == TestKind::Function && quickcheck.is_none() {
+            // Test diagnostics always need statement positions.
+            let retain_sources = std::mem::replace(&mut self.retain_sources, true);
+            self.in_unit_test = true;
+            let function = self.function(false, None)?;
+            self.in_unit_test = false;
+            self.retain_sources = retain_sources;
+            self.value_context = ValueContext::Block;
+            if function.has_inferred_parametrics() || !function.callback_params.is_empty() {
+                return Err(
+                    self.error_at_position(position, "BX tests cannot have parametric bindings")
+                );
+            }
+            if !function.params.is_empty() {
+                return Err(self.error_at_position(position, "BX tests take no arguments"));
+            }
+            if function.result != Type::Tuple(Vec::new()) {
+                return Err(self.error_at_position(position, "BX tests must return unit"));
+            }
+            return Ok(TestDecl {
+                location: function.location.clone(),
+                name: function.name.clone(),
+                kind,
+                position,
+                quickcheck: None,
+                function: Some(Box::new(function)),
+                statements: Vec::new(),
+                overwritten_literal_types: std::mem::take(&mut self.overwritten_literal_types),
+            });
+        }
         let name = self.ident()?;
         if self.peek(0) == "<" {
             return Err(self.error("BX tests cannot have parametric bindings"));
@@ -107,6 +141,7 @@ impl Parser<'_> {
             name,
             position,
             quickcheck: signature,
+            function: None,
             statements,
             overwritten_literal_types: std::mem::take(&mut self.overwritten_literal_types),
         })
@@ -208,15 +243,52 @@ impl Parser<'_> {
         None
     }
 
+    /// A visible helper can supply a value, but must not suppress a trailing
+    /// assertion in a test, conditional, or seedless table.
+    pub(super) fn starts_test_assertion(&self, kind: ValueScopeKind) -> bool {
+        if !matches!(self.peek(0), "assert!" | "assert_eq") || self.peek(1) != "(" {
+            return false;
+        }
+        let Some(end) = self.after_delimited(2, "(", ")") else {
+            return false;
+        };
+        match self.peek(end) {
+            ";" => true,
+            "}" => !self.is_visible_value(self.peek(0)) || kind == ValueScopeKind::StatementBody,
+            _ => false,
+        }
+    }
+
+    pub(super) fn assert_eq_arguments(&mut self) -> Result<(ParsedExpr, ParsedExpr), String> {
+        self.expect("(")?;
+        let actual = self.expr()?;
+        self.expect(",")?;
+        let expected = self.expr()?;
+        self.expect(")")?;
+        Ok((actual, expected))
+    }
+
+    /// Neither a unit-test function nor a function property can drive a clock.
+    pub(super) fn reject_clocked_stimulus(&self) -> Result<(), String> {
+        // In a value scope these can also start an ordinary DSLX expression.
+        // A procedural QuickCheck has already parsed its trailing expression.
+        let clocked = match self.peek(0) {
+            "reg" if self.in_unit_test => is_identifier(self.peek(1)),
+            "reg" => self.peek(1) != "(",
+            "tick!" => !self.in_unit_test || !self.is_visible_value("tick!"),
+            _ => false,
+        };
+        if clocked || self.peek(1) == ":=" {
+            return Err(self.error("clocked stimulus requires a #[test] or #[quickcheck] block"));
+        }
+        Ok(())
+    }
+
     /// Parse one test action, keeping loop binders and branch lets in their own
     /// scopes.
     fn test_statement(&mut self, test: TestKind) -> Result<TestStmtKind, String> {
-        if test == TestKind::Function
-            && (self.peek(0) == "tick!"
-                || self.peek(1) == ":="
-                || self.peek(0) == "reg" && self.peek(1) != "(")
-        {
-            return Err(self.error("clocked stimulus requires a #[test] or #[quickcheck] block"));
+        if test == TestKind::Function {
+            self.reject_clocked_stimulus()?;
         }
         if self.eat("reg") {
             let id = self.pos;
@@ -258,15 +330,17 @@ impl Parser<'_> {
         }
         if self.eat("assert!") {
             let (predicate, label) = self.assert_arguments(None)?;
-            return Ok(TestStmtKind::Assert { predicate, label });
+            return Ok(TestStmtKind::Assert {
+                predicate: predicate.value,
+                label,
+            });
         }
         if self.eat("assert_eq") {
-            self.expect("(")?;
-            let actual = self.expr()?.value;
-            self.expect(",")?;
-            let expected = self.expr()?.value;
-            self.expect(")")?;
-            return Ok(TestStmtKind::AssertEq { actual, expected });
+            let (actual, expected) = self.assert_eq_arguments()?;
+            return Ok(TestStmtKind::AssertEq {
+                actual: actual.value,
+                expected: expected.value,
+            });
         }
         if self.eat("for") {
             let mut names = BTreeMap::new();
@@ -318,10 +392,10 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use crate::ast::{
-        BindingPattern, Expr, ForIterable, Param, QuickCheckCases, QuickCheckSignature,
-        SourcePosition, TestKind, TestStmtKind, Type,
+        BindingPattern, Expr, ForIterable, ForSyntax, Param, QuickCheckCases, QuickCheckSignature,
+        ScopeStatement, SourcePosition, TestKind, TestStmtKind, Type,
     };
-    use crate::parse_module;
+    use crate::{parse_module, parse_module_with_locations};
 
     #[test]
     fn tests_keep_procedural_order_and_original_locations() -> Result<(), String> {
@@ -347,9 +421,10 @@ fn twice(x: u8) -> u8 { x + x }
         assert_eq!(module.functions.len(), 1);
         assert!(module.blocks.is_empty());
         assert_eq!(module.tests[0].kind, TestKind::Function);
-        assert!(
-            matches!(&module.tests[0].statements[0].kind, TestStmtKind::Assert { label: Some(label), .. } if label == "two twice")
-        );
+        let function = module.tests[0].function.as_ref().expect("test function");
+        assert_eq!(function.result, Type::Tuple(vec![]));
+        assert!(matches!(&function.body, Expr::Scope { statements, .. }
+            if matches!(&statements[..], [ScopeStatement::TestAssert { label: Some(label), .. }] if label == "two twice")));
         let block = &module.tests[1];
         assert_eq!(
             block.position,
@@ -424,13 +499,72 @@ fn twice(x: u8) -> u8 { x + x }
             "#[test] fn t() { reg x: u8; }",
             "#[test] fn t() { tick!(); }",
             "#[test] fn t() { x := u8:3; }",
-            "#[test] fn t() { u8:1 }",
             "#[test] block t() { tick!(true); }",
             "#[test] fn t() {} #[test] block t() {}",
             "#[test] fn t() {} fn t() {}",
         ] {
             assert!(parse_module(source).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn trailing_test_assertion_takes_precedence_over_visible_helper() -> Result<(), String> {
+        let module = parse_module(
+            r#"fn assert_eq(x: u8, y: u8) -> bool { x == y }
+#[test] fn t() { assert_eq({ assert_eq(0, 0) }, false) }"#,
+        )?;
+        let function = module.tests[0].function.as_ref().expect("test function");
+        let Expr::Scope { statements, .. } = &function.body else {
+            panic!("expected a test assertion");
+        };
+        assert!(matches!(&statements[..], [ScopeStatement::TestAssert {
+            actual: Expr::Call { name, .. }, expected: Some(Expr::Bool(false)), ..
+        }] if name == "assert_eq"));
+        Ok(())
+    }
+
+    #[test]
+    fn table_and_conditional_tails_keep_test_assertions() -> Result<(), String> {
+        let module = parse_module(
+            r#"fn assert_eq(x: u8, y: u8) {}
+#[test] fn t() {
+    for x in [u8:1] { assert_eq(x, 2) }
+    if true { assert_eq(u8:1, 2) } else { assert_eq(u8:3, 4) }
+}"#,
+        )?;
+        let function = module.tests[0].function.as_ref().expect("test function");
+        let Expr::Scope { statements, result } = &function.body else {
+            panic!("expected a table and a conditional");
+        };
+        let ScopeStatement::Expression(Expr::For(table)) = &statements[0] else {
+            panic!("expected a table");
+        };
+        let Expr::If {
+            then_value,
+            else_value,
+            ..
+        } = result.as_ref()
+        else {
+            panic!("expected a conditional");
+        };
+        for body in [&table.body, then_value.as_ref(), else_value.as_ref()] {
+            assert!(matches!(body, Expr::Scope { statements, .. }
+                if matches!(&statements[..], [ScopeStatement::TestAssert { .. }])));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_loop_bodies_can_start_with_clocked_action_names() -> Result<(), String> {
+        parse_module(
+            r#"fn tick!(x: bool) -> bool { x }
+#[test] fn names() {
+    let reg = true;
+    assert!(for (_, _) in u8:0..2 { reg }(false));
+    assert!(for (_, a) in u8:0..2 { tick!(a) }(true));
+}"#,
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -620,9 +754,11 @@ block mapped(clk, xs: u8[2]) -> u8[2] { map(xs, |x| x + x) }
     }
 
     #[test]
-    fn test_names_do_not_shadow_hardware_builtins() -> Result<(), String> {
+    fn test_names_do_not_shadow_builtins() -> Result<(), String> {
         let module = parse_module(
-            "#[test] fn map() {} block demo(clk, xs: u8[2]) -> u8[2] { map(xs, |x| x + x) }",
+            r#"#[test] fn map() {}
+#[test] fn fold() { assert_eq(fold([u8:1], u8:0, |a, x| a + x), 1); }
+block demo(clk, xs: u8[2]) -> u8[2] { map(xs, |x| x + x) }"#,
         )?;
         assert!(matches!(module.blocks[0].output, Expr::Map(_)));
         Ok(())
@@ -687,13 +823,85 @@ struct Wrap<T: type> { v: T }
             let module = parse_module(&format!(
                 "#[test] {kind} fold_test() {{ assert_eq(for (i, acc) in u8:1..u8:4 {{ acc + i }}(u8:0), u8:6); }}"
             ))?;
-            assert!(matches!(
-                &module.tests[0].statements[0].kind,
-                TestStmtKind::AssertEq { actual: Expr::For(fold), .. }
+            let test = &module.tests[0];
+            let actual = if let Some(f) = &test.function {
+                let Expr::Scope { statements, .. } = &f.body else {
+                    panic!("expected function body")
+                };
+                let ScopeStatement::TestAssert { actual, .. } = &statements[0] else {
+                    panic!("expected assertion")
+                };
+                actual
+            } else {
+                let TestStmtKind::AssertEq { actual, .. } = &test.statements[0].kind else {
+                    panic!("expected test action")
+                };
+                actual
+            };
+            assert!(matches!(actual, Expr::For(fold)
                     if fold.accumulator == BindingPattern::Name("acc".into())
-                    && matches!(&fold.seed, Expr::Literal { text, .. } if text == "0")
-            ));
+                    && matches!(&fold.seed, Expr::Literal { text, .. } if text == "0")));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_folds_and_procedural_table_loops_share_a_prefix() -> Result<(), String> {
+        let module = parse_module(
+            r#"#[test] fn checks() {
+    for (i, a): (u8, u8) in 0..3 {
+        assert!(i == a, "carry");
+        a + 1
+    }(0);
+    for (x, y) in [(true, true)] { assert_eq(x, y); }
+}"#,
+        )?;
+        let function = module.tests[0].function.as_ref().expect("test function");
+        let Expr::Scope {
+            statements: checks,
+            result,
+        } = &function.body
+        else {
+            panic!("expected function scope")
+        };
+        let ScopeStatement::Expression(Expr::For(fold)) = &checks[0] else {
+            panic!("expected a discarded fold")
+        };
+        assert!(matches!(&fold.syntax, ForSyntax::Counted(Some(_))));
+        let Expr::Scope { statements, .. } = &fold.body else {
+            panic!("expected a value scope")
+        };
+        assert!(matches!(&statements[..], [ScopeStatement::TestAssert {
+            position: SourcePosition { line: 3, column: 9 },
+            expected: None,
+            label: Some(label),
+            ..
+        }] if label == "carry"));
+        assert!(matches!(result.as_ref(), Expr::Tuple(fields) if fields.is_empty()));
+        assert!(
+            matches!(&checks[1], ScopeStatement::Expression(Expr::For(table))
+            if matches!(&table.element, BindingPattern::Tuple(fields) if fields.len()==2)
+            && matches!(&table.seed, Expr::Tuple(fields) if fields.is_empty()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn table_and_fold_patterns_each_record_their_bindings_once() -> Result<(), String> {
+        let source = r#"#[test] fn checks() {
+    for (x, y) in [(true, true)] { assert_eq(x, y); }
+    for (i, sum) in [u8:1] { sum + i }(u8:0);
+}"#;
+        let located = parse_module_with_locations(source)?;
+        assert_eq!(located.value, parse_module(source)?);
+        let map = located.locations;
+        let mut names: Vec<_> = map
+            .scopes
+            .iter()
+            .map(|s| map.word(source, s.name))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["i", "sum", "x", "y"]);
         Ok(())
     }
 }

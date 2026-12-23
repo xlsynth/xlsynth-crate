@@ -575,10 +575,15 @@ impl<'m> BodyChecker<'_, 'm> {
                 .any(|expr| self.contains_type_struct_constructor(expr))
         {
             let (selectors, branches) = self.result_branches(items)?;
+            let Some(values) = self.infer_constructors(&branches, infer_literal_widths)? else {
+                for expr in items {
+                    self.test_guards.leave(expr);
+                }
+                return Ok(None);
+            };
             return self
-                .infer_constructors(&branches, infer_literal_widths)?
-                .map(|values| self.rebuild_branch_results(selectors, values))
-                .transpose();
+                .rebuild_branch_results(items, selectors, values)
+                .map(Some);
         }
         if let Some(Expr::Tuple(first)) = items.first()
             && let Some(tuples) = items
@@ -697,6 +702,16 @@ impl<'m> BodyChecker<'_, 'm> {
                 ty: checked_type,
                 values: mut checked,
             } = pattern.take_branches();
+            let selector = if selector.is_none()
+                && self.unit_test
+                && super::test_assertions::assertion_sites(arg)
+                    .next()
+                    .is_some()
+            {
+                self.result_branches(&[arg])?.0.pop()
+            } else {
+                selector
+            };
             match arg {
                 Expr::If {
                     then_value,
@@ -1008,6 +1023,11 @@ impl<'m> BodyChecker<'_, 'm> {
                     })?,
                     _ => unreachable!("branches are collected from conditionals and matches"),
                 };
+                // A whole-argument witness was already checked (including
+                // its assertions) before its branches were split apart.
+                if checked_type.is_none() {
+                    self.test_guards.leave(expr);
+                }
                 if checked_type
                     .as_ref()
                     .is_some_and(|prior| super::compatible(prior, ty))

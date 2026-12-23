@@ -21,7 +21,9 @@ use xlsynth_pir::{
     RegisterWriteOptions, ResetBehavior,
 };
 
-use crate::ast::{BinaryOp, ExternBlock, Param, SourceFile, SourceSpan, Type, UnaryOp};
+use crate::ast::{
+    BinaryOp, ExternBlock, Param, SourceFile, SourcePosition, SourceSpan, Type, UnaryOp,
+};
 use crate::bx_import::library_item;
 use crate::check::{
     CheckedBlock, CheckedFunction, CheckedModule, CheckedStmt, CheckedStmtKind, TypedExpr,
@@ -761,7 +763,6 @@ struct BlockResources {
     instances: BTreeMap<String, BInstantiation>,
     cycle_sources: CycleSources,
     asserted_reset: Option<BValue>,
-    assertion_token: Option<BValue>,
 }
 
 /// The destination package and symbols reserved for user definitions and
@@ -797,6 +798,8 @@ struct LowerBody<'a, 'defs, 'p, S: BuilderState> {
     layouts: &'a mut Layouts<'defs>,
     values: BTreeMap<String, BValue>,
     tuple_elements: HashMap<BValue, Vec<BValue>>,
+    assertion_token: Option<BValue>,
+    test_failed: Option<BValue>,
     empty_array_budget: &'a mut EmptyArrayBudget,
 }
 
@@ -1096,16 +1099,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                     if let Some(asserted) = resources.asserted_reset {
                         condition = self.builder.or(asserted, condition)?;
                     }
-                    let token = match resources.assertion_token {
-                        Some(previous) => previous,
-                        None => self.builder.after_all(&[])?,
-                    };
-                    resources.assertion_token = Some(self.builder.assert(
-                        token,
-                        condition,
-                        &format!("assertion failed at {}", position.location(self.source)),
-                        label.as_deref().unwrap_or_default(),
-                    )?);
+                    self.emit_assert(condition, *position, label.as_deref())?;
                 }
                 CheckedStmtKind::Reg {
                     name,
@@ -1322,8 +1316,63 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             layouts,
             values: BTreeMap::new(),
             tuple_elements: HashMap::new(),
+            assertion_token: None,
+            test_failed: None,
             empty_array_budget,
         }
+    }
+
+    /// Start a token chain at the first effect in a function or block.
+    fn effect_token(&mut self) -> Result<BValue, BuilderError> {
+        match self.assertion_token {
+            Some(token) => Ok(token),
+            None => self.builder.after_all(&[]),
+        }
+    }
+
+    /// Pass only an ordering token and one sticky failure bit across an
+    /// effectful call. Neither backend needs to retain later diagnostics.
+    fn pack_test_state(&mut self, value: BValue, effectful: bool) -> Result<BValue, BuilderError> {
+        if !effectful {
+            return Ok(value);
+        }
+        let token = self.effect_token()?;
+        let failed = match self.test_failed {
+            Some(failed) => failed,
+            None => self.builder.literal(IrValue::bool(false))?,
+        };
+        self.builder.tuple(&[token, failed, value])
+    }
+
+    /// Continue the caller's assertion chain in a loop body, or vice versa.
+    fn unpack_test_state(
+        &mut self,
+        value: BValue,
+        effectful: bool,
+    ) -> Result<BValue, BuilderError> {
+        if !effectful {
+            return Ok(value);
+        }
+        self.assertion_token = Some(self.builder.tuple_index(value, 0)?);
+        self.test_failed = Some(self.builder.tuple_index(value, 1)?);
+        self.builder.tuple_index(value, 2)
+    }
+
+    /// Chain assertions in source order in either a block or a test function.
+    fn emit_assert(
+        &mut self,
+        condition: BValue,
+        position: SourcePosition,
+        label: Option<&str>,
+    ) -> Result<(), BuilderError> {
+        let token = self.effect_token()?;
+        self.assertion_token = Some(self.builder.assert(
+            token,
+            condition,
+            &format!("assertion failed at {}", position.location(self.source)),
+            label.unwrap_or_default(),
+        )?);
+        Ok(())
     }
 
     /// Selects the actual field wire for a locally constructed tuple, even
@@ -1554,7 +1603,17 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         }
         let symbol = self.destination.body_symbol("map");
         let mut builder = FnBuilder::new(&symbol);
-        let element = builder.param("element", self.layouts.lower(&map.element.ty)?)?;
+        let element_ty = self.layouts.lower(&map.element.ty)?;
+        let element_ty = if map.has_assertions {
+            ir::Type::Tuple(vec![
+                Box::new(ir::Type::Token),
+                Box::new(ir::Type::Bits(1)),
+                Box::new(element_ty),
+            ])
+        } else {
+            element_ty
+        };
+        let element = builder.param("element", element_ty)?;
         let mut capture_wires = Vec::new();
         let captures = self.capture_params(&mut builder, &map.captures, &mut capture_wires)?;
         let mut body = LowerBody::new(
@@ -1565,18 +1624,20 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             self.empty_array_budget,
         );
         body.values = captures;
+        let element = body.unpack_test_state(element, map.has_assertions)?;
         body.values.insert(map.element.name.clone(), element);
         let result = body.bound_expr(&map.bindings, &map.output, None)?;
+        let result = body.pack_test_state(result, map.has_assertions)?;
         let member = body.destination.batch.append(body.builder, result)?;
         let PackageMember::Function(function) = &self.destination.batch.package().members[member]
         else {
             unreachable!("appended map callback is a function");
         };
-        if capture_wires.is_empty() {
+        if capture_wires.is_empty() && !map.has_assertions {
             return self.builder.map(array, function);
         }
         let callback = InvokeSignature::from_function(function)?;
-        self.captured_map(array, &callback, &capture_wires)
+        self.captured_map(array, &callback, &capture_wires, map.has_assertions)
     }
 
     /// Broadcast the first real result to seed the output, then replace each
@@ -1586,6 +1647,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         array: BValue,
         callback: &InvokeSignature,
         captures: &[BValue],
+        effectful: bool,
     ) -> Result<BValue, BuilderError> {
         let ir::Type::Array(input) = self.builder.get_type(array)? else {
             unreachable!("checked map input is an array");
@@ -1593,9 +1655,10 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         let count = input.element_count;
         let zero = self.builder.literal(IrValue::bool(false))?;
         let first = self.builder.array_index(array, zero)?;
-        let mut args = vec![first];
+        let mut args = vec![self.pack_test_state(first, effectful)?];
         args.extend_from_slice(captures);
         let result = self.builder.invoke_with_signature(callback, &args)?;
+        let result = self.unpack_test_state(result, effectful)?;
         let singleton = self
             .builder
             .array(self.builder.get_type(result)?.clone(), &[result])?;
@@ -1605,6 +1668,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         // Saturating array_slice repeats the singleton. This seed also works
         // for runtime aggregate values that XLS cannot represent as literals.
         let init = self.builder.array_slice(singleton, zero, count)?;
+        let init = self.pack_test_state(init, effectful)?;
         let symbol = self.destination.body_symbol("map_loop");
         let mut builder = FnBuilder::new(&symbol);
         let width = ceil_log2(count);
@@ -1615,19 +1679,33 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         let one = builder.literal(IrValue::Bits(IrBits::from_lsb_fn(width, |i| i == 0)))?;
         let index = builder.add(ordinal, one)?;
         let element = builder.array_index(iterable, index)?;
-        let mut callback_args = vec![element];
+        let mut body = LowerBody::new(
+            builder,
+            self.destination,
+            self.functions,
+            self.layouts,
+            self.empty_array_budget,
+        );
+        let carry = body.unpack_test_state(carry, effectful)?;
+        let mut callback_args = vec![body.pack_test_state(element, effectful)?];
         callback_args.extend(params);
-        let replacement = builder.invoke_with_signature(callback, &callback_args)?;
-        let result = builder.array_update(carry, replacement, &[index])?;
-        let member = self.destination.batch.append(builder, result)?;
+        let replacement = body
+            .builder
+            .invoke_with_signature(callback, &callback_args)?;
+        let replacement = body.unpack_test_state(replacement, effectful)?;
+        let result = body.builder.array_update(carry, replacement, &[index])?;
+        let result = body.pack_test_state(result, effectful)?;
+        let member = body.destination.batch.append(body.builder, result)?;
         let PackageMember::Function(function) = &self.destination.batch.package().members[member]
         else {
             unreachable!("appended map iteration is a function");
         };
         let mut invariants = vec![array];
         invariants.extend_from_slice(captures);
-        self.builder
-            .counted_for(init, count - 1, 1, function, &invariants)
+        let result = self
+            .builder
+            .counted_for(init, count - 1, 1, function, &invariants)?;
+        self.unpack_test_state(result, effectful)
     }
 
     /// Create one capture parameter per enclosing wire, in invariant order.
@@ -1665,13 +1743,14 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         Ok(names.cloned().zip(params).collect())
     }
 
-    /// Build one pure iteration function. Captures become invariant
-    /// arguments; the array or range element is derived from the ordinal.
+    /// Captures are invariant arguments. Only effectful test loops also
+    /// thread the assertion token, ordering them with surrounding checks.
     fn counted_for(&mut self, fold: &TypedFor) -> Result<BValue, BuilderError> {
         let carry = self.expr(&fold.seed)?;
         if fold.trip_count == 0 {
             return Ok(carry);
         }
+        let carry = self.pack_test_state(carry, fold.has_assertions)?;
         let mut invariants = Vec::new();
         let symbol = self.destination.body_symbol("for");
         let mut builder = FnBuilder::new(&symbol);
@@ -1698,6 +1777,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             self.empty_array_budget,
         );
         body.values = captures;
+        let accumulator = body.unpack_test_state(accumulator, fold.has_assertions)?;
         body.values
             .insert(fold.accumulator.name.clone(), accumulator);
         let index = if fold.reverse && fold.trip_count > 1 {
@@ -1726,13 +1806,16 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         };
         body.values.insert(fold.element.name.clone(), element);
         let result = body.bound_expr(&fold.bindings, &fold.output, None)?;
+        let result = body.pack_test_state(result, fold.has_assertions)?;
         let index = body.destination.batch.append(body.builder, result)?;
         let PackageMember::Function(function) = &self.destination.batch.package().members[index]
         else {
             unreachable!("appended loop body is a function");
         };
-        self.builder
-            .counted_for(carry, fold.trip_count, 1, function, &invariants)
+        let result = self
+            .builder
+            .counted_for(carry, fold.trip_count, 1, function, &invariants)?;
+        self.unpack_test_state(result, fold.has_assertions)
     }
 
     /// Lowers a checked expression at the current instant, without inserting
@@ -1831,6 +1914,43 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
                 }
             }
             TypedExprKind::Cast { value } => self.cast(value, &expr.ty),
+            TypedExprKind::TestAssert(check) => {
+                let actual = self.expr(&check.actual)?;
+                let expected = check.expected.as_ref().map(|e| self.expr(e)).transpose()?;
+                let mut pass = if let Some(expected) = expected {
+                    self.builder.eq(actual, expected)?
+                } else {
+                    actual
+                };
+                if let Some(active) = &check.active {
+                    let active = self.expr(active)?;
+                    let inactive = self.builder.not(active)?;
+                    pass = self.builder.or(inactive, pass)?;
+                }
+                let failure = self.builder.not(pass)?;
+                if let Some(previous) = self.test_failed {
+                    self.test_failed = Some(self.builder.or(previous, failure)?);
+                    pass = self.builder.or(previous, pass)?;
+                } else {
+                    self.test_failed = Some(failure);
+                }
+                self.emit_assert(pass, check.position, Some(&check.ir_label()))?;
+                if let Some(expected) = expected {
+                    // Assert messages are static. Trace the operands at the
+                    // failure site rather than threading them out of a loop.
+                    let ty = self.builder.get_type(actual)?;
+                    let format = format!("assert_eq failed: actual {ty}:{{}}, expected {ty}:{{}}");
+                    let failed = self.builder.not(pass)?;
+                    self.assertion_token = Some(self.builder.trace(
+                        self.assertion_token.expect("emitted assert"),
+                        failed,
+                        &format,
+                        &[actual, expected],
+                        0,
+                    )?);
+                }
+                self.builder.tuple(&[])
+            }
             TypedExprKind::If {
                 condition,
                 then_value,

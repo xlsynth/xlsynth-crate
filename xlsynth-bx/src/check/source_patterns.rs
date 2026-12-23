@@ -153,6 +153,9 @@ fn module_nodes(module: &Module, include_tests: bool) -> Vec<SourceNode<'_>> {
     }
     if include_tests {
         for test in &module.tests {
+            if let Some(function) = &test.function {
+                pending.push(Expression(&function.body));
+            }
             pending.extend(test.statements.iter().map(TestStatement));
             if let Some(q) = &test.quickcheck {
                 pending.extend(signature(&q.params, &q.result));

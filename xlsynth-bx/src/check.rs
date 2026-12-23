@@ -49,6 +49,7 @@ mod scope;
 pub(crate) use scope::TuplePatternLayout;
 mod source_patterns;
 mod struct_parametrics;
+mod test_assertions;
 mod to_bits;
 use struct_parametrics::{BoundStructArgument, StructApplication, StructArguments};
 mod test_program;
@@ -261,6 +262,7 @@ enum IterationWitnessContext {
 
 /// A match subject and its patterns, checked independently of the result
 /// group. Each pattern group consumes exactly one checked arm value.
+#[derive(Clone)]
 struct MatchSelector {
     subject: TypedExpr,
     patterns: Vec<Vec<TypedMatchPattern>>,
@@ -3648,6 +3650,9 @@ struct BodyChecker<'a, 'm> {
     /// Counted bodies bind runtime loop values even outside a structural
     /// unroll.
     in_counted_body: bool,
+    test_guards: test_assertions::TestGuards,
+    /// Permit runtime assertions in the lexical body of a `#[test] fn`.
+    unit_test: bool,
     map_scope: Option<MapScope>,
     next_map: usize,
     next_counted_loop: usize,
@@ -4074,6 +4079,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             prepared_loop_iterables: BTreeMap::new(),
             prepared_map_lanes: BTreeMap::new(),
             in_counted_body: false,
+            test_guards: Default::default(),
+            unit_test: false,
             map_scope: None,
             next_map: 1,
             next_counted_loop: 0,
@@ -4179,7 +4186,18 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         if let Some(record) = function.receiver_type() {
             self.bind_self_type(record);
         }
-        let body = self.infer_function_bindings(&function.body, &interface.result)?;
+        self.check_function_body(function, &interface.params, &interface.result)
+    }
+
+    /// Infer local bindings and check the whole lexical body against its
+    /// declared result, including the implicit unit result of a test.
+    fn check_function_body(
+        &mut self,
+        function: &'m Function,
+        params: &[Param],
+        result: &Type,
+    ) -> Result<CheckedFunction, String> {
+        let body = self.infer_function_bindings(&function.body, result)?;
         let spans = self
             .decls
             .body_spans
@@ -4195,20 +4213,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         self.function_body_spans = spans.filter(|s| !s.statements.is_empty());
         self.origin = function.source.as_ref().map(|(_, s)| s.output);
         let output = self
-            .scoped_result(&body, Some(&interface.result), false)
-            .map_err(|e| format!("result: {e}"))?;
-        let bindings = self
-            .statements
-            .drain(..)
-            .map(|stmt| match stmt.kind {
-                CheckedStmtKind::Let { name, value } => CheckedBinding {
-                    origin: stmt.origin,
-                    name,
-                    value,
-                },
-                _ => unreachable!("pure expressions can only elaborate let bindings"),
-            })
-            .collect();
+            .scoped_result(&body, Some(result), false)
+            .map_err(|e| {
+                if self.unit_test {
+                    // The test runner reports the position of the failing
+                    // statement.
+                    e
+                } else {
+                    format!("result: {e}")
+                }
+            })?;
+        let bindings = self.take_pure_bindings(0);
         Ok(CheckedFunction {
             source: function.source.as_ref().map(|(f, _)| f.clone()),
             output_origin: function.source.as_ref().map(|(_, s)| s.output),
@@ -4217,8 +4232,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 .map_or(&function.name, |s| &s.name)
                 .clone(),
             public: self.function_spec.is_none() && function.public,
-            params: interface.params.clone(),
-            result: interface.result.clone(),
+            params: params.to_vec(),
+            result: result.clone(),
             bindings,
             output,
         })
@@ -5078,20 +5093,30 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         Ok(value)
     }
 
-    /// Finish a newly built expression and account for the IR layout generated
-    /// in each unrolled iteration. Existing wires share their descriptors.
+    /// Preserve an effectful call even if its enclosing value is discarded
+    /// or folds to a constant.
     fn generated_expr(&mut self, value: TypedExpr) -> Result<TypedExpr, String> {
+        self.charge_generated_layout(&value)?;
+        if self.unit_test && value.kind.has_assertions() {
+            return Ok(self.share_scoped_value(value));
+        }
+        Ok(value)
+    }
+
+    /// Account for the IR layout generated in each unrolled iteration.
+    /// Existing wires share their descriptors.
+    fn charge_generated_layout(&mut self, value: &TypedExpr) -> Result<(), String> {
         if self.iteration_path.is_empty() || repr_bits(&value.ty).is_some() {
-            return Ok(value);
+            return Ok(());
         }
         let select_inputs = match &value.kind {
             K::Name(_) | K::InstanceOutput { .. } | K::Sequence { .. } | K::Literal(_) => {
                 // Names forward wires, sequences forward their checked result,
                 // and literal materialization already charges concrete values.
-                return Ok(value);
+                return Ok(());
             }
             // The call's elaboration charge includes its return type.
-            K::Call { .. } | K::ImportedCall { .. } => return Ok(value),
+            K::Call { .. } | K::ImportedCall { .. } => return Ok(()),
             K::If {
                 then_value,
                 else_value,
@@ -5104,12 +5129,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     .filter(|arm| !arm.patterns.is_empty())
                     .map(|arm| &arm.value),
             )),
-            K::For(fold) if fold.trip_count == 0 => return Ok(value),
+            K::For(fold) if fold.trip_count == 0 => return Ok(()),
             _ => None,
         };
         if select_inputs == Some(0) {
             // Lowering forwards the default when every case is the same wire.
-            return Ok(value);
+            return Ok(());
         }
         let shape = self.structs.type_shape(&value.ty, MAX_ELABORATION_DEPTH)?;
         let projections = select_inputs.map_or(0, |count| {
@@ -5123,8 +5148,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             ExpansionCost::RetainedLayout,
             shape.ir_nodes.saturating_add(projections),
             "unrolled expression exceeds",
-        )?;
-        Ok(value)
+        )
     }
 
     /// Check one member of a group of expressions that share their result
@@ -5279,10 +5303,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 });
             }
             Expr::Match { subject, arms } => self.with_dslx_value_context(|checker| {
-                let selector = checker.match_selector(subject, arms)?;
+                let mut selector = checker.match_selector(subject, arms)?;
+                checker.guard_test_match(&mut selector, arms);
                 let results: Vec<_> = arms.iter().map(|arm| &arm.value).collect();
                 let values = checker
                     .with_match_bytecode(|checker| checker.check_results(&results, expected))?;
+                checker.test_guards.leave(expr);
                 let value = selector.with_values(&mut values.into_iter());
                 Ok((value.ty, value.kind))
             }),
@@ -5938,10 +5964,25 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         arms: [&Expr; 2],
         expected: Option<&Type>,
     ) -> Result<TypedExpr, String> {
+        // A statically inactive unit arm has no result type to infer. Check
+        // its source but leave its bindings and assertions out of the IR.
+        if self.unit_test
+            && test_assertions::is_unit_conditional(expr)
+            && let K::Literal(predicate) = &cond.runtime_result().kind
+        {
+            let active = usize::from(!predicate.to_bool().expect("boolean condition"));
+            let mark = self.statements.len();
+            let unit = Type::Tuple(Vec::new());
+            self.expr_in_group(arms[1 - active], Some(&unit))?;
+            self.discard_temporary_statements(mark);
+            return self.expr_in_group(arms[active], expected);
+        }
+        let cond = self.guard_test_if(cond, arms);
         let [t, f] = self
             .check_results(&arms, expected)?
             .try_into()
             .expect("two checked branches");
+        self.test_guards.leave(expr);
         self.finish_expr(
             expr,
             expected,
@@ -6692,7 +6733,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Result<Vec<TypedExpr>, String> {
         let (selectors, branches) = self.result_branches(items)?;
         let values = check(self, &branches)?;
-        self.rebuild_branch_results(selectors, values)
+        self.rebuild_branch_results(items, selectors, values)
     }
 
     /// Separate branch selectors from their results so all results can share
@@ -6710,11 +6751,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     then_value,
                     else_value,
                 } => {
-                    selectors.push(BranchSelector::If(self.expr(condition, Some(&Type::Bool))?));
+                    let cond = self.expr(condition, Some(&Type::Bool))?;
+                    selectors.push(BranchSelector::If(
+                        self.guard_test_if(cond, [then_value, else_value]),
+                    ));
                     branches.extend([then_value.as_ref(), else_value.as_ref()]);
                 }
                 Expr::Match { subject, arms } => {
-                    selectors.push(BranchSelector::Match(self.match_selector(subject, arms)?));
+                    let mut selector = self.match_selector(subject, arms)?;
+                    self.guard_test_match(&mut selector, arms);
+                    selectors.push(BranchSelector::Match(selector));
                     branches.extend(arms.iter().map(|arm| &arm.value));
                 }
                 _ => {
@@ -6729,13 +6775,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Attach checked results to the original branch selectors.
     fn rebuild_branch_results(
         &mut self,
+        items: &[&Expr],
         selectors: Vec<BranchSelector>,
         values: Vec<TypedExpr>,
     ) -> Result<Vec<TypedExpr>, String> {
         let mut branches = values.into_iter();
         selectors
             .into_iter()
-            .map(|selector| {
+            .zip(items)
+            .map(|(selector, expr)| {
                 let value = match selector {
                     BranchSelector::Value => {
                         return Ok(branches.next().expect("one value per item"));
@@ -6754,6 +6802,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         }
                     }
                 };
+                self.test_guards.leave(expr);
                 self.generated_expr(value)
             })
             .collect()
@@ -7384,7 +7433,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Evaluate an unsigned DSLX type dimension under its required bit width.
     fn slice_dimension(&mut self, expr: &Expr, context_width: usize) -> Result<usize, String> {
-        let dimension = self.dimension_expr(expr, context_width)?;
+        let unit_test = std::mem::take(&mut self.unit_test);
+        let dimension = self.dimension_expr(expr, context_width);
+        self.unit_test = unit_test;
+        let dimension = dimension?;
         if !dimension.has_constant_inputs(&self.constexpr_names) {
             return Err("slice type dimension must be a compile-time constant".into());
         }

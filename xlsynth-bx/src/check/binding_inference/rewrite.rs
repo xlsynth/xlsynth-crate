@@ -378,6 +378,10 @@ macro_rules! annotation_walk {
                                                 pending.extend(definition.ty.$iter().map(Self::Annotation));
                                             }
                                             ScopeStatement::ConstAssert(assertion) => pending.push(Self::Value(&$($mut)? assertion.predicate)),
+                                            ScopeStatement::TestAssert { actual, expected, .. } => {
+                                                pending.extend(expected.$iter().map(Self::Value));
+                                                pending.push(Self::Value(actual));
+                                            }
                                             ScopeStatement::TypeAlias(alias) => pending.push(Self::Annotation(&$($mut)? alias.ty)),
                                         }
                                     }
