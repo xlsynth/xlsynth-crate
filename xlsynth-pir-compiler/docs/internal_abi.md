@@ -63,15 +63,16 @@ child(x: i8, current: ptr, context: ptr, next: ptr, event_base: i32) -> i8
 
 - `checked_top` is a stateful top-level block. It writes outputs into
   `result` and register updates into `next`.
-- [`forward`](../src/internal_abi/tests.rs) takes a one-bit input and calls a
+- [`forward`](../src/call_abi/tests.rs) takes a one-bit input and calls a
   function containing a cover. It forwards the context even though it has
   no event sites of its own.
 - `child` is a retained stateful block with a local cover and one eight-bit
   output. Two instances can share this code while receiving different
   state pointers and event bases.
 
-For checked calls, compare `compiled_function_signature` and
-`emit_checked_compiled_function_call` in [lib.rs](../src/lib.rs). For
-direct calls, compare `InternalCallAbi::signature` and `emit_call` in
-[internal_abi.rs](../src/internal_abi.rs). `EntryBuffers::bind` decodes
-the trailing arguments for both conventions.
+The [CallAbi descriptor](../src/call_abi.rs) records the selected argument
+order, native layouts and result placement for both conventions.
+`CallAbi::signature` declares the function. The caller uses
+`emit_checked_call` or `emit_direct_call` to assemble its arguments.
+`EntryBuffers::bind` and `CallAbi::bind_parameter` read those same locations
+at the callee’s entry.

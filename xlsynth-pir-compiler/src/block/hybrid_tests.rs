@@ -10,6 +10,7 @@ use xlsynth_pir::ir_eval::AssertionFailure;
 use xlsynth_pir::ir_parser::Parser;
 
 use super::{BlockCompilation, CompiledBlockError, callees};
+use crate::call_abi::AbiArgument;
 use crate::{Body, NativeValueLayout, NodeSchedule, plan_reachable_functions};
 
 /// Both state pointers travel directly, regardless of register count.
@@ -53,6 +54,28 @@ top block dut(clk: clock, x: bits[1]) {
         assert_eq!(compilation.retained.len(), 1);
         let mut inspect = BlockCompilation::prepare(&package, "dut")?;
         let top = inspect.lower_blocks()?.top;
+        let planned = plan_reachable_functions(
+            Some(&inspect.package),
+            Body::Block(&top),
+            NodeSchedule::Interpreter,
+        )?;
+        let entry = &planned.plans["dut"].abi;
+        assert_eq!(
+            entry.arguments,
+            [
+                AbiArgument::Inputs,
+                AbiArgument::Output,
+                AbiArgument::Scratch,
+                AbiArgument::Context,
+                AbiArgument::NextState
+            ]
+        );
+        let leaf = &planned.plans["leaf"].abi;
+        assert_eq!(
+            leaf.arguments,
+            [AbiArgument::Pointer(0), AbiArgument::NextState]
+        );
+        assert_eq!(leaf.returns.as_deref(), Some([].as_slice()));
         let mut offsets = Vec::new();
         for node in &top.graph.nodes {
             if let NodePayload::Invoke { operands, .. } = &node.payload {
@@ -275,8 +298,20 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
         NodeSchedule::Interpreter,
     )?;
     for name in ["leaf", "pair"] {
-        assert!(planned.plans[name].internal_abi.is_some());
-        assert!(planned.plans[name].takes_event_base);
+        let abi = &planned.plans[name].abi;
+        assert_eq!(
+            abi.arguments,
+            [
+                AbiArgument::Scalar(0),
+                AbiArgument::Scalar(1),
+                AbiArgument::Scalar(2),
+                AbiArgument::Pointer(3),
+                AbiArgument::Scratch,
+                AbiArgument::Context,
+                AbiArgument::NextState,
+                AbiArgument::EventBase,
+            ]
+        );
     }
     let code = compilation.compile()?;
     // Only the leaf needs scratch for its two-element array. The intermediate
