@@ -17,6 +17,18 @@ fn eval(
     options: &[&str],
     expected_exit: i32,
 ) -> Result<(String, String)> {
+    eval_file(root, "math.bx", top, records, options, expected_exit)
+}
+
+/// Keep the working directory independent of the source's import directory.
+fn eval_file(
+    root: &Path,
+    source: &str,
+    top: &str,
+    records: &str,
+    options: &[&str],
+    expected_exit: i32,
+) -> Result<(String, String)> {
     fs::write(root.join("inputs.irvals"), records)?;
     let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
         .current_dir(root)
@@ -24,7 +36,7 @@ fn eval(
         .env("NO_COLOR", "1")
         .args([
             "bx-fn-eval",
-            "math.bx",
+            source,
             "--top",
             top,
             "--input-ir-path",
@@ -148,6 +160,58 @@ pub fn combine(x: u8) -> u8 { triple(adjust::invert(scale::twice(x))) }
         let (stdout, _) = eval(root, "combine", "(bits[8]:124)\n", &options, 0)?;
         assert_eq!(stdout, "bits[8]:21\n");
     }
+    Ok(())
+}
+
+#[test]
+fn search_path_precedence_selects_the_bx_and_dslx_function_bodies() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    // The working directory is an implicit search root. Keep the source in
+    // its own directory so we exercise the driver's source-directory fallback.
+    for (name, tag) in [("src", 1), ("configured", 2), ("first", 3), ("second", 4)] {
+        let path = root.join(name);
+        fs::create_dir(&path)?;
+        let body = format!("pub fn tag() -> u8 {{ u8:{tag} }}");
+        fs::write(path.join("bx_choice.bx"), &body)?;
+        fs::write(path.join("dslx_choice.x"), &body)?;
+    }
+    fs::write(
+        root.join("src/math.bx"),
+        r#"use bx_choice;
+use dslx_choice;
+fn selected() -> (u8, u8) { (bx_choice::tag(), dslx_choice::tag()) }"#,
+    )?;
+    fs::write(
+        root.join("xlsynth-toolchain.toml"),
+        r#"[toolchain.dslx]
+dslx_path = ["configured"]
+"#,
+    )?;
+    fs::create_dir(root.join("empty"))?;
+    let run = |options: &[&str]| eval_file(root, "src/math.bx", "selected", "()\n", options, 0);
+    for (options, expected) in [
+        (&[][..], 2),
+        (&["--dslx-path=first;second"], 3),
+        (&["--dslx-path=second;first"], 4),
+        (&["--dslx-path=empty;second"], 4),
+        // An explicit path replaces the configured roots, even on a miss.
+        (&["--dslx-path=empty"], 1),
+    ] {
+        let (stdout, stderr) = run(options)?;
+        assert_eq!(
+            stdout,
+            format!("(bits[8]:{expected}, bits[8]:{expected})\n"),
+            "{options:?}"
+        );
+        assert_eq!(stderr, "", "{options:?}");
+    }
+
+    // An implicit working-directory match wins before the explicit roots,
+    // without changing how the other import is resolved.
+    fs::write(root.join("bx_choice.bx"), "pub fn tag() -> u8 { 5 }")?;
+    let (stdout, _) = run(&["--dslx-path=first;second"])?;
+    assert_eq!(stdout, "(bits[8]:5, bits[8]:3)\n");
     Ok(())
 }
 
