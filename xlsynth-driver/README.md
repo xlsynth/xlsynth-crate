@@ -1211,9 +1211,13 @@ Choose one implementation per rule.
   emits a module instance using the model's interface. This binding
   requires PIR output.
 
-Each rule applies to the input hierarchy. Duplicate replacements and
-replacing both a parent and its descendant in one invocation are errors.
-Run a second pass to target children introduced by the first replacement.
+Rules match only instances reachable from the selected top in the input
+hierarchy. Duplicate replacements and replacing both a parent and its
+descendant in one invocation are errors.
+
+The output retains unused blocks and functions. You can link all replacement
+blocks up front, then run a second pass to target children introduced by
+the first replacement.
 
 ### `ir-block-hoist`
 

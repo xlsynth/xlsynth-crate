@@ -122,6 +122,48 @@ hoists {{
     Ok(())
 }
 
+/// The second pass uses a prelinked implementation unreachable after the first.
+#[test]
+fn replace_a_child_introduced_by_a_previous_pass() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(
+        root.join("design.ir"),
+        r#"package design
+block leaf() {}
+block alternate() {}
+block lane() {
+  instantiation tap(block=leaf, source_name=tap, kind=block)
+}
+top block design() {
+  instantiation left(block=leaf, source_name=left, kind=block)
+}
+"#,
+    )?;
+    fs::write(
+        root.join("parent.textproto"),
+        r#"replacements { targets { path: "left" } replacement_block: "lane" }"#,
+    )?;
+    fs::write(
+        root.join("child.textproto"),
+        r#"replacements { targets { path: ["left", "tap"] } replacement_block: "alternate" }"#,
+    )?;
+    let first = run(
+        root,
+        &["ir-block-replace", "design.ir", "--spec=parent.textproto"],
+    )?;
+    fs::write(root.join("first.ir"), first)?;
+    let second = run(
+        root,
+        &["ir-block-replace", "first.ir", "--spec=child.textproto"],
+    )?;
+    let package = Parser::new(&second).parse_and_verify_package()?;
+    let left = &package.get_top_block().unwrap().instantiations[0];
+    let lane = package.get_block(&left.block).unwrap();
+    assert_eq!(lane.instantiations[0].block, "alternate");
+    Ok(())
+}
+
 #[test]
 fn unscoped_paths_match_complete_sequences_at_any_depth() -> Result<()> {
     let dir = tempfile::tempdir()?;

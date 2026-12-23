@@ -143,8 +143,14 @@ fn scoped_rule_follows_unnamed_ancestors_and_conflicts_per_occurrence() {
         block_name: "chain".into(),
     });
     let result = replace_instances(&package, "design", std::slice::from_ref(&rule)).unwrap();
-    assert!(result.get_block("identity").is_none());
-    assert_eq!(result.members.len(), 3);
+    let parents = &result.get_top_block().unwrap().instantiations;
+    assert!(parents.iter().all(|inst| inst.block == parents[0].block));
+    let variant = result.get_block(&parents[0].block).unwrap();
+    assert_eq!(variant.instantiations[0].block, "invert");
+    assert_eq!(
+        result.get_block("chain").unwrap().instantiations[0].block,
+        "identity"
+    );
     for other in [
         replace(&["first", "step"], "invert"),
         replace(&["first"], "invert"),
@@ -157,6 +163,46 @@ fn scoped_rule_follows_unnamed_ancestors_and_conflicts_per_occurrence() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn overriding_top_keeps_callers_after_late_replacements() {
+    let package = Parser::new(DESIGN).parse_and_verify_package().unwrap();
+    // In the input, design calls chain and precedes invert.
+    let result = replace_instances(&package, "chain", &[replace(&["step"], "invert")]).unwrap();
+    let reparsed = Parser::new(&result.to_string())
+        .parse_and_verify_package()
+        .unwrap();
+    let chain = reparsed.get_top_block().unwrap();
+    assert_eq!(chain.name, "chain");
+    assert_eq!(chain.instantiations[0].block, "invert");
+    assert_eq!(
+        reparsed.get_block("design").unwrap().instantiations[0].block,
+        "chain"
+    );
+}
+
+#[test]
+fn unrelated_opaque_sibling_and_unused_function_survive() {
+    let source = r#"package design
+fn unused(x: bits[8] id=1) -> bits[8] {
+  ret y: bits[8] = identity(x, id=2)
+}
+block old() {}
+block new_child() {}
+top block design() {
+  instantiation other(module_name=vendor_cell, ports={}, kind=opaque_extern_block)
+  instantiation child(block=old, source_name=child, kind=block)
+}
+"#;
+    let package = Parser::new(source).parse_and_verify_package().unwrap();
+    let result =
+        replace_instances(&package, "design", &[replace(&["child"], "new_child")]).unwrap();
+    assert!(result.get_fn("unused").is_some());
+    assert!(result.get_block("old").is_some());
+    let instances = &result.get_top_block().unwrap().instantiations;
+    assert_eq!(instances[0].rtl_module_name(), Some("vendor_cell"));
+    assert_eq!(instances[1].block, "new_child");
 }
 
 #[test]
@@ -224,5 +270,22 @@ block wire_through(clk: clock, d: bits[32], out: bits[32]) {{
     ];
     replace_instances(&package, "pair", &rules[..1]).unwrap();
     let err = replace_instances(&package, "pair", &rules).unwrap_err();
+    assert!(err.contains("cycle"), "{err}");
+
+    // Rewriting a shared stage can close the same loop in its caller.
+    let source = source.replace("(block=leaf,", "(block=stage,").replace(
+        "top block pair(",
+        r#"block stage(clk: clock, d: bits[32], out: bits[32]) {
+  instantiation delay(block=leaf, source_name=delay, kind=block)
+  d: bits[32] = input_port(name=d, id=13)
+  w: () = instantiation_input(d, instantiation=delay, port_name=d, id=14)
+  q: bits[32] = instantiation_output(instantiation=delay, port_name=out, id=15)
+  out: () = output_port(q, name=out, id=16)
+}
+top block pair("#,
+    );
+    let package = Parser::new(&source).parse_and_verify_package().unwrap();
+    let err =
+        replace_instances(&package, "stage", &[replace(&["delay"], "wire_through")]).unwrap_err();
     assert!(err.contains("cycle"), "{err}");
 }
