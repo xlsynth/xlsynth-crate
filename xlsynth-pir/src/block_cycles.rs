@@ -1,20 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Analyze combinational dependencies across block instances and eliminate
-//! false cycles without flattening the hierarchy.
+//! Analyze combinational dependencies without flattening the hierarchy.
 //!
-//! Verification tracks dependencies of individual tuple fields. Consumers
-//! that schedule entire nodes can use [`eliminate_false_block_cycles`] to
-//! make those dependencies explicit in the IR.
+//! Block construction and structural emission use
+//! [`verify_block_wiring_cycles`] to refine suspected cycles through static bit
+//! wiring. Consumers that require whole vectors can use
+//! [`verify_block_combinational_cycles`].
+//!
+//! [`eliminate_false_block_cycles`] exposes tuple fields and calls.
+//! [`legalize_block_wiring`] produces a flat copy for consumers that also need
+//! independent ranges scheduled as separate nodes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod bit_ranges;
 mod false_cycle_analysis;
 mod false_cycle_elimination;
 pub mod field_dependencies;
+mod legalize;
+mod wiring_dependencies;
 
 pub use false_cycle_elimination::eliminate_false_block_cycles;
 use field_dependencies::{FunctionDependencies, Projection};
+pub use legalize::legalize_block_wiring;
 
 use crate::ir::{self, Block, BlockPort, InstantiationKind, NodePayload, NodeRef, Package};
 use crate::ir_builder::BuilderError;
@@ -47,6 +55,7 @@ const MAX_RETAINED_DEPENDENCY_ENTRIES: usize = 131_072;
 pub(crate) struct BlockHierarchy {
     summaries: BTreeMap<String, OutputDependencies>,
     dependency_entries: usize,
+    refine_wiring: bool,
 }
 
 /// Verifies package structure and returns the output dependencies of `top` and
@@ -54,9 +63,10 @@ pub(crate) struct BlockHierarchy {
 /// cycles even in unobserved descendants. Package member order lists children
 /// before parents.
 ///
-/// Follows tuple fields through ordinary function calls and selects. The
-/// resulting dependencies are structural, with the same register, inout and
-/// external boundaries as [`verify_block_combinational_cycles`].
+/// Follows tuple fields through ordinary function calls and selects. Each
+/// bit vector is indivisible, as in [`verify_block_combinational_cycles`].
+/// A port-level summary cannot express independent bit ranges, so this can
+/// reject a hierarchy accepted by [`verify_block_wiring_cycles`].
 pub fn block_output_dependencies(
     package: &Package,
     top: &str,
@@ -80,6 +90,10 @@ pub fn block_output_dependencies(
 /// Compute this summary once per child definition during the hierarchy check
 /// and follow the corresponding parent wires at each instance.
 ///
+/// Bit vectors are indivisible here. For the structural check used by block
+/// builders and SystemVerilog emission, see
+/// [`verify_block_wiring_cycles`].
+///
 /// Inout reads are sources and drives are sinks. External blocks use their
 /// behavioral model's dependencies. Foreign-function implementations are opaque
 /// to this analysis. The block and its package members must already be
@@ -94,7 +108,26 @@ pub fn verify_block_combinational_cycles(
     })
 }
 
+/// Check the same hierarchy as [`verify_block_combinational_cycles`] while
+/// allowing independent bit ranges to cross instance and function boundaries.
+/// Only suspected cycles need refinement. Gates and dynamic operations retain
+/// their whole operands. A successful check does not imply a whole-node
+/// schedule. Use [`legalize_block_wiring`] to construct one explicitly.
+pub fn verify_block_wiring_cycles(block: &Block, package: &Package) -> Result<(), BuilderError> {
+    BlockHierarchy::wiring().check(block, &|name| package.get_block(name), &|name| {
+        package.get_fn(name)
+    })
+}
+
 impl BlockHierarchy {
+    /// Keep cached summaries local to the chosen dependency model.
+    pub(crate) fn wiring() -> Self {
+        Self {
+            refine_wiring: true,
+            ..Self::default()
+        }
+    }
+
     /// Checks one candidate and bounds summaries retained for later appends.
     pub(crate) fn check<'p>(
         &mut self,
@@ -156,7 +189,7 @@ impl BlockHierarchy {
         Ok(())
     }
 
-    /// Checks the hierarchy and returns cycle-free, instance-aware graph edges.
+    /// Check the hierarchy and return conservative edges for port summaries.
     fn verify_graph<'p>(
         &mut self,
         block: &Block,
@@ -189,7 +222,18 @@ impl BlockHierarchy {
         let graph = self.dependency_graph(block, |index, fields, payload| {
             functions.dependencies(index, fields, payload)
         })?;
-        verify_graph_acyclic(block, &graph)?;
+        if let Err(cycle) = verify_graph_acyclic(block, &graph) {
+            // Keep port summaries conservative. A parent with apparent feedback
+            // will trace the requested ranges through this definition as well.
+            // Cycles of explicit operands alone cannot be serialized as PIR.
+            if !self.refine_wiring
+                || !matches!(&cycle, BuilderError::CombinationalCycle { steps, .. }
+                if steps.iter().any(|step| step.connection.is_some()))
+            {
+                return Err(cycle);
+            }
+            wiring_dependencies::verify(block, &graph, get_block, functions)?;
+        }
         active.remove(&block.name);
         Ok(graph)
     }
@@ -338,15 +382,24 @@ impl DependencyGraph {
 
 /// Checks even unobserved nodes in time linear in the projected graph.
 fn verify_graph_acyclic(block: &Block, graph: &DependencyGraph) -> Result<(), BuilderError> {
-    let mut colors = vec![0u8; graph.len()];
-    for root in 0..block.nodes.len() {
+    verify_dependencies(block, &graph.dependencies, |index| graph.value(index).0)
+}
+
+/// Check a projected graph while retaining the original nodes for diagnostics.
+fn verify_dependencies(
+    block: &Block,
+    dependencies: &[Vec<usize>],
+    node_index: impl Fn(usize) -> usize,
+) -> Result<(), BuilderError> {
+    let mut colors = vec![0u8; dependencies.len()];
+    for root in 0..dependencies.len() {
         if colors[root] == 2 {
             continue;
         }
         colors[root] = 1;
         let mut pending = vec![(root, 0usize)];
         while let Some((node, next_edge)) = pending.last_mut() {
-            if let Some(&index) = graph.dependencies[*node].get(*next_edge) {
+            if let Some(&index) = dependencies[*node].get(*next_edge) {
                 *next_edge += 1;
                 let color = colors[index];
                 match color {
@@ -355,7 +408,7 @@ fn verify_graph_acyclic(block: &Block, graph: &DependencyGraph) -> Result<(), Bu
                             .iter()
                             .position(|(node, _)| *node == index)
                             .expect("active node is on the DFS path");
-                        return Err(cycle_error(block, graph, &pending[start..]));
+                        return Err(cycle_error(block, node_index, &pending[start..]));
                     }
                     0 => {
                         colors[index] = 1;
@@ -375,13 +428,17 @@ fn verify_graph_acyclic(block: &Block, graph: &DependencyGraph) -> Result<(), Bu
 }
 
 /// Converts the cyclic segment of the DFS path into block-local text IDs.
-fn cycle_error(block: &Block, graph: &DependencyGraph, path: &[(usize, usize)]) -> BuilderError {
+fn cycle_error(
+    block: &Block,
+    node_index: impl Fn(usize) -> usize,
+    path: &[(usize, usize)],
+) -> BuilderError {
     let steps = path
         .iter()
         .zip(path.iter().cycle().skip(1))
         .map(|(&(index, _), &(next, _))| {
-            let node = &block.nodes[graph.value(index).0];
-            let dependency = &block.nodes[graph.value(next).0];
+            let node = &block.nodes[node_index(index)];
+            let dependency = &block.nodes[node_index(next)];
             let connection = match (&node.payload, &dependency.payload) {
                 (
                     NodePayload::InstantiationOutput {

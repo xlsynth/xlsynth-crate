@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use xlsynth_pir::BuilderError;
-use xlsynth_pir::block_cycles::verify_block_combinational_cycles;
+use xlsynth_pir::block_cycles::verify_block_wiring_cycles;
 use xlsynth_pir::ir::{Block, Package};
 
 use crate::BlockCodegenError;
 
 /// Checks the selected hierarchy and reports cycles using codegen's node names.
 pub(crate) fn verify_hierarchy(package: &Package, top: &Block) -> Result<(), BlockCodegenError> {
-    verify_block_combinational_cycles(top, package).map_err(|error| {
+    verify_block_wiring_cycles(top, package).map_err(|error| {
         if let BuilderError::CombinationalCycle { block, steps } = &error {
             let witness = steps.iter().find(|step| step.connection.is_some()).or(steps.first());
             if let Some(step) = witness

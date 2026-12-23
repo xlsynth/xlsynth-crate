@@ -47,6 +47,7 @@ mod aig_toggle_hotspots;
 mod blif2g8r;
 mod block2fn;
 mod block2sv;
+mod block_legalize;
 mod bx;
 mod common;
 mod dslx2ir;
@@ -2078,6 +2079,7 @@ fn main() {
                         .action(ArgAction::SetTrue),
                 ),
         )
+        .subcommand(block_legalize::command())
         .subcommand(
             clap::Command::new("block2fn")
                 .args(common::ir_output_args())
@@ -4394,6 +4396,11 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         }
         Some(("lib-query", subm)) => {
             lib_query::handle_lib_query(subm, &config);
+        }
+        Some(("block-legalize", subm)) => {
+            if let Err(error) = block_legalize::run(subm) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some("block-legalize"), vec![]);
+            }
         }
         Some(("block2fn", subm)) => {
             block2fn::handle_block2fn(subm, &config);

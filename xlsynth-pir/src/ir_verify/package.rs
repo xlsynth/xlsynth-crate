@@ -927,7 +927,7 @@ fn verify_extern_block_models<'a>(
 /// Checks ordinary dataflow in hierarchies containing inouts after structural
 /// verification, reusing each child's ordinary port dependencies.
 pub(crate) fn verify_cycles_in_hierarchies_with_inouts(p: &Package) -> Result<(), ValidationError> {
-    let mut hierarchy = BlockHierarchy::default();
+    let mut hierarchy = BlockHierarchy::wiring();
     let mut with_inouts = HashSet::new();
     for member in &p.members {
         if let PackageMember::Block(block) = member
@@ -1008,7 +1008,7 @@ pub fn validate_block(
         }
     }
     if hierarchy_contains_inouts(f, &with_inouts) {
-        validate_hierarchical_dataflow(f, parent, &mut BlockHierarchy::default())?;
+        validate_hierarchical_dataflow(f, parent, &mut BlockHierarchy::wiring())?;
     }
     Ok(())
 }

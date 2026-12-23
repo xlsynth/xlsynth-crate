@@ -1082,6 +1082,26 @@ xlsynth-driver ir2g8r mul_inc.opt.ir > mul_inc.g8r
 xlsynth-driver g8r2gv mul_inc.g8r --liberty-proto cells.proto -o mul_inc.gv
 ```
 
+### `block-legalize`
+
+Flatten a selected block hierarchy and write a Block IR package to stdout.
+Use this explicit step before a consumer such as `block2fn` when whole
+values appear cyclic but the individual bit ranges are independent. For
+example, feeding the low half of a bus into its high half through an
+instance can look like feedback on the entire bus. The command exposes
+the independent wiring, preserves registers and rejects combinational
+loops that remain. Flattening requires behavioral models for external
+blocks and does not support bidirectional ports.
+
+- `--top <BLOCK>` overrides the marked block. An unmarked package with
+  one block uses that block. With multiple unmarked blocks, supply `--top`.
+- The shared [IR output options](#ir-output-formats) default to PIR.
+
+```shell
+xlsynth-driver block-legalize input.ir --top design > flat.ir
+xlsynth-driver block2fn --block_ir flat.ir > design.fn.ir
+```
+
 ### `block2fn`: Block IR to PIR function package
 
 Inlines block instances and recursively expands ordinary `invoke` calls before

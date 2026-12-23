@@ -40,7 +40,7 @@ impl Projection {
 /// Memoizes the formal parameters and fields used by each demanded return
 /// projection. The caller substitutes its own operands at each invoke site.
 pub struct FunctionDependencies<'a, 'p> {
-    get_fn: &'a dyn Fn(&str) -> Option<&'p ir::Fn>,
+    pub(super) get_fn: &'a dyn Fn(&str) -> Option<&'p ir::Fn>,
     functions: HashMap<&'p str, FunctionSummary>,
 }
 

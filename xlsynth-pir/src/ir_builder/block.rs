@@ -151,6 +151,14 @@ impl super::sealed::State for BlockState {
 /// builder usable. Completeness checks (such as a register needing a write)
 /// run when building. Instances and function calls require package context.
 ///
+/// Construction checks structural wiring with
+/// [`verify_block_wiring_cycles`](crate::block_cycles::verify_block_wiring_cycles).
+/// Independent ranges of a bus can feed through the same instance. Consumers
+/// that schedule whole vectors can check
+/// [`verify_block_combinational_cycles`](crate::block_cycles::verify_block_combinational_cycles)
+/// or explicitly [legalize the
+/// wiring](crate::block_cycles::legalize_block_wiring).
+///
 /// ```
 /// use xlsynth_pir::{BlockBuilder, ir::Type};
 /// let mut builder = BlockBuilder::new("inverter");
@@ -1063,7 +1071,7 @@ impl Builder<BlockState> {
                 "blocks containing calls or instances require package-aware finalization",
             ));
         }
-        self.finish_block(&|_| None, &|_| None, &mut BlockHierarchy::default())
+        self.finish_block(&|_| None, &|_| None, &mut BlockHierarchy::wiring())
     }
 
     /// Builds a one-block package with the block selected as top.
@@ -1096,7 +1104,7 @@ impl Builder<BlockState> {
             &|name| package.get_block(name),
             &|name| package.get_fn(name),
             package_max_emitted_node_id(package),
-            &mut BlockHierarchy::default(),
+            &mut BlockHierarchy::wiring(),
         )?;
         if block.instantiations.iter().any(|instance| {
             matches!(

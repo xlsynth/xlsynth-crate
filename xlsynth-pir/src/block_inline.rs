@@ -192,6 +192,29 @@ pub fn inline_all_blocks_with_scheduling(
     pkg: &mut ir::Package,
     schedule: HierarchySchedule,
 ) -> Result<(), String> {
+    let schedule: ScheduleBlock = match schedule {
+        HierarchySchedule::WholeValues => |block, _| block.compact_and_toposort(),
+        HierarchySchedule::TupleFields => |block, mut max_text_id| {
+            schedule_with_tuple_fields(block, Block::compact_and_toposort, || {
+                max_text_id = max_text_id
+                    .checked_add(1)
+                    .ok_or("block_inline: node IDs overflow usize")?;
+                Ok(max_text_id)
+            })
+        },
+    };
+    inline_and_schedule_blocks(pkg, schedule)
+}
+
+/// Restore operand order after one instance substitution. The second
+/// argument is the largest text ID already in use across the package.
+type ScheduleBlock = fn(&mut Block, usize) -> Result<(), String>;
+
+/// Share hierarchy substitution with passes that provide their own scheduler.
+pub(crate) fn inline_and_schedule_blocks(
+    pkg: &mut ir::Package,
+    schedule: ScheduleBlock,
+) -> Result<(), String> {
     reject_reachable_opaque_extern_blocks(pkg, pkg.get_top_block().map(|top| top.name.as_str()))?;
     if let Some(top) = pkg.get_top_block() {
         let mut selected = std::collections::BTreeSet::new();
@@ -289,7 +312,7 @@ fn fixed_names(block: &Block) -> HashMap<String, usize> {
 fn inline_block_instantiations(
     pkg: &ir::Package,
     block: &mut Block,
-    schedule: HierarchySchedule,
+    schedule: ScheduleBlock,
 ) -> Result<bool, String> {
     let mut inlined_any = false;
     let mut names = fixed_names(block);
@@ -347,7 +370,7 @@ fn inline_single_instantiation(
     callee: &Block,
     package_max_id: usize,
     names: &mut HashMap<String, usize>,
-    schedule: HierarchySchedule,
+    schedule: ScheduleBlock,
 ) -> Result<(), String> {
     let input_map = collect_instantiation_inputs(caller, inst_name)?;
     let output_map = collect_callee_outputs(callee)?;
@@ -481,6 +504,7 @@ fn inline_single_instantiation(
     }
 
     let mut output_replacements: Vec<(NodeRef, NodeRef)> = Vec::new();
+    let mut output_aliases = Vec::new();
     let mut input_sinks: Vec<NodeRef> = Vec::new();
     for (idx, node) in caller.nodes.iter().enumerate() {
         match &node.payload {
@@ -497,7 +521,15 @@ fn inline_single_instantiation(
                 let mapped = mapping.get(&callee_out.index).copied().ok_or_else(|| {
                     format!("block_inline: missing mapping for output '{}'", port_name)
                 })?;
-                output_replacements.push((NodeRef { index: idx }, mapped));
+                let target = NodeRef { index: idx };
+                if let NodePayload::InstantiationOutput { instantiation, .. } =
+                    &caller.get_node(mapped).payload
+                    && instantiation == inst_name
+                {
+                    output_aliases.push((target, mapped));
+                } else {
+                    output_replacements.push((target, mapped));
+                }
             }
             NodePayload::InstantiationInput { instantiation, .. } if instantiation == inst_name => {
                 input_sinks.push(NodeRef { index: idx });
@@ -506,6 +538,12 @@ fn inline_single_instantiation(
         }
     }
 
+    // A pass-through output can be driven by another output of the same
+    // instance. Make those aliases explicit before deleting their producers,
+    // so substitution is independent of the order of output declarations.
+    for (target, source) in output_aliases {
+        caller.nodes[target.index].replace_payload(NodePayload::Unop(ir::Unop::Identity, source));
+    }
     for (target, replacement) in output_replacements {
         crate::ir_utils::replace_graph_node_with_ref(caller, target, replacement)
             .map_err(|e| format!("block_inline: replace output failed: {e}"))?;
@@ -520,18 +558,7 @@ fn inline_single_instantiation(
     caller.instantiations.retain(|inst| inst.name != inst_name);
     caller.reset = reset;
 
-    match schedule {
-        HierarchySchedule::WholeValues => caller.compact_and_toposort(),
-        HierarchySchedule::TupleFields => {
-            schedule_with_tuple_fields(caller, Block::compact_and_toposort, || {
-                max_text_id = max_text_id
-                    .checked_add(1)
-                    .ok_or("block_inline: node IDs overflow usize")?;
-                Ok(max_text_id)
-            })
-        }
-    }
-    .map_err(|e| format!("block_inline: compaction failed: {e}"))?;
+    schedule(caller, max_text_id).map_err(|e| format!("block_inline: compaction failed: {e}"))?;
     Ok(())
 }
 

@@ -2,6 +2,9 @@
 
 use criterion::{BatchSize, BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use xlsynth_pir::BlockBuilder;
+use xlsynth_pir::block_cycles::{
+    legalize_block_wiring, verify_block_combinational_cycles, verify_block_wiring_cycles,
+};
 use xlsynth_pir::ir::{FileTable, Package, Type};
 use xlsynth_pir::ir_builder::FunctionBatch;
 
@@ -64,6 +67,84 @@ fn bench_disjoint_hierarchy(c: &mut Criterion) {
     group.finish();
 }
 
+/// Compare the acyclic fast path with range refinement at fixed graph size.
+/// Time construction separately from checking an already built hierarchy.
+fn bench_bus_feedback(c: &mut Criterion) {
+    let mut group = c.benchmark_group("block_bus_feedback");
+    for width in [8, 4096, 65536] {
+        let mut child = BlockBuilder::new("relay");
+        let input = child.input_port("d", Type::Bits(width)).unwrap();
+        child.output_port("q", input).unwrap();
+        let base = child.build_package("routing").unwrap();
+        for feedback in [false, true] {
+            let name = if feedback { "refine" } else { "acyclic" };
+            let setup = || (base.clone(), bus_parent(&base, width, feedback));
+
+            // Both cases time one insertion into the same starting package,
+            // including initial verification and, for a batch, indexing.
+            group.bench_function(BenchmarkId::new(format!("build_{name}"), width), |b| {
+                b.iter_batched(
+                    setup,
+                    |(mut package, top)| {
+                        top.build_into_package(&mut package).unwrap();
+                        black_box(package)
+                    },
+                    BatchSize::SmallInput,
+                );
+            });
+            group.bench_function(BenchmarkId::new(format!("batch_{name}"), width), |b| {
+                b.iter_batched(
+                    setup,
+                    |(mut package, top)| {
+                        let mut batch = FunctionBatch::new(&mut package).unwrap();
+                        batch.append_block(top).unwrap();
+                        black_box(package)
+                    },
+                    BatchSize::SmallInput,
+                );
+            });
+
+            let (mut package, top) = setup();
+            top.build_into_package(&mut package).unwrap();
+            let root = package.get_block("parent").unwrap();
+            group.bench_function(BenchmarkId::new(name, width), |b| {
+                b.iter(|| verify_block_wiring_cycles(black_box(root), black_box(&package)).unwrap())
+            });
+            if feedback {
+                group.bench_function(BenchmarkId::new("legalize", width), |b| {
+                    b.iter(|| legalize_block_wiring(black_box(&package), "parent").unwrap())
+                });
+            } else {
+                // Compare both policies on exactly the same acyclic input.
+                group.bench_function(BenchmarkId::new("whole_vector", width), |b| {
+                    b.iter(|| {
+                        verify_block_combinational_cycles(black_box(root), black_box(&package))
+                            .unwrap()
+                    })
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
+/// Drive the high half from either the seed or the relayed low half.
+fn bus_parent(package: &Package, width: usize, feedback: bool) -> BlockBuilder {
+    let mut top = BlockBuilder::new("parent");
+    let seed = top.input_port("seed", Type::Bits(width / 2)).unwrap();
+    let relay = top
+        .instantiate("u", package.get_block("relay").unwrap())
+        .unwrap();
+    let output = top.instantiation_output(relay, "q").unwrap();
+    let low = top.bit_slice(output, 0, width / 2).unwrap();
+    let input = top
+        .concat(&[if feedback { low } else { seed }, seed])
+        .unwrap();
+    top.instantiation_input(relay, "d", input).unwrap();
+    top.output_port("out", output).unwrap();
+    top
+}
+
 /// Creates one small combination of slices for the distinct-definition sweep.
 fn distinct_block(index: usize) -> BlockBuilder {
     let mut builder = BlockBuilder::new(&format!("lane_{index}"));
@@ -104,6 +185,7 @@ fn empty_package() -> Package {
 criterion_group!(
     block_batch_scaling,
     bench_distinct_blocks,
-    bench_disjoint_hierarchy
+    bench_disjoint_hierarchy,
+    bench_bus_feedback
 );
 criterion_main!(block_batch_scaling);

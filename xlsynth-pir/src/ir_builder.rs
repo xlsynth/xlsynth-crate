@@ -28,7 +28,7 @@ pub use ops::{NaryAddOptions, NaryAddTerm, NormalizeLeftOptions};
 // Preserve the cycle APIs previously exported by ir_builder.
 pub use crate::block_cycles::{
     BlockCycleConnection, BlockCycleStep, OutputDependencies, block_output_dependencies,
-    verify_block_combinational_cycles,
+    verify_block_combinational_cycles, verify_block_wiring_cycles,
 };
 
 static NEXT_BUILDER_ID: AtomicUsize = AtomicUsize::new(1);
@@ -1196,7 +1196,7 @@ impl<'p> FunctionBatch<'p> {
             package,
             functions,
             blocks,
-            hierarchy: Default::default(),
+            hierarchy: BlockHierarchy::wiring(),
             extern_models,
             max_node_id,
         })
@@ -1212,8 +1212,9 @@ impl<'p> FunctionBatch<'p> {
         &mut self.package.file_table
     }
 
-    /// Append a block that uses the batch's functions, preserving the name
-    /// and ID indices for further generated functions and blocks.
+    /// Append a block with the same structural cycle checks as
+    /// [`BlockBuilder::build_into_package`], reusing child dependencies.
+    /// A failed append leaves the name and node IDs available for retry.
     pub fn append_block(&mut self, builder: BlockBuilder) -> Result<(), BuilderError> {
         check_name(&builder.graph.name)?;
         self.check_available_name(&builder.graph.name)?;
