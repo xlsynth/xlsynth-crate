@@ -81,7 +81,7 @@ pub fn replace_instances(
         }
         targets.extend(rule.targets.iter().map(|path| (path, &rule.implementation)));
     }
-    let selection = resolve_targets(package, top, targets.iter().map(|t| t.0).enumerate())?;
+    let selection = resolve_targets(package, top, targets.iter().map(|t| t.0))?;
     check_selection(&selection, &blocks, &targets, top)?;
 
     let mut rewritten = Vec::new();

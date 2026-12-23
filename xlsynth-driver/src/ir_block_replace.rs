@@ -66,7 +66,11 @@ fn parse_replacements(path: &Path) -> Result<Vec<Replacement>> {
             None => bail!("replacements[{i}] requires replacement_block or external_module"),
         };
         specs.push(Replacement {
-            targets: ir_block_spec::targets(rule.targets),
+            targets: rule
+                .targets
+                .into_iter()
+                .map(ir_block_spec::target)
+                .collect(),
             implementation,
         });
     }

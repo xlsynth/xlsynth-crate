@@ -19,16 +19,17 @@ pub fn command() -> Command {
         .after_help(
             r#"Paths match contiguous named instances anywhere under the selected top.
 A scope anchors the first step at each use of that BX block declaration.
-Each step matches all replicas of that source_name.
+Each hoist takes one target, including all replicas of that source path.
+Use separate hoists for distinct paths within the same emitted module.
 Bind each non-clock instance_port once. Set hoisted_port to create a named
 logic port, even for a feedthrough. Set external: true to wire in the wrapper
 without adding a logic port. All hoisted pins on a net must agree on this choice.
-Set emit_block to share one generated implementation across the listed paths.
+Set the same emit_block on multiple hoists to share an implementation.
 Omit it to supply the implementation externally.
 
 Example hoists.textproto
 hoists {
-  targets { path: ["red"] }
+  target { path: ["red"] }
   ports { instance_port: "x" external: true }
   ports { instance_port: "out" hoisted_port: "red_result" }
 }"#,
@@ -106,6 +107,9 @@ fn parse_hoists(path: &Path) -> Result<Vec<HoistSpec>> {
     let config: HoistConfig = ir_block_spec::read_config(path)?;
     let mut specs = Vec::with_capacity(config.hoists.len());
     for (i, hoist) in config.hoists.into_iter().enumerate() {
+        let target = hoist
+            .target
+            .with_context(|| format!("hoists[{i}] missing target"))?;
         let mut ports = BTreeMap::new();
         for port in hoist.ports {
             let pin = port.instance_port;
@@ -133,7 +137,7 @@ fn parse_hoists(path: &Path) -> Result<Vec<HoistSpec>> {
             ports.insert(pin, binding);
         }
         specs.push(HoistSpec {
-            targets: ir_block_spec::targets(hoist.targets),
+            target: ir_block_spec::target(target),
             emit_block: hoist.emit_block,
             ports,
         });

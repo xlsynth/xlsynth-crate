@@ -64,15 +64,12 @@ pub fn read_config<T: prost::Name + Default>(path: &Path) -> Result<T> {
 }
 
 /// Preserve the difference between an omitted scope and a malformed scope.
-pub fn targets(paths: Vec<xlsynth::instance::ScopedInstancePath>) -> Vec<ScopedInstancePath> {
-    paths
-        .into_iter()
-        .map(|target| ScopedInstancePath {
-            scope: target.scope.map(|block| BlockReference {
-                source_file: block.source_file,
-                block_name: block.block_name,
-            }),
-            path: target.path,
-        })
-        .collect()
+pub fn target(target: xlsynth::instance::ScopedInstancePath) -> ScopedInstancePath {
+    ScopedInstancePath {
+        scope: target.scope.map(|block| BlockReference {
+            source_file: block.source_file,
+            block_name: block.block_name,
+        }),
+        path: target.path,
+    }
 }

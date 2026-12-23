@@ -44,8 +44,12 @@ fn explicit_top_selects_an_unmarked_pir_hierarchy() -> anyhow::Result<()> {
     fs::write(
         root.join("hoists.textproto"),
         r#"hoists {
-            targets { path: "first" }
-            targets { path: "last" }
+            target { path: "first" }
+            ports { instance_port: "v" external: true }
+            ports { instance_port: "out" external: true }
+        }
+        hoists {
+            target { path: "last" }
             ports { instance_port: "v" external: true }
             ports { instance_port: "out" external: true }
         }"#,
@@ -112,7 +116,7 @@ fn hoist_outputs_cannot_overwrite_the_package_or_specification() -> anyhow::Resu
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let hoists = r#"hoists {
-        targets { path: "first" }
+        target { path: "first" }
         emit_block: "delay_impl"
         ports { instance_port: "v" external: true }
         ports { instance_port: "out" hoisted_port: "delayed" }
@@ -181,19 +185,19 @@ pub block combine(clk, x: u8, y: u8) -> (u8, u8) {
         root.join("hoists.textproto"),
         r#"
 hoists {
-  targets { path: "lhs" }
+  target { path: "lhs" }
   emit_block: "delta_impl"
   ports { instance_port: "x" external: true }
   ports { instance_port: "out" hoisted_port: "lhs_result" }
 }
 hoists {
-  targets { path: "rhs" }
+  target { path: "rhs" }
   emit_block: "delta_impl"
   ports { instance_port: "x" external: true }
   ports { instance_port: "out" hoisted_port: "rhs_result" }
 }
 hoists {
-  targets { scope { source_file: "filters.bx" block_name: "delta" } path: "first_delay" }
+  target { scope { source_file: "filters.bx" block_name: "delta" } path: "first_delay" }
   ports { instance_port: "x" external: true }
   ports { instance_port: "out" hoisted_port: "first_result" }
 }
@@ -362,7 +366,7 @@ pub block rgb(clk, sample: u8) -> u8 {
 }
 "#,
         r#"hoists {
-            targets { path: "tap" }
+            target { path: "tap" }
             ports { instance_port: "x" hoisted_port: "to_taps" }
             ports { instance_port: "out" hoisted_port: "from_taps" }
         }"#,
@@ -428,7 +432,7 @@ pub block rgb(clk, samples: u8[3]) -> u8[3] {
 }
 "#,
         r#"hoists {
-            targets { path: ["lane", "tap"] }
+            target { path: ["lane", "tap"] }
             ports { instance_port: "x" hoisted_port: "tap_input" }
             ports { instance_port: "out" hoisted_port: "tap_output" }
         }"#,
@@ -490,10 +494,10 @@ fn named_paths_survive_a_pir_round_trip() -> anyhow::Result<()> {
     assert_eq!(package.emit_ir(IrFormat::Pir)?, text);
 
     let requests = [HoistSpec {
-        targets: vec![ScopedInstancePath {
+        target: ScopedInstancePath {
             scope: None,
             path: vec!["red".into(), "step".into(), "bias".into()],
-        }],
+        },
         ports: [
             ("x".into(), PortBinding::Hoisted("bias_input".into())),
             ("out".into(), PortBinding::Hoisted("bias_output".into())),
@@ -546,26 +550,34 @@ fn shared_module_and_nested_hoists_are_order_independent() -> anyhow::Result<()>
     let dir = tempfile::tempdir()?;
     let mut hoists = [
         r#"hoists {
-          targets { path: "red" }
+          target { path: "red" }
           emit_block: "channel_impl"
           ports { instance_port: "x" external: true }
           ports { instance_port: "out" hoisted_port: "red_result" }
         }"#,
         r#"hoists {
-          targets { path: "blue" }
+          target { path: "blue" }
           emit_block: "channel_impl"
           ports { instance_port: "x" external: true }
           ports { instance_port: "out" hoisted_port: "blue_result" }
         }"#,
         r#"hoists {
-          targets { path: ["red", "step", "bias"] }
-          targets { path: ["blue", "step", "bias"] }
+          target { path: ["red", "step", "bias"] }
           ports { instance_port: "x" hoisted_port: "bias_input" }
           ports { instance_port: "out" external: true }
         }"#,
         r#"hoists {
-          targets { path: ["red", "step", "complement"] }
-          targets { path: ["blue", "step", "complement"] }
+          target { path: ["blue", "step", "bias"] }
+          ports { instance_port: "x" hoisted_port: "bias_input" }
+          ports { instance_port: "out" external: true }
+        }"#,
+        r#"hoists {
+          target { path: ["red", "step", "complement"] }
+          ports { instance_port: "x" external: true }
+          ports { instance_port: "out" hoisted_port: "inverted" }
+        }"#,
+        r#"hoists {
+          target { path: ["blue", "step", "complement"] }
           ports { instance_port: "x" external: true }
           ports { instance_port: "out" hoisted_port: "inverted" }
         }"#,
@@ -624,7 +636,7 @@ fn source_paths_require_explicit_names_at_every_step() -> anyhow::Result<()> {
         &["green", "step", "bias"],
         &["red", "", "bias"],
     ] {
-        let spec = format!(r#"hoists {{ targets {{ path: {path:?} }} }}"#);
+        let spec = format!(r#"hoists {{ target {{ path: {path:?} }} }}"#);
         let error = hoist_rgb(dir.path(), RGB_PIPELINE, &spec).unwrap_err();
         assert!(error.to_string().contains(&path.join(".")), "{error}");
         assert!(error.to_string().contains("#[instance_name]"), "{error}");
@@ -636,6 +648,10 @@ fn source_paths_require_explicit_names_at_every_step() -> anyhow::Result<()> {
 #[test]
 fn invalid_hoists_identify_the_spec_before_writing_outputs() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
+    let error = hoist_rgb(dir.path(), RGB_PIPELINE, "hoists {}").unwrap_err();
+    assert!(error.to_string().contains("missing target"), "{error}");
+    assert!(!dir.path().join("out").exists());
+
     for (fields, message) in [
         ("", "missing binding"),
         (r#"emti_block: "impl""#, "emti_block"),
@@ -671,7 +687,7 @@ fn invalid_hoists_identify_the_spec_before_writing_outputs() -> anyhow::Result<(
             "cannot be external",
         ),
     ] {
-        let spec = format!(r#"hoists {{ targets {{ path: "red" }} {fields} }}"#);
+        let spec = format!(r#"hoists {{ target {{ path: "red" }} {fields} }}"#);
         let error = hoist_rgb(dir.path(), RGB_PIPELINE, &spec).unwrap_err();
         let diagnostic = error.to_string();
         assert!(diagnostic.contains("hoists.textproto"), "{diagnostic}");
@@ -743,7 +759,7 @@ fn binary_and_text_hoists_produce_identical_outputs() -> anyhow::Result<()> {
 }
 
 const RED_BIAS_HOIST: &str = r#"hoists {
-  targets { path: ["red", "step", "bias"] }
+  target { path: ["red", "step", "bias"] }
   ports { instance_port: "x" hoisted_port: "bias_input" }
   ports { instance_port: "out" hoisted_port: "bias_output" }
 }"#;

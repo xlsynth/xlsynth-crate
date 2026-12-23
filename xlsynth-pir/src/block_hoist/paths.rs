@@ -18,11 +18,11 @@ use crate::ir::{Block, InstantiationKind, MemberType, Package, PackageMember, Ty
 use crate::ir_rebase_ids::{package_max_emitted_node_id, rebase_block_ids_in_place};
 use crate::ir_verify::group_instances_by_source_name;
 
-/// A group of paths in the original hierarchy. Each component matches
-/// all replicas of an explicit `#[instance_name]` in its parent.
+/// One source path per enclosing emitted module, including all replicas
+/// of each explicit `#[instance_name]` along the path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoistSpec {
-    pub targets: Vec<ScopedInstancePath>,
+    pub target: ScopedInstancePath,
     /// Bind each non-clock port on the selected instances exactly once.
     pub ports: BTreeMap<String, PortBinding>,
     /// Emit one shared implementation, or leave each instance for the caller
@@ -137,15 +137,8 @@ pub fn hoist_paths(
     hoists: &[HoistSpec],
 ) -> Result<(BTreeMap<String, Package>, ModuleManifest), HoistError> {
     validate_specs(logic_top, hoists)?;
-    let selection = resolve_targets(
-        package,
-        top,
-        hoists
-            .iter()
-            .enumerate()
-            .flat_map(|(rule, spec)| spec.targets.iter().map(move |path| (rule, path))),
-    )
-    .map_err(HoistError)?;
+    let selection = resolve_targets(package, top, hoists.iter().map(|spec| &spec.target))
+        .map_err(HoistError)?;
     let mut hierarchy = extract_modeled_block_hierarchy(package, top).map_err(HoistError)?;
     let mut hoister = Hoister {
         last_id: package_max_emitted_node_id(&hierarchy),
@@ -258,6 +251,7 @@ impl Hoister {
         selection: &Selection,
     ) -> Result<PortBindings<'a>, HoistError> {
         let mut bindings = PortBindings::new();
+        let mut matched_paths = HashMap::new();
         let mut contexts = vec![BTreeSet::new(); selection.nodes.len()];
         contexts[selection.root].insert((Some(logic_top), String::new()));
         self.paths.insert(
@@ -293,6 +287,20 @@ impl Hoister {
                             "cannot hoist '{relative}' through a hoist without an emitted module"
                         ))
                     })?;
+                    // Check every matching rule, including overlaps. The
+                    // relative path omits replica indices and restarts at each
+                    // emit_block.
+                    for &index in &selected.rules {
+                        let first = matched_paths
+                            .entry((module, index))
+                            .or_insert_with(|| relative.clone());
+                        if *first != relative {
+                            return Err(HoistError(format!(
+                                "hoists[{index}] target '{}' matches both '{first}' and '{relative}' in module '{module}'. Use separate hoists with more specific paths",
+                                hoists[index].target
+                            )));
+                        }
+                    }
                     let spec = &hoists[rule];
                     if others.iter().any(|&i| {
                         hoists[i].emit_block != spec.emit_block || hoists[i].ports != spec.ports
@@ -447,9 +455,6 @@ fn validate_specs(logic_top: &str, hoists: &[HoistSpec]) -> Result<(), HoistErro
         if !super::valid_emitted_name(name) {
             return Err(HoistError(format!("invalid logic module name '{name}'")));
         }
-    }
-    if hoists.iter().any(|h| h.targets.is_empty()) {
-        return Err(HoistError("each hoist requires at least one path".into()));
     }
     Ok(())
 }
