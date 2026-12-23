@@ -2953,27 +2953,57 @@ impl<'s> Parser<'s> {
         block_labels: Option<&mut HashSet<String>>,
     ) -> Result<(ParsedExpr, Option<String>), String> {
         self.expect("(")?;
-        let predicate = self.expr()?;
-        let label = if self.eat(",") {
-            let literal = self.peek(0);
-            if !literal.starts_with('"') {
-                return Err(self.error("expected a string literal for the assertion label"));
-            }
-            let bytes = decode_byte_string(literal).map_err(|e| self.error(&e))?;
+        let mut arg_index = 0;
+        let mut args = self
+            .list(")", |p| {
+                let start = p.pos;
+                let value = if arg_index == 1 {
+                    // A diagnostic label is not a DSLX value. In particular,
+                    // an empty test label is valid even though an empty DSLX
+                    // string expression is not.
+                    let literal = p.peek(0);
+                    if !literal.starts_with('"') {
+                        return Err(p.error("expected a string literal for the assertion label"));
+                    }
+                    let bytes = decode_byte_string(literal).map_err(|e| p.error(&e))?;
+                    p.pos += 1;
+                    ParsedExpr::leaf(Expr::ByteString(bytes))
+                } else {
+                    p.expr()?
+                };
+                arg_index += 1;
+                Ok((value, start))
+            })?
+            .into_iter();
+        let (predicate, _) = args
+            .next()
+            .ok_or_else(|| self.error("assert! expects a predicate"))?;
+        let label = if let Some((value, start)) = args.next() {
+            let offset = self.tokens[start].start;
+            let literal = self.tokens[start].text;
+            let Expr::ByteString(bytes) = value.value else {
+                return Err(
+                    self.error_at(offset, "expected a string literal for the assertion label")
+                );
+            };
             // An escaped byte outside UTF-8 retains its written spelling in
             // diagnostics.
             let label = String::from_utf8(bytes)
                 .unwrap_or_else(|_| literal[1..literal.len() - 1].to_owned());
             if let Some(labels) = block_labels {
                 validate_block_assertion_label(&label, !labels.insert(label.clone()))
-                    .map_err(|e| self.error_at(self.tokens[self.pos].start, &e))?;
+                    .map_err(|e| self.error_at(offset, &e))?;
             }
-            self.pos += 1;
             Some(label)
         } else {
             None
         };
-        self.expect(")")?;
+        if let Some((_, start)) = args.next() {
+            return Err(self.error_at(
+                self.tokens[start].start,
+                "assert! expects one or two arguments",
+            ));
+        }
         Ok((predicate, label))
     }
 
