@@ -120,10 +120,10 @@ impl<'m> BodyChecker<'_, 'm> {
             outputs: Vec::new(),
             drivers: BTreeMap::new(),
         };
-        let quickcheck_params = test
+        let quickcheck = test
             .quickcheck
             .as_ref()
-            .map(|signature| self.check_quickcheck_signature(signature, &mut ports))
+            .map(|signature| self.check_quickcheck_signature(test.kind, signature, &mut ports))
             .transpose()
             .map_err(|message| {
                 format!(
@@ -192,7 +192,7 @@ impl<'m> BodyChecker<'_, 'm> {
             name: test.name.clone(),
             position: test.position,
             kind: test.kind,
-            quickcheck_params,
+            quickcheck,
             stimulus_names: ports
                 .drivers
                 .into_iter()
@@ -208,9 +208,10 @@ impl<'m> BodyChecker<'_, 'm> {
     /// any stimulus or procedural snapshot ports.
     fn check_quickcheck_signature(
         &mut self,
+        kind: TestKind,
         signature: &QuickCheckSignature,
         ports: &mut TestPorts,
-    ) -> Result<Vec<Param>, String> {
+    ) -> Result<QuickCheckSignature, String> {
         let mut checked = Vec::with_capacity(signature.params.len());
         for param in &signature.params {
             super::declare(&mut self.names, &param.name)?;
@@ -226,10 +227,14 @@ impl<'m> BodyChecker<'_, 'm> {
         let result = self.source_type(&signature.result)?;
         if !super::compatible(&result, &Type::Bool) {
             return Err(format!(
-                "BX quickcheck blocks must return bool, got {result}"
+                "BX quickcheck {kind}s must return bool, got {result}"
             ));
         }
-        Ok(checked)
+        Ok(QuickCheckSignature {
+            cases: signature.cases,
+            params: checked,
+            result,
+        })
     }
 
     /// A clocked test's initial declarations form a static circuit. Lets in

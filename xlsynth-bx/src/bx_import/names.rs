@@ -268,6 +268,7 @@ pub(super) fn qualify_tests(module: &Module, names: &Names) -> Result<Vec<TestDe
                     Ok(QuickCheckSignature {
                         params: scope.params(&signature.params, Local::Lexical)?,
                         result: scope.ty(&signature.result)?,
+                        cases: signature.cases,
                     })
                 })
                 .transpose()?;

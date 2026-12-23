@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exercise bounded BX proofs, including concrete replay of solver witnesses.
+//! Exercise BX QuickCheck proofs and concrete replay of solver witnesses.
 
 #![cfg(feature = "has-bitwuzla")]
 
@@ -29,6 +29,70 @@ fn run(root: &Path, args: &[&str], success: bool) -> Result<(String, String)> {
     let stderr = String::from_utf8(output.stderr)?;
     assert_eq!(output.status.success(), success, "{stdout}\n{stderr}");
     Ok((stdout, stderr))
+}
+
+#[test]
+fn function_quickchecks_replay_the_same_legal_input_without_a_clock() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    // The single legal encoding fixes the witness for both the solver and
+    // random trials, and the second property fails on any other encoding.
+    let source = r#"enum Mode : u3 { Idle = 5 }
+#[quickcheck]
+fn never_idle(mode: Mode) -> bool {
+    mode != Mode::Idle
+}
+#[quickcheck]
+fn always_idle(mode: Mode) -> bool {
+    mode == Mode::Idle
+}
+"#;
+    let (report, witness) = prove(dir.path(), source, &[], false)?;
+    assert_eq!(
+        report,
+        r#"quickcheck never_idle ... DISPROVED
+quickcheck always_idle ... proved
+1 proved; 1 disproved; 0 inconclusive; 0 errors
+"#
+    );
+    assert_eq!(
+        witness,
+        r#"suite.bx:4:5: test 'never_idle': assertion failed: quickcheck property returned false
+  inputs: [mode=bits[3]:5]
+xlsynth-driver: bx-prove-quickcheck: BX QuickCheck proof suite did not pass
+"#
+    );
+
+    let (report, witness) = run(
+        dir.path(),
+        &[
+            "bx-test",
+            "suite.bx",
+            "--block-backend=vastly",
+            "--cross-check-backend=pir",
+            "--quickcheck-trials=3",
+            "--seed=38",
+        ],
+        false,
+    )?;
+    assert_eq!(
+        report,
+        r#"quickcheck never_idle: 1 concrete trials (seed 38)
+test never_idle ... FAILED
+quickcheck always_idle: 3 concrete trials (seed 38)
+test always_idle ... ok
+1 passed; 1 failed
+"#
+    );
+    assert_eq!(
+        witness,
+        r#"suite.bx:4:5: test 'never_idle': assertion failed: quickcheck property returned false
+  seed 38, trial 1
+  inputs: [mode=bits[3]:5]
+Replay with the same options and --seed=38
+xlsynth-driver: bx-test: BX tests failed
+"#
+    );
+    Ok(())
 }
 
 const COUNTER: &str = r#"struct Drive { increment: u8, enable: bool }

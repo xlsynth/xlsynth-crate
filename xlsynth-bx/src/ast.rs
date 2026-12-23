@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     hash::{Hash, Hasher},
+    num::NonZeroUsize,
     path::PathBuf,
     sync::Arc,
 };
@@ -1294,11 +1295,30 @@ pub enum TestKind {
     Block,
 }
 
-/// A property block's random inputs and its source-level predicate result type.
+impl fmt::Display for TestKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Function => "function",
+            Self::Block => "block",
+        })
+    }
+}
+
+/// How a property selects concrete cases. Proofs always cover every legal
+/// input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuickCheckCases {
+    Default,
+    Counted(NonZeroUsize),
+    Exhaustive,
+}
+
+/// A property's inputs, source-level predicate result type and trial policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuickCheckSignature {
     pub params: Vec<Param>,
     pub result: Type,
+    pub cases: QuickCheckCases,
 }
 
 /// A source test with its declared name and ordered procedural body.
@@ -1348,7 +1368,7 @@ pub struct TestStmt {
 /// Procedural operations available inside BX test declarations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TestStmtKind {
-    /// The trailing boolean expression of a quickcheck block.
+    /// The trailing boolean expression of a QuickCheck function or block.
     Property(Expr),
     Reg {
         name: String,

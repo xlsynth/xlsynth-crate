@@ -2,10 +2,11 @@
 
 //! Runs clocked BX examples against the library blocks.
 
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use xlsynth_bx::{
-    BlockBackend, BxTestOptions, ImportOptions, ResetBehavior, empty_package,
+    BlockBackend, BxTestOptions, ImportOptions, QuickCheckOptions, ResetBehavior, empty_package,
     run_tests_with_options,
 };
 
@@ -385,6 +386,13 @@ fn run_clocked_tests_at_path(
         true,
         BxTestOptions {
             cross_check_backend: Some(BlockBackend::Vastly),
+            // Keep the RTL cross-check corpus fixed and independent of the
+            // default trial budget for interactive runs.
+            quickcheck: QuickCheckOptions {
+                trials: NonZeroUsize::new(100).unwrap(),
+                seed: 0,
+                cross_check_vastly: false,
+            },
             ..Default::default()
         },
     )?;

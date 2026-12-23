@@ -5,7 +5,8 @@ use std::path::Path;
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
 use super::{
-    BxTestOptions, QuickCheckOptions, TestSuite, run_tests_with_options, run_tests_with_quickcheck,
+    BxTestOptions, QuickCheckOptions, TestSuite, prepare_quickcheck_proofs, run_tests_with_options,
+    run_tests_with_quickcheck,
 };
 use crate::{ImportOptions, ResetBehavior, bx_import, check, empty_package};
 
@@ -84,8 +85,14 @@ fn clocked_lowering_depends_on_reachable_functions_with_discards() -> Result<(),
 
 #[test]
 fn nested_quickcheck_and_pure_helper_share_a_marked_lookup() -> Result<(), String> {
-    let source = format!("{HELPERS_AND_PURE_TEST}{NESTED_QUICKCHECK}");
-    // Only the pure test supplies an in-range index to the helper.
+    let source = format!(
+        r#"{HELPERS_AND_PURE_TEST}{NESTED_QUICKCHECK}
+#[quickcheck] fn in_range(x: bool) -> bool {{
+    let index = x as u8;
+    keep(index) == index
+}}"#
+    );
+    // Only the pure tests supply an in-range index to the helper.
     let package = parse_xls_ir_package(
         r#"package mixed
 fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
@@ -96,7 +103,7 @@ fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
     let report = run_tests_with_quickcheck(
         &source,
         Path::new("mixed.bx"),
-        package,
+        package.clone(),
         ResetBehavior::default(),
         &ImportOptions::default(),
         true,
@@ -106,14 +113,33 @@ fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
             ..Default::default()
         },
     )?;
-    let [pure, nested] = report.tests.as_slice() else {
-        panic!("expected a pure test and a clocked quickcheck");
+    let [pure, nested, in_range] = report.tests.as_slice() else {
+        panic!("expected a unit test and both QuickChecks");
     };
     assert_eq!(pure.failure, None);
     assert_eq!(nested.failure, None);
     let quickcheck = nested.quickcheck.as_ref().unwrap();
     assert_eq!(quickcheck.trials, 1);
     assert_eq!(quickcheck.four_valued.as_ref().unwrap().passed, 1);
+    assert_eq!(in_range.failure, None);
+    assert!(in_range.quickcheck.as_ref().unwrap().four_valued.is_none());
+
+    // The clocked lowering omits pure harnesses. Proof preparation must
+    // select the right package per property, just like concrete execution.
+    let suite = prepare_quickcheck_proofs(
+        &source,
+        Path::new("mixed.bx"),
+        package,
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+    )?;
+    let names = suite
+        .properties
+        .into_iter()
+        .map(|case| case.proof.map(|_| case.name))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(names, ["nested", "in_range"]);
     Ok(())
 }
 

@@ -21,10 +21,11 @@ use crate::ast::{
     BinaryOp, BindingPattern, Block, BlockSource, BodyOrigins, BodySpans, CallbackParam, ConstDef,
     EnumDef, EnumMember, Expr, ExternBlock, ExternFn, FoldCallback, ForIterable, ForLoop,
     ForSyntax, Function, InvariantDecl, InvariantLemma, LetBinding, MapExpr, MatchArm,
-    MatchPattern, Module, NodeLocation, OutputCycles, Param, ParametricBinding, SourceFile,
-    SourcePosition, SourceSpan, StageAnnotation, StatementOrigin, Stmt, StructArgument, StructDef,
-    StructParametricKind, StructSplat, Type, TypeAlias, TypeParametricDeclaration, UnaryOp,
-    UnrollFor, UnrollMap, UnrollSpans, UsePath, ValidityPath, ValidityRule, WidthSliceType,
+    MatchPattern, Module, NodeLocation, OutputCycles, Param, ParametricBinding, QuickCheckCases,
+    SourceFile, SourcePosition, SourceSpan, StageAnnotation, StatementOrigin, Stmt, StructArgument,
+    StructDef, StructParametricKind, StructSplat, Type, TypeAlias, TypeParametricDeclaration,
+    UnaryOp, UnrollFor, UnrollMap, UnrollSpans, UsePath, ValidityPath, ValidityRule,
+    WidthSliceType,
 };
 use crate::ast::{
     ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, MAP_BITS_ELEMENT_NAME, ScopeStatement,
@@ -478,7 +479,7 @@ enum Dialect {
 /// Attributes for a test, an invariant, or an ordinary declaration.
 enum DeclarationAttributes {
     Test {
-        quickcheck: bool,
+        quickcheck: Option<QuickCheckCases>,
         keyword: usize,
     },
     Invariant {
@@ -1582,13 +1583,17 @@ impl<'s> Parser<'s> {
                 "}" => depth = depth.saturating_sub(1),
                 "#" if depth == 0
                     && self.peek(0) == "["
-                    && matches!(self.peek(1), "test" | "quickcheck" | "invariant")
-                    && self.peek(2) == "]"
-                    && matches!(self.peek(3), "fn" | "block") =>
+                    && matches!(self.peek(1), "test" | "quickcheck" | "invariant") =>
                 {
                     // Test names never bind call targets, including the map
-                    // builtin.
-                    self.pos += 4;
+                    // builtin. Skip optional QuickCheck arguments as well.
+                    self.pos += 2;
+                    while !matches!(self.peek(0), "]" | "") {
+                        self.pos += 1;
+                    }
+                    if self.eat("]") && matches!(self.peek(0), "fn" | "block") {
+                        self.pos += 1;
+                    }
                 }
                 "fn" | "block" | "struct" | "const" | "enum" | "type"
                     if depth == 0 && is_function_identifier(self.peek(0)) =>
@@ -2131,14 +2136,19 @@ impl<'s> Parser<'s> {
                 if !allowed.is_empty() {
                     return Err(self.error("BX warning allowances apply to hardware declarations"));
                 }
+                let quickcheck = if name == "quickcheck" {
+                    Some(self.quickcheck_cases()?)
+                } else {
+                    None
+                };
                 self.expect("]")?;
                 self.record_attribute(start);
                 if name == "invariant" {
                     return Ok(DeclarationAttributes::Invariant { keyword });
                 }
                 return Ok(DeclarationAttributes::Test {
+                    quickcheck,
                     keyword,
-                    quickcheck: name == "quickcheck",
                 });
             }
             self.expect("allow")?;
