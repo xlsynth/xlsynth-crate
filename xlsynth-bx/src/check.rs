@@ -2436,7 +2436,7 @@ pub(crate) fn check_sources(
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    check_sources_with_tests(root, imports, options, None, |_| {}, None)
+    check_sources_with_roots(root, imports, options, CheckRoots::Module, |_| {}, None)
 }
 
 /// A checking failure with its originating declaration and optional body span.
@@ -2515,7 +2515,7 @@ pub(crate) fn check_sources_for_editor(
         root,
         imports,
         options,
-        None,
+        CheckRoots::Module,
         Some(body_spans),
         ImportCheck {
             backend: ImportBackend::Automatic,
@@ -2542,17 +2542,24 @@ pub(crate) fn check_sources_for_editor(
     })
 }
 
-/// Elaborate test-only harnesses before draining the shared specialization
-/// queues.
+/// Which definitions must survive checking for the requested lowering.
+pub(crate) enum CheckRoots<'a> {
+    Module,
+    WithTests(&'a mut crate::test_runner::TestSuite),
+    Function(&'a str),
+}
+
+/// Check the source module, then retain the selected roots and their callees.
+/// Test harnesses are elaborated before draining the specialization queues.
 ///
 /// The import callback receives one checked DSLX module per retained batch, in
 /// the order stored on the checked module. Supplying `captured_sources` also
 /// retains the requested annotations, even for imports used only as types.
-pub(crate) fn check_sources_with_tests(
+pub(crate) fn check_sources_with_roots(
     root: &Module,
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
-    tests: Option<&mut crate::test_runner::TestSuite>,
+    roots: CheckRoots<'_>,
     on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
     captured_sources: Option<(TypeCapture, &mut CapturedSources)>,
 ) -> Result<CheckedModule, String> {
@@ -2560,7 +2567,7 @@ pub(crate) fn check_sources_with_tests(
         root,
         imports,
         options,
-        tests,
+        roots,
         None,
         ImportCheck {
             // Written annotations are owned by native DSLX modules.
@@ -2586,7 +2593,7 @@ pub(crate) fn check_sources_with_rust_imports(
         root,
         imports,
         options,
-        None,
+        CheckRoots::Module,
         None,
         ImportCheck {
             backend: ImportBackend::RustOnly,
@@ -2609,10 +2616,15 @@ fn check_sources_impl(
     root: &Module,
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
-    mut tests: Option<&mut crate::test_runner::TestSuite>,
+    roots: CheckRoots<'_>,
     body_spans: Option<&BTreeMap<String, BodySpans>>,
     import_check: ImportCheck<'_, impl FnMut(xlsynth::dslx::TypecheckedModule)>,
 ) -> Result<Option<CheckedModule>, CheckFailure> {
+    let (mut tests, function_root) = match roots {
+        CheckRoots::Module => (None, None),
+        CheckRoots::WithTests(suite) => (Some(suite), None),
+        CheckRoots::Function(name) => (None, Some(name)),
+    };
     let linked = imports.libraries.as_ref();
     let module = linked.map_or(root, |l| &l.module);
     let mut names = BTreeSet::new();
@@ -3198,11 +3210,12 @@ fn check_sources_impl(
             .collect();
         checked.resolve_pure_test_dependencies(harnesses);
     }
-    let used = if linked.is_some()
+    let used = if function_root.is_some()
+        || linked.is_some()
         || declarations.constexpr_instantiated_callee.get()
         || resolver.call_count() != 0
     {
-        let calls = checked.retain_reachable_dependencies();
+        let calls = checked.retain_reachable_dependencies(function_root);
         if linked.is_some() {
             checked.restore_extern_names();
         }

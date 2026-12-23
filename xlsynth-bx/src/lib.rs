@@ -11,6 +11,7 @@ mod dslx_import;
 mod editor;
 mod editor_diagnostic;
 mod effect_diagnostic;
+mod function_eval;
 mod import_link;
 mod import_structs;
 mod infer_literal;
@@ -36,6 +37,7 @@ pub use editor::{
     EditorCheck, EditorImport, EditorResolver, EditorUse, check_editor_source, editor_file_identity,
 };
 pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
+pub use function_eval::{FunctionEvalMode, FunctionEvaluator};
 pub use import_structs::{ImportNames, LinkedTypes, LinkedTypes as LinkedStructs};
 pub use lower::{BlockSymbols, SourceTracking, lower_module};
 pub use parser::outline::{
@@ -327,11 +329,11 @@ fn check_linked_source(
         .libraries
         .as_ref()
         .map(|linked| linked.module.clone());
-    let checked = check::check_sources_with_tests(
+    let checked = check::check_sources_with_roots(
         &source,
         libraries,
         options,
-        None,
+        check::CheckRoots::Module,
         on_import,
         Some((capture, &mut sources)),
     )

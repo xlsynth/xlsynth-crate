@@ -164,14 +164,21 @@ impl LoweredModule {
 
     /// Resolve a root BX declaration first, then a linked IR function name.
     pub(crate) fn resolve_function(&self, name: &str) -> Option<&ir::Fn> {
-        if let Some(&index) = self.function_aliases.get(name) {
-            let PackageMember::Function(function) = &self.package.members[index] else {
-                unreachable!("linked function indices refer to function members");
-            };
-            Some(function)
-        } else {
-            self.package.get_fn(name)
-        }
+        self.resolve_function_with_index(name).map(|(_, f)| f)
+    }
+
+    /// Keep the resolved member index for repeated calls on the same package.
+    pub(crate) fn resolve_function_with_index(&self, name: &str) -> Option<(usize, &ir::Fn)> {
+        let index = self.function_aliases.get(name).copied().or_else(|| {
+            self.package
+                .members
+                .iter()
+                .position(|member| matches!(member, PackageMember::Function(f) if f.name == name))
+        })?;
+        let PackageMember::Function(function) = &self.package.members[index] else {
+            unreachable!("linked function indices refer to function members");
+        };
+        Some((index, function))
     }
 }
 

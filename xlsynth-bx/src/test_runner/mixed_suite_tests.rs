@@ -63,11 +63,11 @@ fn clocked_lowering_depends_on_reachable_functions_with_discards() -> Result<(),
             programs: Vec::new(),
             invariants: Vec::new(),
         };
-        let checked = check::check_sources_with_tests(
+        let checked = check::check_sources_with_roots(
             &root,
             imports,
             &options,
-            Some(&mut suite),
+            check::CheckRoots::WithTests(&mut suite),
             |_| {},
             None,
         )?;
