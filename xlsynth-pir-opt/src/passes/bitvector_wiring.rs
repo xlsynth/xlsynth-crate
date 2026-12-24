@@ -34,7 +34,7 @@ impl Slice {
 
 /// Index each shared concat once. Each query then visits only intersecting
 /// fields, including at most two partial fields.
-fn project_concat(
+fn plan_slice_of_concat(
     g: &NodeGraph,
     parts: &[NodeRef],
     ends: &[usize],
@@ -152,7 +152,8 @@ pub(super) fn simplify(
                         })
                         .collect()
                 });
-                if let Some(fields) = project_concat(g, parts, ends, start, width, remaining) {
+                if let Some(fields) = plan_slice_of_concat(g, parts, ends, start, width, remaining)
+                {
                     plans.push((i, Wiring::Concat(fields)));
                 }
             }
