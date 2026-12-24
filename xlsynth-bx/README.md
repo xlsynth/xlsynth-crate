@@ -2408,6 +2408,57 @@ meet at an operator. BX checks the registers the author wrote. In
 stages 1 and 0, and BX reports the mismatch at the adder.
 [Latency Counting in the SUS Language (LATTE 2024)](https://capra.cs.cornell.edu/latte24/paper/4.pdf)
 
+### Checking part of a pipeline
+
+A controller may wait indefinitely for a grant, then take exactly two
+clocks to return the winning request's ID. Check the fixed part without
+assigning a stage to the entire controller:
+
+```text
+struct Request { id: u8, valid: bool }
+struct Reply { id: u8, valid: bool, busy: bool }
+
+block controller(clk, grant: Request, clear: bool) -> Reply {
+    reg pending: bool;
+    reg first: Request;
+    reg last: Request;
+    pending := (pending || grant.valid) && !clear;
+    first := grant;
+    last := first;
+
+    assert_latency!(grant.id, out.id, 2);
+    assert_aligned!(grant, [out.id, out.valid]);
+    Reply { id: last.id, valid: last.valid, busy: pending }
+}
+```
+
+The first argument is the reference point, not an enable. From `grant.id`
+to `out.id` there must be two register crossings. Starting at `first.id`
+instead would give one. The second check requires the ID and valid bit to
+travel the same number of stages from `grant`, without fixing that number.
+Returning `first.valid` instead of `last.valid` breaks alignment. The feedback
+on `pending` is unrelated to either check.
+
+- `assert_latency!(source, destination, cycles);` checks a specific count.
+  The count is a decimal integer or an unsigned module constant. One side
+  can be a list: `assert_latency!([enable, address], out.data, 2);` requires
+  both inputs to reach the data output in two stages.
+- `assert_aligned!(source, [a, b, ...]);` compares two or more paths from
+  one source. All paths must exist and agree on the register count.
+
+Use these statements at the top level of a block, after any local bindings
+they reference. Name an input, local wire or register as the source. Use
+`out.port` for a named output or `out` for a single unnamed one. Field
+selectors and constant array indices work at either end. Naming a whole
+record selects paths from any of its fields; specify a field to require
+that dependency.
+
+BX follows the unoptimized Block IR through child instances and emits no
+extra hardware. A missing path, unequal counts or feedback carrying the
+selected signal fails the check. Dynamic indexing can introduce conservative
+dependencies. These checks measure pipeline depth, not elapsed time under
+stalls, data correctness or physical timing.
+
 ### Calling a block
 
 An unconditional `let` with a child-block call as its initializer creates one persistent child instance. Pass the data inputs in declaration order. Either kind of parent can instantiate a clockless child. A clocked child requires a clocked parent, and BX connects the child's clock and any required reset automatically. Reading the binding multiple times reads the same instance's outputs.

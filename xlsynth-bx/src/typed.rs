@@ -360,9 +360,26 @@ pub struct CheckedStmt {
     pub kind: CheckedStmtKind,
 }
 
+/// A resolved binding and field path, retaining its BX spelling for
+/// diagnostics.
+#[derive(Clone, Debug)]
+pub struct TimingSignal {
+    pub label: String,
+    pub name: String,
+    pub fields: Vec<usize>,
+    pub output: bool,
+}
+
 /// The operation performed by a checked block statement.
 #[derive(Clone, Debug)]
 pub enum CheckedStmtKind {
+    /// Check these paths in Block IR without emitting assertion logic.
+    AssertTiming {
+        sources: Vec<TimingSignal>,
+        destinations: Vec<TimingSignal>,
+        cycles: Option<u64>,
+        position: SourcePosition,
+    },
     /// A runtime assertion, enabled by the enclosing block statement guards.
     Assert {
         predicate: TypedExpr,

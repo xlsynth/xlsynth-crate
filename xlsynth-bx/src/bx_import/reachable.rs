@@ -165,7 +165,9 @@ impl Dependencies {
                         expressions.push(condition);
                         statements.push(body);
                     }
-                    CheckedStmtKind::Reg { .. } | CheckedStmtKind::Wire { .. } => {
+                    CheckedStmtKind::AssertTiming { .. }
+                    | CheckedStmtKind::Reg { .. }
+                    | CheckedStmtKind::Wire { .. } => {
                         // Only runtime expressions can introduce dependencies.
                     }
                 }

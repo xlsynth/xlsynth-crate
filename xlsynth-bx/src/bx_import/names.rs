@@ -938,22 +938,25 @@ impl<'a> Scope<'a> {
             .collect()
     }
 
+    /// A cycle count always refers to a constant in the defining module.
+    fn stage_constant(&self, name: &str) -> Result<StageAnnotation, String> {
+        self.names
+            .resolve(
+                name,
+                self.value_at,
+                self.source_owner,
+                ReferenceKind::Value,
+                self.in_const_arm,
+            )
+            .map(StageAnnotation::Constant)
+    }
+
     /// Resolve each block binding in source order.
     fn block(&mut self, def: &Block) -> Result<Block, String> {
         // A library's `@LATENCY` belongs to the library even if its caller
         // defines a constant with the same spelling.
         let stages = def.map_stages(
-            |name| {
-                self.names
-                    .resolve(
-                        name,
-                        self.value_at,
-                        self.source_owner,
-                        ReferenceKind::Value,
-                        self.in_const_arm,
-                    )
-                    .map(StageAnnotation::Constant)
-            },
+            |name| self.stage_constant(name),
             |name| self.callee(name, CallSite::Direct),
         )?;
         let mut type_parametric_declarations = Vec::with_capacity(def.type_params.len());
@@ -1017,6 +1020,20 @@ impl<'a> Scope<'a> {
 
     fn statement(&mut self, stmt: &Stmt, local: Local) -> Result<Stmt, String> {
         Ok(match stmt {
+            Stmt::AssertTiming {
+                sources,
+                destinations,
+                cycles,
+                position,
+            } => Stmt::AssertTiming {
+                sources: sources.clone(),
+                destinations: destinations.clone(),
+                cycles: match cycles {
+                    Some(StageAnnotation::Constant(name)) => Some(self.stage_constant(name)?),
+                    _ => cycles.clone(),
+                },
+                position: *position,
+            },
             Stmt::ConstAssert(assertion) => Stmt::ConstAssert(self.const_assert(assertion)?),
             Stmt::Assert {
                 predicate,

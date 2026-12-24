@@ -1207,6 +1207,11 @@ impl<'p> FunctionBatch<'p> {
         self.package
     }
 
+    /// Offset added to block-local text IDs by the next append.
+    pub fn node_id_base(&self) -> usize {
+        self.max_node_id
+    }
+
     /// Source file declarations can change without invalidating member indices.
     pub fn file_table_mut(&mut self) -> &mut ir::FileTable {
         &mut self.package.file_table

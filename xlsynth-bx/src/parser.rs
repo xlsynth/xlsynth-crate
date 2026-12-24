@@ -23,9 +23,9 @@ use crate::ast::{
     EnumDef, EnumMember, Expr, ExternBlock, ExternFn, FoldCallback, ForIterable, ForLoop,
     ForSyntax, Function, InvariantDecl, InvariantLemma, LetBinding, MapExpr, MatchArm,
     MatchPattern, Module, NodeLocation, OutputCycles, Param, ParametricBinding, QuickCheckCases,
-    SourceFile, SourcePosition, SourceSpan, StageAnnotation, StatementOrigin, Stmt, StructArgument,
-    StructDef, StructParametricKind, StructSplat, Type, TypeAlias, TypeParametricDeclaration,
-    UnaryOp, UnrollFor, UnrollMap, UnrollSpans, UsePath, ValidityPath, ValidityRule,
+    SignalPath, SourceFile, SourcePosition, SourceSpan, StageAnnotation, StatementOrigin, Stmt,
+    StructArgument, StructDef, StructParametricKind, StructSplat, Type, TypeAlias,
+    TypeParametricDeclaration, UnaryOp, UnrollFor, UnrollMap, UnrollSpans, UsePath, ValidityRule,
     WidthSliceType,
 };
 use crate::ast::{
@@ -2067,9 +2067,9 @@ impl<'s> Parser<'s> {
             "out" => SignalKind::Output,
             _ => SignalKind::Input,
         };
-        let data = self.validity_path()?;
+        let data = self.signal_path()?;
         self.expect("when")?;
-        let guard = self.validity_path()?;
+        let guard = self.signal_path()?;
         Ok(ValidityRule {
             kind,
             position,
@@ -2078,20 +2078,89 @@ impl<'s> Parser<'s> {
         })
     }
 
-    fn validity_path(&mut self) -> Result<ValidityPath, String> {
+    /// A fixed count can apply to several sources or several destinations.
+    /// Alignment always has one launch and at least two destinations.
+    fn timing_assertion(&mut self, start: usize) -> Result<Stmt, String> {
+        let position = self.position_at(start);
+        let alignment = self.eat("assert_aligned!");
+        if !alignment {
+            self.expect("assert_latency!")?;
+        }
+        self.expect("(")?;
+        let source_list = !alignment && self.eat("[");
+        let sources = if source_list {
+            self.list("]", Self::timing_path)?
+        } else {
+            vec![self.timing_path()?]
+        };
+        self.expect(",")?;
+        let destinations = if self.eat("[") {
+            if source_list {
+                return Err(self.error("assert_latency! needs one common source or output"));
+            }
+            self.list("]", Self::timing_path)?
+        } else {
+            vec![self.timing_path()?]
+        };
+        if sources.is_empty() || destinations.is_empty() {
+            return Err(self.error("expected a nonempty signal list"));
+        }
+        let cycles = if alignment {
+            if destinations.len() < 2 {
+                return Err(self.error("assert_aligned! needs at least two signals"));
+            }
+            None
+        } else {
+            self.expect(",")?;
+            Some(self.stage_annotation("latency")?)
+        };
+        self.eat(",");
+        self.expect(")")?;
+        self.needs_block_source = true;
+        Ok(Stmt::AssertTiming {
+            sources,
+            destinations,
+            cycles,
+            position,
+        })
+    }
+
+    fn signal_path(&mut self) -> Result<SignalPath, String> {
+        self.selector_path(false)
+    }
+
+    fn timing_path(&mut self) -> Result<SignalPath, String> {
+        self.selector_path(true)
+    }
+
+    /// Timing paths also allow static array subscripts.
+    fn selector_path(&mut self, indexed: bool) -> Result<SignalPath, String> {
         let start = self.pos;
         let root = self.ident()?;
         let mut fields = Vec::new();
         // The root denotes a signal in the referenced block, not a lexical
         // variable in this scope. Its projections are still field selectors.
         let mut receiver = None;
-        while self.eat(".") {
+        loop {
+            if indexed && self.eat("[") {
+                let index = self.peek(0);
+                if index.parse::<usize>().is_err() {
+                    return Err(self.error("expected a constant index in timing selector"));
+                }
+                fields.push(format!("[{index}]"));
+                self.pos += 1;
+                self.expect("]")?;
+                continue;
+            }
+            if !self.eat(".") {
+                break;
+            }
             let id = self.pos;
             fields.push(self.field_selector()?);
             self.record_selector(id, start, receiver, false);
             receiver = self.source_token(id);
         }
-        Ok(ValidityPath {
+        Ok(SignalPath {
             root,
             fields,
             span: self.span_since(self.tokens[start].start),
@@ -3943,6 +4012,16 @@ impl<'s> Parser<'s> {
                     editor_initializers.push((statements.len(), span));
                 }
                 statements.push(parsed.statement);
+            } else if matches!(self.peek(0), "assert_latency!" | "assert_aligned!")
+                && self.peek(1) == "("
+                && self.delimited_followed_by(2, "(", ")", ";")
+            {
+                if guarded {
+                    return Err(
+                        self.error("timing assertions require the top level of a block body")
+                    );
+                }
+                statements.push(self.timing_assertion(start)?);
             } else if self.peek(0) == "const_assert!" {
                 if guarded {
                     return Err(self.error("const_assert! requires the top level of a block body"));

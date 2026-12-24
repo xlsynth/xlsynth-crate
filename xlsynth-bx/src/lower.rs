@@ -338,15 +338,19 @@ fn lower_checked_module(
             &mut layouts,
             budget,
         );
-        let (builder, sources) = body
+        let (builder, sources, paths) = body
             .build_block(block, &block_symbols, reset)
             .map_err(|error| format!("block '{}': {error}", block.name))?;
+        let id_base = destination.batch.node_id_base();
         destination.batch.append_block(builder).map_err(|error| {
             sources.render(&error, block, ir_block).map_or_else(
                 || format!("block '{}': {error}", block.name).into(),
                 LowerError,
             )
         })?;
+        if !paths.is_empty() {
+            crate::latency::check(destination.batch.package(), ir_block, id_base, &paths)?;
+        }
         if let Some(error) = &block.timing_error {
             return Err(format!("block '{}': {error}", block.name).into());
         }
@@ -761,6 +765,7 @@ struct BlockResources {
     guards: Vec<ir::Pos>,
     registers: BTreeMap<String, Register>,
     instances: BTreeMap<String, BInstantiation>,
+    paths: Vec<crate::latency::Check>,
     cycle_sources: CycleSources,
     asserted_reset: Option<BValue>,
 }
@@ -995,7 +1000,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         block: &'a CheckedBlock,
         symbols: &BlockSymbols,
         reset_behavior: ResetBehavior,
-    ) -> Result<(BlockBuilder, CycleSources), BuilderError> {
+    ) -> Result<(BlockBuilder, CycleSources, Vec<crate::latency::Check>), BuilderError> {
         self.source = block.source.as_ref();
         self.builder.set_validity(validity::lower(block));
         let mut resources = BlockResources::default();
@@ -1051,7 +1056,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                 let value = self.expr(field)?;
                 self.builder.output_port(&port.name, value)?;
             }
-            return Ok((self.builder, resources.cycle_sources));
+            return Ok((self.builder, resources.cycle_sources, resources.paths));
         }
         let value = self.expr(&block.output)?;
         for (index, port) in ports.iter().enumerate() {
@@ -1072,7 +1077,30 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
             };
             self.builder.output_port(&port.name, field)?;
         }
-        Ok((self.builder, resources.cycle_sources))
+        Ok((self.builder, resources.cycle_sources, resources.paths))
+    }
+
+    /// Save identifiers, not projected hardware: assertions cannot emit gates.
+    fn timing_point(
+        &self,
+        signal: &crate::typed::TimingSignal,
+    ) -> Result<crate::latency::Point, BuilderError> {
+        let node = if signal.output {
+            crate::latency::Node::Output(signal.name.clone())
+        } else {
+            let value = self.values.get(&signal.name).ok_or_else(|| {
+                BuilderError::InvalidOperation(format!(
+                    "{}: expected a hardware signal",
+                    signal.name
+                ))
+            })?;
+            crate::latency::Node::Local(self.builder.value_id(*value)?)
+        };
+        Ok(crate::latency::Point {
+            label: signal.label.clone(),
+            node,
+            fields: signal.fields.clone(),
+        })
     }
 
     /// Wires register updates and assertions under their enclosing guards.
@@ -1086,6 +1114,25 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         for statement in statements {
             let pos = self.set_source(statement.origin)?;
             match &statement.kind {
+                CheckedStmtKind::AssertTiming {
+                    sources,
+                    destinations,
+                    cycles,
+                    position,
+                } => {
+                    resources.paths.push(crate::latency::Check {
+                        sources: sources
+                            .iter()
+                            .map(|s| self.timing_point(s))
+                            .collect::<Result<_, _>>()?,
+                        destinations: destinations
+                            .iter()
+                            .map(|s| self.timing_point(s))
+                            .collect::<Result<_, _>>()?,
+                        cycles: *cycles,
+                        location: position.location(self.source),
+                    });
+                }
                 CheckedStmtKind::Assert {
                     predicate,
                     position,

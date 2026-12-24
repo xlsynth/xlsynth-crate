@@ -500,6 +500,9 @@ impl BindingInference<'_, '_> {
                     let term = self.expr(predicate, None);
                     self.require(term, &Type::Bool);
                 }
+                Stmt::AssertTiming { .. } => {
+                    // Signal references do not introduce expressions or types.
+                }
                 Stmt::ConstAssert(assertion) => {
                     let term = self.expr(&assertion.predicate, None);
                     self.require(term, &Type::Bool);

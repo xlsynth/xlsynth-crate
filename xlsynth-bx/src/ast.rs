@@ -1232,6 +1232,14 @@ pub enum WidthSliceType {
 /// Structural declarations, value bindings, and register or child port drivers.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Stmt {
+    /// Both assertions measure register distance from explicit sources.
+    /// With no prescribed count, the destinations must agree.
+    AssertTiming {
+        sources: Vec<SignalPath>,
+        destinations: Vec<SignalPath>,
+        cycles: Option<StageAnnotation>,
+        position: SourcePosition,
+    },
     /// Check a Boolean constexpr when elaborating this block.
     ConstAssert(ConstAssert),
     /// Check a Boolean hardware signal when the enclosing guard is active.
@@ -1417,7 +1425,7 @@ pub enum TestStmtKind {
 }
 
 /// The byte range of a construct within a BX source file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct SourceSpan {
     pub start: usize,
     pub end: usize,
@@ -1473,7 +1481,7 @@ pub struct BlockSource {
 }
 
 /// A stage as written in BX, before a module constant has been looked up.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum StageAnnotation {
     Literal(u64),
     Constant(String),
@@ -1509,19 +1517,25 @@ pub(crate) struct BlockStages<T> {
     pub output: Option<OutputCycles<T>>,
 }
 
-/// A port or register with optional field projections.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ValidityPath {
+/// A signal path in a validity declaration.
+pub type ValidityPath = SignalPath;
+
+/// A port, local binding or register with optional field projections.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct SignalPath {
     pub root: String,
     pub fields: Vec<String>,
     pub span: SourceSpan,
 }
 
-impl fmt::Display for ValidityPath {
+impl fmt::Display for SignalPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.root)?;
         for field in &self.fields {
-            write!(f, ".{field}")?;
+            if !field.starts_with('[') {
+                f.write_str(".")?;
+            }
+            f.write_str(field)?;
         }
         Ok(())
     }
