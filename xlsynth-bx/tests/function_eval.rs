@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exercise source-level function selection and validation before either
-//! backend can observe a malformed call.
+//! Check source-level function selection, input validation and assertion
+//! diagnostics against both evaluation backends.
 
 use std::error::Error;
+use std::fs;
 use std::path::Path;
 
-use xlsynth_bx::{FunctionEvalMode, FunctionEvaluator, ImportOptions, empty_package};
+use tempfile::tempdir;
+use xlsynth_bx::{
+    FunctionEvalMode, FunctionEvaluator, ImportOptions, ResetBehavior, empty_package, run_tests,
+};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
@@ -21,6 +25,100 @@ fn prepare(source: &str, top: &str, mode: FunctionEvalMode) -> Result<FunctionEv
         top,
         mode,
     )
+}
+
+#[test]
+fn helper_failures_report_the_first_check_and_do_not_poison_later_calls()
+-> Result<(), Box<dyn Error>> {
+    let source = r#"fn checked(x: u8) -> u8 {
+    assert!(x != 0, "nonzero");
+    assert_eq(x, 3);
+    x
+}
+fn run(x: u8) -> u8 { checked(x) + 1 }"#;
+    for mode in MODES {
+        let evaluator = prepare(source, "run", mode)?;
+        assert_eq!(
+            evaluator
+                .evaluate(&IrValue::parse_typed("(bits[8]:0)")?)
+                .unwrap_err(),
+            "example.bx:2:5: assertion failed: nonzero"
+        );
+        assert_eq!(
+            evaluator
+                .evaluate(&IrValue::parse_typed("(bits[8]:2)")?)
+                .unwrap_err(),
+            "example.bx:3:5: assert_eq failed: actual bits[8]:2, expected bits[8]:3"
+        );
+        assert_eq!(
+            evaluator.evaluate(&IrValue::parse_typed("(bits[8]:3)")?)?,
+            IrValue::make_ubits(8, 4)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn identical_coordinates_in_distinct_helpers_keep_the_defining_file() -> Result<(), Box<dyn Error>>
+{
+    let directory = tempdir()?;
+    let options = ImportOptions {
+        additional_search_paths: vec![directory.path()],
+        ..Default::default()
+    };
+    for module in ["left", "right"] {
+        fs::write(
+            directory.path().join(format!("{module}.bx")),
+            r#"pub fn require(x: bool) -> bool {
+    assert!(x, "required");
+    x
+}"#,
+        )?;
+    }
+    let root = Path::new("example.bx");
+    let source = r#"use left;
+use right;
+fn run(x: bool, y: bool) -> bool { left::require(x) && right::require(y) }
+#[test] fn first() { assert!(run(false, true), "left_result"); }
+#[test] fn second() { assert!(run(true, false), "right_result"); }"#;
+    let report = run_tests(
+        source,
+        root,
+        empty_package("example"),
+        ResetBehavior::default(),
+        &options,
+        true,
+    )?;
+    assert_eq!(report.tests.len(), 2);
+    for (test, module) in report.tests.iter().zip(["left", "right"]) {
+        let path = directory.path().join(format!("{module}.bx"));
+        assert_eq!(
+            test.failure,
+            Some(format!(
+                "{}:2:5: test '{}': assertion failed: required",
+                path.display(),
+                test.name
+            ))
+        );
+    }
+    for mode in MODES {
+        let evaluator = FunctionEvaluator::prepare(
+            source,
+            root,
+            &options,
+            empty_package("example"),
+            "run",
+            mode,
+        )?;
+        let path = directory.path().join("right.bx");
+        assert_eq!(
+            evaluator
+                .evaluate(&IrValue::parse_typed("(bits[1]:1, bits[1]:0)")?)
+                .unwrap_err(),
+            format!("{}:2:5: assertion failed: required", path.display())
+        );
+    }
+    Ok(())
 }
 
 #[test]

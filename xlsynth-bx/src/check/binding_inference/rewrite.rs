@@ -378,7 +378,7 @@ macro_rules! annotation_walk {
                                                 pending.extend(definition.ty.$iter().map(Self::Annotation));
                                             }
                                             ScopeStatement::ConstAssert(assertion) => pending.push(Self::Value(&$($mut)? assertion.predicate)),
-                                            ScopeStatement::TestAssert { actual, expected, .. } => {
+                                            ScopeStatement::Assert { actual, expected, .. } => {
                                                 pending.extend(expected.$iter().map(Self::Value));
                                                 pending.push(Self::Value(actual));
                                             }
@@ -410,7 +410,7 @@ macro_rules! annotation_walk {
                                     pending.extend([Self::Value(&$($mut)? map.result), Self::Iterable(&$($mut)? map.iterable)]);
                                     pending.extend(map.body.$iter().map(Self::Statement));
                                 }
-                                Expr::TypeArgument(ty) | Expr::Literal { ty: Some(ty), .. } | Expr::Zero(ty) => pending.push(Self::Annotation(ty)),
+                                Expr::TypeArgument(ty) | Expr::Literal { ty: Some(ty), .. } | Expr::Zero { ty, .. } => pending.push(Self::Annotation(ty)),
                                 Expr::Name(_) | Expr::ByteString(_) | Expr::Bool(_) => { /* These leaves have fixed types or refer to bindings. */ }
                             }
                         }

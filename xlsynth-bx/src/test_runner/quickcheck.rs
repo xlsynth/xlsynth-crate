@@ -9,7 +9,7 @@ use std::path::Path;
 
 use rand::{Rng, SeedableRng};
 use rand_pcg::Pcg64Mcg;
-use xlsynth_pir::ir::{Package, Type as IrType};
+use xlsynth_pir::ir::{Fn, Package, Type as IrType};
 use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 use xlsynth_pir::{IrBits, IrValue};
 
@@ -17,11 +17,13 @@ use super::backends::{Concrete, ConcreteCircuit};
 use super::interpreted::PirCircuit;
 use super::simulation::Simulation;
 use super::trial_hierarchy::flatten_for_trials;
+use super::unit_function::PreparedFunction;
 use super::{
     BxTestOptions, BxTestResult, ClockedHarness, Execution, ExecutionError, Failure,
     FourValuedReport, Harness, QuickCheckReport, TestProgram, input_name,
 };
-use crate::ast::{Param, QuickCheckCases, QuickCheckSignature, TestKind, Type};
+use crate::ast::{Param, QuickCheckCases, TestKind, Type};
+use crate::lower::AssertionCatalog;
 use crate::typed::CheckedModule;
 
 /// Legal QuickCheck stimulus values, including enum members inside aggregates.
@@ -37,6 +39,23 @@ pub(super) enum Stimulus {
 }
 
 impl Stimulus {
+    /// Function inputs retain declaration order, but their IR names may
+    /// have been escaped to avoid reserved symbols.
+    pub(super) fn for_function(
+        params: &[Param],
+        function: &Fn,
+        checked: &CheckedModule,
+    ) -> Result<Vec<Self>, String> {
+        if function.params.len() != params.len() {
+            return Err(format!("argument count mismatch for '{}'", function.name));
+        }
+        params
+            .iter()
+            .zip(function.param_nodes())
+            .map(|(param, input)| Self::new(&param.ty, &input.ty, checked))
+            .collect()
+    }
+
     /// Resolve BX stimulus domains against the harness input layout.
     pub(super) fn for_params<'a>(
         params: &[Param],
@@ -198,13 +217,12 @@ impl<'a> Trial<'a> {
         &self,
         package: &Package,
         path: &Path,
+        assertions: &AssertionCatalog,
     ) -> Result<String, String> {
         let mut trace = TrialTrace::default();
         let replay = match self.program.kind {
-            TestKind::Function => {
-                Execution::for_function(package, self.program.function(package)?)?
-                    .execute_trial(self.program, &self.args)
-            }
+            TestKind::Function => PreparedFunction::new(self.program, package, assertions)
+                .and_then(|execution| execution.execute(&self.args)),
             TestKind::Block => {
                 let flat = flatten_for_trials(package, &self.program.harness)?;
                 let mut pir = PirCircuit::new(&flat, &self.program.harness)?;
@@ -232,7 +250,7 @@ impl<'a> Trial<'a> {
         trace: Option<&mut TrialTrace>,
     ) -> Result<(), Failure> {
         Execution {
-            harness: Harness::Block(circuit),
+            harness: Harness(circuit),
             tick: 0,
             active_low: self.active_low,
             trace: trace.map(|t| (&self.program.stimulus_names, t)),
@@ -358,13 +376,14 @@ fn describe_arguments(params: &[Param], args: &[IrValue]) -> String {
 /// Generate and execute trials against one prepared function or circuit.
 pub(super) fn run(
     program: &TestProgram,
-    signature: &QuickCheckSignature,
     package: &Package,
     checked: &CheckedModule,
+    assertions: &AssertionCatalog,
     path: &Path,
     active_low: bool,
     test_options: BxTestOptions,
 ) -> BxTestResult {
+    let signature = program.quickcheck.as_ref().expect("a QuickCheck program");
     let options = test_options.quickcheck;
     let params = &signature.params;
     let trials = match signature.cases {
@@ -382,13 +401,11 @@ pub(super) fn run(
     let result = (|| -> Result<Option<String>, String> {
         let mut rng = Pcg64Mcg::seed_from_u64(options.seed);
         if program.kind == TestKind::Function {
-            let function = program.function(package)?;
-            let mut execution = Execution::for_function(package, function)?;
-            let stimuli = Stimulus::for_params(
-                params,
-                function.param_nodes().map(|p| (p.param_name(), &p.ty)),
-                checked,
-            )?;
+            let execution = match PreparedFunction::new(program, package, assertions) {
+                Ok(execution) => execution,
+                Err(failure) => return Ok(Some(failure.diagnostic(path, program))),
+            };
+            let stimuli = Stimulus::for_function(params, execution.function, checked)?;
             let arguments: Box<dyn Iterator<Item = _>> = if report.exhaustive {
                 Box::new(exhaustive::arguments(stimuli)?)
             } else {
@@ -397,7 +414,7 @@ pub(super) fn run(
             for args in arguments {
                 let args = args?;
                 report.trials += 1;
-                if let Err(failure) = execution.execute_trial(program, &args) {
+                if let Err(failure) = execution.execute(&args) {
                     let case = if report.exhaustive {
                         format!("exhaustive case {}", report.trials)
                     } else {
@@ -476,10 +493,56 @@ pub(super) fn run(
 mod tests {
     use super::*;
     use crate::{
-        BlockBackend, ImportOptions, QuickCheckOptions, ResetBehavior, run_tests_with_options,
-        run_tests_with_quickcheck,
+        BlockBackend, ImportOptions, QuickCheckOptions, ResetBehavior, empty_package, run_tests,
+        run_tests_with_options, run_tests_with_quickcheck,
     };
     use xlsynth_pir::ir_parser::parse_xls_ir_package;
+
+    #[test]
+    fn function_trials_check_only_active_helpers_before_the_predicate() -> Result<(), String> {
+        let source = r#"fn checked(x: bool) -> bool {
+    assert_eq(x, false);
+    false
+}
+#[quickcheck(exhaustive)] fn property(x: bool) -> bool {
+    if x { checked(x) } else { true }
+}
+#[quickcheck(exhaustive)] fn inactive(x: bool) -> bool {
+    if !x { !checked(x) } else { true }
+}
+#[quickcheck(exhaustive)] fn predicate(x: bool) -> bool {
+    !x
+}"#;
+        let report = run_tests(
+            source,
+            Path::new("helpers.bx"),
+            empty_package("helpers"),
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+        )?;
+        for test in &report.tests {
+            assert_eq!(test.quickcheck.as_ref().expect("QuickCheck").trials, 2);
+        }
+        let failures: Vec<_> = report.tests.iter().map(|t| t.failure.as_deref()).collect();
+        assert_eq!(
+            failures,
+            [
+                Some(
+                    r#"helpers.bx:2:5: test 'property': assert_eq failed: actual bits[1]:1, expected bits[1]:0
+  exhaustive case 2
+  inputs: [x=bits[1]:1]"#
+                ),
+                None,
+                Some(
+                    r#"helpers.bx:12:5: test 'predicate': assertion failed: quickcheck property returned false
+  exhaustive case 2
+  inputs: [x=bits[1]:1]"#
+                ),
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn linked_block_assertions_sample_only_on_unmasked_rising_edges() -> Result<(), String> {
@@ -566,7 +629,7 @@ fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
         let source = r#"extern fn lookup(xs: u8[2], i: u8) -> u8;
 const DATA: u8[2] = [u8:17, u8:29];
 block monitor(clk, i: u8) -> bool {
-    assert!(lookup(DATA, i) == u8:29);
+    assert!(lookup(DATA, i) == u8:29, "reads_last_element");
     true
 }
 #[quickcheck] block clamped_predicate() -> bool {

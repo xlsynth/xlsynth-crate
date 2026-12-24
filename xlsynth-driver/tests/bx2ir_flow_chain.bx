@@ -39,29 +39,29 @@ block stalled_pipeline() {
     let output = pipeline(push_valid, push_data, pop_ready);
 
     tick!(rst: true);
-    assert!(!output.pop_valid);
+    assert!(!output.pop_valid, "empty_after_reset");
     push_valid := true;
     push_data := u8:11;
     tick!();
     push_data := u8:22;
     tick!();
-    assert!(!output.push_ready);
-    assert!(output.pop_valid);
+    assert!(!output.push_ready, "full_blocks_push");
+    assert!(output.pop_valid, "first_word_valid");
     assert_eq(output.pop_data, u8:11);
 
     push_data := u8:33;
     tick!();
     assert_eq(output.pop_data, u8:11);
     pop_ready := true;
-    assert!(output.push_ready);
+    assert!(output.push_ready, "draining_allows_push");
     tick!();
     assert_eq(output.pop_data, u8:22);
     push_valid := false;
     tick!();
-    assert!(output.pop_valid);
+    assert!(output.pop_valid, "last_word_valid");
     assert_eq(output.pop_data, u8:33);
     tick!();
-    assert!(!output.pop_valid);
+    assert!(!output.pop_valid, "empty_after_drain");
 }
 
 #[quickcheck]
@@ -74,7 +74,7 @@ block delivers_pair(a: u8, b: u8) -> bool {
     tick!();
     data := b;
     tick!();
-    assert!(output.pop_valid);
+    assert!(output.pop_valid, "pair_head_valid");
     assert_eq(output.pop_data, a);
     ready := true;
     tick!();

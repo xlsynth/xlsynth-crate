@@ -20,11 +20,11 @@ block back_to_back_errors_and_reset_capture() {
     data := 1;
     parity := 7;
     tick!();
-    assert!(!out.dec_valid);
+    assert!(!out.dec_valid, "no_result_after_first_tick");
     data := 3;
     parity := 0x0b;
     tick!();
-    assert!(!out.dec_valid);
+    assert!(!out.dec_valid, "no_result_after_second_tick");
     data := 7;
     parity := 0x13;
     tick!();

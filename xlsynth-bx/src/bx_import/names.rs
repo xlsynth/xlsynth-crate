@@ -267,17 +267,20 @@ pub(super) fn qualify_tests(module: &Module, names: &Names) -> Result<Vec<TestDe
                 scope.region = DeclarationRegion::BlockSignature;
                 scope.hardware_callees = Some(&hardware);
             }
-            let quickcheck = test
-                .quickcheck
-                .as_ref()
-                .map(|signature| -> Result<_, String> {
-                    Ok(QuickCheckSignature {
-                        params: scope.params(&signature.params, Local::Lexical)?,
-                        result: scope.ty(&signature.result)?,
-                        cases: signature.cases,
-                    })
-                })
+            let function = test
+                .function
+                .as_deref()
+                .map(|f| scope.function(f).map(Box::new))
                 .transpose()?;
+            let quickcheck = match (&test.quickcheck, &function) {
+                (None, _) => None,
+                (Some(q), Some(f)) => Some(QuickCheckSignature::for_function(f, q.cases)),
+                (Some(q), None) => Some(QuickCheckSignature {
+                    params: scope.params(&q.params, Local::Lexical)?,
+                    result: scope.ty(&q.result)?,
+                    cases: q.cases,
+                }),
+            };
             if test.kind == TestKind::Block {
                 scope.region = DeclarationRegion::BlockBody;
             }
@@ -287,11 +290,7 @@ pub(super) fn qualify_tests(module: &Module, names: &Names) -> Result<Vec<TestDe
                 name: test.name.clone(),
                 position: test.position,
                 quickcheck,
-                function: test
-                    .function
-                    .as_deref()
-                    .map(|f| scope.function(f).map(Box::new))
-                    .transpose()?,
+                function,
                 statements: scope.test_body(&test.statements, 0)?,
                 overwritten_literal_types: test.overwritten_literal_types.clone(),
             })
@@ -875,6 +874,7 @@ impl<'a> Scope<'a> {
         body.iter()
             .map(|stmt| {
                 let kind = match &stmt.kind {
+                    TestStmtKind::Call(value) => TestStmtKind::Call(self.expr(value)?),
                     TestStmtKind::Property(value) => TestStmtKind::Property(self.expr(value)?),
                     TestStmtKind::Reg { name, ty, init } => {
                         let record = self.record_type(ty);
@@ -1268,12 +1268,12 @@ impl<'a> Scope<'a> {
                             ScopeStatement::ConstAssert(assertion) => scope
                                 .const_assert(assertion)
                                 .map(ScopeStatement::ConstAssert),
-                            ScopeStatement::TestAssert {
+                            ScopeStatement::Assert {
                                 position,
                                 actual,
                                 expected,
                                 label,
-                            } => Ok(ScopeStatement::TestAssert {
+                            } => Ok(ScopeStatement::Assert {
                                 position: *position,
                                 actual: scope.expr(actual)?,
                                 expected: expected.as_ref().map(|e| scope.expr(e)).transpose()?,
@@ -1304,7 +1304,7 @@ impl<'a> Scope<'a> {
                 text: text.clone(),
             },
             Expr::TypeArgument(ty) => Expr::TypeArgument(self.ty(ty)?),
-            Expr::Zero(ty) => {
+            Expr::Zero { site, ty } => {
                 // A syntax-only parse of an imported zero! preserves the
                 // intrinsic syntax until its template signature is known.
                 if let Some(Binding::Member(export)) = self.names.uses.get("zero!")
@@ -1321,6 +1321,7 @@ impl<'a> Scope<'a> {
                         other => Expr::TypeArgument(other.clone()),
                     };
                     return Ok(Expr::ParametricCall {
+                        site: *site,
                         name: self.callee("zero!", CallSite::Parametric)?,
                         parametrics: self.call_parametrics("zero!", &[actual])?,
                         args: Vec::new(),
@@ -1349,7 +1350,10 @@ impl<'a> Scope<'a> {
                     self.names
                         .record_reference(self.source_owner, "zero!", "zero!", native);
                 }
-                Expr::Zero(self.ty(ty)?)
+                Expr::Zero {
+                    site: *site,
+                    ty: self.ty(ty)?,
+                }
             }
             Expr::TypeBuiltin { name, types, args } => Expr::TypeBuiltin {
                 name: name.clone(),
@@ -1359,7 +1363,7 @@ impl<'a> Scope<'a> {
                     .collect::<Result<_, _>>()?,
                 args: self.expressions(args)?,
             },
-            Expr::MethodCall { name, args } => {
+            Expr::MethodCall { site, name, args } => {
                 let qualified_args = self.expressions(args)?;
                 // A skipped arm or unused template may never reach type
                 // checking.
@@ -1371,6 +1375,7 @@ impl<'a> Scope<'a> {
                     }
                 }
                 Expr::MethodCall {
+                    site: *site,
                     name: name.clone(),
                     args: qualified_args,
                 }
@@ -1486,7 +1491,10 @@ impl<'a> Scope<'a> {
                     },
                 },
             },
-            Expr::Call { name, args } | Expr::MapBeforeUse { name, args, .. } => {
+            Expr::Call { site, name, args }
+            | Expr::MapBeforeUse {
+                site, name, args, ..
+            } => {
                 let callee = self.callee(name, CallSite::Direct)?;
                 let builtin_args = match expr {
                     Expr::MapBeforeUse { builtin_args, .. } => builtin_args.as_deref(),
@@ -1508,7 +1516,11 @@ impl<'a> Scope<'a> {
                             _ => self.expr(arg),
                         })
                         .collect::<Result<_, String>>()?;
-                    return Ok(Expr::Call { name: callee, args });
+                    return Ok(Expr::Call {
+                        site: *site,
+                        name: callee,
+                        args,
+                    });
                 }
                 let later_dslx_map = name == "map"
                     && matches!(self.names.uses.get(name), Some(Binding::Dslx(alias)) if alias == &callee)
@@ -1532,6 +1544,7 @@ impl<'a> Scope<'a> {
                         && self.reference(callback, self.value_at).as_ref() != Ok(&callable)
                     {
                         return Ok(Expr::NamedMap {
+                            site: *site,
                             target: callee,
                             iterable: Box::new(ForIterable::Array(self.expr(array)?)),
                             callback: callable,
@@ -1549,6 +1562,7 @@ impl<'a> Scope<'a> {
                     let args = self.expressions(args);
                     self.source_owner = owner;
                     Expr::MapBeforeUse {
+                        site: *site,
                         name: callee,
                         args: args?,
                         builtin_args: builtin_args
@@ -1557,16 +1571,19 @@ impl<'a> Scope<'a> {
                     }
                 } else {
                     Expr::Call {
+                        site: *site,
                         name: callee,
                         args: self.expressions(args)?,
                     }
                 }
             }
             Expr::ParametricCall {
+                site,
                 name,
                 parametrics,
                 args,
             } => Expr::ParametricCall {
+                site: *site,
                 name: self.callee(
                     name,
                     if parametrics.is_empty() {
@@ -1582,11 +1599,13 @@ impl<'a> Scope<'a> {
             },
             Expr::Map(map) => Expr::Map(Box::new(self.map(map)?)),
             Expr::NamedMap {
+                site,
                 target,
                 iterable,
                 callback,
                 parametrics,
             } => Expr::NamedMap {
+                site: *site,
                 target: self.map_reference(target)?,
                 iterable: Box::new(self.iterable(iterable)?),
                 callback: self.map_callback(callback)?,

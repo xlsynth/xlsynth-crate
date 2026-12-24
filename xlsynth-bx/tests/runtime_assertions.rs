@@ -10,6 +10,7 @@ use xlsynth_codegen::{BlockCodegenOptions, emit_system_verilog};
 use xlsynth_pir::{
     IrValue,
     block_eval::{BlockEvalError, BlockEvaluator, RegisterInit},
+    ir::NodePayload,
 };
 
 #[test]
@@ -18,7 +19,7 @@ fn clockless_block_checks_each_enabled_assertion_and_preserves_its_output()
     let source = r#"pub block inspect(valid: bool, value: u8) -> u8 {
     if valid {
         assert!(value != u8:0, "nonzero_payload",);
-        if value != u8:1 { assert!(value < u8:8,); }
+        if value != u8:1 { assert!(value < u8:8, "payload_in_range",); }
     }
     value
 }"#;
@@ -54,7 +55,10 @@ fn clockless_block_checks_each_enabled_assertion_and_preserves_its_output()
             .map(str::trim)
             .filter(|line| line.starts_with("always_comb begin"))
             .collect::<Vec<_>>(),
-        ["always_comb begin : nonzero_payload", "always_comb begin"]
+        [
+            "always_comb begin : nonzero_payload",
+            "always_comb begin : payload_in_range"
+        ]
     );
     Ok(())
 }
@@ -92,6 +96,155 @@ fn block_ir_masks_assertions_during_its_own_physical_reset() -> Result<(), Box<d
             rtl.system_verilog
                 .contains("enable_required: assert property (@(posedge clk)")
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn standalone_helper_call_checks_only_the_guarded_hardware_path() -> Result<(), Box<dyn Error>> {
+    let source = r#"fn require(x: bool) { assert!(x, "set"); }
+pub block inspect(en: bool, x: bool) -> bool {
+    if en { require(x); }
+    x
+}"#;
+    let package = compile(source, empty_package("checks"), ResetBehavior::default())?;
+    let eval = BlockEvaluator::prepare(&package, "inspect")?;
+    let state = eval.initial_state(RegisterInit::AllZeros)?;
+    let step = eval.step(&state, &[IrValue::bool(false), IrValue::bool(false)])?;
+    assert_eq!(step.outputs, [IrValue::bool(false)]);
+    let error = eval
+        .step(&state, &[IrValue::bool(true), IrValue::bool(false)])
+        .unwrap_err();
+    assert!(matches!(error, BlockEvalError::Runtime(_)));
+    Ok(())
+}
+
+#[test]
+fn independent_hardware_checks_do_not_introduce_a_wire_cycle() -> Result<(), Box<dyn Error>> {
+    let source = r#"fn check(x: u8) -> u8 {
+    assert!(x != 0, "nonzero");
+    x
+}
+pub block inspect(x: u8) -> u8 {
+    let input: u8;
+    let result = check(input);
+    input = check(x);
+    result
+}"#;
+    let package = compile(source, empty_package("checks"), ResetBehavior::default())?;
+    let eval = BlockEvaluator::prepare(&package, "inspect")?;
+    let state = eval.initial_state(RegisterInit::AllZeros)?;
+    let value = IrValue::make_ubits(8, 1)?;
+    let step = eval.step(&state, std::slice::from_ref(&value))?;
+    assert_eq!(step.outputs, [value]);
+    let Err(BlockEvalError::Runtime(error)) = eval.step(&state, &[IrValue::make_ubits(8, 0)?])
+    else {
+        panic!("expected both hardware assertions to fail")
+    };
+    assert_eq!(error.assertion_failures.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn nested_helper_assertions_respect_block_guard_and_physical_reset() -> Result<(), Box<dyn Error>> {
+    let source = r#"fn checked(x: u8) -> u8 {
+    assert!(x != u8:0, "nonzero");
+    x
+}
+fn forwarded(x: u8) -> u8 { checked(x) }
+pub block hold(clk, enable: bool, x: u8) -> u8 {
+    reg q: u8 = u8:0;
+    if enable { q := forwarded(x); }
+    q
+}"#;
+    for active_low in [false, true] {
+        let package = compile(
+            source,
+            empty_package("checks"),
+            ResetBehavior {
+                asynchronous: false,
+                active_low,
+            },
+        )?;
+        xlsynth::IrPackage::parse_ir(&package.to_string(), None)?;
+        let eval = BlockEvaluator::prepare(&package, "hold")?;
+        let state = eval.initial_state(RegisterInit::AllZeros)?;
+        let zero = IrValue::make_ubits(8, 0)?;
+        let inputs = |reset: bool, enable: bool| {
+            [
+                IrValue::bool(reset ^ active_low),
+                IrValue::bool(enable),
+                zero.clone(),
+            ]
+        };
+        let reset = eval.step(&state, &inputs(true, true))?;
+        let idle = eval.step(&reset.next_state, &inputs(false, false))?;
+        let err = eval
+            .step(&idle.next_state, &inputs(false, true))
+            .unwrap_err();
+        let BlockEvalError::Runtime(failure) = err else {
+            panic!("{err}");
+        };
+        let [check] = failure.assertion_failures.as_slice() else {
+            panic!("{failure:?}");
+        };
+        assert!(check.label.ends_with("_nonzero"), "{}", check.label);
+        assert_eq!(check.message, "assertion failed at 2:5");
+        let rtl = emit_system_verilog(&package, &BlockCodegenOptions::default())?;
+        assert!(
+            rtl.system_verilog
+                .contains(&format!("{}: assert property (@(posedge clk)", check.label))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mapped_checks_have_distinct_hardware_labels_and_no_trace_events() -> Result<(), Box<dyn Error>> {
+    let source = r#"fn checked(x: u8) -> u8 {
+    assert_eq(x, u8:0);
+    x
+}
+pub block check_pair(a: u8, b: u8) -> u8[2] { map([a, b], checked) }"#;
+    // Both callback forms make the block assertion-bearing. Neither should
+    // trigger the combinational-block warning under the default policy.
+    let lambda = source.replace(", checked)", ", |x| checked(x))");
+    compile(&lambda, empty_package("lambda"), ResetBehavior::default())?;
+    let package = compile(source, empty_package("checks"), ResetBehavior::default())?;
+    xlsynth::IrPackage::parse_ir(&package.to_string(), None)?;
+    let block = package.get_top_block().unwrap();
+    let mut labels = Vec::new();
+    for node in &block.nodes {
+        assert!(node.payload.callee_name().is_none());
+        assert!(!matches!(node.payload, NodePayload::Trace { .. }));
+        if let NodePayload::Assert { label, .. } = &node.payload {
+            labels.push(label.as_str());
+        }
+    }
+    assert_eq!(labels.len(), 2);
+    assert_ne!(labels[0], labels[1]);
+    let rtl = emit_system_verilog(&package, &BlockCodegenOptions::default())?;
+    let rtl_labels = rtl
+        .system_verilog
+        .lines()
+        .filter_map(|s| s.trim().strip_prefix("always_comb begin : "))
+        .collect::<Vec<_>>();
+    assert_eq!(rtl_labels, labels);
+    let eval = BlockEvaluator::prepare(&package, "check_pair")?;
+    let state = eval.initial_state(RegisterInit::AllZeros)?;
+    let zeros = [IrValue::make_ubits(8, 0)?, IrValue::make_ubits(8, 0)?];
+    assert_eq!(
+        eval.step(&state, &zeros)?.outputs,
+        [IrValue::make_array(&zeros)?]
+    );
+    for (a, b, expected) in [(1, 0, labels[0]), (0, 1, labels[1])] {
+        let inputs = [IrValue::make_ubits(8, a)?, IrValue::make_ubits(8, b)?];
+        let err = eval.step(&state, &inputs).unwrap_err();
+        let BlockEvalError::Runtime(failure) = err else {
+            panic!("{err}");
+        };
+        assert_eq!(failure.assertion_failures.len(), 1);
+        assert_eq!(failure.assertion_failures[0].label, expected);
     }
     Ok(())
 }

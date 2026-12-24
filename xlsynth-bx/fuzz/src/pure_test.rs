@@ -66,10 +66,7 @@ fn bx_assertion_line(test: &BxTestResult) -> Result<Option<usize>, String> {
     let (position, message) = failure
         .split_once(&format!(": test '{}': ", test.name))
         .ok_or_else(|| failure.clone())?;
-    if message != "assertion failed"
-        && !message.starts_with("assertion failed: ")
-        && !message.starts_with("assert_eq failed: ")
-    {
+    if !message.starts_with("assertion failed: ") && !message.starts_with("assert_eq failed: ") {
         return Err(failure.clone());
     }
     let line = position
@@ -89,7 +86,7 @@ mod tests {
     fn compare_generated_pure_tests() -> Result<(), String> {
         check_pure_test(&[])?;
         for width in [1u8, 8, 65, 128] {
-            for flags in [0x00, 0x15, 0x2a, 0x1f] {
+            for flags in [0x00, 0x15, 0x2a, 0x1f, 0x40, 0xe7] {
                 for range in [0x0c, 0x8c] {
                     check_pure_test(&[width - 1, flags, range, 0x83, 0xf4, 0x17])?;
                 }
@@ -101,27 +98,36 @@ mod tests {
     #[test]
     fn a_skipped_bx_assertion_is_detected_even_when_both_runners_fail_the_test()
     -> Result<(), String> {
-        let mut sample = PureTestSample::from_bytes(&[7, 0x10, 4, 3, 1]);
-        let names = sample.expected.each_ref().map(|test| test.name);
-        let dslx = pure_test_oracle::observe(&sample.source, &names)?;
-        let first = sample.expected[1].failure_line.unwrap();
-        let mut lines: Vec<_> = sample.source.lines().collect();
-        let later = lines
-            .iter()
-            .position(|line| line.trim() == "assert_eq(true, false);")
-            .unwrap()
-            + 1;
-        // Disable only the selected assertion in BX. The following sentinel
-        // still fails, leaving the suite's pass/fail counts unchanged.
-        lines[first - 1] = "        assert_eq(true, true);";
-        sample.source = lines.join("\n");
-        let error = compare_bx_outcomes(&sample, &dslx).unwrap_err();
-        assert_eq!(
-            error.lines().next().unwrap(),
-            format!(
-                "test 'selected_failure': first failing assertion line (None means passed): BX Some({later}), DSLX Some({first}), generated Some({first})"
-            )
-        );
+        for name in ["selected_failure", "helpers_fail"] {
+            let mut sample = PureTestSample::from_bytes(&[7, 0x10, 4, 3, 1]);
+            let names = sample.expected.each_ref().map(|test| test.name);
+            let dslx = pure_test_oracle::observe(&sample.source, &names)?;
+            let first = sample
+                .expected
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap()
+                .failure_line
+                .unwrap();
+            let mut lines: Vec<_> = sample.source.lines().collect();
+            let later = first
+                + lines[first..]
+                    .iter()
+                    .position(|line| line.trim() == "assert_eq(true, false);")
+                    .unwrap()
+                + 1;
+            // Disable only the selected assertion in BX. The following sentinel
+            // still fails, leaving the suite's pass/fail counts unchanged.
+            lines[first - 1] = "        assert_eq(true, true);";
+            sample.source = lines.join("\n");
+            let error = compare_bx_outcomes(&sample, &dslx).unwrap_err();
+            assert_eq!(
+                error.lines().next().unwrap(),
+                format!(
+                    "test '{name}': first failing assertion line (None means passed): BX Some({later}), DSLX Some({first}), generated Some({first})"
+                )
+            );
+        }
         Ok(())
     }
 }

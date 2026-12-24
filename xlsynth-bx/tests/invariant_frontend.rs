@@ -138,7 +138,7 @@ block delay(clk, value: bool) -> bool {
     q := value;
     q
 }
-#[test] fn companion() { assert!(true); }
+#[test] fn companion() { assert!(true, "companion_ok"); }
 #[invariant] block composed(clk, rst) -> bool {
     #[lemma] let fact = true;
     unroll_for! (_, prev): (u32, bool) in u32:0..u32:2 {

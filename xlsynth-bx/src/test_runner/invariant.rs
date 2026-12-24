@@ -267,9 +267,11 @@ pub fn prepare_selected_block_assertion_proof(
             xlsynth_pir::block_inline::extract_modeled_block_hierarchy(&hardware.package, top)?;
         for member in &mut hierarchy.members {
             if let xlsynth_pir::ir::PackageMember::Block(block) = member {
+                let name = block.name.clone();
                 xlsynth_pir_opt::passes::ir_fn_rm_asserts::bypass_asserts_matching(
                     &mut block.graph,
                     |label| {
+                        let label = hardware.block_symbols.assertion_label(&name, label);
                         missing.remove(label);
                         !selected.contains(label)
                     },
@@ -1084,6 +1086,38 @@ block monitor(clk, i: bool) -> bool {
                 let args =
                     [false, true, true, reset ^ active_low, false, false, true].map(IrValue::bool);
                 assert_eq!(holds(&query, &args)?, reset);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selecting_a_helper_label_checks_every_call_and_only_that_label() -> Result<(), String> {
+        let source = r#"fn required(x: bool) -> bool {
+    assert!(x, "present");
+    x
+}
+block monitor(clk, x: bool, y: bool) -> bool {
+    assert!(false, "unrelated");
+    required(x) & required(y)
+}"#;
+        let suite = prepare_selected_block_assertion_proof(
+            source,
+            Path::new("monitor.bx"),
+            empty_package("monitor"),
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+            BlockAssertionSelection {
+                top: "monitor",
+                labels: Some(&["present"]),
+            },
+        )?;
+        let proof = suite.properties.into_iter().next().unwrap().proof?;
+        let query = proof.query(Base, 1)?;
+        for x in [false, true] {
+            for y in [false, true] {
+                assert_eq!(holds(&query, &[x, y].map(IrValue::bool))?, x && y);
             }
         }
         Ok(())

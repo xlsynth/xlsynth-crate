@@ -320,7 +320,7 @@ fn bx_test_runs_root_tests_with_imports_and_linked_functions() -> Result<()> {
         library.join("math.bx"),
         r#"pub fn twice(x: u8) -> u8 { x + x }
 #[test]
-fn library_only() { assert!(false); }
+fn library_only() { assert!(false, "imported_test_must_not_run"); }
 "#,
     )?;
     fs::write(
@@ -406,7 +406,7 @@ block checked(trace: Drive[4]) -> bool {
     tick!(rst: true);
     assert_eq(q, expected);
     for row in trace {
-        assert!(row.op == Op::Hold || row.op == Op::Load);
+        assert!(row.op == Op::Hold || row.op == Op::Load, "legal_operation");
         d := row;
         if row.op == Op::Load { expected := row.data; }
         tick!();
@@ -418,7 +418,7 @@ block checked(trace: Drive[4]) -> bool {
 block observes_power_up() -> bool {
     reg d: Drive = Drive { op: Op::Hold, data: uN[71]:0 };
     let q = capture(d);
-    if q == uN[71]:0 { assert!(true); }
+    if q == uN[71]:0 { assert!(true, "zero_at_power_up"); }
     true
 }
 "#,
@@ -520,7 +520,7 @@ fn bx_quickcheck_case_selectors_override_the_default_trial_budget() -> Result<()
 #[quickcheck(test_count=3)] fn counted(x: bool) -> bool { x || !x }
 #[quickcheck(test_count=4)] block clocked() -> bool { tick!(); true }
 #[quickcheck(exhaustive)] fn all(modes: Mode[2], x: u2) -> bool {
-    for mode in modes { assert!(mode == Mode::Read || mode == Mode::Write); }
+    for mode in modes { assert!(mode == Mode::Read || mode == Mode::Write, "legal_mode"); }
     x == x
 }
 #[quickcheck(exhaustive)] fn last(x: u2) -> bool { x != 3 }
@@ -571,7 +571,7 @@ fn bx_quickcheck_replays_a_concrete_counterexample() -> Result<()> {
     tick!();
     q != d
 }
-#[test] fn after() { assert!(true); }
+#[test] fn after() { assert!(true, "runs_after_quickcheck"); }
 "#,
     )?;
     let args = [
@@ -621,7 +621,7 @@ block wrong_output() {
 }
 
 #[test]
-fn still_runs() { assert!(true); }
+fn still_runs() { assert!(true, "runs_after_failure"); }
 "#,
     )?;
     let output = driver(directory.path(), &["bx-test", "failing.bx"])?;

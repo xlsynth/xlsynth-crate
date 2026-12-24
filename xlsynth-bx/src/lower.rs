@@ -3,10 +3,14 @@
 //! Links checked BX declarations to IR functions and blocks and builds their
 //! enclosing hardware.
 
+pub(crate) mod block_assertions;
+mod sampled_checks;
 mod sources;
 mod validity;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 
 use xlsynth_pir::ir::{self, Package, PackageMember};
 use xlsynth_pir::ir_builder::{
@@ -33,8 +37,8 @@ use crate::cycle_diagnostic::{CycleSources, WireDriver};
 use crate::import_link::link_imported_functions;
 use crate::layout::Layouts;
 use crate::typed::{
-    CaptureUse, CheckedBinding, TypedFor, TypedIterable, TypedMap, TypedMatchPattern,
-    is_constexpr_only_name, repr_bits,
+    CaptureUse, CheckedBinding, RuntimeAssertion, TypedFor, TypedIterable, TypedMap,
+    TypedMatchPattern, is_constexpr_only_name, repr_bits,
 };
 
 /// Destination package indices for named BX functions, externs, and inferred
@@ -43,6 +47,9 @@ struct LinkedFunctions {
     named: BTreeMap<String, usize>,
     imported: BTreeMap<usize, usize>,
     signatures: HashMap<usize, InvokeSignature>,
+    /// Internal entries that continue a caller's assertion chain. The
+    /// ordinary name still resolves to the source-signature entry point.
+    asserting: BTreeMap<String, InvokeSignature>,
 }
 
 impl LinkedFunctions {
@@ -53,10 +60,11 @@ impl LinkedFunctions {
         map: &TypedMap,
         evaluate_test_discards: bool,
     ) -> Option<&InvokeSignature> {
-        if map
-            .bindings
-            .iter()
-            .any(|b| b.usage().runtime(evaluate_test_discards))
+        if map.has_assertions
+            || map
+                .bindings
+                .iter()
+                .any(|b| b.usage().runtime(evaluate_test_discards))
             || map
                 .captures
                 .values()
@@ -136,11 +144,31 @@ impl From<String> for LowerError {
     }
 }
 
+/// A function check's source diagnostic, keyed by its declaration-qualified IR
+/// label.
+#[derive(Debug)]
+pub(crate) struct AssertionSite {
+    pub path: Arc<Path>,
+    pub position: SourcePosition,
+    pub label: Option<String>,
+}
+
+/// Assertion metadata collected while emitting BX functions, never linked IR.
+#[derive(Debug, Default)]
+pub(crate) struct AssertionCatalog {
+    pub sites: HashMap<String, AssertionSite>,
+    /// Source functions with just one check can locate preflight layout errors.
+    pub single_sites: HashMap<String, SourcePosition>,
+    /// IR names of itok bodies, their entry wrappers and effectful loop bodies.
+    pub effectful: HashSet<String>,
+}
+
 /// Lowered IR and the destinations of BX declarations in this package.
 #[derive(Debug)]
 pub(crate) struct LoweredModule {
     pub package: Package,
     pub block_symbols: BlockSymbols,
+    pub assertions: AssertionCatalog,
     /// Root BX function and extern names whose emitted symbols differ.
     function_aliases: BTreeMap<String, usize>,
 }
@@ -150,6 +178,7 @@ impl LoweredModule {
         module: &CheckedModule,
         package: Package,
         block_symbols: BlockSymbols,
+        assertions: AssertionCatalog,
         mut named: BTreeMap<String, usize>,
     ) -> Self {
         named.retain(|name, index| {
@@ -160,6 +189,7 @@ impl LoweredModule {
         Self {
             package,
             block_symbols,
+            assertions,
             function_aliases: named,
         }
     }
@@ -235,7 +265,7 @@ fn lower_checked_module(
         ),
         &module.specialized_functions,
     );
-    let block_symbols = BlockSymbols::new(module, &package, &function_symbols);
+    let mut block_symbols = BlockSymbols::new(module, &package, &function_symbols);
     let reserved_names = block_names
         .map(|name| block_symbols.ir_name(name).to_owned())
         .chain(function_symbols.iter().cloned())
@@ -274,12 +304,14 @@ fn lower_checked_module(
         named,
         imported,
         signatures,
+        asserting: BTreeMap::new(),
     };
     if module.functions.is_empty() && module.blocks.is_empty() {
         return Ok(LoweredModule::new(
             module,
             package,
             block_symbols,
+            AssertionCatalog::default(),
             functions.named,
         ));
     }
@@ -294,6 +326,8 @@ fn lower_checked_module(
         batch: FunctionBatch::new(&mut package).map_err(|error| error.to_string())?,
         occupied,
         next_body: 0,
+        assertions: AssertionCatalog::default(),
+        function_sites: Vec::new(),
         evaluate_test_discards: false,
         sources: catalog,
     };
@@ -311,7 +345,7 @@ fn lower_checked_module(
             function,
             &symbol,
             &mut destination,
-            &functions,
+            &mut functions,
             &mut layouts,
             budget,
         )
@@ -324,6 +358,7 @@ fn lower_checked_module(
     let mut block_specializations =
         EmptyArrayBudget::new("generic block specialization", empty_array_limit);
     destination.evaluate_test_discards = false;
+    let first_block = destination.batch.package().members.len();
     for block in &module.blocks {
         let ir_block = block_symbols.ir_name(&block.name);
         let budget = if module.specialized_blocks.contains(&block.name) {
@@ -351,6 +386,19 @@ fn lower_checked_module(
             return Err(format!("block '{}': {error}", block.name).into());
         }
     }
+    let assertions = destination.assertions;
+    block_assertions::expose(&mut package, first_block, &assertions, &mut block_symbols)?;
+    for harness in module
+        .blocks
+        .iter()
+        .filter(|b| !b.sampled_checks.is_empty())
+    {
+        let name = block_symbols.ir_name(&harness.name);
+        let block = package
+            .get_block_mut(name)
+            .ok_or_else(|| format!("missing test block '{name}'"))?;
+        sampled_checks::connect(block, harness.sampled_checks.values().copied())?;
+    }
     let mut concrete = module.blocks.iter().filter(|block| {
         library_item(&block.name).is_none() && !module.specialized_blocks.contains(&block.name)
     });
@@ -371,6 +419,7 @@ fn lower_checked_module(
         module,
         package,
         block_symbols,
+        assertions,
         functions.named,
     ))
 }
@@ -380,6 +429,9 @@ fn lower_checked_module(
 #[derive(Debug)]
 pub struct BlockSymbols {
     renamed: BTreeMap<String, String>,
+    /// Copied assertion labels by block, retaining the exact source spelling
+    /// even if the inliner had to disambiguate a collision.
+    assertion_labels: HashMap<String, HashMap<String, String>>,
 }
 
 impl BlockSymbols {
@@ -395,7 +447,10 @@ impl BlockSymbols {
                 .iter()
                 .all(|b| library_item(&b.name).is_none())
         {
-            return Self { renamed };
+            return Self {
+                renamed,
+                assertion_labels: HashMap::new(),
+            };
         }
         let linked: BTreeSet<_> = package
             .members
@@ -418,13 +473,24 @@ impl BlockSymbols {
                 renamed.insert(name.clone(), fresh_ir_name(name, &mut occupied));
             }
         }
-        Self { renamed }
+        Self {
+            renamed,
+            assertion_labels: HashMap::new(),
+        }
     }
 
     /// Return the IR symbol for a checked block name, preserving unrenamed
     /// names.
     pub fn ir_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.renamed.get(name).map_or(name, String::as_str)
+    }
+
+    /// Match copies by their helper's source label, not by generated names.
+    pub(crate) fn assertion_label<'a>(&'a self, block: &str, label: &'a str) -> &'a str {
+        self.assertion_labels
+            .get(block)
+            .and_then(|labels| labels.get(label))
+            .map_or(label, String::as_str)
     }
 }
 
@@ -762,7 +828,6 @@ struct BlockResources {
     registers: BTreeMap<String, Register>,
     instances: BTreeMap<String, BInstantiation>,
     cycle_sources: CycleSources,
-    asserted_reset: Option<BValue>,
 }
 
 /// The destination package and symbols reserved for user definitions and
@@ -772,24 +837,50 @@ struct Destination<'p> {
     sources: Option<&'p mut sources::SourceCatalog>,
     occupied: BTreeSet<String>,
     next_body: usize,
+    assertions: AssertionCatalog,
+    /// Distinct source checks in this function, including generated bodies.
+    function_sites: Vec<SourcePosition>,
     evaluate_test_discards: bool,
 }
 
 impl Destination<'_> {
+    /// Structural unrolling can emit the same source check more than once.
+    fn record_site(
+        &mut self,
+        label: String,
+        check: &RuntimeAssertion,
+        source: Option<&SourceFile>,
+    ) {
+        self.assertions.sites.entry(label).or_insert_with(|| {
+            self.function_sites.push(check.position);
+            let path = source
+                .and_then(|s| s.path.as_deref())
+                .unwrap_or(Path::new("<input>"));
+            AssertionSite {
+                path: Arc::from(path),
+                position: check.position,
+                label: check.label.clone(),
+            }
+        });
+    }
+
     /// Assign generated functions collision-free names in source traversal
     /// order.
-    fn body_symbol(&mut self, kind: &str) -> String {
+    fn body_symbol(&mut self, kind: &str, effectful: bool) -> String {
         loop {
             let name = format!("__bx_{kind}_{}", self.next_body);
             self.next_body += 1;
             if self.occupied.insert(name.clone()) {
+                if effectful {
+                    self.assertions.effectful.insert(name.clone());
+                }
                 return name;
             }
         }
     }
 }
 
-/// Builds checked value expressions in a pure function or a block.
+/// Builds checked value expressions and their ordered assertions.
 struct LowerBody<'a, 'defs, 'p, S: BuilderState> {
     builder: Builder<S>,
     source: Option<&'a SourceFile>,
@@ -799,7 +890,10 @@ struct LowerBody<'a, 'defs, 'p, S: BuilderState> {
     values: BTreeMap<String, BValue>,
     tuple_elements: HashMap<BValue, Vec<BValue>>,
     assertion_token: Option<BValue>,
-    test_failed: Option<BValue>,
+    /// Positive DSLX-style implicit activation, independent of the value path.
+    activation: Option<BValue>,
+    /// Reset masks checks and itok calls, not register load enables.
+    asserted_reset: Option<BValue>,
     empty_array_budget: &'a mut EmptyArrayBudget,
 }
 
@@ -954,18 +1048,28 @@ fn encode_register_reset(value: &IrValue) -> Result<IrValue, BuilderError> {
     }
 }
 
-/// Builds a local function in the destination package's callee and node-ID
-/// context.
+/// Lower a named body once. An asserting helper also gets a source-signature
+/// entry point for callers outside BX, which start a fresh assertion chain.
+/// Its internal DSLX-style signature is `(token, activated, args...) ->
+/// (token, value)`. Tests and properties use exactly the same convention.
 fn lower_function(
     function: &CheckedFunction,
     symbol: &str,
     destination: &mut Destination,
-    functions: &LinkedFunctions,
+    functions: &mut LinkedFunctions,
     layouts: &mut Layouts,
     budget: &mut EmptyArrayBudget,
 ) -> Result<usize, BuilderError> {
+    let implementation = function.has_assertions().then(|| {
+        let itok = format!("__itok__{symbol}");
+        if destination.occupied.insert(itok.clone()) {
+            itok
+        } else {
+            fresh_ir_name(&itok, &mut destination.occupied)
+        }
+    });
     let mut body = LowerBody::new(
-        FnBuilder::new(symbol),
+        FnBuilder::new(implementation.as_deref().unwrap_or(symbol)),
         destination,
         functions,
         layouts,
@@ -977,14 +1081,64 @@ fn lower_function(
         std::iter::empty(),
         &BTreeSet::new(),
     );
-    for (param, param_symbol) in function.params.iter().zip(param_symbols) {
+    if implementation.is_some() {
+        let mut occupied = param_symbols.iter().cloned().collect::<BTreeSet<_>>();
+        let mut hidden = |name: &str| {
+            if occupied.insert(name.to_owned()) {
+                name.to_owned()
+            } else {
+                fresh_ir_name(name, &mut occupied)
+            }
+        };
+        body.assertion_token = Some(body.builder.param(&hidden("__token"), ir::Type::Token)?);
+        body.activation = Some(
+            body.builder
+                .param(&hidden("__activated"), ir::Type::Bits(1))?,
+        );
+    }
+    for (param, param_symbol) in function.params.iter().zip(&param_symbols) {
         let value = body
             .builder
-            .param(&param_symbol, body.layouts.lower(&param.ty)?)?;
+            .param(param_symbol, body.layouts.lower(&param.ty)?)?;
         body.values.insert(param.name.clone(), value);
     }
-    let result = body.bound_expr(&function.bindings, &function.output, function.output_origin)?;
-    body.destination.batch.append(body.builder, result)
+    let mut result =
+        body.bound_expr(&function.bindings, &function.output, function.output_origin)?;
+    if let Some(token) = body.assertion_token {
+        result = body.builder.tuple(&[token, result])?;
+    }
+    let index = body.destination.batch.append(body.builder, result)?;
+    let Some(implementation) = implementation else {
+        return Ok(index);
+    };
+    let assertions = &mut destination.assertions;
+    assertions
+        .effectful
+        .extend([implementation, symbol.to_owned()]);
+    if let [position] = destination.function_sites.as_slice() {
+        assertions
+            .single_sites
+            .insert(function.name.clone(), *position);
+    }
+    destination.function_sites.clear();
+
+    let PackageMember::Function(helper) = &destination.batch.package().members[index] else {
+        unreachable!("appended assertion helper is a function")
+    };
+    let signature = InvokeSignature::from_function(helper)?;
+    let mut entry = FnBuilder::new(symbol);
+    // Keep an ordinary callable entry for consumers that have no ambient token.
+    let params = helper
+        .param_nodes()
+        .skip(2)
+        .map(|p| entry.param(p.param_name(), p.ty.clone()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut args = vec![entry.after_all(&[])?, entry.literal(IrValue::bool(true))?];
+    args.extend(params);
+    let result = entry.invoke_with_signature(&signature, &args)?;
+    let value = entry.tuple_index(result, 1)?;
+    functions.asserting.insert(function.name.clone(), signature);
+    destination.batch.append(entry, value)
 }
 
 impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
@@ -1011,7 +1165,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                 physical
             };
             self.values.insert(name.clone(), asserted);
-            resources.asserted_reset = Some(asserted);
+            self.asserted_reset = Some(asserted);
             Some(physical)
         } else {
             None
@@ -1042,7 +1196,12 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                 resources.instances.insert(name.clone(), instance);
             }
         }
-        self.wire_statements(&block.statements, &mut resources, reset, None)?;
+        self.wire_statements(
+            &block.statements,
+            &mut resources,
+            reset,
+            &block.sampled_checks,
+        )?;
         self.set_source(block.output_origin)?;
         let ports = &block.output_ports;
         if let TypedExprKind::Tuple(fields) = &block.output.kind {
@@ -1081,7 +1240,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         statements: &[CheckedStmt],
         resources: &mut BlockResources,
         reset: Option<BValue>,
-        guard: Option<BValue>,
+        sampled_checks: &BTreeMap<String, usize>,
     ) -> Result<(), BuilderError> {
         for statement in statements {
             let pos = self.set_source(statement.origin)?;
@@ -1091,15 +1250,8 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                     position,
                     label,
                 } => {
-                    let mut condition = self.expr(predicate)?;
-                    if let Some(active) = guard {
-                        let inactive = self.builder.not(active)?;
-                        condition = self.builder.or(inactive, condition)?;
-                    }
-                    if let Some(asserted) = resources.asserted_reset {
-                        condition = self.builder.or(asserted, condition)?;
-                    }
-                    self.emit_assert(condition, *position, label.as_deref())?;
+                    let condition = self.expr(predicate)?;
+                    self.emit_assert(condition, None, *position, label)?;
                 }
                 CheckedStmtKind::Reg {
                     name,
@@ -1155,7 +1307,24 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                     if is_constexpr_only_name(name) {
                         continue;
                     }
+                    // Block lets describe parallel hardware. An artificial
+                    // token dependency between them can cycle through a
+                    // forward-declared wire before calls have been inlined.
+                    let previous = self.assertion_token.take();
+                    let reset = self.asserted_reset;
+                    let sample = sampled_checks.get(name);
+                    if sample.is_some() {
+                        // Test actions can be sampled without ticking the DUT.
+                        self.asserted_reset = None;
+                    }
                     let value = self.expr(value)?;
+                    if let Some(&port) = sample {
+                        let token = self.effect_token()?;
+                        self.builder
+                            .set_name(token, &sampled_checks::token_name(port))?;
+                    }
+                    self.assertion_token = previous;
+                    self.asserted_reset = reset;
                     self.values.insert(name.clone(), value);
                 }
                 CheckedStmtKind::Wire { name, ty, .. } => {
@@ -1197,7 +1366,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                         reg.handle,
                         data,
                         RegisterWriteOptions {
-                            load_enable: guard,
+                            load_enable: self.activation,
                             reset: reg.reset,
                         },
                     )?;
@@ -1205,19 +1374,14 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                         .add_source_positions(write, &resources.guards)?;
                 }
                 CheckedStmtKind::If { condition, body } => {
-                    let condition = self.expr(condition)?;
-                    let active = match guard {
-                        Some(parent) => {
-                            let active = self.builder.and(parent, condition)?;
-                            self.builder
-                                .add_source_positions(active, &resources.guards)?;
-                            active
-                        }
-                        None => condition,
-                    };
+                    let active = self.branch_activation(condition)?;
+                    self.builder
+                        .add_source_positions(active, &resources.guards)?;
                     let count = resources.guards.len();
                     resources.guards.extend(pos);
-                    self.wire_statements(body, resources, reset, Some(active))?;
+                    let parent = self.activation.replace(active);
+                    self.wire_statements(body, resources, reset, sampled_checks)?;
+                    self.activation = parent;
                     resources.guards.truncate(count);
                 }
                 CheckedStmtKind::Inst { .. } => {
@@ -1317,7 +1481,8 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             values: BTreeMap::new(),
             tuple_elements: HashMap::new(),
             assertion_token: None,
-            test_failed: None,
+            activation: None,
+            asserted_reset: None,
             empty_array_budget,
         }
     }
@@ -1330,22 +1495,68 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         }
     }
 
-    /// Pass only an ordering token and one sticky failure bit across an
-    /// effectful call. Neither backend needs to retain later diagnostics.
-    fn pack_test_state(&mut self, value: BValue, effectful: bool) -> Result<BValue, BuilderError> {
+    /// A branch inherits the enclosing block guard or itok activation.
+    fn branch_activation(&mut self, condition: &TypedExpr) -> Result<BValue, BuilderError> {
+        let condition = self.expr(condition)?;
+        match self.activation {
+            Some(parent) => self.builder.and(parent, condition),
+            None => Ok(condition),
+        }
+    }
+
+    fn effect_activation(
+        &mut self,
+        local: Option<&TypedExpr>,
+    ) -> Result<Option<BValue>, BuilderError> {
+        match local {
+            Some(condition) => self.branch_activation(condition).map(Some),
+            None => Ok(self.activation),
+        }
+    }
+
+    /// An itok call needs a positive enable, even on an unconditional path.
+    fn active_argument(&mut self, local: Option<&TypedExpr>) -> Result<BValue, BuilderError> {
+        let active = self.effect_activation(local)?;
+        match (active, self.asserted_reset) {
+            (Some(active), Some(reset)) => {
+                let enabled = self.builder.not(reset)?;
+                self.builder.and(enabled, active)
+            }
+            (None, Some(reset)) => self.builder.not(reset),
+            (Some(active), None) => Ok(active),
+            (None, None) => self.builder.literal(IrValue::bool(true)),
+        }
+    }
+
+    /// A counted_for has only one carry. Thread the implicit arguments
+    /// alongside its payload, leaving the source accumulator type unchanged.
+    fn pack_assertion_state(
+        &mut self,
+        value: BValue,
+        effectful: bool,
+    ) -> Result<BValue, BuilderError> {
         if !effectful {
             return Ok(value);
         }
         let token = self.effect_token()?;
-        let failed = match self.test_failed {
-            Some(failed) => failed,
-            None => self.builder.literal(IrValue::bool(false))?,
-        };
-        self.builder.tuple(&[token, failed, value])
+        let active = self.active_argument(None)?;
+        self.builder.tuple(&[token, active, value])
     }
 
-    /// Continue the caller's assertion chain in a loop body, or vice versa.
-    fn unpack_test_state(
+    /// A generated loop body gets its activation from the incoming carry.
+    fn unpack_body_input(
+        &mut self,
+        value: BValue,
+        effectful: bool,
+    ) -> Result<BValue, BuilderError> {
+        if effectful {
+            self.activation = Some(self.builder.tuple_index(value, 1)?);
+        }
+        self.unpack_assertion_state(value, effectful)
+    }
+
+    /// Resume the caller's own activation when a loop or callback returns.
+    fn unpack_assertion_state(
         &mut self,
         value: BValue,
         effectful: bool,
@@ -1354,25 +1565,32 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             return Ok(value);
         }
         self.assertion_token = Some(self.builder.tuple_index(value, 0)?);
-        self.test_failed = Some(self.builder.tuple_index(value, 1)?);
         self.builder.tuple_index(value, 2)
     }
 
-    /// Chain assertions in source order in either a block or a test function.
+    /// Chain the check and return the masked predicate for failure-only traces.
     fn emit_assert(
         &mut self,
-        condition: BValue,
+        mut condition: BValue,
+        local: Option<&TypedExpr>,
         position: SourcePosition,
-        label: Option<&str>,
-    ) -> Result<(), BuilderError> {
+        label: &str,
+    ) -> Result<BValue, BuilderError> {
+        if let Some(active) = self.effect_activation(local)? {
+            let inactive = self.builder.not(active)?;
+            condition = self.builder.or(inactive, condition)?;
+        }
+        if let Some(reset) = self.asserted_reset {
+            condition = self.builder.or(reset, condition)?;
+        }
         let token = self.effect_token()?;
         self.assertion_token = Some(self.builder.assert(
             token,
             condition,
             &format!("assertion failed at {}", position.location(self.source)),
-            label.unwrap_or_default(),
+            label,
         )?);
-        Ok(())
+        Ok(condition)
     }
 
     /// Selects the actual field wire for a locally constructed tuple, even
@@ -1565,6 +1783,28 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             .invoke_with_signature(&self.functions.signatures[&index], &args)
     }
 
+    /// Only the token result orders effects. Activation is an input, not a
+    /// sticky failure bit; an inactive call still computes its data result.
+    fn invoke_asserting(
+        &mut self,
+        name: &str,
+        args: &[TypedExpr],
+        active: Option<&TypedExpr>,
+    ) -> Result<BValue, BuilderError> {
+        let mut arguments = Vec::with_capacity(args.len() + 2);
+        let activation = self.active_argument(active)?;
+        arguments.push(self.effect_token()?);
+        arguments.push(activation);
+        for arg in args {
+            arguments.push(self.expr(arg)?);
+        }
+        let result = self
+            .builder
+            .invoke_with_signature(&self.functions.asserting[name], &arguments)?;
+        self.assertion_token = Some(self.builder.tuple_index(result, 0)?);
+        self.builder.tuple_index(result, 1)
+    }
+
     /// Lower a result after evaluating its checked lexical bindings in order.
     fn bound_expr(
         &mut self,
@@ -1601,7 +1841,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         {
             return self.builder.map_with_signature(array, target);
         }
-        let symbol = self.destination.body_symbol("map");
+        let symbol = self.destination.body_symbol("map", map.has_assertions);
         let mut builder = FnBuilder::new(&symbol);
         let element_ty = self.layouts.lower(&map.element.ty)?;
         let element_ty = if map.has_assertions {
@@ -1623,11 +1863,12 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             self.layouts,
             self.empty_array_budget,
         );
+        body.source = self.source;
         body.values = captures;
-        let element = body.unpack_test_state(element, map.has_assertions)?;
+        let element = body.unpack_body_input(element, map.has_assertions)?;
         body.values.insert(map.element.name.clone(), element);
         let result = body.bound_expr(&map.bindings, &map.output, None)?;
-        let result = body.pack_test_state(result, map.has_assertions)?;
+        let result = body.pack_assertion_state(result, map.has_assertions)?;
         let member = body.destination.batch.append(body.builder, result)?;
         let PackageMember::Function(function) = &self.destination.batch.package().members[member]
         else {
@@ -1655,10 +1896,10 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         let count = input.element_count;
         let zero = self.builder.literal(IrValue::bool(false))?;
         let first = self.builder.array_index(array, zero)?;
-        let mut args = vec![self.pack_test_state(first, effectful)?];
+        let mut args = vec![self.pack_assertion_state(first, effectful)?];
         args.extend_from_slice(captures);
         let result = self.builder.invoke_with_signature(callback, &args)?;
-        let result = self.unpack_test_state(result, effectful)?;
+        let result = self.unpack_assertion_state(result, effectful)?;
         let singleton = self
             .builder
             .array(self.builder.get_type(result)?.clone(), &[result])?;
@@ -1668,8 +1909,8 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         // Saturating array_slice repeats the singleton. This seed also works
         // for runtime aggregate values that XLS cannot represent as literals.
         let init = self.builder.array_slice(singleton, zero, count)?;
-        let init = self.pack_test_state(init, effectful)?;
-        let symbol = self.destination.body_symbol("map_loop");
+        let init = self.pack_assertion_state(init, effectful)?;
+        let symbol = self.destination.body_symbol("map_loop", effectful);
         let mut builder = FnBuilder::new(&symbol);
         let width = ceil_log2(count);
         let ordinal = builder.param("index", ir::Type::Bits(width))?;
@@ -1686,15 +1927,15 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             self.layouts,
             self.empty_array_budget,
         );
-        let carry = body.unpack_test_state(carry, effectful)?;
-        let mut callback_args = vec![body.pack_test_state(element, effectful)?];
+        let carry = body.unpack_body_input(carry, effectful)?;
+        let mut callback_args = vec![body.pack_assertion_state(element, effectful)?];
         callback_args.extend(params);
         let replacement = body
             .builder
             .invoke_with_signature(callback, &callback_args)?;
-        let replacement = body.unpack_test_state(replacement, effectful)?;
+        let replacement = body.unpack_assertion_state(replacement, effectful)?;
         let result = body.builder.array_update(carry, replacement, &[index])?;
-        let result = body.pack_test_state(result, effectful)?;
+        let result = body.pack_assertion_state(result, effectful)?;
         let member = body.destination.batch.append(body.builder, result)?;
         let PackageMember::Function(function) = &self.destination.batch.package().members[member]
         else {
@@ -1705,7 +1946,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         let result = self
             .builder
             .counted_for(init, count - 1, 1, function, &invariants)?;
-        self.unpack_test_state(result, effectful)
+        self.unpack_assertion_state(result, effectful)
     }
 
     /// Create one capture parameter per enclosing wire, in invariant order.
@@ -1743,16 +1984,16 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         Ok(names.cloned().zip(params).collect())
     }
 
-    /// Captures are invariant arguments. Only effectful test loops also
+    /// Captures are invariant arguments. Only loops with assertions also
     /// thread the assertion token, ordering them with surrounding checks.
     fn counted_for(&mut self, fold: &TypedFor) -> Result<BValue, BuilderError> {
         let carry = self.expr(&fold.seed)?;
         if fold.trip_count == 0 {
             return Ok(carry);
         }
-        let carry = self.pack_test_state(carry, fold.has_assertions)?;
+        let carry = self.pack_assertion_state(carry, fold.has_assertions)?;
         let mut invariants = Vec::new();
-        let symbol = self.destination.body_symbol("for");
+        let symbol = self.destination.body_symbol("for", fold.has_assertions);
         let mut builder = FnBuilder::new(&symbol);
         let index_width = match &fold.iterable {
             TypedIterable::Range { start } => start.get_bit_count().max(1),
@@ -1776,8 +2017,9 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             self.layouts,
             self.empty_array_budget,
         );
+        body.source = self.source;
         body.values = captures;
-        let accumulator = body.unpack_test_state(accumulator, fold.has_assertions)?;
+        let accumulator = body.unpack_body_input(accumulator, fold.has_assertions)?;
         body.values
             .insert(fold.accumulator.name.clone(), accumulator);
         let index = if fold.reverse && fold.trip_count > 1 {
@@ -1806,7 +2048,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         };
         body.values.insert(fold.element.name.clone(), element);
         let result = body.bound_expr(&fold.bindings, &fold.output, None)?;
-        let result = body.pack_test_state(result, fold.has_assertions)?;
+        let result = body.pack_assertion_state(result, fold.has_assertions)?;
         let index = body.destination.batch.append(body.builder, result)?;
         let PackageMember::Function(function) = &self.destination.batch.package().members[index]
         else {
@@ -1815,7 +2057,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         let result = self
             .builder
             .counted_for(carry, fold.trip_count, 1, function, &invariants)?;
-        self.unpack_test_state(result, fold.has_assertions)
+        self.unpack_assertion_state(result, fold.has_assertions)
     }
 
     /// Lowers a checked expression at the current instant, without inserting
@@ -1893,6 +2135,9 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
                 Ok(self.values[&format!("{instance}.{port}")])
             }
             TypedExprKind::Call { name, args } => self.invoke(self.functions.named[name], args),
+            TypedExprKind::AssertCall(call) => {
+                self.invoke_asserting(&call.name, &call.args, call.active.as_ref())
+            }
             TypedExprKind::ImportedCall { id, args } => {
                 self.invoke(self.functions.imported[id], args)
             }
@@ -1914,27 +2159,18 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
                 }
             }
             TypedExprKind::Cast { value } => self.cast(value, &expr.ty),
-            TypedExprKind::TestAssert(check) => {
+            TypedExprKind::Assert(check) => {
                 let actual = self.expr(&check.actual)?;
                 let expected = check.expected.as_ref().map(|e| self.expr(e)).transpose()?;
-                let mut pass = if let Some(expected) = expected {
+                let condition = if let Some(expected) = expected {
                     self.builder.eq(actual, expected)?
                 } else {
                     actual
                 };
-                if let Some(active) = &check.active {
-                    let active = self.expr(active)?;
-                    let inactive = self.builder.not(active)?;
-                    pass = self.builder.or(inactive, pass)?;
-                }
-                let failure = self.builder.not(pass)?;
-                if let Some(previous) = self.test_failed {
-                    self.test_failed = Some(self.builder.or(previous, failure)?);
-                    pass = self.builder.or(previous, pass)?;
-                } else {
-                    self.test_failed = Some(failure);
-                }
-                self.emit_assert(pass, check.position, Some(&check.ir_label()))?;
+                let ir_label = check.ir_label();
+                let pass =
+                    self.emit_assert(condition, check.active.as_ref(), check.position, &ir_label)?;
+                self.destination.record_site(ir_label, check, self.source);
                 if let Some(expected) = expected {
                     // Assert messages are static. Trace the operands at the
                     // failure site rather than threading them out of a loop.
@@ -2089,6 +2325,93 @@ mod tests {
 
     use super::{EmptyArrayExpansion, lower_checked_module};
     use crate::{ResetBehavior, check_module, empty_package, lower_module, parse_module};
+    use xlsynth_pir::IrValue;
+    use xlsynth_pir::ir::{NodePayload, Type};
+    use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
+    use xlsynth_pir_compiler::{ExecutionOptions, PirFunctionCompiler};
+
+    #[test]
+    fn helper_calls_share_one_guarded_assertion_chain() -> Result<(), String> {
+        let source = r#"fn checked(__token: u32) -> u32 {
+    assert_eq(__token, 0);
+    __token + 1
+}
+fn nested(__activated: u32) -> u32 {
+    let value = checked(__activated);
+    assert!(value == 1, "returned_one");
+    value
+}
+pub fn run(enable: bool, x: u32, y: u32) -> u32 {
+    let result = if enable { nested(x) } else { u32:7 };
+    let _ = nested(y);
+    assert_eq(x + 1, 1);
+    result
+}"#;
+        let checked = check_module(&parse_module(source)?)?;
+        let package = lower_module(&checked, empty_package("helpers"), ResetBehavior::default())?;
+        xlsynth::IrPackage::parse_ir(&package.to_string(), None).map_err(|e| e.to_string())?;
+        let entry = package.get_fn("run").expect("source entry");
+        assert_eq!(entry.params.len(), 3);
+        assert_eq!(entry.ret_ty, Type::Bits(32));
+        let helper = entry
+            .nodes
+            .iter()
+            .find_map(|node| node.payload.callee_name())
+            .and_then(|name| package.get_fn(name))
+            .expect("private implementation");
+        assert_eq!(helper.get_param(0).ty, Type::Token);
+        assert_eq!(helper.get_param(1).ty, Type::Bits(1));
+        assert_eq!(
+            helper.ret_ty,
+            Type::Tuple(vec![Box::new(Type::Token), Box::new(Type::Bits(32)),])
+        );
+        let calls: Vec<_> = helper
+            .nodes
+            .iter()
+            .filter_map(|node| node.payload.callee_name())
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], calls[1]);
+        let nested = package.get_fn(calls[0]).expect("nested implementation");
+        let label = nested.nodes.iter().find_map(|node| match &node.payload {
+            NodePayload::Assert { label, .. } => Some(label.as_str()),
+            _ => None,
+        });
+        assert_eq!(label, Some("bx_check_2_returned_one"));
+
+        let jit = PirFunctionCompiler::compile_package_function(&package, &entry.name)
+            .map_err(|e| e.to_string())?;
+        // A failure in the active arm precedes the discarded call. With the
+        // arm inactive, the discarded call or the caller itself fails first.
+        for (enable, y, result, actual, expected) in
+            [(true, 9, 3, 2, 0), (false, 9, 7, 9, 0), (false, 0, 7, 3, 1)]
+        {
+            let args = [IrValue::bool(enable), IrValue::u32(2), IrValue::u32(y)];
+            let FnEvalResult::Failure(interpreted) = eval_fn_in_package(&package, entry, &args)
+            else {
+                panic!("expected the first active assertion to fail")
+            };
+            let native = jit
+                .run_ir_values_with_events(&args, ExecutionOptions::collect_all())
+                .map_err(|e| e.to_string())?;
+            assert_eq!(interpreted.value, IrValue::u32(result));
+            assert_eq!(native.value, interpreted.value);
+            let failed_calls = usize::from(enable) + usize::from(y != 0);
+            assert_eq!(interpreted.assertion_failures.len(), 2 * failed_calls + 1);
+            assert_eq!(native.events.assertion_failures.len(), 2 * failed_calls + 1);
+            assert_eq!(
+                native.events.assertion_failures[0].label,
+                interpreted.assertion_failures[0].label
+            );
+            let message =
+                format!("assert_eq failed: actual bits[32]:{actual}, expected bits[32]:{expected}");
+            assert_eq!(interpreted.trace_messages.len(), failed_calls + 1);
+            assert_eq!(native.events.trace_messages.len(), failed_calls + 1);
+            assert_eq!(interpreted.trace_messages[0].message, message);
+            assert_eq!(native.events.trace_messages[0].message, message);
+        }
+        Ok(())
+    }
 
     #[test]
     fn extern_interface_rejects_an_unused_bidirectional_pin() {

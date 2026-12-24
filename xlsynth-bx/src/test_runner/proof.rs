@@ -15,7 +15,7 @@ use xlsynth_pir::{IrBits, IrValue};
 
 use super::proof_bounds::{Choice, TransitionChecks};
 use super::quickcheck::Stimulus;
-use super::{TestAction, TestIterable, TestProgram, TestStep, input_name};
+use super::{TestAction, TestBody, TestIterable, TestProgram, TestStep, input_name};
 use crate::ast::SourcePosition;
 
 // Bound hierarchy flattening, then charge every unrolled step and iteration
@@ -121,7 +121,9 @@ pub(super) fn lower_property(
     checks: &TransitionChecks,
 ) -> Result<Fn, String> {
     let mut work_left = MAX_PROOF_WORK;
-    check_schedule(program.steps(), 1, false, &mut work_left).map_err(|e| e.to_string())?;
+    if let TestBody::Procedure(steps) = &program.body {
+        check_schedule(steps, 1, false, &mut work_left).map_err(|e| e.to_string())?;
+    }
     let name = proof_function_name(harness_package, format!("bx_prove_{}", program.harness));
     let mut builder = FnBuilder::new(&name);
     let params = &program
@@ -144,6 +146,10 @@ pub(super) fn lower_property(
         .ok_or("missing reset input")?;
     let port_indices = (0..port_count)
         .map(|i| {
+            if layout.clocked.is_none() {
+                // Function parameters are already in source signature order.
+                return Ok(i);
+            }
             let name = input_name(i);
             input_indices
                 .get(name.as_str())
@@ -245,9 +251,18 @@ pub(super) fn lower_property(
         transition_work,
         work_left,
     };
-    execution
-        .execute(program.steps(), None)
-        .map_err(|e| e.to_string())?;
+    if let TestBody::Procedure(steps) = &program.body {
+        execution.execute(steps, None).map_err(|e| e.to_string())?;
+    } else {
+        // A function has one observation, not a testbench schedule. Check
+        // both its return bit and all active assertions from the same call.
+        for index in std::iter::once(0).chain(checks.assertion_index) {
+            let holds = execution
+                .operand(index, None, program.position)
+                .map_err(|e| e.to_string())?;
+            execution.predicates.push(holds);
+        }
+    }
     execution
         .finish(legal, harness_package)
         .map_err(|e| e.to_string())
@@ -483,28 +498,20 @@ impl SymbolicExecution<'_> {
         Ok(())
     }
 
-    /// An action can sample individual outputs or one tuple captured on entry.
+    /// Sample an output and check that arbitrary choices cannot change it.
     fn operand(
         &mut self,
         index: usize,
-        group: Option<(usize, BValue)>,
         guard: Option<BValue>,
         position: SourcePosition,
     ) -> Result<BValue, BuilderError> {
-        if let Some((start, tuple)) = group {
-            let field = index.checked_sub(start).ok_or_else(|| {
-                BuilderError::InvalidOperation("invalid test operand group".into())
-            })?;
-            self.builder.tuple_index(tuple, field)
-        } else {
-            let settled = self.settle(position)?;
-            let normal = self.builder.tuple_index(settled.normal, index)?;
-            if let Some(tuple) = settled.arbitrary {
-                let arbitrary = self.builder.tuple_index(tuple, index)?;
-                self.compare(normal, arbitrary, guard, position)?;
-            }
-            Ok(normal)
+        let settled = self.settle(position)?;
+        let normal = self.builder.tuple_index(settled.normal, index)?;
+        if let Some(tuple) = settled.arbitrary {
+            let arbitrary = self.builder.tuple_index(tuple, index)?;
+            self.compare(normal, arbitrary, guard, position)?;
         }
+        Ok(normal)
     }
 
     fn set(&mut self, index: usize, value: BValue) {
@@ -600,14 +607,7 @@ impl SymbolicExecution<'_> {
     fn execute(&mut self, steps: &[TestStep], guard: Option<BValue>) -> Result<(), BuilderError> {
         for step in steps {
             let pos = step.position;
-            let group = step
-                .group
-                .map(|index| {
-                    self.operand(index, None, guard, pos)
-                        .map(|tuple| (index, tuple))
-                })
-                .transpose()?;
-            let mut operand = |index| self.operand(index, group, guard, pos);
+            let mut operand = |index| self.operand(index, guard, pos);
             match &step.action {
                 TestAction::Evaluate(index) => {
                     operand(*index)?;

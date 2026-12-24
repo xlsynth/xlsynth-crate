@@ -15,14 +15,14 @@ block reset_flushes_valid_while_the_pending_word_advances() {
     tick!();
     word := 0b1000;
     tick!();
-    assert!(out.dec_valid);
+    assert!(out.dec_valid, "first_word_valid");
     assert_eq(out.dec_codeword, 0b0011);
-    assert!(!out.dec_error_due && !out.dec_error_syndrome);
+    assert!(!out.dec_error_due && !out.dec_error_syndrome, "even_parity_clean");
 
     valid := false;
     tick!(rst: true);
-    assert!(!out.dec_valid);
+    assert!(!out.dec_valid, "reset_clears_valid");
     assert_eq(out.dec_codeword, 0b1000);
     assert_eq(out.dec_data, 0);
-    assert!(out.dec_error_due && out.dec_error_syndrome);
+    assert!(out.dec_error_due && out.dec_error_syndrome, "odd_parity_detected");
 }

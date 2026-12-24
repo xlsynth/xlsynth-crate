@@ -269,9 +269,11 @@ pub struct CheckedConstant {
     pub value: IrValue,
 }
 
-/// A pure function whose bindings and return value have concrete BX types.
+/// A function whose bindings and return value have concrete BX types.
 #[derive(Clone, Debug)]
 pub struct CheckedFunction {
+    /// Direct checks or calls to asserting helpers, including loop bodies.
+    pub(crate) has_assertions: bool,
     pub source: Option<SourceFile>,
     pub output_origin: Option<SourceSpan>,
     pub name: String,
@@ -280,6 +282,13 @@ pub struct CheckedFunction {
     pub result: Type,
     pub bindings: Vec<CheckedBinding>,
     pub output: TypedExpr,
+}
+
+impl CheckedFunction {
+    /// Whether invoking this concrete function can report a runtime assertion.
+    pub fn has_assertions(&self) -> bool {
+        self.has_assertions
+    }
 }
 
 /// A checked function binding in evaluation order, including unrolled lets.
@@ -349,6 +358,9 @@ pub struct CheckedBlock {
     pub validity: Vec<ValidityRule<CheckedValidityPath>>,
     /// Timing error to report after verifying a block with deferred wires.
     pub timing_error: Option<String>,
+    /// Clocked testbench bindings whose assertions are observed at a
+    /// procedural step, indexed by binding name to Boolean output ordinal.
+    pub(crate) sampled_checks: BTreeMap<String, usize>,
     pub statements: Vec<CheckedStmt>,
     pub output: TypedExpr,
 }
@@ -367,7 +379,7 @@ pub enum CheckedStmtKind {
     Assert {
         predicate: TypedExpr,
         position: SourcePosition,
-        label: Option<String>,
+        label: String,
     },
     Reg {
         name: String,
@@ -582,22 +594,45 @@ impl CaptureUse {
     }
 }
 
-/// A check in a lexical test body. Its branch predicate is an ordinary
+/// A helper invocation that must execute in source order even when its value
+/// is unused. The guard is captured just like any other argument.
+#[derive(Clone, Debug)]
+pub struct AssertCall {
+    pub name: String,
+    pub args: Vec<TypedExpr>,
+    pub active: Option<TypedExpr>,
+    pub(super) position: SourcePosition,
+    pub(super) iterations: Vec<usize>,
+}
+
+/// A check in a lexical function body. Its branch predicate is an ordinary
 /// operand so nested loops capture it alongside the compared values.
 #[derive(Clone, Debug)]
-pub struct TestAssertion {
+pub struct RuntimeAssertion {
+    /// Distinguish identical line/column pairs from different source modules.
+    pub(super) owner: usize,
     /// Ordinals of enclosing structural unrolls, outermost first.
     pub(super) iterations: Vec<usize>,
     pub position: SourcePosition,
+    /// The source label for `assert!`; `assert_eq` reports its operands
+    /// instead.
     pub label: Option<String>,
     pub active: Option<TypedExpr>,
     pub actual: TypedExpr,
     pub expected: Option<TypedExpr>,
 }
 
-impl TestAssertion {
+impl RuntimeAssertion {
+    /// Qualify the source label by declaration so two helpers can reuse it.
+    /// Equality sites start with a line number, which cannot start a label.
     pub(super) fn ir_label(&self) -> String {
-        format!("bx_check_{}_{}", self.position.line, self.position.column)
+        match &self.label {
+            Some(label) => format!("bx_check_{}_{label}", self.owner),
+            None => format!(
+                "bx_check_{}_{}_{}",
+                self.owner, self.position.line, self.position.column
+            ),
+        }
     }
 
     pub(super) fn inputs(&self) -> impl Iterator<Item = &TypedExpr> {
@@ -680,7 +715,8 @@ pub enum TypedExprKind {
     Cast {
         value: Box<TypedExpr>,
     },
-    TestAssert(Box<TestAssertion>),
+    Assert(Box<RuntimeAssertion>),
+    AssertCall(Box<AssertCall>),
     If {
         condition: Box<TypedExpr>,
         then_value: Box<TypedExpr>,
@@ -1198,6 +1234,10 @@ impl CountedWork<'_> {
             name
         };
         let function = functions.available.borrow().get(symbol)?.clone();
+        // Never evaluate just the value of an asserting function as a constant.
+        if function.has_assertions() {
+            return None;
+        }
         let args = self.eager_values(args, names)?;
         self.charge(
             args.iter()
@@ -1299,7 +1339,7 @@ impl TypedExprKind {
     /// A nested body has already summarized its own effects.
     pub(super) fn has_assertions(&self) -> bool {
         match self {
-            K::TestAssert(_) => true,
+            K::Assert(_) | K::AssertCall(_) => true,
             K::For(fold) => fold.has_assertions,
             K::Map(map) => map.has_assertions,
             _ => false,
@@ -1772,7 +1812,12 @@ impl TypedExpr {
             | K::ImportedCall { args: items, .. } => {
                 items.iter().all(|item| item.all_inputs(branches, accept))
             }
-            K::TestAssert(check) => check.inputs().all(|e| e.all_inputs(branches, accept)),
+            K::AssertCall(call) => call
+                .args
+                .iter()
+                .chain(&call.active)
+                .all(|e| e.all_inputs(branches, accept)),
+            K::Assert(check) => check.inputs().all(|e| e.all_inputs(branches, accept)),
             K::TupleIndex { value, .. } | K::Cast { value } | K::Unary { value, .. } => {
                 value.all_inputs(branches, accept)
             }
@@ -2143,7 +2188,7 @@ impl TypedExpr {
             }
             K::Call { name, args } => remaining.call(name, args, names),
             K::ImportedCall { id, args } => remaining.imported_call(*id, args, names),
-            K::InstanceOutput { .. } | K::TestAssert(_) => None,
+            K::InstanceOutput { .. } | K::Assert(_) | K::AssertCall(_) => None,
             K::Match { subject, arms } => {
                 let outer = std::mem::replace(&mut remaining.inside_match, true);
                 let result = (|| {

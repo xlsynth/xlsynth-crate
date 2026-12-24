@@ -4,19 +4,25 @@
 
 use super::callables::MapCallee;
 use super::{
-    BodyChecker, BodyKind, CheckedBinding, K, MAX_ELABORATION_DEPTH, MapScope, Param, Type,
-    TypedExpr, TypedMap, compatible,
+    BodyChecker, BodyKind, K, MAX_ELABORATION_DEPTH, MapScope, Param, Type, TypedExpr, TypedMap,
+    compatible,
 };
 use crate::ast::{Expr, ForIterable, MapExpr};
 
-/// The callback spelling determines how to construct the map's pure body.
-enum MapCallback<'e> {
+/// The callback spelling determines how to construct the map's loop body.
+enum MapCallback<'e, 'm> {
     Lambda(&'e MapExpr),
-    Named(&'e str, &'e [Expr]),
+    CeilLog2,
+    Named {
+        expr: &'e Expr,
+        name: &'e str,
+        parametrics: &'e [Expr],
+        callee: MapCallee<'m>,
+    },
 }
 
-impl BodyChecker<'_, '_> {
-    /// Check the array in its caller's scope and the body as a pure function
+impl<'m> BodyChecker<'_, 'm> {
+    /// Check the array in its caller's scope and the body as a function
     /// of one element. The result array keeps the input length.
     pub(super) fn map_lambda(&mut self, map: &MapExpr) -> Result<(Type, K), String> {
         self.check_map_names(map)?;
@@ -24,7 +30,11 @@ impl BodyChecker<'_, '_> {
         self.map(array, MapCallback::Lambda(map))
     }
 
-    pub(super) fn named_array_map(&mut self, args: &[Expr]) -> Result<(Type, K), String> {
+    pub(super) fn named_array_map(
+        &mut self,
+        expr: &Expr,
+        args: &[Expr],
+    ) -> Result<(Type, K), String> {
         let [array, callback] = args else {
             return Err(format!(
                 "map expects an array and a callback, got {} arguments",
@@ -34,12 +44,12 @@ impl BodyChecker<'_, '_> {
         let Expr::Name(name) = callback else {
             return Err("map callback must be a named function or an inline lambda".into());
         };
-        let array = self.map_array_operand(array)?;
-        self.map(array, MapCallback::Named(name, &[]))
+        self.named_map(expr, name, &[], |checker| checker.map_array_operand(array))
     }
 
     pub(super) fn named_range_map(
         &mut self,
+        expr: &Expr,
         target: &str,
         iterable: &ForIterable,
         callback: &str,
@@ -48,8 +58,35 @@ impl BodyChecker<'_, '_> {
         if !self.is_builtin_map(target, |target| self.has_local_name(target))? {
             return Err("this named map requires the built-in map".into());
         }
-        let array = self.map_iterable(iterable)?;
-        self.map(array, MapCallback::Named(callback, parametrics))
+        self.named_map(expr, callback, parametrics, |checker| {
+            checker.map_iterable(iterable)
+        })
+    }
+
+    /// Resolve the callback before checking its operand. Only the builtin
+    /// ceillog2, not a same-named helper, consumes its array at compile time.
+    fn named_map(
+        &mut self,
+        expr: &Expr,
+        name: &str,
+        parametrics: &[Expr],
+        operand: impl FnOnce(&mut Self) -> Result<TypedExpr, String>,
+    ) -> Result<(Type, K), String> {
+        let callee = self.map_callee(name, |head| self.has_local_name(head))?;
+        if matches!(callee, MapCallee::Builtin("ceillog2")) && parametrics.is_empty() {
+            let array = self.without_runtime_assertions(operand)?;
+            return self.map(array, MapCallback::CeilLog2);
+        }
+        let array = operand(self)?;
+        self.map(
+            array,
+            MapCallback::Named {
+                expr,
+                name,
+                parametrics,
+                callee,
+            },
+        )
     }
 
     fn map_array_operand(&mut self, expr: &Expr) -> Result<TypedExpr, String> {
@@ -67,21 +104,18 @@ impl BodyChecker<'_, '_> {
                 start,
                 limit,
                 inclusive,
-            } => self.with_scoped_results(&[start, limit], |checker, bounds| {
-                let range = checker.static_range(
-                    bounds[0],
-                    bounds[1],
-                    None,
-                    *inclusive,
-                    "map",
-                    super::ConstantUse::Bx,
-                )?;
-                checker.materialize_range(range, "map range")
-            }),
+            } => {
+                let range = self.scoped_range(start, limit, None, *inclusive, "map")?;
+                self.materialize_range(range, "map range")
+            }
         }
     }
 
-    fn map(&mut self, array: TypedExpr, callback: MapCallback<'_>) -> Result<(Type, K), String> {
+    fn map(
+        &mut self,
+        array: TypedExpr,
+        callback: MapCallback<'_, 'm>,
+    ) -> Result<(Type, K), String> {
         let Type::Array { element, size } = &array.ty else {
             return Err(format!("map requires an array input, got {}", array.ty));
         };
@@ -90,7 +124,7 @@ impl BodyChecker<'_, '_> {
         }
         let budget = match callback {
             MapCallback::Lambda(_) => "map lambda",
-            MapCallback::Named(..) => "map",
+            MapCallback::Named { .. } | MapCallback::CeilLog2 => "map",
         };
         if self.replaying_body() {
             // Account for the callback parameter even if the body ignores it.
@@ -107,20 +141,28 @@ impl BodyChecker<'_, '_> {
             name: format!("$map_element_{id}"),
             ty: element.as_ref().clone(),
         };
-        let (bindings, output) = match callback {
-            MapCallback::Lambda(map) => self.map_lambda_body(map, &parameter, id)?,
-            MapCallback::Named(name, parametrics) => {
-                let callee = self.map_callee(name, |head| self.has_local_name(head))?;
-                if matches!(callee, MapCallee::Builtin("ceillog2")) && parametrics.is_empty() {
-                    let size = *size;
-                    return self.map_ceillog2(array, &parameter.ty, size);
-                }
-                (
-                    Vec::new(),
-                    self.map_element_call(callee, name, parametrics, &parameter)?,
-                )
+        let start = self.statements.len();
+        let output = match callback {
+            MapCallback::Lambda(map) => self.map_lambda_body(map, &parameter, id),
+            MapCallback::CeilLog2 => {
+                let size = *size;
+                return self.map_ceillog2(array, &parameter.ty, size);
+            }
+            MapCallback::Named {
+                expr,
+                name,
+                parametrics,
+                callee,
+            } => {
+                // The implicit element call inherits the map's site. Keep its
+                // assertion binding inside the loop, just like a lambda's.
+                let mut call = self.map_element_call(callee, name, parametrics, &parameter)?;
+                call.kind = self.guard_call(expr, call.kind)?;
+                self.generated_expr(call)
             }
         };
+        let bindings = self.take_pure_bindings(start);
+        let output = output?;
         let ty = Type::array(output.ty.clone(), *size);
         let shape = self.structs.type_shape(&ty, MAX_ELABORATION_DEPTH)?;
         if self.replaying_body() {
@@ -137,7 +179,7 @@ impl BodyChecker<'_, '_> {
         map: &MapExpr,
         parameter: &Param,
         id: usize,
-    ) -> Result<(Vec<CheckedBinding>, TypedExpr), String> {
+    ) -> Result<TypedExpr, String> {
         if let Some(ty) = &map.parameter_type {
             let ty = self.source_type(ty)?;
             if !compatible(&ty, &parameter.ty) {
@@ -147,7 +189,6 @@ impl BodyChecker<'_, '_> {
                 ));
             }
         }
-        let start = self.statements.len();
         // Lambda-local bindings have function-local inference even when the
         // callback captures a loop element or accumulator.
         let outer_kind = std::mem::replace(&mut self.kind, BodyKind::Function);
@@ -178,8 +219,6 @@ impl BodyChecker<'_, '_> {
         self.in_counted_body = outer_counted;
         self.map_scope = outer_map;
         self.kind = outer_kind;
-        let bindings = self.take_pure_bindings(start);
-        let output = output.map_err(|e| format!("map lambda body: {e}"))?;
-        Ok((bindings, output))
+        output.map_err(|e| format!("map lambda body: {e}"))
     }
 }

@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Predicate test assertions before inference flattens value scopes. An
-//! assertion is a binding in its own lexical body, not a loop result.
+//! Guard function assertions and calls before inference flattens value scopes.
+//! An assertion is a binding in its own lexical body, not a loop result.
 
 use super::{BodyChecker, CheckedBinding, CheckedStmtKind, K, MatchSelector, TypedExpr};
 use crate::ast::{
     BinaryOp, Expr, MatchArm, ScopeStatement, SourceNode, SourcePosition, Type, UnaryOp,
 };
-use crate::test_runner::{AssertionSite, assertion_message};
-use crate::typed::TestAssertion;
-use std::collections::BTreeMap;
+use crate::typed::{AssertCall, RuntimeAssertion};
+use std::collections::{BTreeMap, BTreeSet};
 use xlsynth_pir::IrValue;
 
 /// A statement-style conditional returns unit even before inferring its lets.
@@ -27,21 +26,38 @@ pub(super) fn is_unit_conditional(expr: &Expr) -> bool {
 
 /// Find the checks belonging to a branch before lexical scopes are flattened
 /// during inference.
-pub(super) fn assertion_sites(expr: &Expr) -> impl Iterator<Item = SourcePosition> {
-    let mut pending = vec![SourceNode::Expression(expr)];
+pub(super) fn assertion_sites(
+    expr: &Expr,
+    include_call: impl Fn(&Expr) -> bool,
+) -> impl Iterator<Item = SourcePosition> {
+    sites_from(vec![SourceNode::Expression(expr)], include_call)
+}
+
+/// Scan the runtime roots of a function, a block, or a clocked test.
+fn sites_from(
+    mut pending: Vec<SourceNode<'_>>,
+    include_call: impl Fn(&Expr) -> bool,
+) -> impl Iterator<Item = SourcePosition> {
     std::iter::from_fn(move || {
         let node = pending.pop()?;
         node.push_children(&mut pending);
         Some(node)
     })
     .filter_map(|node| match node {
-        SourceNode::Expression(Expr::Scope { statements, .. }) => Some(statements),
+        SourceNode::Expression(expr) => Some(expr),
         _ => None,
     })
-    .flatten()
-    .filter_map(|stmt| match stmt {
-        ScopeStatement::TestAssert { position, .. } => Some(*position),
-        _ => None,
+    .flat_map(move |expr| {
+        let statements = match expr {
+            Expr::Scope { statements, .. } => statements.as_slice(),
+            _ => &[],
+        };
+        let call = expr.call_site().filter(|_| include_call(expr));
+        call.into_iter()
+            .chain(statements.iter().filter_map(|stmt| match stmt {
+                ScopeStatement::Assert { position, .. } => Some(*position),
+                _ => None,
+            }))
     })
 }
 
@@ -60,26 +76,44 @@ fn predicate(op: BinaryOp, left: TypedExpr, right: TypedExpr) -> TypedExpr {
 /// Inference can visit sibling arms out of order, so each assertion needs
 /// its own stack of enclosing predicates until the branch is rebuilt.
 #[derive(Default)]
-pub(super) struct TestGuards(BTreeMap<SourcePosition, Vec<TypedExpr>>);
+pub(super) struct AssertionGuards {
+    /// Lexical checks and calls that may resolve to an asserting callee.
+    candidates: BTreeSet<SourcePosition>,
+    predicates: BTreeMap<SourcePosition, Vec<TypedExpr>>,
+}
 
-impl TestGuards {
+impl AssertionGuards {
+    /// False when no runtime sites could have effects.
+    pub(super) fn enabled(&self) -> bool {
+        !self.candidates.is_empty()
+    }
+
+    /// Skip branches without runtime effects before materializing a selector.
+    pub(super) fn has_sites(&self, expr: &Expr) -> bool {
+        self.enabled()
+            && assertion_sites(expr, |_| true).any(|site| self.candidates.contains(&site))
+    }
+
     fn enter(&mut self, arm: &Expr, active: TypedExpr) {
-        for site in assertion_sites(arm) {
-            self.0.entry(site).or_default().push(active.clone());
+        for site in assertion_sites(arm, |_| true).filter(|s| self.candidates.contains(s)) {
+            self.predicates
+                .entry(site)
+                .or_default()
+                .push(active.clone());
         }
     }
 
     /// Pop only arm predicates, not checks in the selector itself.
     pub(super) fn leave(&mut self, expr: &Expr) {
-        if self.0.is_empty() {
+        if self.predicates.is_empty() {
             return;
         }
         let mut pop = |arm: &Expr| {
-            for site in assertion_sites(arm) {
-                let stack = self.0.get_mut(&site).expect("guarded assertion");
+            for site in assertion_sites(arm, |_| true).filter(|s| self.candidates.contains(s)) {
+                let stack = self.predicates.get_mut(&site).expect("guarded assertion");
                 stack.pop();
                 if stack.is_empty() {
-                    self.0.remove(&site);
+                    self.predicates.remove(&site);
                 }
             }
         };
@@ -97,7 +131,7 @@ impl TestGuards {
     }
 
     fn active(&self, site: SourcePosition) -> Option<TypedExpr> {
-        self.0
+        self.predicates
             .get(&site)?
             .iter()
             .cloned()
@@ -106,9 +140,46 @@ impl TestGuards {
 }
 
 impl BodyChecker<'_, '_> {
+    /// A call's final effect is known only after argument inference. Reserve
+    /// guards for unresolved templates and callbacks, but never change the
+    /// checking of an unrelated call to an already known pure function.
+    pub(super) fn prepare_assertion_guards(&mut self, roots: Vec<SourceNode<'_>>) {
+        let candidates: BTreeSet<_> = sites_from(roots, |expr| {
+            if !self.decls.has_asserting_helpers {
+                return false;
+            }
+            match expr {
+                Expr::Call { name, .. } if self.callback_index(name).is_none() => {
+                    self.function_registry.as_ref().is_some_and(|registry| {
+                        registry
+                            .available
+                            .borrow()
+                            .get(name)
+                            .is_none_or(|f| f.has_assertions())
+                    })
+                }
+                _ => true,
+            }
+        })
+        .collect();
+        self.assertion_guards.candidates = candidates;
+    }
+
+    /// An erased operand can contain lexical statements and conditionals.
+    /// Do not let it emit a check or consume the enclosing branch guards.
+    pub(super) fn without_runtime_assertions<T>(
+        &mut self,
+        check: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let guards = std::mem::take(&mut self.assertion_guards);
+        let result = check(self);
+        self.assertion_guards = guards;
+        result
+    }
+
     /// A nested loop captures the shared selector as a normal invariant.
-    pub(super) fn guard_test_if(&mut self, condition: TypedExpr, arms: [&Expr; 2]) -> TypedExpr {
-        if !self.unit_test || !arms.iter().any(|arm| assertion_sites(arm).next().is_some()) {
+    pub(super) fn guard_if(&mut self, condition: TypedExpr, arms: [&Expr; 2]) -> TypedExpr {
+        if !arms.iter().any(|arm| self.assertion_guards.has_sites(arm)) {
             return condition;
         }
         let condition = self.share_scoped_value(condition);
@@ -119,17 +190,16 @@ impl BodyChecker<'_, '_> {
                 value: Box::new(condition.clone()),
             },
         };
-        self.test_guards.enter(arms[0], condition.clone());
-        self.test_guards.enter(arms[1], inactive);
+        self.assertion_guards.enter(arms[0], condition.clone());
+        self.assertion_guards.enter(arms[1], inactive);
         condition
     }
 
     /// Select a single arm number with the match's normal first-match rules.
-    pub(super) fn guard_test_match(&mut self, selector: &mut MatchSelector, arms: &[MatchArm]) {
-        if !self.unit_test
-            || !arms
-                .iter()
-                .any(|arm| assertion_sites(&arm.value).next().is_some())
+    pub(super) fn guard_match(&mut self, selector: &mut MatchSelector, arms: &[MatchArm]) {
+        if !arms
+            .iter()
+            .any(|arm| self.assertion_guards.has_sites(&arm.value))
         {
             return;
         }
@@ -144,22 +214,65 @@ impl BodyChecker<'_, '_> {
         let selected = self.share_scoped_value(selected);
         for (i, arm) in arms.iter().enumerate() {
             let active = predicate(BinaryOp::Eq, selected.clone(), ordinal(i));
-            self.test_guards.enter(&arm.value, active);
+            self.assertion_guards.enter(&arm.value, active);
         }
     }
 
+    /// Classify the resolved symbol, not the spelling of the call. Earlier
+    /// functions and newly interned specializations already have summaries.
+    fn callee_asserts(&self, name: &str) -> bool {
+        self.function_registry.as_ref().is_some_and(|registry| {
+            registry
+                .available
+                .borrow()
+                .get(name)
+                .is_some_and(|f| f.has_assertions())
+        })
+    }
+
+    /// Record an ordered invocation before inference can discard its value
+    /// or move it out of its enclosing branch.
+    pub(super) fn guard_call(&self, expr: &Expr, kind: K) -> Result<K, String> {
+        let (name, args) = match kind {
+            K::Call { name, args } if self.callee_asserts(&name) => (name, args),
+            other => return Ok(other),
+        };
+        if self.assertion_cache.is_some()
+            || self.in_erased_operand
+            || !self.assertion_guards.enabled()
+        {
+            return Err(format!(
+                "function '{name}' contains runtime assertions and cannot be called in a compile-time expression"
+            ));
+        }
+        if self.source_kind == super::BodyKind::Block {
+            self.has_block_only_behavior.set(true);
+        }
+        let position = expr
+            .call_site()
+            .ok_or_else(|| format!("missing call site for asserting function '{name}'"))?;
+        Ok(K::AssertCall(Box::new(AssertCall {
+            name,
+            args,
+            active: self.assertion_guards.active(position),
+            iterations: self.iteration_path.clone(),
+            position,
+        })))
+    }
+
     /// Use the same operand inference as a procedural test assertion.
-    pub(super) fn check_test_assertion(
+    pub(super) fn check_runtime_assertion(
         &mut self,
         position: SourcePosition,
         actual: &Expr,
         expected: Option<&Expr>,
         label: &Option<String>,
     ) -> Result<(), String> {
-        if !self.unit_test || self.assertion_cache.is_some() || self.in_erased_operand {
-            return Err(
-                "a runtime test assertion cannot occur in a compile-time expression".into(),
-            );
+        if !self.assertion_guards.enabled()
+            || self.assertion_cache.is_some()
+            || self.in_erased_operand
+        {
+            return Err("a runtime assertion cannot occur in a compile-time expression".into());
         }
         let (actual, expected) = if let Some(expected) = expected {
             let (actual, expected) = self.comparison_pair(actual, expected)?;
@@ -167,32 +280,36 @@ impl BodyChecker<'_, '_> {
         } else {
             (self.expr(actual, Some(&Type::Bool))?, None)
         };
-        let check = TestAssertion {
+        let check = RuntimeAssertion {
+            owner: self.function_position.unwrap_or_default(),
             iterations: self.iteration_path.clone(),
             position,
             label: label.clone(),
-            active: self.test_guards.active(position),
+            active: self.assertion_guards.active(position),
             actual,
             expected,
         };
         self.push_statement(CheckedStmtKind::Let {
-            name: format!("$test_assert_{}", self.statements.len()),
+            name: format!("$assert_{}", self.statements.len()),
             value: TypedExpr {
                 ty: Type::Tuple(Vec::new()),
-                kind: K::TestAssert(Box::new(check)),
+                kind: K::Assert(Box::new(check)),
             },
         });
         Ok(())
     }
 }
 
+/// Evaluation keys shared by function bindings and clocked test samples.
+pub(super) type SiteOrder = BTreeMap<SourcePosition, Vec<usize>>;
+
 /// Number sites in evaluation order, not in the order type inference finds
 /// its witnesses. A structural unroll reserves a slot for its iteration so
 /// checks from distinct copies of the same source stay interleaved.
-fn site_order(body: &Expr) -> BTreeMap<SourcePosition, Vec<usize>> {
+pub(super) fn site_order<'a>(roots: impl DoubleEndedIterator<Item = SourceNode<'a>>) -> SiteOrder {
     let mut order = BTreeMap::new();
     let mut prefix = Vec::new();
-    let mut pending = vec![Step::Visit(SourceNode::Expression(body))];
+    let mut pending: Vec<_> = roots.rev().map(Step::Visit).collect();
     enum Step<'a> {
         Visit(SourceNode<'a>),
         Check(SourcePosition),
@@ -213,7 +330,7 @@ fn site_order(body: &Expr) -> BTreeMap<SourcePosition, Vec<usize>> {
                 pending.push(Step::Visit(SourceNode::Expression(result)));
                 for stmt in statements.iter().rev() {
                     let value = match stmt {
-                        ScopeStatement::TestAssert {
+                        ScopeStatement::Assert {
                             position,
                             actual,
                             expected,
@@ -260,6 +377,13 @@ fn site_order(body: &Expr) -> BTreeMap<SourcePosition, Vec<usize>> {
                 pending.push(Step::Visit(SourceNode::Iterable(&map.iterable)));
             }
             Step::Visit(node) => {
+                // Arguments (including a method receiver) execute before
+                // the callee, regardless of which operand supplied its type.
+                if let SourceNode::Expression(expr) = node
+                    && let Some(site) = expr.call_site()
+                {
+                    pending.push(Step::Check(site));
+                }
                 node.push_children(&mut children);
                 // Binding constructs queue their children in stack order;
                 // the other operand lists are in lexical order.
@@ -285,54 +409,39 @@ fn site_order(body: &Expr) -> BTreeMap<SourcePosition, Vec<usize>> {
 
 /// Restore source order after operand inference, retaining only the sites
 /// that can actually emit diagnostics in the checked function.
-pub(super) fn order_assertions(
-    body: &Expr,
-    bindings: &mut [CheckedBinding],
-) -> BTreeMap<String, AssertionSite> {
-    let mut sites = BTreeMap::new();
-    if bindings.iter().any(|b| b.value.kind.has_assertions()) {
-        collect_assertions(bindings, &site_order(body), &mut sites);
+pub(super) fn order_assertions(body: &Expr, bindings: &mut [CheckedBinding]) -> bool {
+    if !bindings.iter().any(|b| b.value.kind.has_assertions()) {
+        return false;
     }
-    sites
+    let order = site_order(std::iter::once(SourceNode::Expression(body)));
+    collect_assertions(bindings, &order);
+    true
 }
 
-/// Register only retained checks, not speculative inference, inactive arms
-/// or empty loops. An effectful call takes its first inner site's position.
-fn collect_assertions(
-    bindings: &mut [CheckedBinding],
-    order: &BTreeMap<SourcePosition, Vec<usize>>,
-    sites: &mut BTreeMap<String, AssertionSite>,
-) -> Option<Vec<usize>> {
+/// A loop takes its first inner site's position. The ordinals of structural
+/// unrolls interleave distinct copies of a single written check or call.
+pub(super) fn assertion_key(kind: &mut K, order: &SiteOrder) -> Option<Vec<usize>> {
+    let (position, iterations) = match kind {
+        K::Assert(check) => (check.position, &check.iterations),
+        K::AssertCall(call) => (call.position, &call.iterations),
+        K::For(fold) if fold.has_assertions => {
+            return collect_assertions(&mut fold.bindings, order);
+        }
+        K::Map(map) if map.has_assertions => return collect_assertions(&mut map.bindings, order),
+        _ => return None,
+    };
+    let mut key = order[&position].clone();
+    for (slot, ordinal) in key.iter_mut().skip(1).step_by(2).zip(iterations) {
+        *slot = *ordinal;
+    }
+    Some(key)
+}
+
+/// Order each lexical body and report its earliest assertion to its caller.
+fn collect_assertions(bindings: &mut [CheckedBinding], order: &SiteOrder) -> Option<Vec<usize>> {
     let mut effects = BTreeMap::new();
     for binding in bindings.iter_mut() {
-        let key = match &mut binding.value.kind {
-            K::TestAssert(check) => {
-                let message = check
-                    .expected
-                    .is_none()
-                    .then(|| assertion_message(check.label.as_deref()));
-                sites.insert(
-                    check.ir_label(),
-                    AssertionSite {
-                        position: check.position,
-                        message,
-                    },
-                );
-                let mut key = order[&check.position].clone();
-                for (slot, ordinal) in key.iter_mut().skip(1).step_by(2).zip(&check.iterations) {
-                    *slot = *ordinal;
-                }
-                Some(key)
-            }
-            K::For(fold) if fold.has_assertions => {
-                collect_assertions(&mut fold.bindings, order, sites)
-            }
-            K::Map(map) if map.has_assertions => {
-                collect_assertions(&mut map.bindings, order, sites)
-            }
-            _ => None,
-        };
-        if let Some(key) = key {
+        if let Some(key) = assertion_key(&mut binding.value.kind, order) {
             effects.insert(binding.name.clone(), key);
         }
     }

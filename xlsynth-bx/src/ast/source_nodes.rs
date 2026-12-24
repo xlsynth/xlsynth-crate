@@ -73,7 +73,7 @@ impl<'m> ReceiverTypes<'m> {
         lookup: impl Fn(&str) -> Option<&'m str>,
     ) -> Option<&'m str> {
         let mut methods = Vec::new();
-        while let Expr::MethodCall { name, args } = expr {
+        while let Expr::MethodCall { name, args, .. } = expr {
             methods.push(name);
             expr = args.first()?;
         }
@@ -81,7 +81,10 @@ impl<'m> ReceiverTypes<'m> {
             Expr::Name(name)
             | Expr::Struct { name, .. }
             | Expr::Call { name, .. }
-            | Expr::Zero(Type::Named(name)) => lookup(name),
+            | Expr::Zero {
+                ty: Type::Named(name),
+                ..
+            } => lookup(name),
             Expr::TypeBuiltin { name, types, .. }
                 if matches!(name.as_str(), "from_bits" | "all_ones!") =>
             {
@@ -181,7 +184,8 @@ impl<'a> SourceNode<'a> {
                     pending.extend(init.iter().map(Expression));
                 }
                 TestStmtKind::Let(binding) => pending.push_let(binding),
-                TestStmtKind::Property(expr)
+                TestStmtKind::Call(expr)
+                | TestStmtKind::Property(expr)
                 | TestStmtKind::Assign { value: expr, .. }
                 | TestStmtKind::Assert {
                     predicate: expr, ..
@@ -369,7 +373,7 @@ impl<'a> SourceNode<'a> {
                             ScopeStatement::ConstAssert(assertion) => {
                                 pending.push(Expression(&assertion.predicate));
                             }
-                            ScopeStatement::TestAssert {
+                            ScopeStatement::Assert {
                                 actual, expected, ..
                             } => {
                                 pending.extend(expected.iter().map(Expression));
@@ -459,7 +463,9 @@ impl<'a> SourceNode<'a> {
                         WidthSliceType::Concrete(ty) => pending.push(Annotation(ty)),
                     }
                 }
-                Expr::Zero(ty) | Expr::TypeArgument(ty) | Expr::Literal { ty: Some(ty), .. } => {
+                Expr::Zero { ty, .. }
+                | Expr::TypeArgument(ty)
+                | Expr::Literal { ty: Some(ty), .. } => {
                     pending.push(Annotation(ty));
                 }
                 Expr::Name(_)

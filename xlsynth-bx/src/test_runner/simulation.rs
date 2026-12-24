@@ -730,6 +730,37 @@ top block sample(clk: clock, data: bits[8], u0__r: bits[8], parent_q: bits[8]) {
     }
 
     #[test]
+    fn procedural_checks_follow_operand_order_even_when_inference_opens_a_later_scope()
+    -> Result<(), String> {
+        let source = r#"fn left(v: bool) -> bool { assert!(v, "first"); v }
+fn right(v: bool) -> bool { assert!(v, "second"); v }
+#[test] block nested() {
+    assert_eq(right(left(false)), { let x = right(false); x });
+}
+#[test] block looped() {
+    assert_eq(for (_, a) in u8:0..1 { left(a) }(false),
+              { let x = right(false); x });
+}"#;
+        let report = run_tests(
+            source,
+            Path::new("samples.bx"),
+            empty_package("samples"),
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+        )?;
+        let failures: Vec<_> = report.tests.iter().map(|t| t.failure.as_deref()).collect();
+        assert_eq!(
+            failures,
+            [
+                Some("samples.bx:4:21: test 'nested' at tick 0: assertion failed: call to 'left'"),
+                Some("samples.bx:7:5: test 'looped' at tick 0: assertion failed: loop body"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn shared_helpers_evaluate_discarded_fields_only_in_pure_tests() -> Result<(), String> {
         let source = r#"extern fn lookup(xs: u8[2], i: u8) -> u8;
 fn keep(x: u8) -> u8 {

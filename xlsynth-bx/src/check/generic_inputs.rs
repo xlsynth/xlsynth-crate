@@ -577,7 +577,7 @@ impl<'m> BodyChecker<'_, 'm> {
             let (selectors, branches) = self.result_branches(items)?;
             let Some(values) = self.infer_constructors(&branches, infer_literal_widths)? else {
                 for expr in items {
-                    self.test_guards.leave(expr);
+                    self.assertion_guards.leave(expr);
                 }
                 return Ok(None);
             };
@@ -702,12 +702,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 ty: checked_type,
                 values: mut checked,
             } = pattern.take_branches();
-            let selector = if selector.is_none()
-                && self.unit_test
-                && super::test_assertions::assertion_sites(arg)
-                    .next()
-                    .is_some()
-            {
+            let selector = if selector.is_none() && self.assertion_guards.has_sites(arg) {
                 self.result_branches(&[arg])?.0.pop()
             } else {
                 selector
@@ -1026,7 +1021,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 // A whole-argument witness was already checked (including
                 // its assertions) before its branches were split apart.
                 if checked_type.is_none() {
-                    self.test_guards.leave(expr);
+                    self.assertion_guards.leave(expr);
                 }
                 if checked_type
                     .as_ref()

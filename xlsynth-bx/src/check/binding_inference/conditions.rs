@@ -286,7 +286,9 @@ impl<'m> BindingInference<'_, 'm> {
             SourceNode::Expression(Expr::MethodCall { .. }) => self.constant_functions.is_some(),
             // The annotation walk checks the type, including aliases like
             // Self. Only the intrinsic zero! avoids specializing a function.
-            SourceNode::Expression(Expr::Zero(Type::Named(_))) => {
+            SourceNode::Expression(Expr::Zero {
+                ty: Type::Named(_), ..
+            }) => {
                 !self.decls.declares_function(&self.zero_binding)
                     && matches!(self.resolver.lookup(&self.zero_binding), Ok(None))
             }

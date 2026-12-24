@@ -351,7 +351,7 @@ const_assert!(zero!<u8>() == u8:0);
 use base::zero!;
 const_assert!(zero!<u8>() == u8:7);
 pub const GOOD = true;
-#[test] fn hidden_test() { assert!(false); }
+#[test] fn hidden_test() { assert!(false, "should_not_run"); }
 "#;
     let path = dir.path().join("gate.bx");
     fs::write(&path, library)?;
@@ -359,7 +359,7 @@ pub const GOOD = true;
 const N = u32:100;
 fn fits(x: u32) -> bool { false }
 const_assert!(gate::GOOD);
-#[test] fn visible_test() { assert!(true); }
+#[test] fn visible_test() { assert!(true, "root_test"); }
 "#;
     let run = run_tests(
         root,

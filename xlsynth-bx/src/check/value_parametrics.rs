@@ -1034,14 +1034,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let callees = std::mem::take(&mut self.local_callees);
         let outer_erased = self.in_erased_operand;
         self.in_erased_operand |= retain_operand;
-        let unit_test = std::mem::take(&mut self.unit_test);
         self.enable_constant_functions();
-        let result = self.with_parametric_context(|checker| {
-            let value = checker.dslx_argument(expr, ty)?;
-            let constant = checker
-                .checked_constant_for(&value, checker.dslx_constant_use)?
-                .ok_or_else(|| format!("{purpose} requires a compile-time constant"))?;
-            Ok((constant, value))
+        let result = self.without_runtime_assertions(|checker| {
+            checker.with_parametric_context(|checker| {
+                let value = checker.dslx_argument(expr, ty)?;
+                let constant = checker
+                    .checked_constant_for(&value, checker.dslx_constant_use)?
+                    .ok_or_else(|| format!("{purpose} requires a compile-time constant"))?;
+                Ok((constant, value))
+            })
         });
         // Scope elaboration may materialize lets while computing an actual
         // or dimension. Their values have been consumed at compile time.
@@ -1049,7 +1050,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.discard_temporary_statements(first);
         }
         self.in_erased_operand = outer_erased;
-        self.unit_test = unit_test;
         self.local_callees = callees;
         if !had_functions {
             self.constant_functions = None;

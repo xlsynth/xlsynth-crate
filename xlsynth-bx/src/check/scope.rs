@@ -631,13 +631,18 @@ impl BodyChecker<'_, '_> {
                 ScopeStatement::ConstAssert(assertion) => {
                     return self.check_const_assert(assertion);
                 }
-                ScopeStatement::TestAssert {
+                ScopeStatement::Assert {
                     position,
                     actual,
                     expected,
                     label,
                 } => {
-                    return self.check_test_assertion(*position, actual, expected.as_ref(), label);
+                    return self.check_runtime_assertion(
+                        *position,
+                        actual,
+                        expected.as_ref(),
+                        label,
+                    );
                 }
                 ScopeStatement::Expression(expr) => {
                     let init = self.binding_initializer(expr, None, |checker, expr| {
@@ -1056,13 +1061,11 @@ impl BodyChecker<'_, '_> {
     ) -> Result<Cow<'e, Expr>, String> {
         // Resolve match binders to lexical aliases first. On re-entry, leave
         // the arm scopes intact until the selector can guard their checks.
-        if self.unit_test
+        if self.assertion_guards.enabled()
             && matches!(expr, Expr::If { .. } | Expr::Match { .. })
             && !expr.needs_scope_preparation()
-            && (super::test_assertions::is_unit_conditional(expr)
-                || super::test_assertions::assertion_sites(expr)
-                    .next()
-                    .is_some())
+            && (super::function_assertions::is_unit_conditional(expr)
+                || self.assertion_guards.has_sites(expr))
         {
             return Ok(Cow::Borrowed(expr));
         }
@@ -1302,8 +1305,13 @@ impl BodyChecker<'_, '_> {
                 limit,
                 inclusive,
             } => {
-                let lo = self.prepare_scopes(start, PrepareOperands::ScopesOnly, before_scope)?;
-                let hi = self.prepare_scopes(limit, PrepareOperands::ScopesOnly, before_scope)?;
+                let (lo, hi) = self.without_runtime_assertions(|checker| {
+                    let lo =
+                        checker.prepare_scopes(start, PrepareOperands::ScopesOnly, before_scope)?;
+                    let hi =
+                        checker.prepare_scopes(limit, PrepareOperands::ScopesOnly, before_scope)?;
+                    Ok((lo, hi))
+                })?;
                 if matches!(lo, Cow::Owned(_)) || matches!(hi, Cow::Owned(_)) {
                     prepared = Cow::Owned(Expr::Range {
                         start: Box::new(lo.into_owned()),
@@ -2184,10 +2192,11 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
             /* No names to capture. */
         }
         Expr::TypeArgument(ty) | Expr::Literal { ty: Some(ty), .. } => rename_type(ty, aliases),
-        Expr::Zero(ty) => {
+        Expr::Zero { ty, site } => {
             rename_type(ty, aliases);
             if let Some(alias) = aliases.get("zero!") {
                 *expr = Expr::Call {
+                    site: *site,
                     name: alias.clone(),
                     args: Vec::new(),
                 };
@@ -2251,7 +2260,7 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
                 _ => { /* The other constructors have no source parametrics to rename. */ }
             }
         }
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, .. } => {
             rename(name, aliases);
             for arg in args {
                 capture_names(arg, aliases);
@@ -2261,6 +2270,7 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
             name,
             args,
             builtin_args,
+            ..
         } => {
             rename(name, aliases);
             for arg in args.iter_mut().chain(builtin_args.iter_mut().flatten()) {
@@ -2271,6 +2281,7 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
             name,
             parametrics,
             args,
+            ..
         } => {
             rename(name, aliases);
             for arg in parametrics.iter_mut().chain(args) {
@@ -2357,7 +2368,7 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
                     ScopeStatement::ConstAssert(assertion) => {
                         capture_names(&mut assertion.predicate, aliases)
                     }
-                    ScopeStatement::TestAssert {
+                    ScopeStatement::Assert {
                         actual, expected, ..
                     } => {
                         capture_names(actual, aliases);
@@ -2428,6 +2439,7 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
             iterable,
             callback,
             parametrics,
+            ..
         } => {
             rename(target, aliases);
             capture_iterable(iterable, aliases);

@@ -106,6 +106,12 @@ pub struct BlockInvokeInliner<'a> {
     last_id: usize,
 }
 
+/// Select direct and transitive targets and track renamed assertion sites.
+struct CallFilter<'a> {
+    select: &'a dyn std::ops::Fn(&str) -> bool,
+    on_assertion: &'a mut dyn FnMut(&str, &str),
+}
+
 impl<'a> BlockInvokeInliner<'a> {
     /// Verifies the package, including callee signatures and the absence of
     /// recursive calls.
@@ -141,7 +147,14 @@ impl<'a> BlockInvokeInliner<'a> {
     /// when it has none. Foreign functions require explicit extern instances.
     /// Block instances, maps, and counted loops retain their IR representation.
     pub fn inline_block(&mut self, name: &str) -> Result<Cow<'a, Block>, String> {
-        self.expand_calls(name, None)
+        self.expand_calls(
+            name,
+            None,
+            CallFilter {
+                select: &|_| true,
+                on_assertion: &mut |_, _| {},
+            },
+        )
     }
 
     /// Also expands maps and counted loops, including those in nested callees.
@@ -151,7 +164,37 @@ impl<'a> BlockInvokeInliner<'a> {
         name: &str,
         max_added_nodes: usize,
     ) -> Result<Cow<'a, Block>, String> {
-        self.expand_calls(name, Some(max_added_nodes))
+        self.inline_block_where(name, max_added_nodes, |_| true, |_, _| {})
+    }
+
+    /// Expand only calls whose target passes `select`, including maps and
+    /// loops. Unselected calls remain intact even in newly copied bodies.
+    /// Each copied assertion reports its original and call-scoped labels.
+    pub fn inline_block_where(
+        &mut self,
+        name: &str,
+        max_added_nodes: usize,
+        select: impl std::ops::Fn(&str) -> bool,
+        mut on_assertion: impl FnMut(&str, &str),
+    ) -> Result<Cow<'a, Block>, String> {
+        self.expand_calls(
+            name,
+            Some(max_added_nodes),
+            CallFilter {
+                select: &select,
+                on_assertion: &mut on_assertion,
+            },
+        )
+    }
+
+    /// Like [Self::inline_block_where], but expand calls in a function.
+    pub fn inline_function_where(
+        &mut self,
+        name: &str,
+        max_added_nodes: usize,
+        select: impl std::ops::Fn(&str) -> bool,
+    ) -> Result<Cow<'a, Fn>, String> {
+        self.expand_function_calls(name, Some(max_added_nodes), select)
     }
 
     /// Expands ordinary invokes in a function. Supplying an unrolling budget
@@ -161,16 +204,32 @@ impl<'a> BlockInvokeInliner<'a> {
         name: &str,
         unrolling_budget: Option<usize>,
     ) -> Result<Cow<'a, Fn>, String> {
+        self.expand_function_calls(name, unrolling_budget, |_| true)
+    }
+
+    fn expand_function_calls(
+        &mut self,
+        name: &str,
+        unrolling_budget: Option<usize>,
+        select: impl std::ops::Fn(&str) -> bool,
+    ) -> Result<Cow<'a, Fn>, String> {
         let function = self
             .functions
             .get(name)
             .ok_or_else(|| format!("function '{name}' not found"))?
             .ok_or_else(|| format!("cannot expand foreign function '{name}'"))?;
         let mut last_id = self.last_id;
-        let mut expanded =
-            self.append_calls(function, unrolling_budget, &mut last_id, "function", |f| {
-                f.occupied_node_names()
-            })?;
+        let mut expanded = self.append_calls(
+            function,
+            unrolling_budget,
+            &mut last_id,
+            "function",
+            |f| f.occupied_node_names(),
+            CallFilter {
+                select: &select,
+                on_assertion: &mut |_, _| {},
+            },
+        )?;
         if let Cow::Owned(f) = &mut expanded {
             compact_and_toposort_in_place(f)?;
             forward_tuple_projections(&mut f.nodes);
@@ -205,6 +264,7 @@ impl<'a> BlockInvokeInliner<'a> {
         &mut self,
         name: &str,
         unrolling_budget: Option<usize>,
+        filter: CallFilter<'_>,
     ) -> Result<Cow<'a, Block>, String> {
         let mut last_id = self.last_id;
         let mut expanded = self.append_calls(
@@ -213,6 +273,7 @@ impl<'a> BlockInvokeInliner<'a> {
             &mut last_id,
             "block",
             Block::occupied_names,
+            filter,
         )?;
         if let Cow::Owned(block) = &mut expanded {
             block.compact_and_toposort()?;
@@ -231,15 +292,12 @@ impl<'a> BlockInvokeInliner<'a> {
         last_id: &mut usize,
         kind: &str,
         occupied_names: fn(&G) -> HashSet<String>,
+        filter: CallFilter<'_>,
     ) -> Result<Cow<'a, G>, String> {
         let name = &original.name;
         let is_expandable = |node: &Node| {
-            matches!(node.payload, NodePayload::Invoke { .. })
-                || unrolling_budget.is_some()
-                    && matches!(
-                        node.payload,
-                        NodePayload::Map { .. } | NodePayload::CountedFor { .. }
-                    )
+            (unrolling_budget.is_some() || matches!(node.payload, NodePayload::Invoke { .. }))
+                && node.payload.callee_name().is_some_and(filter.select)
         };
         let Some(mut index) = original.nodes.iter().position(is_expandable) else {
             return Ok(Cow::Borrowed(original));
@@ -302,7 +360,10 @@ impl<'a> BlockInvokeInliner<'a> {
                     &mut expanded.nodes,
                     &mut names,
                     last_id,
-                    &mut source_positions,
+                    InlineOrigins {
+                        source_positions: &mut source_positions,
+                        on_assertion: filter.on_assertion,
+                    },
                 )?;
                 NodePayload::Unop(Unop::Identity, result)
             } else {
@@ -439,6 +500,12 @@ fn merge_positions(
         .collect()
 }
 
+/// Source-position budget and assertion provenance of a copied body.
+pub(crate) struct InlineOrigins<'a> {
+    pub source_positions: &'a mut usize,
+    pub on_assertion: &'a mut dyn FnMut(&str, &str),
+}
+
 /// Copies the complete body, including effects whose tokens are outside the
 /// return cone.
 pub(crate) fn copy_callee(
@@ -448,8 +515,9 @@ pub(crate) fn copy_callee(
     nodes: &mut Vec<Node>,
     names: &mut HashSet<String>,
     last_id: &mut usize,
-    source_positions: &mut usize,
+    origins: InlineOrigins<'_>,
 ) -> Result<NodeRef, String> {
+    let source_positions = origins.source_positions;
     let call_id = call.text_id;
     append_callee_body(function, operands, nodes, last_id, |source, copy| {
         if let NodePayload::Assert { label, .. } | NodePayload::Cover { label, .. } =
@@ -457,6 +525,12 @@ pub(crate) fn copy_callee(
             && !label.is_empty()
         {
             *label = call_scoped_name(names, call_id, label);
+            if let NodePayload::Assert {
+                label: original, ..
+            } = &source.payload
+            {
+                (origins.on_assertion)(original, label);
+            }
         }
         let positions = merge_positions(source.pos.as_deref(), call.pos.as_deref());
         *source_positions = source_positions
@@ -619,6 +693,58 @@ top block sample(init: bits[81], x: bits[81], a: bits[81], b: bits[81]) {
         let expected =
             IrValue::parse_typed("bits[81]:0x100000000000000000024").map_err(|e| e.to_string())?;
         assert_eq!(result.value, IrValue::make_tuple(&[init, expected]));
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_expansion_keeps_skipped_callees_inside_selected_calls() -> Result<(), String> {
+        let ir = r#"package selective
+fn invert(x: bits[1] id=1) -> bits[1] {
+  ret out: bits[1] = not(x, id=2)
+}
+fn body(i: bits[2] id=3, x: bits[1] id=4) -> bits[1] {
+  ret next: bits[1] = invoke(x, to_apply=invert, id=5)
+}
+fn twice(x: bits[1] id=6) -> bits[1] {
+  start: token = after_all(id=7)
+  check: token = assert(start, x, message="failed", label="ok", id=8)
+  ret result: bits[1] = counted_for(x, trip_count=2, stride=1, body=body, id=9)
+}
+top block sample(x: bits[1], invoke_11_ok: bits[1]) {
+  x: bits[1] = input_port(name=x, id=10)
+  called: bits[1] = invoke(x, to_apply=twice, id=11)
+  out: () = output_port(called, name=invoke_11_ok, id=12)
+}
+"#;
+        let package = Parser::new(ir)
+            .parse_and_validate_package()
+            .map_err(|e| e.to_string())?;
+        let mut inliner = BlockInvokeInliner::new(&package)?;
+        let select = |name: &str| name != "invert";
+        assert!(matches!(
+            inliner.inline_block_where("sample", 0, |_| false, |_, _| {})?,
+            Cow::Borrowed(_)
+        ));
+        // Three copied nodes from twice, two index/invoke pairs and one inner
+        // invoke per iteration. The two unselected invert bodies cost nothing.
+        assert_eq!(
+            inliner
+                .inline_block_where("sample", 8, select, |_, _| {})
+                .unwrap_err(),
+            "expanding calls in block 'sample' exceeds the budget of 8 additional IR nodes"
+        );
+        let mut sites = Vec::new();
+        let block = inliner.inline_block_where("sample", 9, select, |old, new| {
+            sites.push((old.to_owned(), new.to_owned()));
+        })?;
+        assert_eq!(sites, [("ok".to_owned(), "invoke_11_ok__1".to_owned())]);
+        let function = inliner.inline_function_where("twice", 6, select)?;
+        for graph in [&block.graph, &function.graph] {
+            assert_eq!(
+                callees_in_node_order(graph).collect::<Vec<_>>(),
+                ["invert", "invert"]
+            );
+        }
         Ok(())
     }
 

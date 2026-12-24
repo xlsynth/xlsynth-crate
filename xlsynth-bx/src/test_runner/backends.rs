@@ -225,7 +225,7 @@ pub(super) fn run_unit(
     let error = |e| program.at_declaration(e);
     let execute = |sim: &mut dyn ClockedHarness| {
         Execution {
-            harness: Harness::Block(sim),
+            harness: Harness(sim),
             tick: 0,
             active_low,
             trace: None,

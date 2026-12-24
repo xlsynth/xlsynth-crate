@@ -598,6 +598,11 @@ xlsynth-driver bx-fn-eval math.bx --top add --input-ir-path inputs.irvals
 # bits[8]:7
 ```
 
+Both backends check `assert!(predicate, "label")` and
+`assert_eq(actual, expected)` in the selected function and its BX helpers.
+On the first failure, evaluation stops and reports the input record number
+and the check's source location. Results for earlier records remain on stdout.
+
 - `--top <FUNCTION>` (required) names an ordinary, non-parametric free
   function defined in the input file. It can be private or `pub`. Blocks,
   methods, tests, properties, externs, and imported functions are not entry
@@ -640,9 +645,12 @@ xlsynth-driver bx-test design.bx --dslx-path='lib;models' --link-ir=externs.ir
 The command writes each test's result and the pass/fail counts to stdout.
 An assertion failure produces a source diagnostic on stderr. The remaining
 tests still run, and the command exits with a nonzero status if any test fails.
-Function QuickChecks run directly in the PIR interpreter. They use the same
-seed and trial count as block QuickChecks, but ignore simulator selection
-and have no four-valued run.
+
+Function tests and QuickChecks run as ordinary PIR functions, including
+assertions in the BX helpers they call. BX compiles each function once with
+Cranelift and uses the PIR interpreter for unsupported operations or types.
+Function QuickChecks use the same seed and default trial count as block
+QuickChecks, but ignore simulator selection and have no four-valued run.
 
 - `--dslx-path 'dir1;dir2'` sets the BX and DSLX import directories, overriding
   the toolchain search path. The input file's directory is also searched.
@@ -690,6 +698,10 @@ and have no four-valued run.
   maps, counted loops, and nested calls in each test or property run with
   Vastly. Repeated hardware instances each count toward the limit. The
   default is 16,777,216 nodes.
+
+Every BX `assert!` requires a string label matching `[A-Za-z_][A-Za-z0-9_]*`
+and unique within its function, block, test, or QuickCheck. For example:
+`assert!(ready, "ready_after_reset");`
 
 Reset edges suppress hardware assertion failures and commit register updates.
 Unit tests, QuickCheck and invariant trials ignore `assumed_in_bounds`,
@@ -741,9 +753,10 @@ inconclusive results and errors return a nonzero exit status.
 ### `bx-prove-quickcheck` proves function and block properties
 
 Proves the `#[quickcheck] fn` and `#[quickcheck] block` declarations in a BX file.
-The SMT solver checks whether any legal arguments can make an assertion
-fail or the property return `false`. For a block, the command unrolls the
-ticks into word-level IR and checks all possible initial DUT register values.
+The SMT solver checks whether any legal arguments can make an active assertion
+fail, including in a BX helper, or make the property return `false`.
+For a block, the command unrolls the ticks into word-level IR and checks
+all possible initial DUT register values.
 For `assumed_in_bounds=true`, it also checks whether
 substituting arbitrary results for out-of-range accesses can change a
 sampled value, an active hardware assertion or a committed register. A block can

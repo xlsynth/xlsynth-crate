@@ -189,13 +189,14 @@ impl BodyChecker<'_, '_> {
         expr: &'e Expr,
     ) -> Option<(&'e str, &'e [Expr], &'e [Expr])> {
         let (name, parametrics, args) = match expr {
-            Expr::Call { name, args } | Expr::MapBeforeUse { name, args, .. } => {
+            Expr::Call { name, args, .. } | Expr::MapBeforeUse { name, args, .. } => {
                 (name, &[][..], args)
             }
             Expr::ParametricCall {
                 name,
                 parametrics,
                 args,
+                ..
             } => (name, parametrics.as_slice(), args),
             _ => return None,
         };
@@ -400,6 +401,30 @@ impl BodyChecker<'_, '_> {
         }
     }
 
+    /// Counted loops and maps prepare both bound scopes before unification.
+    /// The initializers in those scopes are also compile-time expressions.
+    pub(super) fn scoped_range(
+        &mut self,
+        start: &Expr,
+        limit: &Expr,
+        hint: Option<&Type>,
+        inclusive: bool,
+        keyword: &str,
+    ) -> Result<StaticRange, String> {
+        self.without_runtime_assertions(|checker| {
+            checker.with_scoped_results(&[start, limit], |checker, bounds| {
+                checker.static_range(
+                    bounds[0],
+                    bounds[1],
+                    hint,
+                    inclusive,
+                    keyword,
+                    ConstantUse::Bx,
+                )
+            })
+        })
+    }
+
     /// Resolve compatible bound types and count their distance without
     /// narrowing the source values, including ranges crossing signed zero.
     pub(super) fn static_range(
@@ -411,8 +436,8 @@ impl BodyChecker<'_, '_> {
         keyword: &str,
         usage: ConstantUse,
     ) -> Result<StaticRange, String> {
-        let (lo, hi, inferred) =
-            self.with_prepared_pair(start, limit, |checker, start, limit| {
+        let (lo, hi, inferred) = self.without_runtime_assertions(|checker| {
+            checker.with_prepared_pair(start, limit, |checker, start, limit| {
                 let (lo, hi) = checker.pair(start, limit, hint)?;
                 if usage == ConstantUse::Declaration
                     && bits(&lo.ty).is_some_and(|(signed, _)| signed)
@@ -430,7 +455,8 @@ impl BodyChecker<'_, '_> {
                     && binding_widths(start, &lo.ty, &checker.inferred_bindings)?.is_some()
                     && binding_widths(limit, &hi.ty, &checker.inferred_bindings)?.is_some();
                 Ok((lo, hi, inferred))
-            })?;
+            })
+        })?;
         let (signed, width) =
             bits(&lo.ty).ok_or_else(|| format!("{keyword} range requires integer bounds"))?;
         let mut constant = |bound: &TypedExpr| {
@@ -2179,7 +2205,7 @@ impl BodyChecker<'_, '_> {
                         ScopeStatement::ConstAssert(assertion) => {
                             self.check_expr_names(&assertion.predicate, &names)?;
                         }
-                        ScopeStatement::TestAssert {
+                        ScopeStatement::Assert {
                             actual, expected, ..
                         } => {
                             self.check_expr_names(actual, &names)?;
@@ -2196,8 +2222,8 @@ impl BodyChecker<'_, '_> {
             Expr::Bool(_) | Expr::ByteString(_) | Expr::Literal { ty: None, .. } => {
                 /* No names to resolve. */
             }
-            Expr::TypeArgument(ty) | Expr::Zero(ty) | Expr::Literal { ty: Some(ty), .. } => {
-                if matches!(expr, Expr::Zero(_))
+            Expr::TypeArgument(ty) | Expr::Zero { ty, .. } | Expr::Literal { ty: Some(ty), .. } => {
+                if matches!(expr, Expr::Zero { .. })
                     && !locals.contains("zero!")
                     && self.callback_index("zero!").is_some()
                 {
@@ -2213,7 +2239,7 @@ impl BodyChecker<'_, '_> {
                     self.check_expr_names(arg, locals)?;
                 }
             }
-            Expr::Call { name, args }
+            Expr::Call { name, args, .. }
             | Expr::MapBeforeUse {
                 name,
                 builtin_args: Some(args),
@@ -2286,6 +2312,7 @@ impl BodyChecker<'_, '_> {
                 name,
                 parametrics,
                 args,
+                ..
             } => {
                 let block = self.decls.is_block(name) && self.callback_index(name).is_none();
                 let template = self.decls.function_templates.get(name.as_str());
@@ -2497,6 +2524,7 @@ impl BodyChecker<'_, '_> {
                 iterable,
                 callback,
                 parametrics,
+                ..
             } => {
                 if !self
                     .is_builtin_map(target, |target| self.lexical_callee_hidden(target, locals))?

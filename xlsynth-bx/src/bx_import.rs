@@ -1254,7 +1254,7 @@ pub type Word = u8;
 pub type Pred = bool;
 pub const VALUE = u8:4;
 pub fn double(x: Word) -> Word { x + x }
-#[test] fn private_test() { assert!(false); }
+#[test] fn private_test() { assert!(false, "private_test_ran"); }
 #[quickcheck] block private_property(x: bool) -> bool { x }
 "#,
         )?;
@@ -1291,7 +1291,7 @@ use lib::{Word, Pred, VALUE, double};
             panic!("expected a loop")
         };
         assert!(
-            matches!(&body[0].kind, TestStmtKind::Assign { value: Expr::Call { name, args }, .. } if name == "$bx$lib$double" && args == &[Expr::Name("VALUE".into())])
+            matches!(&body[0].kind, TestStmtKind::Assign { value: Expr::Call { name, args, .. }, .. } if name == "$bx$lib$double" && args == &[Expr::Name("VALUE".into())])
         );
         assert!(
             matches!(&statements[2].kind, TestStmtKind::AssertEq { expected: Expr::Name(name), .. } if name == "$bx$lib$VALUE")
@@ -1302,7 +1302,7 @@ use lib::{Word, Pred, VALUE, double};
         assert_eq!(signature.params[0].ty, Type::Named("$bx$lib$Word".into()));
         assert_eq!(signature.result, Type::Named("$bx$lib$Pred".into()));
         assert!(matches!(&property.statements[0].kind,
-            TestStmtKind::Let(binding) if matches!(&binding.value, Expr::Call { name, args }
+            TestStmtKind::Let(binding) if matches!(&binding.value, Expr::Call { name, args, .. }
                 if name == "$bx$lib$double" && args == &[Expr::Name("VALUE".into())])));
         assert!(matches!(&property.statements[1].kind,
             TestStmtKind::Property(Expr::Binary { left, .. })
@@ -1463,7 +1463,7 @@ fn word_size() -> u32 { zero!<Word>() }
 "#;
         let (_, imports) = read(source, &options, false)?;
         let parsed = crate::parse_module(source)?;
-        assert!(matches!(parsed.functions[1].body, Expr::Zero(_)));
+        assert!(matches!(parsed.functions[1].body, Expr::Zero { .. }));
         let linked = super::link(&parsed, &options)?.libraries.unwrap().module;
         assert_eq!(
             linked.functions,

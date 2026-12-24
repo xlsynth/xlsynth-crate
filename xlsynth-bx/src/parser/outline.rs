@@ -409,7 +409,7 @@ fn outline_parser(source: &str) -> Result<Parser<'_>, String> {
 pub(super) fn outline_from_tokens<'s>(source: &'s str, tokens: Vec<Token<'s>>) -> Parser<'s> {
     Parser {
         retain_sources: false,
-        needs_block_source: false,
+        needs_body_source: false,
         source,
         last_error: Default::default(),
         editor_spans: None,
@@ -425,8 +425,9 @@ pub(super) fn outline_from_tokens<'s>(source: &'s str, tokens: Vec<Token<'s>>) -
         value_context: ValueContext::Block,
         forward_callables: false,
         instance_names: None,
+        assertion_labels: Default::default(),
         in_function_body: false,
-        in_unit_test: false,
+        test_function: None,
         expression_grammar: ExpressionGrammar::Block,
         type_params: BTreeSet::new(),
         forward_function_types: BTreeSet::new(),
@@ -1114,6 +1115,7 @@ impl Parser<'_> {
         self.expect("{")?;
         self.value_context = ValueContext::DslxItem;
         self.in_function_body = true;
+        self.assertion_labels.clear();
         let body = self.value_scope();
         self.in_function_body = false;
         self.value_context = ValueContext::Block;
@@ -1171,6 +1173,16 @@ mod tests {
     use super::*;
     use std::fs;
     use xlsynth::dslx::{ImportData, parse_and_typecheck};
+
+    #[test]
+    fn reusing_an_assertion_label_in_another_function_keeps_its_scopes() -> Result<(), String> {
+        let source = r#"fn a(x: bool) -> bool { assert!(x, "ok"); x }
+fn b(x: bool) -> bool { assert!(x, "ok"); let y = x; y }"#;
+        let map = parse_dslx_outline_with_locations(source)?.locations;
+        assert!(map.unparsed.is_empty());
+        assert!(map.scopes.iter().any(|s| map.word(source, s.name) == "y"));
+        Ok(())
+    }
 
     #[test]
     fn inferred_constant_names_require_a_complete_initializer() -> Result<(), String> {

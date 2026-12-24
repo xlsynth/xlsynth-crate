@@ -589,13 +589,14 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// arguments become operands of the call to the generated function.
     pub(super) fn parametric_call(
         &mut self,
+        expr: &Expr,
         name: &str,
         parametrics: &[Expr],
         args: &[Expr],
         expected: Option<&Type>,
     ) -> Result<(Type, K), String> {
         if parametrics.is_empty() && !self.decls.function_templates.contains_key(name) {
-            return self.function_call(name, args, expected);
+            return self.function_call(expr, name, args, expected);
         }
         if !self.decls.function_templates.contains_key(name)
             && self.resolver.lookup(name)?.is_some()
