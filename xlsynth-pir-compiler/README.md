@@ -36,6 +36,14 @@ elimination until the graph stops changing. It then sizes the optimized
 body for inlining into its callers. Inlining itself runs once per body.
 Foreign functions and eventful callees stay out of line.
 
+Constant logical shifts become slices with zero padding, and arithmetic
+right shifts become sign extensions of slices. Slices of concatenations
+reuse whole fields and clip only the ends. AND, OR and XOR can combine
+concatenations and zero extensions with different field boundaries. The
+optimizer sweeps the ranges occupied by data, skipping zero padding.
+For values up to 64 bits it splits bitwise operations only when the
+contributing fields can be reused without extra slices.
+
 The local simplifier recognizes leading- and trailing-zero counts and
 finds highest-set-bit indices.
 
