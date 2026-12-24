@@ -138,7 +138,7 @@ impl FunctionLib {
                 "expected 1 to 256 functions".into(),
             ));
         }
-        let builder = jit_builder(&[("opt_level", "speed")])?;
+        let builder = jit_builder()?;
         let mut code = JitCode(Some(JITModule::new(builder)));
         let module = code.0.as_mut().unwrap();
         let mut sig = module.make_signature();

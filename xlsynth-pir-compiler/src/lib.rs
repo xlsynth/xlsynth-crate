@@ -609,13 +609,8 @@ impl PirFunctionCompiler {
     fn jit_module(
         planned: &PlannedFunctions<'_>,
         top: Body<'_>,
-        schedule: NodeSchedule,
     ) -> Result<(JITModule, BTreeMap<String, FuncId>), CompilerError> {
-        let flags = match schedule {
-            NodeSchedule::Interpreter => &[("opt_level", "speed")][..],
-            NodeSchedule::PressureAware => &[],
-        };
-        let mut builder = jit_builder(flags)?;
+        let mut builder = jit_builder()?;
         builder.symbol(
             "xlsynth_pir_record_assert",
             xlsynth_pir_record_assert as *const u8,
@@ -680,7 +675,7 @@ impl PirFunctionCompiler {
         schedule: NodeSchedule,
     ) -> Result<Self, CompilerError> {
         let mut planned = plan_reachable_functions(package, top, schedule)?;
-        let (module, function_ids) = Self::jit_module(&planned, top, schedule)?;
+        let (module, function_ids) = Self::jit_module(&planned, top)?;
         let mut code = JitCode(Some(module));
         let module = code.0.as_mut().unwrap();
         let batches = batch::Kernels::new(module, &planned, None)?;
@@ -1323,7 +1318,7 @@ fn capture_prepared_clif(
     let schedule = NodeSchedule::PressureAware;
     let top = Body::Function(top);
     let planned = plan_reachable_functions(package, top, schedule)?;
-    let (mut module, ids) = PirFunctionCompiler::jit_module(&planned, top, schedule)?;
+    let (mut module, ids) = PirFunctionCompiler::jit_module(&planned, top)?;
     let mut functions = BTreeMap::new();
     let batches = batch::Kernels::new(&mut module, &planned, Some(&mut functions))?;
     let mut literals = LiteralPool::default();
@@ -1673,8 +1668,8 @@ fn normalize_host_aot_triple(mut triple: Triple) -> Triple {
 }
 
 /// Configure the native JIT and platform library calls shared by all frontends.
-fn jit_builder(flags: &[(&str, &str)]) -> Result<JITBuilder, CompilerError> {
-    JITBuilder::with_flags(flags, default_libcall_names())
+fn jit_builder() -> Result<JITBuilder, CompilerError> {
+    JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names())
         .map_err(|error| CompilerError::Backend(error.to_string()))
 }
 
@@ -8933,7 +8928,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn jit_call_to_local_helper_uses_full_address() {
-        let mut module = JITModule::new(JITBuilder::new(default_libcall_names()).unwrap());
+        let mut module = JITModule::new(jit_builder().unwrap());
         let mut context = module.make_context();
         let helper = module
             .declare_function("helper", Linkage::Local, &context.func.signature)
