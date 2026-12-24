@@ -2977,19 +2977,51 @@ fn f(x: bits[129] id=1, y: bits[73] id=2, index: bits[129] id=3) -> ((bits[130],
     );
 }
 
+/// Exercise the all-zero sentinel, each possible index, and competing set bits.
+fn bit_scan_inputs(width: usize) -> Vec<Vec<IrValue>> {
+    let mut inputs = vec![vec![bits(width, 0)], vec![IrValue::all_ones_bits(width)]];
+    for bit in 0..width {
+        let single = IrBits::from_lsb_fn(width, |i| i == bit);
+        inputs.push(vec![IrValue::Bits(single)]);
+    }
+    inputs.push(vec![IrValue::Bits(IrBits::from_lsb_fn(width, |bit| {
+        matches!(bit, 0 | 28 | 63 | 64 | 119)
+    }))]);
+    inputs
+}
+
+/// Recognized scans should avoid scratch for wide one-hot and reversed values.
+#[test]
+fn encoded_one_hot_bit_scans_match_evaluator() {
+    for width in [0usize, 1, 7, 64, 129] {
+        let hot_width = width + 1;
+        let index = format!("bits[{}]", usize::BITS - width.leading_zeros());
+        let ir = format!(
+            r#"package test
+
+fn f(x: bits[{width}] id=1) -> ({index}, {index}, {index}) {{
+  low: bits[{hot_width}] = one_hot(x, lsb_prio=true, id=2)
+  high: bits[{hot_width}] = one_hot(x, lsb_prio=false, id=3)
+  reversed: bits[{width}] = reverse(x, id=4)
+  reversed_low: bits[{hot_width}] = one_hot(reversed, lsb_prio=true, id=5)
+  trailing: {index} = encode(low, id=6)
+  highest: {index} = encode(high, id=7)
+  leading: {index} = encode(reversed_low, id=8)
+  ret result: ({index}, {index}, {index}) = tuple(trailing, highest, leading, id=9)
+}}
+"#
+        );
+        assert_direct_lowering(&ir);
+        assert_matches_evaluator(&ir, &bit_scan_inputs(width));
+    }
+}
+
 /// Exercise the direct lowering at every word boundary, including the
 /// all-zero sentinel and the first and last set bits of a partial word.
 #[test]
 fn direct_extension_bit_scans_match_evaluator() {
     for width in [0usize, 7, 64, 65, 128, 129] {
-        let mut inputs = vec![vec![bits(width, 0)], vec![IrValue::all_ones_bits(width)]];
-        for bit in 0..width {
-            let single = IrBits::from_lsb_fn(width, |i| i == bit);
-            inputs.push(vec![IrValue::Bits(single)]);
-        }
-        inputs.push(vec![IrValue::Bits(IrBits::from_lsb_fn(width, |bit| {
-            matches!(bit, 0 | 28 | 63 | 64 | 119)
-        }))]);
+        let inputs = bit_scan_inputs(width);
         let index_type = format!("bits[{}]", usize::BITS - width.leading_zeros());
         let large_offset = format!("ext_clz(x, offset={}, new_bit_count=130, id=2)", usize::MAX);
         for (ty, expression) in [

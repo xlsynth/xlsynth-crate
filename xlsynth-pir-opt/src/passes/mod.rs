@@ -3,6 +3,7 @@
 //! Transformations of PIR graphs and packages.
 
 pub mod array_alias_rewrite;
+pub mod bit_scan_conversion;
 mod bitwise_simplification;
 pub mod constant_shift_choices;
 mod cse;

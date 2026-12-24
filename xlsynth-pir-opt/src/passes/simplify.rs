@@ -4,7 +4,7 @@
 //! policy, event ordering, or the identity and order of graph input/result
 //! slots.
 
-use super::{bitwise_simplification, cse, dce};
+use super::{bit_scan_conversion, bitwise_simplification, cse, dce};
 use crate::ir_match::try_collect_nary_operands;
 use smallvec::SmallVec;
 use xlsynth_pir::ir::{Binop as B, NaryOp as N, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
@@ -593,6 +593,7 @@ pub fn optimize_graph(
     let max_nodes = g.nodes.len().saturating_mul(2);
     while let Some(mut changed) = fold_and_simplify(g, roots) {
         changed |= cse::eliminate(g, roots);
+        changed |= bit_scan_conversion::recognize_bit_scans(g);
         changed |= bitwise_simplification::simplify(g, params, roots, last_id, max_nodes);
         changed |= dce::remove_dead_graph_nodes(g, params, roots);
         if !changed {
