@@ -13,16 +13,16 @@ use super::{
 use crate::block_inline::{
     collect_block_hierarchy, extract_modeled_block_hierarchy, uniquify_name,
 };
+use crate::instance_path::{ScopedInstancePath, Selection, resolve_targets};
 use crate::ir::{Block, InstantiationKind, MemberType, Package, PackageMember, Type};
-use crate::ir_builder::is_valid_identifier;
 use crate::ir_rebase_ids::{package_max_emitted_node_id, rebase_block_ids_in_place};
-use crate::ir_verify::{InstanceGroup, group_instances_by_source_name};
+use crate::ir_verify::group_instances_by_source_name;
 
-/// A group of instance paths from the original top. Each component matches
-/// all replicas of an explicit `#[instance_name]` in its parent.
+/// One source path per enclosing emitted module, including all replicas
+/// of each explicit `#[instance_name]` along the path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoistSpec {
-    pub instance_paths: Vec<String>,
+    pub target: ScopedInstancePath,
     /// Bind each non-clock port on the selected instances exactly once.
     pub ports: BTreeMap<String, PortBinding>,
     /// Emit one shared implementation, or leave each instance for the caller
@@ -114,7 +114,8 @@ pub struct EmittedModule {
 /// One occurrence relative to the emitted module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModuleInstance {
-    /// Dotted path of explicit instance names relative to the module.
+    /// Dotted source path relative to the module. Unnamed ancestors above
+    /// the start of a match contribute their concrete names.
     /// Unrolled replicas share this path and have distinct wiring paths.
     pub instance_path: String,
     #[serde(flatten)]
@@ -135,7 +136,9 @@ pub fn hoist_paths(
     logic_top: &str,
     hoists: &[HoistSpec],
 ) -> Result<(BTreeMap<String, Package>, ModuleManifest), HoistError> {
-    let requests = collect_requests(logic_top, hoists)?;
+    validate_specs(logic_top, hoists)?;
+    let selection = resolve_targets(package, top, hoists.iter().map(|spec| &spec.target))
+        .map_err(HoistError)?;
     let mut hierarchy = extract_modeled_block_hierarchy(package, top).map_err(HoistError)?;
     let mut hoister = Hoister {
         last_id: package_max_emitted_node_id(&hierarchy),
@@ -151,9 +154,8 @@ pub fn hoist_paths(
     hoister
         .models
         .insert(top.to_owned(), model_interface(blocks[top], top)?);
-    let port_bindings =
-        hoister.collect_port_bindings(&blocks, top, logic_top, hoists, &requests)?;
-    let root = hoister.specialize(&mut hierarchy, top, top, requests)?;
+    let port_bindings = hoister.collect_port_bindings(&blocks, logic_top, hoists, &selection)?;
+    let root = hoister.specialize(&mut hierarchy, &selection, hoists)?;
     hoister.emit(logic_top, top, &root)?;
     let mut emitted = BTreeMap::new();
     let mut used = HashMap::new();
@@ -226,169 +228,200 @@ pub(super) struct HoistTarget<'a> {
     pub(super) external_ports: BTreeSet<&'a str>,
 }
 
-/// Hoist targets keyed by the source path relative to the current block.
-type Requests<'a> = BTreeMap<&'a str, HoistTarget<'a>>;
-
-/// Shared state for recursive specialization of the original hierarchy.
 #[derive(Default)]
-struct Hoister<'a> {
-    instance_groups: HashMap<String, BTreeMap<String, InstanceGroup>>,
-    cache: HashMap<(String, Requests<'a>), String>,
+struct Hoister {
     roots: BTreeMap<String, (String, String)>,
+    // One original path per variant for wiring diagnostics.
+    paths: HashMap<usize, String>,
     models: BTreeMap<String, ModuleInterface>,
     applied: HashMap<String, AppliedBlock>,
     names: HashMap<String, usize>,
     last_id: usize,
 }
 
-impl<'a> Hoister<'a> {
-    /// Validate every path before specialization can reuse a block or analyze
-    /// wiring.
-    fn collect_port_bindings(
+impl Hoister {
+    /// Carry the enclosing emitted boundary and relative source path down
+    /// the selection. Replicas share one binding even when reached through
+    /// several concrete edges. Validate every binding before editing any net.
+    fn collect_port_bindings<'a>(
         &mut self,
         blocks: &HashMap<&str, &Block>,
-        top: &str,
         logic_top: &'a str,
         hoists: &'a [HoistSpec],
-        requests: &Requests<'a>,
+        selection: &Selection,
     ) -> Result<PortBindings<'a>, HoistError> {
-        let mut bindings = HashMap::new();
-        for hoist in hoists {
-            for path in &hoist.instance_paths {
-                let mut module = logic_top;
-                let mut relative = path.as_str();
-                for (i, _) in path.rmatch_indices('.') {
-                    if let Some(parent) = requests.get(&path[..i]) {
-                        module = parent.emit_block.ok_or_else(|| HoistError(format!(
-                            "cannot hoist '{top}.{path}' through a hoist without an emitted module"
-                        )))?;
-                        relative = &path[i + 1..];
-                        break;
+        let mut bindings = PortBindings::new();
+        let mut matched_paths = HashMap::new();
+        let mut contexts = vec![BTreeSet::new(); selection.nodes.len()];
+        contexts[selection.root].insert((Some(logic_top), String::new()));
+        self.paths.insert(
+            selection.root,
+            selection.nodes[selection.root].block.clone(),
+        );
+        for (id, node) in selection.nodes.iter().enumerate().rev() {
+            let block = blocks[node.block.as_str()];
+            for (module, prefix) in std::mem::take(&mut contexts[id]) {
+                for (&index, selected) in &node.children {
+                    let inst = &block.instantiations[index];
+                    let site = inst.source_name.as_ref().unwrap_or(&inst.name);
+                    let relative = format!("{prefix}{site}");
+                    if let Some(child) = selected.nested {
+                        if !self.paths.contains_key(&child) {
+                            self.paths
+                                .insert(child, format!("{}.{site}", self.paths[&id]));
+                        }
+                        let next = match selected.rules.first() {
+                            None => (module, format!("{relative}.")),
+                            Some(&rule) => match &hoists[rule].emit_block {
+                                Some(name) => (Some(name.as_str()), String::new()),
+                                None => (None, format!("{relative}.")),
+                            },
+                        };
+                        contexts[child].insert(next);
                     }
-                }
-                let model = self.resolve_model(blocks, top, path)?;
-                model.validate_bindings(module, relative, &hoist.ports)?;
-                if let Some(previous) = bindings.insert((module, relative), &hoist.ports)
-                    && previous != &hoist.ports
-                {
-                    return Err(HoistError(format!(
-                        "conflicting port bindings for '{relative}' in module '{module}' at '{path}'"
-                    )));
+                    let Some((&rule, others)) = selected.rules.split_first() else {
+                        continue;
+                    };
+                    let module = module.ok_or_else(|| {
+                        HoistError(format!(
+                            "cannot hoist '{relative}' through a hoist without an emitted module"
+                        ))
+                    })?;
+                    // Check every matching rule, including overlaps. The
+                    // relative path omits replica indices and restarts at each
+                    // emit_block.
+                    for &index in &selected.rules {
+                        let first = matched_paths
+                            .entry((module, index))
+                            .or_insert_with(|| relative.clone());
+                        if *first != relative {
+                            return Err(HoistError(format!(
+                                "hoists[{index}] target '{}' matches both '{first}' and '{relative}' in module '{module}'. Use separate hoists with more specific paths",
+                                hoists[index].target
+                            )));
+                        }
+                    }
+                    let spec = &hoists[rule];
+                    if others.iter().any(|&i| {
+                        hoists[i].emit_block != spec.emit_block || hoists[i].ports != spec.ports
+                    }) {
+                        return Err(HoistError(format!(
+                            "conflicting hoists for path '{relative}' in module '{module}'"
+                        )));
+                    }
+                    let model = match self.models.entry(inst.block.clone()) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => e.insert(model_interface(
+                            blocks[inst.block.as_str()],
+                            &format!("{}.{}", block.name, inst.name),
+                        )?),
+                    };
+                    model.validate_bindings(module, &relative, &spec.ports)?;
+                    if let Some(previous) = bindings
+                        .entry(module)
+                        .or_default()
+                        .insert(relative.clone(), &spec.ports)
+                        && previous != &spec.ports
+                    {
+                        return Err(HoistError(format!(
+                            "conflicting port bindings for '{relative}' in module '{module}'"
+                        )));
+                    }
                 }
             }
         }
         Ok(bindings)
     }
 
-    /// Resolve a source path in the original hierarchy, caching groups for
-    /// specialization.
-    fn resolve_model(
-        &mut self,
-        blocks: &HashMap<&str, &Block>,
-        top: &str,
-        path: &str,
-    ) -> Result<&ModuleInterface, HoistError> {
-        let mut block = blocks[top];
-        let mut prefix = top.to_owned();
-        let mut sites = path.split('.').peekable();
-        while let Some(site) = sites.next() {
-            if !self.instance_groups.contains_key(&block.name) {
-                self.instance_groups.insert(
-                    block.name.clone(),
-                    group_instances_by_source_name(block).map_err(HoistError)?,
-                );
-            }
-            let Some(group) = self.instance_groups[&block.name].get(site) else {
-                return Err(HoistError(format!(
-                    "path '{top}.{path}' matches no reachable instance. Each step must match an explicit #[instance_name]"
-                )));
-            };
-            let mut replicas = group
-                .instance_indices
-                .iter()
-                .map(|&i| &block.instantiations[i]);
-            let first = replicas.next().unwrap();
-            let original = &first.block;
-            if let Some(other) = replicas.find(|i| i.block != *original) {
-                return Err(HoistError(format!(
-                    "unimplemented: '{prefix}.{site}' refers to different blocks '{original}' and '{}'",
-                    other.block
-                )));
-            }
-            block = blocks[original.as_str()];
-            if sites.peek().is_none() && !self.models.contains_key(original) {
-                let pin_path = format!("{prefix}.{}", first.name);
-                self.models
-                    .insert(original.clone(), model_interface(block, &pin_path)?);
-            }
-            prefix.push('.');
-            prefix.push_str(site);
-        }
-        Ok(&self.models[&block.name])
-    }
-
-    /// Recursively copy only the blocks on selected paths. Empty requests use
-    /// the original definition, and equal suffixes reuse one implementation.
+    /// Apply the selected edits child-first. Reuse variants whose internal
+    /// wiring agrees even when their enclosing modules name ports differently.
     fn specialize(
         &mut self,
         hierarchy: &mut Package,
-        model: &str,
-        path: &str,
-        requests: Requests<'a>,
+        selection: &Selection,
+        hoists: &[HoistSpec],
     ) -> Result<String, HoistError> {
-        if requests.is_empty() {
-            return Ok(model.to_owned());
-        }
-        let key = (model.to_owned(), requests);
-        if let Some(name) = self.cache.get(&key) {
-            return Ok(name.clone());
-        }
-        let mut block = hierarchy.get_block(model).unwrap().clone();
-        let mut actions = HashMap::new();
-        let mut children = BTreeMap::<_, Requests>::new();
-        let requests = &key.1;
-        for (&request, target) in requests {
-            if let Some((site, tail)) = request.split_once('.') {
-                children
-                    .entry(site)
-                    .or_default()
-                    .insert(tail, target.clone());
-            } else {
-                children.entry(request).or_default();
+        let targets = hoists
+            .iter()
+            .map(|spec| HoistTarget {
+                emit_block: spec.emit_block.as_deref(),
+                external_ports: spec
+                    .ports
+                    .iter()
+                    .filter_map(|(pin, binding)| {
+                        (*binding == PortBinding::External).then_some(pin.as_str())
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        let mut variants = Vec::<String>::new();
+        let mut cache = HashMap::<_, String>::new();
+        for (id, node) in selection.nodes.iter().enumerate() {
+            let model = &node.block;
+            let original = hierarchy.get_block(model).unwrap();
+            let mut actions = BTreeMap::new();
+            for (&index, selected) in &node.children {
+                let child = &original.instantiations[index].block;
+                let implementation = selected.nested.map_or(child, |id| &variants[id]);
+                let action = if let Some(&rule) = selected.rules.first() {
+                    let target = &targets[rule];
+                    if let Some(module) = target.emit_block {
+                        self.emit(module, child, implementation)?;
+                    }
+                    ChildAction::Hoist(target)
+                } else {
+                    ChildAction::Retain {
+                        implementation: implementation.clone(),
+                    }
+                };
+                actions.insert(index, action);
             }
-        }
-        for (site, nested) in children {
-            let child_path = format!("{path}.{site}");
-            let group = &self.instance_groups[model][site];
-            let original = &block.instantiations[group.instance_indices[0]].block;
-            let child = self.specialize(hierarchy, original, &child_path, nested)?;
-            let action = if let Some(target) = requests.get(site) {
-                if let Some(module) = target.emit_block {
-                    self.emit(module, original, &child)?;
+            let key = (model, actions);
+            if let Some(name) = cache.get(&key) {
+                variants.push(name.clone());
+                continue;
+            }
+            let mut block = original.clone();
+            let groups = group_instances_by_source_name(&block).map_err(HoistError)?;
+            // An unnamed ancestor above a match contributes its concrete
+            // name to the manifest. Never gather it into a named replica group.
+            let mut sites = BTreeSet::new();
+            for &index in node.children.keys() {
+                let inst = &block.instantiations[index];
+                if let Some(site) = &inst.source_name {
+                    if sites.insert(site) {
+                        crate::instance_path::check_uniform_site(&block, site, &groups[site])
+                            .map_err(HoistError)?;
+                    }
+                } else if let Some(group) = groups.get(&inst.name)
+                    && group
+                        .instance_indices
+                        .iter()
+                        .any(|i| node.children.contains_key(i))
+                {
+                    return Err(HoistError(format!(
+                        "ambiguous manifest path '{model}.{}' names both an unnamed instance and a source site",
+                        inst.name
+                    )));
                 }
-                ChildAction::Hoist(target)
-            } else {
-                ChildAction::Retain {
-                    implementation: child,
-                }
-            };
-            actions.insert(site, action);
+            }
+            let applied = apply_block(
+                &mut block,
+                &self.paths[&id],
+                &key.1,
+                &groups,
+                &self.applied,
+                &self.models,
+                &mut self.last_id,
+            )?;
+            block.name = uniquify_name(model, &mut self.names);
+            let name = block.name.clone();
+            self.applied.insert(name.clone(), applied);
+            hierarchy.members.push(PackageMember::Block(block));
+            cache.insert(key, name.clone());
+            variants.push(name);
         }
-        let applied = apply_block(
-            &mut block,
-            path,
-            &actions,
-            &self.instance_groups[model],
-            &self.applied,
-            &self.models,
-            &mut self.last_id,
-        )?;
-        block.name = uniquify_name(model, &mut self.names);
-        let name = block.name.clone();
-        self.applied.insert(name.clone(), applied);
-        hierarchy.members.push(PackageMember::Block(block));
-        self.cache.insert(key, name.clone());
-        Ok(name)
+        Ok(variants.swap_remove(selection.root))
     }
 
     /// Register an emitted name. All uses must select the same original
@@ -412,12 +445,7 @@ impl<'a> Hoister<'a> {
     }
 }
 
-/// Index hoists by source path. The specialization key includes the emitted
-/// block and external pins. Each emitted module assigns its own port names.
-fn collect_requests<'a>(
-    logic_top: &str,
-    hoists: &'a [HoistSpec],
-) -> Result<Requests<'a>, HoistError> {
+fn validate_specs(logic_top: &str, hoists: &[HoistSpec]) -> Result<(), HoistError> {
     if hoists.is_empty() {
         return Err(HoistError("specify at least one hoist".into()));
     }
@@ -428,39 +456,12 @@ fn collect_requests<'a>(
             return Err(HoistError(format!("invalid logic module name '{name}'")));
         }
     }
-    let mut paths = BTreeMap::new();
-    for hoist in hoists {
-        if hoist.instance_paths.is_empty() {
-            return Err(HoistError("each hoist requires at least one path".into()));
-        }
-        let target = HoistTarget {
-            emit_block: hoist.emit_block.as_deref(),
-            external_ports: hoist
-                .ports
-                .iter()
-                .filter_map(|(pin, binding)| {
-                    (*binding == PortBinding::External).then_some(pin.as_str())
-                })
-                .collect(),
-        };
-        for path in &hoist.instance_paths {
-            if !path.split('.').all(is_valid_identifier) {
-                return Err(HoistError(format!(
-                    "invalid path '{path}': expected dot-separated #[instance_name] values"
-                )));
-            }
-            if let Some(previous) = paths.insert(path.as_str(), target.clone())
-                && previous != target
-            {
-                return Err(HoistError(format!("conflicting hoists for path '{path}'")));
-            }
-        }
-    }
-    Ok(paths)
+    Ok(())
 }
 
 /// Bindings keyed by emitted module name and source path within that module.
-pub(super) type PortBindings<'a> = HashMap<(&'a str, &'a str), &'a BTreeMap<String, PortBinding>>;
+pub(super) type PortBindings<'a> =
+    HashMap<&'a str, HashMap<String, &'a BTreeMap<String, PortBinding>>>;
 
 /// Separate RTL compilation of two modules must not redeclare a shared
 /// helper. Preserve instance names and reserve module names across packages.

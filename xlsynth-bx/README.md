@@ -2529,50 +2529,60 @@ replica metadata.
 
 ### Selecting named instances for hoisting
 
-Naming a child leaves the hierarchy intact. Each path component passed
-to [`ir-hoist`](../xlsynth-driver/README.md#ir-hoist) must match an
-explicit `#[instance_name("...")]` attribute in BX.
+Naming a child leaves the hierarchy intact. [`ir-block-hoist`](../xlsynth-driver/README.md#ir-block-hoist)
+and [`ir-block-replace`](../xlsynth-driver/README.md#ir-block-replace) share the
+same [scoped paths](../xlsynth-driver/README.md#scoped-instance-paths).
+An optional `scope` names a concrete block exactly as printed in PIR.
+Each path component must match an explicit `#[instance_name("...")]`
+attribute in BX.
 In the example above, `left` selects the first block instantiation.
 Neither the result binding `a` nor the implicit hardware name `b` is
 selectable.
 
-The [RGB pipeline example](../xlsynth-driver/tests/ir_hoist_cli.rs) in
+The [RGB pipeline example](../xlsynth-driver/tests/ir_block_hoist_cli.rs) in
 `RGB_PIPELINE` runs a transform three times on each color channel.
 Save its BX source as `rgb.bx` and the following
-[protobuf configuration](../xlsynth-driver/proto/hoist.proto) as
+[protobuf configuration](../xlsynth-driver/proto/block_transforms.proto) as
 `hoists.textproto`.
 
 ```textproto
 hoists {
-  instance_paths: "red"
+  target { path: ["red"] }
   emit_block: "channel_impl"
   ports { instance_port: "x" external: true }
   ports { instance_port: "out" hoisted_port: "red_result" }
 }
 hoists {
-  instance_paths: "blue"
+  target { path: ["blue"] }
   emit_block: "channel_impl"
   ports { instance_port: "x" external: true }
   ports { instance_port: "out" hoisted_port: "blue_result" }
 }
 hoists {
-  instance_paths: ["red.step.bias", "blue.step.bias"]
+  target { path: ["red", "step", "bias"] }
+  ports { instance_port: "x" hoisted_port: "bias_input" }
+  ports { instance_port: "out" hoisted_port: "bias_output" }
+}
+hoists {
+  target { path: ["blue", "step", "bias"] }
   ports { instance_port: "x" hoisted_port: "bias_input" }
   ports { instance_port: "out" hoisted_port: "bias_output" }
 }
 ```
 
-Every path starts at the selected top. The first two entries hoist
+These paths can match anywhere in the hierarchy. In this example,
+only the top instantiates `red` and `blue`. The first two entries hoist
 `red` and `blue` and share one `channel_impl` definition. Each names a
 different input on the remaining mixer logic, `red_result` or
 `blue_result`. The channel inputs come directly from the wrapper, so
-they need no new logic ports. The green channel stays intact.
+they need no new logic ports.
 
 Bind each non-clock `instance_port` exactly once. Here `external: true`
 connects `x` to the original wrapper input. That input can also feed the
 remaining mixer logic. The `hoisted_port` on `out` creates a mixer input
-for the channel result. The third request uses the same bindings for the
-increment ports inside both channels.
+for the channel result. The last two requests both select `step.bias`
+relative to `channel_impl` and use the same port names there. Including
+`red` or `blue` in each target keeps the green channel's increments intact.
 
 `emit_block` independently controls who supplies the implementation.
 Omitting it leaves the increment implementation to the caller.
@@ -2583,20 +2593,20 @@ example, `red.step.bias` selects the increment in `step_0`, `step_1` and
 different uses of a definition require different hoists. At each selected
 step, replicas within a parent must reference the same concrete block.
 For example, BX can instantiate `transform<i>` in an unrolled loop, but
-`ir-hoist` reports an unimplemented operation if the selected replicas
+`ir-block-hoist` reports an unimplemented operation if the selected replicas
 refer to different specializations.
 
 ```sh
 xlsynth-driver bx2ir rgb.bx > rgb.ir
-xlsynth-driver ir-hoist rgb.ir --logic-top=mixer --output-dir=out --hoists=hoists.textproto
+xlsynth-driver ir-block-hoist rgb.ir --logic-top=mixer --output-dir=out --hoists=hoists.textproto
 xlsynth-driver block2sv out/mixer.block.ir > out/mixer.sv
 xlsynth-driver block2sv out/channel_impl.block.ir > out/channel_impl.sv
 ```
 
 `rgb.ir` contains the complete executable design. Keep it in PIR format so
-`ir-hoist` can read the source names. The command writes the shared channel
+`ir-block-hoist` can read the source names. The command writes the shared channel
 implementation to `out/channel_impl.block.ir` and the remaining logic to
-`out/mixer.block.ir`. Use `--ir-format=xls-compatible` on `ir-hoist` to
+`out/mixer.block.ir`. Use `--ir-format=xls-compatible` on `ir-block-hoist` to
 omit source names and replica metadata from these outputs after path
 resolution. The wiring manifest is independent of the output format.
 
@@ -2604,9 +2614,8 @@ List order has no effect. Each instance is exposed at the nearest
 enclosing emitted module, or at the top if none is selected. Paths
 sharing an emitted module name must resolve to the same concrete block
 with the same nested hoists and port bindings. Use separate module
-names for different implementations. Separate paths in a hoist without
-`emit_block` may select different block specializations. Unmatched paths
-and conflicting hoists fail the build.
+names for different implementations. Unmatched paths and conflicting
+hoists fail the build.
 
 The version 5 manifest in `out/manifest.json` describes how to reconnect
 each entry in `modules`.
@@ -2648,7 +2657,7 @@ a block that returns `y`. The wrapper connects both data ports directly.
 
 ```textproto
 hoists {
-  instance_paths: "pipe"
+  target { path: ["pipe"] }
   ports { instance_port: "d" external: true }
   ports { instance_port: "out" external: true }
 }
