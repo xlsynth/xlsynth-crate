@@ -49,6 +49,105 @@ fn check_optimization(original: Fn) -> Result<Fn, Box<dyn Error>> {
 }
 
 #[test]
+fn overlapping_writes_reconstruct_the_source() -> Result<(), Box<dyn Error>> {
+    let mut b = FnBuilder::new("overlap");
+    let base = b.param("base", Type::Bits(8))?;
+    let x = b.param("x", Type::Bits(8))?;
+    let zero = b.literal(IrValue::make_ubits(3, 0)?)?;
+    let four = b.literal(IrValue::make_ubits(3, 4)?)?;
+    let lo = b.bit_slice(x, 0, 6)?;
+    let hi = b.bit_slice(x, 4, 4)?;
+    let first = b.bit_slice_update(base, zero, lo)?;
+    let result = b.bit_slice_update(first, four, hi)?;
+    let f = check_optimization(b.build(result)?)?;
+    assert_eq!(f.ret_node_ref, Some(f.params[1]));
+    Ok(())
+}
+
+#[test]
+fn concatenate_adjacent_slices_into_one_partial_slice() -> Result<(), Box<dyn Error>> {
+    let mut b = FnBuilder::new("adjacent");
+    let x = b.param("x", Type::Bits(72))?;
+    let lo = b.bit_slice(x, 5, 2)?;
+    let mid = b.bit_slice(x, 7, 55)?;
+    let hi = b.bit_slice(x, 62, 7)?;
+    let result = b.concat(&[hi, mid, lo])?;
+    let f = check_optimization(b.build(result)?)?;
+    assert_eq!(
+        f.get_node(f.ret_node_ref.unwrap()).payload,
+        P::BitSlice {
+            arg: f.params[0],
+            start: 5,
+            width: 64
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn merge_bitwise_slices_with_permuted_operands() -> Result<(), Box<dyn Error>> {
+    for (op, apply) in [
+        (NaryOp::And, FnBuilder::and as fn(&mut FnBuilder, _, _) -> _),
+        (NaryOp::Or, FnBuilder::or),
+        (NaryOp::Xor, FnBuilder::xor),
+    ] {
+        let mut b = FnBuilder::new("bitwise_slices");
+        let x = b.param("x", Type::Bits(8))?;
+        let y = b.param("y", Type::Bits(8))?;
+        let xl = b.bit_slice(x, 0, 5)?;
+        let yl = b.bit_slice(y, 0, 5)?;
+        let yh = b.bit_slice(y, 5, 3)?;
+        let xh = b.bit_slice(x, 5, 3)?;
+        let lo = apply(&mut b, xl, yl)?;
+        let hi = apply(&mut b, yh, xh)?;
+        let result = b.concat(&[hi, lo])?;
+        let f = check_optimization(b.build(result)?)?;
+        let P::Nary(actual, args) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected one full-width {op:?}")
+        };
+        assert_eq!(*actual, op);
+        assert_eq!(args.len(), 2);
+        assert!(f.params.iter().all(|p| args.contains(p)));
+    }
+    Ok(())
+}
+
+#[test]
+fn bitwise_slices_of_concats_reach_a_fixed_point() -> Result<(), Box<dyn Error>> {
+    // Both eight-bit slices cross an input boundary. The merged XOR can
+    // distribute again, but only over the three original fields.
+    let mut b = FnBuilder::new("concat_sources");
+    let x0 = b.param("x0", Type::Bits(4))?;
+    let x1 = b.param("x1", Type::Bits(8))?;
+    let x2 = b.param("x2", Type::Bits(4))?;
+    let y0 = b.param("y0", Type::Bits(4))?;
+    let y1 = b.param("y1", Type::Bits(8))?;
+    let y2 = b.param("y2", Type::Bits(4))?;
+    let x = b.concat(&[x2, x1, x0])?;
+    let y = b.concat(&[y2, y1, y0])?;
+    let xl = b.bit_slice(x, 0, 8)?;
+    let yl = b.bit_slice(y, 0, 8)?;
+    let xh = b.bit_slice(x, 8, 8)?;
+    let yh = b.bit_slice(y, 8, 8)?;
+    let lo = b.xor(xl, yl)?;
+    let hi = b.xor(xh, yh)?;
+    let result = b.concat(&[hi, lo])?;
+    let f = check_optimization(b.build(result)?)?;
+    let P::Nary(NaryOp::Concat, fields) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+        panic!("expected the XOR distributed over the input fields")
+    };
+    assert_eq!(fields.len(), 3);
+    assert!(
+        fields
+            .iter()
+            .all(|&r| matches!(f.get_node(r).payload, P::Nary(NaryOp::Xor, _)))
+    );
+    let once = f.to_string();
+    assert_eq!(check_optimization(f)?.to_string(), once);
+    Ok(())
+}
+
+#[test]
 fn split_a_wide_write_and_fill_multiple_gaps_from_the_base() -> Result<(), Box<dyn Error>> {
     // Writing [95, 162) last leaves both ends of [62, 195) visible.
     let f = check_optimization(build_chain(

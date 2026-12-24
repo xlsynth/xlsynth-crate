@@ -5,8 +5,8 @@
 //! slots.
 
 use super::{
-    append_operation, bit_scan_conversion, bit_slice_update_coalescing, bitvector_wiring,
-    bitwise_simplification, cse, dce, rebuild_graph_with_insertions,
+    append_operation, bit_scan_conversion, bitvector_wiring, bitwise_simplification, cse, dce,
+    rebuild_graph_with_insertions,
 };
 use smallvec::SmallVec;
 use xlsynth_pir::ir::{
@@ -892,7 +892,14 @@ pub fn simplify_callee_for_map(f: &mut xlsynth_pir::ir::Fn, last_id: &mut usize)
     }
     let mut slice_edges = initialize_wiring(g, last_id);
     let max_nodes = g.nodes.len().saturating_mul(2);
-    if bitvector_wiring::simplify(g, &mut f.params, roots, last_id, &mut slice_edges) {
+    if bitvector_wiring::simplify(
+        g,
+        &mut f.params,
+        roots,
+        last_id,
+        &mut slice_edges,
+        max_nodes,
+    ) {
         bitwise_simplification::simplify(g, &mut f.params, roots, last_id, max_nodes);
         // Forward identities and fold any constant fields exposed by wiring.
         fold_and_simplify(g, roots, None);
@@ -940,8 +947,8 @@ pub fn optimize_graph_with_pure_callees(
         changed |= apply_expansions(g, params, roots, last_id, &mut expansions);
         changed |= cse::eliminate(g, roots, &is_pure);
         changed |= bit_scan_conversion::recognize_bit_scans(g);
-        changed |= bit_slice_update_coalescing::simplify(g, params, roots, last_id, max_nodes);
-        changed |= bitvector_wiring::simplify(g, params, roots, last_id, &mut slice_edges);
+        changed |=
+            bitvector_wiring::simplify(g, params, roots, last_id, &mut slice_edges, max_nodes);
         changed |= bitwise_simplification::simplify(g, params, roots, last_id, max_nodes);
         changed |= dce::remove_dead_graph_nodes(g, params, roots, &is_pure);
         if !changed {

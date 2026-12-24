@@ -6,12 +6,10 @@
 //! `base[7:8] ++ hi ++ base[3:5] ++ lo ++ base[0:1]`.
 //! Later writes take precedence wherever fields overlap.
 
+use super::bitvector_wiring::Slice;
 use super::simplify::get_literal_index;
-use super::{append_operation, rebuild_graph_with_insertions};
-use smallvec::{SmallVec, smallvec};
 use std::collections::BTreeMap;
-use xlsynth_pir::ir::{NaryOp, NodeGraph, NodePayload as P, NodeRef, PosData, Type, Unop};
-use xlsynth_pir::live_graph::compute_live_use_counts;
+use xlsynth_pir::ir::{NodeGraph, NodePayload as P, NodeRef};
 
 /// A nonempty write, clipped to the destination. The input bit at a given
 /// destination position is at that position minus the original offset.
@@ -49,263 +47,79 @@ impl Write {
     }
 }
 
-/// Adjacent slices of the same operands, possibly combined by a bitwise
-/// operation. Reuse the original node only for a whole, unmerged value.
-struct Field {
-    reuse: Option<NodeRef>,
-    width: usize,
-    op: Option<NaryOp>,
-    slices: SmallVec<[(NodeRef, usize); 2]>,
-}
-
-impl Field {
-    /// A split write uses only the surviving slice of its value. Keep its
-    /// computation shared even if other slices of that write also survive.
-    fn from_piece(g: &NodeGraph, value: NodeRef, start: usize, width: usize) -> Self {
-        if width != g.get_node_ty(value).bit_count() {
-            return Self {
-                reuse: None,
-                width,
-                op: None,
-                slices: smallvec![(value, start)],
-            };
-        }
-        let mut field = Self {
-            reuse: Some(value),
-            width,
-            op: None,
-            slices: smallvec![],
-        };
-        match &g.get_node(value).payload {
-            P::BitSlice { arg, start, .. } => field.slices.push((*arg, *start)),
-            // Only operations acting independently on each pair of bits
-            // commute with joining adjacent fields.
-            P::Nary(
-                op @ (NaryOp::And | NaryOp::Or | NaryOp::Xor | NaryOp::Nand | NaryOp::Nor),
-                args,
-            ) if args.len() == 2 => {
-                for &r in args {
-                    let P::BitSlice { arg, start, .. } = g.get_node(r).payload else {
-                        field.slices.clear();
-                        return field;
-                    };
-                    field.slices.push((arg, start));
-                }
-                // The extracts may appear in different orders at different
-                // offsets.
-                field
-                    .slices
-                    .sort_unstable_by_key(|(r, start)| (r.index, *start));
-                field.op = Some(*op);
-            }
-            // Opaque write values are still usable as individual concat fields.
-            _ => {}
-        }
-        field
+/// Walk a maximal single-use chain backwards, marking each writer as
+/// consumed in the live counts. A shared prefix remains a separate value.
+/// Replay the writes oldest first, keeping just the visible field boundaries.
+/// Each write adds at most two boundaries and each is removed at most once,
+/// so planning n writes costs O(n log n) time and O(n) space.
+pub(super) fn plan_bit_slice_updates(
+    g: &NodeGraph,
+    mut base: NodeRef,
+    uses: &mut [usize],
+) -> Option<Vec<Slice>> {
+    if uses[base.index] == 0 {
+        return None;
     }
-
-    /// Join low and high pieces only if each source advances by the same
-    /// distance as the destination.
-    fn extend(&mut self, high: &Self) -> bool {
-        if self.slices.is_empty()
-            || self.op != high.op
-            || self.slices.len() != high.slices.len()
-            || !self
-                .slices
-                .iter()
-                .zip(&high.slices)
-                .all(|(&(arg, lo), &(next, hi))| {
-                    arg == next && lo.checked_add(self.width) == Some(hi)
-                })
-        {
-            return false;
-        }
-        self.reuse = None;
-        self.width += high.width;
-        true
-    }
-
-    fn extra_nodes(&self, g: &NodeGraph) -> usize {
-        if self.reuse.is_some() {
-            return 0;
-        }
-        usize::from(self.op.is_some())
-            + self
-                .slices
-                .iter()
-                .filter(|(r, _)| g.get_node_ty(*r).bit_count() != self.width)
-                .count()
-    }
-
-    fn emit(
-        self,
-        g: &mut NodeGraph,
-        mapping: &[NodeRef],
-        pos: &Option<PosData>,
-        last_id: &mut usize,
-    ) -> NodeRef {
-        if let Some(value) = self.reuse {
-            return mapping[value.index];
-        }
-        let width = self.width;
-        let mut parts = self.slices.into_iter().map(|(src, start)| {
-            let arg = mapping[src.index];
-            if g.get_node_ty(arg).bit_count() == width {
-                arg
-            } else {
-                append_operation(
-                    g,
-                    Type::Bits(width),
-                    P::BitSlice { arg, start, width },
-                    pos,
-                    last_id,
-                )
-            }
-        });
-        let Some(op) = self.op else {
-            return parts.next().expect("a merged field has a source");
-        };
-        let payload = P::Nary(op, parts.collect());
-        append_operation(g, Type::Bits(width), payload, pos, last_id)
-    }
-}
-
-/// Disjoint visible fields of a complete word, in increasing bit order.
-struct Plan {
-    fields: Vec<Field>,
-}
-
-impl Plan {
-    /// Each boundary names the write that supplies bits up to the next
-    /// boundary. Starting with the base word fills gaps automatically.
-    fn combine(g: &NodeGraph, base: NodeRef, writes: &[Write]) -> Self {
-        let width = g.get_node_ty(base).bit_count();
-        let original = Write {
-            offset: 0,
-            value: base,
-            width,
-        };
-        let mut pieces = BTreeMap::from([(0, original)]);
-        // The graph walk collected writes newest first. Replay them in
-        // program order so the last write to each bit wins. Preserve the
-        // previous source at the high end before removing covered boundaries.
-        for &write in writes.iter().rev() {
-            let end = write.offset + write.width;
-            if end < width {
-                let (_, &suffix) = pieces
-                    .range(..=end)
-                    .next_back()
-                    .expect("the first piece starts at bit zero");
-                pieces.insert(end, suffix);
-            }
-            while let Some((&key, _)) = pieces.range(write.offset..end).next() {
-                pieces.remove(&key);
-            }
-            pieces.insert(write.offset, write);
-        }
-        let mut fields: Vec<Field> = Vec::with_capacity(pieces.len());
-        let mut pieces = pieces.into_iter().peekable();
-        while let Some((start, source)) = pieces.next() {
-            let end = pieces.peek().map_or(width, |&(next, _)| next);
-            let field = Field::from_piece(g, source.value, start - source.offset, end - start);
-            if !fields.last_mut().is_some_and(|f| f.extend(&field)) {
-                fields.push(field);
-            }
-        }
-        Self { fields }
-    }
-
-    fn extra_nodes(&self, g: &NodeGraph) -> usize {
-        self.fields.iter().map(|f| f.extra_nodes(g)).sum()
-    }
-
-    /// The final update node becomes the concat, with the high field first.
-    fn emit(
-        self,
-        g: &mut NodeGraph,
-        mapping: &[NodeRef],
-        pos: &Option<PosData>,
-        last_id: &mut usize,
-    ) -> P {
-        let parts: Vec<_> = self
-            .fields
-            .into_iter()
-            .rev()
-            .map(|f| f.emit(g, mapping, pos, last_id))
-            .collect();
-        if parts.len() == 1 {
-            P::Unop(Unop::Identity, parts[0])
-        } else {
-            P::Nary(NaryOp::Concat, parts)
+    let mut writes = Vec::new();
+    while let Some((arg, write)) = Write::recognize(g, base) {
+        uses[base.index] = 0;
+        writes.push(write);
+        base = arg;
+        if uses[base.index] != 1 {
+            break;
         }
     }
-}
-
-/// Partition the live graph into maximal single-use chains before mutation.
-/// Each write inserts at most two boundaries, each removed at most once.
-/// Planning n writes takes O(n log n) time and O(n) space across all chains.
-pub(super) fn simplify(
-    g: &mut NodeGraph,
-    params: &mut [NodeRef],
-    roots: &mut [NodeRef],
-    last_id: &mut usize,
-    max_nodes: usize,
-) -> bool {
-    if !g
-        .nodes
-        .iter()
-        .any(|n| matches!(n.payload, P::BitSliceUpdate { .. }))
-    {
-        return false;
+    if writes.len() < 2 {
+        return None;
     }
-    let Some(mut uses) = compute_live_use_counts(g, roots) else {
-        return false;
+    let width = g.get_node_ty(base).bit_count();
+    let original = Write {
+        offset: 0,
+        value: base,
+        width,
     };
-    let space = max_nodes.saturating_sub(g.nodes.len());
-    let mut extra = 0;
-    let mut plans = vec![];
-    let mut writes = vec![];
-    for i in (0..g.nodes.len()).rev() {
-        if uses[i] == 0 || !matches!(g.nodes[i].payload, P::BitSliceUpdate { .. }) {
-            continue;
+    let mut pieces = BTreeMap::from([(0, original)]);
+    // Preserve the source at the high end before removing covered boundaries.
+    for &write in writes.iter().rev() {
+        let end = write.offset + write.width;
+        if end < width {
+            let (_, &suffix) = pieces
+                .range(..=end)
+                .next_back()
+                .expect("the first piece starts at bit zero");
+            pieces.insert(end, suffix);
         }
-        writes.clear();
-        let mut base = NodeRef { index: i };
-        while let Some((arg, w)) = Write::recognize(g, base) {
-            uses[base.index] = 0;
-            writes.push(w);
-            base = arg;
-            if uses[base.index] != 1 {
-                break;
-            }
+        while let Some((&key, _)) = pieces.range(write.offset..end).next() {
+            pieces.remove(&key);
         }
-        if writes.len() >= 2 {
-            let plan = Plan::combine(g, base, &writes);
-            let cost = plan.extra_nodes(g);
-            if cost <= space - extra {
-                plans.push((i, plan));
-                extra += cost;
-            }
-        }
+        pieces.insert(write.offset, write);
     }
-    if plans.is_empty() {
-        return false;
+
+    // Concat takes the most significant field first. Unwritten gaps
+    // still point at the original word.
+    let mut end = width;
+    let mut fields = Vec::with_capacity(pieces.len());
+    for (start, source) in pieces.into_iter().rev() {
+        fields.push(Slice {
+            arg: source.value,
+            start: start - source.offset,
+            width: end - start,
+        });
+        end = start;
     }
-    let mut plans = plans.into_iter().rev().peekable();
-    rebuild_graph_with_insertions(g, params, roots, extra, |g, i, node, mapping| {
-        if let Some((_, plan)) = plans.next_if(|(index, _)| *index == i) {
-            let replacement = plan.emit(g, mapping, &node.pos, last_id);
-            node.replace_payload(replacement);
-        }
-    });
-    true
+    Some(fields)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::passes::simplify::optimize_graph;
-    use xlsynth_pir::{IrValue, ir::Fn, ir_eval::eval_fn, ir_parser::Parser};
+    use xlsynth_pir::{
+        IrValue,
+        ir::{Fn, NaryOp},
+        ir_eval::eval_fn,
+        ir_parser::Parser,
+    };
 
     /// Check every input of a small function before inspecting the rewrite.
     fn check(ir: &str) -> Fn {
@@ -432,13 +246,23 @@ mod tests {
         let P::Nary(NaryOp::Concat, parts) = &f.get_node(fields[1]).payload else {
             panic!("expected the partial update to become a concat")
         };
-        assert_eq!(parts.len(), 3);
+        // The low bit forwarded from the shared update also comes from b.
+        // Join it with the next two writes, leaving just a[3:4] ++ b[0:3].
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            f.get_node(parts[0]).payload,
+            P::BitSlice {
+                arg: f.params[0],
+                start: 3,
+                width: 1
+            }
+        );
         assert_eq!(
             f.get_node(parts[1]).payload,
             P::BitSlice {
                 arg: f.params[1],
-                start: 1,
-                width: 2
+                start: 0,
+                width: 3
             }
         );
     }

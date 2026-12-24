@@ -45,8 +45,15 @@ optimizer sweeps the ranges occupied by data, skipping zero padding.
 For values up to 64 bits it splits bitwise operations only when the
 contributing fields can be reused without extra slices.
 
-The local simplifier combines bit-slice updates, recognizes leading- and
-trailing-zero counts, and finds highest-set-bit indices.
+The same wiring pass replaces chains of fixed-position bit-slice updates
+with a concat of the surviving fields. Later updates win on overlaps and
+gaps retain the original bits. For both new and existing concats it joins
+adjacent slices of the same source and matching bitwise operations on
+aligned slices. This runs before map formation as well as during local
+simplification.
+
+The local simplifier recognizes leading- and trailing-zero counts and
+finds highest-set-bit indices.
 It replaces single-use chains of constant-index writes covering a whole
 array with an array constructor. Later writes to the same index win.
 Partial writes retain the original array. The JIT can merge identical
