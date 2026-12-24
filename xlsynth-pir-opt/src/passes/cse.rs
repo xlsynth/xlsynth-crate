@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Local common subexpression elimination for pure PIR operations.
-//! Keep calls, events, parameters and all state or port operations distinct.
+//! Keep effectful and unresolved calls, events, parameters and state distinct.
 
 use super::simplify::redirect_aliases;
 use std::collections::HashMap;
@@ -22,32 +22,57 @@ fn canonicalize_commutative_operands(payload: &mut P) -> bool {
     true
 }
 
-/// Only merge known pure operations. New operations require explicit opt-in.
-fn is_cse_candidate(payload: &P) -> bool {
-    matches!(
-        payload,
+/// Require an explicit CSE policy for every PIR operation.
+fn is_cse_candidate(payload: &P, is_pure: &impl Fn(&str) -> bool) -> bool {
+    match payload {
+        P::Invoke { .. } | P::Map { .. } | P::CountedFor { .. } => {
+            payload.callee_name().is_some_and(is_pure)
+        }
         P::Literal(_)
-            | P::BitSlice { .. }
-            | P::TupleIndex { .. }
-            | P::Nary(..)
-            | P::Unop(..)
-            | P::Binop(..)
-            | P::ArrayIndex { .. }
-            | P::ArrayUpdate { .. }
-            | P::ZeroExt { .. }
-            | P::SignExt { .. }
-            | P::DynamicBitSlice { .. }
-            | P::BitSliceUpdate { .. }
-            | P::Tuple(..)
-            | P::Array(..)
-            | P::ArraySlice { .. }
-            | P::Sel { .. }
-            | P::PrioritySel { .. }
-            | P::ExtClz { .. }
-            | P::ExtPrioEncode { .. }
-            | P::OneHot { .. }
-            | P::OneHotSel { .. }
-    )
+        | P::BitSlice { .. }
+        | P::TupleIndex { .. }
+        | P::Nary(..)
+        | P::Unop(..)
+        | P::Binop(..)
+        | P::ArrayIndex { .. }
+        | P::ArrayUpdate { .. }
+        | P::ZeroExt { .. }
+        | P::SignExt { .. }
+        | P::DynamicBitSlice { .. }
+        | P::BitSliceUpdate { .. }
+        | P::Tuple(..)
+        | P::Array(..)
+        | P::ArrayConcat(..)
+        | P::ArraySlice { .. }
+        | P::Sel { .. }
+        | P::PrioritySel { .. }
+        | P::Decode { .. }
+        | P::Encode { .. }
+        | P::ExtCarryOut { .. }
+        | P::ExtClz { .. }
+        | P::ExtPrioEncode { .. }
+        | P::ExtNormalizeLeft { .. }
+        | P::ExtMaskLow { .. }
+        | P::ExtNaryAdd { .. }
+        | P::OneHot { .. }
+        | P::OneHotSel { .. } => true,
+        P::Nil
+        | P::Param
+        | P::InputPort { .. }
+        | P::OutputPort { .. }
+        | P::ExtInoutPort { .. }
+        | P::ExtInoutRead { .. }
+        | P::ExtInoutDrive { .. }
+        | P::ExtInstantiationInout { .. }
+        | P::InstantiationInput { .. }
+        | P::InstantiationOutput { .. }
+        | P::RegisterRead { .. }
+        | P::RegisterWrite { .. }
+        | P::AfterAll(..)
+        | P::Assert { .. }
+        | P::Trace { .. }
+        | P::Cover { .. } => false,
+    }
 }
 
 /// Find candidate matches by hash, then confirm equality before forwarding.
@@ -59,7 +84,11 @@ fn compute_fingerprint(node: &Node) -> u64 {
 }
 
 /// Forward consumers to the earliest equivalent expression in node order.
-pub(super) fn eliminate(g: &mut NodeGraph, roots: &mut [NodeRef]) -> bool {
+pub(super) fn eliminate(
+    g: &mut NodeGraph,
+    roots: &mut [NodeRef],
+    is_pure: &impl Fn(&str) -> bool,
+) -> bool {
     let mut seen = HashMap::<u64, NodeRef>::new();
     let mut reordered = false;
     let redirected = redirect_aliases(g, roots, |g, r| {
@@ -68,7 +97,7 @@ pub(super) fn eliminate(g: &mut NodeGraph, roots: &mut [NodeRef]) -> bool {
         if let P::Unop(Unop::Identity, x) = n.payload {
             return Some(x);
         }
-        if !is_cse_candidate(&n.payload) {
+        if !is_cse_candidate(&n.payload, is_pure) {
             return None;
         }
         let prior = *seen.entry(compute_fingerprint(n)).or_insert(r);
@@ -100,7 +129,7 @@ mod tests {
         )
         .parse_fn()
         .unwrap();
-        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice());
+        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice(), &|_| false);
         let P::Tuple(v) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
             panic!("expected the result tuple")
         };
@@ -126,7 +155,7 @@ mod tests {
         )
         .parse_fn()
         .unwrap();
-        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice());
+        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice(), &|_| false);
         let P::Tuple(v) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
             panic!("expected the result tuple")
         };
@@ -134,6 +163,44 @@ mod tests {
         assert_eq!(v[0], v[1]);
         assert_ne!(v[2], v[3]);
         assert_ne!(v[4], v[5]);
+    }
+
+    #[test]
+    fn merge_matching_encodes_array_concats_and_extensions() {
+        for (ty, op, args, other) in [
+            ("bits[3]", "encode", "x", "y"),
+            ("bits[8][4]", "array_concat", "a, b", "b, a"),
+            ("bits[1]", "ext_carry_out", "x, y, cin", "x, x, cin"),
+            (
+                "bits[8]",
+                "ext_normalize_left",
+                "x, shift_offset=0, normalized_bit_count=8",
+                "x, shift_offset=1, normalized_bit_count=8",
+            ),
+            ("bits[8]", "ext_mask_low", "x", "y"),
+            (
+                "bits[8]",
+                "ext_nary_add",
+                "x, signed=[false], negated=[false]",
+                "x, signed=[false], negated=[true]",
+            ),
+        ] {
+            let source = format!(
+                r#"fn f(x: bits[8] id=1, y: bits[8] id=2, cin: bits[1] id=3, a: bits[8][2] id=4, b: bits[8][2] id=5) -> ({ty}, {ty}, {ty}) {{
+  first: {ty} = {op}({args}, id=6)
+  second: {ty} = {op}({args}, id=7)
+  other: {ty} = {op}({other}, id=8)
+  ret out: ({ty}, {ty}, {ty}) = tuple(first, second, other, id=9)
+}}"#
+            );
+            let mut f = Parser::new(&source).parse_fn().unwrap();
+            eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice(), &|_| false);
+            let P::Tuple(v) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+                panic!("expected the result tuple")
+            };
+            assert_eq!(v[0], v[1], "{op}");
+            assert_ne!(v[0], v[2], "{op}");
+        }
     }
 
     #[test]
@@ -148,7 +215,7 @@ mod tests {
         )
         .parse_fn()
         .unwrap();
-        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice());
+        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice(), &|_| false);
         let P::Tuple(v) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
             panic!("expected the result tuple")
         };
@@ -157,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn match_operations_and_operands_but_never_merge_calls() {
+    fn match_operations_and_operands_but_preserve_unknown_calls() {
         let mut f = Parser::new(
             r#"fn f(a: bits[8] id=1, b: bits[8] id=2) -> (bits[4], bits[4], bits[4], bits[8], bits[8]) {
   x: bits[8] = add(a, b, id=3)
@@ -172,12 +239,37 @@ mod tests {
         )
         .parse_fn()
         .unwrap();
-        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice());
+        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice(), &|_| false);
         let P::Tuple(v) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
             panic!("expected the result tuple")
         };
         assert_eq!(v[0], v[1]);
         assert_ne!(v[0], v[2]);
         assert_ne!(v[3], v[4]);
+    }
+
+    #[test]
+    fn merge_only_equal_invokes_of_proven_pure_functions() {
+        let mut f = Parser::new(
+            r#"fn f(a: bits[8] id=1, b: bits[8] id=2) -> (bits[8], bits[8], bits[8], bits[8], bits[8], bits[8]) {
+  x: bits[8] = invoke(a, b, to_apply=helper, id=3)
+  y: bits[8] = invoke(a, b, to_apply=helper, id=4)
+  z: bits[8] = invoke(b, a, to_apply=helper, id=5)
+  other: bits[8] = invoke(a, b, to_apply=other, id=6)
+  first: bits[8] = invoke(a, b, to_apply=log, id=7)
+  second: bits[8] = invoke(a, b, to_apply=log, id=8)
+  ret out: (bits[8], bits[8], bits[8], bits[8], bits[8], bits[8]) = tuple(x, y, z, other, first, second, id=9)
+}"#,
+        ).parse_fn().unwrap();
+        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice(), &|name| {
+            matches!(name, "helper" | "other")
+        });
+        let P::Tuple(v) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected the result tuple")
+        };
+        assert_eq!(v[0], v[1]);
+        assert_ne!(v[0], v[2]);
+        assert_ne!(v[0], v[3]);
+        assert_ne!(v[4], v[5]);
     }
 }

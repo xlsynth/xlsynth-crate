@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use xlsynth_pir::ir::{Binop, NaryOp, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::{ir, ir_utils};
 
 /// Unions demanded flat bits across consumers. Only the supplied dependency-
@@ -93,6 +94,59 @@ pub fn analyze(
         }
     }
     demand
+}
+
+/// Upper bound on the number of low bits needed from each scalar node.
+/// Unlike the exact wiring masks above, prefixes include carry dependencies
+/// and need no per-bit allocations. Aggregate boundaries, calls and effects
+/// conservatively observe all scalar inputs. Skip graphs with forward edges.
+pub(crate) fn compute_demanded_bit_widths(
+    g: &NodeGraph,
+    outputs: &[NodeRef],
+) -> Option<Vec<usize>> {
+    let mut widths = vec![0; g.nodes.len()];
+    for &output in outputs {
+        if let Type::Bits(width) = g.get_node_ty(output) {
+            widths[output.index] = *width;
+        }
+    }
+    for (i, node) in g.nodes.iter().enumerate().rev() {
+        let needed = widths[i];
+        let mut offset = 0;
+        let args = ir_utils::operands(&node.payload);
+        // Concatenation has the least significant argument last.
+        for arg in args.into_iter().rev() {
+            if arg.index >= i {
+                return None;
+            }
+            let Type::Bits(width) = *g.get_node_ty(arg) else {
+                continue;
+            };
+            let demand = match &node.payload {
+                P::Binop(Binop::Add | Binop::Sub | Binop::Smul | Binop::Umul, ..)
+                | P::SignExt { .. }
+                | P::ZeroExt { .. }
+                | P::Unop(Unop::Neg | Unop::Not | Unop::Identity, _) => needed,
+                P::BitSlice { start, .. } => start + needed,
+                P::Nary(NaryOp::Concat, _) => {
+                    let demand = needed.saturating_sub(offset);
+                    offset += width;
+                    demand
+                }
+                P::Nary(..) => needed,
+                P::Sel { selector, .. }
+                | P::PrioritySel { selector, .. }
+                | P::OneHotSel { selector, .. }
+                    if *selector != arg =>
+                {
+                    needed
+                }
+                _ => width,
+            };
+            widths[arg.index] = widths[arg.index].max(width.min(demand));
+        }
+    }
+    Some(widths)
 }
 
 #[cfg(test)]

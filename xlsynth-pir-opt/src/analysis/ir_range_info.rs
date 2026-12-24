@@ -43,7 +43,7 @@ fn unsigned_bounds_from_intervals(intervals: &[Interval]) -> (Option<IrBits>, Op
 }
 
 /// Returns the effective unsigned bit-length of `bits` (0 for zero).
-fn bit_len_unsigned(bits: &IrBits) -> usize {
+pub(crate) fn bit_len_unsigned(bits: &IrBits) -> usize {
     let w = bits.get_bit_count();
     if w == 0 {
         return 0;

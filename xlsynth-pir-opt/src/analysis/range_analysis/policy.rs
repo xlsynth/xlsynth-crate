@@ -8,6 +8,10 @@ pub(super) const EXACT_VALUES: usize = 16;
 /// Maximum intervals retained at existing result-coarsening points.
 pub(super) const RESULT_INTERVALS: usize = 16;
 
+/// Cap quadratic work on priority masks and growing interval unions in
+/// scalar cones. A 256-way priority select already tests 65,536 mask bits.
+pub(super) const MAX_SCALAR_SELECT_CASES: usize = 256;
+
 /// Maximum unknown-bit positions expanded into interval alternatives.
 pub(super) const MAX_KNOWN_BITS_SPLITS: usize = 4;
 

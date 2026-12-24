@@ -4,9 +4,14 @@
 //! policy, event ordering, or the identity and order of graph input/result
 //! slots.
 
-use super::{bit_scan_conversion, bitvector_wiring, bitwise_simplification, cse, dce};
+use super::{
+    append_operation, bit_scan_conversion, bitvector_wiring, bitwise_simplification, cse, dce,
+    rebuild_graph_with_insertions,
+};
 use smallvec::SmallVec;
-use xlsynth_pir::ir::{Binop as B, NaryOp as N, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
+use xlsynth_pir::ir::{
+    Binop as B, NaryOp as N, Node, NodeGraph, NodePayload as P, NodeRef, Type, Unop,
+};
 use xlsynth_pir::ir_eval::fold_literal_node;
 use xlsynth_pir::ir_utils::remap_payload_with;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
@@ -74,6 +79,75 @@ fn match_tuple_reconstruction(g: &NodeGraph, fields: &[NodeRef]) -> Option<NodeR
         .then_some(tuple)
 }
 
+/// Replace chains of constant-index writes covering the entire array with
+/// a constructor. Stop at shared prefixes so each write is visited once.
+fn reconstruct_arrays(g: &mut NodeGraph, uses: &[usize]) -> bool {
+    let Some(last) = g
+        .nodes
+        .iter()
+        .rposition(|n| matches!(n.payload, P::ArrayUpdate { .. }))
+    else {
+        return false;
+    };
+    let mut visited = vec![false; last + 1];
+    let mut writes = Vec::new();
+    let mut plans = Vec::new();
+    for i in (0..=last).rev() {
+        if visited[i] || uses[i] == 0 || !matches!(g.nodes[i].payload, P::ArrayUpdate { .. }) {
+            continue;
+        }
+        let Type::Array(ty) = &g.nodes[i].ty else {
+            continue;
+        };
+        let len = ty.element_count;
+        writes.clear();
+        let mut current = NodeRef { index: i };
+        while let P::ArrayUpdate {
+            array,
+            value,
+            indices,
+            ..
+        } = &g.get_node(current).payload
+        {
+            let &[index] = indices.as_slice() else { break };
+            let Some(at) = get_literal_index(g, index).filter(|&at| at < len) else {
+                break;
+            };
+            visited[current.index] = true;
+            writes.push((at, *value));
+            current = *array;
+            if uses[current.index] != 1 {
+                break;
+            }
+        }
+        // A short chain on a large array must not allocate a slot per element.
+        if writes.len() < len || len == 0 {
+            continue;
+        }
+        // Preserve the existing in-place constant fold on literal arrays.
+        if matches!(g.get_node(current).payload, P::Literal(_))
+            && writes
+                .iter()
+                .all(|&(_, v)| matches!(g.get_node(v).payload, P::Literal(_)))
+        {
+            continue;
+        }
+        let mut slots = vec![None; len];
+        for &(at, value) in writes.iter().rev() {
+            // Apply writes oldest first so the last write to each index wins.
+            slots[at] = Some(value);
+        }
+        if let Some(values) = slots.into_iter().collect::<Option<Vec<_>>>() {
+            plans.push((i, values));
+        }
+    }
+    let changed = !plans.is_empty();
+    for (i, elements) in plans {
+        g.nodes[i].replace_payload(P::Array(elements));
+    }
+    changed
+}
+
 /// A read clamps to the last element and an out-of-range update does
 /// nothing. Clamp the read before comparing its index with each write.
 fn simplify_array_read(
@@ -126,28 +200,32 @@ fn simplify_array_read(
     }
 }
 
-/// Turn a complete sequence of adjacent fixed-width writes into wiring.
-fn rewrite_updates_as_concat(g: &NodeGraph, mut n: NodeRef) -> Option<P> {
-    let mut end = get_bit_width(g, n);
-    let mut parts = Vec::new();
-    while end != 0 && parts.len() < MAX_LOOKBACK {
-        let P::BitSliceUpdate {
-            arg,
-            start,
-            update_value,
-        } = g.get_node(n).payload
-        else {
-            return None;
-        };
-        let at = get_literal_index(g, start)?;
-        if at.checked_add(get_bit_width(g, update_value))? != end || at == end {
-            return None;
-        }
-        parts.push(update_value);
-        end = at;
-        n = arg;
+/// Recognize (1 << i) | (1 >> (width - i)). The shift count must
+/// range over exactly 0..width, so the right shift always yields zero
+/// and the unextended index is wide enough for the decode.
+fn simplify_one_hot_rotate(g: &NodeGraph, args: &[NodeRef], width: usize) -> Option<P> {
+    let &[a, b] = args else { return None };
+    let (one, left, other, right) = match (&g.get_node(a).payload, &g.get_node(b).payload) {
+        (P::Binop(B::Shll, x, l), P::Binop(B::Shrl, y, r))
+        | (P::Binop(B::Shrl, y, r), P::Binop(B::Shll, x, l)) => (*x, *l, *y, *r),
+        _ => return None,
+    };
+    if one != other || !match_literal_bits(g, one)?.equals_u64_value(1) {
+        return None;
     }
-    (end == 0 && !parts.is_empty()).then_some(P::Nary(N::Concat, parts))
+    let strip = |r| match g.get_node(r).payload {
+        P::ZeroExt { arg, .. } => arg,
+        _ => r,
+    };
+    let arg = strip(left);
+    let P::Binop(B::Sub, size, idx) = g.get_node(strip(right)).payload else {
+        return None;
+    };
+    (strip(idx) == arg
+        && width.is_power_of_two()
+        && width.ilog2() as usize == get_bit_width(g, arg)
+        && ir_bits_to_usize(match_literal_bits(g, size)?)? == width)
+        .then_some(P::Decode { arg, width })
 }
 
 /// Find the input that contains the entire slice. Concat operands are MSB
@@ -303,6 +381,14 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
             if let Some(i) = get_literal_index(g, *selector) {
                 return cases.get(i).copied().or(*default).map(make_identity);
             }
+            // Choosing the other comparison operand only when the inputs
+            // are equal is an identity, irrespective of operand order.
+            if let [a, b] = cases.as_slice()
+                && let P::Binop(op @ (B::Eq | B::Ne), x, y) = g.get_node(*selector).payload
+                && ((*a == x && *b == y) || (*a == y && *b == x))
+            {
+                return Some(make_identity(if op == B::Eq { *a } else { *b }));
+            }
             // CSE makes equal expressions share a reference by the next round.
             let (&first, rest) = cases.split_first()?;
             rest.iter()
@@ -348,6 +434,14 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
         P::SignExt { arg, .. } | P::ZeroExt { arg, .. } if g.get_node_ty(*arg) == &node.ty => {
             Some(make_identity(*arg))
         }
+        P::ZeroExt { arg, new_bit_count }
+            if let P::ZeroExt { arg: base, .. } = g.get_node(*arg).payload =>
+        {
+            Some(P::ZeroExt {
+                arg: base,
+                new_bit_count: *new_bit_count,
+            })
+        }
         P::BitSlice { arg, start, width } => simplify_slice(g, *arg, *start, *width),
         P::DynamicBitSlice {
             arg,
@@ -376,7 +470,7 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
             if lo == 0 && get_bit_width(g, *update_value) >= w() {
                 return simplify_slice(g, *update_value, 0, w());
             }
-            rewrite_updates_as_concat(g, n)
+            None
         }
         P::Binop(B::Add, x, y) if is_zero(g, *x) => Some(make_identity(*y)),
         P::Binop(B::Add | B::Sub | B::Shll | B::Shrl | B::Shra, x, y) if is_zero(g, *y) => {
@@ -399,6 +493,16 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
                 && get_bit_width(g, *y) == w() =>
         {
             Some(make_identity(*y))
+        }
+        P::Binop(op @ (B::Umul | B::Smul), x, y) => {
+            // Multiply already extends each operand according to its
+            // signedness.
+            let strip = |r| match (op, &g.get_node(r).payload) {
+                (B::Umul, P::ZeroExt { arg, .. }) | (B::Smul, P::SignExt { arg, .. }) => *arg,
+                _ => r,
+            };
+            let (a, b) = (strip(*x), strip(*y));
+            (a != *x || b != *y).then_some(P::Binop(*op, a, b))
         }
         P::Binop(B::Sub, x, y) if x == y => Some(make_zero(w())),
         P::Binop(B::Eq, x, y) if x == y => Some(P::Literal(IrValue::bool(true))),
@@ -432,6 +536,11 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
             }
             if keep.len() == 1 {
                 return Some(make_identity(keep[0]));
+            }
+            if *op == N::Or
+                && let Some(decode) = simplify_one_hot_rotate(g, &keep, w())
+            {
+                return Some(decode);
             }
             (keep.len() != args.len()).then_some(P::Nary(*op, keep))
         }
@@ -498,11 +607,231 @@ fn take_updated_literal(g: &mut NodeGraph, r: NodeRef, uses: &[usize]) -> Option
     Some(std::mem::replace(&mut base.payload, P::Nil))
 }
 
-/// Count live uses once per sweep for concat flattening and array reuse.
+/// Return k for an unsigned divisor of exactly 2^k, including k above 63.
+fn match_power_of_two(bits: &IrBits) -> Option<usize> {
+    let mut nonzero = bits
+        .limbs()
+        .iter()
+        .enumerate()
+        .filter(|(_, limb)| **limb != 0);
+    let (index, &limb) = nonzero.next()?;
+    (limb.is_power_of_two() && nonzero.next().is_none())
+        .then(|| index * u64::BITS as usize + limb.trailing_zeros() as usize)
+}
+
+/// Rewrites requiring new operands. Collect them during the forward sweep
+/// and insert all their dependencies in one graph rebuild.
+enum Expansion {
+    ConditionalUpdate { update_arm: usize },
+    UnsignedRemainder { width: usize },
+    CombineNonzero { values: Vec<NodeRef>, zero: NodeRef },
+}
+
+impl Expansion {
+    /// Plan only local matches. A shared array update must not be duplicated.
+    fn find(g: &NodeGraph, r: NodeRef, uses: &[usize]) -> Option<Self> {
+        // (x != 0) || (y != 0) is (x | y) != 0. Merge only single-use
+        // tests of equal-width scalars, so we remove the original comparisons.
+        if let P::Nary(N::Or, terms) = &g.get_node(r).payload
+            && terms.len() >= 2
+            && g.get_node_ty(r) == &Type::Bits(1)
+        {
+            let mut values = Vec::new();
+            let mut zero = None;
+            for &term in terms {
+                let P::Binop(B::Ne, a, b) = g.get_node(term).payload else {
+                    return None;
+                };
+                if uses[term.index] != 1 {
+                    return None;
+                }
+                let (v, z) = if is_zero(g, a) {
+                    (b, a)
+                } else if is_zero(g, b) {
+                    (a, b)
+                } else {
+                    return None;
+                };
+                if !matches!(g.get_node_ty(v), Type::Bits(2..=64))
+                    || g.get_node_ty(*zero.get_or_insert(z)) != g.get_node_ty(v)
+                {
+                    return None;
+                }
+                values.push(v);
+            }
+            return Some(Self::CombineNonzero {
+                values,
+                zero: zero?,
+            });
+        }
+        if let P::Binop(B::Umod, _, divisor) = g.get_node(r).payload {
+            let width = match_power_of_two(match_literal_bits(g, divisor)?)?;
+            return Some(Self::UnsignedRemainder { width });
+        }
+        let P::Sel {
+            cases,
+            default: None,
+            ..
+        } = &g.get_node(r).payload
+        else {
+            return None;
+        };
+        if cases.len() != 2 {
+            return None;
+        }
+        for (update_arm, &r) in cases.iter().enumerate() {
+            if uses[r.index] == 1
+                && let P::ArrayUpdate { array, indices, .. } = &g.get_node(r).payload
+                && *array == cases[1 - update_arm]
+                && !indices.is_empty()
+            {
+                // The added read must have an element to clamp to in every
+                // dimension.
+                let mut ty = g.get_node_ty(*array);
+                for _ in indices {
+                    let Type::Array(a) = ty else { return None };
+                    if a.element_count == 0 {
+                        return None;
+                    }
+                    ty = &a.element_type;
+                }
+                // Array updates can carry tokens, but array_index cannot
+                // read an element containing one.
+                if ty.contains_token() {
+                    return None;
+                }
+                return Some(Self::ConditionalUpdate { update_arm });
+            }
+        }
+        None
+    }
+}
+
+/// Turn `p ? update(a, i, x) : a` into `update(a, i, p ? x : a[i])`.
+/// Out of bounds, the read clamps but the write still has no effect.
+fn simplify_conditional_update(
+    g: &mut NodeGraph,
+    node: &mut Node,
+    update_arm: usize,
+    last_id: &mut usize,
+) {
+    let P::Sel {
+        selector,
+        mut cases,
+        ..
+    } = node.payload.clone()
+    else {
+        unreachable!("planned array select")
+    };
+    let P::ArrayUpdate {
+        array,
+        value,
+        indices,
+        assumed_in_bounds,
+    } = g.get_node(cases[update_arm]).payload.clone()
+    else {
+        unreachable!("planned array update")
+    };
+    let ty = g.get_node_ty(value).clone();
+    let mut insert = |payload| append_operation(g, ty.clone(), payload, &node.pos, last_id);
+    cases[update_arm] = value;
+    cases[1 - update_arm] = insert(P::ArrayIndex {
+        array,
+        indices: indices.clone(),
+        assumed_in_bounds,
+    });
+    let selected = insert(P::Sel {
+        selector,
+        cases,
+        default: None,
+    });
+    node.replace_payload(P::ArrayUpdate {
+        array,
+        value: selected,
+        indices,
+        assumed_in_bounds,
+    });
+}
+
+/// Replace `x % 2^k` with the zero-extended low k bits of x. A later slice
+/// simplification can look through an extension exposed by inlining.
+fn simplify_remainder(g: &mut NodeGraph, node: &mut Node, width: usize, last_id: &mut usize) {
+    let P::Binop(B::Umod, x, _) = node.payload else {
+        unreachable!("planned unsigned remainder")
+    };
+    let new_bit_count = node.ty.bit_count();
+    if width == 0 {
+        node.replace_payload(make_zero(new_bit_count));
+        return;
+    }
+    let arg = append_operation(
+        g,
+        Type::Bits(width),
+        P::BitSlice {
+            arg: x,
+            start: 0,
+            width,
+        },
+        &node.pos,
+        last_id,
+    );
+    node.replace_payload(P::ZeroExt { arg, new_bit_count });
+}
+
+/// Rebuild once per sweep, preserving node order and package-wide IDs.
+fn apply_expansions(
+    g: &mut NodeGraph,
+    params: &mut [NodeRef],
+    roots: &mut [NodeRef],
+    last_id: &mut usize,
+    expansions: &mut Vec<(NodeRef, Expansion)>,
+) -> bool {
+    if expansions.is_empty() {
+        return false;
+    }
+    let extra = expansions.len() * 2;
+    let mut plans = expansions.drain(..).peekable();
+    rebuild_graph_with_insertions(g, params, roots, extra, |g, i, node, mapping| {
+        if let Some((_, plan)) = plans.next_if(|(r, _)| r.index == i) {
+            match plan {
+                Expansion::ConditionalUpdate { update_arm } => {
+                    simplify_conditional_update(g, node, update_arm, last_id)
+                }
+                Expansion::CombineNonzero { values, zero } => {
+                    let z = mapping[zero.index];
+                    let args = values.iter().map(|v| mapping[v.index]).collect();
+                    let merged = append_operation(
+                        g,
+                        g.get_node_ty(z).clone(),
+                        P::Nary(N::Or, args),
+                        &node.pos,
+                        last_id,
+                    );
+                    node.replace_payload(P::Binop(B::Ne, merged, z));
+                }
+                Expansion::UnsignedRemainder { width } => {
+                    simplify_remainder(g, node, width, last_id)
+                }
+            }
+        }
+    });
+    true
+}
+
+/// Count live uses for concat flattening and array reuse.
 /// Skip graphs with forward references to preserve event order.
-fn fold_and_simplify(g: &mut NodeGraph, roots: &mut [NodeRef]) -> Option<bool> {
+fn fold_and_simplify(
+    g: &mut NodeGraph,
+    roots: &mut [NodeRef],
+    mut expansions: Option<&mut Vec<(NodeRef, Expansion)>>,
+) -> Option<bool> {
     let mut uses = compute_live_use_counts(g, roots)?;
-    let mut changed = false;
+    let mut changed = reconstruct_arrays(g, &uses);
+    if changed {
+        // A constructor bypasses old writers. Recompute before moving
+        // literal storage so a now-dead update cannot steal a live value.
+        uses = compute_live_use_counts(g, roots)?;
+    }
     let redirected = redirect_aliases(g, roots, |g, r| {
         // Dead users have no entry in their operands' live counts. In
         // particular, a dead update must never take a live array literal.
@@ -527,6 +856,10 @@ fn fold_and_simplify(g: &mut NodeGraph, roots: &mut [NodeRef]) -> Option<bool> {
         {
             g.nodes[r.index].replace_payload(literal);
             changed = true;
+        } else if let Some(plans) = &mut expansions
+            && let Some(plan) = Expansion::find(g, r, &uses)
+        {
+            plans.push((r, plan));
         }
         None
     });
@@ -554,7 +887,7 @@ fn initialize_wiring(g: &NodeGraph, last_id: &mut usize) -> usize {
 pub fn simplify_callee_for_map(f: &mut xlsynth_pir::ir::Fn, last_id: &mut usize) {
     let roots = f.ret_node_ref.as_mut_slice();
     let g = &mut f.graph;
-    if fold_and_simplify(g, roots).is_none() {
+    if fold_and_simplify(g, roots, None).is_none() {
         return;
     }
     let mut slice_edges = initialize_wiring(g, last_id);
@@ -562,22 +895,22 @@ pub fn simplify_callee_for_map(f: &mut xlsynth_pir::ir::Fn, last_id: &mut usize)
     if bitvector_wiring::simplify(g, &mut f.params, roots, last_id, &mut slice_edges) {
         bitwise_simplification::simplify(g, &mut f.params, roots, last_id, max_nodes);
         // Forward identities and fold any constant fields exposed by wiring.
-        fold_and_simplify(g, roots);
+        fold_and_simplify(g, roots, None);
     }
-    dce::remove_dead_graph_nodes(g, &mut f.params, roots);
+    dce::remove_dead_graph_nodes(g, &mut f.params, roots, |_| false);
 }
 
 /// Run one forward simplification pass and prune dead operations. Remap all
 /// parameters and result slots, preserving tuple projections of calls.
 pub fn simplify_graph(g: &mut NodeGraph, params: &mut [NodeRef], roots: &mut [NodeRef]) {
-    if fold_and_simplify(g, roots).is_some() {
-        dce::remove_dead_graph_nodes(g, params, roots);
+    if fold_and_simplify(g, roots, None).is_some() {
+        dce::remove_dead_graph_nodes(g, params, roots, |_| false);
     }
 }
 
 /// Simplify a verified function or block graph to a fixed point.
 /// Remap `params` and `roots` in place, advancing the caller's largest node
-/// ID for new bitwise operations. A graph with forward references is left
+/// ID for new operations. A graph with forward references is left
 /// unchanged to avoid reordering independent events. Supply every external
 /// result slot, including register writes, so dead nodes can be removed.
 pub fn optimize_graph(
@@ -586,15 +919,30 @@ pub fn optimize_graph(
     roots: &mut [NodeRef],
     last_id: &mut usize,
 ) {
+    optimize_graph_with_pure_callees(g, params, roots, last_id, |_| false);
+}
+
+/// Like [`optimize_graph`], but allow CSE to merge identical calls, maps and
+/// loops and DCE to discard unused ones when their callees are transitively
+/// pure. Return false for unresolved callees, including retained block calls.
+pub fn optimize_graph_with_pure_callees(
+    g: &mut NodeGraph,
+    params: &mut [NodeRef],
+    roots: &mut [NodeRef],
+    last_id: &mut usize,
+    is_pure: impl Fn(&str) -> bool,
+) {
     let mut slice_edges = initialize_wiring(g, last_id);
     // Keep a single expansion limit across all rounds.
     let max_nodes = g.nodes.len().saturating_mul(2);
-    while let Some(mut changed) = fold_and_simplify(g, roots) {
-        changed |= cse::eliminate(g, roots);
+    let mut expansions = Vec::new();
+    while let Some(mut changed) = fold_and_simplify(g, roots, Some(&mut expansions)) {
+        changed |= apply_expansions(g, params, roots, last_id, &mut expansions);
+        changed |= cse::eliminate(g, roots, &is_pure);
         changed |= bit_scan_conversion::recognize_bit_scans(g);
         changed |= bitvector_wiring::simplify(g, params, roots, last_id, &mut slice_edges);
         changed |= bitwise_simplification::simplify(g, params, roots, last_id, max_nodes);
-        changed |= dce::remove_dead_graph_nodes(g, params, roots);
+        changed |= dce::remove_dead_graph_nodes(g, params, roots, &is_pure);
         if !changed {
             break;
         }
@@ -620,6 +968,58 @@ mod tests {
             assert_eq!(eval_fn(&original, inputs), eval_fn(&f, inputs));
         }
         f
+    }
+
+    #[test]
+    fn select_between_equality_operands() {
+        for predicate in ["eq", "ne"] {
+            for comparison in ["x, y", "y, x"] {
+                for arms in ["x, y", "y, x"] {
+                    let f = optimized(
+                        &format!(
+                            r#"fn f(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {{
+  same: bits[1] = {predicate}({comparison}, id=3)
+  ret chosen: bits[8] = sel(same, cases=[{arms}], id=4)
+}}"#
+                        ),
+                        &[],
+                    );
+                    let index = usize::from((predicate == "ne") ^ arms.starts_with('y'));
+                    assert_eq!(f.ret_node_ref, Some(f.params[index]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combine_single_use_nonzero_tests() {
+        let f = optimized(
+            r#"fn f(x: bits[2] id=1, y: bits[2] id=2) -> bits[1] {
+  z: bits[2] = literal(value=0, id=3)
+  a: bits[1] = ne(z, x, id=4)
+  b: bits[1] = ne(y, z, id=5)
+  ret result: bits[1] = or(a, b, id=6)
+}"#,
+            &(0..16)
+                .map(|v| {
+                    vec![
+                        IrValue::make_ubits(2, v / 4).unwrap(),
+                        IrValue::make_ubits(2, v % 4).unwrap(),
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            f.nodes
+                .iter()
+                .filter(|n| matches!(n.payload, P::Binop(B::Ne, ..)))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            f.get_node(f.ret_node_ref.unwrap()).payload,
+            P::Binop(B::Ne, ..)
+        ));
     }
 
     #[test]
@@ -805,6 +1205,267 @@ mod tests {
     }
 
     #[test]
+    fn rotate_one_to_a_decode_only_when_the_index_cannot_wrap() {
+        let source = r#"fn f(i: bits[8] id=1) -> bits[256] {
+  one: bits[256] = literal(value=1, id=2)
+  amount: bits[256] = zero_ext(i, new_bit_count=256, id=3)
+  size: bits[64] = literal(value=256, id=4)
+  index: bits[64] = zero_ext(i, new_bit_count=64, id=5)
+  diff: bits[64] = sub(size, index, id=6)
+  complement: bits[256] = zero_ext(diff, new_bit_count=256, id=7)
+  l: bits[256] = shll(one, amount, id=8)
+  r: bits[256] = shrl(one, complement, id=9)
+  ret result: bits[256] = or(r, l, id=10)
+}"#;
+        let inputs = (0..256)
+            .map(|i| vec![IrValue::make_ubits(8, i).unwrap()])
+            .collect::<Vec<_>>();
+        let f = optimized(source, &inputs);
+        assert!(
+            matches!(f.get_node(f.ret_node_ref.unwrap()).payload, P::Decode { arg, width: 256 } if arg == f.params[0])
+        );
+        for (source, args) in [
+            (
+                source.replace("bits[8]", "bits[9]"),
+                vec![vec![IrValue::make_ubits(9, 256).unwrap()]],
+            ),
+            (source.replace("value=256", "value=255"), inputs.clone()),
+            (source.replace("value=1,", "value=2,"), inputs),
+        ] {
+            let f = optimized(&source, &args);
+            assert!(!matches!(
+                f.get_node(f.ret_node_ref.unwrap()).payload,
+                P::Decode { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn fold_encode_decode_across_limb_boundaries() {
+        let f = optimized(
+            r#"fn f() -> (bits[8], bits[8], bits[3]) {
+  bits: bits[129] = literal(value=0x100000000000000000000000000000004, id=1)
+  index: bits[8] = encode(bits, id=2)
+  hot: bits[132] = decode(index, width=132, id=3)
+  back: bits[8] = encode(hot, id=4)
+  outside: bits[3] = decode(bits, width=3, id=5)
+  ret out: (bits[8], bits[8], bits[3]) = tuple(index, back, outside, id=6)
+}"#,
+            &[vec![]],
+        );
+        let expected = IrValue::parse_typed("(bits[8]:130, bits[8]:130, bits[3]:0)").unwrap();
+        assert_eq!(
+            f.get_node(f.ret_node_ref.unwrap()).payload,
+            P::Literal(expected)
+        );
+    }
+
+    #[test]
+    fn move_array_select_to_the_written_element_in_either_arm() {
+        let array =
+            IrValue::parse_typed("[[bits[8]:1, bits[8]:2], [bits[8]:3, bits[8]:4]]").unwrap();
+        let mut inputs = Vec::new();
+        // Exercise each out-of-bounds dimension independently as well as
+        // together.
+        for i in 0..4 {
+            for j in 0..4 {
+                for write in [false, true] {
+                    inputs.push(vec![
+                        array.clone(),
+                        IrValue::make_ubits(2, i).unwrap(),
+                        IrValue::make_ubits(2, j).unwrap(),
+                        IrValue::bool(write),
+                    ]);
+                }
+            }
+        }
+        for (arms, assumed) in [("a, updated", false), ("updated, a", true)] {
+            let f = optimized(
+                &format!(
+                    r#"fn f(a: bits[8][2][2] id=1, i: bits[2] id=2, j: bits[2] id=3, en: bits[1] id=4) -> bits[8][2][2] {{
+  data: bits[8] = literal(value=42, id=5)
+  updated: bits[8][2][2] = array_update(a, data, indices=[i, j], assumed_in_bounds={assumed}, id=6)
+  ret out: bits[8][2][2] = sel(en, cases=[{arms}], id=7)
+}}"#
+                ),
+                &inputs,
+            );
+            xlsynth_pir::ir_verify::verify_function(&f).unwrap();
+            let P::ArrayUpdate {
+                value,
+                assumed_in_bounds,
+                ..
+            } = f.get_node(f.ret_node_ref.unwrap()).payload
+            else {
+                panic!("expected a single unconditional update");
+            };
+            assert_eq!(assumed_in_bounds, assumed);
+            assert_eq!(f.get_node_ty(value), &Type::Bits(8));
+            assert!(matches!(f.get_node(value).payload, P::Sel { .. }));
+            assert!(f.nodes.iter().any(|n| matches!(n.payload, P::ArrayIndex {assumed_in_bounds, ..} if assumed_in_bounds == assumed)));
+        }
+    }
+
+    #[test]
+    fn keep_conditional_updates_of_token_elements_verifiable() {
+        let mut f = Parser::new(
+            r#"fn f(a: token[2] id=1, t: token id=2, i: bits[1] id=3, p: bits[1] id=4) -> token[2] {
+  updated: token[2] = array_update(a, t, indices=[i], id=5)
+  ret result: token[2] = sel(p, cases=[a, updated], id=6)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        xlsynth_pir::ir_verify::verify_function(&f).unwrap();
+        optimize_graph(
+            &mut f.graph,
+            &mut f.params,
+            f.ret_node_ref.as_mut_slice(),
+            &mut 0,
+        );
+        xlsynth_pir::ir_verify::verify_function(&f).unwrap();
+        assert!(matches!(
+            f.get_node(f.ret_node_ref.unwrap()).payload,
+            P::Sel { .. }
+        ));
+    }
+
+    #[test]
+    fn avoid_duplicating_a_shared_update() {
+        let f = optimized(
+            r#"fn f(a: bits[8][4] id=1, i: bits[2] id=2, en: bits[1] id=3) -> (bits[8][4], bits[8][4]) {
+  data: bits[8] = literal(value=42, id=4)
+  updated: bits[8][4] = array_update(a, data, indices=[i], id=5)
+  result: bits[8][4] = sel(en, cases=[a, updated], id=6)
+  ret out: (bits[8][4], bits[8][4]) = tuple(result, updated, id=7)
+}"#,
+            &[],
+        );
+        assert_eq!(
+            f.nodes
+                .iter()
+                .filter(|n| matches!(n.payload, P::ArrayUpdate { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            !f.nodes
+                .iter()
+                .any(|n| matches!(n.payload, P::ArrayIndex { .. }))
+        );
+    }
+
+    #[test]
+    fn simplify_unsigned_remainders_across_limbs() {
+        let inputs = [
+            IrBits::zero(129),
+            IrBits::all_ones(129),
+            IrBits::from_lsb_fn(129, |i| matches!(i, 0 | 63 | 64 | 65 | 128)),
+        ]
+        .map(|v| vec![IrValue::Bits(v)]);
+        let f = optimized(
+            r#"fn f(x: bits[129] id=1) -> (bits[129], bits[129], bits[129], bits[129]) {
+  one: bits[129] = literal(value=1, id=2)
+  sixteen: bits[129] = literal(value=16, id=3)
+  word: bits[129] = literal(value=0x10000000000000000, id=4)
+  high: bits[129] = literal(value=0x100000000000000000000000000000000, id=5)
+  a: bits[129] = umod(x, one, id=6)
+  b: bits[129] = umod(x, sixteen, id=7)
+  c: bits[129] = umod(x, word, id=8)
+  d: bits[129] = umod(x, high, id=9)
+  ret result: (bits[129], bits[129], bits[129], bits[129]) = tuple(a, b, c, d, id=10)
+}"#,
+            &inputs,
+        );
+        xlsynth_pir::ir_verify::verify_function(&f).unwrap();
+        let P::Tuple(results) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected tuple");
+        };
+        assert!(is_zero(&f.graph, results[0]));
+        for (&result, expected) in results[1..].iter().zip([4, 64, 128]) {
+            let P::ZeroExt {
+                arg,
+                new_bit_count: 129,
+            } = f.get_node(result).payload
+            else {
+                panic!("expected a zero-extended remainder");
+            };
+            assert!(matches!(f.get_node(arg).payload,
+                P::BitSlice { arg, start: 0, width } if arg == f.params[0] && width == expected));
+        }
+    }
+
+    #[test]
+    fn eliminate_remainder_of_zero_extended_index() {
+        for width in [7, 8] {
+            let inputs = (0..1u64 << width)
+                .map(|v| vec![IrValue::make_ubits(width, v).unwrap()])
+                .collect::<Vec<_>>();
+            let f = optimized(
+                &format!(
+                    r#"fn f(x: bits[{width}] id=1) -> bits[256] {{
+  index: bits[256] = zero_ext(x, new_bit_count=256, id=2)
+  divisor: bits[256] = literal(value=256, id=3)
+  ret amount: bits[256] = umod(index, divisor, id=4)
+}}"#
+                ),
+                &inputs,
+            );
+            xlsynth_pir::ir_verify::verify_function(&f).unwrap();
+            assert!(matches!(f.get_node(f.ret_node_ref.unwrap()).payload,
+                P::ZeroExt { arg, new_bit_count: 256 } if arg == f.params[0]));
+        }
+    }
+
+    #[test]
+    fn keep_non_power_of_two_and_signed_remainders() {
+        let f = optimized(
+            r#"fn f(x: bits[65] id=1, y: bits[65] id=2) -> (bits[65], bits[65], bits[65], bits[65]) {
+  zero: bits[65] = literal(value=0, id=3)
+  split: bits[65] = literal(value=0x10000000000000001, id=4)
+  eight: bits[65] = literal(value=8, id=5)
+  a: bits[65] = umod(x, zero, id=6)
+  b: bits[65] = umod(x, split, id=7)
+  c: bits[65] = umod(x, y, id=8)
+  d: bits[65] = smod(x, eight, id=9)
+  ret result: (bits[65], bits[65], bits[65], bits[65]) = tuple(a, b, c, d, id=10)
+}"#,
+            &[vec![
+                IrValue::all_ones_bits(65),
+                IrValue::make_ubits(65, 3).unwrap(),
+            ]],
+        );
+        assert_eq!(
+            f.nodes
+                .iter()
+                .filter(|n| matches!(n.payload, P::Binop(B::Umod | B::Smod, ..)))
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn strip_only_product_extensions_with_matching_signedness() {
+        for op in ["umul", "smul"] {
+            let f = optimized(
+                &format!(
+                    r#"fn f(x: bits[8] id=1, y: bits[7] id=2) -> bits[32] {{
+  a: bits[16] = zero_ext(x, new_bit_count=16, id=3)
+  b: bits[16] = sign_ext(y, new_bit_count=16, id=4)
+  ret product: bits[32] = {op}(a, b, id=5)
+}}"#
+                ),
+                &[vec![IrValue::all_ones_bits(8), IrValue::all_ones_bits(7)]],
+            );
+            let P::Binop(_, a, b) = f.get_node(f.ret_node_ref.unwrap()).payload else {
+                panic!("expected a product");
+            };
+            assert_eq!([a, b].contains(&f.params[0]), op == "umul");
+            assert_eq!([a, b].contains(&f.params[1]), op == "smul");
+        }
+    }
+
+    #[test]
     fn constant_multiply_uses_result_width() {
         let f = optimized(
             r#"fn f() -> (bits[8], bits[20]) {
@@ -844,6 +1505,89 @@ mod tests {
             f.get_node(f.ret_node_ref.unwrap()).payload,
             P::DynamicBitSlice { .. }
         ));
+    }
+
+    #[test]
+    fn construct_array_from_complete_writes_in_index_order() {
+        let f = optimized(
+            r#"fn f(x: bits[8] id=1, y: bits[8] id=2, z: bits[8] id=3) -> bits[8][3] {
+  base: bits[8][3] = literal(value=[0, 0, 0], id=4)
+  zero: bits[129] = literal(value=0, id=5)
+  one: bits[129] = literal(value=1, id=6)
+  two: bits[129] = literal(value=2, id=7)
+  a: bits[8][3] = array_update(base, x, indices=[two], id=8)
+  b: bits[8][3] = array_update(a, y, indices=[zero], id=9)
+  c: bits[8][3] = array_update(b, x, indices=[one], id=10)
+  ret d: bits[8][3] = array_update(c, z, indices=[two], id=11)
+}"#,
+            &[vec![
+                IrValue::make_ubits(8, 7).unwrap(),
+                IrValue::make_ubits(8, 11).unwrap(),
+                IrValue::make_ubits(8, 23).unwrap(),
+            ]],
+        );
+        xlsynth_pir::ir_verify::verify_function(&f).unwrap();
+        assert_eq!(
+            f.get_node(f.ret_node_ref.unwrap()).payload,
+            P::Array(vec![f.params[1], f.params[0], f.params[2]])
+        );
+        assert_eq!(f.nodes.len(), 5); // Nil, three parameters and the array.
+    }
+
+    #[test]
+    fn preserve_incomplete_and_dynamic_array_writes() {
+        let input = IrValue::parse_typed("[bits[8]:7, bits[8]:11]").unwrap();
+        for index in ["zero", "i", "far"] {
+            let f = optimized(
+                &format!(
+                    r#"fn f(a: bits[8][2] id=1, x: bits[8] id=2, i: bits[1] id=3) -> bits[8][2] {{
+  zero: bits[1] = literal(value=0, id=4)
+  far: bits[129] = literal(value=0x10000000000000001, id=5)
+  b: bits[8][2] = array_update(a, x, indices=[zero], id=6)
+  ret c: bits[8][2] = array_update(b, x, indices=[{index}], id=7)
+}}"#
+                ),
+                &[vec![
+                    input.clone(),
+                    IrValue::make_ubits(8, 3).unwrap(),
+                    IrValue::bool(false),
+                ]],
+            );
+            assert!(matches!(
+                f.get_node(f.ret_node_ref.unwrap()).payload,
+                P::ArrayUpdate { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn keep_shared_prefix_when_reconstructing_an_array() {
+        let f = optimized(
+            r#"fn f(x: bits[8] id=1, y: bits[8] id=2) -> (bits[8][2], bits[8][2]) {
+  base: bits[8][2] = literal(value=[0, 0], id=3)
+  zero: bits[1] = literal(value=0, id=4)
+  one: bits[1] = literal(value=1, id=5)
+  shared: bits[8][2] = array_update(base, x, indices=[zero], id=6)
+  b: bits[8][2] = array_update(shared, y, indices=[zero], id=7)
+  c: bits[8][2] = array_update(b, x, indices=[one], id=8)
+  ret result: (bits[8][2], bits[8][2]) = tuple(shared, c, id=9)
+}"#,
+            &[vec![
+                IrValue::make_ubits(8, 7).unwrap(),
+                IrValue::make_ubits(8, 11).unwrap(),
+            ]],
+        );
+        let P::Tuple(fields) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected both array results");
+        };
+        assert!(matches!(
+            f.get_node(fields[0]).payload,
+            P::ArrayUpdate { .. }
+        ));
+        assert_eq!(
+            f.get_node(fields[1]).payload,
+            P::Array(vec![f.params[1], f.params[0]])
+        );
     }
 
     #[test]
@@ -1133,7 +1877,7 @@ top block delay(clk: clock, x: bits[8], y: bits[8]) {
         // Nine fields exceed the threshold for duplicating a shared concat.
         for (mut roots, expected_parts) in [(vec![out], 10), (vec![out, other], 2)] {
             let mut graph = f.graph.clone();
-            fold_and_simplify(&mut graph, &mut roots).unwrap();
+            fold_and_simplify(&mut graph, &mut roots, None).unwrap();
             let P::Nary(N::Concat, parts) = &graph.get_node(out).payload else {
                 panic!("expected a concat")
             };
