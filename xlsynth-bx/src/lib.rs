@@ -34,7 +34,8 @@ pub use bx_import::library_item;
 pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
 pub use editor::{
-    EditorCheck, EditorImport, EditorResolver, EditorUse, check_editor_source, editor_file_identity,
+    EditorCheck, EditorImport, EditorResolver, EditorSource, EditorUse, check_editor_source,
+    editor_file_identity,
 };
 pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
 pub use function_eval::{FunctionEvalMode, FunctionEvaluator};

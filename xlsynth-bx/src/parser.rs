@@ -3,6 +3,7 @@
 //! Parser for BX's structural declarations and DSLX-style value expressions.
 
 mod locations;
+pub(crate) use locations::parse_module_diagnostic;
 pub use locations::parse_module_with_locations;
 pub mod outline;
 pub(crate) mod source_bytes;
@@ -588,7 +589,7 @@ pub fn parse_module(source: &str) -> Result<Module, String> {
 pub(crate) fn parse_module_tracking(source: &str, retain_sources: bool) -> Result<Module, String> {
     let mut parser = Parser::new(source, false)?;
     parser.retain_sources = retain_sources;
-    parser.module_with_imports(None)
+    parser.module_with_imports(|_| None)
 }
 
 /// A parsed file and its optional editor-only locations, in its local
@@ -598,10 +599,15 @@ pub(crate) struct ParsedModule {
     pub(crate) body_spans: BTreeMap<String, BodySpans>,
 }
 
-pub(crate) fn parse_module_diagnostic(source: &str) -> Result<ParsedModule, SyntaxError> {
-    let mut parser = Parser::new(source, false)?;
-    parser.editor_spans = Some(BTreeMap::new());
-    parser.parse_snapshot(None)
+/// The syntax of template arguments and qualified calls supplied by imports.
+#[derive(Default)]
+pub(crate) struct ImportGrammar {
+    pub(crate) templates: BTreeMap<String, CallArgumentGrammar>,
+    pub(crate) type_structs: BTreeMap<String, Vec<StructParametricKind>>,
+    pub(crate) native_map_import: bool,
+    /// Heads with no available signature still admit provisional type
+    /// arguments.
+    pub(crate) unresolved: BTreeSet<String>,
 }
 
 /// Parse with the callable and type templates exported by the module's imports.
@@ -612,41 +618,24 @@ pub(crate) fn parse_with_imports(
     type_structs: &BTreeMap<String, Vec<StructParametricKind>>,
     native_map_import: bool,
 ) -> Result<Module, String> {
-    parse_with_imports_diagnostic(
-        source,
-        templates,
-        type_structs,
+    let grammar = ImportGrammar {
+        templates: templates.clone(),
+        type_structs: type_structs.clone(),
         native_map_import,
-        false,
-        false,
-    )
-    .map(|parsed| parsed.module)
-    .map_err(String::from)
+        ..Default::default()
+    };
+    parse_with_grammar(source, grammar, false)
 }
 
-pub(crate) fn parse_with_imports_diagnostic(
+/// Parse a compilation unit with the grammar supplied by its imports.
+pub(crate) fn parse_with_grammar(
     source: &str,
-    templates: &BTreeMap<String, CallArgumentGrammar>,
-    type_structs: &BTreeMap<String, Vec<StructParametricKind>>,
-    native_map_import: bool,
-    editor: bool,
+    grammar: ImportGrammar,
     retain_sources: bool,
-) -> Result<ParsedModule, SyntaxError> {
+) -> Result<Module, String> {
     let mut parser = Parser::new(source, false)?;
     parser.retain_sources = retain_sources;
-    parser.editor_spans = editor.then(BTreeMap::new);
-    parser.native_map_import = native_map_import;
-    for (name, kinds) in type_structs {
-        parser
-            .qualified_heads
-            .entry(name.clone())
-            .or_default()
-            .is_type = true;
-        if let Some(grammar) = StructArgumentGrammar::from_kinds(kinds) {
-            parser.type_structs.insert(name.clone(), grammar);
-        }
-    }
-    parser.parse_snapshot(Some(templates))
+    parser.module_with_imports(|_| Some(grammar))
 }
 
 /// Collect use leaves before parsing expressions that depend on import kinds.
@@ -1684,25 +1673,11 @@ impl<'s> Parser<'s> {
         Ok(())
     }
 
-    /// Return body locations alongside the AST when the caller requested them.
-    fn parse_snapshot(
-        &mut self,
-        templates: Option<&BTreeMap<String, CallArgumentGrammar>>,
-    ) -> Result<ParsedModule, SyntaxError> {
-        let module = self
-            .module_with_imports(templates)
-            .map_err(|e| self.failure(e))?;
-        Ok(ParsedModule {
-            module,
-            body_spans: self.editor_spans.take().unwrap_or_default(),
-        })
-    }
-
-    /// Install visible import names before parsing, including uses declared
-    /// after a block. Local value bindings shadow a module and all its members.
+    /// Resolve the scanned uses before parsing expressions. A syntax-only
+    /// caller leaves the grammar unknown, rather than assuming no templates.
     fn module_with_imports(
         &mut self,
-        templates: Option<&BTreeMap<String, CallArgumentGrammar>>,
+        resolve: impl FnOnce(&[UsePath]) -> Option<ImportGrammar>,
     ) -> Result<Module, String> {
         if self.tokens.iter().any(|token| {
             matches!(
@@ -1710,43 +1685,72 @@ impl<'s> Parser<'s> {
                 "<" | "map" | "fold" | "rfold" | "use" | "match" | "from_bits"
             )
         }) {
-            let mut imports = BTreeMap::new();
+            let mut uses = Vec::new();
+            let mut starts = Vec::new();
             // Only the actual parse produces source annotations. The pre-scan
             // may see later uses even when an earlier declaration is invalid.
             let locations = self.locations.take();
             let scan = self.scan_module_bindings(|path, start| {
-                let name = path.binding().expect("parsed use leaf").to_owned();
-                let binding = TemplateBinding {
-                    direct: templates
-                        .map_or(Some(CallArgumentGrammar::Mixed), |known| {
-                            known.get(&name).copied()
-                        })
-                        .map(|grammar| (start, grammar)),
-                    members: templates.map(|_| BTreeMap::new()),
-                };
-                imports.insert(name, binding);
+                starts.push((path.binding().expect("parsed use leaf").to_owned(), start));
+                uses.push(path);
             });
             self.locations = locations;
-            for (name, grammar) in templates.into_iter().flatten() {
-                if let Some((head, member)) = name.split_once("::")
-                    && let Some(members) = imports.get_mut(head).and_then(|b| b.members.as_mut())
-                {
-                    members.insert(member.to_owned(), *grammar);
-                }
-            }
-            self.literal_type_heads.extend(imports.keys().cloned());
-            self.callable_templates.extend(imports);
+            let grammar = if scan.is_ok() { resolve(&uses) } else { None };
+            self.install_imports(starts, grammar);
             if let Err(error) = scan {
-                // Parse the prefix with all successfully scanned imports, but
-                // preserve the ordinary parser's error on the unfinished use.
+                // Recover the prefix without replacing the diagnostic for the
+                // unfinished use with an earlier error in the prefix.
                 if self.locations.is_some() {
+                    let original = self.last_error.take();
                     self.pos = 0;
                     let _ = self.module();
+                    self.last_error.replace(original);
                 }
                 return Err(error);
             }
         }
         self.module()
+    }
+
+    /// Install signatures for forward uses. Local values can later shadow a
+    /// module and all of its members.
+    fn install_imports(&mut self, starts: Vec<(String, usize)>, grammar: Option<ImportGrammar>) {
+        for (name, start) in starts {
+            let known = grammar.as_ref().filter(|g| !g.unresolved.contains(&name));
+            let binding = TemplateBinding {
+                direct: known
+                    .map_or(Some(CallArgumentGrammar::Mixed), |g| {
+                        g.templates.get(&name).copied()
+                    })
+                    .map(|grammar| (start, grammar)),
+                members: known.map(|_| BTreeMap::new()),
+            };
+            self.literal_type_heads.insert(name.clone());
+            self.callable_templates.insert(name, binding);
+        }
+        let Some(grammar) = grammar else {
+            return;
+        };
+        self.native_map_import = grammar.native_map_import;
+        for (name, kinds) in grammar.type_structs {
+            self.qualified_heads
+                .entry(name.clone())
+                .or_default()
+                .is_type = true;
+            if let Some(grammar) = StructArgumentGrammar::from_kinds(&kinds) {
+                self.type_structs.insert(name, grammar);
+            }
+        }
+        for (name, grammar) in grammar.templates {
+            if let Some((head, member)) = name.split_once("::")
+                && let Some(members) = self
+                    .callable_templates
+                    .get_mut(head)
+                    .and_then(|b| b.members.as_mut())
+            {
+                members.insert(member.to_owned(), grammar);
+            }
+        }
     }
 
     fn module(&mut self) -> Result<Module, String> {

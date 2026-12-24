@@ -368,15 +368,16 @@ impl<'a> DslxSourceLoader<'a> {
     }
 
     /// Disambiguate public DSLX function templates and imported
-    /// types in BX expressions. Missing imports are diagnosed during checking.
+    /// types in BX expressions. Return false for missing imports, which
+    /// are diagnosed during checking.
     pub(crate) fn parser_bindings(
         &mut self,
         path: &UsePath,
         names: &mut BTreeMap<String, CallArgumentGrammar>,
         type_structs: &mut BTreeMap<String, Vec<StructParametricKind>>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Ok(binding) = self.locator.use_binding(&path.components) else {
-            return Ok(());
+            return Ok(false);
         };
         let subject = binding.subject();
         self.graph.capture(subject.to_owned(), &mut self.locator)?;
@@ -415,10 +416,12 @@ impl<'a> DslxSourceLoader<'a> {
                     // Imported native struct applications use value argument
                     // grammar.
                     type_structs.insert(id.name, Vec::new());
+                } else if !self.graph.has_public_member(&id.subject, &id.name) {
+                    return Ok(false);
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Finish capturing the reachable sources for backend selection.

@@ -92,16 +92,29 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::{ImportOptions, check_editor_source, parse_module, parser};
+    use crate::{ImportOptions, check_editor_source, parse_module};
 
     #[test]
     fn syntax_ranges_cover_the_token_or_end_of_file() {
-        for (source, token) in [("/* λ */ fn f(x u8) {}", "u8"), ("fn f(x: u8", "")] {
-            let failure = parser::parse_module_diagnostic(source)
-                .err()
-                .expect("syntax error");
-            assert_eq!(parse_module(source).unwrap_err(), failure.to_string());
-            let diagnostic = failure.editor(Path::new("root.bx"));
+        for (source, token) in [
+            ("/* λ */ fn f(x u8) {}", "u8"),
+            ("fn f(x: u8", ""),
+            ("fn f() -> u8 { € }", "€"),
+            ("fn f(x u8) {} use unfinished::", ""),
+        ] {
+            let checked = check_editor_source(
+                source,
+                Path::new("root.bx"),
+                &ImportOptions::default(),
+                &BTreeMap::new(),
+            );
+            assert_eq!(
+                parse_module(source).unwrap_err(),
+                checked.parsed.unwrap_err().message
+            );
+            let [diagnostic] = checked.diagnostics.as_slice() else {
+                panic!("expected one syntax error");
+            };
             let start = if token.is_empty() {
                 source.len()
             } else {

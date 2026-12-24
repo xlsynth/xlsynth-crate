@@ -468,6 +468,43 @@ fn cursor(uri: &Url, source: &str, needle: &str) -> Value {
 }
 
 #[test]
+fn navigation_tracks_imported_type_parameters_without_editing_the_caller() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let library = folder.join("bus.bx")?;
+    let caller = folder.join("reader.bx")?;
+    let by_width = "pub struct Packet<N: u32> { data: uN[N] }";
+    let by_type = "pub struct Packet<T> { data: T }";
+    let source = "use bus::Packet; fn read(p: Packet<(u8, u8)>) -> (u8, u8) { p.data }";
+    let field = cursor(&caller, source, "data");
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&library, 1, by_width)?;
+    editor.open(&caller, 1, source)?;
+    let broken = editor.diagnostics(&caller)?;
+    assert_eq!(broken.diagnostics.len(), 1);
+    assert!(editor.query("definition", field.clone())?.is_null());
+
+    // Only the imported signature tells the parser to read the tuple as a
+    // type. Both foreground navigation and the references worker need it.
+    editor.change(&library, 2, by_type)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let definition = editor.query("definition", field.clone())?;
+    let mut declaration = cursor(&library, by_type, "data");
+    assert_eq!(definition["uri"], json!(library));
+    assert_eq!(definition["range"]["start"], declaration["position"]);
+    declaration["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", declaration)?;
+    assert_eq!(refs.as_array().unwrap().len(), 1);
+    assert_eq!(refs[0]["uri"], json!(caller));
+    assert_eq!(refs[0]["range"]["start"], field["position"]);
+
+    editor.change(&library, 3, by_width)?;
+    assert_eq!(editor.diagnostics(&caller)?, broken);
+    assert!(editor.query("definition", field)?.is_null());
+    editor.shutdown()
+}
+
+#[test]
 fn imported_docs_follow_the_receiver_and_unsaved_edits() -> TestResult {
     let root = tempdir()?;
     let folder = Url::from_directory_path(root.path()).unwrap();
@@ -1199,6 +1236,71 @@ use ops as rev;"#;
         editor.query("definition", cursor(&uri, source, "map()"))?["uri"],
         json!(folder.join("ops.bx")?)
     );
+    editor.shutdown()
+}
+
+#[test]
+fn transitive_navigation_uses_the_callers_import_grammar() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    fs::create_dir(dir.path().join("pkg"))?;
+    let caller = folder.join("top.bx")?;
+    let facade = folder.join("pkg/facade.bx")?;
+    let library = r#"use wire as w;
+pub fn id(p: w::Packet<(u8, u8)>) -> w::Packet<(u8, u8)> { p }
+pub struct Frame { valid: bool }"#;
+    fs::write(dir.path().join("pkg/facade.bx"), library)?;
+    fs::write(
+        dir.path().join("wire.bx"),
+        "pub struct Packet<T> { data: T }",
+    )?;
+    fs::write(
+        dir.path().join("pkg/wire.bx"),
+        "pub struct Packet<N: u32> { data: uN[N] }",
+    )?;
+    let source = "use pkg::facade as api; fn read(p: api::Frame) -> bool { p.valid }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&caller, 1, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let field = cursor(&caller, source, "valid");
+    let definition = editor.query("definition", field.clone())?;
+    assert_eq!(definition["uri"], json!(facade));
+
+    // The facade is invalid as its own root. It must still be navigable
+    // using the type-parameter grammar visible to top.bx.
+    editor.open(&facade, 1, library)?;
+    assert_eq!(editor.diagnostics(&facade)?.diagnostics.len(), 1);
+    assert_eq!(editor.query("definition", field.clone())?, definition);
+    let mut at = field;
+    at["context"] = json!({"includeDeclaration": true});
+    let refs = editor.query("references", at)?;
+    let refs = refs.as_array().unwrap();
+    assert_eq!(refs.len(), 2);
+    assert!(refs.contains(&definition));
+    editor.shutdown()
+}
+
+#[test]
+fn unresolved_generic_call_keeps_later_declarations_navigable() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let caller = folder.join("caller.bx")?;
+    fs::write(dir.path().join("wire.x"), "pub const N = u32:1;")?;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    for (import, call) in [("missing", "missing::id"), ("wire::id", "id")] {
+        let source = format!(
+            "use {import}; fn f(x:u8) -> u8 {{ {call}::<u8>(x) }} pub fn later() -> u8 {{ u8:1 }}"
+        );
+        editor.open(&caller, 1, &source)?;
+        assert_eq!(editor.diagnostics(&caller)?.diagnostics.len(), 1);
+        let at = cursor(&caller, &source, "later");
+        assert_eq!(
+            editor.query("definition", at.clone())?["range"]["start"],
+            at["position"]
+        );
+        editor.close(&caller)?;
+        assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    }
     editor.shutdown()
 }
 

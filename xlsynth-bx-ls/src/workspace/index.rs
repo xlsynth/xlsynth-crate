@@ -8,7 +8,9 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use xlsynth_bx::ast::{Located, Module, NameSpans, NodeLocation, SourceMap, UsePath};
+use xlsynth_bx::ast::{
+    Located, LocationError, Module, NameSpans, NodeLocation, SourceMap, UsePath,
+};
 use xlsynth_bx::parser::is_dslx_member_name;
 use xlsynth_bx::{
     DslxOutline, EditorUse, parse_dslx_outline_with_locations, parse_module_with_locations,
@@ -62,21 +64,36 @@ pub(super) struct EditorIndex {
 }
 
 impl EditorIndex {
-    /// Use the AST whenever the parse succeeds. In an unfinished buffer,
-    /// query only the locations the parser was able to record.
+    /// Parse a source not already checked as an open BX buffer.
     pub fn parse(source: &str, path: &Path) -> Result<Self, String> {
-        let dslx = path.extension().is_some_and(|e| e == "x");
-        let result = if dslx {
-            parse_dslx_outline_with_locations(source).map(|tree| Self::from_outline(source, &tree))
+        if path.extension().is_some_and(|e| e == "x") {
+            match parse_dslx_outline_with_locations(source) {
+                Ok(tree) => Ok(Self::from_outline(source, &tree)),
+                Err(error) => Self::partial(source, &error, true),
+            }
         } else {
-            parse_module_with_locations(source).map(|tree| Self::from_module(source, &tree))
-        };
-        let error = match result {
-            Ok(index) => return Ok(index),
-            Err(error) => error,
-        };
-        let locations = error.locations.ok_or(error.message)?;
-        let mut index = Self::from_locations(source, &locations);
+            Self::from_bx(source, &parse_module_with_locations(source))
+        }
+    }
+
+    /// Borrow the exact import-aware AST used to check this buffer.
+    pub fn from_bx(
+        source: &str,
+        parsed: &Result<Located<Module>, LocationError>,
+    ) -> Result<Self, String> {
+        match parsed {
+            Ok(tree) => Ok(Self::from_module(source, tree)),
+            Err(error) => Self::partial(source, error, false),
+        }
+    }
+
+    /// An unfinished buffer can still expose completed declarations and uses.
+    fn partial(source: &str, error: &LocationError, dslx: bool) -> Result<Self, String> {
+        let locations = error
+            .locations
+            .as_ref()
+            .ok_or_else(|| error.message.clone())?;
+        let mut index = Self::from_locations(source, locations);
         index.partial_imports(source, dslx);
         Ok(index)
     }

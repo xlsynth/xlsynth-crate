@@ -4,13 +4,44 @@
 //! Markdown hovers for one immutable editor snapshot.
 
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use lsp_types::{Position, Range as LspRange, SymbolKind};
 use serde_json::{Value, json};
+use xlsynth_bx::ast::{Located, LocationError, Module};
 
 use super::index::{DeclarationKind, EditorBinding, EditorIndex};
 use super::position_reader;
+
+/// A BX parse shared with background reference searches. Construct its
+/// navigation index only if a request needs this particular snapshot.
+pub(super) struct SourceSnapshot {
+    parsed: Result<Located<Module>, LocationError>,
+    source: OnceLock<Option<Arc<Source>>>,
+}
+
+impl SourceSnapshot {
+    pub fn new(parsed: Result<Located<Module>, LocationError>) -> Self {
+        Self {
+            parsed,
+            source: OnceLock::new(),
+        }
+    }
+
+    pub fn source(&self, path: &Path, text: &str) -> Option<Arc<Source>> {
+        self.source
+            .get_or_init(|| {
+                let index = EditorIndex::from_bx(text, &self.parsed).ok()?;
+                Some(Arc::new(Source::new(
+                    path.to_owned(),
+                    text.to_owned(),
+                    index,
+                )))
+            })
+            .clone()
+    }
+}
 
 /// Token IDs address both the parser's byte spans and their LSP ranges.
 pub(super) struct Source {
@@ -21,9 +52,13 @@ pub(super) struct Source {
 }
 
 impl Source {
-    /// Translate token offsets in a single pass over the document.
     pub fn parse(path: PathBuf, text: String) -> Option<Self> {
         let index = EditorIndex::parse(&text, &path).ok()?;
+        Some(Self::new(path, text, index))
+    }
+
+    /// Translate token offsets in a single pass over the document.
+    fn new(path: PathBuf, text: String, index: EditorIndex) -> Self {
         let ranges = {
             let mut position = position_reader(&text);
             index
@@ -33,12 +68,12 @@ impl Source {
                 .map(|span| LspRange::new(position(span.start), position(span.end)))
                 .collect()
         };
-        Some(Self {
+        Self {
             path,
             index,
             text,
             ranges,
-        })
+        }
     }
 
     pub fn word(&self, i: usize) -> &str {
@@ -140,5 +175,33 @@ fn lsp_kind(kind: DeclarationKind) -> SymbolKind {
         DeclarationKind::Field => SymbolKind::FIELD,
         DeclarationKind::EnumMember => SymbolKind::ENUM_MEMBER,
         DeclarationKind::Local => SymbolKind::VARIABLE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use xlsynth_bx::{ImportOptions, check_editor_source};
+
+    #[test]
+    fn navigation_reuses_the_checked_source_map_even_after_errors() {
+        let path = Path::new("root.bx");
+        for text in [
+            "fn f() -> u8 { u8:1 }",
+            "fn f() -> u8 { true }",
+            "fn f() -> u8 { u8:1 } fn unfinished(",
+        ] {
+            let check =
+                check_editor_source(text, path, &ImportOptions::default(), &BTreeMap::new());
+            let locations = match &check.parsed {
+                Ok(tree) => Arc::clone(&tree.locations),
+                Err(error) => Arc::clone(error.locations.as_ref().expect("partial parse")),
+            };
+            let snapshot = SourceSnapshot::new(check.parsed);
+            let file = snapshot.source(path, text).expect("navigable prefix");
+            assert!(Arc::ptr_eq(&locations, &file.index.locations));
+            assert!(Arc::ptr_eq(&file, &snapshot.source(path, text).unwrap()));
+        }
     }
 }
