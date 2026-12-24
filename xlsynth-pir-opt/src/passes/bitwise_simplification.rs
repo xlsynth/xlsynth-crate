@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Flatten single-use bitwise reductions and distribute them over
-//! concatenations with matching field boundaries.
+//! Flatten single-use bitwise reductions and split them at the union of
+//! their operands' field boundaries. Zero padding is implicit in the sweep.
 
-use super::simplify::is_zero;
-use xlsynth_pir::ir::{NaryOp as N, Node, NodeGraph, NodePayload as P, NodeRef, PosData};
-use xlsynth_pir::ir_utils::remap_payload_with;
+use super::bitvector_wiring::Slice;
+use super::simplify::{is_zero, make_zero};
+use super::{append_operation, rebuild_graph_with_insertions};
+use smallvec::SmallVec;
+use std::collections::BTreeMap;
+use xlsynth_pir::ir::{NaryOp as N, NodeGraph, NodePayload as P, NodeRef, PosData, Type};
 use xlsynth_pir::live_graph::compute_live_use_counts;
 
 fn match_bitwise_nary(p: &P) -> Option<(N, &[NodeRef])> {
@@ -15,82 +18,156 @@ fn match_bitwise_nary(p: &P) -> Option<(N, &[NodeRef])> {
     }
 }
 
-fn match_concat(g: &NodeGraph, arg: NodeRef) -> Option<&[NodeRef]> {
-    match &g.get_node(arg).payload {
-        P::Nary(N::Concat, fields) => Some(fields),
-        _ => None,
-    }
+/// The source occupies [lo, hi) in one operand. A zero extension changes
+/// the offset of the following field without contributing padding bits.
+#[derive(Clone, Copy)]
+struct Span {
+    source: NodeRef,
+    lo: usize,
+    hi: usize,
 }
 
-/// Count matching field boundaries without exceeding the expansion budget.
-fn match_aligned_concats(g: &NodeGraph, args: &[NodeRef], budget: usize) -> Option<usize> {
-    let (first, rest) = args.split_first()?;
-    let fields = match_concat(g, *first)?;
-    if rest.is_empty() || fields.len() < 2 || fields.len() > budget {
-        return None;
-    }
-    for &arg in rest {
-        let next = match_concat(g, arg)?;
-        if fields.len() != next.len()
-            || fields
-                .iter()
-                .zip(next)
-                .any(|(&a, &b)| g.get_node_ty(a) != g.get_node_ty(b))
-        {
-            return None;
+/// All inputs to one output field. An empty list denotes constant zero.
+struct Field {
+    width: usize,
+    parts: SmallVec<[Slice; 2]>,
+}
+
+/// Collect only nonzero regions. Within each operand, spans never overlap.
+fn collect_spans(g: &NodeGraph, args: &[NodeRef], visits: &mut usize) -> Option<Vec<Span>> {
+    let mut spans = Vec::new();
+    for &r in args {
+        let fields = match &g.get_node(r).payload {
+            P::Nary(N::Concat, parts) => parts.as_slice(),
+            P::ZeroExt { .. } => std::slice::from_ref(&r),
+            _ => return None,
+        };
+        // Bound repeated inspection of a large concat shared by many
+        // reductions, including candidates that end up too dense to split.
+        *visits = visits.checked_sub(fields.len())?;
+        let mut lo = 0;
+        for &part in fields.iter().rev() {
+            let source = match g.get_node(part).payload {
+                P::ZeroExt { arg, .. } => arg,
+                _ => part,
+            };
+            let hi = lo + g.get_node_ty(source).bit_count();
+            if hi > lo && !is_zero(g, source) {
+                spans.push(Span { lo, hi, source });
+            }
+            lo += g.get_node_ty(part).bit_count();
         }
     }
-    Some(fields.len())
+    spans.sort_unstable_by_key(|span| span.lo);
+    Some(spans)
 }
 
-/// Append one reduction per field, returning the new concatenation. Only
-/// OR and XOR have zero as their identity. Reusing a zero operand also
-/// handles the case where a whole field was eliminated.
+/// Visit starts and ends in order. The active set contains only contributing
+/// inputs, so a sparse pack never walks all operands for each gap. The second
+/// key preserves multiplicity even for identical XOR operands.
+fn plan_fields(
+    g: &NodeGraph,
+    op: N,
+    args: &[NodeRef],
+    space: &mut usize,
+    visits: &mut usize,
+) -> Option<Vec<Field>> {
+    if args.len() < 2 {
+        return None;
+    }
+    let spans = collect_spans(g, args, visits)?;
+    let width = g.get_node_ty(args[0]).bit_count();
+    let mut active = BTreeMap::new();
+    let mut starts = spans.into_iter().enumerate().peekable();
+    let mut fields = Vec::new();
+    let mut remaining = *space;
+    let mut lo = 0;
+    while lo < width {
+        while active
+            .first_key_value()
+            .is_some_and(|(&(hi, _), _)| hi == lo)
+        {
+            active.pop_first();
+        }
+        while let Some((i, span)) = starts.next_if(|(_, span)| span.lo == lo) {
+            active.insert((span.hi, i), span);
+        }
+        let next_start = starts.peek().map_or(width, |(_, span)| span.lo);
+        let next_end = active.first_key_value().map_or(width, |(&(hi, _), _)| hi);
+        let hi = next_start.min(next_end);
+        if lo == 0 && hi == width {
+            return None;
+        }
+        let mut parts = SmallVec::new();
+        // For AND, even one absent input forces a zero field. For OR and
+        // XOR, missing inputs are identities.
+        if op != N::And || active.len() == args.len() {
+            *visits = visits.checked_sub(active.len())?;
+            for span in active.values() {
+                if span.lo != lo || span.hi != hi {
+                    // A scalar bitwise operation fits in one instruction.
+                    // Split it only when all the fields can be reused.
+                    if width <= u64::BITS as usize {
+                        return None;
+                    }
+                    remaining = remaining.checked_sub(1)?;
+                }
+                parts.push(Slice {
+                    arg: span.source,
+                    start: lo - span.lo,
+                    width: hi - lo,
+                });
+            }
+        }
+        // A zero literal or a reduction needs a new node. A single source
+        // can be used directly.
+        if parts.len() != 1 {
+            remaining = remaining.checked_sub(1)?;
+        }
+        fields.push(Field {
+            width: hi - lo,
+            parts,
+        });
+        lo = hi;
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    *space = remaining;
+    Some(fields)
+}
+
+/// Emit high fields first, remapping the planned sources to the rebuilt graph.
 fn distribute_over_concat(
     g: &mut NodeGraph,
     op: N,
-    args: &[NodeRef],
-    count: usize,
+    fields: Vec<Field>,
+    mapping: &[NodeRef],
     last_id: &mut usize,
     pos: &Option<PosData>,
 ) -> P {
-    let mut fields = Vec::with_capacity(count);
-    for k in 0..count {
-        let first = match_concat(g, args[0]).expect("aligned concat")[k];
-        let mut parts = Vec::with_capacity(args.len());
-        for &r in args {
-            let part = match_concat(g, r).expect("aligned concat")[k];
-            if !is_zero(g, part) {
-                parts.push(part);
-            } else if op == N::And {
-                parts.clear();
-                parts.push(part);
-                break;
-            }
-        }
-        fields.push(match parts.as_slice() {
-            [] => first,
-            [one] => *one,
-            _ => {
-                let result = NodeRef {
-                    index: g.nodes.len(),
-                };
-                g.nodes.push(Node {
-                    text_id: xlsynth_pir::ir_utils::allocate_node_id(last_id),
-                    name: None,
-                    ty: g.get_node_ty(first).clone(),
-                    payload: P::Nary(op, parts),
-                    pos: pos.clone(),
-                });
-                result
-            }
+    let mut result = Vec::with_capacity(fields.len());
+    for field in fields.into_iter().rev() {
+        let ty = Type::Bits(field.width);
+        let parts: SmallVec<[_; 2]> = field
+            .parts
+            .into_iter()
+            .map(|mut slice| {
+                slice.arg = mapping[slice.arg.index];
+                slice.emit(g, pos, last_id)
+            })
+            .collect();
+        result.push(match parts.as_slice() {
+            [] => append_operation(g, ty, make_zero(field.width), pos, last_id),
+            [only] => *only,
+            _ => append_operation(g, ty, P::Nary(op, parts.into_vec()), pos, last_id),
         });
     }
-    P::Nary(N::Concat, fields)
+    P::Nary(N::Concat, result)
 }
 
 /// Flatten single-use reductions and plan field splits before inserting any
-/// new nodes. Each split consumes at most one fresh node per field.
+/// new nodes. Share the expansion budget across reductions.
 pub(super) fn simplify(
     g: &mut NodeGraph,
     params: &mut [NodeRef],
@@ -108,9 +185,17 @@ pub(super) fn simplify(
     let Some(mut use_counts) = compute_live_use_counts(g, roots) else {
         return false;
     };
-    let mut plans = vec![0; g.nodes.len()];
+    let mut plans = Vec::new();
     let mut space = max_nodes.saturating_sub(g.nodes.len());
     let initial_space = space;
+    // A concat can repeat one source many times. Count live operand edges
+    // as well as nodes, allowing one visit to collect and one to emit each
+    // field. Keep the limit on newly allocated nodes independent.
+    let mut visits = use_counts
+        .iter()
+        .copied()
+        .fold(g.nodes.len(), usize::saturating_add)
+        .saturating_mul(2);
     let mut flattened = false;
     // Walk from roots to leaves. A child consumed here is never expanded
     // twice, including diamond graphs and very long reduction chains.
@@ -134,38 +219,31 @@ pub(super) fn simplify(
                 flat.push(r);
             }
         }
-        if let Some(n) = match_aligned_concats(g, &flat, space) {
-            plans[i] = n;
-            space -= n;
+        if let Some(fields) = plan_fields(g, op, &flat, &mut space, &mut visits) {
+            plans.push((i, op, fields));
         }
         if flat != args {
             flattened = true;
             g.nodes[i].replace_payload(P::Nary(op, flat));
         }
     }
-    if space == initial_space {
+    if plans.is_empty() {
         return flattened;
     }
-    let mut mapping = g.node_refs();
-    let old = std::mem::take(&mut g.nodes);
-    g.nodes.reserve(old.len() + plans.iter().sum::<usize>());
-    for (i, mut node) in old.into_iter().enumerate() {
-        if !matches!(node.payload, P::Literal(_)) {
-            node.payload = remap_payload_with(&node.payload, |(_, r)| mapping[r.index]);
-        }
-        if plans[i] != 0 {
-            let (op, args) = match_bitwise_nary(&node.payload).expect("planned reduction");
-            let fields = distribute_over_concat(g, op, args, plans[i], last_id, &node.pos);
-            node.replace_payload(fields);
-        }
-        mapping[i] = NodeRef {
-            index: g.nodes.len(),
-        };
-        g.nodes.push(node);
-    }
-    for r in params.iter_mut().chain(roots) {
-        *r = mapping[r.index];
-    }
+    let mut plans = plans.into_iter().rev().peekable();
+    rebuild_graph_with_insertions(
+        g,
+        params,
+        roots,
+        initial_space - space,
+        |g, i, node, map| {
+            if let Some((_, op, fields)) = plans.next_if(|(at, _, _)| *at == i) {
+                node.replace_payload(distribute_over_concat(
+                    g, op, fields, map, last_id, &node.pos,
+                ));
+            }
+        },
+    );
     true
 }
 
@@ -207,7 +285,9 @@ mod tests {
   ret out: bits[15] = {op}(r, temp, id=11)
 }}"#
             ));
-            let fields = match_concat(&f.graph, f.ret_node_ref.unwrap()).unwrap();
+            let P::Nary(N::Concat, fields) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+                panic!("expected concat")
+            };
             assert_eq!(fields.len(), 3);
             assert_eq!(
                 match_bitwise_nary(&f.get_node(fields[1]).payload)

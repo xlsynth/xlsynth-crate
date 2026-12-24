@@ -17,10 +17,11 @@ needed by indexed array register updates stay inline. Blocks containing
 assertions, covers or traces follow the same rules. A caller that already
 flattened the package, including the BX test runner, uses one block graph.
 
-Before forming maps, the JIT makes one forward simplification pass and
-removes dead operations. This can expose functions suitable for bit-sliced
-execution, for example by eliminating a shift by zero. The compiler groups
-independent calls in the entry graph for both functions and blocks.
+Before forming maps, the JIT simplifies the entry graph and its callees
+and removes dead operations. It rewrites fixed shifts and slices in
+potential map bodies so packing fields with shifts and ORs can become a
+concat that the bit-sliced backend supports. The compiler groups independent
+calls in the entry graph for both functions and blocks.
 
 After forming maps, the JIT unrolls each eligible static counted loop
 with at most 65,536 iterations. Each iteration becomes a call with a
@@ -35,6 +36,14 @@ common subexpression elimination, bitwise simplification and dead-code
 elimination until the graph stops changing. It then sizes the optimized
 body for inlining into its callers. Inlining itself runs once per body.
 Foreign functions and eventful callees stay out of line.
+
+Constant logical shifts become slices with zero padding, and arithmetic
+right shifts become sign extensions of slices. Slices of concatenations
+reuse whole fields and clip only the ends. AND, OR and XOR can combine
+concatenations and zero extensions with different field boundaries. The
+optimizer sweeps the ranges occupied by data, skipping zero padding.
+For values up to 64 bits it splits bitwise operations only when the
+contributing fields can be reused without extra slices.
 
 The local simplifier recognizes leading- and trailing-zero counts and
 finds highest-set-bit indices.

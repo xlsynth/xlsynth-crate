@@ -12,7 +12,7 @@ use xlsynth_pir::ir::{
 };
 use xlsynth_pir_opt::passes::ir_form_maps::{form_maps_in_graph, is_map_candidate};
 use xlsynth_pir_opt::passes::loop_unrolling::unroll_counted_loops;
-use xlsynth_pir_opt::passes::simplify::{optimize_graph, simplify_graph};
+use xlsynth_pir_opt::passes::simplify::{optimize_graph, simplify_callee_for_map, simplify_graph};
 
 use crate::{CompilerError, batch, function_inlining::Inliner};
 
@@ -65,7 +65,7 @@ pub(super) fn optimize_package_for_jit(
 /// Check a standalone callee before generating independent calls to it.
 /// Simplify its body before packing arguments, just as the block JIT does.
 pub fn is_batch_candidate_after_simplification(mut f: Fn) -> Result<bool, CompilerError> {
-    simplify_graph(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice());
+    simplify_callee_for_map(&mut f, &mut 0);
     is_map_candidate(&f, batch::is_batch_eligible).map_err(CompilerError::InvalidFunction)
 }
 
@@ -78,6 +78,8 @@ fn simplify_and_form_maps(
     results: &mut [NodeRef],
     retained: &[BlockEvalGraph],
 ) -> Result<bool, CompilerError> {
+    // The package, entry, and retained blocks share one node ID space.
+    let mut last_id = 0;
     let existing_maps: HashSet<_> = package
         .members
         .iter()
@@ -85,6 +87,7 @@ fn simplify_and_form_maps(
         .chain(retained.iter().map(|b| &b.graph))
         .chain(std::iter::once(&*entry))
         .flat_map(|g| &g.nodes)
+        .inspect(|n| last_id = last_id.max(n.text_id))
         .filter_map(|n| match &n.payload {
             NodePayload::Map { to_apply, .. }
                 if batch::get_batchable_map_length(&n.ty).is_some() =>
@@ -98,7 +101,7 @@ fn simplify_and_form_maps(
         if batch::SUPPORTED && existing_maps.contains(&f.name) && batch::is_batch_eligible(f) {
             return;
         }
-        simplify_graph(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice());
+        simplify_callee_for_map(f, &mut last_id);
     });
     simplify_graph(entry, params, results);
     if batch::SUPPORTED

@@ -4,8 +4,7 @@
 //! policy, event ordering, or the identity and order of graph input/result
 //! slots.
 
-use super::{bit_scan_conversion, bitwise_simplification, cse, dce};
-use crate::ir_match::try_collect_nary_operands;
+use super::{bit_scan_conversion, bitvector_wiring, bitwise_simplification, cse, dce};
 use smallvec::SmallVec;
 use xlsynth_pir::ir::{Binop as B, NaryOp as N, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_eval::fold_literal_node;
@@ -35,7 +34,7 @@ pub(super) fn is_zero(g: &NodeGraph, r: NodeRef) -> bool {
 
 /// Saturate a wide literal index. The operation determines how to treat an
 /// out-of-bounds access or shift.
-fn get_literal_index(g: &NodeGraph, r: NodeRef) -> Option<usize> {
+pub(super) fn get_literal_index(g: &NodeGraph, r: NodeRef) -> Option<usize> {
     Some(ir_bits_to_usize(match_literal_bits(g, r)?).unwrap_or(usize::MAX))
 }
 
@@ -43,7 +42,7 @@ fn make_identity(r: NodeRef) -> P {
     P::Unop(Unop::Identity, r)
 }
 
-fn make_zero(w: usize) -> P {
+pub(super) fn make_zero(w: usize) -> P {
     P::Literal(IrValue::Bits(IrBits::zero(w)))
 }
 
@@ -151,37 +150,6 @@ fn rewrite_updates_as_concat(g: &NodeGraph, mut n: NodeRef) -> Option<P> {
     (end == 0 && !parts.is_empty()).then_some(P::Nary(N::Concat, parts))
 }
 
-/// Recognize a word assembled by OR-ing disjoint shifted zero extensions.
-/// Require full coverage without gaps, truncation or overlapping lanes.
-fn rewrite_or_as_concat(g: &NodeGraph, n: NodeRef) -> Option<P> {
-    let mut fields =
-        try_collect_nary_operands(g, n, N::Or, MAX_LOOKBACK, |r| match_packed_field(g, r))?;
-    // Concat takes its most significant field first, regardless of OR order.
-    fields.sort_unstable_by_key(|&(offset, _)| std::cmp::Reverse(offset));
-    let mut end = get_bit_width(g, n);
-    let mut parts = Vec::with_capacity(fields.len());
-    for (offset, arg) in fields {
-        if offset >= end || end - offset != get_bit_width(g, arg) {
-            return None;
-        }
-        parts.push(arg);
-        end = offset;
-    }
-    (end == 0).then_some(P::Nary(N::Concat, parts))
-}
-
-/// Return the low bit offset and source of a shifted zero-extended field.
-fn match_packed_field(g: &NodeGraph, piece: NodeRef) -> Option<(usize, NodeRef)> {
-    let (input, offset) = match g.get_node(piece).payload {
-        P::Binop(B::Shll, input, amount) => (input, get_literal_index(g, amount)?),
-        _ => (piece, 0),
-    };
-    let P::ZeroExt { arg, .. } = g.get_node(input).payload else {
-        return None;
-    };
-    Some((offset, arg))
-}
-
 /// Find the input that contains the entire slice. Concat operands are MSB
 /// first.
 fn find_slice_source(
@@ -210,7 +178,7 @@ fn find_slice_source(
 }
 
 /// Trace a slice to its source while the entire field comes from one operand.
-fn simplify_slice(
+pub(super) fn simplify_slice(
     g: &NodeGraph,
     mut arg: NodeRef,
     mut start: usize,
@@ -224,6 +192,12 @@ fn simplify_slice(
         match &g.get_node(arg).payload {
             P::ZeroExt { arg: base, .. } if start >= get_bit_width(g, *base) => {
                 return Some(make_zero(width_out));
+            }
+            P::ZeroExt { arg: base, .. } if start == 0 && width_out > get_bit_width(g, *base) => {
+                return Some(P::ZeroExt {
+                    arg: *base,
+                    new_bit_count: width_out,
+                });
             }
             P::BitSliceUpdate {
                 arg: base,
@@ -459,12 +433,6 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
             if keep.len() == 1 {
                 return Some(make_identity(keep[0]));
             }
-            if *op == N::Or
-                && w() > 64
-                && let Some(concat) = rewrite_or_as_concat(g, n)
-            {
-                return Some(concat);
-            }
             (keep.len() != args.len()).then_some(P::Nary(*op, keep))
         }
         _ => None,
@@ -565,10 +533,42 @@ fn fold_and_simplify(g: &mut NodeGraph, roots: &mut [NodeRef]) -> Option<bool> {
     Some(changed || redirected)
 }
 
+/// Reserve existing IDs and bound slice expansion across all wiring rounds.
+fn initialize_wiring(g: &NodeGraph, last_id: &mut usize) -> usize {
+    // Allow slices to expose the existing concat fields once plus linear
+    // growth in the original graph size, shared across all rounds.
+    let mut slice_edges = g.nodes.len();
+    for node in &g.nodes {
+        *last_id = (*last_id).max(node.text_id);
+        if let P::Nary(N::Concat, parts) = &node.payload {
+            slice_edges = slice_edges.saturating_add(parts.len());
+        }
+    }
+    slice_edges
+}
+
+/// Prepare a potential map body. Fixed shifts can hide pure wiring such
+/// as OR-ing shifted byte lanes into a packed word. Run distribution only
+/// when wiring changed, so unrelated kernels keep their original cost.
+/// Supply the largest node ID across all graphs sharing the package.
+pub fn simplify_callee_for_map(f: &mut xlsynth_pir::ir::Fn, last_id: &mut usize) {
+    let roots = f.ret_node_ref.as_mut_slice();
+    let g = &mut f.graph;
+    if fold_and_simplify(g, roots).is_none() {
+        return;
+    }
+    let mut slice_edges = initialize_wiring(g, last_id);
+    let max_nodes = g.nodes.len().saturating_mul(2);
+    if bitvector_wiring::simplify(g, &mut f.params, roots, last_id, &mut slice_edges) {
+        bitwise_simplification::simplify(g, &mut f.params, roots, last_id, max_nodes);
+        // Forward identities and fold any constant fields exposed by wiring.
+        fold_and_simplify(g, roots);
+    }
+    dce::remove_dead_graph_nodes(g, &mut f.params, roots);
+}
+
 /// Run one forward simplification pass and prune dead operations. Remap all
 /// parameters and result slots, preserving tuple projections of calls.
-/// This exposes simpler callees before map formation without running
-/// the bitwise rewrites that can change the cost of a bit-sliced kernel.
 pub fn simplify_graph(g: &mut NodeGraph, params: &mut [NodeRef], roots: &mut [NodeRef]) {
     if fold_and_simplify(g, roots).is_some() {
         dce::remove_dead_graph_nodes(g, params, roots);
@@ -586,14 +586,13 @@ pub fn optimize_graph(
     roots: &mut [NodeRef],
     last_id: &mut usize,
 ) {
-    for node in &g.nodes {
-        *last_id = (*last_id).max(node.text_id);
-    }
+    let mut slice_edges = initialize_wiring(g, last_id);
     // Keep a single expansion limit across all rounds.
     let max_nodes = g.nodes.len().saturating_mul(2);
     while let Some(mut changed) = fold_and_simplify(g, roots) {
         changed |= cse::eliminate(g, roots);
         changed |= bit_scan_conversion::recognize_bit_scans(g);
+        changed |= bitvector_wiring::simplify(g, params, roots, last_id, &mut slice_edges);
         changed |= bitwise_simplification::simplify(g, params, roots, last_id, max_nodes);
         changed |= dce::remove_dead_graph_nodes(g, params, roots);
         if !changed {
@@ -1077,7 +1076,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_fields_require_complete_disjoint_coverage() {
+    fn packed_fields_allow_gaps_overlap_and_truncation() {
         for (operands, mid, hi) in [
             ("mid, hi", 32, 64),     // Missing low field.
             ("lo, hi", 32, 64),      // Interior gap.
@@ -1087,7 +1086,7 @@ mod tests {
             let f = optimize_packed_fields("lo, mid", operands, mid, hi);
             assert!(matches!(
                 f.get_node(f.ret_node_ref.unwrap()).payload,
-                P::Nary(N::Or, _)
+                P::Nary(N::Concat, _)
             ));
         }
     }
