@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Expose only dependencies needed by whole-node block schedulers.
+//! Expose call and tuple dependencies while preserving the block hierarchy.
 
 use std::collections::{BTreeSet, HashMap};
 
+use super::CycleModel;
 use super::false_cycle_analysis::{BlockNodeSites, find_false_cycle_sites};
 use crate::block_field_projections::materialize_selected_tuple_fields;
 use crate::block_invoke_inline::copy_callee;
-use crate::ir::{NodePayload, Package, PackageMember, Unop};
+use crate::ir::{Block, Fn, NodePayload, Package, PackageMember, Unop};
 use crate::ir_rebase_ids::package_max_emitted_node_id;
 use crate::ir_utils::allocate_node_id;
 use crate::ir_verify::{
@@ -18,7 +19,20 @@ use crate::ir_verify::{
 /// an instance. Expose selected tuple fields first, then expand calls on
 /// remaining cycles one level at a time. Multiple sites can be necessary,
 /// and a batch may include more than the minimum needed to break a cycle.
-pub fn eliminate_false_block_cycles(mut package: Package) -> Result<Package, String> {
+pub fn eliminate_false_block_cycles(package: Package) -> Result<Package, String> {
+    expose_dependencies(package, CycleModel::WholeVectors)
+}
+
+/// Expose the same call and tuple dependencies as
+/// [`eliminate_false_block_cycles`], allowing independent bit ranges to remain
+/// connected through instances. Use [`super::legalize_block_wiring`] for a
+/// flat, whole-node schedule.
+pub fn expose_block_wiring(package: Package) -> Result<Package, String> {
+    expose_dependencies(package, CycleModel::BitRanges)
+}
+
+/// Preserve unrelated calls and recheck the hierarchy after each rewrite.
+fn expose_dependencies(mut package: Package, model: CycleModel) -> Result<Package, String> {
     verify_package_structure(&package).map_err(|error| error.to_string())?;
     let mut last_id = package_max_emitted_node_id(&package);
     let mut changed = BTreeSet::new();
@@ -28,7 +42,7 @@ pub fn eliminate_false_block_cycles(mut package: Package) -> Result<Package, Str
     // Original indices remain valid until the final sort. Recompute the
     // hierarchy after each batch: an exposed field can break feedback that
     // would otherwise cause further (possibly nested) inlining.
-    while let Some(sites) = find_false_cycle_sites(&package).map_err(|e| e.to_string())? {
+    while let Some(sites) = find_false_cycle_sites(&package, model).map_err(|e| e.to_string())? {
         if try_fields {
             let mut projected = false;
             for (index, reads) in sites.projections {
@@ -55,6 +69,11 @@ pub fn eliminate_false_block_cycles(mut package: Package) -> Result<Package, Str
             sites.partial_arguments
         };
         if calls.is_empty() {
+            // Every remaining cycle passed the wiring check. Keep those
+            // instance boundaries intact in structural IR.
+            if model == CycleModel::BitRanges {
+                break;
+            }
             return Err(
                 "cannot expose dependencies to break whole-node combinational cycle".into(),
             );
@@ -100,23 +119,49 @@ fn inline_selected_calls(
         }
     }
     for (index, block) in targets {
-        let mut names = block.occupied_names();
-        for &node in &calls[&index] {
-            let call = block.nodes[node].clone();
-            let NodePayload::Invoke { to_apply, operands } = &call.payload else {
-                unreachable!("selected an invoke");
-            };
-            let result = copy_callee(
-                functions[to_apply.as_str()],
-                operands,
-                &call,
-                &mut block.nodes,
-                &mut names,
-                last_id,
-                source_positions.entry(index).or_default(),
-            )?;
-            block.nodes[node].replace_payload(NodePayload::Unop(Unop::Identity, result));
-        }
+        let sites = calls[&index]
+            .iter()
+            .map(|&site| {
+                let NodePayload::Invoke { to_apply, .. } = &block.nodes[site].payload else {
+                    unreachable!("selected an invoke");
+                };
+                (site, functions[to_apply.as_str()])
+            })
+            .collect::<Vec<_>>();
+        inline_call_sites(
+            block,
+            sites,
+            last_id,
+            source_positions.entry(index).or_default(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Expand one level at the selected sites, keeping existing references valid
+/// until the caller reschedules the graph.
+pub(super) fn inline_call_sites<'a>(
+    block: &mut Block,
+    sites: impl IntoIterator<Item = (usize, &'a Fn)>,
+    last_id: &mut usize,
+    source_positions: &mut usize,
+) -> Result<(), String> {
+    let mut names = block.occupied_names();
+    for (node, function) in sites {
+        let call = block.nodes[node].clone();
+        let NodePayload::Invoke { operands, .. } = &call.payload else {
+            unreachable!("selected an invoke");
+        };
+        let result = copy_callee(
+            function,
+            operands,
+            &call,
+            &mut block.nodes,
+            &mut names,
+            last_id,
+            source_positions,
+        )?;
+        block.nodes[node].replace_payload(NodePayload::Unop(Unop::Identity, result));
     }
     Ok(())
 }

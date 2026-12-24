@@ -451,8 +451,9 @@ pub fn flatten_block_for_codegen_with_limit(
     let hierarchy =
         extract_modeled_block_hierarchy(package, top).map_err(BlockCodegenError::InvalidBlock)?;
     let mut expanded = prepare_calls_for_codegen(hierarchy, Some(top), true, max_added_nodes)?;
-    // Resolve helper return fields before connecting ports between instances.
-    inline_all_blocks_with_scheduling(&mut expanded, HierarchySchedule::TupleFields)
+    // Calls are expanded, so the scheduler can trace fixed bit ranges and
+    // tuple fields through helper bodies as it connects the instances.
+    inline_all_blocks_with_scheduling(&mut expanded, HierarchySchedule::BitRanges)
         .map_err(BlockCodegenError::InvalidBlock)?;
     Ok(expanded)
 }

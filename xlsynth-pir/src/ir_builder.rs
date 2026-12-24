@@ -368,6 +368,14 @@ impl<S: sealed::State> Builder<S> {
         Ok(self.graph.get_node_ty(self.node(value)?))
     }
 
+    /// Borrows a literal's value without evaluating any operations.
+    pub fn get_literal(&self, value: BValue) -> Result<Option<&IrValue>, BuilderError> {
+        Ok(match &self.graph.get_node(self.node(value)?).payload {
+            NodePayload::Literal(literal) => Some(literal),
+            _ => None,
+        })
+    }
+
     /// Returns the latest successfully constructed node, if there is one.
     pub fn last_value(&self) -> Option<BValue> {
         (self.graph.nodes.len() > 1).then(|| BValue {
@@ -1321,6 +1329,7 @@ mod tests {
         let x = builder.param("x", Type::Bits(32)).unwrap();
         assert_eq!(builder.last_value(), Some(x));
         assert_eq!(builder.get_type(x).unwrap(), &Type::Bits(32));
+        assert_eq!(builder.get_literal(x).unwrap(), None);
         let package = builder.build_package(x, "sample").unwrap();
         assert_eq!(
             evaluate(package.get_top_fn().unwrap(), &[IrValue::u32(42)]),
@@ -1371,6 +1380,7 @@ mod tests {
             let mut builder = FnBuilder::new("constant");
             let literal = builder.literal(value.clone()).unwrap();
             assert_eq!(builder.get_type(literal).unwrap(), &value.type_());
+            assert_eq!(builder.get_literal(literal).unwrap(), Some(&value));
             let function = builder.build(literal).unwrap();
             assert_eq!(evaluate(&function, &[]), value);
         }
@@ -1751,6 +1761,7 @@ mod tests {
         let x = first.param("x", Type::Bits(4)).unwrap();
         let y = second.param("y", Type::Bits(4)).unwrap();
         assert_eq!(first.get_type(y), Err(BuilderError::ForeignValue));
+        assert_eq!(first.get_literal(y), Err(BuilderError::ForeignValue));
         assert_eq!(first.add(x, y), Err(BuilderError::ForeignValue));
         assert_eq!(first.tuple(&[x, y]), Err(BuilderError::ForeignValue));
         assert_eq!(

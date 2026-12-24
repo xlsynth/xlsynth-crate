@@ -22,8 +22,8 @@ use xlsynth_bx::{
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
 use xlsynth_lean::block;
-use xlsynth_pir::block_cycles::eliminate_false_block_cycles;
-use xlsynth_pir::ir::{MemberType, Package, PackageMember};
+use xlsynth_pir::block_cycles::{eliminate_false_block_cycles, expose_block_wiring};
+use xlsynth_pir::ir::{IrFormat, MemberType, Package, PackageMember};
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 use xlsynth_pir::ir_utils::is_valid_package_name;
 use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
@@ -792,7 +792,16 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
         sidecars.check_inputs(&imports)?;
         (compiled.package, compiled.source_ranges)
     };
-    let package = eliminate_false_block_cycles(package).map_err(anyhow::Error::msg)?;
+    let format = parse_ir_format(matches);
+    let package = match format {
+        IrFormat::Pir => expose_block_wiring(package).map_err(anyhow::Error::msg)?,
+        IrFormat::XlsCompatible { .. } => eliminate_false_block_cycles(package)
+            .map_err(anyhow::Error::msg)
+            .context(
+                "upstream XLS requires whole-node scheduling. For independent bit ranges, \
+                 emit PIR first and run block-legalize --ir-format=xls-compatible",
+            )?,
+    };
     // Capture the catalog before emission consumes the package. Do not
     // write either sidecar until the requested IR format has succeeded.
     let validity_output = if let Some(path) = sidecars.validity {
@@ -801,7 +810,7 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
     } else {
         None
     };
-    let ir = package.into_ir(parse_ir_format(matches))?;
+    let ir = package.into_ir(format)?;
     if let Some(path) = sidecars.source_map {
         fs::write(path, serde_json::to_vec_pretty(&sources)?)
             .with_context(|| format!("failed to write BX source catalog '{}'", path.display()))?;

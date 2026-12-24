@@ -13,6 +13,7 @@ use xlsynth_pir::ir_builder::{
     BlockState, Builder, BuilderState, FunctionBatch, InvokeSignature, is_valid_identifier,
 };
 use xlsynth_pir::ir_utils::external_function_references;
+use xlsynth_pir::ir_value_utils::ir_bits_to_usize_in_range;
 use xlsynth_pir::ir_verify::verify_package;
 use xlsynth_pir::math::ceil_log2;
 use xlsynth_pir::source_map::SourceRange;
@@ -1868,10 +1869,9 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
                 op.emit(&mut self.builder, &args)
             }
             TypedExprKind::WidthSlice { value, start } => {
-                let value = self.expr(value)?;
-                let start = self.expr(start)?;
+                let input = self.expr(value)?;
                 let width = self.layouts.lower(&expr.ty)?.bit_count();
-                self.builder.dynamic_bit_slice(value, start, width)
+                self.width_slice(input, start, width)
             }
             TypedExprKind::Tuple(fields) => {
                 let fields = fields
@@ -1963,6 +1963,41 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             }
             TypedExprKind::Match { subject, arms } => self.lower_match(subject, arms),
         }
+    }
+
+    /// Expose literal offsets as fixed wiring and zero-fill past the input.
+    fn width_slice(
+        &mut self,
+        input: BValue,
+        start: &TypedExpr,
+        width: usize,
+    ) -> Result<BValue, BuilderError> {
+        let bits = match &start.kind {
+            // Avoid creating an unused IR node for an inline literal.
+            TypedExprKind::Literal(IrValue::Bits(bits)) => bits,
+            _ => {
+                // Local bindings can already refer to a literal in the builder.
+                let offset = self.expr(start)?;
+                let Some(IrValue::Bits(bits)) = self.builder.get_literal(offset)? else {
+                    return self.builder.dynamic_bit_slice(input, offset, width);
+                };
+                bits
+            }
+        };
+        let input_width = self.builder.get_type(input)?.bit_count();
+        let low = match ir_bits_to_usize_in_range(bits, input_width) {
+            Some(offset) if width <= input_width - offset => {
+                return self.builder.bit_slice(input, offset, width);
+            }
+            Some(offset) => self
+                .builder
+                .bit_slice(input, offset, input_width - offset)?,
+            // Extend one zero bit instead of allocating a full-width literal
+            // for every copy of a slice in an unrolled loop.
+            None if width <= 1 => return self.builder.literal(IrValue::Bits(IrBits::zero(width))),
+            None => self.builder.literal(IrValue::bool(false))?,
+        };
+        self.builder.zero_extend(low, width)
     }
 
     fn literal(&mut self, value: &IrValue) -> Result<BValue, BuilderError> {

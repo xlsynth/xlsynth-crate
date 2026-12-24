@@ -2,12 +2,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::block_cycles::eliminate_false_block_cycles;
+use crate::block_cycles::{WiringSchedule, eliminate_false_block_cycles};
 use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::ir::{
     self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register,
 };
-use crate::ir_utils::{allocate_node_id, get_topological, remap_payload_with};
+use crate::ir_utils::{ScheduleError, allocate_node_id, get_topological, remap_payload_with};
 use crate::validity::SignalKind;
 
 /// Blocks and functions occupy separate namespaces in a PIR package.
@@ -185,33 +185,68 @@ pub enum HierarchySchedule {
     WholeValues,
     /// Allow independent tuple fields to be scheduled separately.
     TupleFields,
+    /// Expose independent bit ranges and tuple fields. Expand pure calls
+    /// only where the remaining feedback needs their internal wiring.
+    BitRanges,
 }
 
 /// Flattens block instances with the specified scheduling semantics.
+/// Use [`HierarchySchedule::inline_all`] to distinguish scheduling cycles.
 pub fn inline_all_blocks_with_scheduling(
     pkg: &mut ir::Package,
     schedule: HierarchySchedule,
 ) -> Result<(), String> {
-    let schedule: ScheduleBlock = match schedule {
-        HierarchySchedule::WholeValues => |block, _| block.compact_and_toposort(),
-        HierarchySchedule::TupleFields => |block, mut max_text_id| {
-            schedule_with_tuple_fields(block, Block::compact_and_toposort, || {
-                allocate_node_id(&mut max_text_id)
-            })
-        },
-    };
-    inline_and_schedule_blocks(pkg, schedule)
+    schedule.inline_all(pkg).map_err(|e| e.to_string())
 }
 
-/// Restore operand order after one instance substitution. The second
-/// argument is the largest text ID already in use across the package.
-type ScheduleBlock = fn(&mut Block, usize) -> Result<(), String>;
+impl HierarchySchedule {
+    /// Inline the selected hierarchy, scheduling after each substitution.
+    /// On [`ScheduleError::Cycle`], retry a finer schedule on a fresh copy:
+    /// earlier substitutions may have already changed this package.
+    pub fn inline_all(self, pkg: &mut ir::Package) -> Result<(), ScheduleError> {
+        select_blocks_for_inlining(pkg)?;
+        let mut wiring = WiringSchedule::default();
+        loop {
+            let mut progress = false;
+            let mut has_instantiations = false;
+            let block_names: Vec<String> = pkg
+                .members
+                .iter()
+                .filter_map(|m| match m {
+                    PackageMember::Block(block) => Some(block.name.clone()),
+                    _ => None,
+                })
+                .collect();
+            for name in block_names {
+                let mut block = match pkg.get_block(&name) {
+                    Some(block) => block.clone(),
+                    _ => continue,
+                };
+                if block.instantiations.is_empty() {
+                    continue;
+                }
+                has_instantiations = true;
+                let inlined = inline_block_instantiations(pkg, &mut block, self, &mut wiring)?;
+                if inlined {
+                    pkg.replace_block(&name, block)?;
+                    progress = true;
+                }
+            }
+            if !has_instantiations {
+                break;
+            }
+            if !progress {
+                return Err(
+                    "block_inline: could not inline remaining instantiations (cycle?)".into(),
+                );
+            }
+        }
+        prune_to_single_top_block(pkg).map_err(ScheduleError::Other)
+    }
+}
 
-/// Share hierarchy substitution with passes that provide their own scheduler.
-pub(crate) fn inline_and_schedule_blocks(
-    pkg: &mut ir::Package,
-    schedule: ScheduleBlock,
-) -> Result<(), String> {
+/// Check reachable instances and pins before pruning unselected blocks.
+fn select_blocks_for_inlining(pkg: &mut ir::Package) -> Result<(), String> {
     reject_reachable_opaque_extern_blocks(pkg, pkg.get_top_block().map(|top| top.name.as_str()))?;
     if let Some(top) = pkg.get_top_block() {
         let mut selected = std::collections::BTreeSet::new();
@@ -241,42 +276,6 @@ pub(crate) fn inline_and_schedule_blocks(
             }
         }
     }
-    loop {
-        let mut progress = false;
-        let mut has_instantiations = false;
-        let block_names: Vec<String> = pkg
-            .members
-            .iter()
-            .filter_map(|m| match m {
-                PackageMember::Block(block) => Some(block.name.clone()),
-                _ => None,
-            })
-            .collect();
-        for name in block_names {
-            let mut block = match pkg.get_block(&name) {
-                Some(block) => block.clone(),
-                _ => continue,
-            };
-            if block.instantiations.is_empty() {
-                continue;
-            }
-            has_instantiations = true;
-            let inlined = inline_block_instantiations(pkg, &mut block, schedule)?;
-            if inlined {
-                pkg.replace_block(&name, block)?;
-                progress = true;
-            }
-        }
-        if !has_instantiations {
-            break;
-        }
-        if !progress {
-            return Err(
-                "block_inline: could not inline remaining instantiations (cycle?)".to_string(),
-            );
-        }
-    }
-    prune_to_single_top_block(pkg)?;
     Ok(())
 }
 
@@ -309,8 +308,9 @@ fn fixed_names(block: &Block) -> HashMap<String, usize> {
 fn inline_block_instantiations(
     pkg: &ir::Package,
     block: &mut Block,
-    schedule: ScheduleBlock,
-) -> Result<bool, String> {
+    schedule: HierarchySchedule,
+    wiring: &mut WiringSchedule,
+) -> Result<bool, ScheduleError> {
     let mut inlined_any = false;
     let mut names = fixed_names(block);
     loop {
@@ -329,7 +329,8 @@ fn inline_block_instantiations(
                     return Err(format!(
                         "block_inline: instantiation '{}' references missing block '{}'",
                         inst.name, inst.block
-                    ));
+                    )
+                    .into());
                 }
             };
             if !callee.instantiations.is_empty() {
@@ -342,14 +343,23 @@ fn inline_block_instantiations(
                 .map(|node| node.text_id)
                 .max()
                 .unwrap_or(0);
-            inline_single_instantiation(
+            let mut last_id = inline_single_instantiation(
                 block,
                 &inst.name,
                 &callee,
                 package_max_id,
                 &mut names,
-                schedule,
             )?;
+            match schedule {
+                HierarchySchedule::WholeValues => block.schedule(),
+                HierarchySchedule::BitRanges => wiring.schedule(pkg, block, last_id),
+                HierarchySchedule::TupleFields => {
+                    schedule_with_tuple_fields(block, Block::schedule, || {
+                        allocate_node_id(&mut last_id)
+                    })
+                }
+            }
+            .map_err(|e| e.with_context("block_inline: compaction failed"))?;
             did_inline = true;
             inlined_any = true;
             break;
@@ -361,14 +371,14 @@ fn inline_block_instantiations(
     Ok(inlined_any)
 }
 
+/// Splice one child into its parent and return the last ID for scheduling.
 fn inline_single_instantiation(
     caller: &mut Block,
     inst_name: &str,
     callee: &Block,
     package_max_id: usize,
     names: &mut HashMap<String, usize>,
-    schedule: ScheduleBlock,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let input_map = collect_instantiation_inputs(caller, inst_name)?;
     let output_map = collect_callee_outputs(callee)?;
     if !callee.registers.is_empty() && caller.clock_port_name().is_none() {
@@ -477,7 +487,7 @@ fn inline_single_instantiation(
                 }
                 let new_node = ir::Node {
                     text_id: allocate_node_id(&mut max_text_id),
-                    name: node.name.as_ref().map(|n| {
+                    name: node.assigned_name().map(|n| {
                         let base = format!("{}__{}", inst_name, n);
                         uniquify_name(&base, &mut used_node_names)
                     }),
@@ -549,8 +559,7 @@ fn inline_single_instantiation(
     caller.instantiations.retain(|inst| inst.name != inst_name);
     caller.reset = reset;
 
-    schedule(caller, max_text_id).map_err(|e| format!("block_inline: compaction failed: {e}"))?;
-    Ok(())
+    Ok(max_text_id)
 }
 
 /// Carries a child's one reset domain into the parent without changing wiring.

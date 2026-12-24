@@ -140,8 +140,7 @@ impl BlockEvalPlan<BlockEvalGraph> {
     ) -> Result<(Self, Vec<BlockEvalGraph>), BlockEvalError> {
         Self::validate_package(package, top)?;
         let (prepared, callees) =
-            block_eval_graph_builder::prepare_program(package, top, plan_block_inlining)
-                .map_err(BlockEvalError::Preparation)?;
+            block_eval_graph_builder::prepare_program(package, top, plan_block_inlining)?;
         Ok((Self::new(prepared), callees))
     }
 
@@ -174,8 +173,7 @@ impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
         G: CycleBody,
     {
         Self::validate_package(package, top)?;
-        let prepared =
-            block_eval_graph_builder::prepare(package, top).map_err(BlockEvalError::Preparation)?;
+        let prepared = block_eval_graph_builder::prepare(package, top)?;
         Ok(Self::new(prepared))
     }
 

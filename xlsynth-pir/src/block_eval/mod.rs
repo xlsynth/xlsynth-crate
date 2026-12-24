@@ -52,6 +52,7 @@ use crate::ir_eval::{
     AssertionFailure, AssumptionFailureKind, EvalObserver, FnEvalResult, TraceMessage,
     eval_fn_in_package_with_observer,
 };
+use crate::ir_utils::ScheduleError;
 use crate::ir_verify::VerifyError;
 
 /// A data port or qualified register in the evaluator's ordered interface.
@@ -152,6 +153,9 @@ impl fmt::Display for BlockValueKind {
 pub enum BlockEvalError {
     InvalidPackage(Box<VerifyError>),
     Preparation(String),
+    /// The evaluation graph still has an operand cycle after call expansion.
+    /// A finer-grained representation may be schedulable.
+    SchedulingCycle(String),
     UnknownInstance(String),
     ValueCount {
         kind: BlockValueKind,
@@ -179,11 +183,20 @@ pub enum BlockEvalError {
     Runtime(Box<BlockRuntimeFailure>),
 }
 
+impl From<ScheduleError> for BlockEvalError {
+    fn from(error: ScheduleError) -> Self {
+        match error {
+            ScheduleError::Cycle(message) => Self::SchedulingCycle(message),
+            ScheduleError::Other(message) => Self::Preparation(message),
+        }
+    }
+}
+
 impl fmt::Display for BlockEvalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPackage(err) => fmt::Display::fmt(err, f),
-            Self::Preparation(message) => f.write_str(message),
+            Self::Preparation(message) | Self::SchedulingCycle(message) => f.write_str(message),
             Self::UnknownInstance(path) => write!(f, "unknown block instance '{path}'"),
             Self::ValueCount {
                 kind,

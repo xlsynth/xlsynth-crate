@@ -650,12 +650,60 @@ pub fn param_type_by_name(f: &Fn, param_name: &str) -> Option<Type> {
         .map(|param| param.ty.clone())
 }
 
-/// Identifies cycle errors from graph compaction, which also returns layout
-/// and operand-reference errors.
-pub(crate) const CYCLE_ERROR_PREFIX: &str = "cycle detected:";
+/// A failed schedule can be retried with finer dependencies only for a cycle.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScheduleError {
+    /// The chosen operand dependencies contain a cycle. More precise wiring
+    /// may still admit a schedule.
+    Cycle(String),
+    /// An invalid graph, unsupported hierarchy, or other preparation failure.
+    Other(String),
+}
+
+impl ScheduleError {
+    /// Whether the scheduler encountered a cycle in the operand graph.
+    pub fn is_cycle(&self) -> bool {
+        matches!(self, Self::Cycle(_))
+    }
+
+    /// Preserve the failure kind when adding context at a scheduling boundary.
+    pub(crate) fn with_context(self, context: impl std::fmt::Display) -> Self {
+        match self {
+            Self::Cycle(message) => Self::Cycle(format!("{context}: {message}")),
+            Self::Other(message) => Self::Other(format!("{context}: {message}")),
+        }
+    }
+}
+
+impl std::fmt::Display for ScheduleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cycle(message) | Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ScheduleError {}
+
+impl From<String> for ScheduleError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for ScheduleError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_owned())
+    }
+}
 
 /// Checks operand references for cycles and out-of-range node indices.
 pub fn verify_no_cycle(f: &NodeGraph) -> Result<(), String> {
+    check_operand_dependencies(f).map_err(|e| e.to_string())
+}
+
+/// Distinguish DFS back edges from invalid operand references.
+fn check_operand_dependencies(f: &NodeGraph) -> Result<(), ScheduleError> {
     let n = f.nodes.len();
     if n == 0 {
         return Ok(());
@@ -679,7 +727,7 @@ pub fn verify_no_cycle(f: &NodeGraph) -> Result<(), String> {
             if next_child < deps.len() {
                 let child = deps[next_child].index;
                 if child >= n {
-                    return Err(format!("node {node_idx} references missing node {child}"));
+                    return Err(format!("node {node_idx} references missing node {child}").into());
                 }
                 stack.push((node_idx, next_child + 1));
                 if state[child] == 0 {
@@ -701,7 +749,9 @@ pub fn verify_no_cycle(f: &NodeGraph) -> Result<(), String> {
                         .map(|nr| ir::node_textual_id(f, *nr))
                         .collect::<Vec<String>>()
                         .join(" -> ");
-                    return Err(format!("{CYCLE_ERROR_PREFIX} {cycle_desc}"));
+                    return Err(ScheduleError::Cycle(format!(
+                        "cycle detected: {cycle_desc}"
+                    )));
                 }
                 continue;
             }
@@ -750,16 +800,16 @@ struct GraphCompaction {
 fn prepare_graph_compaction(
     graph: &NodeGraph,
     parameter_order: &[NodeRef],
-) -> Result<GraphCompaction, String> {
+) -> Result<GraphCompaction, ScheduleError> {
     if graph
         .nodes
         .first()
         .is_some_and(|node| !matches!(node.payload, NodePayload::Nil))
     {
-        return Err("graph node zero must be the reserved Nil sentinel".to_string());
+        return Err("graph node zero must be the reserved Nil sentinel".into());
     }
     // Validate bounds and cycles before the infallible topological traversal.
-    verify_no_cycle(graph)?;
+    check_operand_dependencies(graph)?;
     let mut order = Vec::with_capacity(graph.nodes.len());
     let mut mapping = vec![None; graph.nodes.len()];
     if !graph.nodes.is_empty() {
@@ -788,7 +838,8 @@ fn prepare_graph_compaction(
                 return Err(format!(
                     "node {} refers to removed node {}",
                     node_ref.index, operand.index
-                ));
+                )
+                .into());
             }
         }
         nodes.push(Node {
@@ -812,6 +863,11 @@ fn prepare_graph_compaction(
 pub fn compact_graph_and_toposort_with_mapping_in_place(
     graph: &mut NodeGraph,
 ) -> Result<Vec<Option<NodeRef>>, String> {
+    schedule_graph(graph).map_err(|e| e.to_string())
+}
+
+/// Compact a graph while keeping scheduling cycles distinguishable.
+pub(crate) fn schedule_graph(graph: &mut NodeGraph) -> Result<Vec<Option<NodeRef>>, ScheduleError> {
     let compacted = prepare_graph_compaction(graph, &[])?;
     graph.nodes = compacted.nodes;
     Ok(compacted.mapping)
@@ -829,6 +885,11 @@ pub fn compact_graph_and_toposort_with_mapping_in_place(
 pub fn compact_and_toposort_with_mapping_in_place(
     f: &mut Fn,
 ) -> Result<Vec<Option<NodeRef>>, String> {
+    schedule_function(f).map_err(|e| e.to_string())
+}
+
+/// Schedule an interpreter body with its parameters first in signature order.
+pub(crate) fn schedule_function(f: &mut Fn) -> Result<Vec<Option<NodeRef>>, ScheduleError> {
     f.check_pir_layout_invariants()?;
     if let Some(return_ref) = f.ret_node_ref {
         if f.nodes
@@ -838,7 +899,8 @@ pub fn compact_and_toposort_with_mapping_in_place(
             return Err(format!(
                 "function '{}' return node {} is missing or deleted",
                 f.name, return_ref.index
-            ));
+            )
+            .into());
         }
     }
     let compacted = prepare_graph_compaction(&f.graph, &f.params)?;
@@ -1697,10 +1759,10 @@ mod tests {
 
     #[test]
     fn block_compaction_graph_errors_leave_the_interface_unchanged() {
-        for (index, expected) in [
-            (3, "node 2 refers to removed node 3"),
-            (99, "node 2 references missing node 99"),
-            (2, "cycle detected: y -> y"),
+        for (index, is_cycle, expected) in [
+            (3, false, "node 2 refers to removed node 3"),
+            (99, false, "node 2 references missing node 99"),
+            (2, true, "cycle detected: y -> y"),
         ] {
             let mut block = ir::Block::new("b");
             let input = block.add_input_port("x", Type::Bits(1)).unwrap();
@@ -1722,6 +1784,9 @@ mod tests {
             };
             *arg = NodeRef { index };
             let before = format!("{block:?}");
+            let error = block.schedule().unwrap_err();
+            assert_eq!(error.is_cycle(), is_cycle);
+            assert_eq!(error.to_string(), expected);
             assert_eq!(block.compact_and_toposort().unwrap_err(), expected);
             assert_eq!(format!("{block:?}"), before);
         }

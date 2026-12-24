@@ -10,6 +10,7 @@ use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir_compiler::block::CompiledBlock;
 
 use super::interpreted::PirCircuit;
+use super::native::UnitCompilation;
 use super::trial_hierarchy::flatten_for_trials;
 use super::{
     BlockBackend, BxTestOptions, ClockedHarness, Execution, ExecutionError, Failure, Harness,
@@ -220,7 +221,7 @@ pub(super) fn run_unit(
     program: &TestProgram,
     package: &Package,
     active_low: bool,
-    options: BxTestOptions,
+    mut options: BxTestOptions,
 ) -> Result<(), Failure> {
     let error = |e| program.at_declaration(e);
     let execute = |sim: &mut dyn ClockedHarness| {
@@ -239,6 +240,22 @@ pub(super) fn run_unit(
             Simulation::new(package, top, options.max_rtl_expansion_nodes).map_err(error)?;
         sim.reset_trial(None).map_err(error)?;
         return execute(&mut sim);
+    }
+    // QuickCheck and cross-checks require a flat register layout.
+    if options.block_backend == BlockBackend::Cranelift && options.cross_check_backend.is_none() {
+        match native::compile_unit(package, top).map_err(error)? {
+            UnitCompilation::Compiled(compiled) => {
+                let block = package.get_block(top).expect("compiled test block");
+                let mut sim = native::NativeSimulation::new(&compiled, block).map_err(error)?;
+                sim.drive("rst", &IrValue::bool(active_low))
+                    .map_err(error)?;
+                return execute(&mut sim);
+            }
+            UnitCompilation::RetryFlattened => {
+                // Keep Cranelift for the flat circuit below.
+            }
+            UnitCompilation::UseInterpreter => options.block_backend = BlockBackend::Pir,
+        }
     }
     let flat = flatten_for_trials(package, top).map_err(error)?;
     let compiled = options.compile(&flat, top).map_err(error)?;

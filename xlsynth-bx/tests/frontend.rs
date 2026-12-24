@@ -653,6 +653,8 @@ fn packed_slice_operand_inference_matches_dslx() {
         ("0b100111[2+:u3]", "u3", "bits[3]:1"),
         ("0[0+:bits[0]]", "bits[0]", "bits[0]:0"),
         ("x[i+:bits[0]]", "bits[0]", "bits[0]:0"),
+        ("x[u8:8+:bits[0]]", "bits[0]", "bits[0]:0"),
+        ("x[u8:8+:u1]", "u1", "bits[1]:0"),
         ("x[flag+:bool]", "bool", "bits[1]:1"),
         ("x[u8:true+:u1]", "u1", "bits[1]:1"),
         ("x[u3:(1)+:u1]", "u1", "bits[1]:1"),
@@ -949,6 +951,30 @@ fn packed_slice_constexpr_widths_and_signedness_match_dslx() {
         body,
         [(vec![x], expected)],
     );
+}
+
+#[test]
+fn unrolled_out_of_bounds_slices_keep_zero_literals_small() {
+    let source = r#"#[allow(combinational_block)]
+pub block wide(clk, x: uN[4096]) -> uN[4096] {
+    unroll_for! (_, acc) in u32:0..u32:8 {
+        acc[u32:4096+:uN[4096]]
+    }(x)
+}"#;
+    let package = compile(source, empty_package("wide"), ResetBehavior::default()).unwrap();
+    let block = package.get_top_block().unwrap();
+    let output = block.output_ports().next().unwrap();
+    assert_eq!(block.port_type(output).bit_count(), 4096);
+    // Each unrolled copy only needs a small literal, regardless of bus width.
+    for node in &block.nodes {
+        if let NodePayload::Literal(_) = &node.payload {
+            assert!(
+                node.ty.bit_count() <= u64::BITS as usize,
+                "unexpected wide literal of type {}",
+                node.ty
+            );
+        }
+    }
 }
 
 #[test]

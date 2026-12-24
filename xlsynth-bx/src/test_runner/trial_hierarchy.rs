@@ -2,161 +2,92 @@
 
 //! Schedule clocked properties while preserving eager sampled calls.
 
-use std::collections::{HashMap, HashSet};
+use xlsynth_pir::block_inline::{HierarchySchedule, extract_modeled_block_hierarchy};
+use xlsynth_pir::ir::Package;
 
-use xlsynth_pir::block_inline::{
-    HierarchySchedule, extract_modeled_block_hierarchy, inline_all_blocks_with_scheduling,
-};
-use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_blocks;
-use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
-use xlsynth_pir::ir::{Node, NodePayload, NodeRef, Package, PackageMember};
-use xlsynth_pir::ir_utils::operands;
-
-use super::proof_bounds::executed_callee;
-
-/// Flatten with the original eager operand dependencies first. A ready/valid
-/// chain may need to expose independently computable helper return fields.
+/// The bit-range scheduler tries whole values first at each substitution.
+/// Only feedback that survives wiring projection needs any calls expanded.
 pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package, String> {
     let mut flat = extract_modeled_block_hierarchy(package, top)?;
-    match inline_all_blocks_with_scheduling(&mut flat, HierarchySchedule::WholeValues) {
-        Ok(()) => return Ok(flat),
-        Err(error) if error.starts_with("block_inline: compaction failed: cycle detected:") => {
-            // Retry only a wiring cycle. Other diagnostics belong to the input.
-        }
-        Err(error) => return Err(error),
-    }
-    let hierarchy = extract_modeled_block_hierarchy(package, top)?;
-    let (blocks, schedule) = blocks_for_inlining(&hierarchy)?;
-    let mut flat = inline_block_invokes_in_blocks(hierarchy, &blocks)?;
-    inline_all_blocks_with_scheduling(&mut flat, schedule).map_err(|error| {
-        if schedule == HierarchySchedule::WholeValues {
-            format!("{error} while preserving eager evaluation of hardware events")
-        } else {
-            error
-        }
-    })?;
+    HierarchySchedule::BitRanges
+        .inline_all(&mut flat)
+        .map_err(|error| error.to_string())?;
     Ok(flat)
 }
 
-/// Identifies checks and events that may be observable even outside a
-/// function's return cone, including those in callees evaluated eagerly.
-fn eager_effect(node: &Node, effectful: &HashSet<&str>) -> bool {
-    node.payload.is_side_effecting()
-        || executed_callee(node).is_some_and(|name| effectful.contains(name))
-}
+#[cfg(test)]
+mod tests {
+    use super::flatten_for_trials;
+    use crate::{ResetBehavior, compile, empty_package};
+    use std::fmt::Write;
+    use xlsynth_pir::ir_utils::direct_function_references;
 
-/// Only inline a block's calls if neither their bodies nor their actuals can
-/// contribute an eager effect. Shared definitions combine the inputs of all
-/// instances. Whole-value scheduling preserves any remaining tuple operands.
-fn blocks_for_inlining(package: &Package) -> Result<(Vec<String>, HierarchySchedule), String> {
-    let blocks: Vec<_> = package
-        .members
-        .iter()
-        .filter_map(|member| match member {
-            PackageMember::Block(block) => Some(block),
-            PackageMember::Function(_) => None,
-        })
-        .collect();
-    let roots: Vec<_> = blocks
-        .iter()
-        .flat_map(|b| b.nodes.iter().filter_map(executed_callee))
-        .collect();
-    let mut effectful = HashSet::new();
-    for function in reachable_functions_in_dependency_order(package, &roots)? {
-        if function.ffi_proto().is_some()
-            || function.nodes.iter().any(|n| eager_effect(n, &effectful))
-        {
-            effectful.insert(function.name.as_str());
+    #[test]
+    fn projecting_a_lane_can_avoid_opening_a_call_on_the_cycle() -> Result<(), String> {
+        let source = r#"
+fn invert(x: u4) -> u4 { !x }
+#[allow(combinational_block)]
+block pair(clk, high: u4, low: u4) -> u8 { high ++ invert(low) }
+pub block route(clk, seed: u4) -> u8 {
+    let feedback: u4;
+    let word = pair(seed, feedback);
+    feedback = word[4+:u4];
+    word
+}
+"#;
+        let package = compile(source, empty_package("lanes"), ResetBehavior::default())?;
+        let flat = flatten_for_trials(&package, "route")?;
+        let calls = direct_function_references(flat.get_top_block().unwrap());
+        assert_eq!(calls.into_iter().collect::<Vec<_>>(), ["invert"]);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_keeps_an_unrelated_call_tree_shared() -> Result<(), String> {
+        // Expanding each call twice per level would add over 65,000 nodes.
+        let mut source = String::from("fn f0(x: u8) -> u8 { !x }\n");
+        for i in 1..=14 {
+            let prev = i - 1;
+            writeln!(
+                source,
+                "fn f{i}(x: u8) -> u8 {{ let a = f{prev}(x); a + f{prev}(a) }}"
+            )
+            .unwrap();
         }
+        source.push_str(
+            r#"
+fn first(a: bool, _b: bool) -> bool { a }
+#[allow(combinational_block)]
+block sibling(clk, x: u8) -> u8 {
+    assert!(x != u8:0, "good");
+    f14(x)
+}
+block delay(clk, d: bool) -> bool {
+    reg q: bool = false;
+    q := d;
+    first(q, d)
+}
+pub block circuit(clk, x: u8) -> bool {
+    let d: bool;
+    let q = delay(d);
+    d = q;
+    let _other = sibling(x);
+    q
+}
+"#,
+        );
+        let package = compile(&source, empty_package("feedback"), ResetBehavior::default())?;
+        let sibling = package.get_block("sibling").unwrap();
+        let expected = direct_function_references(sibling);
+        assert_eq!(expected.len(), 1);
+        let flat = flatten_for_trials(&package, "circuit")?;
+        let top = flat.get_top_block().unwrap();
+        assert_eq!(direct_function_references(top), expected);
+        assert!(
+            top.nodes.len() < 100,
+            "expanded to {} nodes",
+            top.nodes.len()
+        );
+        Ok(())
     }
-    let mut pending: Vec<_> = blocks
-        .iter()
-        .flat_map(|b| {
-            b.nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| eager_effect(n, &effectful))
-                .map(|(index, _)| (b.name.as_str(), NodeRef { index }))
-        })
-        .collect();
-    if pending.is_empty() {
-        return Ok((
-            blocks.iter().map(|b| b.name.clone()).collect(),
-            HierarchySchedule::TupleFields,
-        ));
-    }
-    // Connect dependencies on the verified block definitions. Propagating
-    // through explicit users and both directions of port wiring also catches
-    // a pure helper discarding a checked actual produced by a sibling.
-    let ports: HashMap<_, _> = blocks
-        .iter()
-        .flat_map(|b| {
-            b.input_ports()
-                .chain(b.output_ports())
-                .map(|port| ((b.name.as_str(), b.port_name(port)), port))
-        })
-        .collect();
-    let mut users = HashMap::<_, Vec<_>>::new();
-    for block in &blocks {
-        let name = block.name.as_str();
-        let instances: HashMap<_, _> = block
-            .instantiations
-            .iter()
-            .filter_map(|instance| {
-                instance
-                    .referenced_block()
-                    .map(|child| (instance.name.as_str(), child))
-            })
-            .collect();
-        for (index, node) in block.nodes.iter().enumerate() {
-            let site = (name, NodeRef { index });
-            for operand in operands(&node.payload) {
-                users.entry((name, operand)).or_default().push(site);
-            }
-            match &node.payload {
-                NodePayload::InstantiationInput {
-                    instantiation,
-                    port_name,
-                    ..
-                } => {
-                    let child = instances[instantiation.as_str()];
-                    users
-                        .entry(site)
-                        .or_default()
-                        .push((child, ports[&(child, port_name.as_str())]));
-                }
-                NodePayload::InstantiationOutput {
-                    instantiation,
-                    port_name,
-                } => {
-                    let child = instances[instantiation.as_str()];
-                    users
-                        .entry((child, ports[&(child, port_name.as_str())]))
-                        .or_default()
-                        .push(site);
-                }
-                _ => {
-                    // All other dependencies are explicit operands.
-                }
-            }
-        }
-    }
-    let mut affected = HashSet::new();
-    let mut visited = HashSet::new();
-    while let Some(site) = pending.pop() {
-        if visited.insert(site) {
-            affected.insert(site.0);
-            if let Some(next) = users.get(&site) {
-                pending.extend(next);
-            }
-        }
-    }
-    Ok((
-        blocks
-            .iter()
-            .filter(|b| !affected.contains(b.name.as_str()))
-            .map(|b| b.name.clone())
-            .collect(),
-        HierarchySchedule::WholeValues,
-    ))
 }

@@ -2732,6 +2732,25 @@ a pure helper, BX traces each selected field back to the inputs it uses. For
 a ready/valid stage, this lets registered data flow forward while ready flows
 back through the same two instances.
 
+BX also follows slices across instance ports when the offset lowers to a
+literal. This includes module constants and local bindings like `let i = u3:4;`.
+For example, if a child returns `high ++ low` with two four-bit inputs,
+the upper nibble `word[4+:u4]` can drive `low` because it depends only on
+`high`. Driving `low` from `word[0+:u4]` creates a cycle. For offsets that
+remain computations or runtime inputs, BX conservatively checks the whole word.
+
+For a standalone `#[test] block`, Cranelift first schedules the hierarchy
+with selective inlining. This lets it identify failing block assertions by
+instance path. If whole-value scheduling finds a cycle, `bx-test` retries on
+a flattened copy that can schedule independent fields and bit ranges.
+The scheduler follows wiring first, then expands pure calls on remaining
+feedback paths one level at a time. Unrelated calls stay shared, even
+when they use the same helper. Calls that can emit hardware events stay
+intact, so a check still runs if a helper ignores its result. Feedback
+that requires looking inside such a call can still be rejected. Clocked
+QuickChecks and backend comparisons start with a flattened copy so they
+can initialize and compare registers by name.
+
 Inside a block, `unroll_map!` and `unroll_for!` can declare and drive
 wires in the same places where they can instantiate children. Each iteration
 gets its own wire. Using `delay` above, the following block keeps a separate

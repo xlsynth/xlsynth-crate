@@ -10,8 +10,8 @@ use support::search_paths;
 use tempfile::tempdir;
 
 use xlsynth_bx::{
-    BlockBackend, BxTestOptions, BxTestReport, ImportOptions, QuickCheckOptions, ResetBehavior,
-    compile, empty_package, run_tests, run_tests_with_options,
+    BlockBackend, BxTestOptions, BxTestReport, BxTestRun, ImportOptions, QuickCheckOptions,
+    ResetBehavior, compile, empty_package, run_tests, run_tests_with_options,
 };
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
@@ -958,6 +958,291 @@ block counter(clk) -> u8 {
             assert_eq!(report.tests[2].failure, None);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn bit_range_feedback_preserves_an_independent_sibling_assertion() -> Result<(), String> {
+    let report = run(r#"#[allow(combinational_block)]
+block pair(clk, high: u4, low: u4) -> u8 { high ++ low }
+
+block route(clk, seed: u4) -> u8 {
+    let feedback: u4;
+    let word = pair(seed, feedback);
+    feedback = word[4+:u4];
+    word
+}
+
+#[allow(combinational_block)]
+block monitor(clk, ok: bool) -> bool {
+    assert!(ok, "sibling_check");
+    ok
+}
+
+#[test] block independent() {
+    reg ok: bool;
+    let word = route(u4:3);
+    let _checked = monitor(ok);
+    tick!(rst: true);
+    ok := true;
+    tick!();
+    assert_eq(word, u8:0x33);
+    ok := false;
+    tick!();
+}"#)?;
+    // The invalid input during reset is masked. The next edge checks the
+    // routed word before the monitor sees the invalid input at tick 2.
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "suite.bx:26:5: test 'independent' at tick 2: IR assertion 'sibling_check' failed: assertion failed at suite.bx:13:5"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn bit_range_feedback_exposes_a_pure_helper_beside_an_assertion() -> Result<(), String> {
+    let report = run(r#"fn pack(high: u4, low: u4) -> u8 { high ++ low }
+
+#[allow(combinational_block)]
+block pair(clk, high: u4, low: u4) -> u8 {
+    assert!(high != u4:0, "high_ok");
+    pack(high, low)
+}
+
+block route(clk, seed: u4) -> u8 {
+    let feedback: u4;
+    let word = pair(seed, feedback);
+    feedback = word[4+:u4];
+    word
+}
+
+#[test] block local_check() {
+    reg seed: u4;
+    let word = route(seed);
+    tick!(rst: true);
+    seed := u4:3;
+    tick!();
+    assert_eq(word, u8:0x33);
+    seed := u4:0;
+    tick!();
+}"#)?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "suite.bx:24:5: test 'local_check' at tick 2: IR assertion 'high_ok' failed: assertion failed at suite.bx:5:5"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn bit_range_feedback_keeps_a_check_in_an_ignored_argument() -> Result<(), String> {
+    // The packing helper must expand even though one argument comes from a
+    // checked sibling. The sibling's nested assertion must still run.
+    let ir = r#"package linked
+fn check(good: bits[1] id=1) -> bits[1] {
+  t: token = after_all(id=2)
+  checked: token = assert(t, good, message="bad value", label="value_ok", id=3)
+  ret value: bits[1] = identity(good, id=4)
+}
+fn wrapper(good: bits[1] id=5) -> bits[1] {
+  ret result: bits[1] = invoke(good, to_apply=check, id=6)
+}
+block guarded(clk: clock, good: bits[1], out: bits[1]) {
+  good: bits[1] = input_port(name=good, id=7)
+  value: bits[1] = invoke(good, to_apply=wrapper, id=8)
+  out: () = output_port(value, name=out, id=9)
+}"#;
+    let source = r#"extern block guarded(clk, good: bool) -> bool;
+fn pack(high: u4, low: u4, _unused: bool) -> u8 { high ++ low }
+#[allow(combinational_block)]
+block relay(clk, data: u4) -> u4 { data }
+
+block route(clk, seed: u4, good: bool) -> u8 {
+    let feedback: u4;
+    let low = relay(feedback);
+    let checked = guarded(good);
+    let word = pack(seed, low, checked);
+    feedback = word[4+:u4];
+    word
+}
+
+#[test] block ignored_argument() {
+    reg good: bool;
+    let word = route(u4:3, good);
+    tick!(rst: true);
+    good := true;
+    tick!();
+    assert_eq(word, u8:0x33);
+    good := false;
+    tick!();
+}"#;
+    let report = cross_check_linked(source, ir)?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "suite.bx:23:5: test 'ignored_argument' at tick 2: IR assertion 'value_ok' failed: bad value"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn bit_range_feedback_keeps_a_checked_call_in_the_unused_lane() -> Result<(), String> {
+    // Only the high lane reaches the output. Both engines must still run the
+    // check on the low lane after the scheduler bypasses the concat.
+    let ir = r#"package linked
+fn check(low: bits[4] id=1) -> bits[4] {
+  zero: bits[4] = literal(value=0, id=2)
+  good: bits[1] = ne(low, zero, id=3)
+  t: token = after_all(id=4)
+  checked: token = assert(t, good, message="zero lane", label="nonzero", id=5)
+  ret value: bits[4] = identity(low, id=6)
+}
+block checked_pair(clk: clock, high: bits[4], low: bits[4], out: bits[8]) {
+  high: bits[4] = input_port(name=high, id=7)
+  low: bits[4] = input_port(name=low, id=8)
+  checked: bits[4] = invoke(low, to_apply=check, id=9)
+  word: bits[8] = concat(high, checked, id=10)
+  out: () = output_port(word, name=out, id=11)
+}"#;
+    let source = r#"extern block checked_pair(clk, high: u4, low: u4) -> u8;
+
+block route(clk, seed: u4) -> u4 {
+    let feedback: u4;
+    let word = checked_pair(seed, feedback);
+    feedback = word[4+:u4];
+    feedback
+}
+
+#[test] block checked_lane() {
+    reg seed: u4;
+    let lane = route(seed);
+    tick!(rst: true);
+    seed := u4:3;
+    tick!();
+    assert_eq(lane, u4:3);
+    seed := u4:0;
+    tick!();
+}"#;
+    let report = cross_check_linked(source, ir)?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "suite.bx:18:5: test 'checked_lane' at tick 2: IR assertion 'nonzero' failed: zero lane"
+        )
+    );
+    Ok(())
+}
+
+/// Run linked hardware with Cranelift and compare every edge against PIR.
+fn cross_check_linked(source: &str, ir: &str) -> Result<BxTestRun, String> {
+    run_tests_with_options(
+        source,
+        Path::new("suite.bx"),
+        parse_xls_ir_package(ir).map_err(|e| e.to_string())?,
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+        BxTestOptions {
+            cross_check_backend: Some(BlockBackend::Pir),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn cranelift_unit_reports_the_failing_child_instance() -> Result<(), String> {
+    let report = run(r#"block monitor(clk, good: bool) -> bool {
+    reg q: bool = false;
+    assert!(good, "pulse");
+    q := good;
+    q
+}
+
+block pair(clk) -> bool {
+    let left = monitor(true);
+    let right = monitor(false);
+    left && right
+}
+
+#[test] block check_pair() {
+    let out = pair();
+    tick!(rst: true);
+    assert_eq(out, false);
+    tick!();
+}"#)?;
+    // The test harness generates the outer instance name. The rest of the
+    // path identifies which copy of the same assertion failed.
+    let failure = report.tests[0].failure.as_deref().expect("right must fail");
+    assert!(
+        failure.ends_with(".right.pulse' failed: assertion failed at suite.bx:3:5"),
+        "{failure}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cranelift_unit_handles_inverted_reset_and_reports_async_reset() -> Result<(), String> {
+    // Flattening requires child resets to connect directly to parent ports.
+    let mut package = parse_xls_ir_package(
+        r#"package linked
+block leaf(clk: clock, rst_n: bits[1], out: bits[1]) {
+  #![reset(port="rst_n", asynchronous=false, active_low=true)]
+  reg q(bits[1], reset_value=1)
+  rst_n: bits[1] = input_port(name=rst_n, id=1)
+  zero: bits[1] = literal(value=0, id=2)
+  old: bits[1] = register_read(register=q, id=3)
+  w: () = register_write(zero, register=q, reset=rst_n, id=4)
+  out: () = output_port(old, name=out, id=5)
+}
+block bridge(clk: clock, rst: bits[1], out: bits[1]) {
+  #![reset(port="rst", asynchronous=false, active_low=false)]
+  instantiation child(block=leaf, kind=block)
+  rst: bits[1] = input_port(name=rst, id=6)
+  invert: bits[1] = not(rst, id=7)
+  connect: () = instantiation_input(invert, instantiation=child, port_name=rst_n, id=8)
+  value: bits[1] = instantiation_output(instantiation=child, port_name=out, id=9)
+  out: () = output_port(value, name=out, id=10)
+}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let source = r#"extern block bridge(clk, rst) -> bool;
+#[test] block inverted_reset() {
+    let value = bridge();
+    assert_eq(value, false);
+    tick!(rst: true);
+    assert_eq(value, true);
+    tick!();
+    assert_eq(value, false);
+}"#;
+    let run_linked = |package| {
+        run_tests(
+            source,
+            Path::new("linked.bx"),
+            package,
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+        )
+    };
+    assert_eq!(run_linked(package.clone())?.tests[0].failure, None);
+
+    // A non-cycle preparation error must survive. Retrying flat would mask it
+    // with a diagnostic about the inverted reset connection.
+    let leaf = package.get_block_mut("leaf").unwrap();
+    leaf.reset.as_mut().unwrap().asynchronous = true;
+    let report = run_linked(package)?;
+    let failure = report.tests[0]
+        .failure
+        .as_deref()
+        .expect("unsupported reset");
+    assert!(
+        failure.ends_with("has an unsupported asynchronous reset"),
+        "{failure}"
+    );
     Ok(())
 }
 

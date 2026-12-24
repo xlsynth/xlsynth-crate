@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 
 use crate::ir::{Fn, Instantiation, Node, NodeGraph, NodePayload, NodeRef, Register, Type};
+use crate::ir_utils::{ScheduleError, schedule_graph};
 use crate::validity::ValidityRule;
 
 /// A block-local electrical net referenced by port nodes, child bindings, and
@@ -498,6 +499,12 @@ impl Block {
     /// Missing or deleted interface nodes are rejected before mutation. On
     /// success, ordered ports and reset references follow the reordered nodes.
     pub fn compact_and_toposort(&mut self) -> Result<(), String> {
+        self.schedule().map_err(|e| e.to_string())
+    }
+
+    /// Compact the block and its interface, retaining the reason scheduling
+    /// failed.
+    pub(crate) fn schedule(&mut self) -> Result<(), ScheduleError> {
         let port_nodes = self.ports.iter().filter_map(|port| match port {
             BlockPort::Input(node) | BlockPort::Output(node) | BlockPort::Inout(node) => {
                 Some(*node)
@@ -513,14 +520,14 @@ impl Block {
                 return Err(format!(
                     "block port or reset node {} is missing or deleted",
                     node.index
-                ));
+                )
+                .into());
             }
         }
-        let mapping =
-            crate::ir_utils::compact_graph_and_toposort_with_mapping_in_place(&mut self.graph)?;
+        let mapping = schedule_graph(&mut self.graph)?;
         // Every interface reference was checked above and compaction retains
         // all non-Nil nodes, so every reference has a mapping.
-        self.remap_node_refs(&mapping)
+        self.remap_node_refs(&mapping).map_err(ScheduleError::Other)
     }
 
     /// Updates port/reset references after the graph has been compacted.
