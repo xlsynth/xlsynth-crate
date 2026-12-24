@@ -123,8 +123,17 @@ fn batch_prefilter_checks_the_simplified_two_input_body() -> Result<(), Box<dyn 
 
 #[test]
 fn shifted_byte_packing_forms_a_batched_map() -> Result<(), Box<dyn std::error::Error>> {
-    // Twelve adds provide enough work to batch. The shifts are unsupported
-    // by the bit-sliced backend, so packing must simplify before map formation.
+    check_batched_byte_packing(false)
+}
+
+#[test]
+fn bit_slice_update_packing_forms_a_batched_map() -> Result<(), Box<dyn std::error::Error>> {
+    check_batched_byte_packing(true)
+}
+
+/// Twelve adds provide enough work to batch. Neither shifts nor slice updates
+/// are supported by the bit-sliced backend, so packing must simplify first.
+fn check_batched_byte_packing(use_updates: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut ir = String::from("package packing\nfn broadcast(x: bits[8] id=1) -> bits[128] {\n");
     let mut byte = String::from("x");
     for id in 2..=13 {
@@ -139,21 +148,27 @@ fn shifted_byte_packing_forms_a_batched_map() -> Result<(), Box<dyn std::error::
     for i in 1..16 {
         writeln!(
             ir,
-            r#"  k{i}: bits[8] = literal(value={}, id={})
-  s{i}: bits[128] = shll(y, k{i}, id={})"#,
+            "  k{i}: bits[8] = literal(value={}, id={})",
             8 * i,
-            14 + 2 * i,
-            15 + 2 * i
+            14 + 2 * i
         )?;
+        let id = 15 + 2 * i;
+        if use_updates {
+            let prior = fields.last().unwrap();
+            let ret = if i == 15 { "ret " } else { "" };
+            writeln!(
+                ir,
+                "  {ret}s{i}: bits[128] = bit_slice_update({prior}, k{i}, {byte}, id={id})"
+            )?;
+        } else {
+            writeln!(ir, "  s{i}: bits[128] = shll(y, k{i}, id={id})")?;
+        }
         fields.push(format!("s{i}"));
     }
-    writeln!(
-        ir,
-        r#"  ret r: bits[128] = or({}, id=46)
-}}
-top fn f(xs: bits[512] id=47) -> bits[128][64] {{"#,
-        fields.join(", ")
-    )?;
+    if !use_updates {
+        writeln!(ir, "  ret r: bits[128] = or({}, id=46)", fields.join(", "))?;
+    }
+    ir.push_str("}\ntop fn f(xs: bits[512] id=47) -> bits[128][64] {\n");
     let mut results = Vec::new();
     for i in 0..64 {
         writeln!(
