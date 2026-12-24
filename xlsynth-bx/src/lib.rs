@@ -21,6 +21,7 @@ pub mod invariant_prover;
 mod ir_timing;
 #[cfg(test)]
 mod ir_timing_tests;
+mod latency;
 mod layout;
 pub mod lower;
 pub mod parser;

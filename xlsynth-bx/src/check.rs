@@ -68,8 +68,8 @@ use crate::typed::{
 };
 pub use crate::typed::{
     CheckedBinding, CheckedBlock, CheckedConstant, CheckedEnum, CheckedFunction, CheckedModule,
-    CheckedStmt, CheckedStmtKind, CheckedValidityPath, TypedExpr, TypedExprKind, TypedFor,
-    TypedIterable, TypedMap, TypedMatchArm, TypedMatchPattern, ValidityRoot,
+    CheckedStmt, CheckedStmtKind, CheckedValidityPath, TimingSignal, TypedExpr, TypedExprKind,
+    TypedFor, TypedIterable, TypedMap, TypedMatchArm, TypedMatchPattern, ValidityRoot,
 };
 use callables::{BlockCallbackBinding, BlockCallbackFormal, BoundCallback};
 use counted_for::CarryContext;
@@ -3606,7 +3606,7 @@ struct BodyChecker<'a, 'm> {
     /// complete.
     probing_constructor_types: bool,
     /// Physical output names take precedence over internal hardware names.
-    outputs: BTreeSet<String>,
+    outputs: BTreeMap<String, Type>,
     reserved_hardware_names: BTreeSet<String>,
     values: BTreeMap<String, Type>,
     constants: BTreeMap<String, ConstantBinding>,
@@ -4056,7 +4056,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             local_type_aliases: BTreeMap::new(),
             in_struct_definition: false,
             probing_constructor_types: false,
-            outputs: BTreeSet::new(),
+            outputs: BTreeMap::new(),
             reserved_hardware_names: BTreeSet::new(),
             values: BTreeMap::new(),
             constants: BTreeMap::new(),
@@ -4264,10 +4264,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let outputs = interface
             .outputs
             .iter()
-            .map(|p| p.name.clone())
-            .collect::<BTreeSet<_>>();
+            .map(|p| (p.name.clone(), p.ty.clone()))
+            .collect::<BTreeMap<_, _>>();
         let mut reserved_hardware_names = block_binding_names(block);
-        reserved_hardware_names.extend(outputs.iter().cloned());
+        reserved_hardware_names.extend(outputs.keys().cloned());
         let mut c = Self::new(decls, resolver, structs, BodyKind::Block);
         c.zero_binding = decls.zero_binding(&block.name);
         c.warning_owner = Some(&block.name);
@@ -4496,7 +4496,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         {
             binding = self.suffixed_hardware_name(&binding, "_");
         }
-        if !self.outputs.contains(&binding)
+        if !self.outputs.contains_key(&binding)
             && xlsynth_pir::ir_builder::is_valid_identifier(&binding)
         {
             return binding;
@@ -4727,6 +4727,58 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     });
             }
             let checked = match stmt {
+                Stmt::AssertTiming {
+                    sources,
+                    destinations,
+                    cycles,
+                    position,
+                } => {
+                    if conditional {
+                        return Err(
+                            "timing assertions require the top level of a block body".into()
+                        );
+                    }
+                    let cycles = match cycles {
+                        Some(crate::ast::StageAnnotation::Literal(n)) => Some(*n),
+                        Some(crate::ast::StageAnnotation::Constant(name)) => {
+                            if self.has_local_name(name) {
+                                return Err(format!(
+                                    "expected a module constant, found local '{name}'"
+                                ));
+                            }
+                            Some(
+                                self.decls
+                                    .module_dimensions(&block.name)
+                                    .stage_constant(name)?,
+                            )
+                        }
+                        None => None,
+                    };
+                    let sources = sources
+                        .iter()
+                        .map(|p| self.timing_signal(p))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if sources.iter().any(|s| s.output) {
+                        return Err("the launch must be a local wire or input".into());
+                    }
+                    let destinations = destinations
+                        .iter()
+                        .map(|p| self.timing_signal(p))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if sources.is_empty()
+                        || destinations.is_empty()
+                        || (sources.len() > 1 && destinations.len() > 1)
+                        || (cycles.is_none() && destinations.len() < 2)
+                    {
+                        return Err("invalid timing assertion endpoints".into());
+                    }
+                    CheckedStmtKind::AssertTiming {
+                        sources,
+                        destinations,
+                        cycles,
+                        position: *position,
+                    }
+                }
                 Stmt::Assert {
                     predicate,
                     label,
@@ -4792,7 +4844,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     // register a suffix so the port keeps its public name.
                     let ir_name = self
                         .outputs
-                        .contains(name)
+                        .contains_key(name)
                         .then(|| self.suffixed_hardware_name(name, "__"));
                     CheckedStmtKind::Reg {
                         name: name.clone(),
@@ -5342,6 +5394,63 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             || self.enclosing_type_locals.is_some_and(|contains| {
                 contains(name.split_once("::").map_or(name, |(head, _)| head))
             })
+    }
+
+    /// Resolve local names without building hardware to select the requested
+    /// field. The last projection is first, as in PIR's tuple dependency
+    /// analysis.
+    fn timing_signal(&mut self, path: &crate::ast::SignalPath) -> Result<TimingSignal, String> {
+        let output = path.root == "out";
+        let mut selectors = path.fields.iter();
+        let (name, ty) = if output {
+            let port = if let Some(field) = path.fields.first()
+                && !field.starts_with('[')
+            {
+                selectors.next();
+                field.as_str()
+            } else {
+                "out"
+            };
+            let ty = self
+                .outputs
+                .get(port)
+                .ok_or_else(|| format!("unknown output port '{port}'"))?;
+            (port.to_owned(), ty.clone())
+        } else {
+            let (ty, K::Name(name)) = self.named_value(&path.root)? else {
+                return Err(format!("'{path}' must name a hardware signal"));
+            };
+            (name, ty)
+        };
+        let mut ty = &ty;
+        let mut fields = Vec::new();
+        for selector in selectors {
+            let (index, member) = if let Some(subscript) =
+                selector.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            {
+                let Type::Array { element, size } = ty else {
+                    return Err(format!("expected an array in '{path}'"));
+                };
+                let index = subscript
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid array index in '{path}'"))?;
+                if index >= *size {
+                    return Err(format!("index {index} out of range in '{path}'"));
+                }
+                (index, element.as_ref())
+            } else {
+                self.structs.field(ty, selector)?
+            };
+            fields.push(index);
+            ty = member;
+        }
+        fields.reverse();
+        Ok(TimingSignal {
+            label: path.to_string(),
+            name,
+            fields,
+            output,
+        })
     }
 
     fn named_value(&mut self, name: &str) -> Result<(Type, K), String> {

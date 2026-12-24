@@ -282,6 +282,9 @@ macro_rules! annotation_walk {
                                 pending.extend(body.$iter().map(Self::Statement));
                             }
                             Stmt::Assert { predicate, .. } => pending.push(Self::Value(predicate)),
+                            Stmt::AssertTiming { .. } => {
+                                // Signal references do not introduce expressions or types.
+                            }
                             Stmt::ConstAssert(assertion) => pending.push(Self::Value(&$($mut)? assertion.predicate)),
                             Stmt::Wire { ty, .. } => pending.push(Self::Annotation(ty)),
                         },

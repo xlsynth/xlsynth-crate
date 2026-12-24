@@ -204,6 +204,9 @@ impl<'a> SourceNode<'a> {
                 }
             },
             Statement(stmt) => match stmt {
+                Stmt::AssertTiming { .. } => {
+                    // Signal references do not introduce expressions or types.
+                }
                 Stmt::ConstAssert(assertion) => pending.push(Expression(&assertion.predicate)),
                 Stmt::Assert { predicate, .. } => pending.push(Expression(predicate)),
                 Stmt::Reg { name, ty, reset } => {
