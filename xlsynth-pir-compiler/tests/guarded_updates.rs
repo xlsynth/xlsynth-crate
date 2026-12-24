@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use xlsynth_pir::IrValue;
+use xlsynth_pir::block_eval::RegisterInit;
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir_compiler::block::CompiledBlock;
 use xlsynth_pir_compiler::{ExecutionContext, PirFunctionCompiler};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -102,6 +104,44 @@ top fn copy(a: bits[128][2] id=1, i: bits[1] id=2, j: bits[1] id=3, en: bits[1] 
             IrValue::bool(false),
         ])?;
         assert_eq!(result, IrValue::parse_typed(expected)?);
+    }
+    Ok(())
+}
+
+/// Both the selected row and the old row have independent users. The
+/// register write may consume the array only after both outputs are sampled.
+#[test]
+fn guarded_register_preserves_shared_reads_and_row_selects() -> Result {
+    let ir = r#"package rows
+top block rows(clk: clock, en: bits[1], i: bits[1], j: bits[1], d: bits[128], q: bits[128], y: bits[128]) {
+  reg a(bits[128][2][2])
+  en: bits[1] = input_port(name=en, id=1)
+  i: bits[1] = input_port(name=i, id=2)
+  j: bits[1] = input_port(name=j, id=3)
+  d: bits[128] = input_port(name=d, id=4)
+  base: bits[128][2][2] = register_read(register=a, id=5)
+  old: bits[128] = array_index(base, indices=[i, j], id=6)
+  row: bits[128] = sel(en, cases=[old, d], id=7)
+  next: bits[128][2][2] = array_update(base, row, indices=[i, j], id=8)
+  wr: () = register_write(next, register=a, id=9)
+  q: () = output_port(old, name=q, id=10)
+  y: () = output_port(row, name=y, id=11)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let jit = CompiledBlock::compile(&pkg, "rows")?;
+    assert_eq!(jit.in_place_register_bytes(), 64);
+    let mut ticks = jit.new_tick_continuation(RegisterInit::AllZeros)?;
+    for (enable, data, old, selected) in [(true, 42, 0, 42), (false, 9, 42, 42), (true, 7, 42, 7)] {
+        ticks.tick(&[
+            IrValue::bool(enable),
+            IrValue::bool(true),
+            IrValue::bool(false),
+            IrValue::make_ubits(128, data)?,
+        ])?;
+        assert_eq!(ticks.output(0)?, IrValue::make_ubits(128, old)?);
+        assert_eq!(ticks.output(1)?, IrValue::make_ubits(128, selected)?);
     }
     Ok(())
 }

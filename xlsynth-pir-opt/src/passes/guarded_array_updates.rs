@@ -57,6 +57,12 @@ pub fn expose_guarded_array_updates(
     let Some(uses) = compute_live_use_counts(graph, results) else {
         return;
     };
+    // Block parameters include register reads and input ports. Match by
+    // interface slot so the same check also works on function parameters.
+    let mut source = vec![false; graph.nodes.len()];
+    for p in params.iter() {
+        source[p.index] = true;
+    }
     let mut pending = results.to_vec();
     let mut guards = vec![None; graph.nodes.len()];
     let mut count = 0;
@@ -68,10 +74,12 @@ pub fn expose_guarded_array_updates(
             P::Tuple(fields) | P::Sel { cases: fields, .. } => pending.extend(fields),
             P::Unop(Unop::Identity, x) => pending.push(*x),
             P::ArrayUpdate { array, .. } => {
-                if matches!(
-                    graph.get_node(*array).payload,
-                    P::Param | P::TupleIndex { .. } | P::Sel { .. }
-                ) && let Some(hold) = match_hold_arm(graph, r)
+                if (source[array.index]
+                    || matches!(
+                        graph.get_node(*array).payload,
+                        P::TupleIndex { .. } | P::Sel { .. }
+                    ))
+                    && let Some(hold) = match_hold_arm(graph, r)
                 {
                     guards[r.index] = Some(hold);
                     count += 1;
