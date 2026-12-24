@@ -1062,6 +1062,45 @@ mod tests {
     }
 
     #[test]
+    fn simplify_priority_prefix_with_arbitrary_values() {
+        let x = IrValue::make_ubits(128, 0).unwrap();
+        let y = IrValue::signed_min_bits(128); // Only the high bit differs.
+        for (ty, a, b) in [
+            ("bits[128]", x.clone(), y.clone()),
+            (
+                "(bits[128], bits[128])",
+                IrValue::make_tuple(&[x.clone(), y.clone()]),
+                IrValue::make_tuple(&[y.clone(), x.clone()]),
+            ),
+            (
+                "bits[128][2]",
+                IrValue::make_array(&[x.clone(), y.clone()]).unwrap(),
+                IrValue::make_array(&[y, x]).unwrap(),
+            ),
+        ] {
+            let inputs = (0..16)
+                .map(|s| vec![IrValue::make_ubits(4, s).unwrap(), a.clone(), b.clone()])
+                .collect::<Vec<_>>();
+            for (arms, is_prefix) in [("b, b, a, a", true), ("b, a, b, a", false)] {
+                let f = optimized(
+                    &format!(
+                        r#"fn f(s: bits[4] id=1, a: {ty} id=2, b: {ty} id=3) -> {ty} {{
+  ret result: {ty} = priority_sel(s, cases=[{arms}], default=a, id=4)
+}}"#
+                    ),
+                    &inputs,
+                );
+                let result = &f.get_node(f.ret_node_ref.unwrap()).payload;
+                if is_prefix {
+                    assert!(matches!(result, P::Sel { cases, .. } if cases == &f.params[1..]));
+                } else {
+                    assert!(matches!(result, P::PrioritySel { .. }));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sparse_priority_tests_all_higher_priority_bits_across_limbs() {
         let mut cases = ["a"; 66];
         cases[64] = "b";

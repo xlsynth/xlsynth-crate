@@ -148,32 +148,38 @@ pub(super) fn fold_tag_membership(g: &NodeGraph, args: &[NodeRef]) -> Option<P> 
     PriorityPrefix::match_membership(g, args)?.fold_existing_bits(g)
 }
 
-/// A priority select with one alternative to the default. Either a
-/// particular case must win, or every set bit selects the same value.
+/// A single alternative to the default, selected by one winning case or
+/// by any of the first `width` cases. The result may have any type.
 #[derive(Clone, Copy)]
 enum SparsePrioritySelect {
     Single(usize),
-    Any,
+    Prefix(usize),
 }
 
 impl SparsePrioritySelect {
     fn find(cases: &[NodeRef], default: NodeRef) -> Option<Self> {
         let mut distinct = cases.iter().enumerate().filter(|(_, r)| **r != default);
         let (index, case) = distinct.next()?;
-        if distinct.next().is_none() {
-            Some(Self::Single(index))
-        } else if cases.iter().all(|r| r == case) {
-            Some(Self::Any)
-        } else {
-            None
+        if index != 0 {
+            return distinct.next().is_none().then_some(Self::Single(index));
         }
+
+        // A gap would let a higher-priority default arm mask a later hit.
+        let mut width = 1;
+        for (i, other) in distinct {
+            if i != width || other != case {
+                return None;
+            }
+            width += 1;
+        }
+        Some(Self::Prefix(width))
     }
 
-    /// Reserve the predicate and, for a lower-priority case, its low
-    /// selector bits and the constant they must match.
-    fn extra_nodes(self) -> usize {
+    /// A prefix needs a reduction and at most one slice. A single
+    /// lower-priority arm needs a slice, a constant and a comparison.
+    fn extra_nodes(self, case_count: usize) -> usize {
         match self {
-            Self::Single(0) | Self::Any => 1,
+            Self::Prefix(width) => 1 + usize::from(width > 1 && width < case_count),
             Self::Single(_) => 3,
         }
     }
@@ -190,15 +196,17 @@ impl SparsePrioritySelect {
             unreachable!("planned sparse priority select")
         };
         let (predicate, case) = match self {
-            Self::Any => {
-                let any = append_operation(
-                    g,
-                    Type::Bits(1),
-                    P::Unop(Unop::OrReduce, selector),
-                    &node.pos,
-                    last_id,
-                );
-                (any, cases[0])
+            Self::Prefix(width) => {
+                let prefix = PriorityPrefix {
+                    selector,
+                    width,
+                    invert: false,
+                };
+                let hit = match prefix.emit(g, node, last_id) {
+                    P::Unop(Unop::Identity, bit) => bit,
+                    p => append_operation(g, Type::Bits(1), p, &node.pos, last_id),
+                };
+                (hit, cases[0])
             }
             Self::Single(index) => {
                 let width = index + 1;
@@ -208,25 +216,21 @@ impl SparsePrioritySelect {
                     width,
                 }
                 .emit(g, &node.pos, last_id);
-                let hit = if width == 1 {
-                    low
-                } else {
-                    let value = IrBits::from_lsb_fn(width, |bit| bit == index);
-                    let target = append_operation(
-                        g,
-                        Type::Bits(width),
-                        P::Literal(IrValue::Bits(value)),
-                        &node.pos,
-                        last_id,
-                    );
-                    append_operation(
-                        g,
-                        Type::Bits(1),
-                        P::Binop(Binop::Eq, low, target),
-                        &node.pos,
-                        last_id,
-                    )
-                };
+                let value = IrBits::from_lsb_fn(width, |bit| bit == index);
+                let target = append_operation(
+                    g,
+                    Type::Bits(width),
+                    P::Literal(IrValue::Bits(value)),
+                    &node.pos,
+                    last_id,
+                );
+                let hit = append_operation(
+                    g,
+                    Type::Bits(1),
+                    P::Binop(Binop::Eq, low, target),
+                    &node.pos,
+                    last_id,
+                );
                 (hit, cases[index])
             }
         };
@@ -288,7 +292,10 @@ pub(super) fn simplify(
         match &plan {
             Rewrite::Prefix(_) => extra += 2,
             Rewrite::Sparse(sparse) => {
-                let cost = sparse.extra_nodes();
+                let P::PrioritySel { cases, .. } = &node.payload else {
+                    unreachable!("sparse rewrite requires a priority select")
+                };
+                let cost = sparse.extra_nodes(cases.len());
                 if cost > spare {
                     continue;
                 }
