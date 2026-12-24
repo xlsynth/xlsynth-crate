@@ -49,9 +49,9 @@ The local simplifier recognizes leading- and trailing-zero counts and
 finds highest-set-bit indices.
 It replaces single-use chains of constant-index writes covering a whole
 array with an array constructor. Later writes to the same index win.
-Partial writes retain the original array. Duplicate invokes can share a
-result, and unused calls, maps and loops can be removed, only when the
-callee and its descendants are known to be free of observable effects.
+Partial writes retain the original array. The JIT can merge identical
+calls, maps and counted loops or remove unused ones when the callee and
+its descendants are known to be free of observable effects.
 
 The JIT then narrows wide additions, subtractions and products. It tracks
 which low bits are needed across all results and checks signed or unsigned

@@ -451,6 +451,50 @@ top fn f(xs: bits[1][32] id=6, flag: bits[1] id=10) -> (bits[1][32], bits[1][32]
     }
 
     #[test]
+    fn merge_duplicate_maps_and_loops_only_when_transitively_pure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Exceed the unroll limit so CSE sees the counted_for nodes themselves.
+        let ir = r#"package effects
+fn leaf(x: bits[1] id=1) -> bits[1] {
+  EFFECT
+  ret y: bits[1] = not(x, id=3)
+}
+fn map_body(x: bits[1] id=4) -> bits[1] {
+  ret y: bits[1] = invoke(x, to_apply=leaf, id=5)
+}
+fn loop_body(i: bits[32] id=6, x: bits[1] id=7) -> bits[1] {
+  ret y: bits[1] = invoke(x, to_apply=leaf, id=8)
+}
+top fn f(xs: bits[1][4] id=9, x: bits[1] id=10) -> (bits[1][4], bits[1][4], bits[1], bits[1]) {
+  a: bits[1][4] = map(xs, to_apply=map_body, id=11)
+  b: bits[1][4] = map(xs, to_apply=map_body, id=12)
+  c: bits[1] = counted_for(x, trip_count=65537, stride=1, body=loop_body, id=13)
+  d: bits[1] = counted_for(x, trip_count=65537, stride=1, body=loop_body, id=14)
+  ret result: (bits[1][4], bits[1][4], bits[1], bits[1]) = tuple(a, b, c, d, id=15)
+}"#;
+        for (effect, expected_calls) in [("", 1), (r#"hit: () = cover(x, label="hit", id=2)"#, 2)] {
+            let source = ir.replace("EFFECT", effect);
+            let mut package = Parser::new(&source)
+                .parse_and_verify_package()
+                .map_err(|e| e.to_string())?;
+            optimize_program(&mut package, &mut [], None)?;
+            verify_package(&package)?;
+            let top = package.get_top_fn().unwrap();
+            for callee in ["map_body", "loop_body"] {
+                assert_eq!(
+                    top.nodes
+                        .iter()
+                        .filter(|n| n.payload.callee_name() == Some(callee))
+                        .count(),
+                    expected_calls,
+                    "{callee}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn prune_unused_calls_only_when_transitively_pure() -> Result<(), Box<dyn std::error::Error>> {
         // Keep the loop out of line to test DCE through multiple call kinds,
         // independently of whether their bodies can be copied.

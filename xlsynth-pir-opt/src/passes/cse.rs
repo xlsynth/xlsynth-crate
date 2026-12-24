@@ -22,36 +22,57 @@ fn canonicalize_commutative_operands(payload: &mut P) -> bool {
     true
 }
 
-/// Only merge known pure operations. New operations require explicit opt-in.
+/// Require an explicit CSE policy for every PIR operation.
 fn is_cse_candidate(payload: &P, is_pure: &impl Fn(&str) -> bool) -> bool {
-    if let P::Invoke { to_apply, .. } = payload {
-        return is_pure(to_apply);
-    }
-    matches!(
-        payload,
+    match payload {
+        P::Invoke { .. } | P::Map { .. } | P::CountedFor { .. } => {
+            payload.callee_name().is_some_and(is_pure)
+        }
         P::Literal(_)
-            | P::BitSlice { .. }
-            | P::TupleIndex { .. }
-            | P::Nary(..)
-            | P::Unop(..)
-            | P::Binop(..)
-            | P::ArrayIndex { .. }
-            | P::ArrayUpdate { .. }
-            | P::ZeroExt { .. }
-            | P::SignExt { .. }
-            | P::DynamicBitSlice { .. }
-            | P::BitSliceUpdate { .. }
-            | P::Tuple(..)
-            | P::Array(..)
-            | P::ArraySlice { .. }
-            | P::Sel { .. }
-            | P::PrioritySel { .. }
-            | P::Decode { .. }
-            | P::ExtClz { .. }
-            | P::ExtPrioEncode { .. }
-            | P::OneHot { .. }
-            | P::OneHotSel { .. }
-    )
+        | P::BitSlice { .. }
+        | P::TupleIndex { .. }
+        | P::Nary(..)
+        | P::Unop(..)
+        | P::Binop(..)
+        | P::ArrayIndex { .. }
+        | P::ArrayUpdate { .. }
+        | P::ZeroExt { .. }
+        | P::SignExt { .. }
+        | P::DynamicBitSlice { .. }
+        | P::BitSliceUpdate { .. }
+        | P::Tuple(..)
+        | P::Array(..)
+        | P::ArrayConcat(..)
+        | P::ArraySlice { .. }
+        | P::Sel { .. }
+        | P::PrioritySel { .. }
+        | P::Decode { .. }
+        | P::Encode { .. }
+        | P::ExtCarryOut { .. }
+        | P::ExtClz { .. }
+        | P::ExtPrioEncode { .. }
+        | P::ExtNormalizeLeft { .. }
+        | P::ExtMaskLow { .. }
+        | P::ExtNaryAdd { .. }
+        | P::OneHot { .. }
+        | P::OneHotSel { .. } => true,
+        P::Nil
+        | P::Param
+        | P::InputPort { .. }
+        | P::OutputPort { .. }
+        | P::ExtInoutPort { .. }
+        | P::ExtInoutRead { .. }
+        | P::ExtInoutDrive { .. }
+        | P::ExtInstantiationInout { .. }
+        | P::InstantiationInput { .. }
+        | P::InstantiationOutput { .. }
+        | P::RegisterRead { .. }
+        | P::RegisterWrite { .. }
+        | P::AfterAll(..)
+        | P::Assert { .. }
+        | P::Trace { .. }
+        | P::Cover { .. } => false,
+    }
 }
 
 /// Find candidate matches by hash, then confirm equality before forwarding.
@@ -142,6 +163,44 @@ mod tests {
         assert_eq!(v[0], v[1]);
         assert_ne!(v[2], v[3]);
         assert_ne!(v[4], v[5]);
+    }
+
+    #[test]
+    fn merge_matching_encodes_array_concats_and_extensions() {
+        for (ty, op, args, other) in [
+            ("bits[3]", "encode", "x", "y"),
+            ("bits[8][4]", "array_concat", "a, b", "b, a"),
+            ("bits[1]", "ext_carry_out", "x, y, cin", "x, x, cin"),
+            (
+                "bits[8]",
+                "ext_normalize_left",
+                "x, shift_offset=0, normalized_bit_count=8",
+                "x, shift_offset=1, normalized_bit_count=8",
+            ),
+            ("bits[8]", "ext_mask_low", "x", "y"),
+            (
+                "bits[8]",
+                "ext_nary_add",
+                "x, signed=[false], negated=[false]",
+                "x, signed=[false], negated=[true]",
+            ),
+        ] {
+            let source = format!(
+                r#"fn f(x: bits[8] id=1, y: bits[8] id=2, cin: bits[1] id=3, a: bits[8][2] id=4, b: bits[8][2] id=5) -> ({ty}, {ty}, {ty}) {{
+  first: {ty} = {op}({args}, id=6)
+  second: {ty} = {op}({args}, id=7)
+  other: {ty} = {op}({other}, id=8)
+  ret out: ({ty}, {ty}, {ty}) = tuple(first, second, other, id=9)
+}}"#
+            );
+            let mut f = Parser::new(&source).parse_fn().unwrap();
+            eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice(), &|_| false);
+            let P::Tuple(v) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+                panic!("expected the result tuple")
+            };
+            assert_eq!(v[0], v[1], "{op}");
+            assert_ne!(v[0], v[2], "{op}");
+        }
     }
 
     #[test]

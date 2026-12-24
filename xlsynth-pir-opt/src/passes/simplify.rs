@@ -922,10 +922,9 @@ pub fn optimize_graph(
     optimize_graph_with_pure_callees(g, params, roots, last_id, |_| false);
 }
 
-/// Like [`optimize_graph`], but allow DCE to discard calls, maps and loops
-/// whose callees are known to be transitively free of observable effects.
-/// CSE can also merge identical invokes of these functions.
-/// Return false for unresolved callees, including retained block calls.
+/// Like [`optimize_graph`], but allow CSE to merge identical calls, maps and
+/// loops and DCE to discard unused ones when their callees are transitively
+/// pure. Return false for unresolved callees, including retained block calls.
 pub fn optimize_graph_with_pure_callees(
     g: &mut NodeGraph,
     params: &mut [NodeRef],
