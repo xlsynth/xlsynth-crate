@@ -92,32 +92,37 @@ impl PriorityPrefix {
         })
     }
 
-    /// Reuse individual selector bits if available, otherwise reduce a
-    /// slice of the packed selector.
-    fn emit(self, g: &mut NodeGraph, node: &Node, mapping: &[NodeRef], last_id: &mut usize) -> P {
+    /// Reuse individual selector bits without inserting any nodes.
+    fn fold_existing_bits(&self, g: &NodeGraph) -> Option<P> {
+        if self.width == 0 {
+            return Some(P::Literal(IrValue::bool(self.invert)));
+        }
+        let P::Nary(NaryOp::Concat, parts) = &g.get_node(self.selector).payload else {
+            return None;
+        };
+        // Concat is MSB first. The lowest selector bit wins.
+        let hits = &parts[parts.len().checked_sub(self.width)?..];
+        if !hits.iter().all(|&r| g.get_node_ty(r) == &Type::Bits(1)) {
+            return None;
+        }
+        let invert = self.invert;
+        Some(match hits {
+            &[bit] => P::Unop(if invert { Unop::Not } else { Unop::Identity }, bit),
+            _ => P::Nary(if invert { NaryOp::Nor } else { NaryOp::Or }, hits.to_vec()),
+        })
+    }
+
+    /// Reduce a slice of the packed selector when individual bits are
+    /// unavailable.
+    fn emit(self, g: &mut NodeGraph, node: &Node, last_id: &mut usize) -> P {
+        if let Some(result) = self.fold_existing_bits(g) {
+            return result;
+        }
         let Self {
             selector,
             width,
             invert,
         } = self;
-        let selector = mapping[selector.index];
-        if width == 0 {
-            return P::Literal(IrValue::bool(invert));
-        }
-        // The least significant bit has highest priority. Reuse the original
-        // predicates when the selector was assembled MSB first by concat.
-        if let P::Nary(NaryOp::Concat, parts) = &g.get_node(selector).payload
-            && parts.len() >= width
-        {
-            let hits = &parts[parts.len() - width..];
-            if hits.iter().all(|&r| g.get_node_ty(r) == &Type::Bits(1)) {
-                return match hits {
-                    &[bit] => P::Unop(if invert { Unop::Not } else { Unop::Identity }, bit),
-                    _ => P::Nary(if invert { NaryOp::Nor } else { NaryOp::Or }, hits.to_vec()),
-                };
-            }
-        }
-        // For a packed selector, reduce just the low bits of interest.
         let low = Slice {
             arg: selector,
             start: 0,
@@ -135,6 +140,12 @@ impl PriorityPrefix {
             any
         }
     }
+}
+
+/// Eliminate a tag before map formation when its membership test can
+/// be expressed with existing operands alone.
+pub(super) fn fold_tag_membership(g: &NodeGraph, args: &[NodeRef]) -> Option<P> {
+    PriorityPrefix::match_membership(g, args)?.fold_existing_bits(g)
 }
 
 /// A priority select with one alternative to the default. Either a
@@ -294,7 +305,10 @@ pub(super) fn simplify(
     rebuild_graph_with_insertions(g, params, roots, extra, |g, i, node, mapping| {
         if let Some((_, plan)) = plans.next_if(|(index, _)| *index == i) {
             let result = match plan {
-                Rewrite::Prefix(prefix) => prefix.emit(g, node, mapping, last_id),
+                Rewrite::Prefix(mut prefix) => {
+                    prefix.selector = mapping[prefix.selector.index];
+                    prefix.emit(g, node, last_id)
+                }
                 Rewrite::Sparse(sparse) => sparse.emit(g, node, last_id),
             };
             node.replace_payload(result);
@@ -309,8 +323,7 @@ mod tests {
     use crate::passes::simplify::optimize_graph;
     use xlsynth_pir::{ir::Fn, ir_eval::eval_fn, ir_parser::Parser};
 
-    /// Exercise collisions as well as the all-zero selector.
-    fn check(selector: &str, cases: &str, default: &str) -> Fn {
+    fn parse_membership_test(selector: &str, cases: &str, default: &str) -> Fn {
         let source = format!(
             r#"fn f(p: bits[1] id=1, q: bits[1] id=2, r: bits[1] id=3) -> bits[1] {{
   both: bits[1] = and(q, p, id=4)
@@ -324,7 +337,22 @@ mod tests {
   ret member: bits[1] = or(x, y, id=12)
 }}"#
         );
-        let before = Parser::new(&source).parse_fn().unwrap();
+        Parser::new(&source).parse_fn().unwrap()
+    }
+
+    #[test]
+    fn fold_tag_membership_before_map_formation() {
+        let mut f = parse_membership_test("r, q, p", "a, b, c", "c");
+        crate::passes::simplify::simplify_callee_for_map(&mut f, &mut 0);
+        assert_eq!(
+            f.get_node(f.ret_node_ref.unwrap()).payload,
+            P::Nary(NaryOp::Or, vec![f.params[1], f.params[0]])
+        );
+    }
+
+    /// Exercise collisions as well as the all-zero selector.
+    fn check(selector: &str, cases: &str, default: &str) -> Fn {
+        let before = parse_membership_test(selector, cases, default);
         let mut f = before.clone();
         optimize_graph(
             &mut f.graph,

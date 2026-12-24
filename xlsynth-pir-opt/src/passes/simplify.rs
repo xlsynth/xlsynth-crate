@@ -531,6 +531,11 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
             Some(make_identity(y))
         }
         P::Nary(op @ (N::And | N::Or | N::Xor), args) => {
+            if *op == N::Or
+                && let Some(test) = priority_select_simplification::fold_tag_membership(g, args)
+            {
+                return Some(test);
+            }
             // Absorption: p | (p & q) = p, and its dual.
             if let &[a, b] = args.as_slice()
                 && matches!(op, N::And | N::Or)
