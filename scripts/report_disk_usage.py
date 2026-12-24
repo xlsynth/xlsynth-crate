@@ -166,7 +166,7 @@ def main() -> None:
             os.path.join(root, "target", "debug", "incremental"),
             os.path.join(root, "target", "debug", "build"),
             os.path.join(root, "xlsynth_tools"),
-            os.path.join(root, "slang"),
+            os.environ.get("SLANG_PATH") or os.path.join(root, "slang"),
             "/github/home/.cargo",
             "/github/home/.rustup",
             "/var/cache/dnf",
