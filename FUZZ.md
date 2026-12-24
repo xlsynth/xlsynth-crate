@@ -477,7 +477,8 @@ DSLX bytecode interpreter. Each suite includes passing checks, a deliberate
 assertion failure, and a subsequent test whose outcome varies with the input.
 Inputs vary signed and unsigned word widths, helper calls, array and range
 folds, tuple destructuring, and branch-local bindings. An ordinary function
-also calls helpers with `assert!` and `assert_eq` inside a counted fold.
+also calls helpers with `assert!`, `assert_eq`, or `fail!` inside a counted
+fold. A `fail!` fallback can itself call a helper whose check must fail first.
 Inputs vary the first failing iteration, `if` versus `match`, and whether
 the caller uses or discards the helper result. The target compares the
 outcome of every named test and the source line of its first failing assertion.

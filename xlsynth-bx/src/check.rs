@@ -2755,9 +2755,12 @@ fn check_sources_impl(
         .functions
         .iter()
         .filter(|f| {
-            function_assertions::assertion_sites(&f.body, |_| false)
-                .next()
-                .is_some()
+            function_assertions::assertion_sites(
+                &f.body,
+                |expr| matches!(expr, Expr::Call { name, .. } if builtin_calls::is_fail(name)),
+            )
+            .next()
+            .is_some()
         })
         .map(|f| f.name.as_str())
         .collect();
@@ -3186,11 +3189,10 @@ fn check_sources_impl(
             .take()
             .finish(root, linked, &declarations.positions, |name| {
                 declarations.is_block(name)
-                    || function_registry
-                        .available
-                        .borrow()
-                        .get(name)
-                        .map_or_else(|| lexical_checks.contains(name), |f| f.has_assertions())
+                    || function_registry.available.borrow().get(name).map_or_else(
+                        || lexical_checks.contains(name) || builtin_calls::is_fail(name),
+                        |f| f.has_assertions(),
+                    )
             });
     let mut functions = function_registry.finish(function_bodies)?;
     functions.extend(test_functions);
@@ -3308,7 +3310,7 @@ fn check_block_names_and_infer_resets(
             }
         }
         let mut labels = BTreeMap::new();
-        collect_assertion_labels(&block.statements, &mut labels)
+        collect_assertion_labels(&block.statements, &block.sampled_checks, &mut labels)
             .map_err(|e| failure(format!("block '{}': {e}", block.source_name)))?;
         if !labels.is_empty()
             && let Some((name, kind, position)) = fixed_hardware_names(block)
@@ -3321,12 +3323,13 @@ fn check_block_names_and_infer_resets(
             };
             let span = block.source.as_ref().and_then(|source| {
                 let start = crate::editor_diagnostic::byte_offset(&source.text, *position)?;
-                source.text[start..]
-                    .starts_with("assert!")
-                    .then_some(SourceSpan {
-                        start,
-                        end: start + "assert!".len(),
-                    })
+                let builtin = ["assert!", "fail!"]
+                    .into_iter()
+                    .find(|name| source.text[start..].starts_with(name))?;
+                Some(SourceSpan {
+                    start,
+                    end: start + builtin.len(),
+                })
             });
             return Err(CheckFailure::in_body(
                 &block.source_name,
@@ -3389,20 +3392,36 @@ fn check_block_names_and_infer_resets(
 /// Named assertions under any statement guard occupy the same module scope.
 fn collect_assertion_labels<'a>(
     statements: &'a [CheckedStmt],
+    sampled_checks: &BTreeMap<String, usize>,
     labels: &mut BTreeMap<&'a str, SourcePosition>,
 ) -> Result<(), String> {
     for stmt in statements {
-        match &stmt.kind {
+        let (label, position, replicated) = match &stmt.kind {
             CheckedStmtKind::Assert {
                 label, position, ..
-            } => {
-                // check_module also accepts ASTs built directly by its callers.
-                let duplicate = labels.insert(label, *position).is_some();
-                crate::parser::validate_block_assertion_label(label, duplicate)?;
+            } => (label.as_str(), *position, false),
+            CheckedStmtKind::Let { name, value } if !sampled_checks.contains_key(name) => {
+                let K::Assert(check) = &value.kind else {
+                    continue;
+                };
+                let label = check
+                    .label
+                    .as_deref()
+                    .ok_or("a block assertion requires a label")?;
+                (label, check.position, !check.iterations.is_empty())
             }
-            CheckedStmtKind::If { body, .. } => collect_assertion_labels(body, labels)?,
-            _ => { /* Other statements introduce no assertion label. */ }
-        }
+            CheckedStmtKind::If { body, .. } => {
+                collect_assertion_labels(body, sampled_checks, labels)?;
+                continue;
+            }
+            _ => continue,
+        };
+        // Also validate caller-built ASTs. Structural copies of one fail!
+        // site lower to a single named assertion.
+        let duplicate = labels
+            .insert(label, position)
+            .is_some_and(|previous| !replicated || previous != position);
+        crate::parser::validate_block_assertion_label(label, duplicate)?;
     }
     Ok(())
 }
@@ -4246,7 +4265,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
             })?;
         let mut bindings = self.take_pure_bindings(0);
-        let has_assertions = function_assertions::order_assertions(&function.body, &mut bindings);
+        let has_assertions =
+            function_assertions::order_assertions(self, &function.body, &mut bindings);
         Ok(CheckedFunction {
             has_assertions,
             source: function.source.as_ref().map(|(f, _)| f.clone()),
@@ -4333,11 +4353,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         } else {
             &interface.result
         };
-        if decls.has_asserting_helpers {
-            let mut roots = vec![SourceNode::Expression(&block.output)];
-            roots.extend(block.statements.iter().map(SourceNode::Statement));
-            c.prepare_assertion_guards(roots);
-        }
+        let mut roots = vec![SourceNode::Expression(&block.output)];
+        roots.extend(block.statements.iter().map(SourceNode::Statement));
+        c.prepare_assertion_guards(roots);
         let body = c
             .infer_block_bindings(block, result)
             .map_err(|e| c.body_failure(&block.name, e))?;
@@ -5740,13 +5758,14 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         base: Option<&StructSplat>,
         expected: Option<&Type>,
     ) -> Result<(Type, K), String> {
+        let first = self.statements.len();
         let base = base
             .map(|splat| {
                 self.struct_splat_base(source, &splat.value, expected)
                     .map(|value| (splat, value))
             })
             .transpose()?;
-        self.check_struct_literal(source, fields, base, expected)
+        self.check_struct_literal(source, fields, base, expected, first)
             .map_err(struct_parametrics::StructLiteralError::into_message)
     }
 
@@ -5758,35 +5777,42 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         fields: &[(String, Expr)],
         base: Option<(&StructSplat, TypedExpr)>,
         expected: Option<&Type>,
+        base_start: usize,
     ) -> Result<(Type, K), struct_parametrics::StructLiteralError> {
         let mut supplied = struct_parametrics::struct_field_map(source, fields)?;
         let (ty, mut inputs, base) = if let Some((splat, base)) = base {
             self.check_struct_splat_type(source, &base.ty)?;
-            if let Some(owner) = self.warning_owner
-                && let Type::Named(name) = &base.ty
-                && self.structs.definition(name)?.fields.len() == supplied.len()
-            {
+            let overridden = matches!(&base.ty, Type::Named(name)
+                if self.structs.definition(name)?.fields.len() == supplied.len());
+            if overridden && let Some(owner) = self.warning_owner {
                 self.decls
                     .warnings
                     .borrow_mut()
                     .record_useless_splat(owner, splat.position);
             }
-            if supplied.is_empty() {
+            let has_checks = |stmt: &CheckedStmt| matches!(&stmt.kind, CheckedStmtKind::Let { value, .. } if value.kind.has_assertions());
+            if overridden && self.statements[base_start..].iter().any(has_checks) {
+                // DSLX evaluates a splat only when at least one field reads
+                // its base. Retain its type, not its runtime checks.
+                self.discard_temporary_statements(base_start);
+                (base.ty, BTreeMap::new(), None)
+            } else if supplied.is_empty() {
                 return Ok((base.ty, base.kind));
+            } else {
+                let ty = base.ty.clone();
+                let work = self
+                    .structs
+                    .type_shape(&ty, MAX_ELABORATION_DEPTH)?
+                    .ir_nodes;
+                self.charge_expansion("struct splat", work)?;
+                (
+                    ty,
+                    BTreeMap::new(),
+                    Some(scope::ProjectionInput::from_shared(
+                        self.share_scoped_value(base),
+                    )),
+                )
             }
-            let ty = base.ty.clone();
-            let work = self
-                .structs
-                .type_shape(&ty, MAX_ELABORATION_DEPTH)?
-                .ir_nodes;
-            self.charge_expansion("struct splat", work)?;
-            (
-                ty,
-                BTreeMap::new(),
-                Some(scope::ProjectionInput::from_shared(
-                    self.share_scoped_value(base),
-                )),
-            )
         } else {
             let (ty, inputs) = self.struct_literal_type(source, &supplied, expected)?;
             (ty, inputs, None)
@@ -7205,12 +7231,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         if let Some(builtin) = name.strip_prefix(BUILTIN_PREFIX)
             && is_call_builtin(builtin)
         {
-            return self.builtin_call(builtin, args, expected);
+            return self.builtin_call(builtin, args, expected, expr.call_site());
         }
         let visible = self.decls.visible(name, self.function_position);
         if !visible {
             if is_call_builtin(name) && !self.has_local_name(name) {
-                return self.builtin_call(name, args, expected);
+                return self.builtin_call(name, args, expected, expr.call_site());
             }
             return Err(format!("function '{name}' is declared later in the module"));
         }
@@ -7224,7 +7250,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         {
             if is_call_builtin(spelling) && self.resolver.has_public_type(&subject, &function) {
                 if !visible_value {
-                    return self.builtin_call(spelling, args, expected);
+                    return self.builtin_call(spelling, args, expected, expr.call_site());
                 }
                 let kind = if self.resolver.is_enum_type(&subject, &function) {
                     "enum"
@@ -7282,7 +7308,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             if self.has_local_name(name) {
                 return Err(format!("'{name}' names a local value here"));
             }
-            return self.builtin_call(name, args, expected);
+            return self.builtin_call(name, args, expected, expr.call_site());
         }
         if self.decls.value_template_callbacks.contains_key(name) {
             return self.parametric_call(expr, name, &[], args, expected);
@@ -7791,12 +7817,15 @@ block stage<T, C: T>(x: T) -> bool { true }
                 let source = format!(
                     "#![allow(block_reset_signal)]\n{child}\nblock top(clk, rst, x: bool) -> bool {{\n{body}\nu }}"
                 );
-                assert_eq!(
-                    check_bx(&source).unwrap_err(),
-                    format!(
-                        "block 'top': {line}:8: assertion label '{label}' collides with a {kind}"
-                    )
-                );
+                let fail = source.replace(&check, &format!(r#"if x {{ fail!("{label}", ()); }}"#));
+                for input in [source, fail] {
+                    assert_eq!(
+                        check_bx(&input).unwrap_err(),
+                        format!(
+                            "block 'top': {line}:8: assertion label '{label}' collides with a {kind}"
+                        )
+                    );
+                }
             }
         }
         let source = r#"block child(clk, x: bool) -> bool { assert!(x, "same"); x }
@@ -7810,12 +7839,18 @@ block top(clk, x: bool) -> bool {
     assert!(out, "out_inst");
     out
 }"#;
-        let checked = check_bx(source)?;
-        let top = checked.blocks().iter().find(|b| b.name == "top").unwrap();
-        assert_eq!(top.reset.as_deref(), Some("rst_1"));
-        assert!(top.statements.iter().any(
-            |stmt| matches!(&stmt.kind, CheckedStmtKind::Inst { name, .. } if name == "out_inst_1")
-        ));
+        let fail = source.replace(
+            r#"assert!(out, "out_inst");"#,
+            r#"if !out { fail!("out_inst", ()); }"#,
+        );
+        for input in [source, &fail] {
+            let checked = check_bx(input)?;
+            let top = checked.blocks().iter().find(|b| b.name == "top").unwrap();
+            assert_eq!(top.reset.as_deref(), Some("rst_1"));
+            assert!(top.statements.iter().any(
+                |stmt| matches!(&stmt.kind, CheckedStmtKind::Inst { name, .. } if name == "out_inst_1")
+            ));
+        }
         Ok(())
     }
 

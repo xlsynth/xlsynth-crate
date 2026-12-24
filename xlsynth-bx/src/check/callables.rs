@@ -824,7 +824,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 let mut saved = Vec::new();
                 self.bind_scoped_value(&parameter.name, element, None, &mut saved);
                 let result =
-                    self.builtin_call(builtin, &[Expr::Name(parameter.name.clone())], None);
+                    self.builtin_call(builtin, &[Expr::Name(parameter.name.clone())], None, None);
                 self.leave_scope(saved);
                 return result.map(|(ty, kind)| TypedExpr { ty, kind });
             }

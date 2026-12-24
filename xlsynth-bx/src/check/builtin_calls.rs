@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Typecheck pure builtin calls with inferred value parameters.
+//! Typecheck builtin calls with inferred value parameters.
 
 use super::scope::sequence;
-use super::{BodyChecker, K, MAX_ELABORATION_DEPTH, TypedExpr, bits, minimum_type};
-use crate::ast::{Expr, Type};
+use super::{
+    BodyChecker, CheckedStmtKind, K, MAX_ELABORATION_DEPTH, TypedExpr, bits, minimum_type,
+};
+use crate::ast::{Expr, SourcePosition, Type};
 use crate::builtin::BuiltinOp;
 use xlsynth_pir::IrValue;
 
@@ -30,7 +32,12 @@ impl BuiltinWidth {
     }
 }
 
-/// Recognize a pure builtin that can be called without explicit type arguments.
+/// An imported BX library qualifies builtins before linking its body.
+pub(super) fn is_fail(name: &str) -> bool {
+    name.strip_prefix(BUILTIN_PREFIX).unwrap_or(name) == "fail!"
+}
+
+/// Recognize a builtin that can be called without explicit type arguments.
 pub(crate) fn is_call_builtin(name: &str) -> bool {
     matches!(
         name,
@@ -44,6 +51,7 @@ pub(crate) fn is_call_builtin(name: &str) -> bool {
             | "one_hot"
             | "one_hot_sel"
             | "priority_sel"
+            | "fail!"
             | "gate!"
             | "bit_slice_update"
             | "signex"
@@ -90,6 +98,7 @@ impl BodyChecker<'_, '_> {
         name: &str,
         args: &[Expr],
         expected: Option<&Type>,
+        site: Option<SourcePosition>,
     ) -> Result<(Type, K), String> {
         let arity = match name {
             "array_rev" | "array_size" | "array_slice" | "zip" => {
@@ -99,6 +108,7 @@ impl BodyChecker<'_, '_> {
             "zero!" => 0,
             "one_hot"
             | "one_hot_sel"
+            | "fail!"
             | "gate!"
             | "signex"
             | "umulp"
@@ -125,6 +135,24 @@ impl BodyChecker<'_, '_> {
                 return self.without_runtime_assertions(|checker| {
                     checker.configured_value_or(&args[0], &args[1])
                 });
+            }
+            "fail!" => {
+                let Expr::ByteString(bytes) = &args[0] else {
+                    return Err("fail! requires a string literal label".into());
+                };
+                let label = std::str::from_utf8(bytes).map_err(|_| "invalid fail! label")?;
+                let position = site.ok_or("missing call site for fail!")?;
+                // Bind the fallback once before the check. Even a literal
+                // fallback must not make a reference to fail! constexpr.
+                let value = self.builtin_operand(name, &args[1])?;
+                let ty = value.ty.clone();
+                let name = format!("$fallback_{}", self.statements.len());
+                self.push_statement(CheckedStmtKind::Let {
+                    name: name.clone(),
+                    value,
+                });
+                self.check_runtime_assertion(position, &Expr::Bool(false), None, Some(label))?;
+                return Ok((ty, K::Name(name)));
             }
             "gate!" => {
                 let condition = self.dslx_argument(&args[0], &Type::Bool)?;

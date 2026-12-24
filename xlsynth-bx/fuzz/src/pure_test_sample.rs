@@ -156,10 +156,24 @@ fn {name}() {{
         source.push_str("    assert!(x == want, \"left_word\");\n    x\n}\n");
         source.push_str("fn check_right(x: Word, want: Word) -> Word {\n");
         let right_line = source.lines().count() + 1;
+        // A check in the fallback executes before fail! itself, but only
+        // when both the caller and the failing branch select it.
+        let (right_body, right_failure) = if range & 0x40 == 0 {
+            ("assert_eq(x, want);\n    x", right_line)
+        } else if range & 0x80 == 0 {
+            (
+                r#"if x == want { x } else { fail!("right_word", x) }"#,
+                right_line,
+            )
+        } else {
+            (
+                r#"if x == want { x } else { fail!("right_word", check_left(x, want)) }"#,
+                left_line,
+            )
+        };
         writeln!(
             source,
-            r#"    assert_eq(x, want);
-    x
+            r#"    {right_body}
 }}
 fn checked_fold(x: Word, y: Word, fail_at: u32) -> Word {{
     for (i, acc) in u32:0..u32:{count} {{
@@ -185,7 +199,7 @@ fn helpers_fail() {{
         let failure = if start_left == (fail_at % 2 == 0) {
             left_line
         } else {
-            right_line
+            right_failure
         };
         let fail_after = range & 0x80 != 0;
         writeln!(

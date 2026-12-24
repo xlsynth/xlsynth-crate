@@ -614,8 +614,8 @@ pub struct RuntimeAssertion {
     /// Ordinals of enclosing structural unrolls, outermost first.
     pub(super) iterations: Vec<usize>,
     pub position: SourcePosition,
-    /// The source label for `assert!`; `assert_eq` reports its operands
-    /// instead.
+    /// The source label for `assert!` or `fail!`; `assert_eq` reports its
+    /// operands instead.
     pub label: Option<String>,
     pub active: Option<TypedExpr>,
     pub actual: TypedExpr,
@@ -2050,6 +2050,10 @@ impl TypedExpr {
                 }
                 result.constant_with_budget(names, remaining)
             }
+            // As with a function call, do not fold just the data result of
+            // an asserting body. constant_iteration visits only the bindings
+            // the result reads, so it would miss fail!'s separate check.
+            K::Map(_) | K::For(_) if self.kind.has_assertions() => None,
             K::Map(map) => {
                 let outer = std::mem::replace(&mut remaining.inside_loop, true);
                 let value = map.constant(names, remaining);

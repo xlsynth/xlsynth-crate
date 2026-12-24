@@ -2648,6 +2648,20 @@ impl BodyChecker<'_, '_> {
             // A type formal's record declaration is unknown at the source use.
             return Ok(());
         };
+        if let Some(declared) = self.record_field_names(name)? {
+            struct_parametrics::align_struct_fields(
+                StructApplication::Named(head),
+                fields,
+                allow_missing,
+                declared.into_iter(),
+                |_, _| {},
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Field declaration order is available before specializing a record.
+    pub(super) fn record_field_names(&self, name: &str) -> Result<Option<Vec<&str>>, String> {
         if let Some(def) = self
             .structs
             .declared_records
@@ -2656,27 +2670,14 @@ impl BodyChecker<'_, '_> {
             .or_else(|| self.structs.template(name))
             .or_else(|| self.structs.definition(name).ok())
         {
-            struct_parametrics::align_struct_fields(
-                StructApplication::Named(head),
-                fields,
-                allow_missing,
-                def.fields.iter().map(|p| p.name.as_str()),
-                |_, _| {},
-            )?;
-            return Ok(());
+            return Ok(Some(def.fields.iter().map(|p| p.name.as_str()).collect()));
         }
         if let Some((module, member)) = self.resolver.lookup(name)?
             && let Some(declared) = self.resolver.struct_field_names(&module, &member)
         {
-            struct_parametrics::align_struct_fields(
-                StructApplication::Named(head),
-                fields,
-                allow_missing,
-                declared,
-                |_, _| {},
-            )?;
+            return Ok(Some(declared.collect()));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Classify bare names in a call's parametric list at its lexical position.

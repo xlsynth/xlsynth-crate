@@ -1032,7 +1032,7 @@ impl<'m> BodyChecker<'_, 'm> {
         } else {
             None
         };
-        match self.check_struct_literal(source, fields, base, None) {
+        match self.check_struct_literal(source, fields, base, None, first) {
             Ok((ty, kind)) => self
                 .finish_expr(expr, None, ty, kind)
                 .map(StructWitness::Checked),

@@ -363,6 +363,16 @@ fn function_assertion_labels_match_dslx() {
         (r#"assert!(true, ("_ok"),);"#, true),
         (r#"assert!(true, "a"); assert!(true, "A");"#, true),
         (r#"assert!(true, "logic");"#, true),
+        (r#"fail!(("_fallback"), (),);"#, true),
+        (r#"fail!("", ());"#, false),
+        (r#"fail!("0bad", ());"#, false),
+        (r#"fail!("two words", ());"#, false),
+        (r#"fail!("missing");"#, false),
+        (r#"fail!("extra", (), ());"#, false),
+        (r#"fail!(());"#, false),
+        (r#"fail!("a", ()); fail!("a", ());"#, false),
+        (r#"assert!(true, "ok"); fail!("ok", ());"#, false),
+        (r#"fail!("ok", ()); assert!(true, "ok");"#, false),
         ("assert!(true);", false),
         (r#"assert!(true, "");"#, false),
         (r#"assert!(true, "0bad");"#, false),
@@ -379,6 +389,166 @@ fn function_assertion_labels_match_dslx() {
         assert_eq!(dslx.is_ok(), valid, "DSLX: {source}");
         assert_eq!(parse_module(&source).is_ok(), valid, "BX: {source}");
     }
+}
+
+#[test]
+fn fail_checks_the_fallback_first_and_only_in_the_selected_arm() -> Result<(), String> {
+    let report = run(r#"fn checked(x: u8) -> u8 {
+    assert!(x != 0, "fallback");
+    x
+}
+fn decode(x: u8) -> u8 {
+    match x {
+        u8:1 => x,
+        _ => fail!("invalid", checked(x)),
+    }
+}
+#[test] fn selected() { assert_eq(decode(u8:1), 1); }
+#[test] fn first() { let _ = decode(u8:0); }
+#[test] fn second() { let _ = decode(u8:2); }
+#[test] fn unit() { fail!("always", ()) }
+#[test] block sampled() {
+    if false { fail!("inactive", ()); }
+    fail!("logic", ());
+}"#)?;
+    assert_eq!(
+        report
+            .tests
+            .iter()
+            .map(|t| t.failure.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            None,
+            Some("suite.bx:2:5: test 'first': assertion failed: fallback"),
+            Some("suite.bx:8:14: test 'second': assertion failed: invalid"),
+            Some("suite.bx:14:21: test 'unit': assertion failed: always"),
+            Some("suite.bx:17:5: test 'sampled' at tick 0: assertion failed: logic"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn fail_follows_dslx_operand_evaluation() -> Result<(), String> {
+    let report = run(r#"struct Pair { x: u8, y: u8 }
+#[test] fn shape() {
+    assert_eq(array_size(fail!("array", [u8:1])), u32:1);
+    assert_eq(array_size([fail!("element", u8:1)]), u32:1);
+}
+#[test] fn bound() {
+    let xs = fail!("bound_array", [u8:1]);
+    assert_eq(array_size(xs), u32:1);
+}
+#[test] fn fields() {
+    fail!("outer", Pair { y: fail!("second", u8:1), x: fail!("first", u8:2) });
+}
+#[test] fn update() {
+    let p = Pair { x: u8:1, y: u8:2 };
+    let _ = Pair { y: fail!("second", u8:1), ..fail!("base", p) };
+}
+#[allow(useless_struct_splat)]
+fn replace(p: Pair) -> Pair {
+    Pair { x: u8:1, y: u8:2, ..fail!("unused", p) }
+}
+#[test] fn replaced() {
+    let p = Pair { x: u8:1, y: u8:2 };
+    assert_eq(replace(p), p);
+}
+#[test] fn alias() {
+    type P = Pair;
+    P { y: fail!("second", u8:1), x: fail!("first", u8:2) };
+}
+fn construct<T: type>(p: T) -> T {
+    T { y: fail!("second", u8:1), x: fail!("first", u8:2) }
+}
+#[test] fn generic() {
+    let _ = construct(Pair { x: u8:1, y: u8:2 });
+}
+struct Word<N: u32> { x: uN[N] }
+#[allow(useless_struct_splat)]
+fn inferred() -> Word<8> {
+    Word { x: u8:1, ..{ fail!("unused", ()); Word { x: u8:0 } } }
+}
+#[test] fn scoped_base() {
+    assert_eq(inferred().x, u8:1);
+}"#)?;
+    assert_eq!(
+        report
+            .tests
+            .iter()
+            .map(|t| t.failure.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            None,
+            Some("suite.bx:7:14: test 'bound': assertion failed: bound_array"),
+            Some("suite.bx:11:56: test 'fields': assertion failed: first"),
+            Some("suite.bx:15:48: test 'update': assertion failed: base"),
+            None,
+            Some("suite.bx:27:38: test 'alias': assertion failed: first"),
+            Some("suite.bx:30:38: test 'generic': assertion failed: first"),
+            None,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn fail_builtin_requires_a_typed_fallback_and_a_runtime_context() {
+    for (body, error) in [
+        (
+            r#"fail!("no_type", 0)"#,
+            "cannot infer the type of an argument to 'fail!'",
+        ),
+        (r#"fail!("wrong_type", u16:0)"#, "expected u8, got u16"),
+        (
+            r#"const N = fail!("constant", u8:0); N"#,
+            "a runtime assertion cannot occur in a compile-time expression",
+        ),
+    ] {
+        let source = format!("fn check() -> u8 {{ {body} }}");
+        let diagnostic =
+            compile(&source, empty_package("example"), ResetBehavior::default()).unwrap_err();
+        assert!(diagnostic.contains(error), "{diagnostic}");
+    }
+}
+
+#[test]
+fn fail_fallback_is_not_a_constant_even_inside_a_loop() -> Result<(), String> {
+    for init in [
+        r#"fail!("dynamic", u8:0)"#,
+        r#"for (_, a) in u8:0..u8:2 { fail!("dynamic", a) }(u8:0)"#,
+        r#"map([u8:0], |v| fail!("dynamic", v))[0]"#,
+    ] {
+        for header in ["fn f() -> u8", "block b() -> u8"] {
+            let source = format!("{header} {{ let x = {init}; const_assert!(x == u8:0); x }}");
+            let error =
+                compile(&source, empty_package("example"), ResetBehavior::default()).unwrap_err();
+            assert!(
+                error
+                    .ends_with("const_assert!: predicate must evaluate to a compile-time constant"),
+                "{source}: {error}"
+            );
+        }
+    }
+    // A zero-trip fold never executes the body and still has a constant seed.
+    let report = run(r#"#[test] fn empty() {
+    let x = for (_, a) in u8:0..u8:0 { fail!("unreached", a) }(u8:0);
+    const_assert!(x == u8:0);
+}"#)?;
+    assert_eq!(report.tests[0].failure, None);
+    Ok(())
+}
+
+#[test]
+fn fail_shadowed_by_a_function_is_an_ordinary_call() -> Result<(), String> {
+    let report = run(r#"#[test] block forward() { assert_eq(fail!(u8:4), 5); }
+fn fail!(x: u8) -> u8 { x + 1 }
+#[test] fn user_defined() { assert_eq(fail!(u8:4), 5); }"#)?;
+    assert_eq!(report.tests.len(), 2);
+    for test in &report.tests {
+        assert_eq!(test.failure, None, "{}", test.name);
+    }
+    Ok(())
 }
 
 #[test]

@@ -107,7 +107,7 @@ fn parse_failure(
     Err(format!("missing DSLX failure record for {name}"))
 }
 
-/// The native span starts at the opening parenthesis of assert! or assert_eq.
+/// The native span starts at the opening parenthesis of the failing builtin.
 fn assertion_source_line(source: &str, location: &str) -> Option<usize> {
     let (directory, range) = location.rsplit_once("oracle.x:")?;
     if !directory.is_empty() && !directory.ends_with(['/', '\\']) {
@@ -129,7 +129,7 @@ fn assertion_source_line(source: &str, location: &str) -> Option<usize> {
         .trim_end()
         .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '!'))
         .next()?;
-    (line.get(offset..)?.starts_with('(') && matches!(callee, "assert!" | "assert_eq"))
+    (line.get(offset..)?.starts_with('(') && matches!(callee, "assert!" | "assert_eq" | "fail!"))
         .then_some(row)
 }
 

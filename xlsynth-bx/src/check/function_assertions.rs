@@ -36,7 +36,7 @@ pub(super) fn assertion_sites(
 /// Scan the runtime roots of a function, a block, or a clocked test.
 fn sites_from(
     mut pending: Vec<SourceNode<'_>>,
-    include_call: impl Fn(&Expr) -> bool,
+    mut include_call: impl FnMut(&Expr) -> bool,
 ) -> impl Iterator<Item = SourcePosition> {
     std::iter::from_fn(move || {
         let node = pending.pop()?;
@@ -145,6 +145,21 @@ impl BodyChecker<'_, '_> {
     /// checking of an unrelated call to an already known pure function.
     pub(super) fn prepare_assertion_guards(&mut self, roots: Vec<SourceNode<'_>>) {
         let candidates: BTreeSet<_> = sites_from(roots, |expr| {
+            // A fail! is itself a check, even without asserting helpers.
+            // Reserve its label before allocating automatic instance names.
+            if let Expr::Call { name, args, .. } = expr
+                && super::builtin_calls::is_fail(name)
+            {
+                if self.source_kind == super::BodyKind::Block
+                    && !self.decls.positions.contains_key(name.as_str())
+                    && self.callback_index(name).is_none()
+                    && let [Expr::ByteString(bytes), _] = args.as_slice()
+                    && let Ok(label) = std::str::from_utf8(bytes)
+                {
+                    self.reserved_hardware_names.insert(label.to_owned());
+                }
+                return true;
+            }
             if !self.decls.has_asserting_helpers {
                 return false;
             }
@@ -266,7 +281,7 @@ impl BodyChecker<'_, '_> {
         position: SourcePosition,
         actual: &Expr,
         expected: Option<&Expr>,
-        label: &Option<String>,
+        label: Option<&str>,
     ) -> Result<(), String> {
         if !self.assertion_guards.enabled()
             || self.assertion_cache.is_some()
@@ -280,11 +295,17 @@ impl BodyChecker<'_, '_> {
         } else {
             (self.expr(actual, Some(&Type::Bool))?, None)
         };
+        if self.source_kind == super::BodyKind::Block {
+            self.has_block_only_behavior.set(true);
+        }
         let check = RuntimeAssertion {
-            owner: self.function_position.unwrap_or_default(),
+            owner: self
+                .function_position
+                .or(self.block_position)
+                .unwrap_or_default(),
             iterations: self.iteration_path.clone(),
             position,
-            label: label.clone(),
+            label: label.map(str::to_owned),
             active: self.assertion_guards.active(position),
             actual,
             expected,
@@ -303,16 +324,58 @@ impl BodyChecker<'_, '_> {
 /// Evaluation keys shared by function bindings and clocked test samples.
 pub(super) type SiteOrder = BTreeMap<SourcePosition, Vec<usize>>;
 
+/// DSLX constructs the tuple in declaration order, evaluating a splat
+/// when the first field needs it. A deferred layout keeps the normal walk.
+fn struct_operands<'a>(
+    checker: &BodyChecker<'_, '_>,
+    aliases: &BTreeMap<&str, &str>,
+    expr: &'a Expr,
+) -> Option<Vec<SourceNode<'a>>> {
+    let literal = expr.struct_literal()?;
+    if literal.fields.len() < 2 && literal.base.is_none() {
+        return None;
+    }
+    let head = aliases.get(literal.name).copied().unwrap_or(literal.name);
+    let name = checker
+        .type_bindings()
+        .and_then(|b| b.get(head))
+        .and_then(Type::constructor_head)
+        .or_else(|| checker.source_constructor(head))?;
+    let fields = checker.record_field_names(name).ok()??;
+    let mut values: BTreeMap<_, _> = literal
+        .fields
+        .iter()
+        .map(|(name, value)| (name.as_str(), value))
+        .collect();
+    let mut base = literal.base.map(|splat| &splat.value);
+    let mut operands = Vec::with_capacity(values.len() + usize::from(base.is_some()));
+    for name in fields {
+        if let Some(value) = values.remove(name).or_else(|| base.take()) {
+            operands.push(SourceNode::Expression(value));
+        }
+    }
+    // Keep a key for every written site even if a specialization erases it.
+    operands.extend(base.map(SourceNode::Expression));
+    values.is_empty().then_some(operands)
+}
+
 /// Number sites in evaluation order, not in the order type inference finds
 /// its witnesses. A structural unroll reserves a slot for its iteration so
 /// checks from distinct copies of the same source stay interleaved.
-pub(super) fn site_order<'a>(roots: impl DoubleEndedIterator<Item = SourceNode<'a>>) -> SiteOrder {
+pub(super) fn site_order<'a>(
+    checker: &BodyChecker<'_, '_>,
+    roots: impl DoubleEndedIterator<Item = SourceNode<'a>>,
+) -> SiteOrder {
     let mut order = BTreeMap::new();
     let mut prefix = Vec::new();
+    let mut aliases = BTreeMap::new();
+    let mut saved_aliases = Vec::new();
     let mut pending: Vec<_> = roots.rev().map(Step::Visit).collect();
     enum Step<'a> {
         Visit(SourceNode<'a>),
         Check(SourcePosition),
+        Alias(&'a str, &'a str),
+        RestoreAliases(usize),
         EnterUnroll,
         LeaveUnroll,
     }
@@ -326,10 +389,31 @@ pub(super) fn site_order<'a>(roots: impl DoubleEndedIterator<Item = SourceNode<'
             }
             Step::EnterUnroll => prefix.extend([order.len(), 0]),
             Step::LeaveUnroll => prefix.truncate(prefix.len() - 2),
+            Step::Alias(name, target) => {
+                // Capture the target before a later declaration shadows it.
+                let head = aliases.get(target).copied().unwrap_or(target);
+                saved_aliases.push((name, aliases.insert(name, head)));
+            }
+            Step::RestoreAliases(mark) => {
+                for (name, old) in saved_aliases.drain(mark..).rev() {
+                    if let Some(head) = old {
+                        aliases.insert(name, head);
+                    } else {
+                        aliases.remove(name);
+                    }
+                }
+            }
             Step::Visit(SourceNode::Expression(Expr::Scope { statements, result })) => {
+                pending.push(Step::RestoreAliases(saved_aliases.len()));
                 pending.push(Step::Visit(SourceNode::Expression(result)));
                 for stmt in statements.iter().rev() {
                     let value = match stmt {
+                        ScopeStatement::TypeAlias(alias) => {
+                            if let Some(head) = alias.ty.constructor_head() {
+                                pending.push(Step::Alias(&alias.name, head));
+                            }
+                            continue;
+                        }
                         ScopeStatement::Assert {
                             position,
                             actual,
@@ -377,6 +461,12 @@ pub(super) fn site_order<'a>(roots: impl DoubleEndedIterator<Item = SourceNode<'
                 pending.push(Step::Visit(SourceNode::Iterable(&map.iterable)));
             }
             Step::Visit(node) => {
+                if let SourceNode::Expression(expr) = node
+                    && let Some(operands) = struct_operands(checker, &aliases, expr)
+                {
+                    pending.extend(operands.into_iter().rev().map(Step::Visit));
+                    continue;
+                }
                 // Arguments (including a method receiver) execute before
                 // the callee, regardless of which operand supplied its type.
                 if let SourceNode::Expression(expr) = node
@@ -409,11 +499,15 @@ pub(super) fn site_order<'a>(roots: impl DoubleEndedIterator<Item = SourceNode<'
 
 /// Restore source order after operand inference, retaining only the sites
 /// that can actually emit diagnostics in the checked function.
-pub(super) fn order_assertions(body: &Expr, bindings: &mut [CheckedBinding]) -> bool {
+pub(super) fn order_assertions(
+    checker: &BodyChecker<'_, '_>,
+    body: &Expr,
+    bindings: &mut [CheckedBinding],
+) -> bool {
     if !bindings.iter().any(|b| b.value.kind.has_assertions()) {
         return false;
     }
-    let order = site_order(std::iter::once(SourceNode::Expression(body)));
+    let order = site_order(checker, std::iter::once(SourceNode::Expression(body)));
     collect_assertions(bindings, &order);
     true
 }

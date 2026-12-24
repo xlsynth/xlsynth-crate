@@ -81,6 +81,13 @@ impl TestPorts {
             self.sampled_checks.insert(name.clone(), predicate);
             let (position, label) = match kind {
                 K::AssertCall(call) => (call.position, format!("call to '{}'", call.name)),
+                K::Assert(check) => (
+                    check.position,
+                    check
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| "assert_eq".to_owned()),
+                ),
                 _ => (position, "loop body".to_owned()),
             };
             steps.push(TestStep {
@@ -174,12 +181,10 @@ impl<'m> BodyChecker<'_, 'm> {
         if test.kind != TestKind::Block {
             return Err(format!("missing function body for test '{}'", test.name));
         }
-        if self.decls.has_asserting_helpers {
-            let roots = test.statements.iter().map(super::SourceNode::TestStatement);
-            self.prepare_assertion_guards(roots.clone().collect());
-            if self.assertion_guards.enabled() {
-                ports.site_order = site_order(roots);
-            }
+        let roots = test.statements.iter().map(super::SourceNode::TestStatement);
+        self.prepare_assertion_guards(roots.clone().collect());
+        if self.assertion_guards.enabled() {
+            ports.site_order = site_order(self, roots);
         }
         let body =
             TestBody::Procedure(self.test_steps(test, &test.statements, &mut ports, true)?);

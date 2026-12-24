@@ -465,6 +465,11 @@ generates for internal signals, such as `xs_unflattened` for an array port
 named `xs`. Using one of those as a label works with `block2sv` but can fail
 with the stock emitter.
 
+Use [`fail!`](#unit-tests) in a value expression to flag an unexpected
+case. It follows the same label, guard and reset rules as a block assertion.
+Reset masks the check, not the fallback data. Separate hardware assertions
+can fail on the same cycle; don't rely on an ordering between them.
+
 A block can also call a [BX helper that asserts](#unit-tests). Its checks
 become block assertions with the same guard and reset behavior as checks
 written in the block. A standalone call such as `check(x);` is equivalent
@@ -1337,9 +1342,27 @@ fn twice_wraps() {
 ```
 
 An ordinary BX function can use the same assertions as a test. As in
-DSLX, each `assert!` needs a string literal matching
+DSLX, both `assert!` and `fail!` need a string literal matching
 `[A-Za-z_][A-Za-z0-9_]*`. Labels must be unique within the declaration,
-even across branches. Different functions can reuse a label.
+even across branches and between the two builtins. Different functions can
+reuse a label.
+
+Use `fail!("label", fallback)` for a branch that should never be taken but
+still needs a value of the right type:
+
+```text
+fn decode(op: u2, x: u8) -> u8 {
+    match op {
+        u2:0 => x,
+        u2:1 => !x,
+        _ => fail!("invalid_op", u8:0),
+    }
+}
+```
+
+The fallback determines the result type and supplies the hardware value.
+On the selected path, BX evaluates it once before reporting the failure.
+Checks in an unselected arm do not fire.
 
 Functions, [blocks](#runtime-assertions-in-blocks), tests and QuickCheck
 properties can all call a helper that asserts. A helper can return a value

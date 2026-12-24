@@ -285,7 +285,7 @@ impl Parser<'_> {
 
     pub(super) fn assert_eq_arguments(&mut self) -> Result<(ParsedExpr, ParsedExpr), String> {
         self.expect("(")?;
-        let call = self.ordinary_call("assert_eq".to_owned(), /* assertion_label= */ false)?;
+        let call = self.ordinary_call("assert_eq".to_owned(), None)?;
         let [actual, expected] = call
             .args
             .try_into()

@@ -41,7 +41,13 @@ impl BodyChecker<'_, '_> {
                 ))
             }
             ("array_size", [array]) => {
+                // DSLX needs the type, not the value. Checks in this operand
+                // do not run; checks in an earlier let still do.
+                let mark = self.statements.len();
+                let hardware = self.has_block_only_behavior.get();
                 let array = self.expr(array, None)?;
+                self.discard_temporary_statements(mark);
+                self.has_block_only_behavior.set(hardware);
                 let (_, size) = array_type(&array.ty, name)?;
                 let size = u32::try_from(size).map_err(|_| "array size does not fit in u32")?;
                 Ok((Type::unsigned(32), K::Literal(IrValue::u32(size))))

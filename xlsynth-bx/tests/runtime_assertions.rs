@@ -64,6 +64,88 @@ fn clockless_block_checks_each_enabled_assertion_and_preserves_its_output()
 }
 
 #[test]
+fn fail_drives_its_fallback_even_when_reset_masks_the_check() -> Result<(), Box<dyn Error>> {
+    let source = r#"pub block choose(clk, valid: bool, x: u8) -> u8 {
+    reg q: u8 = u8:0;
+    q := x;
+    if valid { x } else { fail!("missing_value", q + u8:1) }
+}"#;
+    let package = compile(source, empty_package("checks"), ResetBehavior::default())?;
+    let eval = BlockEvaluator::prepare(&package, "choose")?;
+    let state = eval.initial_state(RegisterInit::AllZeros)?;
+    let x = IrValue::make_ubits(8, 42)?;
+    let step = |reset, valid| {
+        eval.step(
+            &state,
+            &[IrValue::bool(reset), IrValue::bool(valid), x.clone()],
+        )
+    };
+    assert_eq!(step(true, false)?.outputs, [IrValue::make_ubits(8, 1)?]);
+    assert_eq!(step(false, true)?.outputs, std::slice::from_ref(&x));
+    let Err(BlockEvalError::Runtime(err)) = step(false, false) else {
+        panic!("an unmasked fail! should trigger")
+    };
+    assert_eq!(err.assertion_failures.len(), 1);
+    assert_eq!(err.assertion_failures[0].label, "missing_value");
+    assert_eq!(
+        err.assertion_failures[0].message,
+        "assertion failed at 4:27"
+    );
+    Ok(())
+}
+
+#[test]
+fn fail_replicas_share_one_hardware_label() -> Result<(), Box<dyn Error>> {
+    let source = r#"pub block select_lane(index: u8) -> u8 {
+    unroll_for! (i, acc) in u8:0..u8:3 {
+        if index == i { fail!("bad_lane", i) } else { acc }
+    }(u8:0)
+}"#;
+    let package = compile(source, empty_package("checks"), ResetBehavior::default())?;
+    xlsynth::IrPackage::parse_ir(&package.to_string(), None)?;
+    let rtl = emit_system_verilog(&package, &BlockCodegenOptions::default())?;
+    assert_eq!(
+        rtl.system_verilog
+            .matches("always_comb begin : bad_lane")
+            .count(),
+        1
+    );
+    let eval = BlockEvaluator::prepare(&package, "select_lane")?;
+    let state = eval.initial_state(RegisterInit::AllZeros)?;
+    for i in 0..3 {
+        let Err(BlockEvalError::Runtime(err)) = eval.step(&state, &[IrValue::make_ubits(8, i)?])
+        else {
+            panic!("lane {i} should fail")
+        };
+        assert_eq!(err.assertion_failures.len(), 1);
+        assert_eq!(err.assertion_failures[0].label, "bad_lane");
+    }
+    eval.step(&state, &[IrValue::make_ubits(8, 3)?])?;
+    Ok(())
+}
+
+#[test]
+fn fail_replicas_emit_fallback_checks_before_the_enclosing_check() -> Result<(), Box<dyn Error>> {
+    let source = r#"pub block nested(x: bool) -> bool {
+    fail!("after_loop", unroll_for! (_, acc) in u8:0..u8:2 {
+        fail!("outer", fail!("inner", acc))
+    }(x))
+}"#;
+    let package = compile(source, empty_package("checks"), ResetBehavior::default())?;
+    let block = package.get_top_block().unwrap();
+    let labels = block
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.payload {
+            NodePayload::Assert { label, .. } => Some(label.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["inner", "outer", "after_loop"]);
+    Ok(())
+}
+
+#[test]
 fn block_ir_masks_assertions_during_its_own_physical_reset() -> Result<(), Box<dyn Error>> {
     let source = r#"pub block hold(clk, enable: bool) -> bool {
     reg q: bool = false;

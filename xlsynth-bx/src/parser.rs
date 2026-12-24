@@ -1469,7 +1469,7 @@ impl<'s> Parser<'s> {
 
     /// Block bodies see forward declarations and imported names. Function
     /// bodies use the bindings visible at their declaration.
-    fn fold_shadowed(&self, name: &str) -> bool {
+    fn builtin_shadowed(&self, name: &str) -> bool {
         self.visible_name(name).is_some()
             || self.has_type_parameter(name)
             || (self.forward_callables
@@ -1706,7 +1706,7 @@ impl<'s> Parser<'s> {
         if self.tokens.iter().any(|token| {
             matches!(
                 token.text,
-                "<" | "map" | "fold" | "rfold" | "use" | "match" | "from_bits"
+                "<" | "map" | "fold" | "rfold" | "fail!" | "use" | "match" | "from_bits"
             )
         }) {
             let mut uses = Vec::new();
@@ -3029,20 +3029,27 @@ impl<'s> Parser<'s> {
     /// Hardware labels also occupy the block's SystemVerilog namespace.
     fn assert_arguments(&mut self, hardware: bool) -> Result<(ParsedExpr, String), String> {
         self.expect("(")?;
-        let call = self.ordinary_call("assert!".to_owned(), /* assertion_label= */ true)?;
+        let call = self.ordinary_call("assert!".to_owned(), Some(1))?;
         let [predicate, arg] = call.args.try_into().map_err(|_| {
             self.error_at(
                 self.tokens[self.pos - 1].start,
                 "assert! requires a predicate and a label",
             )
         })?;
+        let label = self.assertion_label(&arg, hardware)?;
+        Ok((predicate.expr, label))
+    }
+
+    /// Both assert! and fail! reserve labels in the enclosing declaration.
+    fn assertion_label(&mut self, arg: &ParsedArgument, hardware: bool) -> Result<String, String> {
         let offset = arg.span.start;
-        let Expr::ByteString(bytes) = arg.expr.value else {
+        let Expr::ByteString(bytes) = &arg.expr.value else {
             return Err(self.error_at(offset, "expected a string literal for the assertion label"));
         };
         // Preserve the spelling of escaped bytes outside UTF-8 in diagnostics.
-        let label = String::from_utf8(bytes)
-            .unwrap_or_else(|_| self.source[offset + 1..arg.span.end - 1].to_owned());
+        let label = std::str::from_utf8(bytes)
+            .unwrap_or_else(|_| &self.source[offset + 1..arg.span.end - 1])
+            .to_owned();
         // Lookahead can revisit the same source assertion.
         let first = self.assertion_labels.entry(label.clone()).or_insert(offset);
         let duplicate = *first != offset;
@@ -3057,7 +3064,7 @@ impl<'s> Parser<'s> {
         } else if duplicate {
             return Err(self.error_at(offset, &format!("duplicate assertion label '{label}'")));
         }
-        Ok((predicate.expr, label))
+        Ok(label)
     }
 
     /// Parse nested tuple binders, with at most one rest marker per tuple.
@@ -5382,7 +5389,7 @@ impl<'s> Parser<'s> {
             .transpose()?;
         if typed_struct_args.is_none() && explicit.is_none() && self.eat("(") {
             let site = self.call_site(name_token);
-            if matches!(name.as_str(), "fold" | "rfold") && !self.fold_shadowed(&name) {
+            if matches!(name.as_str(), "fold" | "rfold") && !self.builtin_shadowed(&name) {
                 return self.fold_call(name == "rfold");
             }
             if name == "map" && self.peek(0) != ")" {
@@ -5402,9 +5409,16 @@ impl<'s> Parser<'s> {
                     return self.map_call(site, name, false, MapOperandSyntax::SpecializeRange);
                 }
             }
-            return self
-                .ordinary_call(name, /* assertion_label= */ false)?
-                .into_expr(self, site);
+            if name == "fail!" && !self.builtin_shadowed(&name) {
+                let call = self.ordinary_call(name, Some(0))?;
+                let [label, _] = call.args.as_slice() else {
+                    return Err(self.error("fail! requires a label and a fallback value"));
+                };
+                self.assertion_label(label, self.instance_names.is_some())?;
+                self.needs_body_source = true;
+                return call.into_expr(self, site);
+            }
+            return self.ordinary_call(name, None)?.into_expr(self, site);
         }
         let struct_args = if typed_struct_args.is_some() {
             if self.peek(0) != "{" {
@@ -5565,14 +5579,18 @@ impl<'s> Parser<'s> {
 
     /// Parse the ordinary call syntax after its opening parenthesis.
     ///
-    /// Assertions use this same call parser. The second operand of a standalone
-    /// assert! is a literal diagnostic label rather than a DSLX value; retain
-    /// argument locations for subsequent assertion-specific validation.
-    fn ordinary_call(&mut self, name: String, assertion_label: bool) -> Result<ParsedCall, String> {
-        let mut arg_index = 0;
+    /// The label operand of assert! or fail! is a literal, not a DSLX value.
+    /// Retain its location for declaration-wide duplicate checking.
+    fn ordinary_call(
+        &mut self,
+        name: String,
+        label_index: Option<usize>,
+    ) -> Result<ParsedCall, String> {
+        let mut index = 0;
         let args = self.list(")", |p| {
-            arg_index += 1;
-            if assertion_label && arg_index == 2 {
+            let is_label = Some(index) == label_index;
+            index += 1;
+            if is_label {
                 return p.grouped_operand(|p| {
                     let token = p.tokens[p.pos];
                     if !token.text.starts_with('"') {

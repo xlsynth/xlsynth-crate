@@ -87,7 +87,7 @@ mod tests {
         check_pure_test(&[])?;
         for width in [1u8, 8, 65, 128] {
             for flags in [0x00, 0x15, 0x2a, 0x1f, 0x40, 0xe7] {
-                for range in [0x0c, 0x8c] {
+                for range in [0x0c, 0x8c, 0x4c, 0xcc] {
                     check_pure_test(&[width - 1, flags, range, 0x83, 0xf4, 0x17])?;
                 }
             }

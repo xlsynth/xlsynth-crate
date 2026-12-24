@@ -1242,7 +1242,20 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         reset: Option<BValue>,
         sampled_checks: &BTreeMap<String, usize>,
     ) -> Result<(), BuilderError> {
-        for statement in statements {
+        // Emit each group at its last replica so checks in a fallback precede
+        // the enclosing fail!, even when both sites are unrolled.
+        let mut replicated_failures = BTreeMap::new();
+        for (index, statement) in statements.iter().enumerate() {
+            if let CheckedStmtKind::Let { name, value } = &statement.kind
+                && let TypedExprKind::Assert(check) = &value.kind
+                && !check.iterations.is_empty()
+                && !sampled_checks.contains_key(name)
+                && let Some(label) = check.label.as_deref()
+            {
+                replicated_failures.insert(label, (index, Vec::new()));
+            }
+        }
+        for (index, statement) in statements.iter().enumerate() {
             let pos = self.set_source(statement.origin)?;
             match &statement.kind {
                 CheckedStmtKind::Assert {
@@ -1305,6 +1318,37 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                 }
                 CheckedStmtKind::Let { name, value } => {
                     if is_constexpr_only_name(name) {
+                        continue;
+                    }
+                    // Only fail! creates a lexical check directly in a
+                    // block. Its predicate is false whenever the site is
+                    // active. Keep one hardware label across structural copies.
+                    if let TypedExprKind::Assert(check) = &value.kind
+                        && !sampled_checks.contains_key(name)
+                    {
+                        let label = check.label.as_deref().expect("validated block assertion");
+                        if let Some((last, lanes)) = replicated_failures.get_mut(label) {
+                            // The surrounding statement guard and reset apply
+                            // once to the whole group in emit_assert.
+                            lanes.push(match &check.active {
+                                Some(condition) => self.expr(condition)?,
+                                None => self.builder.literal(IrValue::bool(true))?,
+                            });
+                            if index == *last {
+                                let active = self.builder.concat(lanes)?;
+                                let any = self.builder.or_reduce(active)?;
+                                let passed = self.builder.not(any)?;
+                                self.emit_assert(passed, None, check.position, label)?;
+                            }
+                        } else {
+                            let condition = self.expr(&check.actual)?;
+                            self.emit_assert(
+                                condition,
+                                check.active.as_ref(),
+                                check.position,
+                                label,
+                            )?;
+                        }
                         continue;
                     }
                     // Block lets describe parallel hardware. An artificial

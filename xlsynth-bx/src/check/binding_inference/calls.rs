@@ -1867,7 +1867,7 @@ impl<'m> BindingInference<'_, 'm> {
                     self.require_bits(arg, Some(false), None);
                 }
             }
-            ("configured_value_or", [label, default]) => {
+            ("configured_value_or" | "fail!", [label, default]) => {
                 let byte = self.canonical(&Type::unsigned(8));
                 let element = self.member(*label, Member::Element);
                 self.same(element, byte);

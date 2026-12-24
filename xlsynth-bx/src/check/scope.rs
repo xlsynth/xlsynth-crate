@@ -641,7 +641,7 @@ impl BodyChecker<'_, '_> {
                         *position,
                         actual,
                         expected.as_ref(),
-                        label,
+                        label.as_deref(),
                     );
                 }
                 ScopeStatement::Expression(expr) => {
@@ -1251,16 +1251,33 @@ impl BodyChecker<'_, '_> {
                     }
                 }
             }
-            Expr::Struct { fields, base, .. }
-            | Expr::AppliedStruct { fields, base, .. }
-            | Expr::ParametricStruct { fields, base, .. }
-            | Expr::MixedAppliedStruct { fields, base, .. }
-                if self.contextual_struct_constructor(expr).is_some() =>
-            {
+            Expr::Struct {
+                name, fields, base, ..
+            }
+            | Expr::AppliedStruct {
+                name, fields, base, ..
+            }
+            | Expr::ParametricStruct {
+                name, fields, base, ..
+            }
+            | Expr::MixedAppliedStruct {
+                name, fields, base, ..
+            } if self.contextual_struct_constructor(expr).is_some() => {
                 // An inferred constructor shares type and value witnesses
                 // across its fields. Capture their scoped bindings before
                 // collecting those witnesses and retain them for elaboration.
-                let base = base.iter().map(|splat| (None, &splat.value));
+                // Keep a fully overridden splat's checks inside the base
+                // expression so checking its type can discard them together.
+                let skip_base = base
+                    .as_ref()
+                    .is_some_and(|s| self.assertion_guards.has_sites(&s.value))
+                    && self
+                        .record_field_names(name)?
+                        .is_some_and(|names| names.len() == fields.len());
+                let base = base
+                    .iter()
+                    .filter(|_| !skip_base)
+                    .map(|splat| (None, &splat.value));
                 let fields = fields
                     .iter()
                     .enumerate()
