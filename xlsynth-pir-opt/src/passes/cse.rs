@@ -43,6 +43,8 @@ fn is_cse_candidate(payload: &P) -> bool {
             | P::ArraySlice { .. }
             | P::Sel { .. }
             | P::PrioritySel { .. }
+            | P::ExtClz { .. }
+            | P::ExtPrioEncode { .. }
             | P::OneHot { .. }
             | P::OneHotSel { .. }
     )

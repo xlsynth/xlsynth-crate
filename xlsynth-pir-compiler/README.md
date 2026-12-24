@@ -36,6 +36,9 @@ elimination until the graph stops changing. It then sizes the optimized
 body for inlining into its callers. Inlining itself runs once per body.
 Foreign functions and eventful callees stay out of line.
 
+The local simplifier recognizes leading- and trailing-zero counts and
+finds highest-set-bit indices.
+
 The normal inlining limits are 64 operations for shared functions and 128
 for single-use functions, with a separate bound on operand lists. This
 policy preserves retained iteration bodies and large leaves eligible for

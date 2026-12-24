@@ -27,6 +27,7 @@ use xlsynth_pir::math::ceil_log2;
 use xlsynth_pir_opt::analysis::ir_range_info::IrRangeInfo;
 use xlsynth_pir_opt::ir_match;
 use xlsynth_pir_opt::ir_match::{MatchCtx, bits_width, literal_usize_value};
+use xlsynth_pir_opt::passes::bit_scan_conversion::match_encoded_one_hot;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrepForGatifyOptions {
@@ -165,74 +166,18 @@ fn combine_or_reduces(f: &mut ir::Fn) {
     }
 }
 
-/// Rewrites `encode(one_hot(...))` idioms into extension ops when the
-/// `one_hot` node has a single user (the `encode`).
-///
-/// This preserves the sentinel behavior of `encode(one_hot(...))` where `x==0`
-/// yields the index `N` (for `x: bits[N]`).
-///
-/// Recognized forms:
-/// - `encode(one_hot(reverse(x), lsb_prio=true))` -> `ext_clz(x)`
-/// - `encode(one_hot(x, lsb_prio=...))` -> `ext_prio_encode(x, lsb_prio=...)`
-fn rewrite_encode_one_hot_idioms_to_ext_ops(f: &mut ir::Fn) -> usize {
+/// Keep a shared one-hot intact so the gate graph can reuse its logic.
+fn rewrite_single_use_priority_encodes(f: &mut ir::Fn) {
     let use_counts = get_use_counts(f);
-    let mut rewrites: usize = 0;
-
-    // Snapshot length so we only visit original nodes.
-    let original_len = f.nodes.len();
-    for node_index in 0..original_len {
-        let payload = f.nodes[node_index].payload.clone();
-        let NodePayload::Encode { arg: one_hot } = payload else {
-            continue;
-        };
-        if one_hot.index >= f.nodes.len() {
-            continue;
+    for i in 0..f.nodes.len() {
+        let node = &f.nodes[i];
+        if let NodePayload::Encode { arg } = node.payload
+            && use_counts[arg.index] == 1
+            && let Some(scan) = match_encoded_one_hot(f, arg, &node.ty)
+        {
+            f.nodes[i].replace_payload(scan);
         }
-        if use_counts[one_hot.index] != 1 {
-            continue;
-        }
-
-        let one_hot_payload = f.nodes[one_hot.index].payload.clone();
-        let NodePayload::OneHot { arg, lsb_prio } = one_hot_payload else {
-            continue;
-        };
-        let n = f.nodes[arg.index].ty.bit_count();
-
-        // Ensure the node result type matches the encode(one_hot) idiom shape:
-        // one_hot makes width N+1, encode returns ceil_log2(N+1).
-        let expected_out_w = ceil_log2(n.saturating_add(1));
-        if f.nodes[node_index].ty.bit_count() != expected_out_w {
-            continue;
-        }
-
-        let node_ref = ir::NodeRef { index: node_index };
-        let replacement_payload = if lsb_prio {
-            if let NodePayload::Unop(Unop::Reverse, reversed_arg) =
-                f.nodes[arg.index].payload.clone()
-            {
-                NodePayload::ExtClz {
-                    arg: reversed_arg,
-                    offset: 0,
-                    new_bit_count: expected_out_w,
-                }
-            } else {
-                NodePayload::ExtPrioEncode { arg, lsb_prio }
-            }
-        } else {
-            NodePayload::ExtPrioEncode { arg, lsb_prio }
-        };
-        ir_utils::replace_node_payload(
-            f,
-            node_ref,
-            replacement_payload,
-            Some(Type::Bits(expected_out_w)),
-        )
-        .expect("prep_for_gatify: encode(one_hot(...)) payload replacement failed");
-
-        rewrites += 1;
     }
-
-    rewrites
 }
 
 fn ext_clz_for_adjustment(
@@ -2576,7 +2521,7 @@ pub fn prep_for_gatify(
         let _rewrites = rewrite_nary_adds_to_fixed_point(&mut cloned);
     }
     if options.enable_rewrite_prio_encode {
-        let _rewrites = rewrite_encode_one_hot_idioms_to_ext_ops(&mut cloned);
+        rewrite_single_use_priority_encodes(&mut cloned);
         let _rewrites = rewrite_clz_plus_constant_to_ext_clz(&mut cloned);
         let _rewrites = rewrite_zero_extended_clz_to_ext_clz(&mut cloned);
         let _rewrites = rewrite_lossless_ext_clz_width_sharing(&mut cloned);
