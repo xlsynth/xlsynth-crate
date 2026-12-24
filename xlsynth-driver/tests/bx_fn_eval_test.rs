@@ -257,6 +257,33 @@ fn diagnostics_locate_the_source_or_the_bad_argument_record() -> Result<()> {
 }
 
 #[test]
+fn helper_failure_locates_the_check_and_stops_at_the_failing_record() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(
+        root.join("math.bx"),
+        r#"fn checked(x: u8) -> u8 {
+    assert!(x != 0, "nonzero");
+    x
+}
+fn echo(x: u8) -> u8 { checked(x) }"#,
+    )?;
+    let records = "(bits[8]:1)\n(bits[8]:0)\n(bits[8]:2)\n";
+    for mode in ["--eval-mode=interp", "--eval-mode=jit"] {
+        let (stdout, stderr) = eval(root, "echo", records, &[mode], 1)?;
+        assert_eq!(stdout, "bits[8]:1\n");
+        assert_eq!(
+            stderr,
+            concat!(
+                "xlsynth-driver: bx-fn-eval: inputs.irvals: input record 2 for 'echo': ",
+                "math.bx:2:5: assertion failed: nonzero\n"
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn applies_the_bx_warning_policy_before_evaluation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

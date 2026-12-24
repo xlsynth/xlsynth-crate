@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Evaluate whole unit-test functions and run clocked tests and properties.
+//! Run function tests and properties in PIR and drive clocked testbenches.
 
 mod backends;
 mod interpreted;
@@ -20,20 +20,20 @@ mod unit_function;
 
 pub use prove::{BxProofCase, BxProofSuite, BxQuickCheckProof, prepare_quickcheck_proofs};
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::Arc;
 
-use xlsynth_pir::ir::{Fn, NodePayload, NodeRef, Package, PackageMember};
-use xlsynth_pir::ir_eval::{FnEvalFailure, FnEvalResult, eval_fn_in_package};
-use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
+use xlsynth_pir::ir::{Fn, Package, PackageMember};
+use xlsynth_pir::ir_eval::FnEvalFailure;
 use xlsynth_pir::{IrBits, IrValue};
-use xlsynth_pir_opt::analysis::ir_fn_cone_extract::{SinkSelector, extract_fn_cone_to_params};
 
 use crate::ast::{QuickCheckSignature, SourcePosition, TestKind};
 use crate::lower::{LoweredModule, lower_with_imports};
-use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior, bx_import, check};
+use crate::{
+    BxWarning, CheckedModule, ImportOptions, ResetBehavior, bx_import, check, set_root_path,
+};
 use simulation::{Observed, Simulation};
 
 /// Concrete trials per property, reproducible from the same seed.
@@ -245,23 +245,14 @@ impl TestSuite {
 }
 
 /// Boolean checks use the same diagnostic in a unit function or a procedure.
-pub(crate) fn assertion_message(label: Option<&str>) -> String {
-    match label {
-        Some(label) => format!("assertion failed: {label}"),
-        None => "assertion failed".into(),
-    }
+pub(crate) fn assertion_message(label: &str) -> String {
+    format!("assertion failed: {label}")
 }
 
-/// A retained check has either a static diagnostic or an equality trace.
-pub(crate) struct AssertionSite {
-    pub(crate) position: SourcePosition,
-    pub(crate) message: Option<String>,
-}
-
-/// Unit functions have no runtime steps: just source sites for decoding
-/// failures. Clocked tests and QuickChecks retain their stimulus schedule.
+/// Only a clocked test needs a stimulus schedule. Function properties
+/// keep the position of their final predicate for false-result diagnostics.
 pub(crate) enum TestBody {
-    UnitFunction(BTreeMap<String, AssertionSite>),
+    Function { result: SourcePosition },
     Procedure(Vec<TestStep>),
 }
 
@@ -280,9 +271,6 @@ pub(crate) struct TestProgram {
 pub(crate) struct TestStep {
     pub(crate) position: SourcePosition,
     pub(crate) action: TestAction,
-    /// When present, this output is a tuple containing the action's operands
-    /// (indexed from this position), followed by its lexical initializers.
-    pub(crate) group: Option<usize>,
 }
 
 /// Runtime control over the inputs and outputs of a test harness.
@@ -295,7 +283,7 @@ pub(crate) enum TestAction {
     Tick(Option<usize>),
     Assert {
         predicate: usize,
-        label: Option<String>,
+        label: String,
     },
     AssertEq {
         actual: usize,
@@ -374,7 +362,7 @@ pub fn run_tests_with_quickcheck(
     })
 }
 
-/// Execute the root file's unit tests, procedural QuickChecks, and invariant
+/// Execute the root file's unit tests, QuickChecks, and invariant
 /// properties.
 pub fn run_tests_with_options(
     source: &str,
@@ -393,6 +381,7 @@ pub fn run_tests_with_options(
         clocked_package,
         warnings,
     } = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
+    let assertions = &package.assertions;
     let clocked = &clocked_package.as_ref().unwrap_or(&package).package;
     let mut tests: Vec<_> = suite
         .programs
@@ -402,14 +391,14 @@ pub fn run_tests_with_options(
                 TestKind::Function => &package.package,
                 TestKind::Block => clocked,
             };
-            if let Some(signature) = &program.quickcheck {
+            if program.quickcheck.is_some() {
                 return (
                     program.position,
                     quickcheck::run(
                         &program,
-                        signature,
                         package,
                         &checked,
+                        assertions,
                         path,
                         reset.active_low,
                         test_options,
@@ -417,7 +406,7 @@ pub fn run_tests_with_options(
                 );
             }
             let result = match program.kind {
-                TestKind::Function => unit_function::run(&program, package),
+                TestKind::Function => unit_function::run(&program, package, assertions),
                 TestKind::Block => {
                     backends::run_unit(&program, package, reset.active_low, test_options)
                 }
@@ -501,11 +490,7 @@ fn compile_tests(
     )
     .map_err(bx_import::diagnostic)
     .map_err(at_file)?;
-    for block in &mut checked.blocks {
-        if let Some(source) = &mut block.source {
-            source.path.get_or_insert_with(|| path.to_owned());
-        }
-    }
+    set_root_path(&mut checked, path);
     let clocked_seed = suite
         .pure_harnesses_for_clocked_lowering(&checked)
         .map(|pure_harnesses| (package.clone(), pure_harnesses));
@@ -568,13 +553,6 @@ fn ir_assertion_diagnostic(label: &str, message: &str) -> String {
     }
 }
 
-/// An expression's IR dependencies and the harness input ports they read.
-struct TestExpression {
-    function: Fn,
-    ports: Vec<usize>,
-    last: Option<(Vec<IrValue>, IrValue)>,
-}
-
 /// Check the values PIR constructs in an evaluation, including intermediates
 /// in invoked functions and bodies of nonempty maps and loops.
 pub(crate) fn check_evaluation_layouts(package: &Package, function: &Fn) -> Result<(), String> {
@@ -612,66 +590,8 @@ pub(crate) fn check_evaluation_layouts(package: &Package, function: &Fn) -> Resu
     Ok(())
 }
 
-impl TestExpression {
-    /// Extract the selected output once. The original package supplies its
-    /// callees.
-    fn extract(harness: &Fn, node: NodeRef) -> Result<Self, String> {
-        let sink = SinkSelector::TextId(harness.get_node(node).text_id);
-        let mut cone = extract_fn_cone_to_params(harness, None, sink, false)?;
-        let ports = cone
-            .used_params
-            .iter()
-            .map(|p| harness.param_index(*p).expect("extracted harness input"))
-            .collect();
-        let Some(PackageMember::Function(function)) = cone.package.members.pop() else {
-            return Err("missing extracted test expression".into());
-        };
-        Ok(Self {
-            function,
-            ports,
-            last: None,
-        })
-    }
-
-    /// Cache the expression's value only after its assertions pass.
-    fn evaluate(
-        &mut self,
-        package: &Package,
-        inputs: &[IrValue],
-    ) -> Result<IrValue, ExecutionError> {
-        let args = self
-            .ports
-            .iter()
-            .map(|&i| inputs[i].clone())
-            .collect::<Vec<_>>();
-        if let Some((previous, result)) = &self.last
-            && previous == &args
-        {
-            return Ok(result.clone());
-        }
-        let value = match eval_fn_in_package(package, &self.function, &args) {
-            FnEvalResult::Success(success) => success.value,
-            FnEvalResult::Failure(failure) => {
-                check_ir_assertions(&failure)?;
-                failure.value
-            }
-        };
-        self.last = Some((args, value.clone()));
-        Ok(value)
-    }
-}
-
-/// Pure tests evaluate selected expressions. Block tests sample a live circuit.
-enum Harness<'a> {
-    Function {
-        package: &'a Package,
-        function: &'a Fn,
-        inputs: Vec<IrValue>,
-        outputs: &'a [NodeRef],
-        expressions: HashMap<NodeRef, TestExpression>,
-    },
-    Block(&'a mut dyn ClockedHarness),
-}
+/// The live circuit sampled by a clocked test or property.
+struct Harness<'a>(&'a mut dyn ClockedHarness);
 
 /// A clocked circuit driven and sampled by the procedural test interpreter.
 trait ClockedHarness {
@@ -694,42 +614,13 @@ impl ClockedHarness for Simulation {
 
 impl Harness<'_> {
     fn drive(&mut self, port: usize, value: IrValue) -> Result<(), String> {
-        match self {
-            Self::Function { inputs, .. } => {
-                inputs[port] = value;
-                Ok(())
-            }
-            Self::Block(sim) => sim.drive(&input_name(port), &value),
-        }
+        self.0.drive(&input_name(port), &value)
     }
 
     fn output(&mut self, index: usize) -> Result<IrValue, ExecutionError> {
-        match self {
-            Self::Function {
-                package,
-                function,
-                inputs,
-                outputs,
-                expressions,
-            } => {
-                let node = outputs[index];
-                if let NodePayload::Literal(value) = &function.get_node(node).payload {
-                    return Ok(value.clone());
-                }
-                let expression = match expressions.entry(node) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let expression = TestExpression::extract(function, node)?;
-                        check_evaluation_layouts(package, &expression.function)?;
-                        entry.insert(expression)
-                    }
-                };
-                expression.evaluate(package, inputs)
-            }
-            Self::Block(sim) => match sim.sample(index)? {
-                Observed::Known(value) => Ok(value),
-                Observed::Unknown(message) => Err(ExecutionError::Unknown(message)),
-            },
+        match self.0.sample(index)? {
+            Observed::Known(value) => Ok(value),
+            Observed::Unknown(message) => Err(ExecutionError::Unknown(message)),
         }
     }
 }
@@ -737,6 +628,8 @@ impl Harness<'_> {
 /// Runtime errors retain the innermost statement and edge count.
 #[derive(PartialEq)]
 struct Failure {
+    /// A helper can be declared in a different BX file from the test.
+    source_path: Option<Arc<Path>>,
     position: SourcePosition,
     tick: u64,
     error: ExecutionError,
@@ -759,7 +652,7 @@ impl From<String> for ExecutionError {
 impl TestProgram {
     fn steps(&self) -> &[TestStep] {
         let TestBody::Procedure(steps) = &self.body else {
-            unreachable!("only blocks and QuickChecks have test steps")
+            unreachable!("only clocked tests have test steps")
         };
         steps
     }
@@ -772,6 +665,7 @@ impl TestProgram {
 
     fn at_declaration(&self, message: String) -> Failure {
         Failure {
+            source_path: None,
             position: self.position,
             tick: 0,
             error: ExecutionError::Runtime(message),
@@ -793,7 +687,7 @@ impl Failure {
         };
         format!(
             "{}:{}:{}: test '{}'{edge}: {message}",
-            path.display(),
+            self.source_path.as_deref().unwrap_or(path).display(),
             self.position.line,
             self.position.column,
             program.name
@@ -810,34 +704,6 @@ struct Execution<'a> {
 }
 
 impl<'a> Execution<'a> {
-    /// Prepare a pure QuickCheck once, reusing extracted expression cones
-    /// across trials.
-    fn for_function(package: &'a Package, function: &'a Fn) -> Result<Self, String> {
-        let result = function.ret_node_ref.expect("test harness return value");
-        let NodePayload::Tuple(outputs) = &function.get_node(result).payload else {
-            return Err("test harness must return its expression tuple".into());
-        };
-        let inputs = function
-            .param_nodes()
-            .map(|p| {
-                crate::typed::check_value_materialization(&p.ty)?;
-                Ok(zero_ir_value_for_type(&p.ty))
-            })
-            .collect::<Result<_, String>>()?;
-        Ok(Self {
-            harness: Harness::Function {
-                package,
-                function,
-                inputs,
-                outputs,
-                expressions: HashMap::new(),
-            },
-            tick: 0,
-            active_low: false,
-            trace: None,
-        })
-    }
-
     /// Parameters occupy the first inputs. Loop variables are driven by their
     /// enclosing iterations before use, so no values leak between trials.
     fn execute_trial(&mut self, program: &TestProgram, args: &[IrValue]) -> Result<(), Failure> {
@@ -854,24 +720,12 @@ impl<'a> Execution<'a> {
     fn execute(&mut self, steps: &[TestStep]) -> Result<(), Failure> {
         for step in steps {
             let at_step = |error| Failure {
+                source_path: None,
                 position: step.position,
                 tick: self.tick,
                 error,
             };
-            let group = step
-                .group
-                .map(|index| self.harness.output(index).map(|values| (index, values)))
-                .transpose()
-                .map_err(at_step)?;
-            let mut output = |index: usize| {
-                match &group {
-                    Some((first, values)) => values
-                        .get_element(index - first)
-                        .map_err(|e| ExecutionError::Runtime(e.to_string())),
-                    None => self.harness.output(index),
-                }
-                .map_err(at_step)
-            };
+            let mut output = |index| self.harness.output(index).map_err(at_step);
             match &step.action {
                 TestAction::Evaluate(index) => {
                     output(*index)?;
@@ -892,11 +746,7 @@ impl<'a> Execution<'a> {
                         .map(output)
                         .transpose()?
                         .is_some_and(|v| v.bits_equals_u64_value(1));
-                    let Harness::Block(sim) = &mut self.harness else {
-                        return Err(at_step(ExecutionError::Runtime(
-                            "tick! requires a block test".into(),
-                        )));
-                    };
+                    let sim = &mut self.harness.0;
                     sim.drive("rst", &IrValue::bool(asserted ^ self.active_low))
                         .map_err(|e| at_step(e.into()))?;
                     if let Some((_, trace)) = &mut self.trace {
@@ -911,7 +761,7 @@ impl<'a> Execution<'a> {
                 }
                 TestAction::Assert { predicate, label } => {
                     if !output(*predicate)?.bits_equals_u64_value(1) {
-                        let message = assertion_message(label.as_deref());
+                        let message = assertion_message(label);
                         return Err(at_step(ExecutionError::Assertion(message)));
                     }
                 }
@@ -948,6 +798,7 @@ impl<'a> Execution<'a> {
                     };
                     for ordinal in 0..*count {
                         let at_iteration = |message| Failure {
+                            source_path: None,
                             position: step.position,
                             tick: self.tick,
                             error: ExecutionError::Runtime(message),

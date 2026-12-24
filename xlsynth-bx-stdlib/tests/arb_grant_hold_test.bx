@@ -14,18 +14,18 @@ block releases_after_last_beat() {
     arb := u3:1;
     mask := u3:1;
     assert_eq(output.grant, u3:1);
-    assert!(output.enable_priority_update_to_arb);
+    assert!(output.enable_priority_update_to_arb, "first_beat_updates_priority");
     tick!();
     arb := u3:2;
     assert_eq(output.grant, u3:1);
-    assert!(!output.enable_priority_update_to_arb);
+    assert!(!output.enable_priority_update_to_arb, "hold_masks_update");
     tick!();
     mask := u3:0;
     assert_eq(output.grant, u3:1);
-    assert!(!output.enable_priority_update_to_arb);
+    assert!(!output.enable_priority_update_to_arb, "last_beat_masks_update");
     tick!();
     assert_eq(output.grant, u3:2);
-    assert!(output.enable_priority_update_to_arb);
+    assert!(output.enable_priority_update_to_arb, "release_allows_update");
 }
 
 #[test]
@@ -46,12 +46,12 @@ block disabled_update_preserves_hold_and_reset_clears_it() {
     mask := u3:0;
     tick!();
     assert_eq(output.grant, u3:1);
-    assert!(!output.enable_priority_update_to_arb);
+    assert!(!output.enable_priority_update_to_arb, "disabled_hold_masks_update");
 
     tick!(rst: true);
     assert_eq(output.grant, u3:2);
-    assert!(!output.enable_priority_update_to_arb);
+    assert!(!output.enable_priority_update_to_arb, "disabled_after_reset");
     enable := true;
     assert_eq(output.grant, u3:2);
-    assert!(output.enable_priority_update_to_arb);
+    assert!(output.enable_priority_update_to_arb, "reenable_allows_update");
 }

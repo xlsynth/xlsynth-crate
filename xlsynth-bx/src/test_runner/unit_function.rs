@@ -1,96 +1,104 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Run a parameterless BX test with the ordinary PIR JIT or interpreter.
-//! Assertion labels identify source sites; a failure-only trace supplies
-//! the concrete operands of a failed equality at the comparison site.
+//! Run test and property functions through ordinary PIR evaluation, compiling
+//! once per function and interpreting layouts or operations unsupported by JIT.
 
-use super::{ExecutionError, Failure, TestBody, TestProgram, check_evaluation_layouts};
+use super::{
+    ExecutionError, Failure, TestBody, TestProgram, assertion_message, check_evaluation_layouts,
+};
+use crate::function_eval::FunctionError;
+use crate::lower::AssertionCatalog;
+use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{Fn, Package};
-use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
-use xlsynth_pir_compiler::{ExecutionOptions, PirFunctionCompiler};
+use xlsynth_pir_compiler::PirFunctionCompiler;
 
-/// The first assertion reported by either backend, with its diagnostic trace
-/// if it was an equality check.
-struct AssertionEvent {
-    label: String,
-    trace: Option<String>,
+/// A unit test makes a single call with no arguments.
+pub(super) fn run(
+    program: &TestProgram,
+    package: &Package,
+    assertions: &AssertionCatalog,
+) -> Result<(), Failure> {
+    PreparedFunction::new(program, package, assertions)?.execute(&[])
 }
 
-/// Execute once, falling back to the interpreter for unsupported operations.
-/// Bounds hints do not count as test assertions in either backend.
-fn first_failure(package: &Package, f: &Fn) -> Result<Option<AssertionEvent>, String> {
-    let (label, trace) = match PirFunctionCompiler::compile_package_function(package, &f.name) {
-        Ok(compiled) => {
-            let events = compiled
-                .run_ir_values_with_events(&[], ExecutionOptions::new(Some(0), false))
-                .map_err(|e| e.to_string())?
-                .events;
-            (
-                events
-                    .assertion_failures
-                    .into_iter()
-                    .next()
-                    .map(|a| a.label),
-                events.trace_messages.into_iter().next().map(|t| t.message),
-            )
-        }
-        Err(error) if error.is_unsupported() => {
-            let FnEvalResult::Failure(events) = eval_fn_in_package(package, f, &[]) else {
-                return Ok(None);
-            };
-            (
-                events
-                    .assertion_failures
-                    .into_iter()
-                    .next()
-                    .map(|a| a.label),
-                events.trace_messages.into_iter().next().map(|t| t.message),
-            )
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    Ok(label.map(|label| AssertionEvent { label, trace }))
+/// A test entry point reusable across generated inputs and concrete replay.
+pub(super) struct PreparedFunction<'a> {
+    program: &'a TestProgram,
+    package: &'a Package,
+    pub(super) function: &'a Fn,
+    assertions: &'a AssertionCatalog,
+    compiled: Option<PirFunctionCompiler>,
 }
 
-/// Check the same layout limits as an ordinary function, then run it once.
-pub(super) fn run(program: &TestProgram, package: &Package) -> Result<(), Failure> {
-    let TestBody::UnitFunction(sites) = &program.body else {
-        unreachable!("expected a unit-test function")
-    };
-    let f = program
-        .function(package)
-        .map_err(|e| program.at_declaration(e))?;
-    check_evaluation_layouts(package, f).map_err(|message| Failure {
-        position: sites
-            .values()
-            .next()
-            .filter(|_| sites.len() == 1)
-            .map_or(program.position, |site| site.position),
-        tick: 0,
-        error: ExecutionError::Runtime(message),
-    })?;
-    let Some(event) = first_failure(package, f).map_err(|e| program.at_declaration(e))? else {
-        return Ok(());
-    };
-    let site = sites.get(&event.label).ok_or_else(|| {
-        program.at_declaration(format!("unknown test assertion '{}'", event.label))
-    })?;
-    // Only failed equalities trace operands. If the first failure was an
-    // equality, its diagnostic is therefore the first trace.
-    let message = site
-        .message
-        .clone()
-        .or(event.trace)
-        .ok_or_else(|| Failure {
-            position: site.position,
+impl<'a> PreparedFunction<'a> {
+    /// Apply the same layout limits and assertion diagnostics as bx-fn-eval.
+    pub(super) fn new(
+        program: &'a TestProgram,
+        package: &'a Package,
+        assertions: &'a AssertionCatalog,
+    ) -> Result<Self, Failure> {
+        let function = program
+            .function(package)
+            .map_err(|e| program.at_declaration(e))?;
+        check_evaluation_layouts(package, function).map_err(|message| Failure {
+            source_path: None,
+            position: assertions
+                .single_sites
+                .get(&program.harness)
+                .copied()
+                .unwrap_or(program.position),
             tick: 0,
-            error: ExecutionError::Runtime("missing trace for failed assert_eq".into()),
+            error: ExecutionError::Runtime(message),
         })?;
-    Err(Failure {
-        position: site.position,
-        tick: 0,
-        error: ExecutionError::Assertion(message),
-    })
+        let compiled = match PirFunctionCompiler::compile_package_function(package, &function.name)
+        {
+            Ok(compiled) => Some(compiled),
+            Err(error) if error.is_unsupported() => None,
+            Err(error) => return Err(program.at_declaration(error.to_string())),
+        };
+        Ok(Self {
+            program,
+            package,
+            function,
+            assertions,
+            compiled,
+        })
+    }
+
+    /// An explicit assertion takes precedence over a false property result.
+    pub(super) fn execute(&self, args: &[IrValue]) -> Result<(), Failure> {
+        let TestBody::Function { result } = &self.program.body else {
+            unreachable!("expected a function test")
+        };
+        let value = match &self.compiled {
+            Some(compiled) => self.assertions.run_compiled(compiled, args),
+            None => self.assertions.interpret(self.package, self.function, args),
+        }
+        .map_err(|error| match error {
+            FunctionError::Runtime(message) => self.program.at_declaration(message),
+            FunctionError::Assertion {
+                path,
+                position,
+                message,
+            } => Failure {
+                source_path: Some(path),
+                position,
+                tick: 0,
+                error: ExecutionError::Assertion(message),
+            },
+        })?;
+        if self.program.quickcheck.is_some() && !value.bits_equals_u64_value(1) {
+            return Err(Failure {
+                source_path: None,
+                position: *result,
+                tick: 0,
+                error: ExecutionError::Assertion(assertion_message(
+                    "quickcheck property returned false",
+                )),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +108,8 @@ mod tests {
     use crate::{ImportOptions, ResetBehavior, empty_package};
     use std::path::Path;
     use xlsynth_pir::ir::{NodePayload, Type};
+    use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
+    use xlsynth_pir_compiler::ExecutionOptions;
 
     #[test]
     fn whole_unit_test_emits_assertions_in_the_counted_body() -> Result<(), String> {
@@ -108,7 +118,7 @@ mod tests {
         if a != 0 {
             let sum = for (i, acc) in u8:0..2 {
                 match i {
-                    0 => { assert!(a != 0); acc + a },
+                    0 => { assert!(a != 0, "nonzero_addend"); acc + a },
                     _ => { assert_eq(acc, b); acc + a },
                 }
             }(u8:0);
@@ -135,7 +145,13 @@ mod tests {
                 _ => None,
             })
         };
-        let outer = loop_body(f).expect("table loop");
+        let body = f
+            .nodes
+            .iter()
+            .find_map(|n| n.payload.callee_name())
+            .and_then(|name| package.get_fn(name))
+            .expect("assertion implementation");
+        let outer = loop_body(body).expect("table loop");
         let inner = loop_body(outer).expect("seeded loop");
         for (body, data) in [(outer, Type::Tuple(vec![])), (inner, Type::Bits(8))] {
             let carry = Type::Tuple(vec![
@@ -153,12 +169,12 @@ mod tests {
                 .count()
         };
         assert_eq!(
-            [assertions(f), assertions(outer), assertions(inner)],
+            [assertions(body), assertions(outer), assertions(inner)],
             [0, 1, 2]
         );
 
-        // The first row is inactive. The other two fail in the default
-        // match arm, but only the first failure emits a diagnostic.
+        // Both active rows fail in the default arm. PIR emits both events;
+        // the BX test diagnostic below reports only the first.
         let FnEvalResult::Failure(result) = eval_fn_in_package(package, f, &[]) else {
             panic!("expected a PIR assertion failure")
         };
@@ -168,9 +184,12 @@ mod tests {
             .run_ir_values_with_events(&[], ExecutionOptions::collect_all())
             .map_err(|e| e.to_string())?;
         assert_eq!(native.value, result.value);
-        assert_eq!(result.assertion_failures.len(), 1);
-        assert_eq!(native.events.assertion_failures.len(), 1);
-        let expected = ["assert_eq failed: actual bits[8]:1, expected bits[8]:2"];
+        assert_eq!(result.assertion_failures.len(), 2);
+        assert_eq!(native.events.assertion_failures.len(), 2);
+        let expected = [
+            "assert_eq failed: actual bits[8]:1, expected bits[8]:2",
+            "assert_eq failed: actual bits[8]:2, expected bits[8]:7",
+        ];
         assert!(
             result
                 .trace_messages
@@ -187,7 +206,7 @@ mod tests {
                 .eq(expected)
         );
         assert_eq!(
-            run(program, package)
+            run(program, package, &compiled.package.assertions)
                 .unwrap_err()
                 .diagnostic(Path::new("table.bx"), program),
             "table.bx:7:28: test 'table': assert_eq failed: actual bits[8]:1, expected bits[8]:2"

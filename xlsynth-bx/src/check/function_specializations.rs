@@ -888,14 +888,17 @@ const ANSWER = (apply<8,as_byte,7>(u8:1), apply<8,as_word,511>(u8:2), apply<8,as
             let inner = std::mem::replace(input, Type::Bool);
             *input = Type::ParametricBits {
                 signed: Box::new(Expr::Bool(false)),
-                width: Box::new(Expr::Zero(inner)),
+                width: Box::new(Expr::Zero {
+                    site: Default::default(),
+                    ty: inner,
+                }),
             };
         }
         let checked = check_module(&module);
         // Dismantle the synthetic input iteratively on the test thread too.
         let input = &mut module.functions[0].params[0].ty;
         while let Type::ParametricBits { width, .. } = std::mem::replace(input, Type::Bool) {
-            let Expr::Zero(inner) = *width else {
+            let Expr::Zero { ty: inner, .. } = *width else {
                 break;
             };
             *input = inner;

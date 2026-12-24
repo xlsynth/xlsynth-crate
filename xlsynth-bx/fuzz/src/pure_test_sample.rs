@@ -15,7 +15,7 @@ pub(crate) struct ExpectedTest {
 #[derive(Debug)]
 pub(crate) struct PureTestSample {
     pub source: String,
-    pub expected: [ExpectedTest; 3],
+    pub expected: [ExpectedTest; 5],
 }
 
 impl PureTestSample {
@@ -134,6 +134,59 @@ fn {name}() {{
         };
         let first = emit_test("word_checks", false);
         let middle = emit_test("selected_failure", true);
+        // An ordinary caller invokes two different assertion sites. Even
+        // on a passing iteration the unselected call would fail. Alternate
+        // the selected site so running an extra iteration is observable.
+        let count = 1 + (range >> 3) % 8;
+        let fail_at = (flags >> 2) % count;
+        let start_left = flags & 0x80 == 0;
+        let branch = if flags & 0x40 == 0 {
+            "if left { check_left(value, lhs) } else { check_right(value, rhs) }"
+        } else {
+            "match left { true => check_left(value, lhs), false => check_right(value, rhs) }"
+        };
+        let body = if flags & 0x20 == 0 {
+            branch.to_owned()
+        } else {
+            format!("{branch}; value")
+        };
+        let result = literal((0..count).fold(a, |acc, _| combine(acc, b)));
+        source.push_str("\nfn check_left(x: Word, want: Word) -> Word {\n");
+        let left_line = source.lines().count() + 1;
+        source.push_str("    assert!(x == want, \"left_word\");\n    x\n}\n");
+        source.push_str("fn check_right(x: Word, want: Word) -> Word {\n");
+        let right_line = source.lines().count() + 1;
+        writeln!(
+            source,
+            r#"    assert_eq(x, want);
+    x
+}}
+fn checked_fold(x: Word, y: Word, fail_at: u32) -> Word {{
+    for (i, acc) in u32:0..u32:{count} {{
+        let value = combine(acc, y);
+        let left = (i as bool) != {start_left};
+        let want = if i >= fail_at {{ !value }} else {{ value }};
+        let lhs = if left {{ want }} else {{ !value }};
+        let rhs = if left {{ !value }} else {{ want }};
+        {body}
+    }}(x)
+}}
+#[test]
+fn helpers_pass() {{
+    assert_eq(checked_fold({a_lit}, {b_lit}, {count}), {result});
+}}
+#[test]
+fn helpers_fail() {{
+    checked_fold({a_lit}, {b_lit}, {fail_at});
+    assert_eq(true, false);
+}}"#
+        )
+        .unwrap();
+        let failure = if start_left == (fail_at % 2 == 0) {
+            left_line
+        } else {
+            right_line
+        };
         let fail_after = range & 0x80 != 0;
         writeln!(
             source,
@@ -151,6 +204,14 @@ fn after_failure() {{
             expected: [
                 first,
                 middle,
+                ExpectedTest {
+                    name: "helpers_pass",
+                    failure_line: None,
+                },
+                ExpectedTest {
+                    name: "helpers_fail",
+                    failure_line: Some(failure),
+                },
                 ExpectedTest {
                     name: "after_failure",
                     failure_line: fail_after.then_some(after_line),

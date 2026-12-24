@@ -76,7 +76,7 @@ fn inline_assertion_needs_three_induction_steps() -> Result<()> {
     let source = r#"pub block counter(clk) -> u2 {
     reg q: u2 = 0;
     q := if q == 0 { u2:0 } else { q + u2:1 };
-    assert!(q != u2:3);
+    assert!(q != u2:3, "counter_never_three");
     q
 }"#;
     let dir = tempfile::tempdir()?;
@@ -174,10 +174,10 @@ fn direct_proofs_check_only_the_selected_assertions_over_legal_inputs() -> Resul
     let dir = tempfile::tempdir()?;
     let source = r#"enum Op : u2 { Idle = 0, Run = 3 }
 block valid(op: Op) -> bool {
-    if op != Op::Idle { assert!(op == Op::Run); }
+    if op != Op::Idle { assert!(op == Op::Run, "non_idle_is_run"); }
     false
 }
-block invalid(x: bool) -> bool { assert!(x); x }
+block invalid(x: bool) -> bool { assert!(x, "input_high"); x }
 block empty(clk, x: bool) -> bool { reg q: bool; q := x; q }
 #[invariant] block other(clk) -> bool { false }"#;
     run(
@@ -190,7 +190,7 @@ block empty(clk, x: bool) -> bool { reg q: bool; q := x; q }
     for (flags, expected) in [
         (
             vec!["--top=invalid"],
-            "IR assertion failed: assertion failed at suite.bx:6:",
+            "IR assertion 'input_high' failed: assertion failed at suite.bx:6:",
         ),
         (vec!["--top=empty"], "has no reachable inline assertions"),
         (vec!["--top=missing"], "no block named 'missing'"),
@@ -930,7 +930,7 @@ fn selection_requires_reachable_source_labels() -> Result<()> {
     x
 }
 pub block root(clk, x: bool) -> bool {
-    assert!(false);
+    assert!(false, "excluded");
     assert!(true, "safe");
     x
 }"#;

@@ -789,7 +789,6 @@ impl<'a> StageChecker<'a> {
             K::Unary { value, .. } | K::Cast { value } if self.case.is_some() => {
                 walk.schedule([Step::Expr(value, scope, fields), Step::Unary(expr)]);
             }
-            K::TestAssert(_) => unreachable!("unit tests have no pipeline timing"),
             K::Unary { value, .. } | K::Cast { value } | K::Sequence { result: value, .. } => {
                 walk.pending.push(Step::Expr(value, scope, fields));
             }

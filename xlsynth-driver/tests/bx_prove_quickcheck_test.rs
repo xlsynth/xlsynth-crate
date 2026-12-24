@@ -185,8 +185,8 @@ block sampled(d: u8, reset: bool) -> bool {
     assert_eq(q, !d);
     if reset { assert_eq(sample, u8:0); } else { assert_eq(sample, d); }
     en := reset;
-    if en { en := false; } else { assert!(!reset); }
-    assert!(!en);
+    if en { en := false; } else { assert!(!reset, "disabled_outside_reset"); }
+    assert!(!en, "enable_cleared");
     for i in u8:2..u8:5 {
         en := true;
         data := i;
@@ -234,7 +234,7 @@ block rows_match(rows: Row[3]) -> bool {
     reg pending: Row[3] = rows;
     reg i: u32;
     for row in pending {
-        assert!(row.op == Op::Hold || row.op == Op::Load);
+        assert!(row.op == Op::Hold || row.op == Op::Load, "legal_operation");
         assert_eq(row, rows[i]);
         pending := Row[3]:[Row { op: Op::Hold, data: u8:0 }, ...];
         i := i + u32:1;
@@ -377,7 +377,7 @@ fn inline_assertions_sample_only_on_enabled_nonreset_ticks() -> Result<()> {
     let out = check(valid, good);
     valid := true;
     good := false;
-    assert!(!out);
+    assert!(!out, "low_before_tick");
     valid := reset;
     tick!(rst: reset);
     valid := true;

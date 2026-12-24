@@ -185,9 +185,11 @@ use enums::map;
     // AST callers can retain distinct ordinary and builtin interpretations.
     // The later enum selects the builtin, whose operands have no forward use.
     module.blocks[0].output = Expr::MapBeforeUse {
+        site: Default::default(),
         name: "map".into(),
         args: vec![
             Expr::Call {
+                site: Default::default(),
                 name: "later".into(),
                 args: vec![Expr::Name("xs".into())],
             },

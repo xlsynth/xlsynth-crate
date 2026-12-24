@@ -38,6 +38,7 @@ mod callables;
 mod counted_for;
 mod enums;
 mod from_bits;
+mod function_assertions;
 mod function_specializations;
 mod generic_blocks;
 mod generic_inputs;
@@ -49,7 +50,6 @@ mod scope;
 pub(crate) use scope::TuplePatternLayout;
 mod source_patterns;
 mod struct_parametrics;
-mod test_assertions;
 mod to_bits;
 use struct_parametrics::{BoundStructArgument, StructApplication, StructArguments};
 mod test_program;
@@ -93,7 +93,7 @@ impl fmt::Display for Dimension<'_> {
             Expr::Binary { op, left, right } => {
                 write!(f, "({} {op} {})", Dimension(left), Dimension(right))
             }
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 write!(f, "{name}(")?;
                 for (index, arg) in args.iter().enumerate() {
                     if index != 0 {
@@ -895,6 +895,9 @@ struct Declarations<'a> {
     /// iterables erased during unrolling.
     evaluate_pure_test_discards: bool,
     has_test_discards: Cell<bool>,
+    /// Only modules with lexical checks in ordinary functions can introduce
+    /// assertions through a named call, including an unspecialized template.
+    has_asserting_helpers: bool,
     /// A declaration, assertion or range bound may need the constexpr
     /// operands of any visible pure helper.
     needs_constexpr_operands: bool,
@@ -2746,12 +2749,25 @@ fn check_sources_impl(
             type_params: Vec::new(),
         });
     }
+    // Keep the lexical names for warnings about uninstantiated templates,
+    // where no concrete callee summary is available.
+    let lexical_checks: BTreeSet<_> = module
+        .functions
+        .iter()
+        .filter(|f| {
+            function_assertions::assertion_sites(&f.body, |_| false)
+                .next()
+                .is_some()
+        })
+        .map(|f| f.name.as_str())
+        .collect();
     let mut declarations = Declarations {
         body_spans,
         needs_constexpr_operands: source_patterns::needs_constexpr_operands(
             module,
             tests.is_some(),
         ),
+        has_asserting_helpers: !lexical_checks.is_empty(),
         evaluate_pure_test_discards: tests.is_some()
             && module
                 .tests
@@ -3163,15 +3179,21 @@ fn check_sources_impl(
         &invariant_harnesses,
         &function_registry.available,
     )?;
-    let mut functions = function_registry.finish(function_bodies)?;
-    functions.extend(test_functions);
+    // Consult the checked helper summaries before finish releases the registry.
     let warnings =
         declarations
             .warnings
             .take()
             .finish(root, linked, &declarations.positions, |name| {
                 declarations.is_block(name)
+                    || function_registry
+                        .available
+                        .borrow()
+                        .get(name)
+                        .map_or_else(|| lexical_checks.contains(name), |f| f.has_assertions())
             });
+    let mut functions = function_registry.finish(function_bodies)?;
+    functions.extend(test_functions);
     let mut checked = CheckedModule {
         warnings,
         functions_with_test_discards: BTreeSet::new(),
@@ -3372,9 +3394,7 @@ fn collect_assertion_labels<'a>(
     for stmt in statements {
         match &stmt.kind {
             CheckedStmtKind::Assert {
-                label: Some(label),
-                position,
-                ..
+                label, position, ..
             } => {
                 // check_module also accepts ASTs built directly by its callers.
                 let duplicate = labels.insert(label, *position).is_some();
@@ -3445,9 +3465,7 @@ fn block_binding_names(block: &Block) -> BTreeSet<String> {
             Stmt::Reg { name, .. }
             | Stmt::Let { name, .. }
             | Stmt::Wire { name, .. }
-            | Stmt::Assert {
-                label: Some(name), ..
-            } => {
+            | Stmt::Assert { label: name, .. } => {
                 names.insert(name.clone());
             }
             Stmt::LetPattern(binding) => {
@@ -3650,9 +3668,7 @@ struct BodyChecker<'a, 'm> {
     /// Counted bodies bind runtime loop values even outside a structural
     /// unroll.
     in_counted_body: bool,
-    test_guards: test_assertions::TestGuards,
-    /// Permit runtime assertions in the lexical body of a `#[test] fn`.
-    unit_test: bool,
+    assertion_guards: function_assertions::AssertionGuards,
     map_scope: Option<MapScope>,
     next_map: usize,
     next_counted_loop: usize,
@@ -4079,8 +4095,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             prepared_loop_iterables: BTreeMap::new(),
             prepared_map_lanes: BTreeMap::new(),
             in_counted_body: false,
-            test_guards: Default::default(),
-            unit_test: false,
+            assertion_guards: Default::default(),
             map_scope: None,
             next_map: 1,
             next_counted_loop: 0,
@@ -4186,7 +4201,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         if let Some(record) = function.receiver_type() {
             self.bind_self_type(record);
         }
-        self.check_function_body(function, &interface.params, &interface.result)
+        self.check_function_body(
+            function,
+            &interface.params,
+            &interface.result,
+            /* is_test= */ false,
+        )
     }
 
     /// Infer local bindings and check the whole lexical body against its
@@ -4196,7 +4216,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         function: &'m Function,
         params: &[Param],
         result: &Type,
+        is_test: bool,
     ) -> Result<CheckedFunction, String> {
+        self.prepare_assertion_guards(vec![SourceNode::Expression(&function.body)]);
         let body = self.infer_function_bindings(&function.body, result)?;
         let spans = self
             .decls
@@ -4215,7 +4237,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let output = self
             .scoped_result(&body, Some(result), false)
             .map_err(|e| {
-                if self.unit_test {
+                if is_test {
                     // The test runner reports the position of the failing
                     // statement.
                     e
@@ -4223,8 +4245,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     format!("result: {e}")
                 }
             })?;
-        let bindings = self.take_pure_bindings(0);
+        let mut bindings = self.take_pure_bindings(0);
+        let has_assertions = function_assertions::order_assertions(&function.body, &mut bindings);
         Ok(CheckedFunction {
+            has_assertions,
             source: function.source.as_ref().map(|(f, _)| f.clone()),
             output_origin: function.source.as_ref().map(|(_, s)| s.output),
             name: self
@@ -4309,6 +4333,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         } else {
             &interface.result
         };
+        if decls.has_asserting_helpers {
+            let mut roots = vec![SourceNode::Expression(&block.output)];
+            roots.extend(block.statements.iter().map(SourceNode::Statement));
+            c.prepare_assertion_guards(roots);
+        }
         let body = c
             .infer_block_bindings(block, result)
             .map_err(|e| c.body_failure(&block.name, e))?;
@@ -4383,6 +4412,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             output_cycles: stages.output,
             validity: validity::check(block, interface, &c.regs, c.structs)?,
             timing_error: None,
+            sampled_checks: BTreeMap::new(),
             statements: c.statements,
             output,
         };
@@ -4772,7 +4802,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         Some(expr) => {
                             let prior_callees = self.callee_specialization_count();
                             let value = self
-                                .expr(expr, Some(&ty))
+                                .without_runtime_assertions(|c| c.expr(expr, Some(&ty)))
                                 .map_err(|e| format!("reset of register '{name}': {e}"))?;
                             if self.callee_specialization_count() > prior_callees {
                                 self.decls.constexpr_instantiated_callee.set(true);
@@ -5097,7 +5127,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// or folds to a constant.
     fn generated_expr(&mut self, value: TypedExpr) -> Result<TypedExpr, String> {
         self.charge_generated_layout(&value)?;
-        if self.unit_test && value.kind.has_assertions() {
+        if self.assertion_guards.enabled() && value.kind.has_assertions() {
             return Ok(self.share_scoped_value(value));
         }
         Ok(value)
@@ -5116,7 +5146,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 return Ok(());
             }
             // The call's elaboration charge includes its return type.
-            K::Call { .. } | K::ImportedCall { .. } => return Ok(()),
+            K::Call { .. } | K::AssertCall(_) | K::ImportedCall { .. } => return Ok(()),
             K::If {
                 then_value,
                 else_value,
@@ -5196,15 +5226,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 iterable,
                 callback,
                 parametrics,
+                ..
             } => self.with_dslx_value_context(|checker| {
-                checker.named_range_map(target, iterable, callback, parametrics)
+                checker.named_range_map(expr, target, iterable, callback, parametrics)
             }),
             Expr::Name(name) => self.named_value(name),
             Expr::Bool(value) => Ok((Type::Bool, K::Literal(IrValue::bool(*value)))),
             Expr::ByteString(bytes) => builtin_types::byte_string(bytes),
             Expr::TypeBuiltin { name, types, args } => self.type_builtin(name, types, args),
             Expr::TypeArgument(ty) => return Err(format!("expected a value, got type '{ty}'")),
-            Expr::Zero(ty) => self.zero_value(ty),
+            Expr::Zero { ty, .. } => self.zero_value(expr, ty),
             Expr::Literal { ty, text } => self.bit_literal(ty.as_ref(), text, expected),
             Expr::Tuple(items) => self.tuple_literal(items, expected),
             Expr::Range {
@@ -5260,26 +5291,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 })
             }
             Expr::Field { value, name } => self.project_field(value, name),
-            Expr::MethodCall { name, args } => self.method_call(name, args),
-            Expr::Call { name, args } => self.function_call(name, args, expected),
-            Expr::MapBeforeUse {
-                name,
-                args,
-                builtin_args,
-            } => {
-                if self.is_builtin_map(name, |target| self.has_local_name(target))? {
-                    let args = builtin_args
-                        .as_deref()
-                        .ok_or("invalid operand syntax for the built-in map")?;
-                    self.with_dslx_value_context(|checker| checker.named_array_map(args))
-                } else {
-                    self.function_call(name, args, expected)
-                }
+            Expr::MethodCall { name, args, .. } => self.method_call(name, args),
+            Expr::Call { name, args, .. } | Expr::MapBeforeUse { name, args, .. } => {
+                self.function_call(expr, name, args, expected)
             }
             Expr::ParametricCall {
                 name,
                 parametrics,
                 args,
+                ..
             } => {
                 if self.decls.is_block(name) && self.callback_index(name).is_none() {
                     self.check_block_call_signature(
@@ -5292,7 +5312,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     )?;
                     return Err(self.block_in_value_error(name));
                 }
-                self.parametric_call(name, parametrics, args, expected)
+                self.parametric_call(expr, name, parametrics, args, expected)
             }
             Expr::Match { subject, arms } if arms.iter().any(MatchArm::has_bindings) => {
                 return self.with_dslx_value_context(|checker| {
@@ -5304,11 +5324,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             }
             Expr::Match { subject, arms } => self.with_dslx_value_context(|checker| {
                 let mut selector = checker.match_selector(subject, arms)?;
-                checker.guard_test_match(&mut selector, arms);
+                checker.guard_match(&mut selector, arms);
                 let results: Vec<_> = arms.iter().map(|arm| &arm.value).collect();
                 let values = checker
                     .with_match_bytecode(|checker| checker.check_results(&results, expected))?;
-                checker.test_guards.leave(expr);
+                checker.assertion_guards.leave(expr);
                 let value = selector.with_values(&mut values.into_iter());
                 Ok((value.ty, value.kind))
             }),
@@ -5463,10 +5483,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Resolve zero! to its local function or construct the intrinsic zero
     /// value.
-    fn zero_value(&mut self, ty: &Type) -> Result<(Type, K), String> {
+    fn zero_value(&mut self, expr: &Expr, ty: &Type) -> Result<(Type, K), String> {
         let ty = self.source_type(ty)?;
         if self.zero_calls_function()? {
-            self.function_call(&self.zero_binding.clone(), &[], Some(&ty))
+            self.function_call(expr, &self.zero_binding.clone(), &[], Some(&ty))
         } else {
             let zero = self.intrinsic_zero(&ty)?;
             Ok((ty, zero))
@@ -5966,8 +5986,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Result<TypedExpr, String> {
         // A statically inactive unit arm has no result type to infer. Check
         // its source but leave its bindings and assertions out of the IR.
-        if self.unit_test
-            && test_assertions::is_unit_conditional(expr)
+        if self.assertion_guards.enabled()
+            && function_assertions::is_unit_conditional(expr)
             && let K::Literal(predicate) = &cond.runtime_result().kind
         {
             let active = usize::from(!predicate.to_bool().expect("boolean condition"));
@@ -5977,12 +5997,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.discard_temporary_statements(mark);
             return self.expr_in_group(arms[active], expected);
         }
-        let cond = self.guard_test_if(cond, arms);
+        let cond = self.guard_if(cond, arms);
         let [t, f] = self
             .check_results(&arms, expected)?
             .try_into()
             .expect("two checked branches");
-        self.test_guards.leave(expr);
+        self.assertion_guards.leave(expr);
         self.finish_expr(
             expr,
             expected,
@@ -6165,6 +6185,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         ) {
             self.structs.validate_type(&ty)?;
         }
+        let kind = self.guard_call(expr, kind)?;
         let value = TypedExpr { ty, kind };
         if !self.iteration_path.is_empty()
             && matches!(
@@ -6186,7 +6207,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.charge_expansion("unroll_for!", work)?;
             return Ok(value);
         }
-        if witness.is_some_and(|ty| compatible(ty, &value.ty)) {
+        if witness.is_some_and(|ty| compatible(ty, &value.ty)) && !value.kind.has_assertions() {
             return Ok(value);
         }
         self.generated_expr(value)
@@ -6753,13 +6774,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 } => {
                     let cond = self.expr(condition, Some(&Type::Bool))?;
                     selectors.push(BranchSelector::If(
-                        self.guard_test_if(cond, [then_value, else_value]),
+                        self.guard_if(cond, [then_value, else_value]),
                     ));
                     branches.extend([then_value.as_ref(), else_value.as_ref()]);
                 }
                 Expr::Match { subject, arms } => {
                     let mut selector = self.match_selector(subject, arms)?;
-                    self.guard_test_match(&mut selector, arms);
+                    self.guard_match(&mut selector, arms);
                     selectors.push(BranchSelector::Match(selector));
                     branches.extend(arms.iter().map(|arm| &arm.value));
                 }
@@ -6802,7 +6823,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         }
                     }
                 };
-                self.test_guards.leave(expr);
+                self.assertion_guards.leave(expr);
                 self.generated_expr(value)
             })
             .collect()
@@ -7143,6 +7164,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// specialization.
     fn function_call(
         &mut self,
+        expr: &Expr,
         name: &str,
         args: &[Expr],
         expected: Option<&Type>,
@@ -7172,7 +7194,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         self.reject_type_parameter_value(name)?;
         if self.is_builtin_map(name, |target| self.has_local_name(target))? {
-            return self.with_dslx_value_context(|checker| checker.named_array_map(args));
+            let args = match expr {
+                Expr::MapBeforeUse { builtin_args, .. } => builtin_args
+                    .as_deref()
+                    .ok_or("invalid operand syntax for the built-in map")?,
+                _ => args,
+            };
+            return self.with_dslx_value_context(|checker| checker.named_array_map(expr, args));
         }
         if let Some(builtin) = name.strip_prefix(BUILTIN_PREFIX)
             && is_call_builtin(builtin)
@@ -7257,7 +7285,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             return self.builtin_call(name, args, expected);
         }
         if self.decls.value_template_callbacks.contains_key(name) {
-            return self.parametric_call(name, &[], args, expected);
+            return self.parametric_call(expr, name, &[], args, expected);
         }
         let (&callee, f) = self
             .decls
@@ -7433,10 +7461,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Evaluate an unsigned DSLX type dimension under its required bit width.
     fn slice_dimension(&mut self, expr: &Expr, context_width: usize) -> Result<usize, String> {
-        let unit_test = std::mem::take(&mut self.unit_test);
-        let dimension = self.dimension_expr(expr, context_width);
-        self.unit_test = unit_test;
-        let dimension = dimension?;
+        let dimension =
+            self.without_runtime_assertions(|checker| checker.dimension_expr(expr, context_width))?;
         if !dimension.has_constant_inputs(&self.constexpr_names) {
             return Err("slice type dimension must be a compile-time constant".into());
         }

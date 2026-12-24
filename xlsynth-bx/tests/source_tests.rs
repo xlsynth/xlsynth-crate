@@ -9,9 +9,10 @@ use support::search_paths;
 
 use tempfile::tempdir;
 
+use xlsynth::dslx::{ImportData, parse_and_typecheck};
 use xlsynth_bx::{
     BlockBackend, BxTestOptions, BxTestReport, ImportOptions, QuickCheckOptions, ResetBehavior,
-    compile, empty_package, run_tests, run_tests_with_options,
+    compile, empty_package, parse_module, run_tests, run_tests_with_options,
 };
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
@@ -35,7 +36,6 @@ fn source_test_assertions_accept_trailing_commas() -> Result<(), String> {
         u8:2 + u8:3,
         u8:5,
     );
-    assert!(true,);
     assert!(true, "pure",)
 }
 #[test] block clocked() {
@@ -217,20 +217,20 @@ fn pure_tests_run_scoped_table_loops_and_report_the_executed_assertion() -> Resu
         if b == u4:0 { assert_eq(inc, u4:0); }
         else { assert_eq(inc, b); }
     }
-    for i in u8:4..u8:4 { assert!(false, "empty range"); }
+    for i in u8:4..u8:4 { assert!(false, "empty_range"); }
 }
 #[test] fn scoped_failure() {
     let x = u8:1;
     if false { assert!(false, "skipped"); }
     if true { let x = u8:2; assert_eq(x, u8:2); }
-    assert!(x == u8:3, "outer binding")
+    assert!(x == u8:3, "outer_binding")
 }"#;
     let report = run(source)?;
     assert_eq!(report.tests.len(), 2);
     assert_eq!(report.tests[0].failure, None);
     assert_eq!(
         report.tests[1].failure.as_deref(),
-        Some("suite.bx:14:5: test 'scoped_failure': assertion failed: outer binding")
+        Some("suite.bx:14:5: test 'scoped_failure': assertion failed: outer_binding")
     );
     Ok(())
 }
@@ -258,15 +258,15 @@ fn unit_tests_use_function_scope_and_whole_body_inference() -> Result<(), String
 fn test_folds_can_return_aggregates_or_discard_their_result() -> Result<(), String> {
     let source = r#"#[test] fn folds() {
     let pair = for (x, (sum, seen)) in [u8:1, u8:2, u8:3] {
-        assert!(sum < 6);
+        assert!(sum < 6, "partial_sum");
         (sum + x, seen || x == 2)
     }((u8:0, false));
     assert_eq(pair, (u8:6, true));
     assert_eq(for (i, acc): (u8, u16) in 0..4 {
-        assert!(i < 4);
+        assert!(i < 4, "sum_index");
         acc + (i as u16)
     }(0), u16:6);
-    assert_eq(for (_, acc) in u8:2..2 { assert!(false); acc }(u8:7), u8:7);
+    assert_eq(for (_, acc) in u8:2..2 { assert!(false, "empty_range"); acc }(u8:7), u8:7);
     let xs = for (i, acc) in 0..2 {
         assert_eq(if i == 0 {
             assert_eq(i, 0);
@@ -282,7 +282,7 @@ fn test_folds_can_return_aggregates_or_discard_their_result() -> Result<(), Stri
         for (i, acc) in u8:0..2 { assert_eq(acc, x + i); acc + 1 }(x)
     });
     assert_eq(ys, [u8:2, u8:3]);
-    let _ = for (i, ()) in 0..4 { assert!(i < 4); }(());
+    let _ = for (i, ()) in 0..4 { assert!(i < 4, "unit_index"); }(());
     for (i, acc) in u8:0..3 { assert_eq(acc, i); acc + 1 }(u8:0);
     for (i, _): (u8, ()) in 0..3 {
         assert_eq(i + i, i * 2);
@@ -298,7 +298,7 @@ fn test_folds_can_return_aggregates_or_discard_their_result() -> Result<(), Stri
 fn test_folds_report_the_first_reached_failure_with_its_operands() -> Result<(), String> {
     let source = r#"#[test] fn discarded() {
     for (i, acc) in u8:0..5 {
-        assert!(i < 3, "later failure");
+        assert!(i < 3, "later_failure");
         assert_eq(acc, 1);
         acc + 1
     }(u8:1);
@@ -308,7 +308,7 @@ fn test_folds_report_the_first_reached_failure_with_its_operands() -> Result<(),
     let sum = for (i, total) in u8:0..2 {
         for (j, acc) in u8:0..3 {
             if j == 2 {
-                assert!(acc < limit, "limit reached");
+                assert!(acc < limit, "limit_reached");
             } else {
                 assert!(j < 2, "unselected");
             };
@@ -327,7 +327,7 @@ fn test_folds_report_the_first_reached_failure_with_its_operands() -> Result<(),
     );
     assert_eq!(
         report.tests[1].failure.as_deref(),
-        Some("suite.bx:13:17: test 'nested': assertion failed: limit reached")
+        Some("suite.bx:13:17: test 'nested': assertion failed: limit_reached")
     );
     Ok(())
 }
@@ -336,31 +336,264 @@ fn test_folds_report_the_first_reached_failure_with_its_operands() -> Result<(),
 fn folding_a_result_does_not_erase_an_inner_assertion() -> Result<(), String> {
     let source = r#"#[test] fn folded() {
     let _ = unroll_for! (_, a) in u8:0..1 {
-        for (_, x) in u8:0..1 { assert!(false); x }(a)
+        for (_, x) in u8:0..1 { assert!(false, "inner"); x }(a)
     }(u8:0);
 }
 #[test] fn empty() {
-    for (_, a) in (for (_, xs) in u8:0..1 { assert!(false); xs }(u8[0]:[])) {
+    for (_, a) in (for (_, xs) in u8:0..1 { assert!(false, "iterable"); xs }(u8[0]:[])) {
         a
     }(());
 }"#;
     let report = run(source)?;
     assert_eq!(
         report.tests[0].failure.as_deref(),
-        Some("suite.bx:3:33: test 'folded': assertion failed")
+        Some("suite.bx:3:33: test 'folded': assertion failed: inner")
     );
     assert_eq!(
         report.tests[1].failure.as_deref(),
-        Some("suite.bx:7:45: test 'empty': assertion failed")
+        Some("suite.bx:7:45: test 'empty': assertion failed: iterable")
     );
     Ok(())
+}
+
+#[test]
+fn function_assertion_labels_match_dslx() {
+    for (body, valid) in [
+        (r#"assert!(true, "check_1");"#, true),
+        (r#"assert!(true, ("_ok"),);"#, true),
+        (r#"assert!(true, "a"); assert!(true, "A");"#, true),
+        (r#"assert!(true, "logic");"#, true),
+        ("assert!(true);", false),
+        (r#"assert!(true, "");"#, false),
+        (r#"assert!(true, "0bad");"#, false),
+        (r#"assert!(true, "a$b");"#, false),
+        (r#"assert!(true, "two\x20words");"#, false),
+        (r#"assert!(true, "a", "b");"#, false),
+        (
+            r#"if true { assert!(true, "ok"); } else { assert!(false, "o\x6b"); }"#,
+            false,
+        ),
+    ] {
+        let source = format!("#[test] fn example() {{ {body} }}");
+        let dslx = parse_and_typecheck(&source, "labels.x", "labels", &mut ImportData::default());
+        assert_eq!(dslx.is_ok(), valid, "DSLX: {source}");
+        assert_eq!(parse_module(&source).is_ok(), valid, "BX: {source}");
+    }
+}
+
+#[test]
+fn helper_assertions_follow_the_selected_path_and_argument_order() -> Result<(), String> {
+    let report = run(r#"fn check(x: u8) -> u8 {
+    assert_eq(x, 0);
+    x
+}
+fn require_zero(x: u8) {
+    assert!(x == 0, "expected_zero");
+}
+fn apply<F: fn(u8) -> u8>(x: u8) -> u8 { F(x) }
+fn select(enable: bool, x: u8) -> u8 {
+    if enable { require_zero(x); }
+    match (enable, x) {
+        (false, _) => u8:0,
+        (_, value) => apply<check>(value),
+    }
+}
+#[test] fn inactive() { assert_eq(select(false, 2), 0); }
+#[test] fn active() { select(true, 2); }
+#[test] fn nested() { require_zero(apply<check>(3)); }
+#[test] fn arguments() { assert_eq(check(4), check(5)); }
+#[test] fn selector() {
+    let _ = if check(6) == 0 { check(7) } else { check(8) };
+}"#)?;
+    let failures: Vec<_> = report.tests.iter().map(|t| t.failure.as_deref()).collect();
+    assert_eq!(
+        failures,
+        [
+            None,
+            Some("suite.bx:6:5: test 'active': assertion failed: expected_zero"),
+            Some(
+                "suite.bx:2:5: test 'nested': assert_eq failed: actual bits[8]:3, expected bits[8]:0"
+            ),
+            Some(
+                "suite.bx:2:5: test 'arguments': assert_eq failed: actual bits[8]:4, expected bits[8]:0"
+            ),
+            Some(
+                "suite.bx:2:5: test 'selector': assert_eq failed: actual bits[8]:6, expected bits[8]:0"
+            ),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn discarded_helper_calls_in_maps_folds_and_unrolls_keep_the_first_failure() -> Result<(), String> {
+    let report = run(r#"fn check(x: u8) -> u8 {
+    assert_eq(x, 0);
+    x
+}
+fn step(sum: u8, x: u8) -> u8 { sum + check(x) }
+fn table(xs: u8[3]) { for x in xs { check(x); } }
+fn mapped(enable: bool, xs: u8[3]) {
+    if enable { let _ = map(xs, check); }
+}
+#[test] fn skipped() {
+    mapped(false, [u8:1, 2, 3]);
+    for (_, a) in u8:0..0 { check(1); a }(());
+}
+#[test] fn named() { mapped(true, [u8:0, 2, 3]); }
+#[test] fn lambda() { let _ = map([u8:0, 3, 4], |x| check(x)); }
+#[test] fn folded() { let _ = rfold([u8:3, 4, 0], u8:0, step); }
+#[test] fn looped() { table([u8:0, 5, 6]); }
+#[test] fn unrolled() {
+    let _ = unroll_for! (i, a) in u8:0..2 {
+        { check(i); check(i + 6); a }
+    }(());
+}"#)?;
+    assert_eq!(report.tests.len(), 6);
+    assert_eq!(report.tests[0].failure, None);
+    for (test, actual) in report.tests[1..].iter().zip(2..=6) {
+        assert_eq!(
+            test.failure,
+            Some(format!(
+                "suite.bx:2:5: test '{}': assert_eq failed: actual bits[8]:{actual}, expected bits[8]:0",
+                test.name
+            ))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn runtime_effects_are_specific_to_the_concrete_specialization() -> Result<(), String> {
+    let source = r#"fn one() -> u32 { u32:1 }
+fn check<N: u32>(x: u8) -> u8 {
+    const if N == 0 { x } else { assert_eq(x, 0); x }
+}
+fn maybe(enable: bool, x: u8) -> u8 {
+    if enable { check<{if true { one() } else { u32:0 }}>(x) } else { x }
+}
+#[allow(combinational_block)]
+block pure(clk, x: u8) -> u8 { check<0>(x) }
+#[test] fn inactive() { assert_eq(maybe(false, 1), 1); }
+#[test] fn active() { assert_eq(maybe(true, 2), 2); }"#;
+    let report = run(source)?;
+    assert_eq!(report.tests[0].failure, None);
+    assert_eq!(
+        report.tests[1].failure.as_deref(),
+        Some(
+            "suite.bx:3:34: test 'active': assert_eq failed: actual bits[8]:2, expected bits[8]:0"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn clocked_actions_only_check_helpers_when_sampled() -> Result<(), String> {
+    let source = r#"fn require_set(x: bool) -> bool {
+    assert!(x, "required");
+    true
+}
+#[test] block selected() {
+    reg x: bool;
+    if x { assert!(require_set(false), "unused"); }
+    tick!();
+    x := true;
+    assert!(require_set(x), "used");
+    x := false;
+    tick!();
+}
+#[test] block unticked() {
+    assert!(require_set(false), "returned_true");
+}
+#[test] block mapped() {
+    tick!();
+    let flags = map([true, false], require_set);
+    assert_eq(flags, [true, true]);
+}
+fn require(x: bool) { assert!(x, "set"); }
+#[test] block standalone() {
+    if false { require(false); }
+    require(false);
+}
+#[quickcheck] block property(x: bool) -> bool {
+    require(false);
+    x == x
+}"#;
+    for block_backend in [
+        BlockBackend::Pir,
+        BlockBackend::Cranelift,
+        BlockBackend::Vastly,
+    ] {
+        let report = run_tests_with_options(
+            source,
+            Path::new("sample.bx"),
+            empty_package("sample"),
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+            BxTestOptions {
+                block_backend,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(report.tests[0].failure, None, "{block_backend:?}");
+        assert_eq!(
+            report.tests[1].failure.as_deref(),
+            Some(
+                "sample.bx:15:13: test 'unticked' at tick 0: assertion failed: call to 'require_set'"
+            ),
+            "{block_backend:?}"
+        );
+        assert_eq!(
+            report.tests[2].failure.as_deref(),
+            Some("sample.bx:19:5: test 'mapped' at tick 1: assertion failed: loop body"),
+            "{block_backend:?}"
+        );
+        assert_eq!(
+            report.tests[3].failure.as_deref(),
+            Some(
+                "sample.bx:25:5: test 'standalone' at tick 0: assertion failed: call to 'require'"
+            )
+        );
+        let failure = report.tests[4].failure.as_deref().expect("helper failure");
+        assert_eq!(
+            failure.lines().next(),
+            Some("sample.bx:28:5: test 'property' at tick 0: assertion failed: call to 'require'")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn asserting_helpers_are_rejected_in_compile_time_expressions() {
+    for caller in [
+        "block b(clk) -> bool { reg q: bool = wrapper(true); q }",
+        "const VALUE = wrapper(true);",
+        "fn f() { const_assert!(wrapper(true)); }",
+        "fn f() { const VALUE = wrapper(true); }",
+        "fn f() { const if wrapper(true) { () } else { () } }",
+        r#"fn f() { for i in u8:0..({ wrapper(false); u8:2 }) { assert!(i < 2, "index"); } }"#,
+        "fn f() -> u8 { ceillog2({ wrapper(false); u8:2 }) }",
+        "fn f() -> u8[1] { map({ wrapper(false); [u8:2] }, ceillog2) }",
+    ] {
+        let source = format!(
+            r#"fn check(x: bool) -> bool {{ assert!(x, "required"); x }}
+fn wrapper(x: bool) -> bool {{ check(x) }}
+{caller}"#
+        );
+        let error = run(&source).expect_err(caller);
+        assert!(
+            error.contains("function 'wrapper' contains runtime assertions"),
+            "{caller}: {error}"
+        );
+    }
 }
 
 #[test]
 fn test_assertions_keep_operand_and_map_order() -> Result<(), String> {
     let report = run(r#"#[test] fn before_map() {
     assert!(false, "first");
-    let _ = map([u8:1], |x| { for (_, a) in u8:0..1 { assert!(false); a }(x) });
+    let _ = map([u8:1], |x| { for (_, a) in u8:0..1 { assert!(false, "mapped"); a }(x) });
 }
 #[test] fn inside_map() {
     let n = u8:1;
@@ -387,7 +620,7 @@ fn test_assertions_keep_operand_and_map_order() -> Result<(), String> {
 }
 #[test] fn unrolled() {
     let _ = unroll_for! (i, a) in u8:0..2 {
-        { assert!(i == 0, "iteration one"); assert!(false, "iteration zero"); a }
+        { assert!(i == 0, "iteration_one"); assert!(false, "iteration_zero"); a }
     }(u8:0);
 }"#)?;
     let failures: Vec<_> = report
@@ -406,7 +639,7 @@ fn test_assertions_keep_operand_and_map_order() -> Result<(), String> {
             Some("suite.bx:15:38: test 'tuple': assertion failed: left"),
             Some("suite.bx:19:25: test 'conditional': assertion failed: left"),
             Some("suite.bx:24:9: test 'seeded': assertion failed: seed"),
-            Some("suite.bx:30:45: test 'unrolled': assertion failed: iteration zero"),
+            Some("suite.bx:30:45: test 'unrolled': assertion failed: iteration_zero"),
         ]
     );
     Ok(())
@@ -417,9 +650,9 @@ fn test_statements_do_not_hide_same_named_helpers_in_value_expressions() -> Resu
     let report = run(r#"fn assert_eq(x: u8, y: u8) -> bool { x == y }
 #[test] fn helper() {
     let ok = if true { assert_eq(u8:1, u8:1) } else { false };
-    assert!(ok);
+    assert!(ok, "equal_inputs");
     let result = for (_, _) in u8:0..2 { assert_eq(u8:0, u8:1) }(true);
-    assert!(!result);
+    assert!(!result, "unequal_inputs");
     for x in [u8:1] { if true { assert_eq(x, u8:2) } }
 }"#)?;
     assert_eq!(
@@ -443,8 +676,8 @@ fn test_assertions_in_generic_match_arms_see_their_bindings() -> Result<(), Stri
     let report = run(r#"fn one<T: type>(x: T, y: T) -> T { x }
 #[test] fn guarded() {
     let pair = one(match true {
-        false => { assert!(false); (0, 0) },
-        v => { assert!(v); (1, 2) },
+        false => { assert!(false, "inactive"); (0, 0) },
+        v => { assert!(v, "bound_value"); (1, 2) },
     }, (u8:1, u8:2));
     assert_eq(pair, (u8:1, u8:2));
 }"#)?;
@@ -598,7 +831,7 @@ fn pure_test_predicates_assertions_on_large_folds_in_untaken_branches() -> Resul
 #[test] fn skipped_fold() {
     for i in u32:0..u32:4 {
         if i > u32:3 { assert_eq(sum(i), u32:0); }
-        assert!(i <= u32:3);
+        assert!(i <= u32:3, "in_range");
     }
 }"#;
     let report = run(source)?;
@@ -719,7 +952,7 @@ fn test_checker_reports_misuse_at_the_statement_even_in_empty_loops() {
         ),
         (
             r#"#[test] fn example() {
-    if false { assert!(u8:1); }
+    if false { assert!(u8:1, "not_bool"); }
 }"#,
             "suite.bx:2:5: test 'example': expected bool, got u8",
         ),
@@ -729,17 +962,17 @@ fn test_checker_reports_misuse_at_the_statement_even_in_empty_loops() {
         const_assert!(for (i, ok) in u8:0..1 { assert_eq(i, 0); ok }(true));
     }(())
 }"#,
-            "suite.bx:2:5: test 'example': 3:9: const_assert!: a runtime test assertion cannot occur in a compile-time expression",
+            "suite.bx:2:5: test 'example': 3:9: const_assert!: a runtime assertion cannot occur in a compile-time expression",
         ),
         (
             r#"#[test] fn example() {
-    let _ = (u8:1)[0+:uN[if false { assert!(false); u32:1 } else { u32:1 }]];
+    let _ = (u8:1)[0+:uN[if false { assert!(false, "width"); u32:1 } else { u32:1 }]];
 }"#,
-            "suite.bx:2:13: test 'example': a runtime test assertion cannot occur in a compile-time expression",
+            "suite.bx:2:13: test 'example': a runtime assertion cannot occur in a compile-time expression",
         ),
         (
             r#"#[test] fn example() {
-    for (_, _) in u8:0..0 { assert!(true); false }(u8:0);
+    for (_, _) in u8:0..0 { assert!(true, "empty_loop"); false }(u8:0);
 }"#,
             "suite.bx:2:5: test 'example': expected u8, got bool",
         ),

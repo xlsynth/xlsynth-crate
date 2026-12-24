@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::false_cycle_analysis::{BlockNodeSites, find_false_cycle_sites};
 use crate::block_field_projections::materialize_selected_tuple_fields;
-use crate::block_invoke_inline::copy_callee;
+use crate::block_invoke_inline::{InlineOrigins, copy_callee};
 use crate::ir::{NodePayload, Package, PackageMember, Unop};
 use crate::ir_rebase_ids::package_max_emitted_node_id;
 use crate::ir_utils::allocate_node_id;
@@ -113,7 +113,10 @@ fn inline_selected_calls(
                 &mut block.nodes,
                 &mut names,
                 last_id,
-                source_positions.entry(index).or_default(),
+                InlineOrigins {
+                    source_positions: source_positions.entry(index).or_default(),
+                    on_assertion: &mut |_, _| {},
+                },
             )?;
             block.nodes[node].replace_payload(NodePayload::Unop(Unop::Identity, result));
         }

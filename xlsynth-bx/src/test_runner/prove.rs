@@ -11,6 +11,7 @@ use xlsynth_pir::ir::Package;
 
 use super::{TestProgram, compile_tests, proof, proof_bounds, quickcheck, trial_hierarchy};
 use crate::ast::TestKind;
+use crate::lower::AssertionCatalog;
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
 
 /// The QuickCheck properties declared in a BX file, in source order.
@@ -38,16 +39,18 @@ pub struct BxQuickCheckProof {
     choices: Vec<proof_bounds::Choice>,
     /// Uninstrumented function or block harnesses shared across properties.
     replay_package: Arc<Package>,
+    assertions: Arc<AssertionCatalog>,
     path: PathBuf,
     active_low: bool,
 }
 
 impl BxQuickCheckProof {
-    /// Use the original pure function directly. Only block properties need
-    /// hierarchy flattening and a transition function for each clock edge.
+    /// Use the original function signature for a pure property. Only blocks
+    /// need hierarchy flattening and a transition function for each clock edge.
     fn prepare(
         program: TestProgram,
         replay_package: Arc<Package>,
+        assertions: Arc<AssertionCatalog>,
         checked: &CheckedModule,
         path: &Path,
         active_low: bool,
@@ -58,7 +61,7 @@ impl BxQuickCheckProof {
             .ok_or("expected a QuickCheck")?
             .params;
         let transition;
-        let (mut callees, layout) = match program.kind {
+        let (mut callees, layout, domains) = match program.kind {
             TestKind::Function => {
                 let function = program.function(&replay_package)?;
                 let layout = proof::HarnessLayout {
@@ -69,8 +72,13 @@ impl BxQuickCheckProof {
                     clocked: None,
                 };
                 (
-                    package_with_reachable_callees(&replay_package, function)?,
+                    proof_bounds::function_property(
+                        &replay_package,
+                        function,
+                        &assertions.effectful,
+                    )?,
                     layout,
+                    quickcheck::Stimulus::for_function(params, function, checked)?,
                 )
             }
             TestKind::Block => {
@@ -85,15 +93,19 @@ impl BxQuickCheckProof {
                         .collect(),
                     clocked: Some(&transition),
                 };
+                let domains = quickcheck::Stimulus::for_params(
+                    params,
+                    layout.inputs.iter().copied(),
+                    checked,
+                )?;
                 (
                     package_with_reachable_callees(&flat, &transition.function)?,
                     layout,
+                    domains,
                 )
             }
         };
         let checks = proof_bounds::TransitionChecks::prepare(&mut callees)?;
-        let domains =
-            quickcheck::Stimulus::for_params(params, layout.inputs.iter().copied(), checked)?;
         let predicate = proof::lower_property(&program, &layout, &domains, &callees, &checks)?;
         let register_names = layout.registers().iter().map(|r| r.name.clone()).collect();
         Ok(Self {
@@ -103,6 +115,7 @@ impl BxQuickCheckProof {
             register_names,
             choices: checks.choices,
             replay_package,
+            assertions,
             path: path.to_owned(),
             active_low,
         })
@@ -163,7 +176,7 @@ impl BxQuickCheckProof {
                 proof::describe_choices(&self.choices, values),
             ));
         }
-        trial.replay_counterexample(&self.replay_package, &self.path)
+        trial.replay_counterexample(&self.replay_package, &self.path, &self.assertions)
     }
 }
 
@@ -179,6 +192,7 @@ pub fn prepare_quickcheck_proofs(
 ) -> Result<BxProofSuite, String> {
     let compiled = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
     let package = Arc::new(compiled.package.package);
+    let assertions = Arc::new(compiled.package.assertions);
     let clocked = compiled.clocked_package.map(|m| Arc::new(m.package));
     let mut properties = Vec::new();
     for program in compiled.suite.programs {
@@ -194,6 +208,7 @@ pub fn prepare_quickcheck_proofs(
         let proof = BxQuickCheckProof::prepare(
             program,
             Arc::clone(replay_package),
+            Arc::clone(&assertions),
             &compiled.checked,
             path,
             reset.active_low,
@@ -315,6 +330,120 @@ fn lookup(i: bits[8] id=1) -> bits[8] {
             r#"pure.bx:4:13: test 'cleared': assert_eq failed: actual bits[1]:1, expected bits[1]:0
   inputs: [enable=bits[1]:1, xs=[bits[1]:0, bits[1]:1]]"#
         );
+        Ok(())
+    }
+
+    #[test]
+    fn function_proof_checks_discarded_helper_results_only_on_active_paths() -> Result<(), String> {
+        let source = r#"fn require_set(x: bool) -> bool {
+    assert!(x, "required");
+    true
+}
+fn nested(x: bool) -> bool { require_set(x) }
+#[quickcheck] fn gated(enable: bool, x: bool, result: bool) -> bool {
+    if enable { let _ = nested(x); }
+    result
+}"#;
+        let [proof] = linked_proofs("gated.bx", source, "package gated")?;
+        for enable in [false, true] {
+            for x in [false, true] {
+                for result in [false, true] {
+                    let model = [enable, x, result].map(IrValue::bool);
+                    assert_eq!(holds(&proof, &model)?, result && (!enable || x));
+                }
+            }
+        }
+        assert_eq!(
+            proof.replay(&[true, false, true].map(IrValue::bool))?,
+            r#"gated.bx:2:5: test 'gated': assertion failed: required
+  inputs: [enable=bits[1]:1, x=bits[1]:0, result=bits[1]:1]"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn function_proof_checks_every_iteration_of_an_asserting_fold() -> Result<(), String> {
+        let source = r#"fn verify(x: bool) -> bool { assert_eq(x, true); true }
+#[quickcheck] fn all(xs: bool[2]) -> bool {
+    for (x, acc) in xs { acc & verify(x) }(true)
+}"#;
+        let [proof] = linked_proofs("fold.bx", source, "package fold")?;
+        for x in [false, true] {
+            for y in [false, true] {
+                let xs = IrValue::make_array(&[x, y].map(IrValue::bool)).unwrap();
+                assert_eq!(holds(&proof, &[xs])?, x && y);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn function_proof_still_rejects_untracked_linked_assertions() {
+        let linked = r#"package linked
+fn external(x: bits[1] id=1) -> bits[1] {
+  t: token = after_all(id=2)
+  checked: token = assert(t, x, message="expected set", label="is_set", id=3)
+  ret result: bits[1] = identity(x, id=4)
+}"#;
+        let source = r#"extern fn external(x: bool) -> bool;
+#[quickcheck] fn gated(x: bool) -> bool {
+    assert!(true, "tracked");
+    external(x)
+}"#;
+        let result = linked_proofs::<1>("gated.bx", source, linked);
+        assert_eq!(
+            result.err().as_deref(),
+            Some(
+                "gated.bx: cannot lift effectful IR function 'external' into BX because it contains 'assert'"
+            )
+        );
+    }
+
+    #[test]
+    fn procedural_helper_assertions_do_not_require_a_tick() -> Result<(), String> {
+        let source = r#"fn require_set(x: bool) -> bool {
+    assert!(x, "required");
+    true
+}
+#[quickcheck] block gated(enable: bool, x: bool) -> bool {
+    if enable { require_set(x) } else { true }
+}"#;
+        let [proof] = linked_proofs("procedural.bx", source, "package procedural")?;
+        for enable in [false, true] {
+            for x in [false, true] {
+                let model = [enable, x].map(IrValue::bool);
+                assert_eq!(holds(&proof, &model)?, !enable || x);
+                if enable && !x {
+                    proof.replay(&model)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn block_proof_samples_helper_assertions_only_at_unmasked_edges() -> Result<(), String> {
+        let source = r#"fn require_set(x: bool) -> bool {
+    assert!(x, "required");
+    true
+}
+block monitored(clk, enable: bool, x: bool) -> bool {
+    if enable { require_set(x) } else { true }
+}
+#[quickcheck] block gated(enable: bool, x: bool, reset: bool) -> bool {
+    let result = monitored(enable, x);
+    tick!(rst: reset);
+    result
+}"#;
+        let [proof] = linked_proofs("edge.bx", source, "package edge")?;
+        for enable in [false, true] {
+            for x in [false, true] {
+                for reset in [false, true] {
+                    let model = [enable, x, reset].map(IrValue::bool);
+                    assert_eq!(holds(&proof, &model)?, reset || !enable || x);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -527,7 +656,7 @@ block store(clk, i: u8, write: bool) -> u8 {
     reg q: u8;
     let v = lookup(i);
     if write { q := v; }
-    assert!(v == u8:7);
+    assert!(v == u8:7, "lookup_is_seven");
     q
 }
 #[quickcheck] block observe() -> bool { let q = store(u8:2, true); q == q }

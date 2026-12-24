@@ -568,7 +568,7 @@ fn collect_minimum_with_calls(
                 _ => Ok(false),
             };
         }
-        Expr::Zero(_) => {
+        Expr::Zero { .. } => {
             // An intrinsic has an explicit result type; a local zero! function
             // has the same delayed result constraint as any other invocation.
             return match calls {

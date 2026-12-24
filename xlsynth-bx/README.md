@@ -434,14 +434,13 @@ even when it accepts the same expression inside a constexpr helper.
 ### Runtime assertions in blocks
 
 Write `assert!(predicate, "label");` in an ordinary block to check a
-`bool` computed from inputs, registers, or local values. The optional label
+`bool` computed from inputs, registers, or local values. The required label
 names the assertion in Block IR and generated SystemVerilog. Choose a name
 unique within the block, such as `reserved_payload`. It must start with an
 ASCII letter or underscore and contain only ASCII letters, digits, and
 underscores. SystemVerilog keywords are reserved.
-You can also write `assert!(predicate);`. A trailing comma is optional in
-either form. Failures report the BX line and column
-and include the source filename when available.
+A trailing comma after the label is optional. Failures report the BX line
+and column and include the source filename when available.
 
 ```text
 block capture(clk, valid: bool, payload: u8) -> u8 {
@@ -466,9 +465,19 @@ generates for internal signals, such as `xs_unflattened` for an array port
 named `xs`. Using one of those as a label works with `block2sv` but can fail
 with the stock emitter.
 
+A block can also call a [BX helper that asserts](#unit-tests). Its checks
+become block assertions with the same guard and reset behavior as checks
+written in the block. A standalone call such as `check(x);` is equivalent
+to `let _ = check(x);`. In `if valid { checked(x) } else { x }`,
+the helper's checks are inactive when `valid` is false. BX inlines only
+the calls and loop iterations needed to expose these checks in Block IR.
+This step is limited to 16,777,216 additional IR nodes per package and
+takes place before the separate RTL expansion budget applies.
+
 Inside a clocked `bx-test` harness, `tick!()` checks assertions in its
-flattened DUT, including child blocks. An assertion written directly in the
-test body executes when the test reaches that statement.
+flattened DUT, including child blocks. A check in the test procedure,
+whether written directly or called through a helper, runs when the test
+reaches that statement.
 
 ### Proving inline block assertions
 
@@ -504,7 +513,7 @@ below. Each label selects every matching instance, including child blocks.
 Use the source label (`selected`) even when replay identifies an instance as
 `b__selected`. Empty or unknown labels are errors. Unselected assertions are neither checked
 nor assumed during induction. Omitting the flag checks all assertions, including
-unlabeled ones.
+unlabeled assertions in linked IR.
 
 The prover checks the assertions together using fresh legal inputs each cycle.
 It samples pre-edge values, respects statement guards, and skips assertions
@@ -1219,7 +1228,9 @@ The lambda can read enclosing values, including function arguments, earlier
 `let` bindings, register values, and child-block outputs. In `offsets`, every
 element uses the current value of `base`. A nested lambda can also capture
 the outer lambda's element. Parameters and local lets shadow enclosing names.
-The callback is pure and can call visible pure helpers.
+A callback can call a BX helper with [runtime assertions](#unit-tests)
+from either a function or a block. In a function, a lambda can also write
+the assertions directly.
 
 Captured values keep their inferred type across the lambda boundary. For
 example, in `let bias = 3; map(xs, |x| x + bias)`, a `u8[4]` input fixes
@@ -1229,13 +1240,14 @@ capturing callback that returns a tuple or array literal, as in
 
 Write `|x: u8| -> u16 { ... }` to give explicit types. Give input literals their intended width before mapping. For example, `[1, 3]` supplies two-bit elements, so `map([1, 3], |x| x + 1)` yields `[2, 0]`. For eight-bit arithmetic, write `map([u8:1, u8:3], |x| x + 1)`. A result annotation is useful for a body that returns an unsized literal, as in `|_| -> u16 { 0 }`. A constant integer range is also a valid input, for example `map(u8:0..=u8:3, |x| x * x)`.
 
-BX emits an XLS IR `map` when the callback needs no enclosing wires. A named
-callback maps directly to its linked function. For a
-capturing callback, BX evaluates the first element directly and lowers the
-remaining elements to a `counted_for` with the captures as invariant
-arguments. Structural unrolling and generic block specialization
-charge each copy of the callback to the elaboration work limit. `block2sv`
-expands both forms when preparing the selected block hierarchy for RTL.
+BX emits an XLS IR `map` when the callback needs no enclosing wires and
+has no runtime assertions. A named callback in this case maps directly to
+its linked function. For a callback with captures or checks, BX evaluates
+the first element directly and lowers the remaining elements to a
+`counted_for` with the captures as invariant arguments. Structural unrolling
+and generic block specialization charge each copy of the callback to the
+elaboration work limit. `block2sv` expands both forms when preparing the
+selected block hierarchy for RTL.
 
 ```shell
 xlsynth-driver bx2ir offsets.bx > offsets.ir
@@ -1295,7 +1307,7 @@ BX preserves the width of a let-bound value used as an iterable or seed. For a `
 
 If only the body supplies the signed type of an aggregate member, give the seed or the accumulator that type explicitly. For example, with `x: s8`, write `let q = for (_, c) in u8:0..u8:1 { [x] }([s8:-1]);`. An accumulator annotation of `(u8, s8[1])` also gives the inline seed `[0xff]` the intended signed element type.
 
-BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation. `block2sv` and the Vastly simulator unroll it during RTL preparation. Direct `block2sv` runs have no default node cap. To bound expansion, pass `--max-rtl-expansion-nodes`. Each emitted module counts once. Vastly runs in `bx-test` default to 16,777,216 additional IR nodes, including nested helper calls and each copy in the flattened circuit. Set the same flag on `bx-test` or use `BxTestOptions::max_rtl_expansion_nodes` in Rust. Use `unroll_for!` for structural replication of child blocks.
+BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation unless it needs to expose [helper assertions in a block](#runtime-assertions-in-blocks). `block2sv` and the Vastly simulator unroll it during RTL preparation. Direct `block2sv` runs have no default node cap. To bound expansion, pass `--max-rtl-expansion-nodes`. Each emitted module counts once. Vastly runs in `bx-test` default to 16,777,216 additional IR nodes, including nested helper calls and each copy in the flattened circuit. Set the same flag on `bx-test` or use `BxTestOptions::max_rtl_expansion_nodes` in Rust. Use `unroll_for!` for structural replication of child blocks.
 
 ```shell
 xlsynth-driver bx2ir checksum.bx > checksum.ir
@@ -1307,18 +1319,37 @@ xlsynth-driver block2sv checksum.ir > checksum.sv
 Put a `#[test] fn` beside the function it exercises. A test takes no
 arguments and returns `()` (the default when you omit `-> ()`). Its body
 uses ordinary function scope and type inference. You can check results with
-`assert_eq(actual, expected)` and `assert!(condition)`. Both assertion forms
+`assert_eq(actual, expected)` and `assert!(condition, "label")`. Both forms
 allow an optional trailing comma after the last argument.
 
 ```text
 fn twice(x: u8) -> u8 { x + x }
 
+fn check_twice(x: u8, expected: u8) {
+    assert_eq(twice(x), expected);
+}
+
 #[test]
 fn twice_wraps() {
-    assert_eq(twice(u8:129), u8:2);
-    assert!(twice(u8:3) == u8:6);
+    check_twice(u8:129, u8:2);
+    assert!(twice(u8:3) == u8:6, "twice_three");
 }
 ```
+
+An ordinary BX function can use the same assertions as a test. As in
+DSLX, each `assert!` needs a string literal matching
+`[A-Za-z_][A-Za-z0-9_]*`. Labels must be unique within the declaration,
+even across branches. Different functions can reuse a label.
+
+Functions, [blocks](#runtime-assertions-in-blocks), tests and QuickCheck
+properties can all call a helper that asserts. A helper can return a value
+or just run checks. Discarding its result does not skip the checks.
+In a function run, BX reports the first failure at the assertion in the
+helper. A failed `assert_eq` also shows the actual and expected values.
+
+A compile-time expression cannot call a helper that performs runtime
+assertions, even indirectly. BX checks this per concrete specialization.
+Use `const_assert!` for compile-time checks.
 
 As in an ordinary function, a seeded `for` is an expression.
 The binder annotation is optional, and the accumulator
@@ -1331,25 +1362,30 @@ each reached iteration. A trailing `;` inside the body makes its result
 #[test]
 fn running_sum() {
     let sum = for (i, acc): (u8, u16) in 0..4 {
-        assert!(acc <= 6);
+        assert!(acc <= 6, "partial_sum");
         acc + (i as u16)
     }(0);
     assert_eq(sum, 6);
     for (x, _) in [u8:1, u8:2] {
-        assert!(x != 0);
+        assert!(x != 0, "nonzero");
     }(());
 }
 ```
 
-BX lowers a whole `#[test] fn` to one private, parameterless PIR function
-and runs it once with the Cranelift JIT, falling back to the PIR interpreter
-for unsupported operations or types. A table loop without a seed is a fold
-with a `()` accumulator. Both arms of a runtime conditional can compute
-values, but only assertions in the selected arm can fail. Loop assertions
-run directly in the PIR `counted_for` body. A failed `assert_eq` traces its
-operands there. The loop carries the user accumulator, an ordering token,
-and a bit that suppresses diagnostics after the first failure. It never
-carries assertion operands. The test function returns `()`.
+BX lowers `#[test] fn` and `#[quickcheck] fn` as ordinary PIR functions.
+Their private entry points keep the source signatures. `bx-test` compiles
+each function once with the Cranelift JIT, falling back to the PIR
+interpreter for unsupported operations or types. It calls a unit test once
+and a property once per input.
+
+Internally, BX uses DSLX's implicit-token (`itok`) calling convention for
+functions that can assert. The implementation receives a token and an
+activation bit before the source arguments and returns the updated token
+alongside the result. The token orders checks. The activation bit ensures
+that only checks in the selected branch can fail, even when both branches
+compute values. Loops carry the token and activation bit alongside the
+accumulator. Assertions and failure-only traces run inside the PIR
+`counted_for` body. A table loop without a seed uses a `()` accumulator.
 
 In clocked tests, use a loop without a seed (`for row in rows { ... }`)
 to drive inputs or tick the clock.
@@ -1363,6 +1399,10 @@ to the block under test creates one instance, so reading its output after
 tick, assertion, loop, or conditional executes, each subsequent `let`
 samples its value at that statement. For example, `let before = total;`
 at that point saves the current total for a comparison after another tick.
+A helper called in an initial circuit binding checks its assertions on
+each unmasked edge. The same call in a later snapshot or an assertion
+checks them when execution reaches that statement, even without a tick.
+A standalone call like `check(total);` is also a procedural step.
 `tick!()` advances one edge with reset deasserted. `tick!(rst: true)`
 asserts reset for that edge and releases it afterward. The optional `rst:`
 clause belongs to `tick!`, much like `target:` in Rust’s
@@ -1426,7 +1466,8 @@ These choices also apply to `#[quickcheck] block`. When running alone,
 Cranelift falls back to PIR for an unsupported type or operation, such as
 a zero-length array. A requested comparison fails if either engine cannot
 run. All backends use synchronous reset. The host executes procedural
-`for` statements. Only Vastly needs RTL expansion of counted loops and maps.
+`for` statements. After BX exposes hardware assertions, only Vastly needs
+RTL expansion of the remaining counted loops and maps.
 
 On `tick!(rst: true)`, the runner applies register updates and suppresses
 hardware assertion failures throughout the hierarchy, including linked blocks
@@ -1445,14 +1486,15 @@ the annotation to omit clamping.
 ### Function QuickCheck properties
 
 Use a private `#[quickcheck] fn` to check a combinational property. Give
-each parameter a concrete type. Before the final `bool` expression, you can
-use `let` bindings, assertions, procedural `if` statements and seedless table
-loops. For example, the `twice` function above always produces an even result,
-including when the sum wraps:
+each parameter a concrete type and end the function with a `bool`
+expression. The body uses ordinary function syntax. For example, use
+`check_twice` above to check the result against a shift, then check that
+the result is even, including when the sum wraps:
 
 ```text
 #[quickcheck]
 fn twice_is_even(x: u8) -> bool {
+    check_twice(x, x << u32:1);
     (twice(x) & 1) == 0
 }
 ```
@@ -1463,15 +1505,15 @@ xlsynth-driver bx-test twice.bx --seed 42
 xlsynth-driver bx-prove-quickcheck twice.bx
 ```
 
-`bx-test` draws fresh arguments for each trial and evaluates the property
-using PIR. It does not build a block or run a clocked simulator.
-A failure reports the source location, seed, trial
-number and named inputs. Use a `#[quickcheck] block` instead for registers,
-block instances or `tick!`.
+`bx-test` draws fresh arguments for each randomized trial. A failed
+assertion reports its source location; a false result points to the final
+expression. Both reports include the seed, trial number and named inputs.
+Use a `#[quickcheck] block` instead for registers, block instances or `tick!`.
 
-`bx-prove-quickcheck` checks the assertions and final expression for every
-legal input, with no clock or initial state. Both commands restrict enum
-arguments to declared members, including enums inside arrays and structs.
+`bx-prove-quickcheck` checks all active assertions, including those in BX
+helpers, and the final expression for every legal input, with no clock or
+initial state. Both commands restrict enum arguments to declared members,
+including enums inside arrays and structs.
 
 ### Choosing and replaying QuickCheck inputs
 
@@ -1794,7 +1836,7 @@ accepted transactions and check the head through stalls as in the
 | Stimulus and stimulus domain | Stimulus is the input supplied to the circuit. Its domain is the set of allowed values. For example, an enum input ranges over its declared members. |
 | Frame and trace | A frame describes the inputs and current register values at one point in execution. A trace records a starting state and the sequence of inputs and clock edges that follow. |
 | Sample and tick | Sampling reads a value using the current inputs and register state. A tick advances the clock and applies the register updates together. |
-| Guard | The condition that determines whether a procedural check executes. In `if enabled { assert!(ok); }`, the guard is `enabled`. |
+| Guard | The condition that determines whether a procedural check executes. In `if enabled { assert!(ok, "ready"); }`, the guard is `enabled`. |
 | Proof obligation | A condition the prover must establish. For marked array accesses, arbitrary out-of-range results must leave the observations unchanged. |
 | Bounded model checking (BMC) | Checking whether any legal execution from initialization can violate a property within a specified number of cycles. |
 | Base check and induction step | The base checks the first `k` sampled cycles from legal initialization. The induction step asks whether the property holding for `k` consecutive cycles guarantees it holds on the next one. Together they can prove an invariant for all cycles. |

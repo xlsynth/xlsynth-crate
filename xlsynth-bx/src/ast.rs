@@ -382,9 +382,9 @@ pub enum ScopeStatement {
     Const(ConstDef),
     TypeAlias(TypeAlias),
     ConstAssert(ConstAssert),
-    /// A runtime check in a test's value scope. An expected operand denotes
+    /// A runtime check in a function's value scope. An expected operand denotes
     /// `assert_eq`; otherwise the actual operand is a Boolean predicate.
-    TestAssert {
+    Assert {
         position: SourcePosition,
         actual: Expr,
         expected: Option<Expr>,
@@ -550,7 +550,8 @@ impl MatchPattern {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Function {
     pub location: NodeLocation,
-    /// Source snapshot and function-body ranges when source mapping is enabled.
+    /// Source snapshot and body ranges for source mapping or runtime
+    /// assertions.
     pub source: Option<(SourceFile, BodySpans)>,
     pub name: String,
     pub public: bool,
@@ -756,6 +757,21 @@ impl Hash for StructSplat {
     }
 }
 
+/// Identifies a written call across inference, specialization and import
+/// rewriting. Like other source locations, it does not affect type identity.
+#[derive(Clone, Copy, Debug, Default, Eq)]
+pub struct CallSite(pub Option<SourcePosition>);
+
+impl PartialEq for CallSite {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Hash for CallSite {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
+}
+
 /// A value computed from this cycle's ports and register contents.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Expr {
@@ -776,8 +792,11 @@ pub enum Expr {
         /// annotation defers checking that literal's required width.
         text: String,
     },
-    /// An all-zero value of the specified type, including aggregate types.
-    Zero(Type),
+    /// An all-zero value unless a visible function overrides `zero!`.
+    Zero {
+        site: CallSite,
+        ty: Type,
+    },
     /// A DSLX builtin invocation or a derived `to_bits` or `from_bits` call.
     TypeBuiltin {
         name: String,
@@ -839,6 +858,7 @@ pub enum Expr {
     },
     /// A call awaiting the nominal type of its first argument (`self`).
     MethodCall {
+        site: CallSite,
         name: String,
         args: Vec<Expr>,
     },
@@ -853,6 +873,7 @@ pub enum Expr {
         width: WidthSliceType,
     },
     Call {
+        site: CallSite,
         /// A function name (including qualified imported or extern functions),
         /// or a block name when the call initializes a let binding.
         name: String,
@@ -863,6 +884,7 @@ pub enum Expr {
     /// operand grammar. Absent builtin arguments mean that grammar rejected
     /// the source.
     MapBeforeUse {
+        site: CallSite,
         name: String,
         args: Vec<Expr>,
         builtin_args: Option<Vec<Expr>>,
@@ -870,6 +892,7 @@ pub enum Expr {
     /// Explicit compile-time arguments to a function or child block. A callback
     /// argument is represented by the name of its function.
     ParametricCall {
+        site: CallSite,
         name: String,
         parametrics: Vec<Expr>,
         args: Vec<Expr>,
@@ -878,6 +901,7 @@ pub enum Expr {
     /// A named callback with an iterable or binding that requires the builtin.
     /// Ordinary array arguments can also be represented as a call.
     NamedMap {
+        site: CallSite,
         target: String,
         iterable: Box<ForIterable>,
         callback: String,
@@ -984,6 +1008,19 @@ pub(crate) struct StructLiteral<'a> {
 }
 
 impl Expr {
+    /// The callee token of a possible BX call, absent on synthesized calls.
+    pub(crate) fn call_site(&self) -> Option<SourcePosition> {
+        match self {
+            Self::Call { site, .. }
+            | Self::MethodCall { site, .. }
+            | Self::ParametricCall { site, .. }
+            | Self::MapBeforeUse { site, .. }
+            | Self::NamedMap { site, .. }
+            | Self::Zero { site, .. } => site.0,
+            _ => None,
+        }
+    }
+
     /// Keep a braced value name distinguishable from a bare type actual.
     pub(crate) fn in_parametric_braces(self) -> Self {
         Self::Scope {
@@ -1237,7 +1274,7 @@ pub enum Stmt {
     /// Check a Boolean hardware signal when the enclosing guard is active.
     Assert {
         predicate: Expr,
-        label: Option<String>,
+        label: String,
         position: SourcePosition,
     },
     Reg {
@@ -1329,6 +1366,18 @@ pub struct QuickCheckSignature {
     pub cases: QuickCheckCases,
 }
 
+impl QuickCheckSignature {
+    /// Reflect the property's function signature without resolving it in a
+    /// second lexical scope.
+    pub(crate) fn for_function(function: &Function, cases: QuickCheckCases) -> Self {
+        Self {
+            params: function.params.clone(),
+            result: function.result.clone(),
+            cases,
+        }
+    }
+}
+
 /// A source test, kept separate from the callable declarations in a design.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TestDecl {
@@ -1337,10 +1386,10 @@ pub struct TestDecl {
     pub kind: TestKind,
     pub position: SourcePosition,
     pub quickcheck: Option<QuickCheckSignature>,
-    /// A `#[test] fn` has an ordinary function body, but isn't a callable
-    /// declaration in the design's namespace.
+    /// Function tests and properties have ordinary function bodies, but
+    /// aren't callable declarations in the design's namespace.
     pub function: Option<Box<Function>>,
-    /// Clocked tests and QuickChecks have a procedural stimulus schedule.
+    /// Only clocked tests and properties have a procedural stimulus schedule.
     pub statements: Vec<TestStmt>,
     /// Module names referenced in annotations replaced by an outer annotation.
     pub overwritten_literal_types: BTreeSet<String>,
@@ -1377,10 +1426,12 @@ pub struct TestStmt {
     pub kind: TestStmtKind,
 }
 
-/// Procedural operations available inside BX test declarations.
+/// Procedural operations available inside clocked tests and properties.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TestStmtKind {
-    /// The trailing boolean expression of a QuickCheck function or block.
+    /// A helper call evaluated for its checks when the procedure reaches it.
+    Call(Expr),
+    /// The trailing boolean expression of a QuickCheck block.
     Property(Expr),
     Reg {
         name: String,
@@ -1398,7 +1449,7 @@ pub enum TestStmtKind {
     },
     Assert {
         predicate: Expr,
-        label: Option<String>,
+        label: String,
     },
     AssertEq {
         actual: Expr,

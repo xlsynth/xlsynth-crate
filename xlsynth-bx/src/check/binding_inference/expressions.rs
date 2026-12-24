@@ -566,7 +566,7 @@ impl BindingInference<'_, '_> {
             return result;
         }
         match expr {
-            Expr::Literal { ty: Some(ty), .. } | Expr::Zero(ty) | Expr::TypeArgument(ty) => {
+            Expr::Literal { ty: Some(ty), .. } | Expr::Zero { ty, .. } | Expr::TypeArgument(ty) => {
                 self.concrete(ty)
             }
             Expr::Literal { ty: None, text } => {
@@ -614,7 +614,7 @@ impl BindingInference<'_, '_> {
                             let term = this.expr(&assertion.predicate, None);
                             this.require(term, &Type::Bool);
                         }
-                        ScopeStatement::TestAssert {
+                        ScopeStatement::Assert {
                             actual, expected, ..
                         } => {
                             // An assertion can anchor an implicit seed through
@@ -722,7 +722,7 @@ impl BindingInference<'_, '_> {
                     .unwrap_or_else(|_| Member::Field(name.clone()));
                 self.member(tuple, field)
             }
-            Expr::MethodCall { name, args } => {
+            Expr::MethodCall { name, args, .. } => {
                 let terms = args
                     .iter()
                     .map(|arg| self.expr(arg, None))
@@ -738,7 +738,7 @@ impl BindingInference<'_, '_> {
                 }
                 result
             }
-            Expr::Call { name, args } | Expr::MapBeforeUse { name, args, .. }
+            Expr::Call { name, args, .. } | Expr::MapBeforeUse { name, args, .. }
                 if self.visible_map(name) =>
             {
                 let args = match expr {
@@ -753,7 +753,7 @@ impl BindingInference<'_, '_> {
                 let array = self.expr(array, None);
                 self.named_map(callback, &[], array)
             }
-            Expr::Call { name, args }
+            Expr::Call { name, args, .. }
             | Expr::ParametricCall { name, args, .. }
             | Expr::MapBeforeUse { name, args, .. } => {
                 self.initializer_needs_result |= binding.is_some()
@@ -787,6 +787,7 @@ impl BindingInference<'_, '_> {
                 iterable,
                 callback,
                 parametrics,
+                ..
             } if self.visible_map(target) => {
                 let (array, _) = self.iterable(iterable);
                 self.named_map(callback, parametrics, array)

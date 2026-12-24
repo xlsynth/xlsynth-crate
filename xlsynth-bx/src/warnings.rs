@@ -165,7 +165,7 @@ impl<'m> WarningCollector<'m> {
         root: &Module,
         linked: Option<&LinkedSources>,
         positions: &BTreeMap<&str, usize>,
-        is_block: impl Fn(&str) -> bool,
+        hardware_callee: impl Fn(&str) -> bool,
     ) -> Vec<BxWarning> {
         let mut warnings = Vec::new();
         let mut local_scope = None;
@@ -197,21 +197,21 @@ impl<'m> WarningCollector<'m> {
                     .hardware
                     .get(block.name.as_str())
                     .copied()
-                    .unwrap_or_else(|| match template_hardware(block, &is_block) {
+                    .unwrap_or_else(|| match template_hardware(block, &hardware_callee) {
                         TemplateHardware::Known(hardware) => hardware,
                         TemplateHardware::ShadowableCall if linked.is_some() => true,
                         TemplateHardware::ShadowableCall => {
-                            // Reuse lexical resolution only if a possible child
-                            // has a same-named local. An unchecked, unresolved
-                            // body is not grounds for suggesting conversion to
-                            // a function.
+                            // Reuse lexical resolution only if a possible
+                            // callee has a same-named local. An unchecked,
+                            // unresolved body is not grounds for suggesting
+                            // conversion to a function.
                             local_scope
                                 .get_or_insert_with(|| UnlinkedBlockScope::new(module))
                                 .as_ref()
                                 .ok()
                                 .and_then(|scope| scope.qualify(block).ok())
                                 .is_none_or(|b| {
-                                    template_hardware(&b, &is_block)
+                                    template_hardware(&b, &hardware_callee)
                                         != TemplateHardware::Known(false)
                                 })
                         }
@@ -256,7 +256,7 @@ impl<'m> WarningCollector<'m> {
     }
 }
 
-/// A child call in an unchecked body can share its spelling with a local
+/// A hardware call in an unchecked body can share its spelling with a local
 /// value. Other bodies can be classified directly from their source.
 #[derive(PartialEq)]
 enum TemplateHardware {
@@ -267,8 +267,8 @@ enum TemplateHardware {
 /// Inspect the source rather than just emitted instances. A child in a
 /// zero-trip unroll, even within an otherwise pure expression, prevents
 /// writing the same body as a function. A callable or value formal shadows
-/// any block with the same name.
-fn template_hardware(block: &Block, is_block: &impl Fn(&str) -> bool) -> TemplateHardware {
+/// any block or asserting helper with the same name.
+fn template_hardware(block: &Block, hardware_callee: &impl Fn(&str) -> bool) -> TemplateHardware {
     let formals: BTreeSet<_> = block
         .callback_params
         .iter()
@@ -279,6 +279,11 @@ fn template_hardware(block: &Block, is_block: &impl Fn(&str) -> bool) -> Templat
     binders.extend(block.clock.iter().cloned());
     binders.extend(block.reset.iter().cloned());
     let mut callees = BTreeSet::new();
+    let mut record = |name| {
+        if !formals.contains(name) && hardware_callee(name) {
+            callees.insert(name);
+        }
+    };
     let mut pending = vec![SourceNode::Expression(&block.output)];
     pending.extend(block.statements.iter().map(SourceNode::Statement));
     while let Some(node) = pending.pop() {
@@ -301,13 +306,16 @@ fn template_hardware(block: &Block, is_block: &impl Fn(&str) -> bool) -> Templat
             SourceNode::Statement(Stmt::LetPattern(binding)) => {
                 bind_pattern(&binding.pattern);
             }
+            SourceNode::Expression(Expr::NamedMap { callback, .. }) => record(callback.as_str()),
+            SourceNode::Expression(Expr::ParametricCall { name, .. }) => record(name.as_str()),
             SourceNode::Expression(
-                Expr::Call { name, .. }
-                | Expr::MapBeforeUse { name, .. }
-                | Expr::ParametricCall { name, .. },
+                Expr::Call { name, args, .. } | Expr::MapBeforeUse { name, args, .. },
             ) => {
-                if !formals.contains(name.as_str()) && is_block(name) {
-                    callees.insert(name.as_str());
+                record(name.as_str());
+                if matches!(name.as_str(), "map" | crate::bx_import::BUILTIN_MAP)
+                    && let [_, Expr::Name(callback)] = args.as_slice()
+                {
+                    record(callback.as_str());
                 }
                 if let SourceNode::Expression(Expr::MapBeforeUse { args, .. }) = node {
                     // Only the ordinary arguments can belong to a child call.
@@ -357,8 +365,8 @@ mod tests {
     #[test]
     fn runtime_assertions_exempt_both_concrete_and_uninstantiated_blocks() -> Result<(), String> {
         let source = r#"
-block checked(x: bool) -> bool { assert!(x); x }
-block checked_template<T>(x: T, en: bool) -> T { if en { assert!(en); } x }
+block checked(x: bool) -> bool { assert!(x, "check_x"); x }
+block checked_template<T>(x: T, en: bool) -> T { if en { assert!(en, "enabled"); } x }
 block value_only(x: bool) -> bool { const_assert!(true); x }
 "#;
         let checked = check_module(&parse_module(source)?)?;
@@ -366,6 +374,30 @@ block value_only(x: bool) -> bool { const_assert!(true); x }
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].declaration, "value_only");
         assert_eq!(warnings[0].kind, super::BxWarningKind::CombinationalBlock);
+        Ok(())
+    }
+
+    #[test]
+    fn unchecked_templates_recognize_asserting_helpers() -> Result<(), String> {
+        let source = r#"
+fn checked(x: u8) -> u8 { assert!(x != 0, "nonzero"); x }
+fn forwarded(x: u8) -> u8 { checked(x) }
+fn pure(x: u8) -> u8 { x }
+fn generic<N: u32>(x: uN[N]) -> uN[N] { assert!(x != 0, "nonzero"); x }
+block generic_call<N: u32>(clk, x: uN[N]) -> uN[N] { generic(x) }
+block mapped<N: u32>(clk, xs: u8[N]) -> u8[N] { map(xs, forwarded) }
+block direct<N: u32>(clk, x: u8) -> u8 { checked(x) + (N as u8) }
+block nested<N: u32>(clk, x: u8) -> u8 { forwarded(x) + (N as u8) }
+block plain<N: u32>(clk, x: u8) -> u8 { pure(x) + (N as u8) }
+block shadow<checked: fn(u8) -> u8>(clk, x: u8) -> u8 { checked(x) }
+"#;
+        let checked = check_module(&parse_module(source)?)?;
+        let names: Vec<_> = checked
+            .warnings()
+            .iter()
+            .map(|w| w.declaration.as_str())
+            .collect();
+        assert_eq!(names, ["plain", "shadow"]);
         Ok(())
     }
 

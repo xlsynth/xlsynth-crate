@@ -571,7 +571,7 @@ block delay(clk, b: bool) -> bool {
     last := b;
     last
 }
-#[test] fn first() { assert!(true); }
+#[test] fn first() { assert!(true, "before_invariant"); }
 #[invariant]
 block delayed(clk, rst, modes: Mode[2]) -> bool {
     let data = modes[0] == Mode::High;
@@ -581,7 +581,7 @@ block delayed(clk, rst, modes: Mode[2]) -> bool {
     #[lemma] let valid_inputs = (modes[1] == Mode::Low) || (modes[1] == Mode::High);
     output == model
 }
-#[test] fn last() { assert!(true); }"#;
+#[test] fn last() { assert!(true, "after_invariant"); }"#;
         let options = BxTestOptions {
             quickcheck: QuickCheckOptions {
                 trials: NonZeroUsize::new(3).unwrap(),

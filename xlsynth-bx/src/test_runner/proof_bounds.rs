@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Model hardware assertions and arbitrary out-of-range results in proof IR.
+//! Model PIR assertions and arbitrary out-of-range results in BX proof IR.
 
 use std::collections::{HashMap, HashSet};
 
-use xlsynth_pir::block_invoke_inline::expand_iterations;
-use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
+use xlsynth_pir::block_invoke_inline::{BlockInvokeInliner, expand_iterations};
+use xlsynth_pir::call_graph::{
+    package_with_reachable_callees, reachable_functions_in_dependency_order,
+};
 use xlsynth_pir::ir::{
     Binop, Fn, NaryOp, Node, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
 };
@@ -17,6 +19,44 @@ use xlsynth_pir_opt::passes::dce::{get_dead_nodes, remove_dead_nodes};
 use xlsynth_pir_opt::passes::ir_fn_rm_asserts::bypass_asserts_in_place;
 
 use super::proof::MAX_PROOF_WORK;
+use crate::lower::block_assertions::bypass_assertion_traces;
+
+/// Expose just the assertion-bearing calls in a function property. The PIR
+/// activation inputs already encode branch guards and iteration order. Keep
+/// pure calls shared, including the node IDs used for bounds diagnostics.
+pub(super) fn function_property(
+    package: &Package,
+    entry: &Fn,
+    asserting: &HashSet<String>,
+) -> Result<Package, String> {
+    let mut proof = package_with_reachable_callees(package, entry)?;
+    if asserting.contains(entry.name.as_str()) {
+        let expanded = BlockInvokeInliner::new(&proof)?.inline_function_where(
+            &entry.name,
+            MAX_PROOF_WORK,
+            |name| asserting.contains(name),
+        )?;
+        proof = package_with_reachable_callees(&proof, &expanded)?;
+    }
+    let mut allocation = ProofAllocation {
+        last_id: package_max_emitted_node_id(&proof),
+        remaining: MAX_PROOF_WORK,
+    };
+    let top = proof.get_top_fn_mut().ok_or("missing function property")?;
+    if top.ret_ty != Type::Bits(1) {
+        return Err("expected a Boolean function property".into());
+    }
+    // Equality failure traces carry diagnostics for concrete replay only.
+    bypass_assertion_traces(top);
+    // Match the transition's data-output layout so both forms use the same
+    // assertion lifting, marked-access instrumentation and model tagging.
+    let result = top.ret_node_ref.ok_or("missing function property result")?;
+    let ty = Type::Tuple(vec![Box::new(Type::Bits(1))]);
+    top.ret_node_ref =
+        Some(allocation.append(top, ty.clone(), NodePayload::Tuple(vec![result]))?);
+    top.ret_ty = ty;
+    Ok(proof)
+}
 
 /// One arbitrary result for a potentially out-of-bounds marked access.
 /// Multiple calls to the same site share its node ID but have distinct slots.

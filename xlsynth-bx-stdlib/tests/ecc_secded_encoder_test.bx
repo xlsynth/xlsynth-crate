@@ -13,16 +13,16 @@ block reset_captures_pending_codeword_and_clears_valid() {
     tick!();
     data := 2;
     tick!();
-    assert!(out.enc_valid);
+    assert!(out.enc_valid, "first_codeword_valid");
     assert_eq(out.enc_codeword, 0x0701);
     // The output stage captures the second word and flushes its valid.
     // The third word enters the input payload register with a flushed valid.
     data := 4;
     tick!(rst: true);
-    assert!(!out.enc_valid);
+    assert!(!out.enc_valid, "reset_clears_output_valid");
     assert_eq(out.enc_codeword, 0x0b02);
     valid := false;
     tick!();
-    assert!(!out.enc_valid);
+    assert!(!out.enc_valid, "reset_flushed_input");
     assert_eq(out.enc_codeword, 0x0b02);
 }

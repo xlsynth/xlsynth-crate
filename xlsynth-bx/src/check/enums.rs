@@ -194,7 +194,7 @@ impl StructTable<'_> {
                         | Expr::Call { name, .. }
                         | Expr::ParametricCall { name, .. }
                         | Expr::MapBeforeUse { name, .. } => record(name),
-                        Expr::MethodCall { name, args } => {
+                        Expr::MethodCall { name, args, .. } => {
                             // Keep forward layouts available as soon as their
                             // helpers have been checked. A dependent receiver
                             // needs the struct's full declaration scope.
@@ -216,7 +216,7 @@ impl StructTable<'_> {
                             record(target);
                             record(callback);
                         }
-                        Expr::Zero(_) if !pending.is_local("zero!") => {
+                        Expr::Zero { .. } if !pending.is_local("zero!") => {
                             record(zero.get_or_insert_with(|| zero_binding(&def.name)));
                         }
                         _ => { /* Other expressions only reference names in their children. */ }
