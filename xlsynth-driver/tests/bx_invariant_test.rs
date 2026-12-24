@@ -12,6 +12,10 @@ use anyhow::Result;
 
 #[path = "bx_invariant/composition.rs"]
 mod composition;
+#[path = "bx_invariant/current_child.rs"]
+mod current_child;
+#[path = "bx_invariant/edge_groups.rs"]
+mod edge_groups;
 
 const PARITY: &str = r#"#[invariant]
 block parity_equivalent(clk, rst, toggle: bool) -> bool {
