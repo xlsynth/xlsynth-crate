@@ -161,13 +161,14 @@ fn match_bit_scan(g: &NodeGraph, node: &Node) -> Option<P> {
             default: Some(default),
         } => match_count_tree(g, *selector, cases, *default, new_bit_count)?,
         // std::clzt pads non-power-of-two widths on the right with ones.
-        // A set bit at the padding boundary preserves CLZ(0).
+        // Empty padding is an identity. Otherwise its top bit must be set
+        // to preserve the count for an all-zero input.
         P::ExtClz { arg, offset: 0, .. } => {
             let [input, pad] = match_concat(g, *arg)?;
             let P::Literal(IrValue::Bits(v)) = &g.get_node(pad).payload else {
                 return None;
             };
-            v.msb().then_some(input)?
+            (v.get_bit_count() == 0 || v.msb()).then_some(input)?
         }
         _ => return None,
     };
@@ -380,7 +381,26 @@ mod tests {
     }
 
     #[test]
-    fn right_padding_preserves_zero_count_only_if_it_starts_with_one() {
+    fn empty_right_padding_is_an_identity() {
+        let f = check(
+            r#"fn f(x: bits[5] id=1) -> bits[3] {
+  pad: bits[0] = literal(value=0, id=2)
+  padded: bits[5] = concat(x, pad, id=3)
+  ret c: bits[3] = ext_clz(padded, offset=0, new_bit_count=3, id=4)
+}"#,
+        );
+        assert_eq!(
+            f.get_node(f.ret_node_ref.unwrap()).payload,
+            P::ExtClz {
+                arg: f.params[0],
+                offset: 0,
+                new_bit_count: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn nonempty_right_padding_preserves_zero_count_only_if_it_starts_with_one() {
         let source = r#"fn f(x: bits[5] id=1) -> bits[4] {
   pad: bits[3] = literal(value=4, id=2)
   padded: bits[8] = concat(x, pad, id=3)
