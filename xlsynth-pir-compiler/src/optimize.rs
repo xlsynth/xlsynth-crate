@@ -11,6 +11,7 @@ use xlsynth_pir::ir::{
     FileTable, Fn, MemberType, NodeGraph, NodePayload, NodeRef, Package, PackageMember,
 };
 use xlsynth_pir_opt::passes::arithmetic_narrowing::narrow_arithmetic;
+use xlsynth_pir_opt::passes::guarded_array_updates::expose_guarded_array_updates;
 use xlsynth_pir_opt::passes::ir_form_maps::{form_maps_in_graph, is_map_candidate};
 use xlsynth_pir_opt::passes::loop_unrolling::unroll_counted_loops;
 use xlsynth_pir_opt::passes::simplify::{
@@ -258,7 +259,24 @@ fn optimize_program(
             &mut inliner.last_id,
             &pure,
         );
+        expose_guarded_array_updates(
+            &mut block.graph,
+            &mut block.params,
+            &mut block.results,
+            &mut inliner.last_id,
+        );
     }
+    // Once all callers have been optimized, guards exposed in callees
+    // cannot be inlined into intermediate positions and simplified again.
+    let mut last_id = inliner.last_id;
+    package.for_each_fn_mut(|f| {
+        expose_guarded_array_updates(
+            &mut f.graph,
+            &mut f.params,
+            f.ret_node_ref.as_mut_slice(),
+            &mut last_id,
+        );
+    });
     Ok(())
 }
 
