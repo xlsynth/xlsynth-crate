@@ -138,3 +138,26 @@ fn pack_hundreds_of_sparse_lanes() -> Result<(), Box<dyn std::error::Error>> {
     );
     Ok(())
 }
+
+#[test]
+fn reuse_a_single_xor_for_repeated_concat_fields() -> Result<(), Box<dyn std::error::Error>> {
+    // The four concats have 32 operand edges but only four source nodes.
+    let f = check(
+        r#"fn f(a: bits[16] id=1, b: bits[16] id=2, c: bits[16] id=3, d: bits[16] id=4) -> bits[128] {
+  aa: bits[128] = concat(a, a, a, a, a, a, a, a, id=5)
+  bb: bits[128] = concat(b, b, b, b, b, b, b, b, id=6)
+  cc: bits[128] = concat(c, c, c, c, c, c, c, c, id=7)
+  dd: bits[128] = concat(d, d, d, d, d, d, d, d, id=8)
+  ret result: bits[128] = xor(aa, bb, cc, dd, id=9)
+}"#,
+    )?;
+    let P::Nary(NaryOp::Concat, fields) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+        panic!("expected a concat of repeated XORs");
+    };
+    assert_eq!(fields, &[fields[0]; 8]);
+    assert_eq!(
+        f.get_node(fields[0]).payload,
+        P::Nary(NaryOp::Xor, f.params.clone())
+    );
+    Ok(())
+}

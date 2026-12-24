@@ -533,10 +533,42 @@ fn fold_and_simplify(g: &mut NodeGraph, roots: &mut [NodeRef]) -> Option<bool> {
     Some(changed || redirected)
 }
 
+/// Reserve existing IDs and bound slice expansion across all wiring rounds.
+fn initialize_wiring(g: &NodeGraph, last_id: &mut usize) -> usize {
+    // Allow slices to expose the existing concat fields once plus linear
+    // growth in the original graph size, shared across all rounds.
+    let mut slice_edges = g.nodes.len();
+    for node in &g.nodes {
+        *last_id = (*last_id).max(node.text_id);
+        if let P::Nary(N::Concat, parts) = &node.payload {
+            slice_edges = slice_edges.saturating_add(parts.len());
+        }
+    }
+    slice_edges
+}
+
+/// Prepare a potential map body. Fixed shifts can hide pure wiring such
+/// as OR-ing shifted byte lanes into a packed word. Run distribution only
+/// when wiring changed, so unrelated kernels keep their original cost.
+/// Supply the largest node ID across all graphs sharing the package.
+pub fn simplify_callee_for_map(f: &mut xlsynth_pir::ir::Fn, last_id: &mut usize) {
+    let roots = f.ret_node_ref.as_mut_slice();
+    let g = &mut f.graph;
+    if fold_and_simplify(g, roots).is_none() {
+        return;
+    }
+    let mut slice_edges = initialize_wiring(g, last_id);
+    let max_nodes = g.nodes.len().saturating_mul(2);
+    if bitvector_wiring::simplify(g, &mut f.params, roots, last_id, &mut slice_edges) {
+        bitwise_simplification::simplify(g, &mut f.params, roots, last_id, max_nodes);
+        // Forward identities and fold any constant fields exposed by wiring.
+        fold_and_simplify(g, roots);
+    }
+    dce::remove_dead_graph_nodes(g, &mut f.params, roots);
+}
+
 /// Run one forward simplification pass and prune dead operations. Remap all
 /// parameters and result slots, preserving tuple projections of calls.
-/// This exposes simpler callees before map formation without running
-/// the bitwise rewrites that can change the cost of a bit-sliced kernel.
 pub fn simplify_graph(g: &mut NodeGraph, params: &mut [NodeRef], roots: &mut [NodeRef]) {
     if fold_and_simplify(g, roots).is_some() {
         dce::remove_dead_graph_nodes(g, params, roots);
@@ -554,15 +586,7 @@ pub fn optimize_graph(
     roots: &mut [NodeRef],
     last_id: &mut usize,
 ) {
-    // Allow slices to expose the existing concat fields once plus linear
-    // growth in the original graph size, shared across all rounds.
-    let mut slice_edges = g.nodes.len();
-    for node in &g.nodes {
-        *last_id = (*last_id).max(node.text_id);
-        if let P::Nary(N::Concat, parts) = &node.payload {
-            slice_edges = slice_edges.saturating_add(parts.len());
-        }
-    }
+    let mut slice_edges = initialize_wiring(g, last_id);
     // Keep a single expansion limit across all rounds.
     let max_nodes = g.nodes.len().saturating_mul(2);
     while let Some(mut changed) = fold_and_simplify(g, roots) {

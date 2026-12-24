@@ -17,10 +17,11 @@ needed by indexed array register updates stay inline. Blocks containing
 assertions, covers or traces follow the same rules. A caller that already
 flattened the package, including the BX test runner, uses one block graph.
 
-Before forming maps, the JIT makes one forward simplification pass and
-removes dead operations. This can expose functions suitable for bit-sliced
-execution, for example by eliminating a shift by zero. The compiler groups
-independent calls in the entry graph for both functions and blocks.
+Before forming maps, the JIT simplifies the entry graph and its callees
+and removes dead operations. It rewrites fixed shifts and slices in
+potential map bodies so packing fields with shifts and ORs can become a
+concat that the bit-sliced backend supports. The compiler groups independent
+calls in the entry graph for both functions and blocks.
 
 After forming maps, the JIT unrolls each eligible static counted loop
 with at most 65,536 iterations. Each iteration becomes a call with a

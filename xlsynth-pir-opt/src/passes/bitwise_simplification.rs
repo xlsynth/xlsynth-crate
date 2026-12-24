@@ -188,8 +188,14 @@ pub(super) fn simplify(
     let mut plans = Vec::new();
     let mut space = max_nodes.saturating_sub(g.nodes.len());
     let initial_space = space;
-    // Allow one visit to collect and another to emit each input field.
-    let mut visits = max_nodes.saturating_mul(2);
+    // A concat can repeat one source many times. Count live operand edges
+    // as well as nodes, allowing one visit to collect and one to emit each
+    // field. Keep the limit on newly allocated nodes independent.
+    let mut visits = use_counts
+        .iter()
+        .copied()
+        .fold(g.nodes.len(), usize::saturating_add)
+        .saturating_mul(2);
     let mut flattened = false;
     // Walk from roots to leaves. A child consumed here is never expanded
     // twice, including diamond graphs and very long reduction chains.

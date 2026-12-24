@@ -122,6 +122,73 @@ fn batch_prefilter_checks_the_simplified_two_input_body() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn shifted_byte_packing_forms_a_batched_map() -> Result<(), Box<dyn std::error::Error>> {
+    // Twelve adds provide enough work to batch. The shifts are unsupported
+    // by the bit-sliced backend, so packing must simplify before map formation.
+    let mut ir = String::from("package packing\nfn broadcast(x: bits[8] id=1) -> bits[128] {\n");
+    let mut byte = String::from("x");
+    for id in 2..=13 {
+        writeln!(ir, "  a{id}: bits[8] = add({byte}, x, id={id})")?;
+        byte = format!("a{id}");
+    }
+    writeln!(
+        ir,
+        "  y: bits[128] = zero_ext({byte}, new_bit_count=128, id=14)"
+    )?;
+    let mut fields = vec![String::from("y")];
+    for i in 1..16 {
+        writeln!(
+            ir,
+            r#"  k{i}: bits[8] = literal(value={}, id={})
+  s{i}: bits[128] = shll(y, k{i}, id={})"#,
+            8 * i,
+            14 + 2 * i,
+            15 + 2 * i
+        )?;
+        fields.push(format!("s{i}"));
+    }
+    writeln!(
+        ir,
+        r#"  ret r: bits[128] = or({}, id=46)
+}}
+top fn f(xs: bits[512] id=47) -> bits[128][64] {{"#,
+        fields.join(", ")
+    )?;
+    let mut results = Vec::new();
+    for i in 0..64 {
+        writeln!(
+            ir,
+            r#"  x{i}: bits[8] = bit_slice(xs, start={}, width=8, id={})
+  v{i}: bits[128] = invoke(x{i}, to_apply=broadcast, id={})"#,
+            8 * i,
+            48 + 2 * i,
+            49 + 2 * i
+        )?;
+        results.push(format!("v{i}"));
+    }
+    writeln!(
+        ir,
+        "  ret ys: bits[128][64] = array({}, id=176)\n}}",
+        results.join(", ")
+    )?;
+    let package = Parser::new(&ir).parse_and_verify_package()?;
+    let body = package.get_fn("broadcast").ok_or("missing broadcast")?;
+    assert!(!crate::is_batch_candidate(body));
+    assert!(crate::is_batch_candidate_after_simplification(
+        body.clone()
+    )?);
+    let compiler = PirFunctionCompiler::compile_package(&package)?;
+    if crate::batch::SUPPORTED {
+        assert_eq!(compiler.batched_sites, 64);
+    }
+    let inputs = [IrValue::parse_typed("bits[512]:0xff807f0100")?];
+    let top = package.get_top_fn().ok_or("missing top")?;
+    let expected = xlsynth_pir::ir_eval::eval_fn_in_package_value(&package, top, &inputs);
+    assert_eq!(compiler.run_ir_values(&inputs)?, expected);
+    Ok(())
+}
+
+#[test]
 fn wave_boundaries_partial_vectors_and_scalar_fallback() {
     // Count original calls handled by kernels across both groups. Two
     // 67-element maps cover 134 calls, including both three-element tails.
