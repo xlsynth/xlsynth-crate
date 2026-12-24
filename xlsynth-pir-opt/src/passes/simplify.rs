@@ -6,7 +6,7 @@
 
 use super::{
     append_operation, bit_scan_conversion, bitvector_wiring, bitwise_simplification, cse, dce,
-    rebuild_graph_with_insertions, select_predicates, select_sinking,
+    priority_select_simplification, rebuild_graph_with_insertions, select_sinking,
 };
 use smallvec::SmallVec;
 use xlsynth_pir::ir::{
@@ -25,7 +25,7 @@ const MAX_LOOKBACK: usize = 512;
 // a shared concat for each slice.
 const MAX_CONCAT_PARTS: usize = 512;
 
-fn match_literal_bits(g: &NodeGraph, r: NodeRef) -> Option<&IrBits> {
+pub(super) fn match_literal_bits(g: &NodeGraph, r: NodeRef) -> Option<&IrBits> {
     match &g.get_node(r).payload {
         P::Literal(IrValue::Bits(v)) => Some(v),
         _ => None,
@@ -531,13 +531,6 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
             Some(make_identity(y))
         }
         P::Nary(op @ (N::And | N::Or | N::Xor), args) => {
-            // A direct membership test can still simplify when the tag has
-            // too many users to sink its individual comparisons.
-            if *op == N::Or
-                && let Some(selection) = select_predicates::simplify(g, args)
-            {
-                return Some(selection);
-            }
             // Absorption: p | (p & q) = p, and its dual.
             if let &[a, b] = args.as_slice()
                 && matches!(op, N::And | N::Or)
@@ -661,82 +654,17 @@ fn match_power_of_two(bits: &IrBits) -> Option<usize> {
         .then(|| index * u64::BITS as usize + limb.trailing_zeros() as usize)
 }
 
-/// A priority select with one alternative to the default. Either a
-/// particular case must win, or every set bit selects the same value.
-#[derive(Clone, Copy)]
-enum SparsePriority {
-    Single(usize),
-    Any,
-}
-
-impl SparsePriority {
-    fn find(cases: &[NodeRef], default: NodeRef) -> Option<Self> {
-        let mut distinct = cases.iter().enumerate().filter(|(_, r)| **r != default);
-        let (index, case) = distinct.next()?;
-        if distinct.next().is_none() {
-            Some(Self::Single(index))
-        } else if cases.iter().all(|r| r == case) {
-            Some(Self::Any)
-        } else {
-            None
-        }
-    }
-
-    /// Reserve the predicate and, for a lower-priority case, its low
-    /// selector bits and the constant they must match.
-    fn extra_nodes(self) -> usize {
-        match self {
-            Self::Single(0) | Self::Any => 1,
-            Self::Single(_) => 3,
-        }
-    }
-}
-
-/// Prefer OR/NOR for a Boolean prefix. After a gap the first set bit
-/// can shadow later hits, so only the sparse rule may still apply.
-fn match_priority_prefix(g: &NodeGraph, cases: &[NodeRef], default: NodeRef) -> Option<Expansion> {
-    let fallback = match_literal_bits(g, default)?;
-    let mut width = 0;
-    for (i, &case) in cases.iter().enumerate() {
-        if match_literal_bits(g, case)? != fallback {
-            if i != width {
-                return None;
-            }
-            width += 1;
-        }
-    }
-    Some(Expansion::PriorityPrefix {
-        width,
-        invert: !fallback.is_zero(),
-    })
-}
-
 /// Rewrites requiring new operands. Collect them during the forward sweep
 /// and insert all their dependencies in one graph rebuild.
 enum Expansion {
     ConditionalUpdate { update_arm: usize },
     UnsignedRemainder { width: usize },
-    PriorityPrefix { width: usize, invert: bool },
-    SparsePriority(SparsePriority),
     CombineNonzero { values: Vec<NodeRef>, zero: NodeRef },
 }
 
 impl Expansion {
     /// Plan only local matches. A shared array update must not be duplicated.
     fn find(g: &NodeGraph, r: NodeRef, uses: &[usize]) -> Option<Self> {
-        if let P::PrioritySel {
-            cases,
-            default: Some(default),
-            ..
-        } = &g.get_node(r).payload
-        {
-            if g.get_node_ty(r) == &Type::Bits(1)
-                && let Some(prefix) = match_priority_prefix(g, cases, *default)
-            {
-                return Some(prefix);
-            }
-            return SparsePriority::find(cases, *default).map(Self::SparsePriority);
-        }
         // (x != 0) || (y != 0) is (x | y) != 0. Merge only single-use
         // tests of equal-width scalars, so we remove the original comparisons.
         if let P::Nary(N::Or, terms) = &g.get_node(r).payload
@@ -860,118 +788,6 @@ fn simplify_conditional_update(
     });
 }
 
-/// Select the exceptional value only when its case wins. For case i
-/// the low i+1 bits must equal 1 << i, even if later bits are also set.
-fn simplify_sparse_priority(
-    g: &mut NodeGraph,
-    node: &Node,
-    plan: SparsePriority,
-    last_id: &mut usize,
-) -> P {
-    let P::PrioritySel {
-        selector,
-        ref cases,
-        default: Some(default),
-    } = node.payload
-    else {
-        unreachable!("planned sparse priority select")
-    };
-    let mut insert =
-        |width, payload| append_operation(g, Type::Bits(width), payload, &node.pos, last_id);
-    let (predicate, case) = match plan {
-        SparsePriority::Any => (insert(1, P::Unop(Unop::OrReduce, selector)), cases[0]),
-        SparsePriority::Single(index) => {
-            let width = index + 1;
-            let low = if width == cases.len() {
-                selector
-            } else {
-                insert(
-                    width,
-                    P::BitSlice {
-                        arg: selector,
-                        start: 0,
-                        width,
-                    },
-                )
-            };
-            let hit = if width == 1 {
-                low
-            } else {
-                let value = IrBits::from_lsb_fn(width, |bit| bit == index);
-                let target = insert(width, P::Literal(IrValue::Bits(value)));
-                insert(1, P::Binop(B::Eq, low, target))
-            };
-            (hit, cases[index])
-        }
-    };
-    P::Sel {
-        selector: predicate,
-        cases: vec![default, case],
-        default: None,
-    }
-}
-
-/// Test whether any of the highest-priority selector bits are set.
-/// For a true default the prefix returns false, so negate the test.
-fn simplify_priority_prefix(
-    g: &mut NodeGraph,
-    node: &Node,
-    width: usize,
-    invert: bool,
-    last_id: &mut usize,
-) -> P {
-    let P::PrioritySel {
-        selector,
-        default: Some(default),
-        ..
-    } = node.payload
-    else {
-        unreachable!("planned priority select")
-    };
-    if width == 0 {
-        return make_identity(default);
-    }
-    // The least significant bit has highest priority. Reuse the original
-    // predicates when the selector was assembled MSB first by concat.
-    if let P::Nary(N::Concat, parts) = &g.get_node(selector).payload
-        && parts.len() >= width
-    {
-        let hits = &parts[parts.len() - width..];
-        if hits.iter().all(|&r| g.get_node_ty(r) == &Type::Bits(1)) {
-            return match hits {
-                &[bit] => P::Unop(if invert { Unop::Not } else { Unop::Identity }, bit),
-                _ => P::Nary(if invert { N::Nor } else { N::Or }, hits.to_vec()),
-            };
-        }
-    }
-    // For a packed selector, reduce just the low bits of interest.
-    let low = if width == get_bit_width(g, selector) {
-        selector
-    } else {
-        append_operation(
-            g,
-            Type::Bits(width),
-            P::BitSlice {
-                arg: selector,
-                start: 0,
-                width,
-            },
-            &node.pos,
-            last_id,
-        )
-    };
-    if width == 1 {
-        return P::Unop(if invert { Unop::Not } else { Unop::Identity }, low);
-    }
-    let any = P::Unop(Unop::OrReduce, low);
-    if invert {
-        let hit = append_operation(g, Type::Bits(1), any, &node.pos, last_id);
-        P::Unop(Unop::Not, hit)
-    } else {
-        any
-    }
-}
-
 /// Replace `x % 2^k` with the zero-extended low k bits of x. A later slice
 /// simplification can look through an extension exposed by inlining.
 fn simplify_remainder(g: &mut NodeGraph, node: &mut Node, width: usize, last_id: &mut usize) {
@@ -997,14 +813,6 @@ fn simplify_remainder(g: &mut NodeGraph, node: &mut Node, width: usize, last_id:
     node.replace_payload(P::ZeroExt { arg, new_bit_count });
 }
 
-/// State retained from the forward sweep. Use counts include forwarded
-/// references, conservatively treating their old sources as shared.
-struct Sweep {
-    changed: bool,
-    uses: Vec<usize>,
-    first_sink: Option<usize>,
-}
-
 /// Rebuild once per sweep, preserving node order and package-wide IDs.
 fn apply_expansions(
     g: &mut NodeGraph,
@@ -1012,57 +820,17 @@ fn apply_expansions(
     roots: &mut [NodeRef],
     last_id: &mut usize,
     expansions: &mut Vec<(NodeRef, Expansion)>,
-    sweep: &Sweep,
-    max_nodes: usize,
 ) -> bool {
-    // Combining selects requires their original shared selector. Defer
-    // priority rewrites until sinking has finished, and bound the number
-    // of additional predicates introduced for sparse selections.
-    let mut spare = max_nodes.saturating_sub(g.nodes.len());
-    let mut extra = 0;
-    expansions.retain(|(_, plan)| {
-        let cost = match plan {
-            Expansion::PriorityPrefix { .. } if sweep.first_sink.is_some() => return false,
-            Expansion::SparsePriority(p) => {
-                let cost = p.extra_nodes();
-                if sweep.first_sink.is_some() || cost > spare {
-                    return false;
-                }
-                spare -= cost;
-                cost
-            }
-            Expansion::PriorityPrefix { .. } | Expansion::ConditionalUpdate { .. } => 2,
-            Expansion::CombineNonzero { .. } | Expansion::UnsignedRemainder { .. } => 1,
-        };
-        extra += cost;
-        true
-    });
-    if expansions.is_empty() && sweep.first_sink.is_none() {
+    if expansions.is_empty() {
         return false;
     }
+    let extra = expansions.len() * 2;
     let mut plans = expansions.drain(..).peekable();
-    let mut remapped_uses = Vec::new();
     rebuild_graph_with_insertions(g, params, roots, extra, |g, i, node, mapping| {
-        let expansion = plans.next_if(|(r, _)| r.index == i);
-        // Match against the rebuilt prefix. A chain of operations on
-        // one select should sink in a single walk through the graph.
-        if sweep.first_sink.is_some_and(|first| i >= first)
-            && sweep.uses[i] != 0
-            && let Some(plan) = select_sinking::ScalarPlan::find(g, node, &remapped_uses)
-        {
-            plan.apply(g, node, last_id);
-        } else if let Some((_, plan)) = expansion {
+        if let Some((_, plan)) = plans.next_if(|(r, _)| r.index == i) {
             match plan {
                 Expansion::ConditionalUpdate { update_arm } => {
                     simplify_conditional_update(g, node, update_arm, last_id)
-                }
-                Expansion::PriorityPrefix { width, invert } => {
-                    let result = simplify_priority_prefix(g, node, width, invert, last_id);
-                    node.replace_payload(result);
-                }
-                Expansion::SparsePriority(plan) => {
-                    let result = simplify_sparse_priority(g, node, plan, last_id);
-                    node.replace_payload(result);
                 }
                 Expansion::CombineNonzero { values, zero } => {
                     let z = mapping[zero.index];
@@ -1081,11 +849,6 @@ fn apply_expansions(
                 }
             }
         }
-        if sweep.first_sink.is_some() {
-            // Inserted dependencies are private to the new operation.
-            remapped_uses.resize(g.nodes.len(), 1);
-            remapped_uses.push(sweep.uses[i]);
-        }
     });
     true
 }
@@ -1096,8 +859,7 @@ fn fold_and_simplify(
     g: &mut NodeGraph,
     roots: &mut [NodeRef],
     mut expansions: Option<&mut Vec<(NodeRef, Expansion)>>,
-) -> Option<Sweep> {
-    let mut first_sink = None;
+) -> Option<bool> {
     let mut uses = compute_live_use_counts(g, roots)?;
     let mut changed = reconstruct_arrays(g, &uses);
     if changed {
@@ -1129,23 +891,14 @@ fn fold_and_simplify(
         {
             g.nodes[r.index].replace_payload(literal);
             changed = true;
-        } else if let Some(plans) = &mut expansions {
-            if first_sink.is_none()
-                && select_sinking::ScalarPlan::find(g, g.get_node(r), &uses).is_some()
-            {
-                first_sink = Some(r.index);
-            }
-            if let Some(plan) = Expansion::find(g, r, &uses) {
-                plans.push((r, plan));
-            }
+        } else if let Some(plans) = &mut expansions
+            && let Some(plan) = Expansion::find(g, r, &uses)
+        {
+            plans.push((r, plan));
         }
         None
     });
-    Some(Sweep {
-        changed: changed || redirected,
-        uses,
-        first_sink,
-    })
+    Some(changed || redirected)
 }
 
 /// Reserve existing IDs and bound slice expansion across all wiring rounds.
@@ -1225,20 +978,17 @@ pub fn optimize_graph_with_pure_callees(
     // Keep a single expansion limit across all rounds.
     let max_nodes = g.nodes.len().saturating_mul(2);
     let mut expansions = Vec::new();
-    while let Some(sweep) = fold_and_simplify(g, roots, Some(&mut expansions)) {
-        let mut changed = sweep.changed;
-        changed |= apply_expansions(
-            g,
-            params,
-            roots,
-            last_id,
-            &mut expansions,
-            &sweep,
-            max_nodes,
-        );
+    while let Some(mut changed) = fold_and_simplify(g, roots, Some(&mut expansions)) {
+        changed |= apply_expansions(g, params, roots, last_id, &mut expansions);
+        // Merge duplicate constructors and projections before counting
+        // their uses to decide which tuple selects to split.
         changed |= cse::eliminate(g, roots, &is_pure);
-        changed |= bit_scan_conversion::recognize_bit_scans(g);
+        // Project fields so scalar users can combine matching arms before
+        // priority simplification rewrites their shared selector.
         changed |= select_sinking::sink_tuple_projections(g, params, roots, last_id, max_nodes);
+        changed |= select_sinking::sink_scalar_operations(g, params, roots, last_id);
+        changed |= priority_select_simplification::simplify(g, params, roots, last_id, max_nodes);
+        changed |= bit_scan_conversion::recognize_bit_scans(g);
         changed |=
             bitvector_wiring::simplify(g, params, roots, last_id, &mut slice_edges, max_nodes);
         changed |= bitwise_simplification::simplify(g, params, roots, last_id, max_nodes);
@@ -1414,17 +1164,12 @@ mod tests {
         )
         .parse_fn()
         .unwrap();
-        let mut plans = Vec::new();
         let roots = f.ret_node_ref.as_mut_slice();
-        let sweep = fold_and_simplify(&mut f.graph, roots, Some(&mut plans)).unwrap();
-        assert!(apply_expansions(
+        assert!(select_sinking::sink_scalar_operations(
             &mut f.graph,
             &mut f.params,
             roots,
             &mut 7,
-            &mut plans,
-            &sweep,
-            usize::MAX
         ));
         let P::Sel { cases, .. } = &f.graph.get_node(roots[0]).payload else {
             panic!("the final operation should already be a select");

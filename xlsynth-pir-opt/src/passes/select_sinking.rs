@@ -9,14 +9,14 @@ mod scalar;
 mod tests;
 mod tuple;
 
-pub(super) use scalar::ScalarPlan;
+pub(super) use scalar::sink_scalar_operations;
 pub(super) use tuple::sink_tuple_projections;
 
 use xlsynth_pir::ir::{NodePayload as P, NodeRef};
 
 /// Two selects with the same shape always choose the same arm.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Shape {
+struct SelectShape {
     selector: NodeRef,
     priority: bool,
     count: usize,
@@ -26,13 +26,13 @@ struct Shape {
 /// A nonempty select borrowed from the graph during planning or rewriting.
 #[derive(Clone, Copy)]
 struct Select<'a> {
-    shape: Shape,
+    shape: SelectShape,
     cases: &'a [NodeRef],
     default: Option<NodeRef>,
 }
 
 impl<'a> Select<'a> {
-    fn from_payload(payload: &'a P) -> Option<Self> {
+    fn match_payload(payload: &'a P) -> Option<Self> {
         let (selector, cases, default, priority) = match payload {
             P::Sel {
                 selector,
@@ -50,7 +50,7 @@ impl<'a> Select<'a> {
             return None;
         }
         Some(Self {
-            shape: Shape {
+            shape: SelectShape {
                 selector,
                 priority,
                 count: cases.len(),
@@ -75,7 +75,7 @@ impl<'a> Select<'a> {
     }
 }
 
-impl Shape {
+impl SelectShape {
     fn arm_count(self) -> usize {
         self.count + usize::from(self.has_default)
     }

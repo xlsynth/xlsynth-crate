@@ -283,11 +283,11 @@ fn select_kind_is_part_of_the_match() {
 }
 
 #[test]
-fn preserve_the_shared_decoder_for_many_independent_queries() {
-    // Sinking eight comparisons into this nine-way decoder would turn
-    // one priority chain into eight different priority chains.
+fn count_the_default_when_limiting_sinks_through_a_shared_decoder() {
+    // Eight cases times eight uses fits the limit of 64 exactly. Including
+    // the default would require folding 72 arms, so keep one shared decoder.
     let f = check(
-        r#"fn f(s: bits[9] id=1) -> bits[8] {
+        r#"fn f(s: bits[8] id=1) -> bits[8] {
   a: bits[4] = literal(value=0, id=2)
   b: bits[4] = literal(value=1, id=3)
   c: bits[4] = literal(value=2, id=4)
@@ -297,7 +297,7 @@ fn preserve_the_shared_decoder_for_many_independent_queries() {
   g: bits[4] = literal(value=6, id=8)
   h: bits[4] = literal(value=7, id=9)
   i: bits[4] = literal(value=8, id=10)
-  op: bits[4] = priority_sel(s, cases=[a, b, c, d, e, f, g, h, i], default=i, id=11)
+  op: bits[4] = priority_sel(s, cases=[a, b, c, d, e, f, g, h], default=i, id=11)
   t0: bits[1] = eq(op, a, id=12)
   t1: bits[1] = eq(op, b, id=13)
   t2: bits[1] = eq(op, c, id=14)
@@ -308,8 +308,8 @@ fn preserve_the_shared_decoder_for_many_independent_queries() {
   t7: bits[1] = eq(op, h, id=19)
   ret out: bits[8] = concat(t7, t6, t5, t4, t3, t2, t1, t0, id=20)
 }"#,
-        &(0..512u64)
-            .map(|s| u64::from(1u8.checked_shl(s.trailing_zeros()).unwrap_or(0)))
+        &(0..256u64)
+            .map(|s| s & s.wrapping_neg())
             .collect::<Vec<_>>(),
     );
     assert_eq!(
@@ -318,6 +318,28 @@ fn preserve_the_shared_decoder_for_many_independent_queries() {
             .filter(|n| matches!(n.payload, P::PrioritySel { .. }))
             .count(),
         1
+    );
+}
+
+#[test]
+fn combine_projected_priority_fields_before_simplifying_each_field() {
+    // The fields indicate which case won. Their OR tests for any match,
+    // including when both selector bits are set.
+    let f = check(
+        r#"fn f(s: bits[2] id=1) -> bits[1] {
+  a: (bits[1], bits[1]) = literal(value=(1, 0), id=2)
+  b: (bits[1], bits[1]) = literal(value=(0, 1), id=3)
+  z: (bits[1], bits[1]) = literal(value=(0, 0), id=4)
+  pick: (bits[1], bits[1]) = priority_sel(s, cases=[a, b], default=z, id=5)
+  x: bits[1] = tuple_index(pick, index=0, id=6)
+  y: bits[1] = tuple_index(pick, index=1, id=7)
+  ret result: bits[1] = or(x, y, id=8)
+}"#,
+        &[0, 1, 1, 1],
+    );
+    assert_eq!(
+        f.get_node(f.ret_node_ref.unwrap()).payload,
+        P::Unop(Unop::OrReduce, f.params[0])
     );
 }
 
@@ -460,12 +482,16 @@ fn split_returned_nested_tuples_when_the_default_reuses_an_arm() {
 }
 
 #[test]
-fn keep_dense_repeated_arms_when_splitting_would_duplicate_case_lists() {
+fn merge_equivalent_arms_before_pricing_a_tuple_split() {
+    // Each constructor is initially single-use. Once CSE reveals the two
+    // repeated arms, separate selects would duplicate the dense case list.
     let f = check_tuple(
         r#"fn f(s: bits[2] id=1, a: bits[8] id=2, b: bits[8] id=3) -> (bits[8], bits[8]) {
   ab: (bits[8], bits[8]) = tuple(a, b, id=4)
   ba: (bits[8], bits[8]) = tuple(b, a, id=5)
-  ret pick: (bits[8], bits[8]) = sel(s, cases=[ab, ba, ba, ab], id=6)
+  ab2: (bits[8], bits[8]) = tuple(a, b, id=6)
+  ba2: (bits[8], bits[8]) = tuple(b, a, id=7)
+  ret pick: (bits[8], bits[8]) = sel(s, cases=[ab, ba, ba2, ab2], id=8)
 }"#,
     );
     assert!(matches!(

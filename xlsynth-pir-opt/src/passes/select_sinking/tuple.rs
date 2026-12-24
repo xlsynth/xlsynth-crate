@@ -2,7 +2,7 @@
 
 //! Plan tuple projections together to bound duplication across fields.
 
-use super::{Select, Shape};
+use super::{Select, SelectShape};
 use crate::passes::{append_operation, rebuild_graph_with_insertions};
 use std::collections::HashMap;
 use std::convert::identity;
@@ -14,7 +14,7 @@ use xlsynth_pir::live_graph::compute_live_use_counts;
 /// the next simplification round folds literal projections and merges aliases.
 fn project_field(
     g: &mut NodeGraph,
-    shape: Shape,
+    shape: SelectShape,
     mut arms: Vec<NodeRef>,
     index: usize,
     ty: &Type,
@@ -38,7 +38,7 @@ fn project_field(
 
 /// Where to perform a field split on the original graph.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Plan {
+enum TupleSinkingPlan {
     Keep,
     ProjectUsers,
     ProjectField,
@@ -48,7 +48,7 @@ enum Plan {
 /// A constructor repeated in several arms can still disappear when this
 /// selection is its only user. Compare each distinct constructor once and
 /// forward common fields without cloning the entire case list for them.
-fn plan_repeated_arms(
+fn find_common_tuple_fields(
     g: &NodeGraph,
     select: Select<'_>,
     uses: &[usize],
@@ -104,7 +104,7 @@ pub(in crate::passes) fn sink_tuple_projections(
     if !g
         .nodes
         .iter()
-        .any(|n| matches!(n.ty, Type::Tuple(_)) && Select::from_payload(&n.payload).is_some())
+        .any(|n| matches!(n.ty, Type::Tuple(_)) && Select::match_payload(&n.payload).is_some())
     {
         return false;
     }
@@ -120,7 +120,7 @@ pub(in crate::passes) fn sink_tuple_projections(
         }
     }
 
-    let mut plans = vec![Plan::Keep; g.nodes.len()];
+    let mut plans = vec![TupleSinkingPlan::Keep; g.nodes.len()];
     let mut common_fields = HashMap::new();
     let mut space = max_nodes.saturating_sub(g.nodes.len());
     let mut extra = 0;
@@ -130,15 +130,15 @@ pub(in crate::passes) fn sink_tuple_projections(
             continue;
         }
         if let P::TupleIndex { tuple, .. } = node.payload
-            && plans[tuple.index] == Plan::ProjectUsers
+            && plans[tuple.index] == TupleSinkingPlan::ProjectUsers
         {
-            plans[i] = Plan::ProjectField;
+            plans[i] = TupleSinkingPlan::ProjectField;
             continue;
         }
         let Type::Tuple(fields) = &node.ty else {
             continue;
         };
-        let Some(select) = Select::from_payload(&node.payload) else {
+        let Some(select) = Select::match_payload(&node.payload) else {
             continue;
         };
         if fields.is_empty() {
@@ -152,7 +152,7 @@ pub(in crate::passes) fn sink_tuple_projections(
             // Let inner selects simplify independently first.
             if arms
                 .clone()
-                .any(|r| Select::from_payload(&g.get_node(r).payload).is_some())
+                .any(|r| Select::match_payload(&g.get_node(r).payload).is_some())
             {
                 continue;
             }
@@ -163,7 +163,7 @@ pub(in crate::passes) fn sink_tuple_projections(
             if cost > space {
                 continue;
             }
-            plans[i] = Plan::ProjectUsers;
+            plans[i] = TupleSinkingPlan::ProjectUsers;
             extra += arms.filter(|&r| !constructed(r)).count() * projections[i];
             cost
         } else {
@@ -173,7 +173,7 @@ pub(in crate::passes) fn sink_tuple_projections(
             if fields.len() > space
                 || !arms
                     .clone()
-                    .all(|r| constructed(r) || plans[r.index] == Plan::SplitTuple)
+                    .all(|r| constructed(r) || plans[r.index] == TupleSinkingPlan::SplitTuple)
             {
                 continue;
             }
@@ -181,12 +181,12 @@ pub(in crate::passes) fn sink_tuple_projections(
                 if uses[i] != 1 {
                     continue;
                 }
-                let Some(common) = plan_repeated_arms(g, select, &uses) else {
+                let Some(common) = find_common_tuple_fields(g, select, &uses) else {
                     continue;
                 };
                 common_fields.insert(i, common);
             }
-            plans[i] = Plan::SplitTuple;
+            plans[i] = TupleSinkingPlan::SplitTuple;
             extra += fields.len();
             fields.len()
         };
@@ -199,12 +199,12 @@ pub(in crate::passes) fn sink_tuple_projections(
     rebuild_graph_with_insertions(g, params, roots, extra, |g, i, node, mapping| {
         match plans[i] {
             // Projected selects keep their identity until DCE removes them.
-            Plan::Keep | Plan::ProjectUsers => {}
-            Plan::ProjectField => {
+            TupleSinkingPlan::Keep | TupleSinkingPlan::ProjectUsers => {}
+            TupleSinkingPlan::ProjectField => {
                 let P::TupleIndex { tuple, index } = node.payload else {
                     unreachable!("planned projection")
                 };
-                let select = Select::from_payload(&g.get_node(tuple).payload)
+                let select = Select::match_payload(&g.get_node(tuple).payload)
                     .expect("planned tuple selection");
                 let p = project_field(
                     g,
@@ -217,11 +217,11 @@ pub(in crate::passes) fn sink_tuple_projections(
                 );
                 node.replace_payload(p);
             }
-            Plan::SplitTuple => {
+            TupleSinkingPlan::SplitTuple => {
                 let Type::Tuple(types) = &node.ty else {
                     unreachable!("planned tuple")
                 };
-                let select = Select::from_payload(&node.payload).expect("planned tuple selection");
+                let select = Select::match_payload(&node.payload).expect("planned tuple selection");
                 let mut fields = Vec::with_capacity(types.len());
                 let common = common_fields.get(&i);
                 for (index, ty) in types.iter().enumerate() {
