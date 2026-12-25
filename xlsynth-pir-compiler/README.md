@@ -162,11 +162,44 @@ committed state without writing it. An event continuation saves the
 in-place state for recovery when a commit can fail. Snapshots read
 committed registers in preorder across both layouts.
 
-For a standalone function, `PirFunctionCompiler::in_place_parameter()`
-returns the array argument index when the compiler can update it directly.
-Pass its writable native address separately to `run_native_in_place` and
-pass the remaining inputs in declaration order. Borrowed calls continue
-to leave all inputs unchanged.
+## Repeated function calls
+
+`PirFunctionCompiler::new_continuation()` allocates the native inputs,
+result, scratch and event context once. Multiple continuations can share
+compiled code. Inputs start at zero and keep their values between calls.
+When `in_place_parameter()` returns `Some(i)`, the result replaces input
+`i` in the same allocation. Set that input again to restart from the
+original value.
+
+For example, given a compiled array update function with arguments
+`(index, array, value)` that can update argument 1 in place, each write
+sees the preceding writes. This example assumes at least one write.
+
+```rust
+assert_eq!(jit.in_place_parameter(), Some(1));
+let mut call = jit.new_continuation();
+call.set_input(1, &initial_array)?;
+for (index, value) in writes {
+    call.set_input(0, &index)?;
+    call.set_input(2, &value)?;
+    let events = call.run()?;
+    assert!(events.assertion_failures.is_empty());
+}
+let updated_array = call.result()?;
+```
+
+`run()` reports events from this invocation only. Use
+`new_continuation_with_options` to collect covers and traces. To avoid
+typed conversions, write native bytes through `input_buffer_mut(i)?` and
+borrow the result through `result_buffer()?`. Editing an input invalidates
+the previous result. The next run checks unused high bits of edited
+native inputs.
+
+For caller-owned storage, pass the writable array address separately
+to `run_native_in_place` and pass the remaining inputs in declaration
+order. Borrowed calls continue to leave all inputs unchanged.
+
+## Internal calling convention
 
 Internal PIR functions and retained blocks eligible for direct calls take
 scalar inputs through 64 bits by value and wider or aggregate inputs by

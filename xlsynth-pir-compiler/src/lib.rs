@@ -7,6 +7,7 @@
 pub mod aot;
 mod batch;
 mod call_abi;
+mod function_continuation;
 mod function_inlining;
 mod in_place;
 mod literals;
@@ -20,6 +21,8 @@ pub use batch::is_batch_eligible as is_batch_candidate;
 pub use optimize::is_batch_candidate_after_simplification;
 pub mod block;
 pub mod expr;
+
+pub use function_continuation::FunctionContinuation;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -1046,23 +1049,14 @@ impl PirFunctionCompiler {
                 args.len()
             )));
         }
-        let mut context = ExecutionContext::new_with_options(&self.metadata, options);
-        let inputs = args
-            .iter()
-            .zip(&self.param_layouts)
-            .map(|(arg, layout)| NativeValueStorage::from_ir_value(layout, arg))
-            .collect::<Result<Vec<_>, _>>()?;
-        let pointers = inputs
-            .iter()
-            .map(NativeValueStorage::as_ptr)
-            .collect::<Vec<_>>();
-        let mut output = NativeValueStorage::zeroed(&self.result_layout);
-        // SAFETY: each `NativeValueStorage` owns aligned storage with exactly
-        // the corresponding published native layout and lives across the call.
-        unsafe { self.run_native_with_context(&pointers, output.as_mut_ptr(), &mut context)? };
+        let mut call = self.new_continuation_with_options(options);
+        for (index, value) in args.iter().enumerate() {
+            call.set_input(index, value)?;
+        }
+        let events = call.run()?;
         Ok(IrExecutionResult {
-            value: output.to_ir_value(&self.result_layout)?,
-            events: context.result(),
+            value: call.result()?,
+            events,
         })
     }
 }
@@ -1769,17 +1763,26 @@ impl NativeValueStorage {
     }
 
     fn from_ir_value(layout: &NativeValueLayout, value: &IrValue) -> Result<Self, CompilerError> {
+        let mut storage = Self::zeroed(layout);
+        storage.write_ir_value(layout, value)?;
+        Ok(storage)
+    }
+
+    /// Check the full PIR type before overwriting any part of a reusable slot.
+    fn write_ir_value(
+        &mut self,
+        layout: &NativeValueLayout,
+        value: &IrValue,
+    ) -> Result<(), CompilerError> {
         if NativeValueLayout::from_type(&value.type_())? != *layout {
             return Err(CompilerError::InvalidArgument(format!(
                 "value type {} does not match native layout {layout:?}",
                 value.type_()
             )));
         }
-        let mut storage = Self::zeroed(layout);
-        // SAFETY: storage is sized from `layout` and aligned to at least all
-        // currently supported scalar and aggregate layouts.
-        unsafe { write_ir_value_to_native(storage.as_mut_ptr(), layout, value)? };
-        Ok(storage)
+        // SAFETY: the slot is aligned and sized for the complete native layout.
+        assert!(self.words.len() >= layout.byte_count().div_ceil(size_of::<u64>()));
+        unsafe { write_ir_value_to_native(self.as_mut_ptr(), layout, value) }
     }
 
     fn as_ptr(&self) -> *const u8 {
