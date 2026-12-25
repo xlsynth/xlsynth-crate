@@ -7,8 +7,8 @@ use xlsynth_pir::ir_parser::Parser;
 use super::CompiledBlock;
 use crate::NativeValueLayout;
 
-/// A single packed input holds both registers. Only the port occupies the
-/// result buffer, even when the next state is much wider.
+/// A single current-state buffer holds both registers. Only the port occupies
+/// the result buffer, even when the next state is much wider.
 #[test]
 fn packed_registers_use_a_separate_destination() -> Result<(), Box<dyn std::error::Error>> {
     let ir = r#"package packed
@@ -25,8 +25,10 @@ top block dut(clk: clock, out: bits[1]) {
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
-    let [NativeValueLayout::Tuple { fields, .. }] = code.tick_code()?.param_layouts() else {
-        panic!("expected a single packed state parameter");
+    assert!(code.tick_code()?.param_layouts().is_empty());
+    assert!(code.top.storage.in_place_layout.is_none());
+    let Some(NativeValueLayout::Tuple { fields, .. }) = &code.top.storage.current_layout else {
+        panic!("expected packed current state");
     };
     assert_eq!(fields.len(), 2);
     assert_eq!(fields[1].offset, 8);

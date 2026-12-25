@@ -144,21 +144,23 @@ converting the ports to `IrValue`.
 
 ## Register storage and array updates
 
-Two aligned buffers hold ordinary state and stable pointers to mutable
-arrays. Every continuation allocates its own mutable arrays. The compiler
-schedules older reads first and writes the selected elements in place
-only when no observation needs the old storage afterward. An array whose
-updated value is also an output can fall back to double buffering.
-Each retained stateful child receives one pointer into the current buffer
-and one into the next buffer, both at the same fixed byte offset. The JIT
-evaluates synchronous resets, enables and holds in the child. Its parent
-only needs space for output ports and controls needed to check conflicting
-writes. Even a child with no connected outputs runs to update its state.
+Each continuation owns two buffers for ordinary registers (current and
+next) and one buffer for registers updated in place. The JIT takes the
+base address of each buffer it needs. A block with only in-place registers
+takes a single state pointer. Its ordinary input table contains only ports.
 
-After checking all events and write conflicts, a successful tick swaps
-the state buffers. Settling only reads committed state. An event continuation
-preserves committed state even on a failed edge by saving the mutable
-storage when checks can fail. Snapshots read committed registers in preorder.
+The compiler schedules old-value reads before writes. It updates selected
+array elements in place only when no observation needs the old storage
+afterward. An array whose updated value is also an output can fall back
+to double buffering. Each retained child receives its own region of each
+applicable buffer and evaluates its resets, enables and holds. Even a child
+with no connected outputs runs to update its state.
+
+After checking events and write conflicts, a successful tick swaps the
+ordinary state buffers. The in-place buffer stays put. Settling reads
+committed state without writing it. An event continuation saves the
+in-place state for recovery when a commit can fail. Snapshots read
+committed registers in preorder across both layouts.
 
 For a standalone function, `PirFunctionCompiler::in_place_parameter()`
 returns the array argument index when the compiler can update it directly.
@@ -178,7 +180,7 @@ Direct calls pass scratch and execution context pointers when the body
 or a descendant needs them.
 
 Public entry points, map and counted-loop bodies, foreign functions, and
-callees with more than 64 inputs (including packed state) take an input
+callees with more than 64 data inputs take an input
 pointer table and write their results to a buffer. A function used by both
 a map and an ordinary invoke uses this signature for both calls. Its caller
 can still take scalar arguments and return a scalar directly.

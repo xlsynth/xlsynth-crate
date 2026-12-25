@@ -4,40 +4,32 @@
 
 use crate::in_place::{Analysis, Summaries};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use xlsynth_pir::block_eval::{BlockEvalGraph, BlockEventLayout, RegisterUpdate};
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Type};
 
-use super::{LoweredBlock, Store};
-use crate::{CompilerError, NativeTupleFieldLayout, NativeValueLayout};
+use super::{LoweredBlock, RegisterSource, StateOffsets, Store};
+use crate::{CompilerError, NativeTupleBuilder, NativeTupleFieldLayout, NativeValueLayout};
 
-/// Register locations in snapshot order and operands needed at commit time.
-#[derive(Default)]
-pub(super) struct Storage {
-    pub fields: Vec<NativeTupleFieldLayout>,
-    /// Logical register index to byte offset in the one-copy allocation.
-    /// Its ordinary packed field contains the stable address instead.
-    pub pinned: BTreeMap<usize, usize>,
-    pub pinned_bytes: usize,
-    pub checked: Vec<usize>,
-    pub write_fields: Vec<Option<NativeTupleFieldLayout>>,
+/// Native layout and address of one register in snapshot order.
+pub(crate) struct RegisterField {
+    pub layout: NativeValueLayout,
+    pub source: RegisterSource,
 }
 
-impl Storage {
-    /// Flatten a child field into snapshot order. Pinned fields get a new
-    /// offset per instance even when children share a compiled definition.
-    fn append(&mut self, field: NativeTupleFieldLayout, pinned: bool) -> Result<(), CompilerError> {
-        if pinned {
-            let offset = crate::align_up(self.pinned_bytes, field.layout.alignment())?;
-            self.pinned_bytes = offset
-                .checked_add(field.layout.byte_count())
-                .ok_or_else(|| {
-                    CompilerError::UnsupportedType("register storage overflow".into())
-                })?;
-            self.pinned.insert(self.fields.len(), offset);
-        }
-        self.fields.push(field);
-        Ok(())
-    }
+/// Layout for one block and all its retained instances. Current and next
+/// use identical offsets. The in-place buffer is packed independently.
+#[derive(Default)]
+pub(crate) struct Storage {
+    pub current_layout: Option<NativeValueLayout>,
+    pub in_place_layout: Option<NativeValueLayout>,
+    pub fields: Vec<RegisterField>,
+    /// Instance offsets keyed by invoke text ID, stable across phase splitting.
+    pub child_offsets: HashMap<usize, StateOffsets>,
+    /// Logical register parameter to the next value written in place.
+    pub in_place_registers: BTreeMap<usize, crate::call_abi::RegisterResult>,
+    pub checked: Vec<usize>,
+    pub write_fields: Vec<Option<NativeTupleFieldLayout>>,
 }
 
 /// Assign result space to ports and controls for conflicting
@@ -71,26 +63,26 @@ fn plan_result_storage(updates: &[RegisterUpdate], count: usize) -> (Storage, Ve
 
 /// Layout and result numbering needed when binding retained child calls.
 pub(super) struct State {
-    ty: Type,
     result: Type,
-    storage: Storage,
+    storage: Arc<Storage>,
     slots: Vec<Option<usize>>,
 }
 
-impl State {
-    pub(super) fn into_storage(self) -> Storage {
-        self.storage
-    }
+/// The first logical register of a retained instance identifies the
+/// complete range owned by that call.
+#[derive(Clone, Copy)]
+struct Instance<'a> {
+    text_id: usize,
+    state: &'a State,
 }
 
-/// Replace the contiguous register arguments of each child with a view
-/// starting at its first field. Only port and conflict samples still need
-/// projections in the parent. Every invoke remains an effect root.
+/// Remove child registers from invoke operands. Their addresses are passed
+/// through the state arguments. Port and conflict projections stay in PIR.
 fn group_registers_by_instance<'a>(
     f: &mut NodeGraph,
     registers: &[NodeRef],
     states: &'a HashMap<String, State>,
-) -> Result<Vec<Option<&'a State>>, CompilerError> {
+) -> Result<Vec<Option<Instance<'a>>>, CompilerError> {
     let mut children = vec![None; registers.len()];
     if states.is_empty() {
         return Ok(children);
@@ -121,8 +113,11 @@ fn group_registers_by_instance<'a>(
                 "invalid register range for {to_apply}"
             )));
         }
-        children[base] = Some(child);
-        operands.truncate(first + 1);
+        children[base] = Some(Instance {
+            text_id: node.text_id,
+            state: child,
+        });
+        operands.truncate(first);
         node.ty = child.result.clone();
         calls.insert(i, &child.slots);
     }
@@ -139,8 +134,46 @@ fn group_registers_by_instance<'a>(
     Ok(children)
 }
 
-/// Pack registers into one state argument. Retained children receive a
-/// pointer to their fields at the same offset in current and next state.
+/// Pack each child's two layouts independently, including their tail padding.
+fn pack_instance(
+    current: &mut NativeTupleBuilder,
+    in_place: &mut NativeTupleBuilder,
+    storage: &mut Storage,
+    child: &State,
+) -> Result<StateOffsets, CompilerError> {
+    let offsets = StateOffsets {
+        current: child
+            .storage
+            .current_layout
+            .clone()
+            .map(|layout| current.push(layout))
+            .transpose()?,
+        in_place: child
+            .storage
+            .in_place_layout
+            .clone()
+            .map(|layout| in_place.push(layout))
+            .transpose()?,
+    };
+    for reg in &child.storage.fields {
+        let source = match reg.source {
+            RegisterSource::Current(n) => {
+                RegisterSource::Current(offsets.current.expect("current state") + n)
+            }
+            RegisterSource::InPlace(n) => {
+                RegisterSource::InPlace(offsets.in_place.expect("in-place state") + n)
+            }
+        };
+        storage.fields.push(RegisterField {
+            source,
+            layout: reg.layout.clone(),
+        });
+    }
+    Ok(offsets)
+}
+
+/// Select register updates before packing. Only ordinary registers occupy
+/// space in current and next state. Each in-place register has one address.
 pub(super) fn plan_register_storage(
     mut graph: BlockEvalGraph,
     events: BlockEventLayout,
@@ -151,41 +184,34 @@ pub(super) fn plan_register_storage(
 ) -> Result<(LoweredBlock, State), CompilerError> {
     let input_count = graph.params.len() - updates.len();
     let (mut storage, kept) = plan_result_storage(updates, graph.results.len());
-    let mut param_layouts = graph.params[..input_count]
+    let param_layouts = graph.params[..input_count]
         .iter()
         .map(|&n| NativeValueLayout::from_type(graph.get_node_ty(n)))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut sources = (0..input_count).map(|i| (i, 0)).collect::<Vec<_>>();
-    let mut current = Vec::new();
     let registers = &graph.params[input_count..];
     let grouped = group_registers_by_instance(&mut graph.graph, registers, children)?;
-    let mut groups = Vec::new();
     let mut next = Vec::new();
     let mut local = Vec::new();
     let mut i = 0;
     while i < registers.len() {
-        let child = grouped[i];
-        let source = graph.graph.get_node_mut(registers[i]);
-        if let Some(child) = child {
-            source.ty = child.ty.clone();
-        } else {
-            local.push((i, groups.len()));
-            next.push(next_value(
-                &mut graph.graph,
-                registers[i],
-                &updates[i],
-                &graph.results,
-                id,
-            ));
+        if let Some(instance) = grouped[i] {
+            i += instance.state.storage.fields.len();
+            continue;
         }
-        current.push(Box::new(graph.graph.get_node_ty(registers[i]).clone()));
-        groups.push((i, child));
-        i += child.map_or(1, |c| c.storage.fields.len());
+        local.push(i);
+        next.push(next_value(
+            &mut graph.graph,
+            registers[i],
+            &updates[i],
+            &graph.results,
+            id,
+        ));
+        i += 1;
     }
-    let mut indirect = BTreeMap::new();
+    let in_place_registers = &mut storage.in_place_registers;
     if local
         .iter()
-        .any(|&(i, _)| match graph.graph.get_node_ty(registers[i]) {
+        .any(|&i| match graph.graph.get_node_ty(registers[i]) {
             Type::Array(_) => true,
             Type::Tuple(fields) => fields.iter().any(|ty| matches!(**ty, Type::Array(_))),
             _ => false,
@@ -196,51 +222,39 @@ pub(super) fn plan_register_storage(
             .map(|&i| graph.results[i])
             .chain(next.iter().copied());
         let analysis = Analysis::new(&graph.graph, &graph.params, roots, summaries);
-        for (slot, &(i, group)) in local.iter().enumerate() {
-            if let Some(result) =
-                analysis.register_result(input_count + i, next[slot], input_count, slot)
+        for (slot, &i) in local.iter().enumerate() {
+            let parameter = input_count + i;
+            if let Some(result) = analysis.register_result(parameter, next[slot], input_count, slot)
             {
-                indirect.insert(input_count + i, result);
-                *current[group] = Type::Bits(usize::BITS as usize);
+                in_place_registers.insert(parameter, result);
             }
         }
     }
-    let ty = Type::Tuple(current);
-    let mut destinations = Vec::new();
-    if !registers.is_empty() {
-        let layout = NativeValueLayout::from_type(&ty)?;
-        let NativeValueLayout::Tuple { fields, .. } = &layout else {
-            unreachable!("constructed tuple layout")
-        };
-        for ((i, child), field) in groups.into_iter().zip(fields) {
-            if let Some(child) = child {
-                // The first source now denotes the subtuple. The remaining
-                // reads are unreachable. Preserve public snapshot order.
-                for (j, reg) in child.storage.fields.iter().enumerate() {
-                    let offset = field.offset + reg.offset;
-                    sources.push((input_count, if j == 0 { field.offset } else { offset }));
-                    storage.append(
-                        NativeTupleFieldLayout {
-                            layout: reg.layout.clone(),
-                            offset,
-                        },
-                        child.storage.pinned.contains_key(&j),
-                    )?;
-                }
+
+    let mut current = NativeTupleBuilder::new(local.len() - in_place_registers.len());
+    let mut in_place = NativeTupleBuilder::new(in_place_registers.len());
+
+    while storage.fields.len() < registers.len() {
+        let i = storage.fields.len();
+        if let Some(instance) = grouped[i] {
+            let offsets = pack_instance(&mut current, &mut in_place, &mut storage, instance.state)?;
+            storage.child_offsets.insert(instance.text_id, offsets);
+        } else {
+            let layout = NativeValueLayout::from_type(graph.graph.get_node_ty(registers[i]))?;
+            let source = if storage.in_place_registers.contains_key(&(input_count + i)) {
+                RegisterSource::InPlace(in_place.push(layout.clone())?)
             } else {
-                sources.push((input_count, field.offset));
-                destinations.push(field.offset);
-                let pinned = indirect.contains_key(&(input_count + i));
-                let mut logical = field.clone();
-                if pinned {
-                    *logical.layout =
-                        NativeValueLayout::from_type(graph.graph.get_node_ty(registers[i]))?;
-                }
-                storage.append(logical, pinned)?;
-            }
+                RegisterSource::Current(current.push(layout.clone())?)
+            };
+            storage.fields.push(RegisterField { source, layout });
         }
-        param_layouts.push(layout);
     }
+    storage.current_layout = (!current.fields.is_empty())
+        .then(|| current.finish())
+        .transpose()?;
+    storage.in_place_layout = (!in_place.fields.is_empty())
+        .then(|| in_place.finish())
+        .transpose()?;
     let operands = std::mem::take(&mut graph.results);
     graph.results = kept.iter().map(|&i| operands[i]).collect();
     if updates.is_empty()
@@ -274,19 +288,21 @@ pub(super) fn plan_register_storage(
             storage.write_fields[index] = Some(field.clone());
         }
     }
-    for (&n, offset) in next.iter().zip(destinations) {
-        stores.entry(n).or_default().push(Store::Register(offset));
+    for (&n, i) in next.iter().zip(local) {
+        if let RegisterSource::Current(offset) = storage.fields[i].source {
+            stores.entry(n).or_default().push(Store::Register(offset));
+        }
     }
     let mut slots = vec![None; operands.len()];
     for (new, &old) in kept.iter().enumerate() {
         slots[old] = Some(new);
     }
+    let storage = Arc::new(storage);
     Ok((
         LoweredBlock {
             children: HashMap::new(),
-            stateful: !updates.is_empty(),
-            sources,
-            indirect,
+            writes_state: !updates.is_empty(),
+            storage: Arc::clone(&storage),
             next,
             param_layouts,
             events,
@@ -295,7 +311,6 @@ pub(super) fn plan_register_storage(
             stores,
         },
         State {
-            ty,
             result,
             storage,
             slots,

@@ -25,7 +25,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ptr;
 
-use call_abi::{CallAbi, EntryBuffers};
+use call_abi::{CallAbi, EntryBuffers, NativeEntrypoint, RegisterBuffers, StatePointers};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     AbiParam, ExtFuncData, ExternalName, FuncRef, GlobalValue, GlobalValueData, InstBuilder,
@@ -54,16 +54,6 @@ use xlsynth_pir_compiler_runtime::{
     native_ranges_overlap, xlsynth_pir_record_assert, xlsynth_pir_record_cover_predicate,
     xlsynth_pir_record_trace, xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
 };
-
-/// Internal cycle functions receive an additional writable state pointer.
-type CycleEntrypoint =
-    unsafe extern "C" fn(*const *const u8, *mut u8, *mut u8, *mut RawExecutionContext, *mut u8);
-
-/// Finalized entrypoint with its corresponding calling convention.
-enum NativeEntrypoint {
-    Function(CompiledEntrypoint),
-    Cycle(CycleEntrypoint),
-}
 
 /// Selects the order in which native code evaluates PIR nodes in the entry
 /// function and its callees.
@@ -224,6 +214,46 @@ pub struct NativeTupleFieldLayout {
     pub offset: usize,
 }
 
+/// Lay out native tuples and register banks with the same alignment rules.
+struct NativeTupleBuilder {
+    fields: Vec<NativeTupleFieldLayout>,
+    byte_count: usize,
+    alignment: usize,
+}
+
+impl NativeTupleBuilder {
+    fn new(capacity: usize) -> Self {
+        Self {
+            fields: Vec::with_capacity(capacity),
+            byte_count: 0,
+            alignment: 1,
+        }
+    }
+
+    /// Append a field and return its byte offset within the tuple.
+    fn push(&mut self, layout: NativeValueLayout) -> Result<usize, CompilerError> {
+        let offset = align_up(self.byte_count, layout.alignment())?;
+        self.byte_count = offset.checked_add(layout.byte_count()).ok_or_else(|| {
+            CompilerError::UnsupportedType("native tuple layout size overflow".into())
+        })?;
+        self.alignment = self.alignment.max(layout.alignment());
+        self.fields.push(NativeTupleFieldLayout {
+            layout: Box::new(layout),
+            offset,
+        });
+        Ok(offset)
+    }
+
+    /// Include tail padding so consecutive instances stay aligned.
+    fn finish(self) -> Result<NativeValueLayout, CompilerError> {
+        Ok(NativeValueLayout::Tuple {
+            fields: self.fields,
+            byte_count: align_up(self.byte_count, self.alignment)?,
+            alignment: self.alignment,
+        })
+    }
+}
+
 impl NativeValueLayout {
     /// Constructs the native representation for a currently supported PIR type.
     pub fn from_type(ty: &Type) -> Result<Self, CompilerError> {
@@ -253,29 +283,11 @@ impl NativeValueLayout {
                 })
             }
             Type::Tuple(field_types) => {
-                let mut fields = Vec::with_capacity(field_types.len());
-                let mut byte_count = 0usize;
-                let mut alignment = 1usize;
-                for field_ty in field_types {
-                    let layout = Self::from_type(field_ty)?;
-                    let offset = align_up(byte_count, layout.alignment())?;
-                    byte_count = offset.checked_add(layout.byte_count()).ok_or_else(|| {
-                        CompilerError::UnsupportedType(format!(
-                            "native tuple layout size overflow for {ty}"
-                        ))
-                    })?;
-                    alignment = alignment.max(layout.alignment());
-                    fields.push(NativeTupleFieldLayout {
-                        layout: Box::new(layout),
-                        offset,
-                    });
+                let mut tuple = NativeTupleBuilder::new(field_types.len());
+                for field in field_types {
+                    tuple.push(Self::from_type(field)?)?;
                 }
-                byte_count = align_up(byte_count, alignment)?;
-                Ok(Self::Tuple {
-                    fields,
-                    byte_count,
-                    alignment,
-                })
+                tuple.finish()
             }
             Type::Token => Ok(Self::Token),
         }
@@ -413,10 +425,6 @@ impl<'a> Body<'a> {
             Self::Function(f) => Some(f),
             Self::Block(_) => None,
         }
-    }
-
-    fn has_state(self) -> bool {
-        matches!(self, Self::Block(c) if c.stateful)
     }
 
     fn return_node(self) -> Option<NodeRef> {
@@ -687,17 +695,9 @@ impl PirFunctionCompiler {
 
         let function_id = function_ids[&top.name];
         let entrypoint_ptr = module.get_finalized_function(function_id);
-        // SAFETY: the entry ABI determines both the declaration and the
-        // four- or five-pointer C signature for this finalized symbol.
-        let entrypoint = if top_plan.abi.takes_next_state() {
-            NativeEntrypoint::Cycle(unsafe {
-                std::mem::transmute::<*const u8, CycleEntrypoint>(entrypoint_ptr)
-            })
-        } else {
-            NativeEntrypoint::Function(unsafe {
-                std::mem::transmute::<*const u8, CompiledEntrypoint>(entrypoint_ptr)
-            })
-        };
+        // SAFETY: this symbol was declared using the top plan's signature
+        // and the compiler retains its executable memory.
+        let entrypoint = unsafe { NativeEntrypoint::from_abi(entrypoint_ptr, &top_plan.abi)? };
         Ok(Self {
             batched_sites: batches.sites,
             memoized_sites,
@@ -926,8 +926,12 @@ impl PirFunctionCompiler {
         unsafe { self.run_native_entry(inputs, output, scratch, scratch_byte_count, context, None) }
     }
 
-    /// The caller additionally supplies a disjoint, writable next buffer of
-    /// the last parameter's layout for a stateful cycle.
+    /// Invoke a function or one compiled block schedule.
+    ///
+    /// # Safety
+    /// In addition to the native function contract, each supplied register
+    /// buffer must match the block layout and be disjoint from all other
+    /// buffers. The in-place registers may be both read and written.
     unsafe fn run_native_entry(
         &self,
         inputs: &[*const u8],
@@ -935,7 +939,7 @@ impl PirFunctionCompiler {
         scratch: *mut u8,
         scratch_byte_count: usize,
         context: &mut ExecutionContext<'_>,
-        next: Option<*mut u8>,
+        registers: Option<RegisterBuffers<'_>>,
     ) -> Result<(), CompilerError> {
         if inputs.len() != self.param_layouts.len() {
             return Err(CompilerError::InvalidArgument(format!(
@@ -980,23 +984,17 @@ impl PirFunctionCompiler {
                 self.scratch_alignment
             )));
         }
-        // SAFETY: the caller upholds the pointer and layout contract stated
-        // above; the function was finalized with this exact ABI.
-        let mut raw_context = context.raw_context();
-        match (&self.entrypoint, next) {
-            (NativeEntrypoint::Function(entry), None) => unsafe {
-                entry(inputs.as_ptr(), output, scratch, &mut raw_context)
-            },
-            (NativeEntrypoint::Cycle(entry), Some(next)) => unsafe {
-                entry(inputs.as_ptr(), output, scratch, &mut raw_context, next)
-            },
-            _ => {
-                return Err(CompilerError::InvalidArgument(
-                    "wrong cycle destination".into(),
-                ));
-            }
+        // SAFETY: the caller supplies live, disjoint state storage and the
+        // arguments above match this entry's native layouts.
+        unsafe {
+            self.entrypoint.invoke(
+                inputs.as_ptr(),
+                output,
+                scratch,
+                &mut context.raw_context(),
+                registers,
+            )
         }
-        Ok(())
     }
 
     /// Runs scalar compiled code through a convenient integer adapter.
@@ -2955,7 +2953,7 @@ fn lower_function(
         output_pointer,
         scratch_pointer,
         execution_context,
-        next_state,
+        state,
         event_base,
     } = EntryBuffers::bind(builder, entry, &plan.abi, pointer_type);
     let event_base = match body {
@@ -3013,7 +3011,7 @@ fn lower_function(
         let destination = |builder: &mut FunctionBuilder<'_>, store: block::Store| {
             let (base, offset) = match store {
                 block::Store::Result(offset) => (result_base, offset),
-                block::Store::Register(offset) => (next_state.expect("stateful cycle"), offset),
+                block::Store::Register(offset) => (state.next.expect("stateful cycle"), offset),
             };
             pointer_at_offset(builder, base, offset)
         };
@@ -3042,7 +3040,7 @@ fn lower_function(
                     ))
                 })?;
                 plan.abi
-                    .bind_parameter(builder, entry, param_index, &layout, pointer_type)
+                    .bind_parameter(builder, entry, param_index, &layout, pointer_type, state)
             }
             NodePayload::Literal(literal) => match &layout {
                 NativeValueLayout::Scalar(scalar) => {
@@ -3122,34 +3120,14 @@ fn lower_function(
             }
             NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
                 let callee = &planned.plans[to_apply];
-                let child_next = if callee.abi.takes_next_state() {
-                    let Body::Block(_) = body else {
-                        return Err(CompilerError::InvalidFunction(
-                            "only blocks can call stateful blocks".into(),
-                        ));
-                    };
-                    let NodePayload::Invoke { operands, .. } = &node.payload else {
-                        return Err(CompilerError::InvalidFunction(
-                            "cannot map a stateful block".into(),
-                        ));
-                    };
-                    // The last operand is a direct view into the current
-                    // buffer. Both buffers have exactly the same hierarchy
-                    // layout.
-                    let src = operands
-                        .last()
-                        .and_then(|r| parameter_indices.get(r))
-                        .ok_or_else(|| {
-                            CompilerError::InvalidFunction("missing child state".into())
-                        })?;
-                    let (_, offset) = plan.abi.source(*src);
-                    Some(pointer_at_offset(
-                        builder,
-                        next_state.expect("stateful caller"),
-                        offset,
-                    ))
-                } else {
-                    None
+                let child_state = match body {
+                    Body::Block(caller) => caller
+                        .storage
+                        .child_offsets
+                        .get(&node.text_id)
+                        .map(|&offsets| state.for_child(builder, offsets))
+                        .unwrap_or_default(),
+                    Body::Function(_) => StatePointers::default(),
                 };
                 let child_base = if callee.abi.takes_event_base() {
                     let Body::Block(caller) = body else {
@@ -3180,7 +3158,7 @@ fn lower_function(
                         scratch_plan.call_sites.get(node_ref),
                         forwarded,
                         scratch_pointer,
-                        child_next,
+                        child_state,
                         execution_context,
                         child_base,
                         config,
@@ -3196,7 +3174,7 @@ fn lower_function(
                         maps.get(node_ref),
                         &values,
                         &layout,
-                        child_next,
+                        child_state,
                         child_base,
                         scratch_pointer,
                         execution_context,
@@ -4188,7 +4166,7 @@ fn lower_call(
     kernel: Option<&batch::Kernel>,
     values: &[Option<ComputedValue>],
     result_layout: &NativeValueLayout,
-    next_state: Option<Value>,
+    state: StatePointers,
     event_base: Option<Value>,
     scratch_pointer: Value,
     execution_context: Value,
@@ -4258,7 +4236,7 @@ fn lower_call(
                         output_pointer,
                         scratch_pointer,
                         execution_context,
-                        next_state,
+                        state,
                         event_base,
                     },
                 )
@@ -4355,7 +4333,7 @@ fn lower_call(
                     output_pointer: output_element,
                     scratch_pointer,
                     execution_context,
-                    next_state: None,
+                    state: StatePointers::default(),
                     event_base: None,
                 },
             );
@@ -4492,7 +4470,7 @@ fn lower_counted_for(
             output_pointer,
             scratch_pointer,
             execution_context,
-            next_state: None,
+            state: StatePointers::default(),
             event_base: None,
         },
     );

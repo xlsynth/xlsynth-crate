@@ -339,14 +339,16 @@ impl Writes {
             Body::Function(f) => f.ret_node_ref,
             // A settle graph has no next-state pointer but can still read
             // packed state. Only a genuine port can supply the result.
-            Body::Block(b) if !b.stateful && b.graph.results.len() == 1
+            Body::Block(b) if !b.writes_state && b.graph.results.len() == 1
                 && matches!(&b.result_layout,NativeValueLayout::Tuple{fields,..} if fields.len()==1)
                 => Some(b.graph.results[0]),
             _ => None,
         }
         .filter(|&r| matches!(body.get_node_ty(r), Type::Array(_)));
         let registers = match body {
-            Body::Block(b) if !b.next.is_empty() => Some(b).filter(|b| !b.indirect.is_empty()),
+            Body::Block(b) if !b.next.is_empty() => {
+                Some(b).filter(|b| !b.storage.in_place_registers.is_empty())
+            }
             _ => None,
         };
         if result.is_none() && registers.is_none() {
@@ -358,11 +360,10 @@ impl Writes {
             && match body {
                 Body::Function(_) => true,
                 Body::Block(b) => {
-                    b.sources[index] == (index, 0)
-                        && matches!(
-                            b.param_layouts.get(index),
-                            Some(NativeValueLayout::Array { .. })
-                        )
+                    matches!(
+                        b.param_layouts.get(index),
+                        Some(NativeValueLayout::Array { .. })
+                    )
                 }
             }
         {
@@ -373,8 +374,8 @@ impl Writes {
             );
         }
         if let Some(b) = registers {
-            let first = b.param_layouts.len() - 1;
-            for (&parameter, &location) in &b.indirect {
+            let first = b.param_layouts.len();
+            for (&parameter, &location) in &b.storage.in_place_registers {
                 let root = b.next[location.slot];
                 let chain = a
                     .register_chain(parameter, root, first)

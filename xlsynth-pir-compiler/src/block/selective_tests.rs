@@ -7,6 +7,8 @@ use xlsynth_pir::ir::NodePayload;
 use xlsynth_pir::ir_parser::Parser;
 
 use super::{BlockCompilation, CompiledBlockError};
+use crate::call_abi::AbiArgument;
+use crate::{Body, NodeSchedule, plan_reachable_functions};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -310,6 +312,22 @@ top block dut(clk: clock) {
     assert_eq!(compilation.retained.len(), 1);
     let code = compilation.compile()?;
     assert_eq!(code.in_place_register_bytes(), 2);
+    assert!(code.top.storage.current_layout.is_none());
+    let planned = plan_reachable_functions(
+        Some(&code.package),
+        Body::Block(&code.top),
+        NodeSchedule::Interpreter,
+    )?;
+    assert_eq!(
+        planned.plans["dut"].abi.arguments,
+        [
+            AbiArgument::Inputs,
+            AbiArgument::Output,
+            AbiArgument::Scratch,
+            AbiArgument::Context,
+            AbiArgument::InPlaceState,
+        ]
+    );
     assert_eq!(code.tick_code()?.scratch_byte_count(), 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[])?;

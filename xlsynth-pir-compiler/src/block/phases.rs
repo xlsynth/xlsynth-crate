@@ -42,7 +42,7 @@ pub(super) fn compile(block: &CompiledBlock) -> Result<EventCode, CompilerError>
     let edge = &phases.commit[&top.graph.name];
     // Purely combinational blocks have no edge work. A state-only block
     // already computes exactly the requested edge.
-    let pure = !top.stateful && edge.graph.nodes.len() == edge.graph.params.len() + 1;
+    let pure = !top.writes_state && edge.graph.nodes.len() == edge.graph.params.len() + 1;
     let settle = if pure {
         block.tick_code()?;
         None
@@ -132,20 +132,18 @@ fn bind_phase(
             .zip(next.iter().copied())
             .collect();
         for (source, value) in mapping {
-            stores.entry(value).or_default().extend(
-                original.stores[&source]
-                    .iter()
-                    .copied()
-                    .filter(|s| matches!(s, Store::Register(_))),
-            );
+            for &store in original.stores.get(&source).into_iter().flatten() {
+                if matches!(store, Store::Register(_)) {
+                    stores.entry(value).or_default().push(store);
+                }
+            }
         }
     }
     Ok(LoweredBlock {
         children: HashMap::new(),
-        stateful: commit && original.stateful,
+        writes_state: commit && original.writes_state,
         param_layouts: original.param_layouts.clone(),
-        sources: original.sources.clone(),
-        indirect: original.indirect.clone(),
+        storage: original.storage.clone(),
         next,
         graph,
         events: if commit {

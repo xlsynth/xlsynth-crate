@@ -15,7 +15,7 @@ use crate::{Body, NativeValueLayout, NodeSchedule, plan_reachable_functions};
 
 /// Both state pointers travel directly, regardless of register count.
 #[test]
-fn one_state_pointer_per_call() -> Result<(), Box<dyn std::error::Error>> {
+fn one_pointer_per_state_buffer() -> Result<(), Box<dyn std::error::Error>> {
     for count in [12, 100] {
         let widths: Vec<_> = [1, 63, 9, 3].into_iter().cycle().take(count).collect();
         let mut ir = String::from("package packed\nblock leaf(clk: clock) {\n");
@@ -52,11 +52,10 @@ top block dut(clk: clock, x: bits[1]) {
             .map_err(|e| e.to_string())?;
         let compilation = BlockCompilation::prepare(&package, "dut")?;
         assert_eq!(compilation.retained.len(), 1);
-        let mut inspect = BlockCompilation::prepare(&package, "dut")?;
-        let top = inspect.lower_blocks()?.top;
+        let code = compilation.compile()?;
         let planned = plan_reachable_functions(
-            Some(&inspect.package),
-            Body::Block(&top),
+            Some(&code.package),
+            Body::Block(&code.top),
             NodeSchedule::Interpreter,
         )?;
         let entry = &planned.plans["dut"].abi;
@@ -67,30 +66,28 @@ top block dut(clk: clock, x: bits[1]) {
                 AbiArgument::Output,
                 AbiArgument::Scratch,
                 AbiArgument::Context,
-                AbiArgument::NextState
+                AbiArgument::CurrentState,
+                AbiArgument::NextState,
             ]
         );
         let leaf = &planned.plans["leaf"].abi;
         assert_eq!(
             leaf.arguments,
-            [AbiArgument::Pointer(0), AbiArgument::NextState]
+            [AbiArgument::CurrentState, AbiArgument::NextState]
         );
         assert_eq!(leaf.returns.as_deref(), Some([].as_slice()));
         let mut offsets = Vec::new();
-        for node in &top.graph.nodes {
+        for node in &code.top.graph.nodes {
             if let NodePayload::Invoke { operands, .. } = &node.payload {
-                let [source] = operands.as_slice() else {
-                    panic!("each leaf should receive only its state pointer");
-                };
-                let index = top.graph.params.iter().position(|n| n == source).unwrap();
-                let (param, offset) = top.sources[index];
-                assert_eq!(param, 1);
-                offsets.push(offset);
+                assert!(operands.is_empty());
+                let state = &code.top.storage.child_offsets[&node.text_id];
+                assert!(state.in_place.is_none());
+                offsets.push(state.current.expect("leaf needs ordinary state"));
             }
         }
-        let code = compilation.compile()?;
-        let [_, NativeValueLayout::Tuple { fields, .. }] = code.tick_code()?.param_layouts() else {
-            panic!("expected a data port and a single state parameter");
+        assert_eq!(code.tick_code()?.param_layouts().len(), 1);
+        let Some(NativeValueLayout::Tuple { fields, .. }) = &code.top.storage.current_layout else {
+            panic!("expected packed current state");
         };
         let [_, a, b] = fields.as_slice() else {
             panic!("expected a parent register and two child states");
@@ -201,7 +198,8 @@ enum Drive {
 #[test]
 fn nested_holds_after_settle_and_ram_conflict() -> Result<(), Box<dyn std::error::Error>> {
     // Each retained leaf inlines a monitor. The pair has no local sites,
-    // so it must forward its event base to both leaves.
+    // so it must forward its event base to both leaves. Each leaf also
+    // owns a one-byte scalar and a three-byte in-place history buffer.
     let ir = r#"package mixed
 block monitor(v: bits[8]) {
   v: bits[8] = input_port(name=v, id=63)
@@ -211,6 +209,7 @@ block monitor(v: bits[8]) {
 block leaf(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8], selected: bits[8]) {
   #![reset(port="rst", asynchronous=false, active_low=false)]
   reg r(bits[8], reset_value=23)
+  reg history(bits[8][3])
   instantiation probe(block=monitor, kind=block)
   rst: bits[1] = input_port(name=rst, id=1)
   en: bits[1] = input_port(name=en, id=2)
@@ -227,7 +226,12 @@ block leaf(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8], select
   i: bits[8] = xor(h, q, id=12)
   j: bits[8] = sub(i, d, id=13)
   w: () = register_write(j, register=r, load_enable=en, reset=rst, id=14)
-  y: () = output_port(q, name=y, id=15)
+  old: bits[8][3] = register_read(register=history, id=68)
+  row: bits[8] = array_index(old, indices=[en], id=69)
+  next: bits[8][3] = array_update(old, d, indices=[en], id=70)
+  write: () = register_write(next, register=history, id=71)
+  sample: bits[8] = xor(row, q, id=72)
+  y: () = output_port(sample, name=y, id=15)
   words: bits[8][2] = array(q, j, id=58)
   item: bits[8] = array_index(words, indices=[en], id=59)
   selected: () = output_port(item, name=selected, id=60)
@@ -258,7 +262,7 @@ block pair(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8]) {
   x7: bits[8] = xor(x6, inv, id=33)
   x8: bits[8] = sub(x7, x1, id=34)
   w: () = register_write(x8, register=sum, id=35)
-  y: () = output_port(q, name=y, id=36)
+  y: () = output_port(x8, name=y, id=36)
 }
 top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], y: bits[8]) {
   reg mem(bits[8][2])
@@ -285,16 +289,15 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
   yes: bits[1] = literal(value=1, id=54)
   wa: () = register_write(next, register=mem, load_enable=yes, id=55)
   wb: () = register_write(other, register=mem, load_enable=fail, id=56)
-  y: () = output_port(prev, name=y, id=57)
+  y: () = output_port(data, name=y, id=57)
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let compilation = BlockCompilation::prepare(&package, "dut")?;
     assert_eq!(compilation.retained.len(), 2);
-    let mut inspect = BlockCompilation::prepare(&package, "dut")?;
-    let top = inspect.lower_blocks()?.top;
+    let code = compilation.compile()?;
     let planned = plan_reachable_functions(
-        Some(&inspect.package),
-        Body::Block(&top),
+        Some(&code.package),
+        Body::Block(&code.top),
         NodeSchedule::Interpreter,
     )?;
     for name in ["leaf", "pair"] {
@@ -305,20 +308,30 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
                 AbiArgument::Scalar(0),
                 AbiArgument::Scalar(1),
                 AbiArgument::Scalar(2),
-                AbiArgument::Pointer(3),
                 AbiArgument::Scratch,
                 AbiArgument::Context,
+                AbiArgument::CurrentState,
                 AbiArgument::NextState,
+                AbiArgument::InPlaceState,
                 AbiArgument::EventBase,
             ]
         );
     }
-    let code = compilation.compile()?;
+    // The pair's own sum occupies only the first byte of ordinary state.
+    let mut offsets: Vec<_> = code.top.children["pair"]
+        .storage
+        .child_offsets
+        .values()
+        .map(|state| (state.current, state.in_place))
+        .collect();
+    offsets.sort_unstable();
+    assert_eq!(offsets, [(Some(1), Some(0)), (Some(2), Some(3))]);
     // The intermediate block must pass scratch on to the leaf for its array.
     assert!(code.tick_code()?.scratch_byte_count() >= 2);
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let init = RegisterInit::Random { seed: 913 };
-    let mut sim = code.new_continuation(init.clone())?;
+    let mut sim = code.new_event_continuation(init.clone())?;
+    let mut tick = code.new_tick_continuation(init.clone())?;
     let mut state = oracle.initial_state(init)?;
     let sequence = [
         Drive::Reset,
@@ -350,12 +363,15 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
                 })) if register == "mem"
             ));
             assert_eq!(sim.output(0)?, previous);
+            assert!(tick.tick(&inputs).is_err());
+            tick.restore(&sim.snapshot()?)?;
         } else {
             let expected = oracle.step(&state, &inputs)?;
-            if drive == Drive::Settle {
-                sim.settle(&inputs)?;
-            } else {
-                let events = sim.tick(&inputs)?;
+            sim.settle(&inputs)?;
+            if drive != Drive::Settle {
+                let events = sim.commit()?;
+                tick.tick(&inputs)?;
+                assert_eq!(tick.output(0)?, expected.outputs[0]);
                 assert_eq!(events.cover_counts.len(), 5);
                 for hit in &expected.cover_counts {
                     assert!(
@@ -368,6 +384,87 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
             assert_eq!(sim.output(0)?, expected.outputs[0]);
         }
         assert_eq!(sim.snapshot()?.values(), state.values(), "step {i}");
+        assert_eq!(tick.snapshot()?.values(), state.values(), "tick {i}");
+    }
+    Ok(())
+}
+
+/// With 65 data ports the shared child takes a pointer table. Its writable
+/// state must still be passed separately, at a different offset per instance.
+#[test]
+fn pointer_table_children_use_separate_in_place_regions() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut ir = String::from("package wide_ports\nblock bank(clk: clock");
+    for i in 0..65 {
+        write!(ir, ", x{i}: bits[8]")?;
+    }
+    ir.push_str(", y: bits[8]) {\n  reg mem(bits[8][2])\n");
+    for i in 0..65 {
+        writeln!(ir, "  x{i}: bits[8] = input_port(name=x{i}, id={})", i + 1)?;
+    }
+    let mut sum = String::from("x0");
+    for i in 1..65 {
+        writeln!(ir, "  s{i}: bits[8] = add({sum}, x{i}, id={})", i + 65)?;
+        sum = format!("s{i}");
+    }
+    ir.push_str(
+        r#"  idx: bits[1] = literal(value=0, id=130)
+  old: bits[8][2] = register_read(register=mem, id=131)
+  row: bits[8] = array_index(old, indices=[idx], id=132)
+  next: bits[8][2] = array_update(old, s64, indices=[idx], id=133)
+  w: () = register_write(next, register=mem, id=134)
+  y: () = output_port(row, name=y, id=135)
+}
+top block dut(clk: clock, a: bits[8], b: bits[8]) {
+  instantiation left(block=bank, kind=block)
+  instantiation right(block=bank, kind=block)
+  one: bits[8] = literal(value=1, id=136)
+  two: bits[8] = literal(value=2, id=137)
+"#,
+    );
+    for i in 0..65 {
+        writeln!(
+            ir,
+            "  l{i}: () = instantiation_input(one, instantiation=left, port_name=x{i}, id={})",
+            138 + i
+        )?;
+        writeln!(
+            ir,
+            "  r{i}: () = instantiation_input(two, instantiation=right, port_name=x{i}, id={})",
+            203 + i
+        )?;
+    }
+    ir.push_str(
+        r#"  qa: bits[8] = instantiation_output(instantiation=left, port_name=y, id=268)
+  qb: bits[8] = instantiation_output(instantiation=right, port_name=y, id=269)
+  a: () = output_port(qa, name=a, id=270)
+  b: () = output_port(qb, name=b, id=271)
+}"#,
+    );
+    let package = Parser::new(&ir)
+        .parse_package()
+        .map_err(|e| e.to_string())?;
+    let code = BlockCompilation::prepare(&package, "dut")?.compile()?;
+    let plan = plan_reachable_functions(
+        Some(&code.package),
+        Body::Block(&code.top),
+        NodeSchedule::Interpreter,
+    )?;
+    assert_eq!(
+        plan.plans["bank"].abi.arguments,
+        [
+            AbiArgument::Inputs,
+            AbiArgument::Output,
+            AbiArgument::Scratch,
+            AbiArgument::Context,
+            AbiArgument::InPlaceState,
+        ]
+    );
+    let mut sim = code.new_tick_continuation(RegisterInit::AllZeros)?;
+    for (a, b) in [(0, 0), (65, 130)] {
+        sim.tick(&[])?;
+        assert_eq!(sim.output(0)?, IrValue::make_ubits(8, a)?);
+        assert_eq!(sim.output(1)?, IrValue::make_ubits(8, b)?);
     }
     Ok(())
 }

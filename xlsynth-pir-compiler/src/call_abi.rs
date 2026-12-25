@@ -3,8 +3,11 @@
 //! Pointer-table and direct calling conventions for compiled PIR bodies.
 //! Select a physical signature once, then use it at both ends of every call.
 
+mod entrypoint;
 #[cfg(test)]
 mod tests;
+
+pub(super) use entrypoint::{NativeEntrypoint, RegisterBuffers};
 
 use std::collections::HashMap;
 
@@ -30,8 +33,8 @@ pub(super) struct RegisterResult {
     pub array_field: Option<usize>,
 }
 
-/// Physical arguments in native signature order. Indices refer to the input
-/// layouts after packing registers. A table contains one pointer per layout.
+/// Physical arguments in native signature order. Indices refer to function
+/// parameters or input ports. Register buffers have their own arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AbiArgument {
     Inputs,
@@ -42,7 +45,9 @@ pub(super) enum AbiArgument {
     Output,
     Scratch,
     Context,
+    CurrentState,
     NextState,
+    InPlaceState,
     EventBase,
 }
 
@@ -59,8 +64,7 @@ pub(super) struct CallAbi<'a> {
     /// None means the caller supplies a result buffer. An empty vector
     /// means a state-only block with no data results.
     pub returns: Option<Vec<ScalarLayout>>,
-    /// The block layout assigns each PIR port and register to a possibly
-    /// shared input buffer and every output or next-state store to a field.
+    /// The block layout maps read and write nodes to their storage locations.
     block: Option<&'a block::LoweredBlock>,
 }
 
@@ -166,11 +170,19 @@ impl<'a> CallAbi<'a> {
             ]);
             None
         };
-        if body.has_state() {
-            arguments.push(AbiArgument::NextState);
-        }
-        if !is_top && block.is_some_and(|b| !b.events.offsets.is_empty()) {
-            arguments.push(AbiArgument::EventBase);
+        if let Some(b) = block {
+            if b.storage.current_layout.is_some() {
+                arguments.push(AbiArgument::CurrentState);
+                if b.writes_state {
+                    arguments.push(AbiArgument::NextState);
+                }
+            }
+            if b.storage.in_place_layout.is_some() {
+                arguments.push(AbiArgument::InPlaceState);
+            }
+            if !is_top && !b.events.offsets.is_empty() {
+                arguments.push(AbiArgument::EventBase);
+            }
         }
         Ok(Self {
             param_layouts,
@@ -204,17 +216,8 @@ impl<'a> CallAbi<'a> {
         self.arguments.first() == Some(&AbiArgument::Inputs)
     }
 
-    pub fn takes_next_state(&self) -> bool {
-        self.arguments.contains(&AbiArgument::NextState)
-    }
-
     pub fn takes_event_base(&self) -> bool {
         self.arguments.last() == Some(&AbiArgument::EventBase)
-    }
-
-    /// Resolve a logical parameter to a native input index and field offset.
-    pub fn source(&self, index: usize) -> (usize, usize) {
-        self.block.map_or((index, 0), |block| block.sources[index])
     }
 
     /// A node can feed several result fields and register destinations.
@@ -250,11 +253,19 @@ impl<'a> CallAbi<'a> {
         &self,
         builder: &mut FunctionBuilder<'_>,
         entry: Block,
-        parameter: usize,
+        index: usize,
         layout: &NativeValueLayout,
         pointer_type: Type,
+        state: StatePointers,
     ) -> ComputedValue {
-        let (index, offset) = self.source(parameter);
+        if let Some(block) = self.block
+            && index >= self.param_layouts.len()
+        {
+            let field = &block.storage.fields[index - self.param_layouts.len()];
+            let (base, offset) = field.source.resolve(state.current, state.in_place);
+            let pointer = pointer_at_offset(builder, base.expect("register state"), offset);
+            return load_value_from_storage(builder, pointer, layout);
+        }
         let args = builder.block_params(entry);
         let pointer = if self.uses_pointer_table() {
             let table = args[0];
@@ -266,23 +277,11 @@ impl<'a> CallAbi<'a> {
             )
         } else {
             let arg = args[index];
-            // A scalar register can be a field of a packed state pointer.
             if let AbiArgument::Scalar(i) = self.arguments[index] {
                 let scalar = self.param_layouts[i].as_scalar().expect("scalar argument");
                 return ComputedValue::Scalar(mask_value(builder, arg, scalar));
             }
             arg
-        };
-        let field = pointer_at_offset(builder, pointer, offset);
-        // A stable in-place register is referenced from the packed state by
-        // address. Both current and next state can refer to that allocation.
-        let pointer = if self
-            .block
-            .is_some_and(|b| b.indirect.contains_key(&parameter))
-        {
-            builder.ins().load(pointer_type, MemFlags::new(), field, 0)
-        } else {
-            field
         };
         load_value_from_storage(builder, pointer, layout)
     }
@@ -294,7 +293,9 @@ impl<'a> CallAbi<'a> {
                 AbiArgument::Output => buffers.output_pointer,
                 AbiArgument::Scratch => buffers.scratch_pointer,
                 AbiArgument::Context => buffers.execution_context,
-                AbiArgument::NextState => buffers.next_state.expect("stateful block"),
+                AbiArgument::CurrentState => buffers.state.current.expect("current state"),
+                AbiArgument::NextState => buffers.state.next.expect("next state"),
+                AbiArgument::InPlaceState => buffers.state.in_place.expect("in-place state"),
                 AbiArgument::EventBase => buffers.event_base.expect("retained event base"),
                 _ => unreachable!("input parameters already supplied"),
             });
@@ -331,7 +332,7 @@ impl<'a> CallAbi<'a> {
         site: Option<&CallScratchPlan>,
         forwarded: Option<Value>,
         scratch: Value,
-        next_state: Option<Value>,
+        state: StatePointers,
         execution_context: Value,
         event_base: Option<Value>,
         config: TargetFrontendConfig,
@@ -406,7 +407,7 @@ impl<'a> CallAbi<'a> {
                 output_pointer: output.unwrap_or(scratch),
                 scratch_pointer: scratch,
                 execution_context,
-                next_state,
+                state,
                 event_base,
             },
         );
@@ -462,13 +463,40 @@ impl<'a> CallAbi<'a> {
     }
 }
 
+/// CLIF base addresses for the state regions bound to this invocation.
+#[derive(Clone, Copy, Default)]
+pub(super) struct StatePointers {
+    pub current: Option<Value>,
+    pub next: Option<Value>,
+    pub in_place: Option<Value>,
+}
+
+impl StatePointers {
+    /// Ordinary state has matching current/next offsets. Settle reads only.
+    pub fn for_child(
+        self,
+        builder: &mut FunctionBuilder<'_>,
+        offsets: block::StateOffsets,
+    ) -> Self {
+        let mut at = |base: Option<Value>, offset: Option<usize>| {
+            base.zip(offset)
+                .map(|(p, n)| pointer_at_offset(builder, p, n))
+        };
+        Self {
+            current: at(self.current, offsets.current),
+            next: at(self.next, offsets.current),
+            in_place: at(self.in_place, offsets.in_place),
+        }
+    }
+}
+
 /// Values for the hidden arguments at either end of a call. Omitted buffers
 /// are never accessed by the compiled body or any transitive callee.
 pub(super) struct EntryBuffers {
     pub output_pointer: Value,
     pub scratch_pointer: Value,
     pub execution_context: Value,
-    pub next_state: Option<Value>,
+    pub state: StatePointers,
     pub event_base: Option<Value>,
 }
 
@@ -503,7 +531,11 @@ impl EntryBuffers {
             execution_context: argument(AbiArgument::Context)
                 .or(unused)
                 .expect("execution context"),
-            next_state: argument(AbiArgument::NextState),
+            state: StatePointers {
+                current: argument(AbiArgument::CurrentState),
+                next: argument(AbiArgument::NextState),
+                in_place: argument(AbiArgument::InPlaceState),
+            },
             event_base: argument(AbiArgument::EventBase),
         }
     }

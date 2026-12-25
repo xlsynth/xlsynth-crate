@@ -13,7 +13,8 @@ use xlsynth_pir::block_eval::{
 use super::{CompiledBlock, CompiledBlockError};
 use crate::{
     CompilerError, ExecutionContext, ExecutionOptions, NativeTupleFieldLayout, NativeValueLayout,
-    NativeValueStorage, PirFunctionCompiler, read_ir_value_from_native, write_ir_value_to_native,
+    NativeValueStorage, PirFunctionCompiler, RegisterBuffers, read_ir_value_from_native,
+    write_ir_value_to_native,
 };
 
 /// Binds a caller's complete input order to one compiled block's data ports.
@@ -93,42 +94,31 @@ pub struct BlockTickContinuation<'block> {
 /// Committed registers in snapshot order.
 struct Registers {
     current: NativeValueStorage,
-    pinned: NativeValueStorage,
+    in_place: NativeValueStorage,
 }
 
 impl Registers {
     /// Encode a validated snapshot using the compiled block's register layout.
     fn from_block_state(state: &BlockState, block: &CompiledBlock) -> Result<Self, CompilerError> {
-        let mut current = block
-            .top
-            .param_layouts
-            .get(block.inputs().len())
-            .map(NativeValueStorage::zeroed)
-            .unwrap_or_else(|| NativeValueStorage { words: Vec::new() });
-        let mut pinned = NativeValueStorage {
-            words: vec![0; block.storage.pinned_bytes.div_ceil(size_of::<u64>())],
+        let allocate = |layout: &Option<NativeValueLayout>| {
+            layout
+                .as_ref()
+                .map(NativeValueStorage::zeroed)
+                .unwrap_or_else(|| NativeValueStorage { words: Vec::new() })
         };
-        for (i, (field, value)) in block.storage.fields.iter().zip(state.values()).enumerate() {
-            let (words, offset) = match block.storage.pinned.get(&i) {
-                Some(&offset) => (&mut pinned.words, offset),
-                None => (&mut current.words, field.offset),
-            };
+        let mut current = allocate(&block.top.storage.current_layout);
+        let mut in_place = allocate(&block.top.storage.in_place_layout);
+        for (field, value) in block.top.storage.fields.iter().zip(state.values()) {
+            let (words, offset) = field
+                .source
+                .resolve(&mut current.words, &mut in_place.words);
             let bytes: &mut [u8] = bytemuck::cast_slice_mut(words);
             let dest = &mut bytes[offset..offset + field.layout.byte_count()];
             // SAFETY: each field's absolute offset respects its alignment
             // within the native tuple. The state was validated by the plan.
             unsafe { write_ir_value_to_native(dest.as_mut_ptr(), &field.layout, value)? };
         }
-        // Both slabs hold the same addresses. No snapshot serializes these
-        // pointers and the allocation stays fixed until restore.
-        let base = pinned.as_mut_ptr();
-        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut current.words);
-        for (&i, &offset) in &block.storage.pinned {
-            let slot = block.storage.fields[i].offset;
-            bytes[slot..slot + size_of::<usize>()]
-                .copy_from_slice(&base.wrapping_add(offset).expose_provenance().to_ne_bytes());
-        }
-        Ok(Self { current, pinned })
+        Ok(Self { current, in_place })
     }
 }
 
@@ -213,7 +203,7 @@ impl CompiledBlock {
         let settle = resolve(code.settle.as_ref())?;
         let commit = resolve(code.commit.as_ref())?;
         let mut state = self.allocate_state(state, options, commit)?;
-        let words = state.registers.pinned.words.len();
+        let words = state.registers.in_place.words.len();
         if words > 0 && self.has_edge_checks(commit) {
             state.recovery = EdgeRecovery::Saved(vec![0; words].into_boxed_slice());
         }
@@ -419,7 +409,10 @@ impl<'block> BlockTickContinuation<'block> {
     /// Allocate staging only for typed drives. Generated bindings lend the
     /// native input record directly for the duration of each clock.
     fn allocate_inputs(&mut self) {
-        self.inputs = self.entry.compiler.param_layouts()[..self.block.inputs().len()]
+        self.inputs = self
+            .entry
+            .compiler
+            .param_layouts()
             .iter()
             .map(NativeValueStorage::zeroed)
             .collect();
@@ -513,24 +506,11 @@ impl<'block> BlockTickContinuation<'block> {
         &mut self,
         settle: Option<&mut NativeSchedule<'block>>,
     ) -> Result<(), CompiledBlockError> {
-        // A successful tick swaps current and next, and restore can
-        // replace the committed allocation. Refresh the pointer each call.
-        let next = self
-            .pointers
-            .get_mut(self.block.inputs().len())
-            .map(|current| {
-                *current = self.registers.current.as_ptr();
-                self.next.as_mut_ptr()
-            });
-        let (run, next) = match settle {
-            Some(run) => (run, None),
-            None => (&mut self.entry, next),
-        };
+        let run = settle.unwrap_or(&mut self.entry);
         run.context.clear();
-        // SAFETY: argument storage matches the input/register layouts, sample
-        // storage matches output and control layouts, and next has the same
-        // size and alignment as current. All four allocations and the u64
-        // scratch slab are disjoint and live for the entire call.
+        // SAFETY: the data ports and sample storage match this schedule.
+        // The disjoint register buffers have the layouts shared by all
+        // phases. The entrypoint omits the next buffer during settle.
         unsafe {
             run.compiler.run_native_entry(
                 &self.pointers,
@@ -538,7 +518,11 @@ impl<'block> BlockTickContinuation<'block> {
                 run.scratch.as_mut_ptr().cast(),
                 run.scratch.len() * size_of::<u64>(),
                 &mut run.context,
-                next,
+                Some(RegisterBuffers {
+                    current: &self.registers.current,
+                    next: &mut self.next,
+                    in_place: &mut self.registers.in_place,
+                }),
             )?;
         }
         Ok(())
@@ -601,22 +585,14 @@ impl<'block> BlockTickContinuation<'block> {
         check_assertions: bool,
     ) -> Result<(BlockCycleEvents, bool), CompiledBlockError> {
         if let EdgeRecovery::Saved(saved) = &mut self.recovery {
-            saved.copy_from_slice(&self.registers.pinned.words);
+            saved.copy_from_slice(&self.registers.in_place.words);
         }
         // SAFETY: the caller validated the drives before the edge.
         let result =
             unsafe { self.evaluate_native() }.and_then(|()| self.apply_edge(check_assertions));
-        if result.is_err() && !self.registers.pinned.words.is_empty() {
+        if result.is_err() && !self.registers.in_place.words.is_empty() {
             if let EdgeRecovery::Saved(saved) = &self.recovery {
-                // Both state slabs retain raw pointers into this allocation.
-                // Avoid a fresh mutable slice that could invalidate them.
-                let words = &mut self.registers.pinned.words;
-                assert_eq!(saved.len(), words.len());
-                // SAFETY: the allocations are distinct and have the same
-                // initialized length. Native execution has returned.
-                unsafe {
-                    ptr::copy_nonoverlapping(saved.as_ptr(), words.as_mut_ptr(), words.len())
-                };
+                self.registers.in_place.words.copy_from_slice(saved);
             } else {
                 self.recovery = EdgeRecovery::NeedsRestore;
             }
@@ -635,7 +611,7 @@ impl<'block> BlockTickContinuation<'block> {
             result.assertion_failures.clear();
         }
         let events = self.block.decode_events(result)?;
-        let storage = &self.block.storage;
+        let storage = &self.block.top.storage;
         let bytes: &[u8] = bytemuck::cast_slice(&self.samples.words);
         // Reset and enable controls are bits[1], each stored in one byte.
         // Preserve declaration order for diagnostics, and publish nothing
@@ -652,7 +628,7 @@ impl<'block> BlockTickContinuation<'block> {
 
         // Both allocations start zeroed, including padding. A difference in
         // padding can at most prevent an idle cache hit.
-        let unchanged = storage.pinned.is_empty()
+        let unchanged = storage.in_place_layout.is_none()
             && self.entry.compiler.metadata().event_sites.is_empty()
             && self.registers.current.words == self.next.words;
         mem::swap(&mut self.registers.current, &mut self.next);
@@ -704,12 +680,13 @@ impl<'block> BlockTickContinuation<'block> {
     /// Takes an independent typed snapshot of the committed registers.
     pub fn snapshot(&self) -> Result<BlockState, CompiledBlockError> {
         self.check_valid()?;
-        let mut values = Vec::with_capacity(self.block.storage.fields.len());
-        for (i, field) in self.block.storage.fields.iter().enumerate() {
-            let (words, offset) = match self.block.storage.pinned.get(&i) {
-                Some(&offset) => (&self.registers.pinned.words, offset),
-                None => (&self.registers.current.words, field.offset),
-            };
+        let fields = &self.block.top.storage.fields;
+        let mut values = Vec::with_capacity(fields.len());
+        for field in fields {
+            let (words, offset) = field.source.resolve(
+                &self.registers.current.words,
+                &self.registers.in_place.words,
+            );
             let bytes: &[u8] = bytemuck::cast_slice(words);
             let source = &bytes[offset..offset + field.layout.byte_count()];
             // SAFETY: the native tuple layout provides an aligned, initialized

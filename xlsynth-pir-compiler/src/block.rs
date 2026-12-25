@@ -29,8 +29,8 @@ pub use prepared::{
     NativeField, NativeRecord, NativeType,
 };
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
@@ -66,17 +66,40 @@ pub enum CompiledBlockError {
 pub(super) struct LoweredBlock {
     /// Only the entry owns the set of shared definitions.
     pub(super) children: HashMap<String, LoweredBlock>,
-    pub(super) stateful: bool,
+    /// Tick and commit write state. Settle can still read both regions.
+    pub(super) writes_state: bool,
     pub(super) param_layouts: Vec<NativeValueLayout>,
-    /// Argument index and byte offset for each port and register read.
-    pub(super) sources: Vec<(usize, usize)>,
-    /// Stable register arguments and the fields updated through them.
-    pub(super) indirect: BTreeMap<usize, crate::call_abi::RegisterResult>,
+    /// Tick, settle, and commit share one immutable layout.
+    pub(super) storage: Arc<registers::Storage>,
     pub(super) next: Vec<NodeRef>,
     pub(super) graph: BlockEvalGraph,
     pub(super) events: BlockEventLayout,
     pub(super) result_layout: NativeValueLayout,
     pub(super) stores: HashMap<NodeRef, Vec<Store>>,
+}
+
+/// Each register read has exactly one base and a compile-time byte offset.
+#[derive(Clone, Copy)]
+pub(super) enum RegisterSource {
+    Current(usize),
+    InPlace(usize),
+}
+
+impl RegisterSource {
+    /// Select the same buffer and offset in code generation and snapshots.
+    pub(super) fn resolve<T>(self, current: T, in_place: T) -> (T, usize) {
+        match self {
+            Self::Current(offset) => (current, offset),
+            Self::InPlace(offset) => (in_place, offset),
+        }
+    }
+}
+
+/// Each retained instance owns a region in the state buffers it needs.
+#[derive(Clone, Copy, Default)]
+pub(super) struct StateOffsets {
+    pub(super) current: Option<usize>,
+    pub(super) in_place: Option<usize>,
 }
 
 /// Byte offset into one of the block's private output allocations.
@@ -109,12 +132,6 @@ fn callees(
             .collect(),
         top: None,
     })
-}
-
-/// Lowered block hierarchy and the storage needed at runtime.
-struct LoweredBlockProgram {
-    top: LoweredBlock,
-    storage: registers::Storage,
 }
 
 /// A validated cycle plan and its reachable functions, ready for JIT
@@ -154,9 +171,8 @@ impl BlockCompilation {
 
     /// Optimize once, keeping the full graph for any later schedule request.
     fn optimize(mut self) -> Result<CompiledBlock, CompiledBlockError> {
-        let LoweredBlockProgram { top, storage } = self.lower_blocks()?;
+        let top = self.lower_blocks()?;
         Ok(CompiledBlock {
-            storage,
             plan: self.plan,
             package: self.package,
             top,
@@ -166,7 +182,7 @@ impl BlockCompilation {
     }
 
     /// Bind child layouts before scheduling the caller that owns their state.
-    fn lower_blocks(&mut self) -> Result<LoweredBlockProgram, CompilerError> {
+    fn lower_blocks(&mut self) -> Result<LoweredBlock, CompilerError> {
         let mut graph = self.plan.graph().clone();
         optimize_block_graphs_for_jit(&mut self.package, &mut graph, &mut self.retained)?;
         let mut ids = (1..=usize::MAX).filter({
@@ -218,7 +234,7 @@ impl BlockCompilation {
             }
         }
         let events = self.plan.event_layout(&graph.name);
-        let (mut top, state) = registers::plan_register_storage(
+        let (mut top, _) = registers::plan_register_storage(
             graph,
             events,
             self.plan.register_updates(),
@@ -227,10 +243,7 @@ impl BlockCompilation {
             &mut summaries,
         )?;
         top.children = children;
-        Ok(LoweredBlockProgram {
-            top,
-            storage: state.into_storage(),
-        })
+        Ok(top)
     }
 }
 
@@ -241,7 +254,6 @@ pub struct CompiledBlock {
     top: LoweredBlock,
     tick: OnceLock<Result<PirFunctionCompiler, CompilerError>>,
     events: OnceLock<Result<phases::EventCode, CompilerError>>,
-    storage: registers::Storage,
 }
 
 impl CompiledBlock {
@@ -307,7 +319,7 @@ impl CompiledBlock {
     /// The commit metadata includes reachable callees and the conflict
     /// checks cover every elaborated register, including retained instances.
     fn has_edge_checks(&self, commit: &PirFunctionCompiler) -> bool {
-        !self.storage.checked.is_empty()
+        !self.top.storage.checked.is_empty()
             || commit
                 .metadata()
                 .event_sites
@@ -315,10 +327,14 @@ impl CompiledBlock {
                 .any(|site| matches!(site.kind, EventKind::Assert | EventKind::Assumption(_)))
     }
 
-    /// Logical bytes updated in place. Event simulations with fallible
-    /// edges also reserve a recovery buffer for these registers.
+    /// Byte size of the packed in-place register buffer. Event simulations with
+    /// fallible edges also reserve a recovery buffer for these registers.
     pub fn in_place_register_bytes(&self) -> usize {
-        self.storage.pinned_bytes
+        self.top
+            .storage
+            .in_place_layout
+            .as_ref()
+            .map_or(0, NativeValueLayout::byte_count)
     }
 
     /// Registers in declaration order, followed by child instances in preorder.
