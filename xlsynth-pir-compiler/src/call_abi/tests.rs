@@ -404,22 +404,12 @@ top fn update(values: bits[8][4] id=1, x: bits[8] id=2) -> bits[8][4] {
         let mut abi = CallAbi::plan(body, &[], &Default::default(), is_top, false, true, true)?;
         let signature = || Signature::new(CallConv::SystemV);
         let original = abi.signature(signature(), types::I64);
-        assert_eq!(
-            abi.call_return_value,
-            CallReturn::OutputBuffer {
-                may_alias_input: None,
-            }
-        );
+        assert_eq!(abi.call_return_value, CallReturn::OutputBuffer);
         abi.enable_in_place(0);
         let mut function = Function::new();
         function.signature = abi.signature(signature(), types::I64);
         if is_top {
-            assert_eq!(
-                abi.call_return_value,
-                CallReturn::OutputBuffer {
-                    may_alias_input: Some(0),
-                }
-            );
+            assert_eq!(abi.call_return_value, CallReturn::OutputBuffer);
             assert_eq!(function.signature, original);
         } else {
             assert_eq!(abi.call_return_value, CallReturn::InPlace(0));

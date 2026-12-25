@@ -56,7 +56,7 @@ impl NativeEntrypoint {
     /// executable for as long as the entrypoint can be called.
     pub(crate) unsafe fn from_abi(code: *const u8, abi: &CallAbi) -> Result<Self, CompilerError> {
         let (
-            CallReturn::OutputBuffer { .. },
+            CallReturn::OutputBuffer,
             [
                 AbiArgument::Inputs,
                 AbiArgument::Output,

@@ -226,14 +226,10 @@ top fn f(x: bits[8] id=8, y: bits[8] id=9) -> bits[8] {
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
-    let abi = &planned.plans["set"].abi;
-    assert!(abi.uses_pointer_table());
-    assert_eq!(
-        abi.call_return_value,
-        CallReturn::OutputBuffer {
-            may_alias_input: Some(1),
-        }
-    );
+    let callee = &planned.plans["set"];
+    assert!(callee.abi.uses_pointer_table());
+    assert_eq!(callee.abi.call_return_value, CallReturn::OutputBuffer);
+    assert_eq!(callee.writes.reusable_input, Some(1));
     assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
     assert_eq!(compiler.run_u64(&[17, 42])?, 17);

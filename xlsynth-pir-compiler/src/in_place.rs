@@ -316,6 +316,8 @@ struct Start {
 /// their address even when ordinary state buffers swap on a successful edge.
 #[derive(Debug, Default)]
 pub(super) struct Writes {
+    /// Input whose storage can hold the result if its old value is dead
+    /// at the call site. This applies to both direct and pointer-table calls.
     pub reusable_input: Option<usize>,
     pub nodes: HashSet<NodeRef>,
     pub register_roots: HashSet<NodeRef>,

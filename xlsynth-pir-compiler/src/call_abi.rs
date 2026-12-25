@@ -52,15 +52,16 @@ pub(super) enum AbiArgument {
 /// Where a call produces its function return value or block output tuple.
 /// Register updates use separate state arguments, even for a block with
 /// no data result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CallReturn {
     /// A direct block call with no result fields.
     None,
-    /// One native function return or up to two scalar block fields.
-    Scalars(Vec<ScalarLayout>),
-    /// An explicit output pointer. A pointer-table caller may supply the
-    /// designated input's address instead of a disjoint buffer.
-    OutputBuffer { may_alias_input: Option<usize> },
+    /// A function return value or a single block result field.
+    Scalar(ScalarLayout),
+    /// Two native block results in field order.
+    TwoScalars(ScalarLayout, ScalarLayout),
+    /// The caller supplies an explicit output pointer.
+    OutputBuffer,
     /// A direct call writes its result through this input argument.
     InPlace(usize),
 }
@@ -69,37 +70,25 @@ impl CallReturn {
     /// Choose native returns for scalar functions and small scalar block
     /// results. Only block tuples are consumed solely through projections.
     fn for_direct_call(body: Body<'_>, layout: &NativeValueLayout) -> Self {
-        let scalars = match (body, layout) {
-            (Body::Function(_), NativeValueLayout::Scalar(s)) if s.bit_count != 0 => Some(vec![*s]),
-            (Body::Block(_), NativeValueLayout::Tuple { fields, .. }) if fields.len() <= 2 => {
-                fields
-                    .iter()
-                    .map(|f| f.layout.as_scalar().filter(|s| s.bit_count != 0))
-                    .collect()
-            }
-            _ => None,
-        };
-        match scalars {
-            Some(fields) if fields.is_empty() => Self::None,
-            Some(fields) => Self::Scalars(fields),
-            None => Self::OutputBuffer {
-                may_alias_input: None,
+        let scalar = |layout: &NativeValueLayout| layout.as_scalar().filter(|s| s.bit_count != 0);
+        match (body, layout) {
+            (Body::Function(_), _) => scalar(layout).map_or(Self::OutputBuffer, Self::Scalar),
+            (Body::Block(_), NativeValueLayout::Tuple { fields, .. }) => match fields.as_slice() {
+                [] => Self::None,
+                [field] => scalar(&field.layout).map_or(Self::OutputBuffer, Self::Scalar),
+                [a, b] => match (scalar(&a.layout), scalar(&b.layout)) {
+                    (Some(a), Some(b)) => Self::TwoScalars(a, b),
+                    _ => Self::OutputBuffer,
+                },
+                _ => Self::OutputBuffer,
             },
+            _ => Self::OutputBuffer,
         }
     }
 
     /// Both a dedicated output and an in-place update need writable storage.
-    pub fn is_memory_backed(&self) -> bool {
-        matches!(self, Self::OutputBuffer { .. } | Self::InPlace(_))
-    }
-
-    /// A caller may reuse this input once it no longer needs the old value.
-    pub fn reusable_input(&self) -> Option<usize> {
-        match *self {
-            Self::None | Self::Scalars(_) => None,
-            Self::OutputBuffer { may_alias_input } => may_alias_input,
-            Self::InPlace(index) => Some(index),
-        }
+    pub fn is_memory_backed(self) -> bool {
+        matches!(self, Self::OutputBuffer | Self::InPlace(_))
     }
 }
 
@@ -180,7 +169,7 @@ impl CallAbi {
                 });
             }
             let storage = CallReturn::for_direct_call(body, &result_layout);
-            if matches!(storage, CallReturn::OutputBuffer { .. }) {
+            if storage == CallReturn::OutputBuffer {
                 arguments.push(AbiArgument::Output);
             }
             if needs.scratch {
@@ -197,9 +186,7 @@ impl CallAbi {
                 AbiArgument::Scratch,
                 AbiArgument::Context,
             ]);
-            CallReturn::OutputBuffer {
-                may_alias_input: None,
-            }
+            CallReturn::OutputBuffer
         };
         if let Body::Block(b) = body {
             if b.storage.current_layout.is_some() {
@@ -223,30 +210,19 @@ impl CallAbi {
         })
     }
 
-    /// Record a whole-buffer update after scheduling all old-value reads.
-    /// A direct call binds both roles to a single pointer. Pointer-table
-    /// signatures keep their argument order and expose the pairing to the
-    /// caller.
+    /// A direct call can omit the output pointer for a proven whole-buffer
+    /// update. Pointer-table calls always keep their output argument.
     pub fn enable_in_place(&mut self, index: usize) {
         let layout = &self.param_layouts[index];
-        assert_eq!(
-            self.call_return_value,
-            CallReturn::OutputBuffer {
-                may_alias_input: None
-            }
-        );
+        assert_eq!(self.call_return_value, CallReturn::OutputBuffer);
         assert!(layout.is_memory_backed() && layout.byte_count() > 0);
         assert_eq!(layout.byte_count(), self.result_layout.byte_count());
         assert_eq!(layout.alignment(), self.result_layout.alignment());
-        self.call_return_value = if self.uses_pointer_table() {
-            CallReturn::OutputBuffer {
-                may_alias_input: Some(index),
-            }
-        } else {
+        if !self.uses_pointer_table() {
             assert_eq!(self.arguments[index], AbiArgument::Pointer(index));
             self.arguments.retain(|&arg| arg != AbiArgument::Output);
-            CallReturn::InPlace(index)
-        };
+            self.call_return_value = CallReturn::InPlace(index);
+        }
     }
 
     pub fn uses_pointer_table(&self) -> bool {
@@ -270,9 +246,15 @@ impl CallAbi {
             };
             sig.params.push(AbiParam::new(ty));
         }
-        if let CallReturn::Scalars(returns) = &self.call_return_value {
-            sig.returns
-                .extend(returns.iter().map(|s| AbiParam::new(s.clif_type())));
+        let mut push_return = |s: ScalarLayout| sig.returns.push(AbiParam::new(s.clif_type()));
+        match self.call_return_value {
+            CallReturn::Scalar(s) => push_return(s),
+            CallReturn::TwoScalars(a, b) => {
+                push_return(a);
+                push_return(b);
+            }
+            // These signatures return no native values.
+            CallReturn::None | CallReturn::OutputBuffer | CallReturn::InPlace(_) => {}
         }
         sig
     }
@@ -534,9 +516,9 @@ impl EntryBuffers {
         };
         Self {
             output_pointer: match abi.call_return_value {
-                CallReturn::OutputBuffer { .. } => argument(AbiArgument::Output),
+                CallReturn::OutputBuffer => argument(AbiArgument::Output),
                 CallReturn::InPlace(i) => argument(AbiArgument::Pointer(i)),
-                CallReturn::None | CallReturn::Scalars(_) => unused,
+                CallReturn::None | CallReturn::Scalar(_) | CallReturn::TwoScalars(..) => unused,
             }
             .expect("result buffer"),
             scratch_pointer: argument(AbiArgument::Scratch)

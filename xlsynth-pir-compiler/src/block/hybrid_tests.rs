@@ -206,7 +206,7 @@ block monitor(v: bits[8]) {
   low: bits[1] = bit_slice(v, start=0, width=1, id=64)
   seen: () = cover(low, label="odd", id=65)
 }
-block leaf(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8], selected: bits[8]) {
+block leaf(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8], selected: bits[16]) {
   #![reset(port="rst", asynchronous=false, active_low=false)]
   reg r(bits[8], reset_value=23)
   reg history(bits[8][3])
@@ -234,7 +234,8 @@ block leaf(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8], select
   y: () = output_port(sample, name=y, id=15)
   words: bits[8][2] = array(q, j, id=58)
   item: bits[8] = array_index(words, indices=[en], id=59)
-  selected: () = output_port(item, name=selected, id=60)
+  wide: bits[16] = concat(item, d, id=73)
+  selected: () = output_port(wide, name=selected, id=60)
 }
 block pair(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8]) {
   reg sum(bits[8])
@@ -251,10 +252,12 @@ block pair(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8]) {
   br: () = instantiation_input(rst, instantiation=b, port_name=rst, id=24)
   be: () = instantiation_input(en, instantiation=b, port_name=en, id=25)
   bd: () = instantiation_input(inv, instantiation=b, port_name=d, id=26)
-  x1: bits[8] = instantiation_output(instantiation=a, port_name=selected, id=27)
+  x1_wide: bits[16] = instantiation_output(instantiation=a, port_name=selected, id=27)
+  x1: bits[8] = bit_slice(x1_wide, start=8, width=8, id=74)
   x2: bits[8] = instantiation_output(instantiation=b, port_name=y, id=28)
   ya: bits[8] = instantiation_output(instantiation=a, port_name=y, id=61)
-  sb: bits[8] = instantiation_output(instantiation=b, port_name=selected, id=62)
+  sb_wide: bits[16] = instantiation_output(instantiation=b, port_name=selected, id=62)
+  sb: bits[8] = bit_slice(sb_wide, start=8, width=8, id=75)
   x3: bits[8] = add(x1, ya, id=29)
   x4: bits[8] = sub(x2, sb, id=30)
   x5: bits[8] = xor(x3, x4, id=31)
@@ -304,12 +307,16 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
         bit_count: 8,
         byte_count: 1,
     };
-    for (name, outputs) in [("leaf", 2), ("pair", 1)] {
+    let word = ScalarLayout {
+        bit_count: 16,
+        byte_count: 2,
+    };
+    for (name, expected) in [
+        ("leaf", CallReturn::TwoScalars(byte, word)),
+        ("pair", CallReturn::Scalar(byte)),
+    ] {
         let abi = &planned.plans[name].abi;
-        assert_eq!(
-            abi.call_return_value,
-            CallReturn::Scalars(vec![byte; outputs])
-        );
+        assert_eq!(abi.call_return_value, expected);
         assert_eq!(
             abi.arguments,
             [

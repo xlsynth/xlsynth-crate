@@ -91,9 +91,9 @@ of whether the callee can write to it.
 | `CallReturn` | Result location |
 | --- | --- |
 | `None` | A direct block call has no data results. |
-| `Scalars(layouts)` | Native scalar returns, in field order. |
-| `OutputBuffer { may_alias_input: None }` | A separate output pointer. |
-| `OutputBuffer { may_alias_input: Some(i) }` | The caller may point the output at input `i` or supply a separate buffer. |
+| `Scalar(layout)` | One scalar returned directly by a function or block. |
+| `TwoScalars(a, b)` | Two scalar block results returned directly, in field order. |
+| `OutputBuffer` | The caller passes an explicit output pointer. |
 | `InPlace(i)` | The callee writes through argument `i`. There is no extra output pointer. |
 
 Register updates use the state arguments independently of the data result.
@@ -107,11 +107,16 @@ same convention. The direct ABI uses one writable pointer in that argument
 position and omits the separate result pointer. When the caller cannot
 transfer ownership it initializes the destination from its borrowed input.
 
-Public entry points keep the input pointer table and result address.
-When `may_alias_input` is `Some(i)`, `FunctionContinuation` uses input
-`i` as the result buffer. With caller-owned storage, `run_native_in_place`
-uses the same address for both roles and borrowed calls can supply a
-separate output buffer. Partial overlap is never supported.
+Pointer-table calls always use `CallReturn::OutputBuffer`. The write
+analysis records the eligible input in `Writes::reusable_input`. The
+caller can pass that input's address as the output pointer when the
+old value is no longer needed.
+
+For a public entry point, `PirFunctionCompiler::in_place_parameter()`
+exposes this index. `FunctionContinuation` automatically reuses that
+input. With caller-owned storage, `run_native_in_place` uses the same
+address for both roles and borrowed calls can supply a separate output
+buffer. Partial overlap is never supported.
 
 A block continuation allocates each eligible register once in the in-place
 buffer. Generated code uses the base pointer and a constant offset to

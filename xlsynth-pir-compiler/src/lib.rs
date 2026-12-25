@@ -722,7 +722,7 @@ impl PirFunctionCompiler {
         Ok(Self {
             batched_sites: batches.sites,
             memoized_sites,
-            in_place_parameter: top_plan.abi.call_return_value.reusable_input(),
+            in_place_parameter: top_plan.writes.reusable_input,
             _code: code,
             entrypoint,
             param_layouts: top_plan.abi.param_layouts.clone(),
