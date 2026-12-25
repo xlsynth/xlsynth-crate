@@ -119,12 +119,11 @@ impl FunctionContinuation<'_> {
         // proven whole-array input can alias the writable output. Edited
         // inputs have been checked and rebound after their mutable borrows.
         unsafe {
-            self.compiler.entrypoint.invoke(
+            self.compiler.entrypoint.invoke_function(
                 self.pointers.as_ptr(),
                 output,
                 self.scratch.as_mut_ptr().cast(),
                 &mut self.context.raw_context(),
-                None,
             )?;
         }
         self.has_result = true;

@@ -256,27 +256,21 @@ fn reusable_operand(
             let input = callee.writes.reusable_input?;
             let abi = &callee.abi;
             let donor = *operands.get(input)?;
-            // A retained block returns a tuple. Only its single whole-array
-            // field can have the same address and extent as the input.
-            let result = match &abi.result_layout {
-                NativeValueLayout::Tuple { fields, .. }
-                    if fields.len() == 1 && fields[0].offset == 0 =>
-                {
-                    fields[0].layout.as_ref()
-                }
-                layout => layout,
+            // Only a single whole-array result can reuse its input address.
+            let [result] = abi.data_outputs() else {
+                return None;
             };
-            if !matches!(result, NativeValueLayout::Array { .. })
-                || *result != abi.param_layouts[input]
-                || operands.len() != abi.param_layouts.len()
+            let inputs = abi.data_inputs();
+            if !matches!(result.layout, NativeValueLayout::Array { .. })
+                || operands.len() != inputs.len()
+                || result.layout != inputs[input].layout
             {
                 return None;
             }
             for (i, &arg) in operands.iter().enumerate() {
                 if i != input
                     && (arg == donor
-                        || (abi.param_layouts[i].as_scalar().is_none()
-                            && slots[arg.index].is_none()))
+                        || (inputs[i].layout.as_scalar().is_none() && slots[arg.index].is_none()))
                 {
                     // A repeated input or a view could read bytes after a
                     // store in the callee. Retain the ordinary result slot.

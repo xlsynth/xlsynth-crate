@@ -4,17 +4,22 @@
 
 use std::mem::transmute;
 
-use super::{AbiArgument, CallAbi, CallReturn};
+use super::{AbiArgument, CallAbi};
 use crate::{CompiledEntrypoint, CompilerError, NativeValueStorage, RawExecutionContext};
+
+// Even a stateless block takes a table of output pointers. Functions
+// receive a single result buffer using CompiledEntrypoint instead.
+type StatelessBlockEntrypoint =
+    unsafe extern "C" fn(*const *const u8, *const *mut u8, *mut u8, *mut RawExecutionContext);
 
 // State pointers follow the fixed pointer-table signature. A settle only
 // reads current state. A tick or commit also writes the next-state buffer.
 // In-place state can appear alone or after the ordinary state pointers.
 type OneStateEntrypoint<T> =
-    unsafe extern "C" fn(*const *const u8, *mut u8, *mut u8, *mut RawExecutionContext, T);
+    unsafe extern "C" fn(*const *const u8, *const *mut u8, *mut u8, *mut RawExecutionContext, T);
 type TwoStateEntrypoint = unsafe extern "C" fn(
     *const *const u8,
-    *mut u8,
+    *const *mut u8,
     *mut u8,
     *mut RawExecutionContext,
     *const u8,
@@ -22,7 +27,7 @@ type TwoStateEntrypoint = unsafe extern "C" fn(
 );
 type ThreeStateEntrypoint = unsafe extern "C" fn(
     *const *const u8,
-    *mut u8,
+    *const *mut u8,
     *mut u8,
     *mut RawExecutionContext,
     *const u8,
@@ -33,6 +38,7 @@ type ThreeStateEntrypoint = unsafe extern "C" fn(
 /// Finalized entrypoint with its corresponding calling convention.
 pub(crate) enum NativeEntrypoint {
     Function(CompiledEntrypoint),
+    StatelessBlock(StatelessBlockEntrypoint),
     Current(OneStateEntrypoint<*const u8>),
     InPlace(OneStateEntrypoint<*mut u8>),
     CurrentNext(TwoStateEntrypoint),
@@ -55,16 +61,27 @@ impl NativeEntrypoint {
     /// The symbol must have been compiled with this ABI and must remain
     /// executable for as long as the entrypoint can be called.
     pub(crate) unsafe fn from_abi(code: *const u8, abi: &CallAbi) -> Result<Self, CompilerError> {
-        let (
-            CallReturn::OutputBuffer,
+        if matches!(
+            abi.arguments.as_slice(),
             [
-                AbiArgument::Inputs,
-                AbiArgument::Output,
+                AbiArgument::InputTable,
+                AbiArgument::OutputBuffer,
                 AbiArgument::Scratch,
                 AbiArgument::Context,
-                state @ ..,
-            ],
-        ) = (&abi.call_return_value, abi.arguments.as_slice())
+            ]
+        ) {
+            // SAFETY: only functions bind a single result buffer.
+            return Ok(Self::Function(unsafe {
+                transmute::<*const u8, CompiledEntrypoint>(code)
+            }));
+        }
+        let [
+            AbiArgument::InputTable,
+            AbiArgument::OutputTable,
+            AbiArgument::Scratch,
+            AbiArgument::Context,
+            state @ ..,
+        ] = abi.arguments.as_slice()
         else {
             return Err(CompilerError::InvalidFunction(
                 "invalid native entry arguments".into(),
@@ -74,7 +91,7 @@ impl NativeEntrypoint {
         // after the four standard pointer arguments. All entries return void.
         unsafe {
             Ok(match state {
-                [] => Self::Function(transmute::<*const u8, CompiledEntrypoint>(code)),
+                [] => Self::StatelessBlock(transmute::<*const u8, StatelessBlockEntrypoint>(code)),
                 [AbiArgument::CurrentState] => {
                     Self::Current(transmute::<*const u8, OneStateEntrypoint<*const u8>>(code))
                 }
@@ -101,60 +118,93 @@ impl NativeEntrypoint {
         }
     }
 
-    /// Pass only the register regions requested by this schedule.
+    /// Invoke a function with one result buffer, even for a tuple result.
     ///
     /// # Safety
-    /// The generated code must still be live. Every argument must match the
-    /// compiled layout and the state buffers must be disjoint.
-    pub(crate) unsafe fn invoke(
+    /// The code must be live. The input table, input and result buffers,
+    /// scratch, and context must satisfy the compiled function's layout and
+    /// aliasing requirements for the duration of the call.
+    pub(crate) unsafe fn invoke_function(
         &self,
         inputs: *const *const u8,
         output: *mut u8,
         scratch: *mut u8,
         context: *mut RawExecutionContext,
-        registers: Option<RegisterBuffers<'_>>,
+    ) -> Result<(), CompilerError> {
+        let Self::Function(entry) = self else {
+            return Err(CompilerError::InvalidArgument(
+                "cannot invoke a block as a function".into(),
+            ));
+        };
+        // SAFETY: from_abi checked the signature and the caller supplies the
+        // matching buffers.
+        unsafe { entry(inputs, output, scratch, context) };
+        Ok(())
+    }
+
+    /// Invoke a block with per-output pointers and its required state regions.
+    ///
+    /// # Safety
+    /// The code must be live. The pointer tables, buffers, scratch, and
+    /// context must match the compiled block's layouts for the duration of
+    /// the call. Writable storage must be disjoint from the other arguments.
+    pub(crate) unsafe fn invoke_block(
+        &self,
+        inputs: *const *const u8,
+        outputs: *const *mut u8,
+        scratch: *mut u8,
+        context: *mut RawExecutionContext,
+        registers: RegisterBuffers<'_>,
     ) -> Result<(), CompilerError> {
         // SAFETY: the caller supplies the disjoint storage described above.
         // Each variant was bound to its exact signature in from_abi.
         unsafe {
-            match (self, registers) {
-                (Self::Function(entry), _) => entry(inputs, output, scratch, context),
-                (Self::Current(entry), Some(r)) => {
-                    entry(inputs, output, scratch, context, r.current.as_ptr())
-                }
-                (Self::InPlace(entry), Some(r)) => {
-                    entry(inputs, output, scratch, context, r.in_place.as_mut_ptr())
-                }
-                (Self::CurrentNext(entry), Some(r)) => entry(
-                    inputs,
-                    output,
-                    scratch,
-                    context,
-                    r.current.as_ptr(),
-                    r.next.as_mut_ptr(),
-                ),
-                (Self::CurrentInPlace(entry), Some(r)) => entry(
-                    inputs,
-                    output,
-                    scratch,
-                    context,
-                    r.current.as_ptr(),
-                    r.in_place.as_mut_ptr(),
-                ),
-                (Self::CurrentNextInPlace(entry), Some(r)) => entry(
-                    inputs,
-                    output,
-                    scratch,
-                    context,
-                    r.current.as_ptr(),
-                    r.next.as_mut_ptr(),
-                    r.in_place.as_mut_ptr(),
-                ),
-                (_, None) => {
+            match self {
+                Self::Function(_) => {
                     return Err(CompilerError::InvalidArgument(
-                        "missing block register buffers".into(),
+                        "cannot invoke a function as a block".into(),
                     ));
                 }
+                Self::StatelessBlock(entry) => entry(inputs, outputs, scratch, context),
+                Self::Current(entry) => entry(
+                    inputs,
+                    outputs,
+                    scratch,
+                    context,
+                    registers.current.as_ptr(),
+                ),
+                Self::InPlace(entry) => entry(
+                    inputs,
+                    outputs,
+                    scratch,
+                    context,
+                    registers.in_place.as_mut_ptr(),
+                ),
+                Self::CurrentNext(entry) => entry(
+                    inputs,
+                    outputs,
+                    scratch,
+                    context,
+                    registers.current.as_ptr(),
+                    registers.next.as_mut_ptr(),
+                ),
+                Self::CurrentInPlace(entry) => entry(
+                    inputs,
+                    outputs,
+                    scratch,
+                    context,
+                    registers.current.as_ptr(),
+                    registers.in_place.as_mut_ptr(),
+                ),
+                Self::CurrentNextInPlace(entry) => entry(
+                    inputs,
+                    outputs,
+                    scratch,
+                    context,
+                    registers.current.as_ptr(),
+                    registers.next.as_mut_ptr(),
+                    registers.in_place.as_mut_ptr(),
+                ),
             }
         }
         Ok(())

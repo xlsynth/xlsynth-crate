@@ -10,10 +10,13 @@ use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 
-use super::{AbiArgument, CallAbi, CallReturn, EntryBuffers};
+use super::{
+    AbiArgument, CallAbi, EntryBuffers, InputLocation, InputSource, OutputDestination,
+    OutputLocation,
+};
 use crate::{
-    Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler,
-    capture_prepared_clif, compile_package_aot,
+    Body, CompilerError, ExecutionOptions, NativeValueLayout, NodeSchedule, PirFunctionCompiler,
+    capture_prepared_clif, compile_package_aot, plan_reachable_functions,
 };
 
 /// Skip call-site optimizations while using the normal signature and scratch
@@ -238,6 +241,14 @@ top fn f(x: bits[8] id=4) -> bits[16] {
     let package = Parser::new(ir)
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
+    let top = Body::Function(package.get_top_fn().unwrap());
+    let planned = plan_reachable_functions(Some(&package), top, NodeSchedule::Interpreter)?;
+    let [result] = planned.plans["pair"].abi.outputs.as_slice() else {
+        panic!("a tuple-valued function has exactly one result");
+    };
+    assert_eq!(result.destination, OutputDestination::FunctionResult);
+    assert_eq!(result.location, OutputLocation::OutputBuffer { offset: 0 });
+    assert!(matches!(&result.layout, NativeValueLayout::Tuple { fields, .. } if fields.len() == 2));
     let clif = capture_prepared_clif(Some(&package), package.get_top_fn().unwrap())?;
     assert_eq!(clif.functions.len(), 2);
     let output = clif.entry_function().signature.params[1];
@@ -404,15 +415,35 @@ top fn update(values: bits[8][4] id=1, x: bits[8] id=2) -> bits[8][4] {
         let mut abi = CallAbi::plan(body, &[], &Default::default(), is_top, false, true, true)?;
         let signature = || Signature::new(CallConv::SystemV);
         let original = abi.signature(signature(), types::I64);
-        assert_eq!(abi.call_return_value, CallReturn::OutputBuffer);
+        let [array, value] = abi.inputs.as_slice() else {
+            panic!("expected array and value arguments");
+        };
+        assert_eq!(array.source, InputSource::FunctionArgument(0));
+        assert_eq!(value.source, InputSource::FunctionArgument(1));
+        if is_top {
+            assert_eq!(array.location, InputLocation::InputTableEntry(0));
+            assert_eq!(value.location, InputLocation::InputTableEntry(1));
+        } else {
+            assert_eq!(array.location, InputLocation::NativePointer(0));
+            assert_eq!(value.location, InputLocation::NativeScalar(1));
+        }
+        let [result] = abi.outputs.as_slice() else {
+            panic!("expected a single array result");
+        };
+        assert_eq!(result.destination, OutputDestination::FunctionResult);
+        assert_eq!(result.layout, array.layout);
+        assert_eq!(result.location, OutputLocation::OutputBuffer { offset: 0 });
         abi.enable_in_place(0);
         let mut function = Function::new();
         function.signature = abi.signature(signature(), types::I64);
         if is_top {
-            assert_eq!(abi.call_return_value, CallReturn::OutputBuffer);
+            assert_eq!(
+                abi.outputs[0].location,
+                OutputLocation::OutputBuffer { offset: 0 }
+            );
             assert_eq!(function.signature, original);
         } else {
-            assert_eq!(abi.call_return_value, CallReturn::InPlace(0));
+            assert_eq!(abi.outputs[0].location, OutputLocation::InPlace(0));
             assert_eq!(
                 abi.arguments,
                 [

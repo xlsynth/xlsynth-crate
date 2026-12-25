@@ -164,8 +164,8 @@ impl Kernels {
                 .entry(id)
                 .or_insert_with(|| module.declare_pir_callee(id, caller));
             let callee = &callees[body];
-            let input = callee.abi.param_layouts[0].byte_count();
-            let output = callee.abi.result_layout.byte_count();
+            let input = callee.abi.inputs[0].layout.byte_count();
+            let output = callee.result_layout().byte_count();
             result.insert(
                 node,
                 Kernel {

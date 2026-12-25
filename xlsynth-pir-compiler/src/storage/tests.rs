@@ -7,7 +7,7 @@ use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::NodePayload;
 use xlsynth_pir::ir_parser::Parser;
 
-use crate::call_abi::CallReturn;
+use crate::call_abi::OutputLocation;
 use crate::{Body, NodeSchedule, PirFunctionCompiler, plan_reachable_functions};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -183,8 +183,8 @@ top fn f(x: bits[8] id=5, y: bits[8] id=6, i: bits[1] id=7) -> bits[8] {
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     assert_eq!(
-        planned.plans["set"].abi.call_return_value,
-        CallReturn::InPlace(1)
+        planned.plans["set"].abi.outputs[0].location,
+        OutputLocation::InPlace(1)
     );
     let scratch = &planned.plans["f"].scratch_plan;
     assert_eq!(scratch.reuse.len(), 2);
@@ -228,7 +228,10 @@ top fn f(x: bits[8] id=8, y: bits[8] id=9) -> bits[8] {
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     let callee = &planned.plans["set"];
     assert!(callee.abi.uses_pointer_table());
-    assert_eq!(callee.abi.call_return_value, CallReturn::OutputBuffer);
+    assert_eq!(
+        callee.abi.outputs[0].location,
+        OutputLocation::OutputBuffer { offset: 0 }
+    );
     assert_eq!(callee.writes.reusable_input, Some(1));
     assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
@@ -263,8 +266,8 @@ top fn f(x: bits[8] id=8, y: bits[8] id=9) -> bits[8] {
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     assert_eq!(
-        planned.plans["set"].abi.call_return_value,
-        CallReturn::InPlace(0)
+        planned.plans["set"].abi.outputs[0].location,
+        OutputLocation::InPlace(0)
     );
     assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;

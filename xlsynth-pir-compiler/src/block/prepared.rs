@@ -3,7 +3,7 @@
 mod native;
 pub use native::{NativeBlock, NativeField, NativeRecord, NativeType};
 
-use std::{mem, ptr};
+use std::{alloc::Layout, mem, ptr};
 
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
@@ -49,10 +49,59 @@ struct NativeSchedule<'block> {
 
 impl<'block> NativeSchedule<'block> {
     fn new(compiler: &'block PirFunctionCompiler, options: ExecutionOptions) -> Self {
+        assert!(compiler.scratch_alignment() <= align_of::<u64>());
         Self {
             compiler,
             scratch: vec![0; compiler.scratch_byte_count().div_ceil(size_of::<u64>())],
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
+        }
+    }
+}
+
+/// Physical backing for public ports, with byte offsets in block port order.
+/// Conflict controls live separately and never enter a generated Rust record.
+struct OutputLayout {
+    layout: Layout,
+    offsets: Vec<usize>,
+}
+
+/// One half of a double-buffered output record and its native pointer table.
+/// The fixed Vec allocation and table move together when publishing outputs.
+struct OutputBuffer {
+    _words: Vec<u64>,
+    base: *mut u8,
+    pointers: Vec<*mut u8>,
+}
+
+impl OutputLayout {
+    /// Preserve the compiler's packed offsets for the ordinary IrValue API.
+    fn packed(ports: &[NativeTupleFieldLayout]) -> Self {
+        let bytes = ports.last().map_or(0, |p| p.offset + p.layout.byte_count());
+        Self {
+            layout: Layout::from_size_align(bytes, align_of::<u64>())
+                .expect("validated native output size"),
+            offsets: ports.iter().map(|p| p.offset).collect(),
+        }
+    }
+
+    /// Bind once. The allocations are never resized or mutably borrowed as
+    /// slices, so moving the continuation preserves the cached pointers.
+    fn allocate(&self, controls: impl Iterator<Item = *mut u8>) -> OutputBuffer {
+        // A generated record can have stricter alignment than its fields.
+        let extra = self.layout.align().saturating_sub(align_of::<u64>());
+        let mut words = vec![0u64; (self.layout.size() + extra).div_ceil(size_of::<u64>())];
+        let start = words.as_mut_ptr().cast::<u8>();
+        let base = start.wrapping_add(start.align_offset(self.layout.align()));
+        let pointers = self
+            .offsets
+            .iter()
+            .map(|&offset| base.wrapping_add(offset))
+            .chain(controls)
+            .collect();
+        OutputBuffer {
+            _words: words,
+            base,
+            pointers,
         }
     }
 }
@@ -79,8 +128,10 @@ pub struct BlockTickContinuation<'block> {
     registers: Registers,
     recovery: EdgeRecovery,
     next: NativeValueStorage,
-    samples: NativeValueStorage,
-    last_samples: NativeValueStorage,
+    samples: OutputBuffer,
+    last_samples: OutputBuffer,
+    // Both pointer tables use the same edge-only conflict controls.
+    controls: Vec<u8>,
     fields: &'block [NativeTupleFieldLayout],
     entry: NativeSchedule<'block>,
     pointers: Vec<*const u8>,
@@ -184,7 +235,7 @@ impl CompiledBlock {
         state: &BlockState,
         options: ExecutionOptions,
     ) -> Result<BlockTickContinuation<'_>, CompiledBlockError> {
-        let mut continuation = self.native_continuation(state, options)?;
+        let mut continuation = self.allocate_state(state, options, self.tick_code()?, None)?;
         continuation.allocate_inputs();
         Ok(continuation)
     }
@@ -202,7 +253,7 @@ impl CompiledBlock {
         };
         let settle = resolve(code.settle.as_ref())?;
         let commit = resolve(code.commit.as_ref())?;
-        let mut state = self.allocate_state(state, options, commit)?;
+        let mut state = self.allocate_state(state, options, commit, None)?;
         let words = state.registers.in_place.words.len();
         if words > 0 && self.has_edge_checks(commit) {
             state.recovery = EdgeRecovery::Saved(vec![0; words].into_boxed_slice());
@@ -214,21 +265,13 @@ impl CompiledBlock {
         })
     }
 
-    /// Allocate registers and samples without allocating input buffers.
-    fn native_continuation(
-        &self,
-        state: &BlockState,
-        options: ExecutionOptions,
-    ) -> Result<BlockTickContinuation<'_>, CompiledBlockError> {
-        self.allocate_state(state, options, self.tick_code()?)
-    }
-
-    /// Every schedule preserves the top register layout and result offsets.
+    /// Every schedule preserves the top register layout and result slots.
     fn allocate_state<'a>(
         &'a self,
         state: &BlockState,
         options: ExecutionOptions,
         compiler: &'a PirFunctionCompiler,
+        output_layout: Option<OutputLayout>,
     ) -> Result<BlockTickContinuation<'a>, CompiledBlockError> {
         let registers = Registers::from_block_state(state, self)?;
         let next = NativeValueStorage {
@@ -239,14 +282,26 @@ impl CompiledBlock {
                 CompilerError::InvalidFunction("invalid native output layout".into()).into(),
             );
         };
+        let port_count = self.outputs().len();
+        let ports = output_layout.unwrap_or_else(|| OutputLayout::packed(&fields[..port_count]));
+        debug_assert_eq!(ports.offsets.len(), port_count);
+        debug_assert!(
+            fields[port_count..]
+                .iter()
+                .all(|f| f.layout.byte_count() == 1)
+        );
+        let mut controls = vec![0u8; fields.len() - port_count];
+        let control_base = controls.as_mut_ptr();
+        let control_pointers = (0..controls.len()).map(|i| control_base.wrapping_add(i));
         Ok(BlockTickContinuation {
             block: self,
             inputs: Vec::new(),
             registers,
             recovery: EdgeRecovery::Ready,
             next,
-            samples: NativeValueStorage::zeroed(compiler.result_layout()),
-            last_samples: NativeValueStorage::zeroed(compiler.result_layout()),
+            samples: ports.allocate(control_pointers.clone()),
+            last_samples: ports.allocate(control_pointers),
+            controls,
             fields,
             entry: NativeSchedule::new(compiler, options),
             pointers: vec![ptr::null(); compiler.param_layouts().len()],
@@ -370,8 +425,8 @@ impl BlockEventContinuation<'_> {
         self.tick_in_order(inputs, binding.indices.iter().copied(), true)
     }
 
-    /// Run both phases privately in the same sample allocation. The edge
-    /// writes only the control suffix, preserving staged output fields.
+    /// Run both phases privately. The edge writes only conflict controls,
+    /// preserving staged output fields.
     fn tick_in_order(
         &mut self,
         inputs: &[IrValue],
@@ -508,21 +563,21 @@ impl<'block> BlockTickContinuation<'block> {
     ) -> Result<(), CompiledBlockError> {
         let run = settle.unwrap_or(&mut self.entry);
         run.context.clear();
-        // SAFETY: the data ports and sample storage match this schedule.
-        // The disjoint register buffers have the layouts shared by all
-        // phases. The entrypoint omits the next buffer during settle.
+        // SAFETY: the caller supplied valid drives. The output table was
+        // bound to aligned, disjoint port and control fields shared by all
+        // schedules. Each schedule owns its scratch and context. The three
+        // register buffers share the layouts used to compile the schedules.
         unsafe {
-            run.compiler.run_native_entry(
-                &self.pointers,
-                self.samples.as_mut_ptr(),
+            run.compiler.entrypoint.invoke_block(
+                self.pointers.as_ptr(),
+                self.samples.pointers.as_ptr(),
                 run.scratch.as_mut_ptr().cast(),
-                run.scratch.len() * size_of::<u64>(),
-                &mut run.context,
-                Some(RegisterBuffers {
+                &mut run.context.raw_context(),
+                RegisterBuffers {
                     current: &self.registers.current,
                     next: &mut self.next,
                     in_place: &mut self.registers.in_place,
-                }),
+                },
             )?;
         }
         Ok(())
@@ -546,8 +601,8 @@ impl<'block> BlockTickContinuation<'block> {
             return Ok(BlockCycleEvents::default());
         }
         self.prepare_inputs(inputs, order.clone())?;
-        // SAFETY: the saved drives are valid for both phases. Neither phase
-        // writes the other phase's region of the result allocation.
+        // SAFETY: the saved drives are valid for both phases. The two
+        // schedules write disjoint output and control fields.
         let (events, unchanged) = unsafe {
             if let Some(run) = settle {
                 self.evaluate_schedule(Some(run))?;
@@ -612,17 +667,14 @@ impl<'block> BlockTickContinuation<'block> {
         }
         let events = self.block.decode_events(result)?;
         let storage = &self.block.top.storage;
-        let bytes: &[u8] = bytemuck::cast_slice(&self.samples.words);
+        let port_count = self.block.outputs().len();
         // Reset and enable controls are bits[1], each stored in one byte.
         // Preserve declaration order for diagnostics, and publish nothing
         // until every register has passed its conflict check.
         for &reg in &storage.checked {
             self.block.plan.resolve_write(reg, |index| {
-                let field = storage.write_fields[index]
-                    .as_ref()
-                    .expect("conflict control");
-                debug_assert_eq!(field.layout.byte_count(), 1);
-                bytes[field.offset] & 1 != 0
+                let field = storage.write_fields[index].expect("conflict control");
+                self.controls[field - port_count] & 1 != 0
             })?;
         }
 
@@ -658,12 +710,9 @@ impl<'block> BlockTickContinuation<'block> {
             .into());
         }
         let field = &self.fields[index];
-        // SAFETY: output fields prefix the native result tuple, whose storage
-        // remains intact until outputs are published or the continuation is
-        // restored.
-        Ok(unsafe {
-            read_ir_value_from_native(self.last_samples.as_ptr().add(field.offset), &field.layout)?
-        })
+        // SAFETY: the published table points at initialized port fields
+        // and remains unchanged while we read this value.
+        Ok(unsafe { read_ir_value_from_native(self.last_samples.pointers[index], &field.layout)? })
     }
 
     /// Reads an owned output through a port previously bound by this block.

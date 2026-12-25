@@ -28,7 +28,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ptr;
 
-use call_abi::{CallAbi, EntryBuffers, NativeEntrypoint, RegisterBuffers, StatePointers};
+use call_abi::{
+    CallAbi, EntryBuffers, NativeEntrypoint, OutputLocation, RegisterBuffers, StatePointers,
+};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     AbiParam, ExtFuncData, ExternalName, FuncRef, GlobalValue, GlobalValueData, InstBuilder,
@@ -465,15 +467,6 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// Block graph parameters after the input ports read packed registers.
-    fn register_source(self, index: usize) -> Option<block::RegisterSource> {
-        let Self::Block(b) = self else {
-            return None;
-        };
-        let register = index.checked_sub(b.param_layouts.len())?;
-        Some(b.storage.fields[register].source)
-    }
-
     fn params(self) -> &'a [NodeRef] {
         match self {
             Self::Function(f) => &f.params,
@@ -490,13 +483,6 @@ impl<'a> Body<'a> {
             .map(|&n| NativeValueLayout::from_type(self.get_node_ty(n)))
             .collect()
     }
-
-    fn result_layout(self) -> Result<NativeValueLayout, CompilerError> {
-        match self {
-            Self::Function(f) => NativeValueLayout::from_type(&f.ret_ty),
-            Self::Block(c) => Ok(c.result_layout.clone()),
-        }
-    }
 }
 
 /// Per-function lowering work prepared before native code emission.
@@ -507,6 +493,16 @@ struct PlannedFunction<'a> {
     order: Vec<NodeRef>,
     scratch_plan: ScratchPlan,
     event_sites: HashMap<NodeRef, u32>,
+}
+
+impl PlannedFunction<'_> {
+    /// The public entrypoint and PIR tuple projections use the packed layout.
+    fn result_layout(&self) -> &NativeValueLayout {
+        match self.function {
+            Body::Function(_) => &self.abi.outputs[0].layout,
+            Body::Block(block) => &block.result_layout,
+        }
+    }
 }
 
 /// Package-reachable lowering work shared by JIT and AOT compilation.
@@ -725,8 +721,8 @@ impl PirFunctionCompiler {
             in_place_parameter: top_plan.writes.reusable_input,
             _code: code,
             entrypoint,
-            param_layouts: top_plan.abi.param_layouts.clone(),
-            result_layout: top_plan.abi.result_layout.clone(),
+            param_layouts: top_plan.abi.param_layouts(),
+            result_layout: top_plan.result_layout().clone(),
             metadata: planned.metadata,
             scratch_byte_count: planned.scratch_byte_count,
             scratch_alignment: planned.scratch_alignment,
@@ -799,7 +795,7 @@ impl PirFunctionCompiler {
         }
         // SAFETY: the compiler verified this exact input/result pair and the
         // caller supplies the corresponding initialized native layouts.
-        unsafe { self.run_native_entry(inputs, array, scratch, scratch_byte_count, context, None) }
+        unsafe { self.run_native_entry(inputs, array, scratch, scratch_byte_count, context) }
     }
 
     /// Returns the native layouts for function parameters.
@@ -944,15 +940,13 @@ impl PirFunctionCompiler {
         context: &mut ExecutionContext<'_>,
     ) -> Result<(), CompilerError> {
         // SAFETY: this public entrypoint only accepts ordinary functions.
-        unsafe { self.run_native_entry(inputs, output, scratch, scratch_byte_count, context, None) }
+        unsafe { self.run_native_entry(inputs, output, scratch, scratch_byte_count, context) }
     }
 
-    /// Invoke a function or one compiled block schedule.
+    /// Check caller-supplied buffers before entering a compiled function.
     ///
     /// # Safety
-    /// In addition to the native function contract, each supplied register
-    /// buffer must match the block layout and be disjoint from all other
-    /// buffers. The in-place registers may be both read and written.
+    /// Buffers must meet the native function layout and lifetime contract.
     unsafe fn run_native_entry(
         &self,
         inputs: &[*const u8],
@@ -960,7 +954,6 @@ impl PirFunctionCompiler {
         scratch: *mut u8,
         scratch_byte_count: usize,
         context: &mut ExecutionContext<'_>,
-        registers: Option<RegisterBuffers<'_>>,
     ) -> Result<(), CompilerError> {
         if inputs.len() != self.param_layouts.len() {
             return Err(CompilerError::InvalidArgument(format!(
@@ -1005,15 +998,13 @@ impl PirFunctionCompiler {
                 self.scratch_alignment
             )));
         }
-        // SAFETY: the caller supplies live, disjoint state storage and the
-        // arguments above match this entry's native layouts.
+        // SAFETY: the caller supplies live storage matching the native layouts.
         unsafe {
-            self.entrypoint.invoke(
+            self.entrypoint.invoke_function(
                 inputs.as_ptr(),
                 output,
                 scratch,
                 &mut context.raw_context(),
-                registers,
             )
         }
     }
@@ -1550,8 +1541,8 @@ pub fn compile_aot_package(
                 })?;
             Ok(AotEntrypointArtifact {
                 entrypoint_symbol: planned_entrypoint.entrypoint_symbol,
-                param_layouts: top_plan.abi.param_layouts.clone(),
-                result_layout: top_plan.abi.result_layout.clone(),
+                param_layouts: top_plan.abi.param_layouts(),
+                result_layout: top_plan.result_layout().clone(),
                 metadata: planned_entrypoint.planned.metadata,
                 scratch_byte_count: planned_entrypoint.planned.scratch_byte_count,
                 scratch_alignment: planned_entrypoint.planned.scratch_alignment,
@@ -1683,8 +1674,8 @@ fn compile_reachable_aot(
     Ok(AotArtifact {
         object_code,
         entrypoint_symbol: entrypoint_symbol.to_string(),
-        param_layouts: top_plan.abi.param_layouts.clone(),
-        result_layout: top_plan.abi.result_layout.clone(),
+        param_layouts: top_plan.abi.param_layouts(),
+        result_layout: top_plan.result_layout().clone(),
         metadata: planned.metadata,
         scratch_byte_count: planned.scratch_byte_count,
         scratch_alignment: planned.scratch_alignment,
@@ -2167,7 +2158,7 @@ impl ScratchPlan {
                 NodePayload::Invoke { operands, to_apply } => {
                     let abi = &callees[to_apply].abi;
                     if !abi.uses_pointer_table() {
-                        if !abi.call_return_value.is_memory_backed() {
+                        if !abi.needs_result_storage() {
                             // Direct arguments and results occupy no call-site
                             // scratch.
                             continue;
@@ -2247,11 +2238,16 @@ impl ScratchPlan {
             else {
                 continue;
             };
-            let induction_layout = callees[body].abi.param_layouts.first().ok_or_else(|| {
-                CompilerError::InvalidFunction(format!(
-                    "counted_for body '{body}' has no induction parameter"
-                ))
-            })?;
+            let induction_layout = callees[body]
+                .abi
+                .inputs
+                .first()
+                .map(|input| &input.layout)
+                .ok_or_else(|| {
+                    CompilerError::InvalidFunction(format!(
+                        "counted_for body '{body}' has no induction parameter"
+                    ))
+                })?;
             let induction_offset = if induction_layout.byte_count() == 0 {
                 None
             } else {
@@ -2969,7 +2965,7 @@ fn lower_function(
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     builder.seal_block(entry);
-    let direct_results = !plan.abi.call_return_value.is_memory_backed();
+    let direct_results = !plan.abi.needs_result_storage();
     let EntryBuffers {
         output_pointer,
         scratch_pointer,
@@ -3001,6 +2997,17 @@ fn lower_function(
         .collect::<HashMap<_, _>>();
     let mut values = vec![None; function.nodes.len()];
     let mut writes = in_place::Lowering::default();
+    // A whole-array update may start before its final result node. Resolve
+    // the sole destination once so every write uses the same SSA address.
+    let update_pointer = plan
+        .writes
+        .reusable_input
+        .map(|_| match plan.abi.outputs[0].location {
+            OutputLocation::OutputTableEntry(i) => {
+                call_abi::load_table_entry(builder, output_pointer, i)
+            }
+            _ => output_pointer,
+        });
 
     for node_ref in order {
         let node = function.get_node(*node_ref);
@@ -3019,7 +3026,7 @@ fn lower_function(
                 body,
                 &plan.writes,
                 *node_ref,
-                output_pointer,
+                update_pointer.unwrap_or(output_pointer),
                 &mut values,
             )?;
             writes.destination
@@ -3030,9 +3037,19 @@ fn lower_function(
         };
         let result_base = output_pointer;
         let destination = |builder: &mut FunctionBuilder<'_>, store: block::Store| {
-            let (base, offset) = match store {
-                block::Store::Result(offset) => (result_base, offset),
-                block::Store::Register(offset) => (state.next.expect("stateful cycle"), offset),
+            let (base, offset) = match plan.abi.store_location(store) {
+                OutputLocation::OutputTableEntry(i) => {
+                    return update_pointer
+                        .unwrap_or_else(|| call_abi::load_table_entry(builder, result_base, i));
+                }
+                OutputLocation::OutputBuffer { offset } => (result_base, offset),
+                OutputLocation::NextState { offset } => {
+                    (state.next.expect("stateful cycle"), offset)
+                }
+                // EntryBuffers already bound the donated result pointer.
+                OutputLocation::InPlace(_) => (result_base, 0),
+                // Direct returns do not write memory.
+                OutputLocation::NativeReturnValue(_) => return result_base,
             };
             pointer_at_offset(builder, base, offset)
         };
@@ -3060,14 +3077,7 @@ fn lower_function(
                         node.text_id
                     ))
                 })?;
-                if let Some(source) = body.register_source(param_index) {
-                    let (base, offset) = source.resolve(state.current, state.in_place);
-                    let pointer = pointer_at_offset(builder, base.expect("register state"), offset);
-                    load_value_from_storage(builder, pointer, &layout)
-                } else {
-                    plan.abi
-                        .bind_input(builder, entry, param_index, pointer_type)
-                }
+                plan.abi.bind_input(builder, entry, param_index, state)
             }
             NodePayload::Literal(literal) => match &layout {
                 NativeValueLayout::Scalar(scalar) => {
@@ -3181,6 +3191,7 @@ fn lower_function(
                         builder,
                         function_targets[to_apply],
                         operands,
+                        &layout,
                         &mut values,
                         scratch_plan.call_sites.get(node_ref),
                         forwarded,
@@ -3943,9 +3954,7 @@ fn lower_function(
                 // projections.
                 let source = function.get_node(*tuple);
                 let tuple_layout = match &source.payload {
-                    NodePayload::Invoke { to_apply, .. } => {
-                        &planned.plans[to_apply].abi.result_layout
-                    }
+                    NodePayload::Invoke { to_apply, .. } => planned.plans[to_apply].result_layout(),
                     _ => &NativeValueLayout::from_type(&source.ty)?,
                 };
                 lower_tuple_index(
@@ -4140,7 +4149,10 @@ fn lower_function(
         // Store before releasing the producer or its backing storage. For
         // direct aggregate producers the first field is already populated.
         for (i, &store) in stores.iter().enumerate() {
-            if direct_results && matches!(store, block::Store::Result(_)) {
+            if matches!(
+                plan.abi.store_location(store),
+                OutputLocation::NativeReturnValue(_)
+            ) {
                 // Capture a deferred load while its backing scratch is live.
                 value = ComputedValue::Scalar(materialize_scalar(builder, value)?);
                 continue;
@@ -4159,12 +4171,12 @@ fn lower_function(
 
     if let Some(ret) = body.return_node()
         && !direct_results
-        && plan.abi.result_layout.byte_count() != 0
+        && plan.result_layout().byte_count() != 0
     {
         let result = computed_value_for(&values, ret)?;
         // A wide concat can already have written every limb to the result.
         if !matches!(result, ComputedValue::Address(src) if src == output_pointer) {
-            store_value_to_storage(builder, output_pointer, result, &plan.abi.result_layout)?;
+            store_value_to_storage(builder, output_pointer, result, plan.result_layout())?;
         }
     }
     let mut results = Vec::new();
@@ -4487,7 +4499,7 @@ fn lower_counted_for(
         builder,
         induction_pointer,
         induction,
-        &abi.param_layouts[0],
+        &abi.inputs[0].layout,
     )?;
     abi.emit_pointer_table_call(
         builder,

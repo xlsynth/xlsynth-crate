@@ -42,6 +42,7 @@ use xlsynth_pir::ir::{self, NodeRef, Package};
 use xlsynth_pir::ir_eval;
 use xlsynth_pir::ir_utils::direct_function_references;
 
+use crate::call_abi::OutputDestination;
 use crate::optimize::optimize_block_graphs_for_jit;
 use crate::{
     AssumptionFailureKind, Body, CompilerError, EventKind, ExecutionOptions, ExecutionResult,
@@ -74,6 +75,8 @@ pub(super) struct LoweredBlock {
     pub(super) next: Vec<NodeRef>,
     pub(super) graph: BlockEvalGraph,
     pub(super) events: BlockEventLayout,
+    /// One slot per graph result, in the graph's compact order.
+    pub(super) result_slots: Vec<ResultSlot>,
     pub(super) result_layout: NativeValueLayout,
     pub(super) stores: HashMap<NodeRef, Vec<Store>>,
 }
@@ -102,10 +105,20 @@ pub(super) struct StateOffsets {
     pub(super) in_place: Option<usize>,
 }
 
-/// Byte offset into one of the block's private output allocations.
+/// A graph result retains its logical destination when split into phases.
+/// Entry phases share a layout, while each child packs its own live fields.
+#[derive(Clone, Copy)]
+pub(super) struct ResultSlot {
+    pub(super) destination: OutputDestination,
+    pub(super) field_index: usize,
+}
+
+/// A logical destination for a value computed by a block.
 #[derive(Clone, Copy)]
 pub(super) enum Store {
+    /// Index into the current graph's compact results and result slots.
     Result(usize),
+    /// Register index in snapshot order, including retained descendants.
     Register(usize),
 }
 

@@ -47,10 +47,10 @@ pub(super) fn plan(
         .map(|p| {
             let bytes = p
                 .abi
-                .param_layouts
+                .inputs
                 .iter()
-                .fold(p.abi.result_layout.byte_count(), |sum, layout| {
-                    sum.saturating_add(layout.byte_count())
+                .fold(p.result_layout().byte_count(), |sum, input| {
+                    sum.saturating_add(input.layout.byte_count())
                 });
             (p.function.name.clone(), (p.order.len(), bytes))
         })

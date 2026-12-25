@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use xlsynth_pir::ir::{NodeRef, Package, Type};
 use xlsynth_pir_opt::passes::block_phases::{BlockPhase, BlockPhaseInput, split_block_phases};
 
-use super::{CompiledBlock, LoweredBlock, Store};
+use super::{CompiledBlock, LoweredBlock, ResultSlot, Store};
 use crate::{
     Body, CompilerError, NativeValueLayout, NodeSchedule, PirFunctionCompiler, reachable_call_graph,
 };
@@ -107,19 +107,26 @@ fn bind_phase(
         );
         NativeValueLayout::from_type(&ty)?
     };
-    let NativeValueLayout::Tuple { fields, .. } = &result_layout else {
-        return Err(CompilerError::InvalidFunction(
-            "block result is not a tuple".into(),
-        ));
-    };
     let mut stores = HashMap::<NodeRef, Vec<Store>>::new();
+    let mut result_slots = Vec::with_capacity(graph.results.len());
     for (old, slot) in slots.into_iter().enumerate() {
         if let Some(index) = slot {
-            let field = &fields[if entry { old } else { index }];
+            // Projection retains the order of the surviving results. Only the
+            // entry shares the original field indices across both phases.
+            debug_assert_eq!(index, result_slots.len());
+            let original_slot = original.result_slots[old];
+            result_slots.push(ResultSlot {
+                destination: original_slot.destination,
+                field_index: if entry {
+                    original_slot.field_index
+                } else {
+                    index
+                },
+            });
             stores
                 .entry(graph.results[index])
                 .or_default()
-                .push(Store::Result(field.offset));
+                .push(Store::Result(index));
         }
     }
     if commit {
@@ -151,6 +158,7 @@ fn bind_phase(
         } else {
             Default::default()
         },
+        result_slots,
         result_layout,
         stores,
     })

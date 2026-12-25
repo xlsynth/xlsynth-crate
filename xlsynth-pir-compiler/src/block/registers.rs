@@ -8,8 +8,9 @@ use std::sync::Arc;
 use xlsynth_pir::block_eval::{BlockEvalGraph, BlockEventLayout, RegisterUpdate};
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Type};
 
-use super::{LoweredBlock, RegisterSource, StateOffsets, Store};
-use crate::{CompilerError, NativeTupleBuilder, NativeTupleFieldLayout, NativeValueLayout};
+use super::{LoweredBlock, RegisterSource, ResultSlot, StateOffsets, Store};
+use crate::call_abi::OutputDestination;
+use crate::{CompilerError, NativeTupleBuilder, NativeValueLayout};
 
 /// Native layout and address of one register in snapshot order.
 pub(crate) struct RegisterField {
@@ -29,34 +30,44 @@ pub(crate) struct Storage {
     /// Logical register parameter to the next value written in place.
     pub in_place_registers: BTreeMap<usize, crate::call_abi::RegisterResult>,
     pub checked: Vec<usize>,
-    pub write_fields: Vec<Option<NativeTupleFieldLayout>>,
+    /// Map each conflict control sample to its entry in the output table.
+    pub write_fields: Vec<Option<usize>>,
 }
 
 /// Assign result space to ports and controls for conflicting
 /// writes. Register data goes straight to its next-state address.
-fn plan_result_storage(updates: &[RegisterUpdate], count: usize) -> (Storage, Vec<usize>) {
+fn plan_result_storage(
+    updates: &[RegisterUpdate],
+    count: usize,
+) -> (Storage, Vec<(usize, OutputDestination)>) {
     let mut storage = Storage::default();
-    let mut keep = vec![true; count];
+    // Ports occupy the prefix. The remaining samples are all accounted for
+    // by the register updates, including controls forwarded from children.
+    let mut destinations: Vec<_> = (0..count)
+        .map(|i| Some(OutputDestination::OutputPort(i)))
+        .collect();
     for (i, update) in updates.iter().enumerate() {
         let conflict = update.writes.len() > 1;
         if conflict {
             storage.checked.push(i);
         }
         if let Some((slot, ..)) = update.reset {
-            keep[slot] = conflict;
+            destinations[slot] = conflict.then_some(OutputDestination::WriteConflictControl(slot));
         }
         for write in &update.writes {
-            keep[write.data] = false;
+            destinations[write.data] = None;
             if let Some(enable) = write.enable {
-                keep[enable] = conflict;
+                destinations[enable] =
+                    conflict.then_some(OutputDestination::WriteConflictControl(enable));
             }
         }
     }
     (
         storage,
-        keep.iter()
+        destinations
+            .into_iter()
             .enumerate()
-            .filter_map(|(i, &keep)| keep.then_some(i))
+            .filter_map(|(i, destination)| Some((i, destination?)))
             .collect(),
     )
 }
@@ -219,7 +230,7 @@ pub(super) fn plan_register_storage(
     {
         let roots = kept
             .iter()
-            .map(|&i| graph.results[i])
+            .map(|&(i, _)| graph.results[i])
             .chain(next.iter().copied());
         let analysis = Analysis::new(&graph.graph, &graph.params, roots, summaries);
         for (slot, &i) in local.iter().enumerate() {
@@ -256,7 +267,7 @@ pub(super) fn plan_register_storage(
         .then(|| in_place.finish())
         .transpose()?;
     let operands = std::mem::take(&mut graph.results);
-    graph.results = kept.iter().map(|&i| operands[i]).collect();
+    graph.results = kept.iter().map(|&(i, _)| operands[i]).collect();
     if updates.is_empty()
         && let [r] = graph.results.as_slice()
         && matches!(graph.get_node_ty(*r), Type::Array(_))
@@ -272,30 +283,30 @@ pub(super) fn plan_register_storage(
         .collect();
     let result = Type::Tuple(types);
     let result_layout = NativeValueLayout::from_type(&result)?;
-    let NativeValueLayout::Tuple { fields, .. } = &result_layout else {
-        unreachable!("constructed result layout")
-    };
     let mut stores = HashMap::<_, Vec<_>>::new();
     if !storage.checked.is_empty() {
         storage.write_fields.resize(operands.len(), None);
     }
-    for ((&source, &index), field) in graph.results.iter().zip(&kept).zip(fields) {
+    let mut slots = vec![None; operands.len()];
+    let mut result_slots = Vec::with_capacity(kept.len());
+    for (field_index, (sample, destination)) in kept.into_iter().enumerate() {
+        slots[sample] = Some(field_index);
+        result_slots.push(ResultSlot {
+            destination,
+            field_index,
+        });
         stores
-            .entry(source)
+            .entry(graph.results[field_index])
             .or_default()
-            .push(Store::Result(field.offset));
-        if !storage.checked.is_empty() {
-            storage.write_fields[index] = Some(field.clone());
+            .push(Store::Result(field_index));
+        if matches!(destination, OutputDestination::WriteConflictControl(_)) {
+            storage.write_fields[sample] = Some(field_index);
         }
     }
     for (&n, i) in next.iter().zip(local) {
-        if let RegisterSource::Current(offset) = storage.fields[i].source {
-            stores.entry(n).or_default().push(Store::Register(offset));
+        if matches!(storage.fields[i].source, RegisterSource::Current(_)) {
+            stores.entry(n).or_default().push(Store::Register(i));
         }
-    }
-    let mut slots = vec![None; operands.len()];
-    for (new, &old) in kept.iter().enumerate() {
-        slots[old] = Some(new);
     }
     let storage = Arc::new(storage);
     Ok((
@@ -307,6 +318,7 @@ pub(super) fn plan_register_storage(
             param_layouts,
             events,
             graph,
+            result_slots,
             result_layout,
             stores,
         },

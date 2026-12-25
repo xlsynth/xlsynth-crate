@@ -130,3 +130,58 @@ fn native_ticks_also_reject_use_after_destructive_failure() -> Result {
     ));
     Ok(())
 }
+
+/// A simulator may order its output record differently from the PIR ports.
+#[repr(C, align(32))]
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
+struct Outputs {
+    pair: u16,
+    q: u8,
+}
+
+// SAFETY: these offsets and widths exactly describe the C record above.
+unsafe impl NativeRecord for Outputs {
+    const FIELDS: &'static [NativeField] = &[
+        NativeField {
+            name: "pair",
+            offset: std::mem::offset_of!(Self, pair),
+            ty: NativeType::Bits(16),
+        },
+        NativeField {
+            name: "q",
+            offset: std::mem::offset_of!(Self, q),
+            ty: NativeType::Bits(8),
+        },
+    ];
+}
+
+#[test]
+fn native_output_table_keeps_controls_outside_the_record() -> Result {
+    let ir = r#"package outputs
+top block dut(clk: clock, d: bits[8], q: bits[8], pair: bits[16]) {
+  reg r(bits[8])
+  d: bits[8] = input_port(name=d, id=1)
+  old: bits[8] = register_read(register=r, id=2)
+  both: bits[16] = concat(old, d, id=3)
+  yes: bits[1] = literal(value=1, id=4)
+  fail: bits[1] = bit_slice(d, start=7, width=1, id=5)
+  a: () = register_write(d, register=r, load_enable=yes, id=6)
+  b: () = register_write(old, register=r, load_enable=fail, id=7)
+  q: () = output_port(old, name=q, id=8)
+  pair: () = output_port(both, name=pair, id=9)
+}"#;
+    let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    let mut sim = NativeBlock::<Port<true>, Outputs>::new(&code, RegisterInit::AllZeros)?;
+    for (input, previous) in [(3, 0), (5, 3), (9, 5)] {
+        sim.inputs.0 = input;
+        sim.tick()?;
+        let outputs = sim.outputs()?;
+        assert_eq!(outputs.q, previous);
+        assert_eq!(outputs.pair, u16::from_be_bytes([previous, input]));
+    }
+    sim.inputs.0 = 0xff;
+    assert!(sim.tick().is_err());
+    assert_eq!(sim.outputs()?.pair, 0x0509);
+    Ok(())
+}

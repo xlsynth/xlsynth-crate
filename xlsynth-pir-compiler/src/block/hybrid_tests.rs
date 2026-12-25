@@ -10,7 +10,7 @@ use xlsynth_pir::ir_eval::AssertionFailure;
 use xlsynth_pir::ir_parser::Parser;
 
 use super::{BlockCompilation, CompiledBlockError, callees};
-use crate::call_abi::{AbiArgument, CallReturn};
+use crate::call_abi::{AbiArgument, InputLocation, InputSource, OutputDestination, OutputLocation};
 use crate::{Body, NativeValueLayout, NodeSchedule, ScalarLayout, plan_reachable_functions};
 
 /// Both state pointers travel directly, regardless of register count.
@@ -62,8 +62,8 @@ top block dut(clk: clock, x: bits[1]) {
         assert_eq!(
             entry.arguments,
             [
-                AbiArgument::Inputs,
-                AbiArgument::Output,
+                AbiArgument::InputTable,
+                AbiArgument::OutputTable,
                 AbiArgument::Scratch,
                 AbiArgument::Context,
                 AbiArgument::CurrentState,
@@ -75,7 +75,20 @@ top block dut(clk: clock, x: bits[1]) {
             leaf.arguments,
             [AbiArgument::CurrentState, AbiArgument::NextState]
         );
-        assert_eq!(leaf.call_return_value, CallReturn::None);
+        // Neither block returns a data value. Both describe the state they
+        // update, including the parent's two independently packed instances.
+        assert_eq!(leaf.inputs.len(), count);
+        assert_eq!(leaf.outputs.len(), count);
+        assert_eq!(entry.inputs[0].source, InputSource::InputPort(0));
+        assert_eq!(entry.inputs[0].location, InputLocation::InputTableEntry(0));
+        assert_eq!(entry.outputs.len(), 1 + 2 * count);
+        for (i, result) in entry.outputs.iter().enumerate() {
+            assert_eq!(result.destination, OutputDestination::NextRegister(i));
+            let InputLocation::CurrentState { offset } = entry.inputs[1 + i].location else {
+                panic!("expected an ordinary register");
+            };
+            assert_eq!(result.location, OutputLocation::NextState { offset });
+        }
         let mut offsets = Vec::new();
         for node in &code.top.graph.nodes {
             if let NodePayload::Invoke { operands, .. } = &node.payload {
@@ -311,12 +324,18 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
         bit_count: 16,
         byte_count: 2,
     };
-    for (name, expected) in [
-        ("leaf", CallReturn::TwoScalars(byte, word)),
-        ("pair", CallReturn::Scalar(byte)),
-    ] {
+    for (name, scalars) in [("leaf", &[byte, word][..]), ("pair", &[byte][..])] {
         let abi = &planned.plans[name].abi;
-        assert_eq!(abi.call_return_value, expected);
+        for (i, &scalar) in scalars.iter().enumerate() {
+            let output = &abi.outputs[i];
+            assert_eq!(output.destination, OutputDestination::OutputPort(i));
+            assert_eq!(output.location, OutputLocation::NativeReturnValue(i));
+            assert_eq!(output.layout, NativeValueLayout::Scalar(scalar));
+        }
+        assert_eq!(
+            abi.outputs[scalars.len()].destination,
+            OutputDestination::NextRegister(0)
+        );
         assert_eq!(
             abi.arguments,
             [
@@ -332,6 +351,48 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
             ]
         );
     }
+    let leaf = &planned.plans["leaf"].abi;
+    let [_, _, data, r, history] = leaf.inputs.as_slice() else {
+        panic!("expected three input ports and two registers");
+    };
+    assert_eq!(data.source, InputSource::InputPort(2));
+    assert_eq!(data.location, InputLocation::NativeScalar(2));
+    assert_eq!(r.source, InputSource::Register(0));
+    assert_eq!(r.location, InputLocation::CurrentState { offset: 0 });
+    assert_eq!(history.source, InputSource::Register(1));
+    assert_eq!(history.location, InputLocation::InPlaceState { offset: 0 });
+    assert_eq!(
+        leaf.outputs[2].location,
+        OutputLocation::NextState { offset: 0 }
+    );
+    assert_eq!(
+        leaf.outputs[3].destination,
+        OutputDestination::NextRegister(1)
+    );
+    // InPlace refers to the logical input index, including the three ports.
+    assert_eq!(leaf.outputs[3].location, OutputLocation::InPlace(4));
+    assert_eq!(leaf.outputs[3].layout, history.layout);
+
+    // The two write data samples, slots 1 and 3, go directly to state.
+    // The remaining controls keep their original slot numbers.
+    let top = &planned.plans["dut"].abi;
+    assert_eq!(top.outputs[0].destination, OutputDestination::OutputPort(0));
+    assert_eq!(
+        top.outputs[1].destination,
+        OutputDestination::WriteConflictControl(2)
+    );
+    assert_eq!(
+        top.outputs[2].destination,
+        OutputDestination::WriteConflictControl(4)
+    );
+    assert_eq!(
+        top.outputs[3].destination,
+        OutputDestination::NextRegister(0)
+    );
+    for i in 0..3 {
+        assert_eq!(top.outputs[i].location, OutputLocation::OutputTableEntry(i));
+    }
+
     // The pair's own sum occupies only the first byte of ordinary state.
     let mut offsets: Vec<_> = code.top.children["pair"]
         .storage
@@ -468,8 +529,8 @@ top block dut(clk: clock, a: bits[8], b: bits[8]) {
     assert_eq!(
         plan.plans["bank"].abi.arguments,
         [
-            AbiArgument::Inputs,
-            AbiArgument::Output,
+            AbiArgument::InputTable,
+            AbiArgument::OutputBuffer,
             AbiArgument::Scratch,
             AbiArgument::Context,
             AbiArgument::InPlaceState,

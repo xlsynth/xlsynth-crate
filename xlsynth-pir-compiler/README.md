@@ -135,11 +135,12 @@ them. Output reads return owned values. Wide operations, materializing typed
 outputs, and event collection can allocate.
 
 For [generated BX bindings](../xlsynth-bx/README.md#driving-a-bx-block-from-rust),
-`NativeBlock` drives the combined tick schedule. At construction it checks the
-top-level port names and order, field offsets, bit widths and array lengths.
-Nested IR tuples do not retain member names. Each `tick()` passes pointers to the
-fields of `inputs` directly to the JIT, clearing only padding inside ports.
-`outputs()?` borrows the sampled output record. Neither operation requires
+`NativeBlock` drives the combined tick schedule. It binds inputs in port order
+and outputs by name, checking field offsets, bit widths and array lengths once.
+Nested IR tuples do not retain member names. Each `tick()` passes tables of
+pointers to the input and output fields. The JIT writes directly into the
+output record, which can have a different field order from the block ports.
+`outputs()?` borrows the published record. Neither operation requires
 converting the ports to `IrValue`.
 
 ## Register storage and array updates
@@ -214,7 +215,8 @@ or a descendant needs them.
 
 Public entry points, map and counted-loop bodies, foreign functions, and
 callees with more than 64 data inputs take an input
-pointer table and write their results to a buffer. A function used by both
+pointer table. Top-level blocks write through an output pointer table.
+Other pointer-table calls write to a single result buffer. A function used by both
 a map and an ordinary invoke uses this signature for both calls. Its caller
 can still take scalar arguments and return a scalar directly.
 

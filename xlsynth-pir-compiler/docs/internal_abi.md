@@ -13,7 +13,7 @@ includes the first four arguments, even when a buffer is unused.
 | Slot, in order | Pointer table | Direct |
 | --- | --- | --- |
 | Inputs | One `ptr` to a table of input addresses | One argument per input, in parameter order |
-| Result buffer | Always a `ptr` | A `ptr` only for separate memory results |
+| Outputs | A table of output addresses for top-level blocks, a single result pointer otherwise | A `ptr` only for separate memory results |
 | Scratch | Always a `ptr` | A `ptr` for local temporaries or a callee that takes scratch |
 | Execution context | Always a `ptr` | A `ptr` for local events or a callee that takes a context |
 | Current state | A `ptr` for ordinary registers | Same |
@@ -26,7 +26,7 @@ For `bits[N]` inputs with `1 <= N <= 64`, direct calls use the smallest
 fitting `i8`, `i16`, `i32` or `i64` carrier. A zero-bit input uses an
 `i8` zero. Other inputs use addresses, even for small tuples.
 
-For a block, only data ports appear in the input list. The register
+For a block, only data ports appear in the input pointer table. The register
 layout includes the block's own registers and its retained children.
 Each child has the same byte offset in current and next state and an
 independent offset in in-place state. Omit a state argument entirely
@@ -60,13 +60,13 @@ These signatures show native argument order. Both direct examples assume
 the callee and its descendants need no scratch.
 
 ```text
-top(inputs: ptr, result: ptr, scratch: ptr, context: ptr, current: ptr, next: ptr) -> void
+top(inputs: ptr, outputs: ptr, scratch: ptr, context: ptr, current: ptr, next: ptr) -> void
 forward(x: i8, context: ptr) -> i8
 child(x: i8, context: ptr, in_place: ptr, event_base: i32) -> i8
 ```
 
-- `top` is a stateful top-level block. It writes outputs into
-  `result` and register updates into `next`.
+- `top` is a stateful top-level block. It writes each port through
+  `outputs[i]` and register updates into `next`.
 - [`forward`](../src/call_abi/tests.rs) takes a one-bit input and calls a
   function containing a cover. It forwards the context even though it has
   no event sites of its own.
@@ -81,22 +81,48 @@ order, native layouts and result placement for both conventions.
 `EntryBuffers::bind` and `CallAbi::bind_input` read those same locations
 at the callee’s entry.
 
-## Call return value
+## Logical inputs and outputs
 
-`CallAbi::call_return_value` describes how the caller receives a function's
-return value or a block's output tuple.
-A direct call records each input pointer as `Pointer(i)` regardless
-of whether the callee can write to it.
+`CallAbi::inputs` and `CallAbi::outputs` each describe one logical value per
+entry. Each entry records its role, native layout and location.
+`CallAbi::arguments` separately lists the physical parameters in native order.
 
-| `CallReturn` | Result location |
+| Logical role | Location |
 | --- | --- |
-| `None` | A direct block call has no data results. |
-| `Scalar(layout)` | One scalar returned directly by a function or block. |
-| `TwoScalars(a, b)` | Two scalar block results returned directly, in field order. |
-| `OutputBuffer` | The caller passes an explicit output pointer. |
-| `InPlace(i)` | The callee writes through argument `i`. There is no extra output pointer. |
+| `FunctionArgument(i)` or `InputPort(i)` | `InputTableEntry(j)`, `NativeScalar(j)` or `NativePointer(j)` |
+| `Register(i)` | Byte offset within current state or in-place state |
+| `FunctionResult` | One native return value, an output buffer or an input updated in place |
+| `OutputPort(i)` | An output table entry, native return value, packed field or input updated in place |
+| `WriteConflictControl(i)` | An output table entry, native return value or packed field |
+| `NextRegister(i)` | Byte offset within next state or `InPlace(j)` |
 
-Register updates use the state arguments independently of the data result.
+Port numbers use declaration order and register numbers use snapshot order.
+A control index refers to the original register-write sample. A native
+argument index counts parameters and a native return index counts return
+values. `InPlace(j)` names a logical input. For a block with two input
+ports, the first register is input 2, so its in-place update pairs
+`NextRegister(0)` with `InPlace(2)`. Settle only reads register inputs.
+
+## Block entry points
+
+The first two native arguments are `*const *const u8` for inputs and
+`*const *mut u8` for outputs, including on stateless blocks. Each output
+port gets one address. Private one-byte write-conflict controls follow the
+ports. Tick, settle and commit share these indices even when a phase writes
+only some entries. The compiler can compact a retained child's results
+independently of the original port numbers.
+
+Each destination must be writable, correctly aligned and disjoint from
+the other buffers. Continuations build both output tables once and swap
+them with the backing storage when publishing outputs. The ordinary API
+uses packed port storage. `NativeBlock` binds the fields of its Rust output
+record by name, so field order and padding can differ. The conflict
+controls are stored separately from both records.
+
+A function has one logical result even for a tuple. Public function entry
+points still take a single `*mut u8` for that result. An internal block
+that needs a result buffer uses the packed layout expected by PIR tuple
+projections.
 
 ## Mutable array arguments
 
@@ -107,7 +133,7 @@ same convention. The direct ABI uses one writable pointer in that argument
 position and omits the separate result pointer. When the caller cannot
 transfer ownership it initializes the destination from its borrowed input.
 
-Pointer-table calls always use `CallReturn::OutputBuffer`. The write
+Pointer-table calls keep their explicit destinations. The write
 analysis records the eligible input in `Writes::reusable_input`. The
 caller can pass that input's address as the output pointer when the
 old value is no longer needed.

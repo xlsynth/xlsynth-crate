@@ -5,7 +5,9 @@ use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit};
 use xlsynth_pir::ir_parser::Parser;
 
 use super::CompiledBlock;
-use crate::NativeValueLayout;
+use crate::{
+    ExecutionContext, ExecutionOptions, NativeValueLayout, NativeValueStorage, RegisterBuffers,
+};
 
 /// A single current-state buffer holds both registers. Only the port occupies
 /// the result buffer, even when the next state is much wider.
@@ -160,5 +162,57 @@ top block dut(clk: clock, row: bits[1], full: bits[1], value: bits[8][2], y: bit
     }
     sim.restore(&saved)?;
     assert_eq!(sim.snapshot()?.values(), saved.values());
+    Ok(())
+}
+
+/// A stateless block still takes an output table. The same producer can
+/// feed two separately allocated destinations in either address order.
+#[test]
+fn block_entry_writes_independent_output_buffers() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package outputs
+top block dut(d: bits[8], q: bits[8], pair: bits[16], again: bits[8]) {
+  d: bits[8] = input_port(name=d, id=1)
+  both: bits[16] = concat(d, d, id=2)
+  q: () = output_port(d, name=q, id=3)
+  pair: () = output_port(both, name=pair, id=4)
+  again: () = output_port(d, name=again, id=5)
+}"#;
+    let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    let compiler = code.tick_code()?;
+    let mut scratch = vec![0_u64; compiler.scratch_byte_count().div_ceil(size_of::<u64>())];
+    let mut context = ExecutionContext::new_in_execution_order(
+        compiler.metadata(),
+        ExecutionOptions::collect_all(),
+    );
+    let input = 0xa3_u8;
+    let inputs = [std::ptr::from_ref(&input)];
+    let mut q = Box::new([0x11_u8; 8]);
+    let mut pair = Box::new(0_u16);
+    let mut again = Box::new(0_u8);
+    let outputs = [
+        q.as_mut_ptr(),
+        std::ptr::from_mut(&mut *pair).cast(),
+        std::ptr::from_mut(&mut *again),
+    ];
+    let empty = || NativeValueStorage { words: vec![] };
+    // SAFETY: all three live, disjoint allocations have the declared
+    // alignment and extent. The compiled block has no registers.
+    unsafe {
+        compiler.entrypoint.invoke_block(
+            inputs.as_ptr(),
+            outputs.as_ptr(),
+            scratch.as_mut_ptr().cast(),
+            &mut context.raw_context(),
+            RegisterBuffers {
+                current: &empty(),
+                next: &mut empty(),
+                in_place: &mut empty(),
+            },
+        )?;
+    }
+    assert_eq!(*q, [0xa3, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11]);
+    assert_eq!(*pair, 0xa3a3);
+    assert_eq!(*again, 0xa3);
     Ok(())
 }
