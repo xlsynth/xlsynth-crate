@@ -54,10 +54,7 @@ impl NativeEntrypoint {
     /// # Safety
     /// The symbol must have been compiled with this ABI and must remain
     /// executable for as long as the entrypoint can be called.
-    pub(crate) unsafe fn from_abi(
-        code: *const u8,
-        abi: &CallAbi<'_>,
-    ) -> Result<Self, CompilerError> {
+    pub(crate) unsafe fn from_abi(code: *const u8, abi: &CallAbi) -> Result<Self, CompilerError> {
         let (
             ResultStorage::OutputBuffer { .. },
             [

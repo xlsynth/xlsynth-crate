@@ -49,8 +49,9 @@ pub(super) enum AbiArgument {
     EventBase,
 }
 
-/// Where a call produces its data result. Register updates use separate
-/// state arguments, even when a block has no data result.
+/// Where a call produces its function return value or block output tuple.
+/// Register updates use separate state arguments, even for a block with
+/// no data result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ResultStorage {
     /// A direct block call with no result fields.
@@ -105,13 +106,11 @@ impl ResultStorage {
 /// Layouts and locations of every argument and result of one compiled body.
 /// A pointer-table call writes its result to a caller-supplied buffer.
 /// A direct call can also return scalars or update an input in place.
-pub(super) struct CallAbi<'a> {
+pub(super) struct CallAbi {
     pub param_layouts: Vec<NativeValueLayout>,
     pub result_layout: NativeValueLayout,
     pub arguments: Vec<AbiArgument>,
     pub result_storage: ResultStorage,
-    /// The block layout maps read and write nodes to their storage locations.
-    block: Option<&'a block::LoweredBlock>,
 }
 
 /// Resources needed by a direct call, including all its transitive callees.
@@ -151,11 +150,11 @@ impl Requirements {
     }
 }
 
-impl<'a> CallAbi<'a> {
+impl CallAbi {
     /// Plan callees first. Top-level and map or loop entries always keep
     /// their public pointer-table contract even if also called by an invoke.
     pub fn plan(
-        body: Body<'a>,
+        body: Body<'_>,
         order: &[NodeRef],
         callees: &HashMap<String, PlannedFunction<'_>>,
         is_top: bool,
@@ -165,10 +164,6 @@ impl<'a> CallAbi<'a> {
     ) -> Result<Self, CompilerError> {
         let param_layouts = body.param_layouts()?;
         let result_layout = body.result_layout()?;
-        let block = match body {
-            Body::Block(block) => Some(block),
-            Body::Function(_) => None,
-        };
         // Bound native stack arguments for designs with many ports.
         let direct = if is_top || pointer_table_target || param_layouts.len() > 64 {
             None
@@ -206,7 +201,7 @@ impl<'a> CallAbi<'a> {
                 may_alias_input: None,
             }
         };
-        if let Some(b) = block {
+        if let Body::Block(b) = body {
             if b.storage.current_layout.is_some() {
                 arguments.push(AbiArgument::CurrentState);
                 if b.writes_state {
@@ -225,7 +220,6 @@ impl<'a> CallAbi<'a> {
             result_layout,
             arguments,
             result_storage,
-            block,
         })
     }
 
@@ -263,14 +257,6 @@ impl<'a> CallAbi<'a> {
         self.arguments.last() == Some(&AbiArgument::EventBase)
     }
 
-    /// A node can feed several result fields and register destinations.
-    pub fn stores(&self, node: NodeRef) -> &[block::Store] {
-        self.block
-            .and_then(|b| b.stores.get(&node))
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-    }
-
     /// Construct the signature shared by JIT, captured CLIF and AOT code.
     pub fn signature(&self, mut sig: Signature, pointer: Type) -> Signature {
         for &argument in &self.arguments {
@@ -291,24 +277,14 @@ impl<'a> CallAbi<'a> {
         sig
     }
 
-    /// Read a PIR parameter from a scalar, a direct buffer or a table entry.
-    pub fn bind_parameter(
+    /// Read a function argument or input port from its native ABI location.
+    pub fn bind_input(
         &self,
         builder: &mut FunctionBuilder<'_>,
         entry: Block,
         index: usize,
-        layout: &NativeValueLayout,
         pointer_type: Type,
-        state: StatePointers,
     ) -> ComputedValue {
-        if let Some(block) = self.block
-            && index >= self.param_layouts.len()
-        {
-            let field = &block.storage.fields[index - self.param_layouts.len()];
-            let (base, offset) = field.source.resolve(state.current, state.in_place);
-            let pointer = pointer_at_offset(builder, base.expect("register state"), offset);
-            return load_value_from_storage(builder, pointer, layout);
-        }
         let args = builder.block_params(entry);
         let pointer = if self.uses_pointer_table() {
             let table = args[0];
@@ -326,7 +302,7 @@ impl<'a> CallAbi<'a> {
             }
             arg
         };
-        load_value_from_storage(builder, pointer, layout)
+        load_value_from_storage(builder, pointer, &self.param_layouts[index])
     }
 
     /// Assign hidden parameters by role after the table or direct operands.
@@ -488,20 +464,16 @@ impl<'a> CallAbi<'a> {
             });
         }
         let call = builder.ins().call(target, &args);
-        Ok(match (output, self.block) {
-            (Some(_), _) if self.result_layout.byte_count() == 0 => {
-                zero_sized_computed_value(&self.result_layout)
-            }
+        Ok(match (output, &self.result_layout) {
+            (Some(_), layout) if layout.byte_count() == 0 => zero_sized_computed_value(layout),
             (Some(pointer), _) => ComputedValue::Address(pointer),
-            (None, Some(_)) => ComputedValue::BlockResults(call),
-            (None, None) => {
+            // Only an unbuffered tuple represents direct block results.
+            (None, NativeValueLayout::Tuple { .. }) => ComputedValue::BlockResults(call),
+            (None, NativeValueLayout::Scalar(scalar)) => {
                 let value = builder.inst_results(call)[0];
-                let scalar = self
-                    .result_layout
-                    .as_scalar()
-                    .expect("direct scalar function");
-                ComputedValue::Scalar(mask_value(builder, value, scalar))
+                ComputedValue::Scalar(mask_value(builder, value, *scalar))
             }
+            (None, _) => unreachable!("other result layouts require an output buffer"),
         })
     }
 }
@@ -548,7 +520,7 @@ impl EntryBuffers {
     pub fn bind(
         builder: &mut FunctionBuilder<'_>,
         entry: Block,
-        abi: &CallAbi<'_>,
+        abi: &CallAbi,
         pointer_type: Type,
     ) -> Self {
         // Direct calls can omit buffers. Emit a single null value for

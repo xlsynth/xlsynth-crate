@@ -220,6 +220,40 @@ top fn f(values: bits[8][2] id=3) -> bits[8][2] {
 }
 
 #[test]
+fn retained_function_returns_two_scalars_in_a_tuple_buffer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package test
+
+fn pair(x: bits[8] id=1) -> (bits[8], bits[8]) {
+  y: bits[8] = not(x, id=2)
+  ret result: (bits[8], bits[8]) = tuple(x, y, id=3)
+}
+
+top fn f(x: bits[8] id=4) -> bits[16] {
+  p: (bits[8], bits[8]) = invoke(x, to_apply=pair, id=5)
+  hi: bits[8] = tuple_index(p, index=0, id=6)
+  lo: bits[8] = tuple_index(p, index=1, id=7)
+  ret both: bits[16] = concat(hi, lo, id=8)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let clif = capture_prepared_clif(Some(&package), package.get_top_fn().unwrap())?;
+    assert_eq!(clif.functions.len(), 2);
+    let output = clif.entry_function().signature.params[1];
+    // Only a retained block can return two scalars directly. A function
+    // with the same logical tuple layout still takes an output pointer.
+    for (&id, f) in &clif.functions {
+        if id != clif.entry {
+            assert_eq!(f.signature.params, [AbiParam::new(types::I8), output]);
+            assert!(f.signature.returns.is_empty());
+        }
+    }
+    assert_eq!(compile_retained(&package)?.run_u64(&[0x3c])?, 0x3cc3);
+    Ok(())
+}
+
+#[test]
 fn zero_width_invoke_result_feeds_zero_extension() {
     let package = Parser::new(
         r#"package test

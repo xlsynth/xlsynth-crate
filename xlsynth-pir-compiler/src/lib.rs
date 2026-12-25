@@ -456,6 +456,24 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// One block node can feed multiple output ports and next-state slots.
+    /// A function writes its return value through its ordinary result path.
+    fn stores(self, node: NodeRef) -> &'a [block::Store] {
+        match self {
+            Self::Function(_) => &[],
+            Self::Block(b) => b.stores.get(&node).map(Vec::as_slice).unwrap_or_default(),
+        }
+    }
+
+    /// Block graph parameters after the input ports read packed registers.
+    fn register_source(self, index: usize) -> Option<block::RegisterSource> {
+        let Self::Block(b) = self else {
+            return None;
+        };
+        let register = index.checked_sub(b.param_layouts.len())?;
+        Some(b.storage.fields[register].source)
+    }
+
     fn params(self) -> &'a [NodeRef] {
         match self {
             Self::Function(f) => &f.params,
@@ -484,7 +502,7 @@ impl<'a> Body<'a> {
 /// Per-function lowering work prepared before native code emission.
 struct PlannedFunction<'a> {
     function: Body<'a>,
-    abi: CallAbi<'a>,
+    abi: CallAbi,
     writes: in_place::Writes,
     order: Vec<NodeRef>,
     scratch_plan: ScratchPlan,
@@ -2993,7 +3011,7 @@ fn lower_function(
         let stores = if plan.writes.register_roots.contains(node_ref) {
             &[][..]
         } else {
-            plan.abi.stores(*node_ref)
+            body.stores(*node_ref)
         };
         let forwarded = if plan.writes.nodes.contains(node_ref) {
             writes.begin(
@@ -3042,8 +3060,14 @@ fn lower_function(
                         node.text_id
                     ))
                 })?;
-                plan.abi
-                    .bind_parameter(builder, entry, param_index, &layout, pointer_type, state)
+                if let Some(source) = body.register_source(param_index) {
+                    let (base, offset) = source.resolve(state.current, state.in_place);
+                    let pointer = pointer_at_offset(builder, base.expect("register state"), offset);
+                    load_value_from_storage(builder, pointer, &layout)
+                } else {
+                    plan.abi
+                        .bind_input(builder, entry, param_index, pointer_type)
+                }
             }
             NodePayload::Literal(literal) => match &layout {
                 NativeValueLayout::Scalar(scalar) => {
@@ -4160,7 +4184,7 @@ fn lower_function(
 /// Calls a compiled callee once per invocation or per array element.
 #[allow(clippy::too_many_arguments)]
 fn lower_call(
-    abi: &CallAbi<'_>,
+    abi: &CallAbi,
     forwarded: Option<Value>,
     builder: &mut FunctionBuilder<'_>,
     function: &ir::NodeGraph,
@@ -4370,7 +4394,7 @@ fn lower_counted_for(
     scratch_pointer: Value,
     execution_context: Value,
     scratch_plan: &ScratchPlan,
-    abi: &CallAbi<'_>,
+    abi: &CallAbi,
     function_targets: &HashMap<String, FuncRef>,
     pointer_type: ClifType,
 ) -> Result<ComputedValue, CompilerError> {
