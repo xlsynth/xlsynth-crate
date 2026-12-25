@@ -150,7 +150,7 @@ pub mod native_aot_tests {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 0;
@@ -195,7 +195,7 @@ pub mod native_aot_tests {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -203,13 +203,8 @@ pub mod native_aot_tests {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -232,7 +227,7 @@ pub mod native_aot_tests {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, a: &super::super::U8, b: &super::super::U8, output: &mut super::super::U8, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(a).cast::<u8>(), std::ptr::from_ref(b).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -243,7 +238,7 @@ pub mod native_aot_tests {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -306,7 +301,7 @@ pub mod native_aot_tests {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 0;
@@ -351,7 +346,7 @@ pub mod native_aot_tests {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -359,13 +354,8 @@ pub mod native_aot_tests {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -388,7 +378,7 @@ pub mod native_aot_tests {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, x: &super::super::U42, output: &mut super::super::U42, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(x).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -399,7 +389,7 @@ pub mod native_aot_tests {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -462,7 +452,7 @@ pub mod native_aot_tests {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 2;
@@ -507,7 +497,7 @@ pub mod native_aot_tests {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -515,13 +505,8 @@ pub mod native_aot_tests {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -544,7 +529,7 @@ pub mod native_aot_tests {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, a: &[super::super::U8; 2], v: &super::super::U8, i: &super::super::U2, output: &mut super::super::U8, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(a).cast::<u8>(), std::ptr::from_ref(v).cast::<u8>(), std::ptr::from_ref(i).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -555,7 +540,7 @@ pub mod native_aot_tests {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -618,7 +603,7 @@ pub mod native_aot_tests {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 0;
@@ -663,7 +648,7 @@ pub mod native_aot_tests {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -671,13 +656,8 @@ pub mod native_aot_tests {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -700,7 +680,7 @@ pub mod native_aot_tests {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, input: &super::CompoundInput, increment: &super::super::U42, output: &mut super::CompoundOutput, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(input).cast::<u8>(), std::ptr::from_ref(increment).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -711,7 +691,7 @@ pub mod native_aot_tests {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -774,7 +754,7 @@ pub mod native_aot_tests {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 0;
@@ -819,7 +799,7 @@ pub mod native_aot_tests {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -827,13 +807,8 @@ pub mod native_aot_tests {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -856,7 +831,7 @@ pub mod native_aot_tests {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, output: &mut super::EmptyOutput, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -867,7 +842,7 @@ pub mod native_aot_tests {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -930,7 +905,7 @@ pub mod native_aot_tests {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 40;
@@ -975,7 +950,7 @@ pub mod native_aot_tests {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -983,13 +958,8 @@ pub mod native_aot_tests {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -1012,7 +982,7 @@ pub mod native_aot_tests {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, x: &super::super::U8, y: &super::super::U8, ok: &super::super::U1, emit: &super::super::U1, output: &mut super::super::U8, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(x).cast::<u8>(), std::ptr::from_ref(y).cast::<u8>(), std::ptr::from_ref(ok).cast::<u8>(), std::ptr::from_ref(emit).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -1023,7 +993,7 @@ pub mod native_aot_tests {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -1086,7 +1056,7 @@ pub mod native_aot_tests {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 33;
@@ -1131,7 +1101,7 @@ pub mod native_aot_tests {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -1139,13 +1109,8 @@ pub mod native_aot_tests {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -1168,7 +1133,7 @@ pub mod native_aot_tests {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, init: &super::super::U8, increment: &super::super::U8, output: &mut super::super::U8, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(init).cast::<u8>(), std::ptr::from_ref(increment).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -1179,7 +1144,7 @@ pub mod native_aot_tests {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -1242,7 +1207,7 @@ pub mod native_aot_tests {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 320;
@@ -1287,7 +1252,7 @@ pub mod native_aot_tests {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -1295,13 +1260,8 @@ pub mod native_aot_tests {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -1324,7 +1284,7 @@ pub mod native_aot_tests {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, x: &super::super::U129, y: &super::super::U129, shift: &super::super::U8, replacement: &super::super::U73, output: &mut super::WideRuntimeOutput, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(x).cast::<u8>(), std::ptr::from_ref(y).cast::<u8>(), std::ptr::from_ref(shift).cast::<u8>(), std::ptr::from_ref(replacement).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -1335,7 +1295,7 @@ pub mod native_aot_tests {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -1398,7 +1358,7 @@ pub mod native_aot_tests {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 0;
@@ -1443,7 +1403,7 @@ pub mod native_aot_tests {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -1451,13 +1411,8 @@ pub mod native_aot_tests {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -1480,7 +1435,7 @@ pub mod native_aot_tests {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, value: &super::super::U0, output: &mut super::super::U1, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(value).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -1491,7 +1446,7 @@ pub mod native_aot_tests {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }

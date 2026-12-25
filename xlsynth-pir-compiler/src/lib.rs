@@ -54,14 +54,8 @@ use xlsynth_pir_compiler_runtime::{
 };
 
 /// Internal cycle functions receive an additional writable state pointer.
-/// The ordinary function ABI, including exported AOT code, stays unchanged.
-type CycleEntrypoint = unsafe extern "C" fn(
-    *const *const u8,
-    *mut u8,
-    *mut u8,
-    *mut RawExecutionContext,
-    *mut u8,
-) -> i32;
+type CycleEntrypoint =
+    unsafe extern "C" fn(*const *const u8, *mut u8, *mut u8, *mut RawExecutionContext, *mut u8);
 
 /// Finalized entrypoint with its corresponding calling convention.
 enum NativeEntrypoint {
@@ -355,9 +349,6 @@ pub enum CompilerError {
     /// A transitional dynamic value adapter operation failed.
     #[error("value conversion error: {0}")]
     Value(String),
-    /// Generated code returned a non-success status.
-    #[error("compiled execution returned status {0}")]
-    ExecutionFailed(i32),
 }
 
 impl CompilerError {
@@ -920,7 +911,7 @@ impl PirFunctionCompiler {
         // SAFETY: the caller upholds the pointer and layout contract stated
         // above; the function was finalized with this exact ABI.
         let mut raw_context = context.raw_context();
-        let status = match (&self.entrypoint, next) {
+        match (&self.entrypoint, next) {
             (NativeEntrypoint::Function(entry), None) => unsafe {
                 entry(inputs.as_ptr(), output, scratch, &mut raw_context)
             },
@@ -932,12 +923,8 @@ impl PirFunctionCompiler {
                     "wrong cycle destination".into(),
                 ));
             }
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(CompilerError::ExecutionFailed(status))
         }
+        Ok(())
     }
 
     /// Runs scalar compiled code through a convenient integer adapter.
@@ -1024,7 +1011,6 @@ fn compiled_function_signature<M: Module>(module: &M, plan: &PlannedFunction<'_>
     if plan.takes_event_base {
         signature.params.push(AbiParam::new(types::I32));
     }
-    signature.returns.push(AbiParam::new(types::I32));
     signature
 }
 
@@ -1117,7 +1103,7 @@ fn resolve_function<'a>(
 #[derive(Default)]
 struct CallGraph {
     postorder: Vec<String>,
-    checked_targets: HashSet<String>,
+    pointer_table_targets: HashSet<String>,
 }
 
 /// Returns callees before callers for the top-reachable function graph.
@@ -1152,7 +1138,7 @@ fn reachable_call_graph(
                     // These drivers build pointer tables. A body has one
                     // signature even when an ordinary invoke also targets the
                     // same body.
-                    graph.checked_targets.insert(target.clone());
+                    graph.pointer_table_targets.insert(target.clone());
                     target
                 }
                 _ => continue,
@@ -1184,7 +1170,7 @@ fn plan_reachable_functions<'a>(
 ) -> Result<PlannedFunctions<'a>, CompilerError> {
     let CallGraph {
         postorder: function_names,
-        checked_targets,
+        pointer_table_targets,
     } = reachable_call_graph(package, top)?;
     let mut scratch_byte_count = 0usize;
     let mut scratch_alignment = 1usize;
@@ -1222,7 +1208,7 @@ fn plan_reachable_functions<'a>(
             internal_abi: None,
             takes_event_base,
         };
-        if function_name != &top.name && !checked_targets.contains(function_name) {
+        if function_name != &top.name && !pointer_table_targets.contains(function_name) {
             plan.internal_abi = InternalCallAbi::plan(&plan, &plans);
         }
         plans.insert(function_name.clone(), plan);
@@ -4398,22 +4384,17 @@ fn lower_function(
             store_value_to_storage(builder, output_pointer, result, &plan.result_layout)?;
         }
     }
-    if plan.internal_abi.is_some() {
-        let mut results = Vec::new();
-        if direct_results {
-            let sources = match body {
-                Body::Function(f) => f.ret_node_ref.as_slice(),
-                Body::Block(block) => &block.graph.results,
-            };
-            for &source in sources {
-                results.push(scalar_value_for(builder, &mut values, source)?);
-            }
+    let mut results = Vec::new();
+    if direct_results {
+        let sources = match body {
+            Body::Function(f) => f.ret_node_ref.as_slice(),
+            Body::Block(block) => &block.graph.results,
+        };
+        for &source in sources {
+            results.push(scalar_value_for(builder, &mut values, source)?);
         }
-        builder.ins().return_(&results);
-    } else {
-        let success = builder.ins().iconst(types::I32, 0);
-        builder.ins().return_(&[success]);
     }
+    builder.ins().return_(&results);
     Ok(())
 }
 
@@ -4480,7 +4461,7 @@ fn lower_call(
                 );
             }
             let invoke = |b: &mut FunctionBuilder<'_>| {
-                emit_checked_compiled_function_call(
+                emit_pointer_table_call(
                     b,
                     target,
                     inputs_pointer,
@@ -4575,7 +4556,7 @@ fn lower_call(
             builder
                 .ins()
                 .store(MemFlags::new(), input_element, inputs_pointer, 0);
-            emit_checked_compiled_function_call(
+            emit_pointer_table_call(
                 builder,
                 target,
                 inputs_pointer,
@@ -4705,7 +4686,7 @@ fn lower_counted_for(
         builder.ins().imul_imm(iteration, stride as i64)
     };
     store_unsigned_i64_to_bits_storage(builder, induction_pointer, induction, induction_layout)?;
-    emit_checked_compiled_function_call(
+    emit_pointer_table_call(
         builder,
         target,
         inputs_pointer,
@@ -4730,7 +4711,8 @@ fn lower_counted_for(
     ))
 }
 
-fn emit_checked_compiled_function_call(
+/// Invoke a pointer-table target that writes its result to the output buffer.
+fn emit_pointer_table_call(
     builder: &mut FunctionBuilder<'_>,
     target: FuncRef,
     inputs_pointer: Value,
@@ -4749,18 +4731,7 @@ fn emit_checked_compiled_function_call(
     ]);
     args.extend(next_state);
     args.extend(event_base);
-    let call = builder.ins().call(target, &args);
-    let status = builder.inst_results(call)[0];
-    let failed = builder.ins().icmp_imm(IntCC::NotEqual, status, 0);
-    let return_status = builder.create_block();
-    let after = builder.create_block();
-    builder.set_cold_block(return_status);
-    builder.ins().brif(failed, return_status, &[], after, &[]);
-    builder.switch_to_block(return_status);
-    builder.seal_block(return_status);
-    builder.ins().return_(&[status]);
-    builder.switch_to_block(after);
-    builder.seal_block(after);
+    builder.ins().call(target, &args);
 }
 
 fn invoke_operand_pointer(

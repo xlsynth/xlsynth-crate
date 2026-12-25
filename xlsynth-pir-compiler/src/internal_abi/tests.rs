@@ -9,7 +9,8 @@ use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 
 use crate::{
-    Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler, capture_prepared_clif,
+    Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler,
+    capture_prepared_clif, compile_package_aot,
 };
 
 /// Skip call-site optimizations while using the normal signature and scratch
@@ -199,14 +200,17 @@ top fn f(values: bits[8][2] id=3) -> bits[8][2] {
         .expect("test PIR package should parse and validate");
     let compiler = compile_retained(&package).expect("package should compile");
     let values = IrValue::parse_typed("[bits[8]:0x12, bits[8]:0xa5]").unwrap();
-    let expected =
-        match eval_fn_in_package(&package, package.get_top_fn().unwrap(), &[values.clone()]) {
-            FnEvalResult::Success(success) => success.value,
-            other => panic!("PIR evaluation failed: {other:?}"),
-        };
+    let expected = match eval_fn_in_package(
+        &package,
+        package.get_top_fn().unwrap(),
+        std::slice::from_ref(&values),
+    ) {
+        FnEvalResult::Success(success) => success.value,
+        other => panic!("PIR evaluation failed: {other:?}"),
+    };
     assert_eq!(
         compiler
-            .run_ir_values(&[values.clone()])
+            .run_ir_values(std::slice::from_ref(&values))
             .expect("execute aggregate invoke"),
         expected
     );
@@ -231,4 +235,117 @@ top fn f(x: bits[0] id=3) -> bits[8] {
     let compiler = compile_retained(&package).unwrap();
     assert_eq!(compiler.scratch_byte_count(), 0);
     assert_eq!(compiler.run_u64(&[0]).expect("execute empty invoke"), 0);
+}
+
+#[test]
+fn map_and_invoke_share_a_void_callee_with_a_direct_caller()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package test
+
+fn negate(x: bits[8] id=1) -> bits[8] {
+  ret y: bits[8] = neg(x, id=2)
+}
+
+fn call_negate(x: bits[8] id=3) -> bits[8] {
+  ret y: bits[8] = invoke(x, to_apply=negate, id=4)
+}
+
+top fn f(xs: bits[8][2] id=5, x: bits[8] id=6) -> (bits[8][2], bits[8]) {
+  ys: bits[8][2] = map(xs, to_apply=negate, id=7)
+  y: bits[8] = invoke(x, to_apply=call_negate, id=8)
+  ret both: (bits[8][2], bits[8]) = tuple(ys, y, id=9)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let top = package.get_top_fn().unwrap();
+    let clif = capture_prepared_clif(Some(&package), top)?;
+    assert_eq!(clif.functions.len(), 3);
+    let pointer = clif.entry_function().signature.params[0];
+    let scalar = AbiParam::new(types::I8);
+    let mut tables = 0;
+    for f in clif.functions.values() {
+        if f.signature.params == [pointer; 4] {
+            // The public entry and the dual-use map body write buffered
+            // results.
+            assert!(f.signature.returns.is_empty());
+            tables += 1;
+        } else {
+            // call_negate forwards scratch and context to the map body.
+            assert_eq!(f.signature.params, [scalar, pointer, pointer]);
+            assert_eq!(f.signature.returns, [scalar]);
+        }
+    }
+    assert_eq!(tables, 2);
+
+    let compiler = compile_retained(&package)?;
+    let aot = compile_package_aot(&package, "f", "test_entry")?;
+    assert_eq!(aot.param_layouts, compiler.param_layouts());
+    assert_eq!(&aot.result_layout, compiler.result_layout());
+    assert_eq!(&aot.metadata, compiler.metadata());
+    assert_eq!(aot.scratch_byte_count, clif.scratch_bytes);
+    assert_eq!(aot.scratch_alignment, compiler.scratch_alignment());
+
+    let args = [
+        IrValue::parse_typed("[bits[8]:1, bits[8]:2]")?,
+        IrValue::make_ubits(8, 3)?,
+    ];
+    let FnEvalResult::Success(expected) = eval_fn_in_package(&package, top, &args) else {
+        panic!("evaluation failed");
+    };
+    assert_eq!(compiler.run_ir_values(&args)?, expected.value);
+    Ok(())
+}
+
+#[test]
+fn direct_caller_forwards_events_from_map_and_counted_for() -> Result<(), Box<dyn std::error::Error>>
+{
+    let ir = r#"package test
+
+fn tap(x: bits[1] id=1) -> bits[1] {
+  seen: () = cover(x, label="mapped", id=2)
+  ret y: bits[1] = identity(x, id=3)
+}
+
+fn visit(i: bits[2] id=4, x: bits[1] id=5) -> bits[1] {
+  seen: () = cover(x, label="loop", id=6)
+  ret y: bits[1] = not(x, id=7)
+}
+
+fn driver(x: bits[1] id=8) -> bits[1] {
+  data: bits[1][2] = array(x, x, id=9)
+  mapped: bits[1][2] = map(data, to_apply=tap, id=10)
+  init: bits[1] = array_index(mapped, indices=[x], id=11)
+  ret result: bits[1] = counted_for(init, trip_count=3, stride=1, body=visit, id=12)
+}
+
+top fn f(x: bits[1] id=13) -> bits[1] {
+  ret result: bits[1] = invoke(x, to_apply=driver, id=14)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let clif = capture_prepared_clif(Some(&package), package.get_top_fn().unwrap())?;
+    let pointer = clif.entry_function().signature.params[0];
+    let scalar = AbiParam::new(types::I8);
+    let mut direct = clif
+        .functions
+        .values()
+        .filter(|f| !f.signature.returns.is_empty());
+    let driver = direct.next().expect("driver can return a scalar directly");
+    assert_eq!(driver.signature.params, [scalar, pointer, pointer]);
+    assert_eq!(driver.signature.returns, [scalar]);
+    assert!(direct.next().is_none());
+    let result = compile_retained(&package)?
+        .run_ir_values_with_events(&[IrValue::bool(true)], ExecutionOptions::collect_all())?;
+    assert_eq!(result.value, IrValue::bool(false));
+    let mut counts: Vec<_> = result
+        .events
+        .cover_counts
+        .iter()
+        .map(|hit| (hit.node_text_id, hit.count))
+        .collect();
+    counts.sort_unstable();
+    assert_eq!(counts, [(2, 2), (6, 2)]);
+    Ok(())
 }
