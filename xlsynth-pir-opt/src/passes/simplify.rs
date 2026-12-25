@@ -6,7 +6,7 @@
 
 use super::{
     append_operation, bit_scan_conversion, bitvector_wiring, bitwise_simplification, cse, dce,
-    rebuild_graph_with_insertions,
+    priority_select_simplification, rebuild_graph_with_insertions, select_sinking,
 };
 use smallvec::SmallVec;
 use xlsynth_pir::ir::{
@@ -25,7 +25,7 @@ const MAX_LOOKBACK: usize = 512;
 // a shared concat for each slice.
 const MAX_CONCAT_PARTS: usize = 512;
 
-fn match_literal_bits(g: &NodeGraph, r: NodeRef) -> Option<&IrBits> {
+pub(super) fn match_literal_bits(g: &NodeGraph, r: NodeRef) -> Option<&IrBits> {
     match &g.get_node(r).payload {
         P::Literal(IrValue::Bits(v)) => Some(v),
         _ => None,
@@ -381,6 +381,21 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
             if let Some(i) = get_literal_index(g, *selector) {
                 return cases.get(i).copied().or(*default).map(make_identity);
             }
+            if let &[a, b] = cases.as_slice()
+                && default.is_none()
+                && node.ty == Type::Bits(1)
+                && let (Some(x), Some(y)) = (match_literal_bits(g, a), match_literal_bits(g, b))
+                && x != y
+            {
+                return Some(P::Unop(
+                    if x.is_zero() {
+                        Unop::Identity
+                    } else {
+                        Unop::Not
+                    },
+                    *selector,
+                ));
+            }
             // Choosing the other comparison operand only when the inputs
             // are equal is an identity, irrespective of operand order.
             if let [a, b] = cases.as_slice()
@@ -401,6 +416,11 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
             cases,
             default,
         } => {
+            if let Some(d) = default
+                && cases.iter().all(|r| r == d)
+            {
+                return Some(make_identity(*d));
+            }
             let s = match_literal_bits(g, *selector)?;
             let hit = cases
                 .iter()
@@ -511,6 +531,26 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
             Some(make_identity(y))
         }
         P::Nary(op @ (N::And | N::Or | N::Xor), args) => {
+            if *op == N::Or
+                && let Some(test) = priority_select_simplification::fold_tag_membership(g, args)
+            {
+                return Some(test);
+            }
+            // Absorption: p | (p & q) = p, and its dual.
+            if let &[a, b] = args.as_slice()
+                && matches!(op, N::And | N::Or)
+            {
+                let dual = if *op == N::Or { N::And } else { N::Or };
+                for (p, term) in [(a, b), (b, a)] {
+                    if let P::Nary(inner, factors) = &g.get_node(term).payload
+                        && *inner == dual
+                        && factors.len() <= MAX_LOOKBACK
+                        && factors.contains(&p)
+                    {
+                        return Some(make_identity(p));
+                    }
+                }
+            }
             let mut keep = Vec::new();
             for &r in args {
                 if is_zero(g, r) {
@@ -945,7 +985,14 @@ pub fn optimize_graph_with_pure_callees(
     let mut expansions = Vec::new();
     while let Some(mut changed) = fold_and_simplify(g, roots, Some(&mut expansions)) {
         changed |= apply_expansions(g, params, roots, last_id, &mut expansions);
+        // Merge duplicate constructors and projections before counting
+        // their uses to decide which tuple selects to split.
         changed |= cse::eliminate(g, roots, &is_pure);
+        // Project fields so scalar users can combine matching arms before
+        // priority simplification rewrites their shared selector.
+        changed |= select_sinking::sink_tuple_projections(g, params, roots, last_id, max_nodes);
+        changed |= select_sinking::sink_scalar_operations(g, params, roots, last_id);
+        changed |= priority_select_simplification::simplify(g, params, roots, last_id, max_nodes);
         changed |= bit_scan_conversion::recognize_bit_scans(g);
         changed |=
             bitvector_wiring::simplify(g, params, roots, last_id, &mut slice_edges, max_nodes);
@@ -976,6 +1023,206 @@ mod tests {
             assert_eq!(eval_fn(&original, inputs), eval_fn(&f, inputs));
         }
         f
+    }
+
+    #[test]
+    fn simplify_sparse_priority_with_nonliteral_values() {
+        // Bit 2 wins at 0b1100 but loses at 0b0101 and 0b0110.
+        let inputs = (0..16)
+            .map(|s| {
+                vec![
+                    IrValue::make_ubits(4, s).unwrap(),
+                    IrValue::make_ubits(8, 42).unwrap(),
+                    IrValue::make_ubits(8, 107).unwrap(),
+                    IrValue::make_ubits(8, 255).unwrap(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let f = optimized(
+            r#"fn f(s: bits[4] id=1, a: bits[8] id=2, b: bits[8] id=3, c: bits[8] id=4) -> (bits[8], bits[8], bits[8], bits[8]) {
+  single: bits[8] = priority_sel(s, cases=[a, a, b, a], default=a, id=5)
+  any_hit: bits[8] = priority_sel(s, cases=[b, b, b, b], default=a, id=6)
+  mixed: bits[8] = priority_sel(s, cases=[a, b, c, a], default=a, id=7)
+  constant: bits[8] = priority_sel(s, cases=[a, a, a, a], default=a, id=8)
+  ret result: (bits[8], bits[8], bits[8], bits[8]) = tuple(single, any_hit, mixed, constant, id=9)
+}"#,
+            &inputs,
+        );
+        let P::Tuple(fields) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected a tuple result")
+        };
+        for &field in &fields[..2] {
+            assert!(matches!(f.get_node(field).payload, P::Sel { .. }));
+        }
+        assert!(matches!(
+            f.get_node(fields[2]).payload,
+            P::PrioritySel { .. }
+        ));
+        assert_eq!(fields[3], f.params[1]);
+    }
+
+    #[test]
+    fn simplify_priority_prefix_with_arbitrary_values() {
+        let x = IrValue::make_ubits(128, 0).unwrap();
+        let y = IrValue::signed_min_bits(128); // Only the high bit differs.
+        for (ty, a, b) in [
+            ("bits[128]", x.clone(), y.clone()),
+            (
+                "(bits[128], bits[128])",
+                IrValue::make_tuple(&[x.clone(), y.clone()]),
+                IrValue::make_tuple(&[y.clone(), x.clone()]),
+            ),
+            (
+                "bits[128][2]",
+                IrValue::make_array(&[x.clone(), y.clone()]).unwrap(),
+                IrValue::make_array(&[y, x]).unwrap(),
+            ),
+        ] {
+            let inputs = (0..16)
+                .map(|s| vec![IrValue::make_ubits(4, s).unwrap(), a.clone(), b.clone()])
+                .collect::<Vec<_>>();
+            for (arms, is_prefix) in [("b, b, a, a", true), ("b, a, b, a", false)] {
+                let f = optimized(
+                    &format!(
+                        r#"fn f(s: bits[4] id=1, a: {ty} id=2, b: {ty} id=3) -> {ty} {{
+  ret result: {ty} = priority_sel(s, cases=[{arms}], default=a, id=4)
+}}"#
+                    ),
+                    &inputs,
+                );
+                let result = &f.get_node(f.ret_node_ref.unwrap()).payload;
+                if is_prefix {
+                    assert!(matches!(result, P::Sel { cases, .. } if cases == &f.params[1..]));
+                } else {
+                    assert!(matches!(result, P::PrioritySel { .. }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_priority_tests_all_higher_priority_bits_across_limbs() {
+        let mut cases = ["a"; 66];
+        cases[64] = "b";
+        let inputs = [0, 1, 2, 3, 4, 5, 6, 7].map(|mask| {
+            let bits = IrBits::from_lsb_fn(66, |i| match i {
+                0 => mask & 1 != 0,
+                64 => mask & 2 != 0,
+                65 => mask & 4 != 0,
+                _ => false,
+            });
+            vec![IrValue::Bits(bits)]
+        });
+        let f = optimized(
+            &format!(
+                r#"fn f(s: bits[66] id=1) -> bits[8] {{
+  a: bits[8] = literal(value=42, id=2)
+  b: bits[8] = literal(value=107, id=3)
+  ret result: bits[8] = priority_sel(s, cases=[{}], default=a, id=4)
+}}"#,
+                cases.join(", ")
+            ),
+            &inputs,
+        );
+        assert!(matches!(
+            f.get_node(f.ret_node_ref.unwrap()).payload,
+            P::Sel { .. }
+        ));
+    }
+
+    #[test]
+    fn simplify_boolean_priority_prefixes() {
+        // Enumerate every four-arm truth pattern, including gaps, and
+        // every selector, including collisions and the all-zero default.
+        let inputs = (0..16)
+            .map(|v| vec![IrValue::make_ubits(4, v).unwrap()])
+            .collect::<Vec<_>>();
+        for selector in ["s", "joined"] {
+            for default in [0, 1] {
+                for mask in 0u32..16 {
+                    let cases = (0..4)
+                        .map(|i| if mask & (1 << i) == 0 { "z" } else { "o" })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let f = optimized(
+                        &format!(
+                            r#"fn f(s: bits[4] id=1) -> bits[1] {{
+  a: bits[1] = bit_slice(s, start=0, width=1, id=2)
+  b: bits[1] = bit_slice(s, start=1, width=1, id=3)
+  c: bits[1] = bit_slice(s, start=2, width=1, id=4)
+  d: bits[1] = bit_slice(s, start=3, width=1, id=5)
+  joined: bits[4] = concat(d, c, b, a, id=6)
+  z: bits[1] = literal(value=0, id=7)
+  o: bits[1] = literal(value=1, id=8)
+  fallback: bits[1] = literal(value={default}, id=9)
+  ret result: bits[1] = priority_sel({selector}, cases=[{cases}], default=fallback, id=10)
+}}"#
+                        ),
+                        &inputs,
+                    );
+                    let result = &f.get_node(f.ret_node_ref.unwrap()).payload;
+                    let hits = if default == 0 { mask } else { mask ^ 15 };
+                    let prefix = (hits + 1).is_power_of_two();
+                    assert_eq!(
+                        !matches!(result, P::PrioritySel { .. }),
+                        prefix || hits.is_power_of_two(),
+                        "{selector} {cases} default={default}"
+                    );
+                    if selector == "joined" && prefix && hits > 1 {
+                        let expected = if default == 0 { N::Or } else { N::Nor };
+                        assert!(matches!(result, P::Nary(op, _) if *op == expected));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn absorb_redundant_terms_in_either_order() {
+        for (outer, inner) in [("or", "and"), ("and", "or")] {
+            for args in ["x, term", "term, x"] {
+                let f = optimized(
+                    &format!(
+                        r#"fn f(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {{
+  term: bits[8] = {inner}(y, x, id=3)
+  ret result: bits[8] = {outer}({args}, id=4)
+}}"#
+                    ),
+                    &[],
+                );
+                assert_eq!(f.ret_node_ref, Some(f.params[0]));
+            }
+        }
+    }
+
+    #[test]
+    fn sink_a_chain_in_one_rebuild() {
+        let mut f = Parser::new(
+            r#"fn f(s: bits[1] id=1, x: bits[4] id=2) -> bits[4] {
+  one: bits[4] = literal(value=1, id=3)
+  v: bits[4] = sel(s, cases=[x, one], id=4)
+  next: bits[4] = add(v, one, id=5)
+  negated: bits[4] = neg(next, id=6)
+  ret result: bits[4] = xor(negated, one, id=7)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        let roots = f.ret_node_ref.as_mut_slice();
+        assert!(select_sinking::sink_scalar_operations(
+            &mut f.graph,
+            &mut f.params,
+            roots,
+            &mut 7,
+        ));
+        let P::Sel { cases, .. } = &f.graph.get_node(roots[0]).payload else {
+            panic!("the final operation should already be a select");
+        };
+        assert_eq!(get_literal_index(&f.graph, cases[1]), Some(15));
+        assert!(matches!(
+            f.graph.get_node(cases[0]).payload,
+            P::Nary(N::Xor, _)
+        ));
     }
 
     #[test]

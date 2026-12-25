@@ -23,6 +23,8 @@ pub mod loop_unrolling;
 pub mod low_bit_nonzero;
 pub mod predicate_implication;
 pub mod priority_result_fusion;
+mod priority_select_simplification;
+mod select_sinking;
 pub mod simplify;
 pub mod split_adder;
 
