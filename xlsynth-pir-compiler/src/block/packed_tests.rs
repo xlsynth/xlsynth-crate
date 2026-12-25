@@ -25,12 +25,12 @@ top block dut(clk: clock, out: bits[1]) {
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
-    let [NativeValueLayout::Tuple { fields, .. }] = code.compiler.param_layouts() else {
+    let [NativeValueLayout::Tuple { fields, .. }] = code.tick_code()?.param_layouts() else {
         panic!("expected a single packed state parameter");
     };
     assert_eq!(fields.len(), 2);
     assert_eq!(fields[1].offset, 8);
-    assert_eq!(code.compiler.result_layout().byte_count(), 1);
+    assert_eq!(code.tick_code()?.result_layout().byte_count(), 1);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[])?;
     assert_eq!(sim.output(0)?, IrValue::bool(false));
@@ -58,7 +58,7 @@ top block dut(clk: clock, rst: bits[1], d: bits[32][3], out: bits[32][3]) {
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
     assert_eq!(code.storage.ram, [false]);
-    assert_eq!(code.compiler.scratch_byte_count(), 0);
+    assert_eq!(code.tick_code()?.scratch_byte_count(), 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     let data = IrValue::parse_typed("[bits[32]:1, bits[32]:2, bits[32]:4]")?;
     let reset = IrValue::parse_typed("[bits[32]:3, bits[32]:7, bits[32]:11]")?;

@@ -11,6 +11,7 @@ pub mod bit_scan_conversion;
 mod bit_slice_update_coalescing;
 mod bitvector_wiring;
 mod bitwise_simplification;
+pub mod block_phases;
 pub mod constant_shift_choices;
 mod cse;
 pub mod dce;

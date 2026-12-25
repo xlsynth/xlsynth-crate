@@ -157,7 +157,7 @@ top block dut(seed: bits[5], data: bits[65], key: bits[64], result: bits[10], wr
     let compilation = BlockCompilation::prepare(&package, "dut")?;
     assert_eq!(compilation.retained.len(), 1);
     let code = compilation.compile()?;
-    assert_eq!(code.compiler.scratch_byte_count(), 0);
+    assert_eq!(code.tick_code()?.scratch_byte_count(), 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let state = oracle.initial_state(RegisterInit::AllZeros)?;

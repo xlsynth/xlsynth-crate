@@ -329,7 +329,7 @@ impl NativeValueLayout {
 }
 
 /// Error produced while compiling or invoking a PIR function.
-#[derive(Debug, Error)]
+#[derive(Debug, Error, Clone)]
 pub enum CompilerError {
     /// The PIR function is malformed for compilation.
     #[error("invalid PIR function: {0}")]

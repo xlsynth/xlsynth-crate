@@ -13,7 +13,7 @@ use xlsynth_pir::block_eval::{
 use super::{CompiledBlock, CompiledBlockError};
 use crate::{
     CompilerError, ExecutionContext, ExecutionOptions, NativeTupleFieldLayout, NativeValueLayout,
-    NativeValueStorage, read_ir_value_from_native, write_ir_value_to_native,
+    NativeValueStorage, PirFunctionCompiler, read_ir_value_from_native, write_ir_value_to_native,
 };
 
 /// Binds a caller's complete input order to one compiled block's data ports.
@@ -63,14 +63,37 @@ impl Samples<'_> {
     }
 }
 
-/// Mutable state and reusable buffers for one simulation of a compiled block.
-///
-/// Supply every input, including reset, when ticking or settling. A tick
-/// samples the pre-edge state and advances the registers. Settling samples
-/// the current state without an edge. Either operation preserves registers
-/// and previously sampled outputs on failure. Output accessors produce owned
-/// values that remain valid across later operations.
-pub struct BlockContinuation<'block> {
+/// A simulation with independently scheduled combinational and edge logic.
+/// The owned input buffers remain valid across any number of settles.
+pub struct BlockEventContinuation<'block> {
+    state: BlockTickContinuation<'block>,
+    settle: NativeSchedule<'block>,
+    settled: bool,
+}
+
+/// One native schedule and its per-simulation scratch and event collection.
+/// Memoized results persist across calls, so different schedules must not
+/// overwrite one another's validity bits or cache entries.
+struct NativeSchedule<'block> {
+    compiler: &'block PirFunctionCompiler,
+    scratch: Vec<u64>,
+    context: ExecutionContext<'block>,
+}
+
+impl<'block> NativeSchedule<'block> {
+    fn new(compiler: &'block PirFunctionCompiler, options: ExecutionOptions) -> Self {
+        Self {
+            compiler,
+            scratch: vec![0; compiler.scratch_byte_count().div_ceil(size_of::<u64>())],
+            context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
+        }
+    }
+}
+
+/// Cycle-driven simulation. Each tick samples outputs from the old state
+/// and advances registers in one native call. Supply every input, including
+/// reset, on each tick. Output accessors return independent, owned values.
+pub struct BlockTickContinuation<'block> {
     block: &'block CompiledBlock,
     // Only IrValue drives need staging buffers.
     inputs: Vec<NativeValueStorage>,
@@ -83,14 +106,9 @@ pub struct BlockContinuation<'block> {
     samples: NativeValueStorage,
     last_samples: NativeValueStorage,
     fields: &'block [NativeTupleFieldLayout],
-    // The JIT keeps memoized arguments and results past the temporary region.
-    // Zeroed validity bytes make the first access miss, even for all-zero
-    // inputs.
-    scratch: Vec<u64>,
+    entry: NativeSchedule<'block>,
     pointers: Vec<*const u8>,
-    context: ExecutionContext<'block>,
     has_outputs: bool,
-    settled: bool,
     // The caller lends us inputs for one tick. After an idle tick, keep a
     // copy so we can reuse the outputs while those inputs repeat. A state
     // change, settle or restore invalidates the copy.
@@ -106,7 +124,7 @@ struct Registers {
 impl Registers {
     /// Encode a validated snapshot using the compiled block's register layout.
     fn from_block_state(state: &BlockState, block: &CompiledBlock) -> Result<Self, CompilerError> {
-        let mut layouts = block.compiler.param_layouts()[block.inputs().len()..].iter();
+        let mut layouts = block.top.param_layouts[block.inputs().len()..].iter();
         let mut allocate = || {
             layouts
                 .next()
@@ -136,20 +154,57 @@ impl Registers {
 }
 
 impl CompiledBlock {
-    /// Creates a continuation that collects all traces and coverage.
+    /// Backward-compatible constructor for an event-driven simulation.
     pub fn new_continuation(
         &self,
         init: RegisterInit,
-    ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
-        self.new_continuation_with_options(init, ExecutionOptions::collect_all())
+    ) -> Result<BlockEventContinuation<'_>, CompiledBlockError> {
+        self.new_event_continuation(init)
     }
 
-    /// Creates a continuation with explicit observation options.
+    /// Backward-compatible constructor with explicit observation options.
     pub fn new_continuation_with_options(
         &self,
         init: RegisterInit,
         options: ExecutionOptions,
-    ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
+    ) -> Result<BlockEventContinuation<'_>, CompiledBlockError> {
+        self.new_event_continuation_with_options(init, options)
+    }
+
+    /// Create a simulation that can settle repeatedly between clock edges.
+    pub fn new_event_continuation(
+        &self,
+        init: RegisterInit,
+    ) -> Result<BlockEventContinuation<'_>, CompiledBlockError> {
+        self.new_event_continuation_with_options(init, ExecutionOptions::collect_all())
+    }
+
+    /// Prepare both schedules before accepting the first drive.
+    pub fn new_event_continuation_with_options(
+        &self,
+        init: RegisterInit,
+        options: ExecutionOptions,
+    ) -> Result<BlockEventContinuation<'_>, CompiledBlockError> {
+        let state = self.plan.initial_state(init)?;
+        let mut continuation = self.native_event_continuation(&state, options)?;
+        continuation.state.allocate_inputs();
+        Ok(continuation)
+    }
+
+    /// Create a cycle-driven simulation with a single schedule.
+    pub fn new_tick_continuation(
+        &self,
+        init: RegisterInit,
+    ) -> Result<BlockTickContinuation<'_>, CompiledBlockError> {
+        self.new_tick_continuation_with_options(init, ExecutionOptions::collect_all())
+    }
+
+    /// Create a cycle-driven simulation with explicit observations.
+    pub fn new_tick_continuation_with_options(
+        &self,
+        init: RegisterInit,
+        options: ExecutionOptions,
+    ) -> Result<BlockTickContinuation<'_>, CompiledBlockError> {
         let state = self.plan.initial_state(init)?;
         self.continuation_from_state(&state, options)
     }
@@ -159,11 +214,30 @@ impl CompiledBlock {
         &self,
         state: &BlockState,
         options: ExecutionOptions,
-    ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
+    ) -> Result<BlockTickContinuation<'_>, CompiledBlockError> {
         let mut continuation = self.native_continuation(state, options)?;
-        let inputs = &self.compiler.param_layouts()[..self.inputs().len()];
-        continuation.inputs = inputs.iter().map(NativeValueStorage::zeroed).collect();
+        continuation.allocate_inputs();
         Ok(continuation)
+    }
+
+    /// Build both event schedules against the same saved inputs and state.
+    fn native_event_continuation(
+        &self,
+        state: &BlockState,
+        options: ExecutionOptions,
+    ) -> Result<BlockEventContinuation<'_>, CompiledBlockError> {
+        let code = self.event_code()?;
+        let resolve = |body| match body {
+            Some(compiler) => Ok(compiler),
+            None => self.tick_code(),
+        };
+        let settle = resolve(code.settle.as_ref())?;
+        let commit = resolve(code.commit.as_ref())?;
+        Ok(BlockEventContinuation {
+            state: self.allocate_state(state, options, commit)?,
+            settle: NativeSchedule::new(settle, ExecutionOptions::NO_EVENTS),
+            settled: false,
+        })
     }
 
     /// Allocate registers and samples without allocating input buffers.
@@ -171,8 +245,17 @@ impl CompiledBlock {
         &self,
         state: &BlockState,
         options: ExecutionOptions,
-    ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
-        let compiler = &self.compiler;
+    ) -> Result<BlockTickContinuation<'_>, CompiledBlockError> {
+        self.allocate_state(state, options, self.tick_code()?)
+    }
+
+    /// Every schedule preserves the top register layout and result offsets.
+    fn allocate_state<'a>(
+        &'a self,
+        state: &BlockState,
+        options: ExecutionOptions,
+        compiler: &'a PirFunctionCompiler,
+    ) -> Result<BlockTickContinuation<'a>, CompiledBlockError> {
         let updates = self.plan.register_updates();
         let resets = self
             .storage
@@ -198,7 +281,7 @@ impl CompiledBlock {
                 CompilerError::InvalidFunction("invalid native output layout".into()).into(),
             );
         };
-        Ok(BlockContinuation {
+        Ok(BlockTickContinuation {
             block: self,
             inputs: Vec::new(),
             registers,
@@ -208,11 +291,9 @@ impl CompiledBlock {
             samples: NativeValueStorage::zeroed(compiler.result_layout()),
             last_samples: NativeValueStorage::zeroed(compiler.result_layout()),
             fields,
-            scratch: vec![0; compiler.scratch_byte_count().div_ceil(size_of::<u64>())],
+            entry: NativeSchedule::new(compiler, options),
             pointers: vec![ptr::null(); compiler.param_layouts().len()],
-            context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
             has_outputs: false,
-            settled: false,
             idle_inputs: None,
         })
     }
@@ -266,38 +347,123 @@ impl CompiledBlock {
     }
 }
 
-impl BlockContinuation<'_> {
-    /// Makes combinational outputs available for the supplied inputs and
-    /// current registers without advancing the clock. Inputs follow declaration
-    /// order. Register writes, assertions, traces and covers are only
-    /// observed at clock edges.
+impl BlockEventContinuation<'_> {
+    /// Evaluate and publish only combinational outputs. Every successful
+    /// settle replaces the pending drives, even when the outputs are equal.
     pub fn settle(&mut self, inputs: &[IrValue]) -> Result<(), CompiledBlockError> {
-        self.idle_inputs = None;
-        self.evaluate(inputs, 0..self.inputs.len())?;
-        self.publish_outputs();
+        self.settled = false;
+        self.state.idle_inputs = None;
+        self.state
+            .prepare_inputs(inputs, 0..self.state.inputs.len())?;
+        // SAFETY: all ports are backed by owned storage until the next drive.
+        unsafe { self.settle_native() }
+    }
+
+    /// Evaluate the output schedule with prepared drives.
+    ///
+    /// # Safety
+    /// The prepared pointers must reference valid native inputs, disjoint
+    /// from all writes, and remain valid and unchanged through commit.
+    unsafe fn settle_native(&mut self) -> Result<(), CompiledBlockError> {
+        self.settled = false;
+        // SAFETY: the caller prepared all data pointers.
+        unsafe { self.state.evaluate_schedule(Some(&mut self.settle))? };
+        self.state.publish_outputs();
         self.settled = true;
         Ok(())
     }
 
-    /// Advance one edge using the most recent settle, without evaluating again.
-    /// The caller must settle again if any input has changed. Each settle can
-    /// be consumed once, including on an edge error. Outputs remain pre-edge.
-    /// Events follow the same ordering rules as [`Self::tick`].
+    /// Evaluate edge logic and report events once for the final drives.
+    /// A failed edge leaves committed registers and published outputs intact.
+    /// Every commit attempt consumes the previous successful settle.
     pub fn commit(&mut self) -> Result<BlockCycleEvents, CompiledBlockError> {
-        if !self.settled {
+        if !mem::take(&mut self.settled) {
             return Err(CompilerError::InvalidArgument(
                 "commit requires a fresh successful settle".into(),
             )
             .into());
         }
-        self.apply_edge(true).map(|(events, _)| events)
+        // SAFETY: settle saved each validated drive in continuation-owned
+        // storage. Every operation that can replace them cancels the edge.
+        unsafe { self.state.evaluate_native()? };
+        self.state.apply_edge(true).map(|(events, _)| events)
+    }
+
+    /// Sample and advance atomically. Publish outputs only after a successful
+    /// edge.
+    pub fn tick(&mut self, inputs: &[IrValue]) -> Result<BlockCycleEvents, CompiledBlockError> {
+        self.tick_in_order(inputs, 0..self.state.inputs.len(), true)
+    }
+
+    /// As with tick, masking assertion failures on this edge only.
+    pub fn tick_without_assertions(
+        &mut self,
+        inputs: &[IrValue],
+    ) -> Result<BlockCycleEvents, CompiledBlockError> {
+        self.tick_in_order(inputs, 0..self.state.inputs.len(), false)
+    }
+
+    /// Sample a complete drive in the order established by the binding.
+    pub fn tick_bound(
+        &mut self,
+        binding: &BlockInputBinding<'_>,
+        inputs: &[IrValue],
+    ) -> Result<BlockCycleEvents, CompiledBlockError> {
+        self.settled = false;
+        self.state.check_binding(binding)?;
+        self.tick_in_order(inputs, binding.indices.iter().copied(), true)
+    }
+
+    /// Run both phases privately in the same sample allocation. The edge
+    /// writes only the control suffix, preserving staged output fields.
+    fn tick_in_order(
+        &mut self,
+        inputs: &[IrValue],
+        order: impl Iterator<Item = usize> + Clone,
+        check_assertions: bool,
+    ) -> Result<BlockCycleEvents, CompiledBlockError> {
+        self.settled = false;
+        self.state
+            .tick_in_order(inputs, order, check_assertions, Some(&mut self.settle))
+    }
+
+    /// Read a port from the most recent successful settle or tick.
+    pub fn output(&self, index: usize) -> Result<IrValue, CompiledBlockError> {
+        self.state.output(index)
+    }
+
+    /// Read a port through its compiled binding.
+    pub fn read_output(&self, port: &BlockOutputPort<'_>) -> Result<IrValue, CompiledBlockError> {
+        self.state.read_output(port)
+    }
+
+    /// Return committed registers, including between settle and commit.
+    pub fn snapshot(&self) -> Result<BlockState, CompiledBlockError> {
+        self.state.snapshot()
+    }
+
+    /// Restore committed registers, invalidating any pending edge.
+    pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
+        self.settled = false;
+        self.state.restore(state)
+    }
+}
+
+impl<'block> BlockTickContinuation<'block> {
+    /// Allocate staging only for typed drives. Generated bindings lend the
+    /// native input record directly for the duration of each clock.
+    fn allocate_inputs(&mut self) {
+        self.inputs = self.entry.compiler.param_layouts()[..self.block.inputs().len()]
+            .iter()
+            .map(NativeValueStorage::zeroed)
+            .collect();
     }
 
     /// Advances one edge with inputs in the block's declared order.
     /// Events respect token and data dependencies. Independent events may
     /// appear in any order, including multiple failures on the same edge.
     pub fn tick(&mut self, inputs: &[IrValue]) -> Result<BlockCycleEvents, CompiledBlockError> {
-        self.tick_in_order(inputs, 0..self.inputs.len(), true)
+        self.tick_in_order(inputs, 0..self.inputs.len(), true, None)
     }
 
     /// Advances one edge with inputs in declaration order, masking assertion
@@ -308,7 +474,7 @@ impl BlockContinuation<'_> {
         &mut self,
         inputs: &[IrValue],
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
-        self.tick_in_order(inputs, 0..self.inputs.len(), false)
+        self.tick_in_order(inputs, 0..self.inputs.len(), false, None)
     }
 
     /// Advances one edge with inputs in the order established by the binding.
@@ -318,23 +484,26 @@ impl BlockContinuation<'_> {
         binding: &BlockInputBinding<'_>,
         inputs: &[IrValue],
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
+        self.check_binding(binding)?;
+        self.tick_in_order(inputs, binding.indices.iter().copied(), true, None)
+    }
+
+    fn check_binding(&self, binding: &BlockInputBinding<'_>) -> Result<(), CompiledBlockError> {
         if !ptr::eq(self.block, binding.block) {
-            self.settled = false;
             return Err(CompilerError::InvalidArgument(
                 "input binding belongs to another compiled block".into(),
             )
             .into());
         }
-        self.tick_in_order(inputs, binding.indices.iter().copied(), true)
+        Ok(())
     }
 
-    /// Evaluates the input drives and committed registers into private samples.
-    fn evaluate(
+    /// Save all drives, including inputs outside the output cone.
+    fn prepare_inputs(
         &mut self,
         inputs: &[IrValue],
         order: impl Iterator<Item = usize>,
     ) -> Result<(), CompiledBlockError> {
-        self.settled = false;
         if inputs.len() != self.inputs.len() {
             return Err(BlockEvalError::ValueCount {
                 kind: BlockValueKind::Input,
@@ -343,7 +512,7 @@ impl BlockContinuation<'_> {
             }
             .into());
         }
-        let compiler = &self.block.compiler;
+        let compiler = self.entry.compiler;
         for (value, index) in inputs.iter().zip(order) {
             self.block.plan.inputs()[index].validate(BlockValueKind::Input, value)?;
             // SAFETY: the storage was sized and aligned for this exact layout,
@@ -357,8 +526,7 @@ impl BlockContinuation<'_> {
             }
             self.pointers[index] = self.inputs[index].as_ptr();
         }
-        // SAFETY: all input pointers refer to the validated storage above.
-        unsafe { self.evaluate_native() }
+        Ok(())
     }
 
     /// Run the block with the prepared data pointers.
@@ -367,7 +535,18 @@ impl BlockContinuation<'_> {
     /// Each data pointer must remain valid for its aligned, initialized
     /// native layout until this call returns, disjoint from all writes.
     unsafe fn evaluate_native(&mut self) -> Result<(), CompiledBlockError> {
-        let compiler = &self.block.compiler;
+        // SAFETY: the caller prepared the inputs for this invocation.
+        unsafe { self.evaluate_schedule(None) }
+    }
+
+    /// Select an entire native schedule before entering generated code.
+    ///
+    /// # Safety
+    /// Same drive lifetime, alignment and disjointness as evaluate_native.
+    unsafe fn evaluate_schedule(
+        &mut self,
+        settle: Option<&mut NativeSchedule<'block>>,
+    ) -> Result<(), CompiledBlockError> {
         // A successful tick swaps current and next. Restore can replace
         // both input allocations, so always refresh their base addresses.
         let mut state_args = self.pointers[self.block.inputs().len()..].iter_mut();
@@ -378,18 +557,22 @@ impl BlockContinuation<'_> {
             *current = self.registers.current.as_ptr();
             self.next.as_mut_ptr()
         });
-        self.context.clear();
+        let (run, next) = match settle {
+            Some(run) => (run, None),
+            None => (&mut self.entry, next),
+        };
+        run.context.clear();
         // SAFETY: argument storage matches the input/register layouts, sample
         // storage matches output and control layouts, and next has the same
         // size and alignment as current. All four allocations and the u64
         // scratch slab are disjoint and live for the entire call.
         unsafe {
-            compiler.run_native_entry(
+            run.compiler.run_native_entry(
                 &self.pointers,
                 self.samples.as_mut_ptr(),
-                self.scratch.as_mut_ptr().cast(),
-                self.scratch.len() * size_of::<u64>(),
-                &mut self.context,
+                run.scratch.as_mut_ptr().cast(),
+                run.scratch.len() * size_of::<u64>(),
+                &mut run.context,
                 next,
             )?;
         }
@@ -402,16 +585,25 @@ impl BlockContinuation<'_> {
         inputs: &[IrValue],
         order: impl Iterator<Item = usize> + Clone,
         check_assertions: bool,
+        settle: Option<&mut NativeSchedule<'block>>,
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
         // Bindings can change between ticks, so compare by port. A match
-        // skips evaluate(), including its input validation. Iterator equality
-        // checks the count and IrValue equality includes the type.
+        // skips prepare_inputs(), including its input validation. Iterator
+        // equality checks the count and IrValue equality includes the type.
         if let Some(saved) = &self.idle_inputs
             && order.clone().map(|i| &saved[i]).eq(inputs)
         {
             return Ok(BlockCycleEvents::default());
         }
-        self.evaluate(inputs, order.clone())?;
+        self.prepare_inputs(inputs, order.clone())?;
+        // SAFETY: the saved drives are valid for both phases. Neither phase
+        // writes the other phase's region of the result allocation.
+        unsafe {
+            if let Some(run) = settle {
+                self.evaluate_schedule(Some(run))?;
+            }
+            self.evaluate_native()?;
+        }
         let (events, unchanged) = self.apply_edge(check_assertions)?;
         if unchanged {
             let saved = self
@@ -433,21 +625,14 @@ impl BlockContinuation<'_> {
         &mut self,
         check_assertions: bool,
     ) -> Result<(BlockCycleEvents, bool), CompiledBlockError> {
-        // A settle publishes its samples before the edge. A tick keeps them
-        // private until the edge succeeds, preserving outputs on failure.
-        let published = mem::take(&mut self.settled);
-        let mut result = self.context.result();
+        let mut result = self.entry.context.result();
         if !check_assertions {
             result.assertion_failures.clear();
         }
         let events = self.block.decode_events(result)?;
         let storage = &self.block.storage;
         let samples = Samples {
-            storage: if published {
-                &self.last_samples
-            } else {
-                &self.samples
-            },
+            storage: &self.samples,
             fields: &storage.write_fields,
         };
         // Preserve declaration order for diagnostics. No RAM is modified if
@@ -462,8 +647,7 @@ impl BlockContinuation<'_> {
         // Both allocations start zeroed, including padding. A difference in
         // padding can at most prevent an idle cache hit. RAM is excluded so
         // testing for idle never scans the contents of a projected memory.
-        let mut unchanged = !published
-            && self.block.compiler.metadata().event_sites.is_empty()
+        let mut unchanged = self.entry.compiler.metadata().event_sites.is_empty()
             && self.registers.current.words == self.next.words;
         let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut self.registers.ram.words);
         for (i, &reg) in storage.checked.iter().enumerate() {
@@ -563,7 +747,6 @@ impl BlockContinuation<'_> {
 
     /// Restores registers from this compiled block and clears sampled outputs.
     pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
-        self.settled = false;
         self.block.plan.validate_state(state)?;
         self.registers = Registers::from_block_state(state, self.block)?;
         self.idle_inputs = None;

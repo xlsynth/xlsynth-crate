@@ -30,6 +30,17 @@ pub(super) fn remove_dead_graph_nodes(
         .then_some(NodeRef { index })
     });
     let live = live_nodes(g, params.iter().chain(roots.iter()).copied().chain(effects));
+    retain_live_nodes(g, params, roots, &live)
+}
+
+/// Compact a dependency-ordered graph using a caller-selected set of live
+/// nodes. All inputs, roots and operands of live nodes must be marked.
+pub(super) fn retain_live_nodes(
+    g: &mut NodeGraph,
+    params: &mut [NodeRef],
+    roots: &mut [NodeRef],
+    live: &[bool],
+) -> bool {
     // Slot zero is the reserved Nil sentinel.
     let Some(first_dead) = (1..live.len()).find(|&i| !live[i]) else {
         return false;
@@ -101,7 +112,7 @@ pub fn remove_dead_nodes_in_package(package: &Package, entry: &Fn) -> Result<Fn,
 }
 
 /// Callers inherit the observable effects of their already classified callees.
-fn has_observable_effect(payload: &NodePayload, effectful: &HashSet<&str>) -> bool {
+pub(super) fn has_observable_effect(payload: &NodePayload, effectful: &HashSet<&str>) -> bool {
     payload.is_side_effecting()
         || payload
             .callee_name()

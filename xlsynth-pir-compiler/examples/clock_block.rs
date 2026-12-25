@@ -26,7 +26,7 @@ top block delay(clk: clock, x: bits[8], y: bits[8]) {
     assert_eq!(cycle.outputs, [IrValue::make_ubits(8, 0)?]);
     assert_eq!(cycle.next_state.values(), &input);
 
-    let mut continuation = block.new_continuation(RegisterInit::AllZeros)?;
+    let mut continuation = block.new_tick_continuation(RegisterInit::AllZeros)?;
     continuation.restore(&cycle.next_state)?;
     let y = block.bind_output("y")?;
     continuation.tick(&[IrValue::make_ubits(8, 42)?])?;

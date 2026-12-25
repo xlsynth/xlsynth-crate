@@ -7,9 +7,9 @@
 //! explicit, and reset pins are ordinary required inputs. A failed step leaves
 //! the original state usable. Traces and covers are collected by default.
 //!
-//! [`BlockContinuation`] reuses native storage across edges. Both paths
-//! support assertion, trace and cover events. Per-node observers are
-//! available through the PIR interpreter.
+//! [`BlockTickContinuation`] and [`BlockEventContinuation`] reuse native
+//! storage across edges. Both support assertion, trace and cover events.
+//! Per-node observers are available through the PIR interpreter.
 //!
 //! # Event ordering
 //!
@@ -21,15 +21,17 @@
 //! are reported, but either can appear first.
 
 mod block_inlining;
+mod phases;
 mod prepared;
 mod registers;
 mod rows;
 pub use prepared::{
-    BlockContinuation, BlockInputBinding, BlockOutputPort, NativeBlock, NativeField, NativeRecord,
-    NativeType,
+    BlockEventContinuation, BlockInputBinding, BlockOutputPort, BlockTickContinuation, NativeBlock,
+    NativeField, NativeRecord, NativeType,
 };
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use thiserror::Error;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
@@ -133,24 +135,35 @@ impl BlockCompilation {
         })
     }
 
-    /// Generates executable code for the previously prepared block and its
-    /// callees.
-    pub fn compile(mut self) -> Result<CompiledBlock, CompiledBlockError> {
+    /// Compile the combined tick. Event code is generated on first request.
+    pub fn compile(self) -> Result<CompiledBlock, CompiledBlockError> {
+        let block = self.optimize()?;
+        block.tick_code()?;
+        Ok(block)
+    }
+
+    /// Compile the two event entry points without requiring a combined tick.
+    pub fn compile_for_events(self) -> Result<CompiledBlock, CompiledBlockError> {
+        let block = self.optimize()?;
+        block.event_code()?;
+        Ok(block)
+    }
+
+    /// Optimize once, keeping the full graph for any later schedule request.
+    fn optimize(mut self) -> Result<CompiledBlock, CompiledBlockError> {
         let LoweredBlockProgram {
             top,
             storage,
             deferred_ram_writes,
         } = self.lower_blocks()?;
-        let compiler = PirFunctionCompiler::compile_body(
-            Some(&self.package),
-            Body::Block(&top),
-            NodeSchedule::Interpreter,
-        )?;
         Ok(CompiledBlock {
             storage,
             plan: self.plan,
             deferred_ram_writes,
-            compiler,
+            package: self.package,
+            top,
+            tick: OnceLock::new(),
+            events: OnceLock::new(),
         })
     }
 
@@ -216,7 +229,10 @@ impl BlockCompilation {
 /// Native code and interface shared by independent simulations of one block.
 pub struct CompiledBlock {
     plan: BlockEvalPlan<BlockEvalGraph>,
-    compiler: PirFunctionCompiler,
+    package: Package,
+    top: LoweredBlock,
+    tick: OnceLock<Result<PirFunctionCompiler, CompilerError>>,
+    events: OnceLock<Result<phases::EventCode, CompilerError>>,
     deferred_ram_writes: Vec<Option<Box<rows::Write>>>,
     storage: registers::Storage,
 }
@@ -228,18 +244,46 @@ impl CompiledBlock {
         BlockCompilation::prepare(package, top)?.compile()
     }
 
+    /// Prepare both event entry points. A later tick-only continuation
+    /// can request the combined schedule from the same optimized program.
+    pub fn compile_for_events(package: &Package, top: &str) -> Result<Self, CompiledBlockError> {
+        BlockCompilation::prepare(package, top)?.compile_for_events()
+    }
+
+    /// Return the single compiled body shared by all tick-only continuations.
+    fn tick_code(&self) -> Result<&PirFunctionCompiler, CompilerError> {
+        self.tick
+            .get_or_init(|| {
+                PirFunctionCompiler::compile_body(
+                    Some(&self.package),
+                    Body::Block(&self.top),
+                    NodeSchedule::Interpreter,
+                )
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// Compile and cache both phases before accepting the first drive.
+    fn event_code(&self) -> Result<&phases::EventCode, CompilerError> {
+        self.events
+            .get_or_init(|| phases::compile(self))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     /// Number of map elements assigned to bit-sliced kernels at compile time.
     /// The differential fuzzer checks this to catch a silent scalar fallback.
     #[doc(hidden)]
     pub fn batched_elements(&self) -> Option<usize> {
-        crate::batch::SUPPORTED.then_some(self.compiler.batched_sites)
+        crate::batch::SUPPORTED.then_some(self.tick_code().ok()?.batched_sites)
     }
 
     /// Number of call sites guarded by a previous-input comparison. The
     /// differential fuzzer checks that it actually exercises memoization.
     #[doc(hidden)]
     pub fn memoized_sites(&self) -> Option<usize> {
-        crate::batch::SUPPORTED.then_some(self.compiler.memoized_sites)
+        crate::batch::SUPPORTED.then_some(self.tick_code().ok()?.memoized_sites)
     }
 
     /// Data inputs in port order, including wired reset pins. The clock is

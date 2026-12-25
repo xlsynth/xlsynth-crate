@@ -357,13 +357,17 @@ bytes select the topology and generate the package. The target can also
 instantiate the generated block twice with independent inputs, checking
 that shared code preserves per-instance diagnostics and register updates.
 
-Each package is compiled once. The PIR interpreter, `CompiledBlock::step`, and
-a persistent `BlockContinuation::tick` advance independently. The target
+The PIR interpreter, `CompiledBlock::step`, `BlockTickContinuation::tick`,
+the event continuation's atomic tick and explicit `settle`/`commit` advance
+independently. Alternating edges include a speculative settle using a previous
+input vector before applying the final drives. The target
 compares pre-edge outputs, committed registers, traces, and coverage on every
 cycle. For hierarchies it allows independent instances to emit events in
 different orders while preserving multiplicity. It also checks that settling
 between edges produces the expected outputs without changing registers.
-Failed assertions must produce the same diagnostics and leave the last
-outputs and register state intact. This catches
+Failed assertions must produce the same diagnostics. A failed event-driven
+edge preserves committed state and the last published outputs. The tick-only
+continuation is restored from the last committed snapshot after an error.
+This catches
 incorrect native lowering and register updates even when the affected
 register never reaches an output.
