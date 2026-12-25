@@ -78,16 +78,17 @@ The [CallAbi descriptor](../src/call_abi.rs) records the selected argument
 order, native layouts and result placement for both conventions.
 `CallAbi::signature` declares the function. The caller uses
 `emit_pointer_table_call` or `emit_direct_call` to assemble its arguments.
-`EntryBuffers::bind` and `CallAbi::bind_parameter` read those same locations
+`EntryBuffers::bind` and `CallAbi::bind_input` read those same locations
 at the callee’s entry.
 
-## Result storage
+## Call return value
 
-`CallAbi::result_storage` describes where the caller finds the result.
+`CallAbi::call_return_value` describes how the caller receives a function's
+return value or a block's output tuple.
 A direct call records each input pointer as `Pointer(i)` regardless
 of whether the callee can write to it.
 
-| `ResultStorage` | Result location |
+| `CallReturn` | Result location |
 | --- | --- |
 | `None` | A direct block call has no data results. |
 | `Scalars(layouts)` | Native scalar returns, in field order. |
@@ -107,10 +108,12 @@ position and omits the separate result pointer. When the caller cannot
 transfer ownership it initializes the destination from its borrowed input.
 
 Public entry points keep the input pointer table and result address.
-Only `run_native_in_place` opts into exact aliasing for the identified
-parameter. Partial overlap is never supported.
+When `may_alias_input` is `Some(i)`, `FunctionContinuation` uses input
+`i` as the result buffer. With caller-owned storage, `run_native_in_place`
+uses the same address for both roles and borrowed calls can supply a
+separate output buffer. Partial overlap is never supported.
 
-The continuation allocates each eligible register once in the in-place
+A block continuation allocates each eligible register once in the in-place
 buffer. Generated code uses the base pointer and a constant offset to
 address the register. The ordinary buffers contain only register values.
 Both layouts preserve the alignment and tail padding of child regions.

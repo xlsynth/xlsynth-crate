@@ -722,7 +722,7 @@ impl PirFunctionCompiler {
         Ok(Self {
             batched_sites: batches.sites,
             memoized_sites,
-            in_place_parameter: top_plan.abi.result_storage.reusable_input(),
+            in_place_parameter: top_plan.abi.call_return_value.reusable_input(),
             _code: code,
             entrypoint,
             param_layouts: top_plan.abi.param_layouts.clone(),
@@ -2167,7 +2167,7 @@ impl ScratchPlan {
                 NodePayload::Invoke { operands, to_apply } => {
                     let abi = &callees[to_apply].abi;
                     if !abi.uses_pointer_table() {
-                        if !abi.result_storage.is_memory_backed() {
+                        if !abi.call_return_value.is_memory_backed() {
                             // Direct arguments and results occupy no call-site
                             // scratch.
                             continue;
@@ -2969,7 +2969,7 @@ fn lower_function(
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     builder.seal_block(entry);
-    let direct_results = !plan.abi.result_storage.is_memory_backed();
+    let direct_results = !plan.abi.call_return_value.is_memory_backed();
     let EntryBuffers {
         output_pointer,
         scratch_pointer,

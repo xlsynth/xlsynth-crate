@@ -4,7 +4,7 @@
 
 use std::mem::transmute;
 
-use super::{AbiArgument, CallAbi, ResultStorage};
+use super::{AbiArgument, CallAbi, CallReturn};
 use crate::{CompiledEntrypoint, CompilerError, NativeValueStorage, RawExecutionContext};
 
 // State pointers follow the fixed pointer-table signature. A settle only
@@ -56,7 +56,7 @@ impl NativeEntrypoint {
     /// executable for as long as the entrypoint can be called.
     pub(crate) unsafe fn from_abi(code: *const u8, abi: &CallAbi) -> Result<Self, CompilerError> {
         let (
-            ResultStorage::OutputBuffer { .. },
+            CallReturn::OutputBuffer { .. },
             [
                 AbiArgument::Inputs,
                 AbiArgument::Output,
@@ -64,7 +64,7 @@ impl NativeEntrypoint {
                 AbiArgument::Context,
                 state @ ..,
             ],
-        ) = (&abi.result_storage, abi.arguments.as_slice())
+        ) = (&abi.call_return_value, abi.arguments.as_slice())
         else {
             return Err(CompilerError::InvalidFunction(
                 "invalid native entry arguments".into(),

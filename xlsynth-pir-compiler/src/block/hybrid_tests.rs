@@ -10,7 +10,7 @@ use xlsynth_pir::ir_eval::AssertionFailure;
 use xlsynth_pir::ir_parser::Parser;
 
 use super::{BlockCompilation, CompiledBlockError, callees};
-use crate::call_abi::{AbiArgument, ResultStorage};
+use crate::call_abi::{AbiArgument, CallReturn};
 use crate::{Body, NativeValueLayout, NodeSchedule, ScalarLayout, plan_reachable_functions};
 
 /// Both state pointers travel directly, regardless of register count.
@@ -75,7 +75,7 @@ top block dut(clk: clock, x: bits[1]) {
             leaf.arguments,
             [AbiArgument::CurrentState, AbiArgument::NextState]
         );
-        assert_eq!(leaf.result_storage, ResultStorage::None);
+        assert_eq!(leaf.call_return_value, CallReturn::None);
         let mut offsets = Vec::new();
         for node in &code.top.graph.nodes {
             if let NodePayload::Invoke { operands, .. } = &node.payload {
@@ -307,8 +307,8 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
     for (name, outputs) in [("leaf", 2), ("pair", 1)] {
         let abi = &planned.plans[name].abi;
         assert_eq!(
-            abi.result_storage,
-            ResultStorage::Scalars(vec![byte; outputs])
+            abi.call_return_value,
+            CallReturn::Scalars(vec![byte; outputs])
         );
         assert_eq!(
             abi.arguments,

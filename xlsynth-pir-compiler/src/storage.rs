@@ -253,7 +253,7 @@ fn reusable_operand(
         NodePayload::ArrayUpdate { array, indices, .. } if !indices.is_empty() => Some(*array),
         NodePayload::Invoke { to_apply, operands } => {
             let abi = &callees[to_apply].abi;
-            let input = abi.result_storage.reusable_input()?;
+            let input = abi.call_return_value.reusable_input()?;
             let donor = *operands.get(input)?;
             // A retained block returns a tuple. Only its single whole-array
             // field can have the same address and extent as the input.

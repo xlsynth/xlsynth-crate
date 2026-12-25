@@ -10,7 +10,7 @@ use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 
-use super::{AbiArgument, CallAbi, EntryBuffers, ResultStorage};
+use super::{AbiArgument, CallAbi, CallReturn, EntryBuffers};
 use crate::{
     Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler,
     capture_prepared_clif, compile_package_aot,
@@ -405,8 +405,8 @@ top fn update(values: bits[8][4] id=1, x: bits[8] id=2) -> bits[8][4] {
         let signature = || Signature::new(CallConv::SystemV);
         let original = abi.signature(signature(), types::I64);
         assert_eq!(
-            abi.result_storage,
-            ResultStorage::OutputBuffer {
+            abi.call_return_value,
+            CallReturn::OutputBuffer {
                 may_alias_input: None,
             }
         );
@@ -415,14 +415,14 @@ top fn update(values: bits[8][4] id=1, x: bits[8] id=2) -> bits[8][4] {
         function.signature = abi.signature(signature(), types::I64);
         if is_top {
             assert_eq!(
-                abi.result_storage,
-                ResultStorage::OutputBuffer {
+                abi.call_return_value,
+                CallReturn::OutputBuffer {
                     may_alias_input: Some(0),
                 }
             );
             assert_eq!(function.signature, original);
         } else {
-            assert_eq!(abi.result_storage, ResultStorage::InPlace(0));
+            assert_eq!(abi.call_return_value, CallReturn::InPlace(0));
             assert_eq!(
                 abi.arguments,
                 [
