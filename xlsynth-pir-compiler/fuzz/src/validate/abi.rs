@@ -88,7 +88,7 @@ pub(super) fn column_entry(sig: &Signature) -> Result<[Value; 2], Finding> {
 /// Entry arguments in declaration order. The execution context is inaccessible.
 pub(super) fn entry(sig: &Signature) -> Result<[Value; 4], Finding> {
     check_host(sig)?;
-    if sig.params != [AbiParam::new(types::I64); 4] || sig.returns != [AbiParam::new(types::I32)] {
+    if sig.params != [AbiParam::new(types::I64); 4] || !sig.returns.is_empty() {
         return Err(Failure("incorrect CLIF signature".into()));
     }
     Ok([Table, Output(0), Scratch(0), Inaccessible])

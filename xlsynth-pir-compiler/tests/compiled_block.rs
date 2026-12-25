@@ -255,7 +255,7 @@ fn outputless_children_preserve_token_order_and_shared_function_counts() {
     assert_eq!(events.trace_messages.len(), 4);
 }
 
-/// The checked ABI always needs the execution context here. Only the
+/// The shared function cover needs the execution context. Only the
 /// version with a block-local cover needs a per-instance event base.
 #[test]
 fn shared_loop_events_in_outputless_children() -> Result<(), Box<dyn std::error::Error>> {

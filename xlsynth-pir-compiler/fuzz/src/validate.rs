@@ -2,7 +2,7 @@
 
 //! Checks whether lowering preserves a PIR function for every legal input.
 //! The PIR prover and the CLIF executor share symbolic inputs. A mismatch in
-//! any returned field or a nonzero native status is a counterexample.
+//! any output field is a counterexample.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -211,7 +211,7 @@ fn encode(s: &mut Smt, f: &ir::Fn) -> Result<(Vec<Bv>, Bv), Finding> {
     ))
 }
 
-/// Compares the final status and every scalar carrier, including its high bits.
+/// Compares every scalar carrier, including its high bits.
 fn compare(
     f: &ir::Fn,
     clif: &Function,
@@ -223,10 +223,9 @@ fn compare(
     let mut memory = abi::Memory::new(&mut s, &args, &f.ret_ty)?
         .with_scratch(scratch)?
         .with_literals(&mut s, literals);
-    let status = clif_to_smt::execute(&mut s, clif, &mut memory)?;
+    clif_to_smt::execute(&mut s, clif, &mut memory)?;
     let observations = memory.observations(&mut s, &result);
-    let success = s.zero(32);
-    let mut differs = s.ne(&status, &success);
+    let mut differs = s.false_bv();
     for (expected, actual) in &observations {
         let unequal = s.ne(actual, expected);
         differs = s.or(&differs, &unequal);
@@ -240,11 +239,7 @@ fn compare(
     for (param, input) in f.param_nodes().zip(&args) {
         msg.push_str(&format!("\n{} = {}", param.param_name(), model(input)?));
     }
-    msg.push_str(&format!(
-        "\noutput_before = {}\nstatus = {}",
-        model(&memory.initial)?,
-        model(&status)?
-    ));
+    msg.push_str(&format!("\noutput_before = {}", model(&memory.initial)?));
     for (i, (expected, actual)) in observations.iter().enumerate() {
         msg.push_str(&format!(
             "\nfield[{i}] expected {}, actual {}",

@@ -25,6 +25,7 @@ pub fn native_ranges_overlap(a: *const u8, a_bytes: usize, b: *const u8, b_bytes
 }
 
 /// Native compiled-function entrypoint shared by in-memory and AOT execution.
+/// The caller supplies output storage and receives events through the context.
 ///
 /// # Safety
 ///
@@ -36,7 +37,7 @@ pub type CompiledEntrypoint = unsafe extern "C" fn(
     output: *mut u8,
     scratch: *mut u8,
     context: *mut RawExecutionContext,
-) -> i32;
+);
 
 /// Opaque execution context forwarded by compiled code to runtime callbacks.
 #[repr(C)]

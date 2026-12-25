@@ -1828,7 +1828,7 @@ unsafe extern "C" {{
         output: *mut u8,
         scratch: *mut u8,
         context: *mut RawExecutionContext,
-    ) -> i32;
+    );
 }}
 
 const SCRATCH_BYTE_COUNT: usize = {scratch_bytes};
@@ -1873,7 +1873,7 @@ impl Runner {{
         inputs: &[*const u8],
         output: *mut u8,
         options: ExecutionOptions,
-    ) -> Result<(), RunError> {{
+    ) {{
         self.context.clear_with_options(options);
         let scratch = if self.scratch.is_empty() {{
             std::ptr::null_mut()
@@ -1881,13 +1881,8 @@ impl Runner {{
             self.scratch.as_mut_ptr().cast::<u8>()
         }};
         let mut raw_context = self.context.raw_context();
-        let status = unsafe {{
-            linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-        }};
-        if status == 0 {{
-            Ok(())
-        }} else {{
-            Err(RunError(format!("compiled AOT entrypoint returned status {{status}}")))
+        unsafe {{
+            linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
         }}
     }}
 
@@ -1910,7 +1905,7 @@ impl Runner {{
     /// Runs into caller-owned output storage and returns observable events.
     pub fn run_with_events(&mut self{signature_inputs}, output: &mut {output_type_name}, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {{
         let input_pointers = [{pointer_entries}];
-        self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+        self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
         Ok(self.context.result())
     }}
 
@@ -1921,7 +1916,7 @@ impl Runner {{
             &input_pointers,
             std::ptr::from_mut(output).cast::<u8>(),
             ExecutionOptions::NO_EVENTS,
-        )?;
+        );
         Self::reject_failures(&self.context)
     }}
 }}

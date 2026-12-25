@@ -136,16 +136,18 @@ address. An internal function returns a nonempty scalar through 64 bits
 directly. A retained block returns up to two nonempty scalars directly,
 including any controls needed to detect conflicting writes. A block without
 results needs no result buffer. Other result shapes use a per-call buffer.
-Direct calls omit the status check. They pass the scratch pointer only when
-the callee or a descendant needs scratch, and the execution context only
-when the callee or a descendant can report an event.
+Direct calls pass scratch and execution context pointers when the body
+or a descendant needs them.
 
-Public entry points keep the checked calling convention with an argument
-pointer table. Map and counted-loop bodies, foreign functions, and callees
-with more than 64 inputs (including packed state) also keep this convention.
-A function used by both a map and an ordinary invoke has one checked
-signature for both calls. Callers that must propagate a checked status also
-use this convention.
+Public entry points, map and counted-loop bodies, foreign functions, and
+callees with more than 64 inputs (including packed state) take an input
+pointer table and write their results to a buffer. A function used by both
+a map and an ordinary invoke uses this signature for both calls. Its caller
+can still take scalar arguments and return a scalar directly.
+
+The native pointer-table ABI now returns void. Regenerate AOT objects and
+their Rust bindings together when upgrading from the previous ABI. The
+Rust interfaces still validate buffers and report execution events.
 
 See [Native calling conventions](docs/internal_abi.md) for the argument order,
 optional buffers, return values and example signatures.

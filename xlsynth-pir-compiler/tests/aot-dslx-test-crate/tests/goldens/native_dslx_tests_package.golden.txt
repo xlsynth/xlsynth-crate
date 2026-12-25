@@ -93,7 +93,7 @@ pub mod bar {
                     output: *mut u8,
                     scratch: *mut u8,
                     context: *mut RawExecutionContext,
-                ) -> i32;
+                );
             }
 
             const SCRATCH_BYTE_COUNT: usize = 2;
@@ -138,7 +138,7 @@ pub mod bar {
                     inputs: &[*const u8],
                     output: *mut u8,
                     options: ExecutionOptions,
-                ) -> Result<(), RunError> {
+                ) {
                     self.context.clear_with_options(options);
                     let scratch = if self.scratch.is_empty() {
                         std::ptr::null_mut()
@@ -146,13 +146,8 @@ pub mod bar {
                         self.scratch.as_mut_ptr().cast::<u8>()
                     };
                     let mut raw_context = self.context.raw_context();
-                    let status = unsafe {
-                        linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                    };
-                    if status == 0 {
-                        Ok(())
-                    } else {
-                        Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                    unsafe {
+                        linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                     }
                 }
 
@@ -175,7 +170,7 @@ pub mod bar {
                 /// Runs into caller-owned output storage and returns observable events.
                 pub fn run_with_events(&mut self, doodle: &super::super::super::types::shared_types::Doodle, output: &mut super::super::super::types::shared_types::Doodle, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                     let input_pointers = [std::ptr::from_ref(doodle).cast::<u8>()];
-                    self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                    self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                     Ok(self.context.result())
                 }
 
@@ -186,7 +181,7 @@ pub mod bar {
                         &input_pointers,
                         std::ptr::from_mut(output).cast::<u8>(),
                         ExecutionOptions::NO_EVENTS,
-                    )?;
+                    );
                     Self::reject_failures(&self.context)
                 }
             }
@@ -256,7 +251,7 @@ pub mod events {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 41;
@@ -301,7 +296,7 @@ pub mod events {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -309,13 +304,8 @@ pub mod events {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -338,7 +328,7 @@ pub mod events {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, x: &super::super::U8, y: &super::super::U8, ok: &super::super::U1, emit: &super::super::U1, output: &mut super::super::U8, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(x).cast::<u8>(), std::ptr::from_ref(y).cast::<u8>(), std::ptr::from_ref(ok).cast::<u8>(), std::ptr::from_ref(emit).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -349,7 +339,7 @@ pub mod events {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -419,7 +409,7 @@ pub mod foo {
                     output: *mut u8,
                     scratch: *mut u8,
                     context: *mut RawExecutionContext,
-                ) -> i32;
+                );
             }
 
             const SCRATCH_BYTE_COUNT: usize = 1;
@@ -464,7 +454,7 @@ pub mod foo {
                     inputs: &[*const u8],
                     output: *mut u8,
                     options: ExecutionOptions,
-                ) -> Result<(), RunError> {
+                ) {
                     self.context.clear_with_options(options);
                     let scratch = if self.scratch.is_empty() {
                         std::ptr::null_mut()
@@ -472,13 +462,8 @@ pub mod foo {
                         self.scratch.as_mut_ptr().cast::<u8>()
                     };
                     let mut raw_context = self.context.raw_context();
-                    let status = unsafe {
-                        linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                    };
-                    if status == 0 {
-                        Ok(())
-                    } else {
-                        Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                    unsafe {
+                        linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                     }
                 }
 
@@ -501,7 +486,7 @@ pub mod foo {
                 /// Runs into caller-owned output storage and returns observable events.
                 pub fn run_with_events(&mut self, doodle: &super::super::super::types::shared_types::Doodle, output: &mut super::super::super::types::shared_types::Doodle, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                     let input_pointers = [std::ptr::from_ref(doodle).cast::<u8>()];
-                    self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                    self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                     Ok(self.context.result())
                 }
 
@@ -512,7 +497,7 @@ pub mod foo {
                         &input_pointers,
                         std::ptr::from_mut(output).cast::<u8>(),
                         ExecutionOptions::NO_EVENTS,
-                    )?;
+                    );
                     Self::reject_failures(&self.context)
                 }
             }
@@ -607,7 +592,7 @@ pub mod frobber {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 2;
@@ -652,7 +637,7 @@ pub mod frobber {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -660,13 +645,8 @@ pub mod frobber {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -689,7 +669,7 @@ pub mod frobber {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, widget: &super::super::foo::widget::Widget, output: &mut super::super::bar::widget::Widget, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(widget).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -700,7 +680,7 @@ pub mod frobber {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -890,7 +870,7 @@ pub mod gizmo_types {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 10;
@@ -935,7 +915,7 @@ pub mod gizmo_types {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -943,13 +923,8 @@ pub mod gizmo_types {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -972,7 +947,7 @@ pub mod gizmo_types {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, gizmo: &super::Gizmo, garnish: &[super::super::U4; 3], output: &mut super::GizmoOutcome, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(gizmo).cast::<u8>(), std::ptr::from_ref(garnish).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -983,7 +958,7 @@ pub mod gizmo_types {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -1052,7 +1027,7 @@ pub mod invokes_and_loop {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 1;
@@ -1097,7 +1072,7 @@ pub mod invokes_and_loop {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -1105,13 +1080,8 @@ pub mod invokes_and_loop {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -1134,7 +1104,7 @@ pub mod invokes_and_loop {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, init: &super::super::U8, increment: &super::super::U8, output: &mut super::super::U8, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(init).cast::<u8>(), std::ptr::from_ref(increment).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -1145,7 +1115,7 @@ pub mod invokes_and_loop {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -1419,7 +1389,7 @@ pub mod parametric_forms {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 112;
@@ -1464,7 +1434,7 @@ pub mod parametric_forms {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -1472,13 +1442,8 @@ pub mod parametric_forms {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -1501,7 +1466,7 @@ pub mod parametric_forms {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, box8: &super::Box8, box16: &super::Box16, matrix: &super::Matrix2x3, array_box: &super::ArrayBox4, box_array: &[super::Box8; 4], expr_box: &super::ExprBox8, negative: &super::NegativeTag, huge: &super::HugeTag, wide_pair: &super::WidePair, output: &mut super::ParametricFormsResult, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(box8).cast::<u8>(), std::ptr::from_ref(box16).cast::<u8>(), std::ptr::from_ref(matrix).cast::<u8>(), std::ptr::from_ref(array_box).cast::<u8>(), std::ptr::from_ref(box_array).cast::<u8>(), std::ptr::from_ref(expr_box).cast::<u8>(), std::ptr::from_ref(negative).cast::<u8>(), std::ptr::from_ref(huge).cast::<u8>(), std::ptr::from_ref(wide_pair).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -1512,7 +1477,7 @@ pub mod parametric_forms {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -1604,7 +1569,7 @@ pub mod parametric_imports {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 24;
@@ -1649,7 +1614,7 @@ pub mod parametric_imports {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -1657,13 +1622,8 @@ pub mod parametric_imports {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -1686,7 +1646,7 @@ pub mod parametric_imports {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, remote: &super::super::parametric_lib::RemotePlain, imported_direct: &super::super::parametric_lib::RemoteBox__N_8, imported_pair: &super::super::parametric_lib::RemotePair__A_8__B_23, output: &mut super::ParametricImportsResult, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(remote).cast::<u8>(), std::ptr::from_ref(imported_direct).cast::<u8>(), std::ptr::from_ref(imported_pair).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -1697,7 +1657,7 @@ pub mod parametric_imports {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
@@ -1831,7 +1791,7 @@ pub mod tuple_shapes {
                 output: *mut u8,
                 scratch: *mut u8,
                 context: *mut RawExecutionContext,
-            ) -> i32;
+            );
         }
 
         const SCRATCH_BYTE_COUNT: usize = 8;
@@ -1876,7 +1836,7 @@ pub mod tuple_shapes {
                 inputs: &[*const u8],
                 output: *mut u8,
                 options: ExecutionOptions,
-            ) -> Result<(), RunError> {
+            ) {
                 self.context.clear_with_options(options);
                 let scratch = if self.scratch.is_empty() {
                     std::ptr::null_mut()
@@ -1884,13 +1844,8 @@ pub mod tuple_shapes {
                     self.scratch.as_mut_ptr().cast::<u8>()
                 };
                 let mut raw_context = self.context.raw_context();
-                let status = unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context)
-                };
-                if status == 0 {
-                    Ok(())
-                } else {
-                    Err(RunError(format!("compiled AOT entrypoint returned status {status}")))
+                unsafe {
+                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
                 }
             }
 
@@ -1913,7 +1868,7 @@ pub mod tuple_shapes {
             /// Runs into caller-owned output storage and returns observable events.
             pub fn run_with_events(&mut self, pair: &super::super::XlsynthPirAotTuple0, increment: &super::super::U8, output: &mut super::super::XlsynthPirAotTuple0, options: ExecutionOptions) -> Result<ExecutionResult, RunError> {
                 let input_pointers = [std::ptr::from_ref(pair).cast::<u8>(), std::ptr::from_ref(increment).cast::<u8>()];
-                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options)?;
+                self.invoke(&input_pointers, std::ptr::from_mut(output).cast::<u8>(), options);
                 Ok(self.context.result())
             }
 
@@ -1924,7 +1879,7 @@ pub mod tuple_shapes {
                     &input_pointers,
                     std::ptr::from_mut(output).cast::<u8>(),
                     ExecutionOptions::NO_EVENTS,
-                )?;
+                );
                 Self::reject_failures(&self.context)
             }
         }
