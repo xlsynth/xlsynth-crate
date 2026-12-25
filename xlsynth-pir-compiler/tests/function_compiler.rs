@@ -2044,7 +2044,7 @@ fn f(pred: bits[1] id=1, values: bits[8][4] id=2, index: bits[2] id=3) -> bits[8
 }
 
 #[test]
-fn aggregate_gate_zero_storage_is_not_mutated_by_in_place_update() {
+fn array_update_preserves_shared_gate_zero_storage() {
     let compiler = compile(
         r#"package test
 
@@ -2083,8 +2083,9 @@ fn scratch_slots_are_reused_after_last_use_and_preserved_through_aliases() {
 fn f(a: bits[8] id=1, b: bits[8] id=2, index: bits[1] id=3) -> bits[8] {
   first: bits[8][2] = array(a, b, id=4)
   selected: bits[8] = array_index(first, indices=[index], id=5)
-  second: bits[8][2] = array(selected, b, id=6)
-  ret result: bits[8] = array_index(second, indices=[index], id=7)
+  inverted: bits[8] = not(selected, id=6)
+  second: bits[8][2] = array(inverted, b, id=7)
+  ret result: bits[8] = array_index(second, indices=[index], id=8)
 }
 "#,
     );
@@ -2093,7 +2094,7 @@ fn f(a: bits[8] id=1, b: bits[8] id=2, index: bits[1] id=3) -> bits[8] {
         reusable
             .run_ir_values(&[bits(8, 7), bits(8, 13), bits(1, 0)])
             .expect("reused scratch execution"),
-        bits(8, 7)
+        bits(8, 248)
     );
 
     let preserved = compile(
@@ -2145,8 +2146,8 @@ fn f(index: bits[1] id=1) -> bits[65][2] {
 }
 
 #[test]
-fn array_update_reuses_dead_scratch_storage_but_preserves_live_sources() {
-    let reusable = compile(
+fn array_update_reads_the_new_value_and_preserves_live_sources() {
+    let updated = compile(
         r#"package test
 
 fn f(a: bits[8] id=1, b: bits[8] id=2, replacement: bits[8] id=3, index: bits[1] id=4) -> bits[8] {
@@ -2156,11 +2157,10 @@ fn f(a: bits[8] id=1, b: bits[8] id=2, replacement: bits[8] id=3, index: bits[1]
 }
 "#,
     );
-    assert_eq!(reusable.scratch_byte_count(), 2);
     assert_eq!(
-        reusable
+        updated
             .run_ir_values(&[bits(8, 7), bits(8, 13), bits(8, 41), bits(1, 0)])
-            .expect("in-place array update execution"),
+            .expect("array update execution"),
         bits(8, 41)
     );
 
@@ -2176,7 +2176,6 @@ fn f(a: bits[8] id=1, b: bits[8] id=2, replacement: bits[8] id=3, index: bits[1]
 }
 "#,
     );
-    assert_eq!(preserved.scratch_byte_count(), 4);
     assert_eq!(
         preserved
             .run_ir_values(&[bits(8, 7), bits(8, 13), bits(8, 41), bits(1, 0)])

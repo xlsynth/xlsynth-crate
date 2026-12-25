@@ -271,10 +271,9 @@ top block dut(clk: clock, fail: bits[1]) {
     Ok(())
 }
 
-/// The parent owns the RAM. Two combinational children build the two
-/// updates, so a retained array result would force a whole-memory copy.
+/// Two calls to the same child each update one element of the parent array.
 #[test]
-fn array_result_keeps_parent_indexed_write_visible() -> Result {
+fn retained_array_results_feed_parent_register() -> Result {
     let ir = r#"package updates
 block update(mem: bits[8][2], idx: bits[1], result: bits[8][2]) {
   mem: bits[8][2] = input_port(name=mem, id=1)
@@ -307,13 +306,100 @@ top block dut(clk: clock) {
   w: () = register_write(next, register=ram, id=23)
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
-    let code = BlockCompilation::prepare(&package, "dut")?.compile()?;
-    assert_eq!(code.deferred_ram_writes.iter().flatten().count(), 1);
+    let compilation = BlockCompilation::prepare(&package, "dut")?;
+    assert_eq!(compilation.retained.len(), 1);
+    let code = compilation.compile()?;
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[])?;
     assert_eq!(
         sim.snapshot()?.values(),
         &[IrValue::parse_typed("[bits[8]:7, bits[8]:7]")?]
     );
+    Ok(())
+}
+
+/// Retained instances own independent memories. A conflict in the second
+/// instance must preserve both memories even after repeated settles.
+#[test]
+fn retained_memories_observe_old_data_and_commit_together() -> Result {
+    let ir = r#"package memories
+block bank(clk: clock, addr: bits[2], data: bits[8], fail: bits[1], q: bits[8]) {
+  reg mem(bits[8][3])
+  addr: bits[2] = input_port(name=addr, id=1)
+  data: bits[8] = input_port(name=data, id=2)
+  fail: bits[1] = input_port(name=fail, id=3)
+  old: bits[8][3] = register_read(register=mem, id=4)
+  row: bits[8] = array_index(old, indices=[addr], id=5)
+  sum: bits[8] = add(row, data, id=6)
+  mask: bits[8] = literal(value=15, id=7)
+  inverse: bits[8] = not(mask, id=8)
+  upper: bits[8] = and(row, inverse, id=9)
+  lower: bits[8] = and(sum, mask, id=10)
+  merged: bits[8] = or(upper, lower, id=11)
+  next: bits[8][3] = array_update(old, merged, indices=[addr], id=12)
+  backup: bits[8] = not(data, id=13)
+  other: bits[8][3] = array_update(old, backup, indices=[addr], id=14)
+  yes: bits[1] = literal(value=1, id=15)
+  w: () = register_write(next, register=mem, load_enable=yes, id=16)
+  v: () = register_write(other, register=mem, load_enable=fail, id=17)
+  q: () = output_port(row, name=q, id=18)
+}
+top block dut(clk: clock, addr: bits[2], fail: bits[1], a: bits[8], b: bits[8]) {
+  instantiation first(block=bank, kind=block)
+  instantiation second(block=bank, kind=block)
+  addr: bits[2] = input_port(name=addr, id=19)
+  fail: bits[1] = input_port(name=fail, id=20)
+  no: bits[1] = literal(value=0, id=21)
+  one: bits[8] = literal(value=1, id=22)
+  two: bits[8] = literal(value=2, id=23)
+  ax: () = instantiation_input(addr, instantiation=first, port_name=addr, id=24)
+  ad: () = instantiation_input(one, instantiation=first, port_name=data, id=25)
+  af: () = instantiation_input(no, instantiation=first, port_name=fail, id=26)
+  bx: () = instantiation_input(addr, instantiation=second, port_name=addr, id=27)
+  bd: () = instantiation_input(two, instantiation=second, port_name=data, id=28)
+  bf: () = instantiation_input(fail, instantiation=second, port_name=fail, id=29)
+  qa: bits[8] = instantiation_output(instantiation=first, port_name=q, id=30)
+  qb: bits[8] = instantiation_output(instantiation=second, port_name=q, id=31)
+  a: () = output_port(qa, name=a, id=32)
+  b: () = output_port(qb, name=b, id=33)
+}"#;
+    let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+    let compilation = BlockCompilation::prepare(&package, "dut")?;
+    assert_eq!(compilation.retained.len(), 1);
+    let code = compilation.compile()?;
+    let oracle = BlockEvaluator::prepare(&package, "dut")?;
+    let init = RegisterInit::Random { seed: 31 };
+    let mut state = oracle.initial_state(init.clone())?;
+    let mut tick = code.new_tick_continuation(init.clone())?;
+    let mut sim = code.new_event_continuation(init)?;
+    for (addr, fail) in [(2, false), (2, true), (2, false), (3, false), (0, false)] {
+        let inputs = [IrValue::make_ubits(2, addr)?, IrValue::bool(fail)];
+        sim.settle(&[IrValue::make_ubits(2, 1)?, IrValue::bool(false)])?;
+        sim.settle(&inputs)?;
+        assert_eq!(sim.snapshot()?.values(), state.values());
+        if fail {
+            assert!(matches!(
+                sim.commit(),
+                Err(CompiledBlockError::Evaluation(BlockEvalError::ConflictingWrites {
+                    register, first: 16, second: 17,
+                })) if register == "second.mem"
+            ));
+        } else {
+            let expected = oracle.step(&state, &inputs)?;
+            sim.commit()?;
+            tick.tick(&inputs)?;
+            assert_eq!(
+                [tick.output(0)?, tick.output(1)?],
+                expected.outputs.as_slice()
+            );
+            assert_eq!(
+                [sim.output(0)?, sim.output(1)?],
+                expected.outputs.as_slice()
+            );
+            state = expected.next_state;
+        }
+        assert_eq!(sim.snapshot()?.values(), state.values());
+        assert_eq!(tick.snapshot()?.values(), state.values());
+    }
     Ok(())
 }

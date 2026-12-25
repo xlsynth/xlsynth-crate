@@ -1,57 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Plan native register addresses and the stores that drive them. RAMs
-//! with indexed writes use a single allocation and commit after validation.
+//! Plan native register addresses and the stores that drive them.
 
 use std::collections::HashMap;
 use xlsynth_pir::block_eval::{BlockEvalGraph, BlockEventLayout, RegisterUpdate};
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Type};
 
-use super::{LoweredBlock, Store, rows};
+use super::{LoweredBlock, Store};
 use crate::{CompilerError, NativeTupleFieldLayout, NativeValueLayout};
 
 /// Register locations in snapshot order and operands needed at commit time.
 #[derive(Default)]
 pub(super) struct Storage {
     pub fields: Vec<NativeTupleFieldLayout>,
-    pub ram: Vec<bool>,
     pub checked: Vec<usize>,
-    pub has_ram: bool,
     pub write_fields: Vec<Option<NativeTupleFieldLayout>>,
 }
 
-/// Assign result space to ports, RAM operands and controls for conflicting
-/// writes. Ordinary data goes straight to its next-state address.
-fn plan_result_storage(
-    updates: &[RegisterUpdate],
-    deferred_ram_writes: &[Option<Box<rows::Write>>],
-    count: usize,
-) -> (Storage, Vec<usize>) {
+/// Assign result space to ports and controls for conflicting
+/// writes. Register data goes straight to its next-state address.
+fn plan_result_storage(updates: &[RegisterUpdate], count: usize) -> (Storage, Vec<usize>) {
     let mut storage = Storage::default();
     let mut keep = vec![true; count];
     for (i, update) in updates.iter().enumerate() {
-        let ram = update
-            .writes
-            .iter()
-            .any(|w| deferred_ram_writes.get(w.data).is_some_and(Option::is_some));
-        storage.ram.push(ram);
         let conflict = update.writes.len() > 1;
-        if ram || conflict {
+        if conflict {
             storage.checked.push(i);
         }
-        if !ram {
-            if let Some((slot, ..)) = update.reset {
-                keep[slot] = conflict;
-            }
-            for write in &update.writes {
-                keep[write.data] = false;
-                if let Some(enable) = write.enable {
-                    keep[enable] = conflict;
-                }
+        if let Some((slot, ..)) = update.reset {
+            keep[slot] = conflict;
+        }
+        for write in &update.writes {
+            keep[write.data] = false;
+            if let Some(enable) = write.enable {
+                keep[enable] = conflict;
             }
         }
     }
-    storage.has_ram = storage.ram.contains(&true);
     (
         storage,
         keep.iter()
@@ -131,92 +116,72 @@ fn group_registers_by_instance<'a>(
     Ok(children)
 }
 
-/// Use one base address for each storage class. Register reads bind directly
-/// to a field of the corresponding native argument.
+/// Pack registers into one state argument. Retained children receive a
+/// pointer to their fields at the same offset in current and next state.
 pub(super) fn plan_register_storage(
     mut graph: BlockEvalGraph,
     events: BlockEventLayout,
     updates: &[RegisterUpdate],
-    deferred_ram_writes: &[Option<Box<rows::Write>>],
     id: &mut impl FnMut() -> usize,
     children: &HashMap<String, State>,
 ) -> Result<(LoweredBlock, State), CompilerError> {
     let input_count = graph.params.len() - updates.len();
-    let (mut storage, kept) =
-        plan_result_storage(updates, deferred_ram_writes, graph.results.len());
+    let (mut storage, kept) = plan_result_storage(updates, graph.results.len());
     let mut param_layouts = graph.params[..input_count]
         .iter()
         .map(|&n| NativeValueLayout::from_type(graph.get_node_ty(n)))
         .collect::<Result<Vec<_>, _>>()?;
     let mut sources = (0..input_count).map(|i| (i, 0)).collect::<Vec<_>>();
     let mut current = Vec::new();
-    let mut ram = Vec::new();
     let registers = &graph.params[input_count..];
     let grouped = group_registers_by_instance(&mut graph.graph, registers, children)?;
     let mut groups = Vec::new();
     let mut i = 0;
     while i < registers.len() {
         let child = grouped[i];
-        let fields = if storage.ram[i] {
-            &mut ram
-        } else {
-            &mut current
-        };
         let source = graph.graph.get_node_mut(registers[i]);
         if let Some(child) = child {
             source.ty = child.ty.clone();
         }
-        fields.push(Box::new(source.ty.clone()));
+        current.push(Box::new(source.ty.clone()));
         groups.push((i, child));
         i += child.map_or(1, |c| c.storage.fields.len());
     }
-    let ty = Type::Tuple(current.clone());
+    let ty = Type::Tuple(current);
     let mut next = Vec::new();
     let mut destinations = Vec::new();
     if !registers.is_empty() {
-        let fields = |types| -> Result<_, CompilerError> {
-            let layout = NativeValueLayout::from_type(&Type::Tuple(types))?;
-            let NativeValueLayout::Tuple { fields, .. } = &layout else {
-                unreachable!("constructed tuple layout")
-            };
-            Ok((fields.clone().into_iter(), layout))
+        let layout = NativeValueLayout::from_type(&ty)?;
+        let NativeValueLayout::Tuple { fields, .. } = &layout else {
+            unreachable!("constructed tuple layout")
         };
-        let (mut ram_fields, ram_layout) = fields(ram)?;
-        if storage.has_ram {
-            param_layouts.push(ram_layout);
-        }
-        let current_arg = param_layouts.len();
-        let (mut current_fields, current_layout) = fields(current)?;
-        param_layouts.push(current_layout);
-        for (i, child) in groups {
-            let n = registers[i];
-            let field = if storage.ram[i] {
-                let field = ram_fields.next().expect("RAM field");
-                sources.push((input_count, field.offset));
-                field
-            } else {
-                let field = current_fields.next().expect("ordinary field");
-                if let Some(child) = child {
-                    // The first source now denotes the subtuple; its remaining
-                    // reads are unreachable. Preserve public snapshot order.
-                    for (j, reg) in child.storage.fields.iter().enumerate() {
-                        let offset = field.offset + reg.offset;
-                        sources.push((current_arg, if j == 0 { field.offset } else { offset }));
-                        storage.fields.push(NativeTupleFieldLayout {
-                            layout: reg.layout.clone(),
-                            offset,
-                        });
-                    }
-                    continue;
+        for ((i, child), field) in groups.into_iter().zip(fields) {
+            if let Some(child) = child {
+                // The first source now denotes the subtuple. The remaining
+                // reads are unreachable. Preserve public snapshot order.
+                for (j, reg) in child.storage.fields.iter().enumerate() {
+                    let offset = field.offset + reg.offset;
+                    sources.push((input_count, if j == 0 { field.offset } else { offset }));
+                    storage.fields.push(NativeTupleFieldLayout {
+                        layout: reg.layout.clone(),
+                        offset,
+                    });
                 }
-                sources.push((current_arg, field.offset));
-                let value = next_value(&mut graph.graph, n, &updates[i], &graph.results, id);
+            } else {
+                sources.push((input_count, field.offset));
+                let value = next_value(
+                    &mut graph.graph,
+                    registers[i],
+                    &updates[i],
+                    &graph.results,
+                    id,
+                );
                 next.push(value);
                 destinations.push(field.offset);
-                field
-            };
-            storage.fields.push(field);
+                storage.fields.push(field.clone());
+            }
         }
+        param_layouts.push(layout);
     }
     let operands = std::mem::take(&mut graph.results);
     graph.results = kept.iter().map(|&i| operands[i]).collect();

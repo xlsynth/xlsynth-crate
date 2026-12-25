@@ -140,19 +140,16 @@ fields of `inputs` directly to the JIT, clearing only padding inside ports.
 `outputs()?` borrows the sampled output record. Neither operation requires
 converting the ports to `IrValue`.
 
-Ordinary registers occupy two aligned buffers with identical layouts.
+All registers occupy two aligned buffers with identical layouts.
 Each retained stateful child receives one pointer into the current buffer
 and one into the next buffer, both at the same fixed byte offset. The JIT
 evaluates synchronous resets, enables and holds in the child. Its parent
 only needs space for output ports and controls needed to check conflicting
 writes. Even a child with no connected outputs runs to update its state.
 
-Arrays with recognized indexed writes use a single allocation at the
-root. The JIT returns the indices, data and controls for these updates.
-After checking all events and write conflicts, a successful tick applies
-the selected RAM updates and swaps the ordinary state buffers. A failed
-tick or a call to `settle` does neither. Snapshots combine the two kinds
-of storage in register preorder.
+After checking all events and write conflicts, a successful tick swaps
+the state buffers. A failed tick or a call to `settle` preserves committed
+state. Snapshots read committed registers in preorder.
 
 Internal PIR functions and retained blocks eligible for direct calls take
 scalar inputs through 64 bits by value and wider or aggregate inputs by

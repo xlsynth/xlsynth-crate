@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Choose which block definitions to keep as calls in the Cranelift JIT.
-//! Keep array updates visible to the top-level indexed-write optimization.
 
 use std::collections::{HashMap, HashSet};
 
-use xlsynth_pir::ir::{Block, NodePayload as P, Package, PackageMember, Type, Unop};
+use xlsynth_pir::ir::{Block, NodePayload as P, Package, PackageMember, Unop};
 
 /// Estimate work local to a definition, excluding wiring and tuple packing.
 fn local_cost(block: &Block) -> usize {
@@ -49,12 +48,6 @@ pub(super) fn plan_block_inlining(package: &Package) -> HashSet<&str> {
     }
     let mut retained = HashSet::new();
     let mut costs = HashMap::new();
-    // A combinational child may also compute a row update on behalf of
-    // a parent register. Preserve array-valued paths in that case.
-    let has_array_registers = package.members.iter().any(|member| {
-        matches!(member, PackageMember::Block(b) if b.registers.iter().any(|r| matches!(r.ty, Type::Array(_))))
-    });
-    let mut array_state = HashSet::new();
     for member in &package.members {
         let PackageMember::Block(block) = member else {
             continue;
@@ -65,29 +58,16 @@ pub(super) fn plan_block_inlining(package: &Package) -> HashSet<&str> {
             continue;
         };
         let mut cost = local_cost(block);
-        let mut has_array = block
-            .registers
-            .iter()
-            .any(|r| matches!(r.ty, Type::Array(_)));
         for inst in &block.instantiations {
             let child = inst.referenced_block().expect("modeled hierarchy");
-            has_array |= array_state.contains(child);
             cost = cost.saturating_add(costs[child]);
         }
-        if has_array {
-            array_state.insert(name);
-        }
-        let array_path = has_array
-            || (has_array_registers
-                && block
-                    .output_ports()
-                    .any(|r| matches!(block.port_type(r), Type::Array(_))));
         let limit = if use_count == 1 {
             SINGLE_USE_BLOCK
         } else {
             SMALL_BLOCK
         };
-        if !array_path && cost > limit {
+        if cost > limit {
             retained.insert(name);
             cost = 1;
         }
