@@ -9,16 +9,16 @@ from the shared JIT/AOT builder after finalization and before Cranelift
 optimization. The validator runs the CLIF verifier and symbolically
 executes the straight-line body using the same parameters.
 
-The query is whether **any** input can give a nonzero return status or make
-**any** output carrier differ from its zero-extended PIR value. A proof
-requires a satisfiable domain followed by an unsatisfiable mismatch query.
-A satisfying model reports named inputs, initial output bytes, status,
-expected and actual fields, PIR and CLIF. For blocks it includes the original
-block. Unsupported instructions, including unused potentially trapping ones,
-cannot pass. Each program gets a fresh in-process Bitwuzla solver with a
-ten-second limit per query and a 512 MB memory limit. An unknown result,
-including a timeout, rejects the sample in libFuzzer. Unsupported cases
-and failures stop fuzzing so changes to the generated subset are visible.
+The query is whether **any** input can make **any** output carrier differ
+from its zero-extended PIR value. A proof requires a satisfiable domain
+followed by an unsatisfiable mismatch query. A satisfying model reports
+named inputs, initial output bytes, expected and actual fields, PIR and
+CLIF. For blocks it includes the original block. Unsupported instructions,
+including unused potentially trapping ones, cannot pass. Each program gets
+a fresh in-process Bitwuzla solver with a ten-second limit per query and
+a 512 MB memory limit. An unknown result, including a timeout, rejects
+the sample in libFuzzer. Unsupported cases and failures stop fuzzing so
+changes to the generated subset are visible.
 
 ### Running and replaying
 
@@ -67,7 +67,7 @@ shift guard and narrowing a shift count before the bounds check.
   machine code.
 - The validator requires a little-endian 64-bit host. It expects
   `apple_aarch64` on arm64 macOS and `system_v` elsewhere. Both conventions
-  expose four pointers in declaration order and an `i32` status in CLIF.
+  expose four pointers in declaration order and return no value in CLIF.
   The pointers refer to the input pointer table, output, scratch and
   context. The model assumes disjoint, valid, aligned allocations and
   the same scalar carrier layout on both ABIs. Input carriers have zero
@@ -111,8 +111,8 @@ shift guard and narrowing a shift count before the bounds check.
   storage. The executor receives symbolic inputs and an arbitrary output
   buffer. It never receives the expected result.
 - [Proof query](src/validate.rs) uses the existing PIR encoding. After
-  execution it compares the return status and each carrier to its expected
-  value. This module issues the only solver assertion, the mismatch.
+  execution it compares each carrier to its expected value. This module
+  issues the only solver assertion, the mismatch.
 
 The proof also relies on the PIR encoder, Cranelift verifier and ISLE
 specifications, solver interface and Bitwuzla. Generation and coverage reporting
@@ -164,9 +164,9 @@ seed after changing generator options can produce a different program.
 The [caller check](src/validate/map_caller.rs) requires the complete typed
 CLIF to match a template derived from the PIR signature and captured
 scratch size. It checks the call target, element count, strides and final
-copy. For a scalar loop, Bitwuzla proves that the callee succeeds and
-returns the correct padded value for every input element. Its scratch
-accesses must stay outside the caller's argument table and results.
+copy. For a scalar loop, Bitwuzla proves that the callee writes the
+correct padded value for every input element. Its scratch accesses
+must stay outside the caller's argument table and results.
 Each iteration therefore preserves the results of earlier iterations.
 
 For a batched map, the compiler must capture the bit-sliced kernel and the

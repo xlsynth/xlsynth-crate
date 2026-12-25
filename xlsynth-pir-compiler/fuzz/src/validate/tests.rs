@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::{
-    Function, Inst, InstBuilder, InstructionData, MemFlags, Opcode, types,
+    AbiParam, Function, Inst, InstBuilder, InstructionData, MemFlags, Opcode, types,
 };
 use cranelift_codegen::isa::CallConv;
 use xlsynth_pir::block_transition::lower_block_transition;
@@ -84,7 +84,7 @@ fn entry_requires_the_native_calling_convention_and_signature() {
     assert!(matches!(abi::entry(sig), Err(Finding::Unsupported(_))));
 
     sig.call_conv = native;
-    sig.returns[0].value_type = types::I64;
+    sig.returns.push(AbiParam::new(types::I32));
     assert!(matches!(abi::entry(sig), Err(Finding::Failure(_))));
 }
 
@@ -237,21 +237,11 @@ top block enabled(clk: clock, rst: bits[1], en: bits[1], d: bits[5], out: bits[5
 }
 
 #[test]
-fn matching_low_bits_are_insufficient_if_status_or_padding_is_wrong() {
+fn matching_low_bits_are_insufficient_if_padding_is_wrong() {
     let [function, _] = shift_samples(5, 16, 256);
-    let original = lower_to_clif(&function).unwrap().entry_function().clone();
-    check(&function, &original, 0..0).unwrap();
+    let mut clif = lower_to_clif(&function).unwrap().entry_function().clone();
+    check(&function, &clif, 0..0).unwrap();
 
-    let mut clif = original.clone();
-    let ret = unique_inst(&clif, Opcode::Return);
-    let failed = FuncCursor::new(&mut clif)
-        .at_inst(ret)
-        .ins()
-        .iconst(types::I32, 1);
-    clif.dfg.inst_args_mut(ret)[0] = failed;
-    expect_counterexample(&function, &clif);
-
-    let mut clif = original;
     let store = unique_inst(&clif, Opcode::Store);
     let carrier = clif.dfg.inst_args(store)[0];
     let dirty = FuncCursor::new(&mut clif)
