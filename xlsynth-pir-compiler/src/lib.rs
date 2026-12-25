@@ -383,7 +383,7 @@ impl CompilerError {
 pub struct PirFunctionCompiler {
     batched_sites: usize,
     memoized_sites: usize,
-    input_for_result: Option<usize>,
+    in_place_parameter: Option<usize>,
     _code: JitCode,
     entrypoint: NativeEntrypoint,
     param_layouts: Vec<NativeValueLayout>,
@@ -701,7 +701,7 @@ impl PirFunctionCompiler {
         Ok(Self {
             batched_sites: batches.sites,
             memoized_sites,
-            input_for_result: top_plan.abi.input_for_result,
+            in_place_parameter: top_plan.abi.result_storage.reusable_input(),
             _code: code,
             entrypoint,
             param_layouts: top_plan.abi.param_layouts.clone(),
@@ -715,7 +715,7 @@ impl PirFunctionCompiler {
     /// Index of the array parameter that can supply the result allocation.
     /// Ordinary calls continue to accept disjoint, immutable inputs.
     pub fn in_place_parameter(&self) -> Option<usize> {
-        self.input_for_result
+        self.in_place_parameter
     }
 
     /// Run a prepacked function with one caller-owned array serving as both
@@ -735,7 +735,7 @@ impl PirFunctionCompiler {
         scratch_byte_count: usize,
         context: &mut ExecutionContext<'_>,
     ) -> Result<(), CompilerError> {
-        let index = self.input_for_result.ok_or_else(|| {
+        let index = self.in_place_parameter.ok_or_else(|| {
             CompilerError::InvalidArgument("no mutable array parameter for this function".into())
         })?;
         if other_inputs.len() != self.param_layouts.len() - 1
@@ -1267,7 +1267,7 @@ fn plan_reachable_functions<'a>(
             scratch_plan.byte_count != 0,
             !event_sites.is_empty(),
         )?;
-        if let Some(index) = writes.input_for_result {
+        if let Some(index) = writes.reusable_input {
             abi.enable_in_place(index);
             summaries.insert(function_name.clone(), index);
         }
@@ -2146,7 +2146,7 @@ impl ScratchPlan {
                 NodePayload::Invoke { operands, to_apply } => {
                     let abi = &callees[to_apply].abi;
                     if !abi.uses_pointer_table() {
-                        if abi.returns.is_some() {
+                        if !abi.result_storage.is_memory_backed() {
                             // Direct arguments and results occupy no call-site
                             // scratch.
                             continue;
@@ -2948,7 +2948,7 @@ fn lower_function(
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     builder.seal_block(entry);
-    let direct_results = plan.abi.returns.is_some();
+    let direct_results = !plan.abi.result_storage.is_memory_backed();
     let EntryBuffers {
         output_pointer,
         scratch_pointer,

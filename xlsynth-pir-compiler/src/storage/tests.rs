@@ -7,6 +7,7 @@ use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::NodePayload;
 use xlsynth_pir::ir_parser::Parser;
 
+use crate::call_abi::ResultStorage;
 use crate::{Body, NodeSchedule, PirFunctionCompiler, plan_reachable_functions};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -181,7 +182,10 @@ top fn f(x: bits[8] id=5, y: bits[8] id=6, i: bits[1] id=7) -> bits[8] {
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
-    assert_eq!(planned.plans["set"].abi.input_for_result, Some(1));
+    assert_eq!(
+        planned.plans["set"].abi.result_storage,
+        ResultStorage::InPlace(1)
+    );
     let scratch = &planned.plans["f"].scratch_plan;
     assert_eq!(scratch.reuse.len(), 2);
     assert_eq!(planned.scratch_byte_count, 2);
@@ -222,7 +226,14 @@ top fn f(x: bits[8] id=8, y: bits[8] id=9) -> bits[8] {
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
-    assert!(planned.plans["set"].abi.uses_pointer_table());
+    let abi = &planned.plans["set"].abi;
+    assert!(abi.uses_pointer_table());
+    assert_eq!(
+        abi.result_storage,
+        ResultStorage::OutputBuffer {
+            may_alias_input: Some(1),
+        }
+    );
     assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
     assert_eq!(compiler.run_u64(&[17, 42])?, 17);
@@ -255,7 +266,10 @@ top fn f(x: bits[8] id=8, y: bits[8] id=9) -> bits[8] {
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
-    assert_eq!(planned.plans["set"].abi.input_for_result, Some(0));
+    assert_eq!(
+        planned.plans["set"].abi.result_storage,
+        ResultStorage::InPlace(0)
+    );
     assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
     assert_eq!(compiler.run_u64(&[17, 42])?, 17);

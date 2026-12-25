@@ -316,7 +316,7 @@ struct Start {
 /// their address even when ordinary state buffers swap on a successful edge.
 #[derive(Debug, Default)]
 pub(super) struct Writes {
-    pub input_for_result: Option<usize>,
+    pub reusable_input: Option<usize>,
     pub nodes: HashSet<NodeRef>,
     pub register_roots: HashSet<NodeRef>,
     starts: HashMap<NodeRef, Start>,
@@ -367,7 +367,7 @@ impl Writes {
                 }
             }
         {
-            plan.input_for_result = Some(index);
+            plan.reusable_input = Some(index);
             chains.push(
                 a.chain(root, params.len(), None)
                     .expect("verified result chain"),
@@ -469,7 +469,7 @@ impl Lowering {
         };
         let source = address_value_for(values, *base)?;
         let layout = NativeValueLayout::from_type(body.get_node_ty(*base))?;
-        let dest = if writes.input_for_result.is_some() {
+        let dest = if writes.reusable_input.is_some() {
             output
         } else {
             address_value_for(values, *original)?

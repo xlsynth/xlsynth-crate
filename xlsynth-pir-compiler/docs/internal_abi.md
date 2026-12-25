@@ -81,6 +81,22 @@ order, native layouts and result placement for both conventions.
 `EntryBuffers::bind` and `CallAbi::bind_parameter` read those same locations
 at the callee’s entry.
 
+## Result storage
+
+`CallAbi::result_storage` describes where the caller finds the result.
+A direct call records each input pointer as `Pointer(i)` regardless
+of whether the callee can write to it.
+
+| `ResultStorage` | Result location |
+| --- | --- |
+| `None` | A direct block call has no data results. |
+| `Scalars(layouts)` | Native scalar returns, in field order. |
+| `OutputBuffer { may_alias_input: None }` | A separate output pointer. |
+| `OutputBuffer { may_alias_input: Some(i) }` | The caller may point the output at input `i` or supply a separate buffer. |
+| `InPlace(i)` | The callee writes through argument `i`. There is no extra output pointer. |
+
+Register updates use the state arguments independently of the data result.
+
 ## Mutable array arguments
 
 A pure callee can identify one whole-array argument as the storage for

@@ -40,8 +40,6 @@ pub(super) enum AbiArgument {
     Inputs,
     Scalar(usize),
     Pointer(usize),
-    /// A caller-owned input that also receives the complete result.
-    InPlace(usize),
     Output,
     Scratch,
     Context,
@@ -51,19 +49,67 @@ pub(super) enum AbiArgument {
     EventBase,
 }
 
+/// Where a call produces its data result. Register updates use separate
+/// state arguments, even when a block has no data result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ResultStorage {
+    /// A direct block call with no result fields.
+    None,
+    /// One native function return or up to two scalar block fields.
+    Scalars(Vec<ScalarLayout>),
+    /// An explicit output pointer. A pointer-table caller may supply the
+    /// designated input's address instead of a disjoint buffer.
+    OutputBuffer { may_alias_input: Option<usize> },
+    /// A direct call writes its result through this input argument.
+    InPlace(usize),
+}
+
+impl ResultStorage {
+    /// Choose native returns for scalar functions and small scalar block
+    /// results. Only block tuples are consumed solely through projections.
+    fn for_direct_call(body: Body<'_>, layout: &NativeValueLayout) -> Self {
+        let scalars = match (body, layout) {
+            (Body::Function(_), NativeValueLayout::Scalar(s)) if s.bit_count != 0 => Some(vec![*s]),
+            (Body::Block(_), NativeValueLayout::Tuple { fields, .. }) if fields.len() <= 2 => {
+                fields
+                    .iter()
+                    .map(|f| f.layout.as_scalar().filter(|s| s.bit_count != 0))
+                    .collect()
+            }
+            _ => None,
+        };
+        match scalars {
+            Some(fields) if fields.is_empty() => Self::None,
+            Some(fields) => Self::Scalars(fields),
+            None => Self::OutputBuffer {
+                may_alias_input: None,
+            },
+        }
+    }
+
+    /// Both a dedicated output and an in-place update need writable storage.
+    pub fn is_memory_backed(&self) -> bool {
+        matches!(self, Self::OutputBuffer { .. } | Self::InPlace(_))
+    }
+
+    /// A caller may reuse this input once it no longer needs the old value.
+    pub fn reusable_input(&self) -> Option<usize> {
+        match *self {
+            Self::None | Self::Scalars(_) => None,
+            Self::OutputBuffer { may_alias_input } => may_alias_input,
+            Self::InPlace(index) => Some(index),
+        }
+    }
+}
+
 /// Layouts and locations of every argument and result of one compiled body.
 /// A pointer-table call writes its result to a caller-supplied buffer.
-/// A direct call may return up to two scalars or write a buffered result.
+/// A direct call can also return scalars or update an input in place.
 pub(super) struct CallAbi<'a> {
     pub param_layouts: Vec<NativeValueLayout>,
     pub result_layout: NativeValueLayout,
     pub arguments: Vec<AbiArgument>,
-    /// The planner proved this input can provide the result's storage.
-    /// Pointer-table entries still accept disjoint input and output pointers.
-    pub input_for_result: Option<usize>,
-    /// None means the caller supplies a result buffer. An empty vector
-    /// means a state-only block with no data results.
-    pub returns: Option<Vec<ScalarLayout>>,
+    pub result_storage: ResultStorage,
     /// The block layout maps read and write nodes to their storage locations.
     block: Option<&'a block::LoweredBlock>,
 }
@@ -130,7 +176,7 @@ impl<'a> CallAbi<'a> {
             Requirements::for_direct_call(body, order, callees, needs_scratch, has_events)
         };
         let mut arguments = Vec::new();
-        let returns = if let Some(needs) = direct {
+        let result_storage = if let Some(needs) = direct {
             for (index, layout) in param_layouts.iter().enumerate() {
                 arguments.push(if layout.as_scalar().is_some() {
                     AbiArgument::Scalar(index)
@@ -138,20 +184,8 @@ impl<'a> CallAbi<'a> {
                     AbiArgument::Pointer(index)
                 });
             }
-            // Only block tuples are consumed solely through projections.
-            let returns = match (&body, &result_layout) {
-                (Body::Function(_), NativeValueLayout::Scalar(s)) if s.bit_count != 0 => {
-                    Some(vec![*s])
-                }
-                (Body::Block(_), NativeValueLayout::Tuple { fields, .. }) if fields.len() <= 2 => {
-                    fields
-                        .iter()
-                        .map(|f| f.layout.as_scalar().filter(|s| s.bit_count != 0))
-                        .collect()
-                }
-                _ => None,
-            };
-            if returns.is_none() {
+            let storage = ResultStorage::for_direct_call(body, &result_layout);
+            if matches!(storage, ResultStorage::OutputBuffer { .. }) {
                 arguments.push(AbiArgument::Output);
             }
             if needs.scratch {
@@ -160,7 +194,7 @@ impl<'a> CallAbi<'a> {
             if needs.context {
                 arguments.push(AbiArgument::Context);
             }
-            returns
+            storage
         } else {
             arguments.extend([
                 AbiArgument::Inputs,
@@ -168,7 +202,9 @@ impl<'a> CallAbi<'a> {
                 AbiArgument::Scratch,
                 AbiArgument::Context,
             ]);
-            None
+            ResultStorage::OutputBuffer {
+                may_alias_input: None,
+            }
         };
         if let Some(b) = block {
             if b.storage.current_layout.is_some() {
@@ -188,8 +224,7 @@ impl<'a> CallAbi<'a> {
             param_layouts,
             result_layout,
             arguments,
-            input_for_result: None,
-            returns,
+            result_storage,
             block,
         })
     }
@@ -200,16 +235,24 @@ impl<'a> CallAbi<'a> {
     /// caller.
     pub fn enable_in_place(&mut self, index: usize) {
         let layout = &self.param_layouts[index];
-        assert!(self.input_for_result.is_none() && self.returns.is_none());
+        assert_eq!(
+            self.result_storage,
+            ResultStorage::OutputBuffer {
+                may_alias_input: None
+            }
+        );
         assert!(layout.is_memory_backed() && layout.byte_count() > 0);
         assert_eq!(layout.byte_count(), self.result_layout.byte_count());
         assert_eq!(layout.alignment(), self.result_layout.alignment());
-        self.input_for_result = Some(index);
-        if !self.uses_pointer_table() {
+        self.result_storage = if self.uses_pointer_table() {
+            ResultStorage::OutputBuffer {
+                may_alias_input: Some(index),
+            }
+        } else {
             assert_eq!(self.arguments[index], AbiArgument::Pointer(index));
-            self.arguments[index] = AbiArgument::InPlace(index);
             self.arguments.retain(|&arg| arg != AbiArgument::Output);
-        }
+            ResultStorage::InPlace(index)
+        };
     }
 
     pub fn uses_pointer_table(&self) -> bool {
@@ -241,7 +284,7 @@ impl<'a> CallAbi<'a> {
             };
             sig.params.push(AbiParam::new(ty));
         }
-        if let Some(returns) = &self.returns {
+        if let ResultStorage::Scalars(returns) = &self.result_storage {
             sig.returns
                 .extend(returns.iter().map(|s| AbiParam::new(s.clif_type())));
         }
@@ -345,9 +388,9 @@ impl<'a> CallAbi<'a> {
             ));
         }
         let output = if let Some(destination) = forwarded {
-            debug_assert!(self.returns.is_none());
+            debug_assert!(self.result_storage.is_memory_backed());
             Some(destination)
-        } else if self.returns.is_none() {
+        } else if self.result_storage.is_memory_backed() {
             let pointer = match site.and_then(|s| s.output_offset) {
                 Some(offset) => pointer_at_offset(builder, scratch, offset),
                 None if self.result_layout.byte_count() == 0 => {
@@ -380,8 +423,7 @@ impl<'a> CallAbi<'a> {
                     let ty = builder.func.dfg.value_type(scratch);
                     builder.ins().iconst(ty, 0)
                 }
-                AbiArgument::Pointer(i) => address_value_for(values, operands[i])?,
-                AbiArgument::InPlace(i) => {
+                AbiArgument::Pointer(i) if self.result_storage == ResultStorage::InPlace(i) => {
                     let destination = output.expect("in-place result buffer");
                     if forwarded.is_none() {
                         // The caller still needs the original. Initialize the
@@ -396,6 +438,7 @@ impl<'a> CallAbi<'a> {
                     }
                     destination
                 }
+                AbiArgument::Pointer(i) => address_value_for(values, operands[i])?,
                 _ => unreachable!("direct operands precede buffers"),
             };
             args.push(value);
@@ -414,7 +457,7 @@ impl<'a> CallAbi<'a> {
         // The top-level block may cache a pure function call. Compare its
         // declared inputs only, excluding the trailing hidden pointers.
         // Cached outputs must remain in their own persistent call-site slot.
-        if self.input_for_result.is_none()
+        if !matches!(self.result_storage, ResultStorage::InPlace(_))
             && forwarded.is_none()
             && let Some(offset) = site.and_then(|s| s.memo_offset)
         {
@@ -518,13 +561,12 @@ impl EntryBuffers {
                 .map(|i| builder.block_params(entry)[i])
         };
         Self {
-            output_pointer: argument(AbiArgument::Output)
-                .or_else(|| {
-                    abi.input_for_result
-                        .and_then(|i| argument(AbiArgument::InPlace(i)))
-                })
-                .or(unused)
-                .expect("result buffer"),
+            output_pointer: match abi.result_storage {
+                ResultStorage::OutputBuffer { .. } => argument(AbiArgument::Output),
+                ResultStorage::InPlace(i) => argument(AbiArgument::Pointer(i)),
+                ResultStorage::None | ResultStorage::Scalars(_) => unused,
+            }
+            .expect("result buffer"),
             scratch_pointer: argument(AbiArgument::Scratch)
                 .or(unused)
                 .expect("scratch buffer"),
