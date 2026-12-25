@@ -112,8 +112,8 @@ For event-driven simulation, use `CompiledBlock::compile_for_events` and
 drive and `commit()` once at the clock edge. Multiple settles can precede
 a commit. Only the final drives contribute to writes and events. The
 `BlockEventContinuation` also offers an atomic `tick` that publishes the
-new outputs only on success. The existing `new_continuation` and
-`BlockContinuation` names select this API.
+new outputs only on success. Both `new_continuation` and
+`new_continuation_with_options` also return a `BlockEventContinuation`.
 
 Both constructors share one optimized PIR program. Each compiles the
 requested native schedule immediately and caches the other on first use.

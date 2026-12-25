@@ -14,7 +14,7 @@ use xlsynth_pir::ir_random::{
 };
 use xlsynth_pir::random_inputs::generate_mixed_values_with_rng;
 use xlsynth_pir::{BlockBuilder, IrValue};
-use xlsynth_pir_compiler::block::{BlockContinuation, CompiledBlock, CompiledBlockError};
+use xlsynth_pir_compiler::block::{BlockEventContinuation, CompiledBlock, CompiledBlockError};
 
 /// Independent instances can emit in different orders in a flat schedule and
 /// in shared block calls. Keep every occurrence, including zero-hit sites.
@@ -57,7 +57,7 @@ pub fn check_error(
 /// Check the last published outputs, or their absence before the first
 /// successful tick or settle.
 fn check_outputs(
-    instance: &BlockContinuation<'_>,
+    instance: &BlockEventContinuation<'_>,
     ports: &[BlockEvalField],
     expected: Option<&[IrValue]>,
     context: impl std::fmt::Display,

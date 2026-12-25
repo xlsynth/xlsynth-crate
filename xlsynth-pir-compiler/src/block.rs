@@ -7,9 +7,9 @@
 //! explicit, and reset pins are ordinary required inputs. A failed step leaves
 //! the original state usable. Traces and covers are collected by default.
 //!
-//! [`BlockContinuation`] reuses native storage across edges. Both paths
-//! support assertion, trace and cover events. Per-node observers are
-//! available through the PIR interpreter.
+//! [`BlockTickContinuation`] and [`BlockEventContinuation`] reuse native
+//! storage across edges. Both support assertion, trace and cover events.
+//! Per-node observers are available through the PIR interpreter.
 //!
 //! # Event ordering
 //!
@@ -26,8 +26,8 @@ mod prepared;
 mod registers;
 mod rows;
 pub use prepared::{
-    BlockContinuation, BlockEventContinuation, BlockInputBinding, BlockOutputPort,
-    BlockTickContinuation, NativeBlock, NativeField, NativeRecord, NativeType,
+    BlockEventContinuation, BlockInputBinding, BlockOutputPort, BlockTickContinuation, NativeBlock,
+    NativeField, NativeRecord, NativeType,
 };
 
 use std::collections::{HashMap, HashSet};

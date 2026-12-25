@@ -63,9 +63,6 @@ impl Samples<'_> {
     }
 }
 
-/// Legacy name for the event-driven API, including atomic convenience ticks.
-pub type BlockContinuation<'block> = BlockEventContinuation<'block>;
-
 /// A simulation with independently scheduled combinational and edge logic.
 /// The owned input buffers remain valid across any number of settles.
 pub struct BlockEventContinuation<'block> {
@@ -161,7 +158,7 @@ impl CompiledBlock {
     pub fn new_continuation(
         &self,
         init: RegisterInit,
-    ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
+    ) -> Result<BlockEventContinuation<'_>, CompiledBlockError> {
         self.new_event_continuation(init)
     }
 
@@ -170,7 +167,7 @@ impl CompiledBlock {
         &self,
         init: RegisterInit,
         options: ExecutionOptions,
-    ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
+    ) -> Result<BlockEventContinuation<'_>, CompiledBlockError> {
         self.new_event_continuation_with_options(init, options)
     }
 
