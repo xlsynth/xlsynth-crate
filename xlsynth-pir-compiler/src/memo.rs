@@ -46,9 +46,10 @@ pub(super) fn plan(
         .filter(|p| pure_leaf(p))
         .map(|p| {
             let bytes = p
+                .abi
                 .param_layouts
                 .iter()
-                .fold(p.result_layout.byte_count(), |sum, layout| {
+                .fold(p.abi.result_layout.byte_count(), |sum, layout| {
                     sum.saturating_add(layout.byte_count())
                 });
             (p.function.name.clone(), (p.order.len(), bytes))
