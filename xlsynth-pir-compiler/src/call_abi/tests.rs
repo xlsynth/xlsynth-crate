@@ -2,15 +2,21 @@
 
 //! Exercise retained call boundaries directly, independently of JIT inlining.
 
-use cranelift_codegen::ir::{AbiParam, types};
+use cranelift_codegen::ir::{AbiParam, Function, Signature, types};
+use cranelift_codegen::isa::CallConv;
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 
+use super::{
+    AbiArgument, CallAbi, EntryBuffers, InputLocation, InputSource, OutputDestination,
+    OutputLocation,
+};
 use crate::{
-    Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler,
-    capture_prepared_clif, compile_package_aot,
+    Body, CompilerError, ExecutionOptions, NativeValueLayout, NodeSchedule, PirFunctionCompiler,
+    capture_prepared_clif, compile_package_aot, plan_reachable_functions,
 };
 
 /// Skip call-site optimizations while using the normal signature and scratch
@@ -217,6 +223,48 @@ top fn f(values: bits[8][2] id=3) -> bits[8][2] {
 }
 
 #[test]
+fn retained_function_returns_two_scalars_in_a_tuple_buffer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package test
+
+fn pair(x: bits[8] id=1) -> (bits[8], bits[8]) {
+  y: bits[8] = not(x, id=2)
+  ret result: (bits[8], bits[8]) = tuple(x, y, id=3)
+}
+
+top fn f(x: bits[8] id=4) -> bits[16] {
+  p: (bits[8], bits[8]) = invoke(x, to_apply=pair, id=5)
+  hi: bits[8] = tuple_index(p, index=0, id=6)
+  lo: bits[8] = tuple_index(p, index=1, id=7)
+  ret both: bits[16] = concat(hi, lo, id=8)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let top = Body::Function(package.get_top_fn().unwrap());
+    let planned = plan_reachable_functions(Some(&package), top, NodeSchedule::Interpreter)?;
+    let [result] = planned.plans["pair"].abi.outputs.as_slice() else {
+        panic!("a tuple-valued function has exactly one result");
+    };
+    assert_eq!(result.destination, OutputDestination::FunctionResult);
+    assert_eq!(result.location, OutputLocation::OutputBuffer { offset: 0 });
+    assert!(matches!(&result.layout, NativeValueLayout::Tuple { fields, .. } if fields.len() == 2));
+    let clif = capture_prepared_clif(Some(&package), package.get_top_fn().unwrap())?;
+    assert_eq!(clif.functions.len(), 2);
+    let output = clif.entry_function().signature.params[1];
+    // Only a retained block can return two scalars directly. A function
+    // with the same logical tuple layout still takes an output pointer.
+    for (&id, f) in &clif.functions {
+        if id != clif.entry {
+            assert_eq!(f.signature.params, [AbiParam::new(types::I8), output]);
+            assert!(f.signature.returns.is_empty());
+        }
+    }
+    assert_eq!(compile_retained(&package)?.run_u64(&[0x3c])?, 0x3cc3);
+    Ok(())
+}
+
+#[test]
 fn zero_width_invoke_result_feeds_zero_extension() {
     let package = Parser::new(
         r#"package test
@@ -347,5 +395,111 @@ top fn f(x: bits[1] id=13) -> bits[1] {
         .collect();
     counts.sort_unstable();
     assert_eq!(counts, [(2, 2), (6, 2)]);
+    Ok(())
+}
+
+#[test]
+fn mutable_input_is_the_direct_result_but_keeps_the_pointer_table_signature()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package test
+
+top fn update(values: bits[8][4] id=1, x: bits[8] id=2) -> bits[8][4] {
+  idx: bits[2] = literal(value=1, id=3)
+  ret updated: bits[8][4] = array_update(values, x, indices=[idx], id=4)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(package.get_top_fn().unwrap());
+    for is_top in [false, true] {
+        let mut abi = CallAbi::plan(body, &[], &Default::default(), is_top, false, true, true)?;
+        let signature = || Signature::new(CallConv::SystemV);
+        let original = abi.signature(signature(), types::I64);
+        let [array, value] = abi.inputs.as_slice() else {
+            panic!("expected array and value arguments");
+        };
+        assert_eq!(array.source, InputSource::FunctionArgument(0));
+        assert_eq!(value.source, InputSource::FunctionArgument(1));
+        if is_top {
+            assert_eq!(array.location, InputLocation::InputTableEntry(0));
+            assert_eq!(value.location, InputLocation::InputTableEntry(1));
+        } else {
+            assert_eq!(array.location, InputLocation::NativePointer(0));
+            assert_eq!(value.location, InputLocation::NativeScalar(1));
+        }
+        let [result] = abi.outputs.as_slice() else {
+            panic!("expected a single array result");
+        };
+        assert_eq!(result.destination, OutputDestination::FunctionResult);
+        assert_eq!(result.layout, array.layout);
+        assert_eq!(result.location, OutputLocation::OutputBuffer { offset: 0 });
+        abi.enable_in_place(0);
+        let mut function = Function::new();
+        function.signature = abi.signature(signature(), types::I64);
+        if is_top {
+            assert_eq!(
+                abi.outputs[0].location,
+                OutputLocation::OutputBuffer { offset: 0 }
+            );
+            assert_eq!(function.signature, original);
+        } else {
+            assert_eq!(abi.outputs[0].location, OutputLocation::InPlace(0));
+            assert_eq!(
+                abi.arguments,
+                [
+                    AbiArgument::Pointer(0),
+                    AbiArgument::Scalar(1),
+                    AbiArgument::Scratch,
+                    AbiArgument::Context
+                ]
+            );
+            assert!(function.signature.returns.is_empty());
+        }
+        let mut context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut function, &mut context);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let buffers = EntryBuffers::bind(&mut builder, entry, &abi, types::I64);
+        let args = builder.block_params(entry);
+        // The pointer-table entry still takes the ordinary result pointer. The
+        // direct call uses the array address as the destination instead.
+        assert_eq!(
+            buffers.output_pointer,
+            if is_top { args[1] } else { args[0] }
+        );
+        assert_eq!(buffers.scratch_pointer, args[2]);
+        assert_eq!(buffers.execution_context, args[3]);
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_update_preserves_a_shared_input() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package test
+
+fn update(x: bits[8] id=1, values: bits[8][4] id=2) -> bits[8][4] {
+  idx: bits[2] = literal(value=1, id=3)
+  ret updated: bits[8][4] = array_update(values, x, indices=[idx], id=4)
+}
+
+top fn f(x: bits[8] id=5, values: bits[8][4] id=6) -> (bits[8][4], bits[8][4]) {
+  updated: bits[8][4] = invoke(x, values, to_apply=update, id=7)
+  ret pair: (bits[8][4], bits[8][4]) = tuple(updated, values, id=8)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let compiler = compile_retained(&package)?;
+    let args = [
+        IrValue::make_ubits(8, 42)?,
+        IrValue::parse_typed("[bits[8]:1, bits[8]:2, bits[8]:3, bits[8]:4]")?,
+    ];
+    let FnEvalResult::Success(expected) =
+        eval_fn_in_package(&package, package.get_top_fn().unwrap(), &args)
+    else {
+        panic!("evaluation failed");
+    };
+    assert_eq!(compiler.run_ir_values(&args)?, expected.value);
     Ok(())
 }

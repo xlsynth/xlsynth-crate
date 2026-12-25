@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use xlsynth_pir::ir::{NodeRef, Package, Type};
 use xlsynth_pir_opt::passes::block_phases::{BlockPhase, BlockPhaseInput, split_block_phases};
 
-use super::{CompiledBlock, LoweredBlock, Store};
+use super::{CompiledBlock, LoweredBlock, ResultSlot, Store};
 use crate::{
     Body, CompilerError, NativeValueLayout, NodeSchedule, PirFunctionCompiler, reachable_call_graph,
 };
@@ -42,7 +42,7 @@ pub(super) fn compile(block: &CompiledBlock) -> Result<EventCode, CompilerError>
     let edge = &phases.commit[&top.graph.name];
     // Purely combinational blocks have no edge work. A state-only block
     // already computes exactly the requested edge.
-    let pure = !top.stateful && edge.graph.nodes.len() == edge.graph.params.len() + 1;
+    let pure = !top.writes_state && edge.graph.nodes.len() == edge.graph.params.len() + 1;
     let settle = if pure {
         block.tick_code()?;
         None
@@ -107,19 +107,26 @@ fn bind_phase(
         );
         NativeValueLayout::from_type(&ty)?
     };
-    let NativeValueLayout::Tuple { fields, .. } = &result_layout else {
-        return Err(CompilerError::InvalidFunction(
-            "block result is not a tuple".into(),
-        ));
-    };
     let mut stores = HashMap::<NodeRef, Vec<Store>>::new();
+    let mut result_slots = Vec::with_capacity(graph.results.len());
     for (old, slot) in slots.into_iter().enumerate() {
         if let Some(index) = slot {
-            let field = &fields[if entry { old } else { index }];
+            // Projection retains the order of the surviving results. Only the
+            // entry shares the original field indices across both phases.
+            debug_assert_eq!(index, result_slots.len());
+            let original_slot = original.result_slots[old];
+            result_slots.push(ResultSlot {
+                destination: original_slot.destination,
+                field_index: if entry {
+                    original_slot.field_index
+                } else {
+                    index
+                },
+            });
             stores
                 .entry(graph.results[index])
                 .or_default()
-                .push(Store::Result(field.offset));
+                .push(Store::Result(index));
         }
     }
     if commit {
@@ -132,19 +139,18 @@ fn bind_phase(
             .zip(next.iter().copied())
             .collect();
         for (source, value) in mapping {
-            stores.entry(value).or_default().extend(
-                original.stores[&source]
-                    .iter()
-                    .copied()
-                    .filter(|s| matches!(s, Store::Register(_))),
-            );
+            for &store in original.stores.get(&source).into_iter().flatten() {
+                if matches!(store, Store::Register(_)) {
+                    stores.entry(value).or_default().push(store);
+                }
+            }
         }
     }
     Ok(LoweredBlock {
         children: HashMap::new(),
-        stateful: commit && original.stateful,
+        writes_state: commit && original.writes_state,
         param_layouts: original.param_layouts.clone(),
-        sources: original.sources.clone(),
+        storage: original.storage.clone(),
         next,
         graph,
         events: if commit {
@@ -152,6 +158,7 @@ fn bind_phase(
         } else {
             Default::default()
         },
+        result_slots,
         result_layout,
         stores,
     })

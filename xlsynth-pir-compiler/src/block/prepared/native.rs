@@ -3,11 +3,11 @@
 //! Check generated port layouts once. Each tick borrows the current input
 //! fields and advances the same continuation used by the IrValue API.
 
-use std::{marker::PhantomData, mem::size_of_val, ops::Range, ptr};
+use std::{alloc::Layout, collections::HashMap, marker::PhantomData, ops::Range, ptr};
 
 use super::{
     BlockCycleEvents, BlockTickContinuation, CompiledBlock, CompiledBlockError, ExecutionOptions,
-    RegisterInit,
+    OutputLayout, RegisterInit,
 };
 use crate::{CompilerError, NativeValueLayout, bits_bit_count};
 
@@ -23,49 +23,26 @@ pub struct NativeBlock<'block, I, O> {
 }
 
 impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
-    /// Check the data port names, order and recursive layouts before ticking.
+    /// Bind inputs in declaration order and outputs by name. Validate the
+    /// complete native layouts before any generated code can access them.
     pub fn new(
         block: &'block CompiledBlock,
         init: RegisterInit,
     ) -> Result<Self, CompiledBlockError> {
         let mut padding = Vec::new();
         check_names::<I>(block.inputs(), "input")?;
-        for (field, layout) in I::FIELDS.iter().zip(block.tick_code()?.param_layouts()) {
-            if field
-                .offset
-                .checked_add(layout.byte_count())
-                .is_none_or(|end| end > size_of::<I>())
-                || align_of::<I>() < layout.alignment()
-                || !field.offset.is_multiple_of(layout.alignment())
-            {
-                return Err(mismatch(field).into());
-            }
-            check_layout(&field.ty, layout, field.offset, &mut |gap| {
-                padding.push(gap)
-            })
-            .map_err(|_| mismatch(field))?;
+        let compiler = block.tick_code()?;
+        for (field, layout) in I::FIELDS.iter().zip(compiler.param_layouts()) {
+            check_field::<I>(field, layout, &mut |gap| padding.push(gap))?;
         }
-
+        let outputs = bind_outputs::<O>(block, compiler.result_layout())?;
         let initial = block.plan.initial_state(init)?;
-        let state = block.native_continuation(&initial, ExecutionOptions::collect_all())?;
-
-        // Public outputs are the prefix of the sample tuple. Register
-        // updates and event controls following them are not exposed.
-        check_names::<O>(block.outputs(), "output")?;
-        if size_of::<O>() > size_of_val(&state.last_samples.words[..])
-            || align_of::<O>() > align_of::<u64>()
-            || O::FIELDS.len() > state.fields.len()
-        {
-            return Err(
-                CompilerError::InvalidArgument("incompatible output storage".into()).into(),
-            );
-        }
-        for (field, sample) in O::FIELDS.iter().zip(state.fields) {
-            if field.offset != sample.offset {
-                return Err(mismatch(field).into());
-            }
-            check_layout(&field.ty, &sample.layout, 0, &mut |_| {}).map_err(|_| mismatch(field))?;
-        }
+        let state = block.allocate_state(
+            &initial,
+            ExecutionOptions::collect_all(),
+            compiler,
+            Some(outputs),
+        )?;
         Ok(Self {
             inputs: I::default(),
             state,
@@ -77,7 +54,9 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
 
     /// Sample outputs and commit one edge. Identical inputs can reuse the
     /// preceding sample only when no register, memory or event changed.
+    /// Create a new simulation after a failed in-place tick.
     pub fn tick(&mut self) -> Result<BlockCycleEvents, CompiledBlockError> {
+        self.state.check_valid()?;
         if self.idle.as_ref() == Some(&self.inputs) {
             return Ok(BlockCycleEvents::default());
         }
@@ -95,8 +74,7 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
         }
         // SAFETY: new checked each port's shape and alignment. The drives
         // are disjoint from state and remain in place throughout the call.
-        unsafe { self.state.evaluate_native()? };
-        let (events, unchanged) = self.state.apply_edge(true)?;
+        let (events, unchanged) = unsafe { self.state.execute_edge(true)? };
         self.idle = if unchanged { Some(self.inputs) } else { None };
         self.state.publish_outputs();
         Ok(events)
@@ -104,13 +82,14 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
 
     /// Borrow the pre-edge outputs from the last successful tick.
     pub fn outputs(&self) -> Result<&O, CompiledBlockError> {
+        self.state.check_valid()?;
         if !self.state.has_outputs {
             return Err(CompilerError::InvalidArgument("no sampled outputs".into()).into());
         }
-        // SAFETY: new checked every output offset and nested field.
-        // Native carriers align to at most u64. The sample stays live
-        // and cannot be overwritten while this borrow exists.
-        Ok(unsafe { &*self.state.last_samples.as_ptr().cast::<O>() })
+        // SAFETY: the backing allocation has O's size and alignment. Binding
+        // checked every field and the native record contract permits all
+        // logical bit patterns. Publication cannot change during this borrow.
+        Ok(unsafe { &*self.state.last_samples.base.cast::<O>() })
     }
 }
 
@@ -119,8 +98,10 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
 /// # Safety
 /// The record must be `repr(C)` and describe all fields in declaration
 /// order with their true byte offsets, array lengths and logical widths.
-/// Only padding may lie outside the declared fields. Nested records must
-/// obey the same rules. Leaves must be the native AOT bit carriers. All
+/// Only padding may lie outside the declared fields. The outer record may
+/// have extra alignment. Nested records must use the native tuple size and
+/// alignment, including the resulting stride in arrays. Field offsets alone
+/// cannot establish the stride. Leaves must be the native AOT bit carriers. All
 /// logical bit patterns must be valid and equality must compare all bits
 /// of each field, ignoring padding.
 pub unsafe trait NativeRecord: Copy + Default + Eq {
@@ -139,6 +120,57 @@ pub enum NativeType {
     Bits(usize),
     Array(&'static NativeType, usize),
     Record(&'static [NativeField]),
+}
+
+/// Map each public port to its independently checked offset in the generated
+/// output record. Private conflict controls never occupy Rust record storage.
+fn bind_outputs<O: NativeRecord>(
+    block: &CompiledBlock,
+    layout: &NativeValueLayout,
+) -> Result<OutputLayout, CompilerError> {
+    let NativeValueLayout::Tuple { fields, .. } = layout else {
+        return Err(CompilerError::InvalidFunction(
+            "invalid native output layout".into(),
+        ));
+    };
+    let ports = block.outputs();
+    let mut by_name: HashMap<_, _> = O::FIELDS.iter().map(|f| (f.name, f)).collect();
+    if O::FIELDS.len() != ports.len() || by_name.len() != ports.len() || fields.len() < ports.len()
+    {
+        return Err(CompilerError::InvalidArgument(
+            "incompatible output fields".into(),
+        ));
+    }
+    let mut offsets = Vec::with_capacity(ports.len());
+    for (port, sample) in ports.iter().zip(fields) {
+        let field = by_name.remove(port.name.as_str()).ok_or_else(|| {
+            CompilerError::InvalidArgument(format!("missing output field '{}'", port.name))
+        })?;
+        check_field::<O>(field, &sample.layout, &mut |_| {})?;
+        offsets.push(field.offset);
+    }
+    Ok(OutputLayout {
+        layout: Layout::new::<O>(),
+        offsets,
+    })
+}
+
+/// Validate the bounds, alignment and recursive layout of one named port.
+fn check_field<T: NativeRecord>(
+    field: &NativeField,
+    layout: &NativeValueLayout,
+    on_padding: &mut impl FnMut(Range<usize>),
+) -> Result<(), CompilerError> {
+    if field
+        .offset
+        .checked_add(layout.byte_count())
+        .is_none_or(|end| end > size_of::<T>())
+        || align_of::<T>() < layout.alignment()
+        || !field.offset.is_multiple_of(layout.alignment())
+    {
+        return Err(mismatch(field));
+    }
+    check_layout(&field.ty, layout, field.offset, on_padding).map_err(|_| mismatch(field))
 }
 
 fn check_names<T: NativeRecord>(

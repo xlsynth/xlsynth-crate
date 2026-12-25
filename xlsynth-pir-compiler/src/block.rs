@@ -30,7 +30,7 @@ pub use prepared::{
 };
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
@@ -42,9 +42,10 @@ use xlsynth_pir::ir::{self, NodeRef, Package};
 use xlsynth_pir::ir_eval;
 use xlsynth_pir::ir_utils::direct_function_references;
 
+use crate::call_abi::OutputDestination;
 use crate::optimize::optimize_block_graphs_for_jit;
 use crate::{
-    AssumptionFailureKind, Body, CompilerError, ExecutionOptions, ExecutionResult,
+    AssumptionFailureKind, Body, CompilerError, EventKind, ExecutionOptions, ExecutionResult,
     NativeValueLayout, NodeSchedule, PirFunctionCompiler,
 };
 
@@ -56,6 +57,9 @@ pub enum CompiledBlockError {
     Evaluation(#[from] BlockEvalError),
     #[error(transparent)]
     Compiler(#[from] CompilerError),
+    /// An unsuccessful tick may already have modified registers in place.
+    #[error("failed in-place tick: restore a snapshot or create a new simulation")]
+    NeedsRestore,
 }
 
 /// One block graph with native input locations and output and next-state
@@ -63,21 +67,58 @@ pub enum CompiledBlockError {
 pub(super) struct LoweredBlock {
     /// Only the entry owns the set of shared definitions.
     pub(super) children: HashMap<String, LoweredBlock>,
-    pub(super) stateful: bool,
+    /// Tick and commit write state. Settle can still read both regions.
+    pub(super) writes_state: bool,
     pub(super) param_layouts: Vec<NativeValueLayout>,
-    /// Argument index and byte offset for each port and register read.
-    pub(super) sources: Vec<(usize, usize)>,
+    /// Tick, settle, and commit share one immutable layout.
+    pub(super) storage: Arc<registers::Storage>,
     pub(super) next: Vec<NodeRef>,
     pub(super) graph: BlockEvalGraph,
     pub(super) events: BlockEventLayout,
+    /// One slot per graph result, in the graph's compact order.
+    pub(super) result_slots: Vec<ResultSlot>,
     pub(super) result_layout: NativeValueLayout,
     pub(super) stores: HashMap<NodeRef, Vec<Store>>,
 }
 
-/// Byte offset into one of the block's private output allocations.
+/// Each register read has exactly one base and a compile-time byte offset.
+#[derive(Clone, Copy)]
+pub(super) enum RegisterSource {
+    Current(usize),
+    InPlace(usize),
+}
+
+impl RegisterSource {
+    /// Select the same buffer and offset in code generation and snapshots.
+    pub(super) fn resolve<T>(self, current: T, in_place: T) -> (T, usize) {
+        match self {
+            Self::Current(offset) => (current, offset),
+            Self::InPlace(offset) => (in_place, offset),
+        }
+    }
+}
+
+/// Each retained instance owns a region in the state buffers it needs.
+#[derive(Clone, Copy, Default)]
+pub(super) struct StateOffsets {
+    pub(super) current: Option<usize>,
+    pub(super) in_place: Option<usize>,
+}
+
+/// A graph result retains its logical destination when split into phases.
+/// Entry phases share a layout, while each child packs its own live fields.
+#[derive(Clone, Copy)]
+pub(super) struct ResultSlot {
+    pub(super) destination: OutputDestination,
+    pub(super) field_index: usize,
+}
+
+/// A logical destination for a value computed by a block.
 #[derive(Clone, Copy)]
 pub(super) enum Store {
+    /// Index into the current graph's compact results and result slots.
     Result(usize),
+    /// Register index in snapshot order, including retained descendants.
     Register(usize),
 }
 
@@ -104,12 +145,6 @@ fn callees(
             .collect(),
         top: None,
     })
-}
-
-/// Lowered block hierarchy and the storage needed at runtime.
-struct LoweredBlockProgram {
-    top: LoweredBlock,
-    storage: registers::Storage,
 }
 
 /// A validated cycle plan and its reachable functions, ready for JIT
@@ -149,9 +184,8 @@ impl BlockCompilation {
 
     /// Optimize once, keeping the full graph for any later schedule request.
     fn optimize(mut self) -> Result<CompiledBlock, CompiledBlockError> {
-        let LoweredBlockProgram { top, storage } = self.lower_blocks()?;
+        let top = self.lower_blocks()?;
         Ok(CompiledBlock {
-            storage,
             plan: self.plan,
             package: self.package,
             top,
@@ -161,7 +195,7 @@ impl BlockCompilation {
     }
 
     /// Bind child layouts before scheduling the caller that owns their state.
-    fn lower_blocks(&mut self) -> Result<LoweredBlockProgram, CompilerError> {
+    fn lower_blocks(&mut self) -> Result<LoweredBlock, CompilerError> {
         let mut graph = self.plan.graph().clone();
         optimize_block_graphs_for_jit(&mut self.package, &mut graph, &mut self.retained)?;
         let mut ids = (1..=usize::MAX).filter({
@@ -181,6 +215,18 @@ impl BlockCompilation {
         let mut id = || ids.next().expect("IR node ID overflow");
         let mut children = HashMap::new();
         let mut states = HashMap::new();
+        let mut summaries = crate::in_place::Summaries::new();
+        for member in &self.package.members {
+            if let ir::PackageMember::Function(f) = member
+                && let Some(root) = f.ret_node_ref
+                && matches!(f.ret_ty, ir::Type::Array(_))
+                && let Some(index) =
+                    crate::in_place::Analysis::new(&f.graph, &f.params, [root], &summaries)
+                        .result_input(root)
+            {
+                summaries.insert(f.name.clone(), index);
+            }
+        }
         for child in self.retained.drain(..) {
             let name = child.name.clone();
             let updates = self
@@ -193,6 +239,7 @@ impl BlockCompilation {
                 updates,
                 &mut id,
                 &states,
+                &mut summaries,
             )?;
             children.insert(name.clone(), lowered);
             if !updates.is_empty() {
@@ -200,18 +247,16 @@ impl BlockCompilation {
             }
         }
         let events = self.plan.event_layout(&graph.name);
-        let (mut top, state) = registers::plan_register_storage(
+        let (mut top, _) = registers::plan_register_storage(
             graph,
             events,
             self.plan.register_updates(),
             &mut id,
             &states,
+            &mut summaries,
         )?;
         top.children = children;
-        Ok(LoweredBlockProgram {
-            top,
-            storage: state.into_storage(),
-        })
+        Ok(top)
     }
 }
 
@@ -222,7 +267,6 @@ pub struct CompiledBlock {
     top: LoweredBlock,
     tick: OnceLock<Result<PirFunctionCompiler, CompilerError>>,
     events: OnceLock<Result<phases::EventCode, CompilerError>>,
-    storage: registers::Storage,
 }
 
 impl CompiledBlock {
@@ -283,6 +327,27 @@ impl CompiledBlock {
     /// Sampled outputs in port order.
     pub fn outputs(&self) -> &[BlockEvalField] {
         self.plan.outputs()
+    }
+
+    /// The commit metadata includes reachable callees and the conflict
+    /// checks cover every elaborated register, including retained instances.
+    fn has_edge_checks(&self, commit: &PirFunctionCompiler) -> bool {
+        !self.top.storage.checked.is_empty()
+            || commit
+                .metadata()
+                .event_sites
+                .iter()
+                .any(|site| matches!(site.kind, EventKind::Assert | EventKind::Assumption(_)))
+    }
+
+    /// Byte size of the packed in-place register buffer. Event simulations with
+    /// fallible edges also reserve a recovery buffer for these registers.
+    pub fn in_place_register_bytes(&self) -> usize {
+        self.top
+            .storage
+            .in_place_layout
+            .as_ref()
+            .map_or(0, NativeValueLayout::byte_count)
     }
 
     /// Registers in declaration order, followed by child instances in preorder.

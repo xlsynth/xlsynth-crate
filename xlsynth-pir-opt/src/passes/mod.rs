@@ -15,6 +15,7 @@ pub mod block_phases;
 pub mod constant_shift_choices;
 mod cse;
 pub mod dce;
+pub mod guarded_array_updates;
 pub mod ir_fn_rm_asserts;
 pub mod ir_form_maps;
 pub mod ir_inline;

@@ -7,6 +7,8 @@ use xlsynth_pir::ir::NodePayload;
 use xlsynth_pir::ir_parser::Parser;
 
 use super::{BlockCompilation, CompiledBlockError};
+use crate::call_abi::{AbiArgument, InputLocation, InputSource, OutputDestination, OutputLocation};
+use crate::{Body, NodeSchedule, plan_reachable_functions};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -306,9 +308,63 @@ top block dut(clk: clock) {
   w: () = register_write(next, register=ram, id=23)
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+    // The very same body as an entry writes through the result table.
+    // Its update chain must target the array, never the pointer slot.
+    let entry = BlockCompilation::prepare(&package, "update")?.compile()?;
+    assert_eq!(entry.tick_code()?.in_place_parameter(), Some(0));
+    let mut standalone = entry.new_tick_continuation(RegisterInit::AllZeros)?;
+    for (index, expected) in [
+        (false, "[bits[8]:9, bits[8]:3]"),
+        (true, "[bits[8]:2, bits[8]:10]"),
+    ] {
+        standalone.tick(&[
+            IrValue::parse_typed("[bits[8]:2, bits[8]:3]")?,
+            IrValue::bool(index),
+        ])?;
+        assert_eq!(standalone.output(0)?, IrValue::parse_typed(expected)?);
+    }
     let compilation = BlockCompilation::prepare(&package, "dut")?;
     assert_eq!(compilation.retained.len(), 1);
     let code = compilation.compile()?;
+    assert_eq!(code.in_place_register_bytes(), 2);
+    assert!(code.top.storage.current_layout.is_none());
+    let planned = plan_reachable_functions(
+        Some(&code.package),
+        Body::Block(&code.top),
+        NodeSchedule::Interpreter,
+    )?;
+    // Both calls update their first input. The same logical pairing on
+    // the parent refers to a register instead of a block port.
+    let child = &planned.plans["update"].abi;
+    assert_eq!(child.inputs[0].source, InputSource::InputPort(0));
+    assert_eq!(child.inputs[0].location, InputLocation::NativePointer(0));
+    assert_eq!(
+        child.outputs[0].destination,
+        OutputDestination::OutputPort(0)
+    );
+    assert_eq!(child.outputs[0].location, OutputLocation::InPlace(0));
+    let entry = &planned.plans["dut"].abi;
+    assert_eq!(entry.inputs[0].source, InputSource::Register(0));
+    assert_eq!(
+        entry.inputs[0].location,
+        InputLocation::InPlaceState { offset: 0 }
+    );
+    assert_eq!(
+        entry.outputs[0].destination,
+        OutputDestination::NextRegister(0)
+    );
+    assert_eq!(entry.outputs[0].location, OutputLocation::InPlace(0));
+    assert_eq!(
+        entry.arguments,
+        [
+            AbiArgument::InputTable,
+            AbiArgument::OutputTable,
+            AbiArgument::Scratch,
+            AbiArgument::Context,
+            AbiArgument::InPlaceState,
+        ]
+    );
+    assert_eq!(code.tick_code()?.scratch_byte_count(), 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[])?;
     assert_eq!(
@@ -325,6 +381,7 @@ fn retained_memories_observe_old_data_and_commit_together() -> Result {
     let ir = r#"package memories
 block bank(clk: clock, addr: bits[2], data: bits[8], fail: bits[1], q: bits[8]) {
   reg mem(bits[8][3])
+  reg mirror(bits[8][3])
   addr: bits[2] = input_port(name=addr, id=1)
   data: bits[8] = input_port(name=data, id=2)
   fail: bits[1] = input_port(name=fail, id=3)
@@ -342,6 +399,9 @@ block bank(clk: clock, addr: bits[2], data: bits[8], fail: bits[1], q: bits[8]) 
   yes: bits[1] = literal(value=1, id=15)
   w: () = register_write(next, register=mem, load_enable=yes, id=16)
   v: () = register_write(other, register=mem, load_enable=fail, id=17)
+  prev: bits[8][3] = register_read(register=mirror, id=34)
+  updated: bits[8][3] = array_update(prev, merged, indices=[addr], id=35)
+  m: () = register_write(updated, register=mirror, id=36)
   q: () = output_port(row, name=q, id=18)
 }
 top block dut(clk: clock, addr: bits[2], fail: bits[1], a: bits[8], b: bits[8]) {
@@ -367,6 +427,9 @@ top block dut(clk: clock, addr: bits[2], fail: bits[1], a: bits[8], b: bits[8]) 
     let compilation = BlockCompilation::prepare(&package, "dut")?;
     assert_eq!(compilation.retained.len(), 1);
     let code = compilation.compile()?;
+    // Both three-byte mirrors update in place even though another
+    // register in the same child can have conflicting writers.
+    assert!(code.in_place_register_bytes() >= 6);
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let init = RegisterInit::Random { seed: 31 };
     let mut state = oracle.initial_state(init.clone())?;
@@ -384,6 +447,18 @@ top block dut(clk: clock, addr: bits[2], fail: bits[1], a: bits[8], b: bits[8]) 
                     register, first: 16, second: 17,
                 })) if register == "second.mem"
             ));
+            let saved = tick.snapshot()?;
+            assert!(matches!(
+                tick.tick(&inputs),
+                Err(CompiledBlockError::Evaluation(
+                    BlockEvalError::ConflictingWrites { .. }
+                ))
+            ));
+            assert!(matches!(
+                tick.snapshot(),
+                Err(CompiledBlockError::NeedsRestore)
+            ));
+            tick.restore(&saved)?;
         } else {
             let expected = oracle.step(&state, &inputs)?;
             sim.commit()?;
