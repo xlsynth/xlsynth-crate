@@ -98,8 +98,10 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
 /// # Safety
 /// The record must be `repr(C)` and describe all fields in declaration
 /// order with their true byte offsets, array lengths and logical widths.
-/// Only padding may lie outside the declared fields. Nested records must
-/// obey the same rules. Leaves must be the native AOT bit carriers. All
+/// Only padding may lie outside the declared fields. The outer record may
+/// have extra alignment. Nested records must use the native tuple size and
+/// alignment, including the resulting stride in arrays. Field offsets alone
+/// cannot establish the stride. Leaves must be the native AOT bit carriers. All
 /// logical bit patterns must be valid and equality must compare all bits
 /// of each field, ignoring padding.
 pub unsafe trait NativeRecord: Copy + Default + Eq {

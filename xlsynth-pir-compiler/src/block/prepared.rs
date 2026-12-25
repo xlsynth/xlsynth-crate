@@ -283,13 +283,19 @@ impl CompiledBlock {
             );
         };
         let port_count = self.outputs().len();
-        let ports = output_layout.unwrap_or_else(|| OutputLayout::packed(&fields[..port_count]));
-        debug_assert_eq!(ports.offsets.len(), port_count);
-        debug_assert!(
-            fields[port_count..]
+        // Each private entry is backed by just one byte. Check this before
+        // handing the JIT any writable addresses, including in release builds.
+        if fields.len() < port_count
+            || fields[port_count..]
                 .iter()
-                .all(|f| f.layout.byte_count() == 1)
-        );
+                .any(|field| field.layout.byte_count() != 1)
+        {
+            return Err(
+                CompilerError::InvalidFunction("invalid block output table layout".into()).into(),
+            );
+        }
+        let ports = output_layout.unwrap_or_else(|| OutputLayout::packed(&fields[..port_count]));
+        assert_eq!(ports.offsets.len(), port_count);
         let mut controls = vec![0u8; fields.len() - port_count];
         let control_base = controls.as_mut_ptr();
         let control_pointers = (0..controls.len()).map(|i| control_base.wrapping_add(i));
