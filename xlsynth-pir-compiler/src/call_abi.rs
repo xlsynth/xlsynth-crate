@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Calling conventions for checked entries and calls inside a compilation.
+//! Pointer-table and direct calling conventions for compiled PIR bodies.
 //! Select a physical signature once, then use it at both ends of every call.
 
 #[cfg(test)]
@@ -8,7 +8,6 @@ mod tests;
 
 use std::collections::HashMap;
 
-use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     AbiParam, Block, FuncRef, InstBuilder, MemFlags, Signature, Type, Value, types,
 };
@@ -37,7 +36,7 @@ pub(super) enum AbiArgument {
 }
 
 /// Layouts and locations of every argument and result of one compiled body.
-/// A checked call uses a pointer table, writes the result and returns status.
+/// A pointer-table call writes its result to a caller-supplied buffer.
 /// A direct call may return up to two scalars or write a buffered result.
 pub(super) struct CallAbi<'a> {
     pub param_layouts: Vec<NativeValueLayout>,
@@ -58,7 +57,8 @@ struct Requirements {
 }
 
 impl Requirements {
-    /// A direct call cannot propagate an error status from a checked call.
+    /// A direct caller forwards any buffers its callees take. Pointer-table
+    /// callees always take both scratch and the execution context.
     fn for_direct_call(
         body: Body<'_>,
         order: &[NodeRef],
@@ -73,15 +73,13 @@ impl Requirements {
         }
         for &node in order {
             match &body.get_node(node).payload {
-                NodePayload::Invoke { to_apply, .. } => {
+                NodePayload::Invoke { to_apply, .. }
+                | NodePayload::Map { to_apply, .. }
+                | NodePayload::CountedFor { body: to_apply, .. } => {
                     let callee = &callees[to_apply].abi;
-                    if callee.is_checked() {
-                        return None;
-                    }
                     scratch |= callee.arguments.contains(&AbiArgument::Scratch);
                     context |= callee.arguments.contains(&AbiArgument::Context);
                 }
-                NodePayload::Map { .. } | NodePayload::CountedFor { .. } => return None,
                 _ => {} // Local operations use this body's scratch and event plans.
             }
         }
@@ -97,7 +95,7 @@ impl<'a> CallAbi<'a> {
         order: &[NodeRef],
         callees: &HashMap<String, PlannedFunction<'_>>,
         is_top: bool,
-        checked_target: bool,
+        pointer_table_target: bool,
         needs_scratch: bool,
         has_events: bool,
     ) -> Result<Self, CompilerError> {
@@ -108,7 +106,7 @@ impl<'a> CallAbi<'a> {
             Body::Function(_) => None,
         };
         // Bound native stack arguments for designs with many ports.
-        let direct = if is_top || checked_target || param_layouts.len() > 64 {
+        let direct = if is_top || pointer_table_target || param_layouts.len() > 64 {
             None
         } else {
             Requirements::for_direct_call(body, order, callees, needs_scratch, has_events)
@@ -169,7 +167,7 @@ impl<'a> CallAbi<'a> {
         })
     }
 
-    pub fn is_checked(&self) -> bool {
+    pub fn uses_pointer_table(&self) -> bool {
         self.arguments.first() == Some(&AbiArgument::Inputs)
     }
 
@@ -207,9 +205,7 @@ impl<'a> CallAbi<'a> {
             };
             sig.params.push(AbiParam::new(ty));
         }
-        if self.is_checked() {
-            sig.returns.push(AbiParam::new(types::I32));
-        } else if let Some(returns) = &self.returns {
+        if let Some(returns) = &self.returns {
             sig.returns
                 .extend(returns.iter().map(|s| AbiParam::new(s.clif_type())));
         }
@@ -227,7 +223,7 @@ impl<'a> CallAbi<'a> {
     ) -> ComputedValue {
         let (index, offset) = self.source(parameter);
         let args = builder.block_params(entry);
-        let pointer = if self.is_checked() {
+        let pointer = if self.uses_pointer_table() {
             let table = args[0];
             builder.ins().load(
                 pointer_type,
@@ -262,30 +258,20 @@ impl<'a> CallAbi<'a> {
         }
     }
 
-    /// Invoke a pointer-table target and propagate any failure to the caller.
-    pub fn emit_checked_call(
+    /// Invoke a pointer-table target that writes its result into the output
+    /// buffer.
+    pub fn emit_pointer_table_call(
         &self,
         builder: &mut FunctionBuilder<'_>,
         target: FuncRef,
         inputs_pointer: Value,
         buffers: EntryBuffers,
     ) {
-        debug_assert!(self.is_checked());
+        debug_assert!(self.uses_pointer_table());
         let mut args = Vec::with_capacity(self.arguments.len());
         args.push(inputs_pointer);
         self.append_buffers(&mut args, buffers);
-        let call = builder.ins().call(target, &args);
-        let status = builder.inst_results(call)[0];
-        let failed = builder.ins().icmp_imm(IntCC::NotEqual, status, 0);
-        let return_status = builder.create_block();
-        let after = builder.create_block();
-        builder.set_cold_block(return_status);
-        builder.ins().brif(failed, return_status, &[], after, &[]);
-        builder.switch_to_block(return_status);
-        builder.seal_block(return_status);
-        builder.ins().return_(&[status]);
-        builder.switch_to_block(after);
-        builder.seal_block(after);
+        builder.ins().call(target, &args);
     }
 
     /// Forward addresses for memory-backed inputs and pass computed scalars
@@ -304,7 +290,7 @@ impl<'a> CallAbi<'a> {
         event_base: Option<Value>,
         config: TargetFrontendConfig,
     ) -> Result<ComputedValue, CompilerError> {
-        debug_assert!(!self.is_checked());
+        debug_assert!(!self.uses_pointer_table());
         let layouts = &self.param_layouts;
         if operands.len() != layouts.len() {
             return Err(CompilerError::InvalidFunction(
@@ -427,9 +413,8 @@ impl EntryBuffers {
         pointer_type: Type,
     ) -> Self {
         // Direct calls can omit buffers. Emit a single null value for
-        // those unused addresses without adding instructions to checked
-        // entries.
-        let unused = (!abi.is_checked()).then(|| builder.ins().iconst(pointer_type, 0));
+        // those unused addresses. Pointer-table entries take all buffers.
+        let unused = (!abi.uses_pointer_table()).then(|| builder.ins().iconst(pointer_type, 0));
         let argument = |role| {
             abi.arguments
                 .iter()

@@ -49,7 +49,7 @@ fn target(code: &PackageClif, f: &Function, sig: &Signature) -> Result<(FuncRef,
 
 /// The scalar loop invariant is that elements below i are complete. Scratch
 /// owned by the caller holds one input pointer followed by the results.
-/// The callee must succeed and may write only its own scratch and result i.
+/// The callee may write only its own scratch and result i.
 pub(super) fn check(
     code: &PackageClif,
     count: usize,
@@ -131,8 +131,7 @@ pub(super) fn check(
         Target::Batch(id)
     } else {
         let (scalar, id) = target(code, f, &f.signature)?;
-        let [header, body, done, failed, advance] =
-            std::array::from_fn(|_| b.func.dfg.make_block());
+        let [header, body, done] = std::array::from_fn(|_| b.func.dfg.make_block());
         let i = b.func.dfg.append_block_param(header, types::I64);
         let zero = b.ins().iconst(types::I64, 0);
         b.ins().jump(header, &[zero.into()]);
@@ -150,15 +149,7 @@ pub(super) fn check(
             b.ins().iadd(base, offset)
         });
         b.ins().store(MemFlags::new(), x, args, 0);
-        let call = b.ins().call(scalar, &[args, y, scratch, context]);
-        let status = b.func.dfg.first_result(call);
-        let error = b.ins().icmp_imm(IntCC::NotEqual, status, 0);
-        b.ins().brif(error, failed, &[], advance, &[]);
-        b.insert_block(failed);
-        b.func.layout.set_cold(failed);
-        b.ins().return_(&[status]);
-
-        b.insert_block(advance);
+        b.ins().call(scalar, &[args, y, scratch, context]);
         let next = b.ins().iadd_imm(i, 1);
         b.ins().jump(header, &[next.into()]);
         b.insert_block(done);
@@ -179,8 +170,7 @@ pub(super) fn check(
     } else {
         return Err(Failure("missing map result copy".into()));
     }
-    let ok = b.ins().iconst(types::I32, 0);
-    b.ins().return_(&[ok]);
+    b.ins().return_(&[]);
     // Stencil equality covers the layout, types, instructions and backing
     // value-list pool (including call operands and branch arguments).
     if expected.stencil != f.stencil {
@@ -344,8 +334,7 @@ top fn f(xs: bits[17][{count}] id=3) -> bits[7][{count}] {{
             .call_indirect(run, runner, &[entry, input, results, count, src, dst]);
         let bytes = b.ins().iconst(types::I64, 73);
         b.ins().call(copy, &[out, results, bytes]);
-        let status = b.ins().iconst(types::I32, 0);
-        b.ins().return_(&[status]);
+        b.ins().return_(&[]);
 
         code.scratch_bytes = 8 + 73;
         code.batch_run = Some(1234);

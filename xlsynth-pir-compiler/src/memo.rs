@@ -199,8 +199,6 @@ impl Entry {
 
         b.switch_to_block(miss);
         b.seal_block(miss);
-        // A failed call returns from the cycle function before publishing
-        // anything. The previous entry therefore remains consistent.
         let computed = compute(b);
         let mut offset = start;
         for &arg in args {

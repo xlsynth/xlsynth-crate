@@ -54,14 +54,8 @@ use xlsynth_pir_compiler_runtime::{
 };
 
 /// Internal cycle functions receive an additional writable state pointer.
-/// The ordinary function ABI, including exported AOT code, stays unchanged.
-type CycleEntrypoint = unsafe extern "C" fn(
-    *const *const u8,
-    *mut u8,
-    *mut u8,
-    *mut RawExecutionContext,
-    *mut u8,
-) -> i32;
+type CycleEntrypoint =
+    unsafe extern "C" fn(*const *const u8, *mut u8, *mut u8, *mut RawExecutionContext, *mut u8);
 
 /// Finalized entrypoint with its corresponding calling convention.
 enum NativeEntrypoint {
@@ -355,9 +349,6 @@ pub enum CompilerError {
     /// A transitional dynamic value adapter operation failed.
     #[error("value conversion error: {0}")]
     Value(String),
-    /// Generated code returned a non-success status.
-    #[error("compiled execution returned status {0}")]
-    ExecutionFailed(i32),
 }
 
 impl CompilerError {
@@ -916,7 +907,7 @@ impl PirFunctionCompiler {
         // SAFETY: the caller upholds the pointer and layout contract stated
         // above; the function was finalized with this exact ABI.
         let mut raw_context = context.raw_context();
-        let status = match (&self.entrypoint, next) {
+        match (&self.entrypoint, next) {
             (NativeEntrypoint::Function(entry), None) => unsafe {
                 entry(inputs.as_ptr(), output, scratch, &mut raw_context)
             },
@@ -928,12 +919,8 @@ impl PirFunctionCompiler {
                     "wrong cycle destination".into(),
                 ));
             }
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(CompilerError::ExecutionFailed(status))
         }
+        Ok(())
     }
 
     /// Runs scalar compiled code through a convenient integer adapter.
@@ -1103,7 +1090,7 @@ fn resolve_function<'a>(
 #[derive(Default)]
 struct CallGraph {
     postorder: Vec<String>,
-    checked_targets: HashSet<String>,
+    pointer_table_targets: HashSet<String>,
 }
 
 /// Returns callees before callers for the top-reachable function graph.
@@ -1138,7 +1125,7 @@ fn reachable_call_graph(
                     // These drivers build pointer tables. A body has one
                     // signature even when an ordinary invoke also targets the
                     // same body.
-                    graph.checked_targets.insert(target.clone());
+                    graph.pointer_table_targets.insert(target.clone());
                     target
                 }
                 _ => continue,
@@ -1170,7 +1157,7 @@ fn plan_reachable_functions<'a>(
 ) -> Result<PlannedFunctions<'a>, CompilerError> {
     let CallGraph {
         postorder: function_names,
-        checked_targets,
+        pointer_table_targets,
     } = reachable_call_graph(package, top)?;
     let mut scratch_byte_count = 0usize;
     let mut scratch_alignment = 1usize;
@@ -1199,7 +1186,7 @@ fn plan_reachable_functions<'a>(
             &order,
             &plans,
             function_name == &top.name,
-            checked_targets.contains(function_name),
+            pointer_table_targets.contains(function_name),
             scratch_plan.byte_count != 0,
             !event_sites.is_empty(),
         )?;
@@ -2090,7 +2077,7 @@ impl ScratchPlan {
             let operands = match &function.get_node(*node_ref).payload {
                 NodePayload::Invoke { operands, to_apply } => {
                     let abi = &callees[to_apply].abi;
-                    if !abi.is_checked() {
+                    if !abi.uses_pointer_table() {
                         if abi.returns.is_some() {
                             // Direct arguments and results occupy no call-site
                             // scratch.
@@ -3371,7 +3358,7 @@ fn lower_function(
                 } else {
                     None
                 };
-                if !callee.abi.is_checked() {
+                if !callee.abi.uses_pointer_table() {
                     let NodePayload::Invoke { operands, .. } = &node.payload else {
                         return Err(CompilerError::InvalidFunction(
                             "map requires a pointer-table callee".into(),
@@ -4353,22 +4340,17 @@ fn lower_function(
             store_value_to_storage(builder, output_pointer, result, &plan.abi.result_layout)?;
         }
     }
-    if !plan.abi.is_checked() {
-        let mut results = Vec::new();
-        if direct_results {
-            let sources = match body {
-                Body::Function(f) => f.ret_node_ref.as_slice(),
-                Body::Block(block) => &block.graph.results,
-            };
-            for &source in sources {
-                results.push(scalar_value_for(builder, &mut values, source)?);
-            }
+    let mut results = Vec::new();
+    if direct_results {
+        let sources = match body {
+            Body::Function(f) => f.ret_node_ref.as_slice(),
+            Body::Block(block) => &block.graph.results,
+        };
+        for &source in sources {
+            results.push(scalar_value_for(builder, &mut values, source)?);
         }
-        builder.ins().return_(&results);
-    } else {
-        let success = builder.ins().iconst(types::I32, 0);
-        builder.ins().return_(&[success]);
     }
+    builder.ins().return_(&results);
     Ok(())
 }
 
@@ -4436,7 +4418,7 @@ fn lower_call(
                 );
             }
             let invoke = |b: &mut FunctionBuilder<'_>| {
-                abi.emit_checked_call(
+                abi.emit_pointer_table_call(
                     b,
                     target,
                     inputs_pointer,
@@ -4533,7 +4515,7 @@ fn lower_call(
             builder
                 .ins()
                 .store(MemFlags::new(), input_element, inputs_pointer, 0);
-            abi.emit_checked_call(
+            abi.emit_pointer_table_call(
                 builder,
                 target,
                 inputs_pointer,
@@ -4670,7 +4652,7 @@ fn lower_counted_for(
         induction,
         &abi.param_layouts[0],
     )?;
-    abi.emit_checked_call(
+    abi.emit_pointer_table_call(
         builder,
         target,
         inputs_pointer,

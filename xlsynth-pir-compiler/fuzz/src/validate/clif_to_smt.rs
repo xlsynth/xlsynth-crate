@@ -59,10 +59,9 @@ fn scalar(s: &mut Smt, data: &InstructionData, width: usize, mut args: Vec<Bv>) 
     }
 }
 
-/// Executes every instruction, including unused ones. Returns the status.
-pub(super) fn execute(s: &mut Smt, f: &Function, memory: &mut Memory) -> Result<Bv, Finding> {
-    execute_body(s, f, memory, abi::entry(&f.signature)?)?
-        .ok_or_else(|| Failure("missing status".into()))
+/// Executes every instruction, including unused ones, in the entry function.
+pub(super) fn execute(s: &mut Smt, f: &Function, memory: &mut Memory) -> Result<(), Finding> {
+    execute_body(s, f, memory, abi::entry(&f.signature)?)
 }
 
 /// Executes the same scalar instructions on packed column words.
@@ -71,10 +70,7 @@ pub(super) fn execute_columns(
     f: &Function,
     memory: &mut Memory,
 ) -> Result<(), Finding> {
-    if execute_body(s, f, memory, abi::column_entry(&f.signature)?)?.is_some() {
-        return Err(Failure("unexpected kernel return value".into()));
-    }
-    Ok(())
+    execute_body(s, f, memory, abi::column_entry(&f.signature)?)
 }
 
 fn execute_body(
@@ -82,7 +78,7 @@ fn execute_body(
     f: &Function,
     memory: &mut Memory,
     params: impl IntoIterator<Item = Value>,
-) -> Result<Option<Bv>, Finding> {
+) -> Result<(), Finding> {
     verify_function(f, &settings::Flags::new(settings::builder()))
         .map_err(|e| Failure(format!("invalid CLIF: {e}")))?;
     if f.layout.blocks().count() != 1 {
@@ -107,11 +103,10 @@ fn execute_body(
             return Err(unsupported());
         }
         if op == Opcode::Return {
-            return match args.as_slice() {
-                [] => Ok(None),
-                [Value::Bits(status)] => Ok(Some(status.clone())),
-                _ => Err(unsupported()),
-            };
+            if !args.is_empty() {
+                return Err(Failure("unexpected CLIF return value".into()));
+            }
+            return Ok(());
         }
         if let (Opcode::Store, [Value::Bits(value), addr]) = (op, args.as_slice()) {
             memory.store(s, addr, data.load_store_offset().unwrap(), value)?;
