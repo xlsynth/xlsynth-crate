@@ -10,9 +10,11 @@ use xlsynth_pir::{IrBits, IrValue};
 use super::{Join, Stage, TimedValue};
 use crate::ast::{BinaryOp, Type};
 use crate::check::{MAX_TYPE_SIZE, compatible};
+use crate::constexpr::{
+    AvailableFunctions, ConstantBinding, ConstantCallees, ConstantFunctions, ConstantUse,
+};
 use crate::typed::{
-    AvailableFunctions, CheckedBlock, CheckedEnum, CheckedStmtKind, ConstantBinding,
-    ConstantCallees, ConstantFunctions, ConstantUse, TypedExpr, TypedExprKind as K, bits,
+    CheckedBlock, CheckedEnum, CheckedStmtKind, TypedExpr, TypedExprKind as K, bits,
 };
 
 const MAX_CASES: usize = 64;

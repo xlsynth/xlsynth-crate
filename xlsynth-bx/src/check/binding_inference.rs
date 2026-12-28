@@ -8,7 +8,8 @@ use super::{
     ResultContext, StructTable,
 };
 use crate::ast::{Block, Expr, ForLoop, SourceNode, Stmt, Type};
-use crate::typed::{ConstantFunctions, TypedExprKind};
+use crate::constexpr::ConstantFunctions;
+use crate::typed::TypedExprKind;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;

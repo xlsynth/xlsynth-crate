@@ -6,6 +6,7 @@ pub mod ast;
 mod builtin;
 mod bx_import;
 pub mod check;
+mod constexpr;
 mod cycle_diagnostic;
 mod dslx_import;
 mod editor;

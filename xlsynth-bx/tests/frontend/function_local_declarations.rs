@@ -414,6 +414,35 @@ fn unrelated_local_declarations_preserve_callback_template_typechecking() {
 }
 
 #[test]
+fn specialized_helper_supplies_an_array_length_while_checking_its_caller()
+-> Result<(), Box<dyn Error>> {
+    let helpers = r#"
+fn padded_len<N: u32>() -> u32 { N + 1 }
+fn increment(x: u8) -> u8 { x + 1 }
+fn fill<F: fn(u8) -> u8>(x: u8) -> u8[3] {
+    let n = padded_len<2>();
+    type Row = u8[n];
+    Row:[x, F(x), ...]
+}
+"#;
+    // Even without a call to fill, checking Row must evaluate padded_len
+    // before F has a concrete target.
+    let unused = helpers.replace("padded_len<2>()", "padded_len<3>()");
+    assert_eq!(
+        check_module(&parse_module(&unused)?).unwrap_err(),
+        "fn 'fill': result: expected u8[3], got u8[4]"
+    );
+
+    let source = format!("{helpers}\nconst RESULT = fill<increment>(u8:7);");
+    let checked = check_module(&parse_module(&source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("[bits[8]:7, bits[8]:8, bits[8]:8]")?
+    );
+    Ok(())
+}
+
+#[test]
 fn abstract_callback_declarations_can_evaluate_specializations_from_lets()
 -> Result<(), Box<dyn Error>> {
     let helpers = r#"

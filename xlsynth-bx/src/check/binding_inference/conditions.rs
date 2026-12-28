@@ -13,8 +13,9 @@ use super::{
 };
 use crate::ast::{Expr, MatchArm, MatchPattern, ScopedSourceNodes, SourceNode, Type};
 use crate::check::{FunctionSpecializations, ImportResolver, StructTable};
+use crate::constexpr::ConstantUse;
 use crate::infer_literal::minimum_type;
-use crate::typed::{ConstantUse, TypedExpr, TypedExprKind};
+use crate::typed::{TypedExpr, TypedExprKind};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 

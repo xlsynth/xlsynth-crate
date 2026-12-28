@@ -16,8 +16,8 @@ use super::{
     dependency_order, source_type_nodes,
 };
 use crate::ast::{ConstAssert, ConstDef, EnumDef, ExternFn, Module, Type, TypeAlias};
-use crate::typed::BoundParametricValue;
-use crate::typed::{AvailableFunctions, PENDING_FUNCTION_PREFIX, constant_work};
+use crate::constexpr::AvailableFunctions;
+use crate::typed::{BoundParametricValue, PENDING_FUNCTION_PREFIX, constant_work};
 
 /// An actual callback resolved in the caller's scope. An import ID includes
 /// its concrete DSLX specialization as well as its declaring module.
