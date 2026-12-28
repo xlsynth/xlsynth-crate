@@ -91,6 +91,8 @@ library_sources! {
     "csr_mem_interface_block.bx" => CSR_MEM_INTERFACE_BLOCK_BX, csr_mem_interface_block_path;
     "delay.x" => DELAY_DSLX, delay_path;
     "delay_block.bx" => DELAY_BLOCK_BX, delay_block_path;
+    "delay_shift_reg.x" => DELAY_SHIFT_REG_DSLX, delay_shift_reg_path;
+    "delay_shift_reg_block.bx" => DELAY_SHIFT_REG_BLOCK_BX, delay_shift_reg_block_path;
     "delay_valid.x" => DELAY_VALID_DSLX, delay_valid_path;
     "delay_valid_block.bx" => DELAY_VALID_BLOCK_BX, delay_valid_block_path;
     "delay_valid_nr_block.bx" => DELAY_VALID_NR_BLOCK_BX, delay_valid_nr_block_path;

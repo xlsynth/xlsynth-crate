@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay_shift_reg_block::br_delay_shift_reg;
+
+#[test]
+block shift_from_reload() {
+    reg reinit: bool;
+    reg initial_value: u24;
+    reg shift_en: bool;
+    reg shift_in: u8;
+    let out = br_delay_shift_reg<3, 8>(reinit, initial_value, shift_en, shift_in);
+    let ports = (out.value, out.shift_out);
+    initial_value := 0x11_22_33;
+    reinit := false;
+    shift_en := false;
+    shift_in := 0x44;
+    tick!(rst: true);
+
+    // Shift the new load, not the previous contents. The oldest loaded byte
+    // is discarded before it can appear on shift_out.
+    initial_value := 0xaa_bb_cc;
+    reinit := true;
+    shift_en := true;
+    assert_eq(ports, (0x11_22_33, 0x11));
+    tick!();
+    assert_eq(ports, (0xbb_cc_44, 0xbb));
+    reinit := false;
+    shift_in := 0x55;
+    tick!();
+    assert_eq(ports, (0xcc_44_55, 0xcc));
+    shift_en := false;
+    tick!();
+    assert_eq(ports, (0xcc_44_55, 0xcc));
+    reinit := true;
+    tick!();
+    assert_eq(ports, (0xaa_bb_cc, 0xaa));
+
+    // Reset beats the same pair of requests and samples a different load.
+    initial_value := 0x77_88_99;
+    shift_en := true;
+    tick!(rst: true);
+    assert_eq(ports, (0x77_88_99, 0x77));
+}

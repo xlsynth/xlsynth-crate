@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use delay_shift_reg_block::br_delay_shift_reg;
+
+// Reset samples the live initial value. On all other edges a shift replaces
+// the only word, even when reinit is asserted.
+#[invariant]
+block one_stage(clk, rst, reinit: bool, initial_value: u1, shift_en: bool, shift_in: u1) -> bool {
+    let out = br_delay_shift_reg(reinit, initial_value, shift_en, shift_in);
+    reg expected: u1;
+    expected := if rst {
+        initial_value
+    } else if shift_en {
+        shift_in
+    } else if reinit {
+        initial_value
+    } else {
+        expected
+    };
+    out.value == expected && out.shift_out == expected
+}
+
+// Check all four requests and later resets. Reset loads the current three
+// bytes without shifting; neither output changes until the edge.
+#[invariant]
+block three_bytes(clk, rst, reinit: bool, initial_value: u24, shift_en: bool, shift_in: u8) -> bool {
+    let out = br_delay_shift_reg<3>(reinit, initial_value, shift_en, shift_in);
+    reg expected: u24;
+    expected := if rst {
+        initial_value
+    } else if reinit && shift_en {
+        initial_value[0+:u16] ++ shift_in
+    } else if reinit {
+        initial_value
+    } else if shift_en {
+        expected[0+:u16] ++ shift_in
+    } else {
+        expected
+    };
+    out.value == expected && out.shift_out == expected[16+:u8]
+}

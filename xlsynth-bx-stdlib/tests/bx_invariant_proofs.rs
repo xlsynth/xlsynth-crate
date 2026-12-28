@@ -340,6 +340,15 @@ fn delay_taps_follow_the_input_history() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn delay_shift_reg_tracks_loads_and_shifts() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "delay_shift_reg_invariant",
+        &["one_stage", "three_bytes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn delay_valid_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "delay_valid_invariant",

@@ -528,6 +528,12 @@ fn delay_taps_match_input_history_and_reset_fill() {
 }
 
 #[test]
+fn delay_shift_reg_selects_the_source_word_for_each_stage() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/delay_shift_reg_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(&path, &[xlsynth_bx_stdlib::modules_dir()]);
+}
+
+#[test]
 fn delay_valid_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_bx_stdlib::delay_valid_path(),
