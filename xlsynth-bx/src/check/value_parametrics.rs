@@ -3351,10 +3351,12 @@ const R = f(1, S{item:1});
         );
         // Reading the skipped scope's local K as the module constant would
         // hide a data-dependent cast width.
-        let runtime_width = format!("const K = u32:32; {source}").replace(
-            "let t = pending; t as u32",
-            "let K = pending as u32; pending as uN[K]",
-        );
+        let runtime_width = format!("const K = u32:32; {source}")
+            .replace("fn f", "#[allow(local_let_as_const)] fn f")
+            .replace(
+                "let t = pending; t as u32",
+                "let K = pending as u32; pending as uN[K]",
+            );
         let error = check_module(&parse_module(&runtime_width)?).unwrap_err();
         assert!(error.contains("unknown value 'pending'"), "{error}");
         Ok(())

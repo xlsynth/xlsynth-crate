@@ -995,9 +995,9 @@ use config::bump;
 const BOOT = config::state<81>(uN[81]:0x1_0000_0000_0000_0001);
 fn next(x: s8) -> s8 { bump(x) }
 fn nibble(x:u8) -> u4 {
-    let w = config::width();
-    let width = w;
-    x[0+:uN[width]]
+    const W = config::width();
+    const WIDTH = W;
+    x[0+:uN[WIDTH]]
 }
 pub block delay(clk, x:s8) -> s8 {
     let seed = next(s8:-4);

@@ -162,10 +162,10 @@ pub fn check_const_if(data: &[u8]) -> Result<(), String> {
     let first = flags & 1 != 0;
     let second = flags & 2 != 0;
     let block = flags & 4 != 0;
-    let (binding, guard) = if flags & 8 == 0 {
+    let (binding, guard) = if block || flags & 8 == 0 || matches!(family, 2..=4) {
         ("", "A")
     } else {
-        ("let choose_first = A;", "choose_first")
+        ("const CHOOSE_FIRST = A;", "CHOOSE_FIRST")
     };
     let (expression, valid) = conditional_body(family, flags, first, guard, cast_width);
     let signature = "choose<N:u32, A:bool, B:bool>";

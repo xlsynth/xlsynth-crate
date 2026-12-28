@@ -289,7 +289,10 @@ pub block delay(clk, data: uN[WIDTH][LANES]) -> uN[WIDTH][LANES] {
 fn body_dimensions_follow_lexical_shadowing() -> Result<(), Box<dyn Error>> {
     let declaration = "const W = u32:3;";
     let body = "let W = u32:4; let narrow: uN[W] = x as uN[W]; narrow as u8";
-    let bx = format!("{declaration} {}", bx_source("x:u8", "u8", body));
+    let bx = format!(
+        "{declaration}\n#[allow(local_let_as_const)]\n{}",
+        bx_source("x:u8", "u8", body)
+    );
     let dslx = format!("{declaration} {}", dslx_source("x:u8", "u8", body));
     let evaluator = ExpressionEvaluator::compile_block(
         &bx,

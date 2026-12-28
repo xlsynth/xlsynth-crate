@@ -29,37 +29,52 @@ enum Lane {
 }
 
 impl Patterns {
-    fn expressions(self) -> (&'static str, &'static str) {
+    /// Both selectors depend directly on the lane and the block parameter.
+    fn expressions(self, i: &str, lanes: usize) -> (String, String) {
+        let tag = format!("(({i} + SHIFT) % u32:5)");
+        let index = format!("({i} + u32:1) % u32:{lanes}");
         match self {
             Self::OverlappingRanges => (
-                r#"const match tag {
-                    u32:0..u32:2 => capture(xs[index]),
-                    u32:1..u32:4 => invert(xs[index]),
-                    _ => (xs[index], !xs[index])
-                }"#,
-                r#"const if tag < u32:2 { capture(xs[index]) }
-                   else if tag < u32:4 { invert(xs[index]) }
-                   else { (xs[index], !xs[index]) }"#,
+                format!(
+                    r#"const match {tag} {{
+                    u32:0..u32:2 => capture(xs[{index}]),
+                    u32:1..u32:4 => invert(xs[{index}]),
+                    _ => (xs[{index}], !xs[{index}])
+                }}"#
+                ),
+                format!(
+                    r#"const if {tag} < u32:2 {{ capture(xs[{index}]) }}
+                   else if {tag} < u32:4 {{ invert(xs[{index}]) }}
+                   else {{ (xs[{index}], !xs[{index}]) }}"#
+                ),
             ),
             Self::Alternatives => (
-                r#"const match tag {
-                    0 | 3 => capture(xs[index]),
-                    1 | 4 => invert(xs[index]),
-                    _ => (xs[index], !xs[index])
-                }"#,
-                r#"const if tag == u32:0 || tag == u32:3 { capture(xs[index]) }
-                   else if tag == u32:1 || tag == u32:4 { invert(xs[index]) }
-                   else { (xs[index], !xs[index]) }"#,
+                format!(
+                    r#"const match {tag} {{
+                    0 | 3 => capture(xs[{index}]),
+                    1 | 4 => invert(xs[{index}]),
+                    _ => (xs[{index}], !xs[{index}])
+                }}"#
+                ),
+                format!(
+                    r#"const if {tag} == u32:0 || {tag} == u32:3 {{ capture(xs[{index}]) }}
+                   else if {tag} == u32:1 || {tag} == u32:4 {{ invert(xs[{index}]) }}
+                   else {{ (xs[{index}], !xs[{index}]) }}"#
+                ),
             ),
             Self::TupleBindings => (
-                r#"const match (tag, index) {
+                format!(
+                    r#"const match ({tag}, {index}) {{
                     (0, lane) => capture(xs[lane]),
                     (1, lane) => invert(xs[lane]),
-                    _ => (xs[index], !xs[index])
-                }"#,
-                r#"const if tag == u32:0 { capture(xs[index]) }
-                   else if tag == u32:1 { invert(xs[index]) }
-                   else { (xs[index], !xs[index]) }"#,
+                    _ => (xs[{index}], !xs[{index}])
+                }}"#
+                ),
+                format!(
+                    r#"const if {tag} == u32:0 {{ capture(xs[{index}]) }}
+                   else if {tag} == u32:1 {{ invert(xs[{index}]) }}
+                   else {{ (xs[{index}], !xs[{index}]) }}"#
+                ),
             ),
         }
     }
@@ -187,7 +202,8 @@ pub fn check_structural_const_match(data: &[u8]) -> Result<(), String> {
         1 + (flags / 5) % 5
     };
     let active_low = flags & 128 != 0;
-    let (matched, chained) = patterns.expressions();
+    let i = if placement == 0 { "u32:0" } else { "i" };
+    let (matched, chained) = patterns.expressions(i, lanes);
     let mut source = format!(
         r#"#![allow(block_reset_signal)]
 type Word = uN[{width}];
@@ -199,17 +215,13 @@ block invert(clk, x: Word) -> Pair {{ reg q: Word = Word:1; q := !x; (q, !q) }}
 "#
     );
     for (name, expr) in [("matched", matched), ("chained", chained)] {
-        let bindings =
-            format!("let tag = (i + SHIFT) % u32:5; let index = (i + u32:1) % u32:{lanes};");
         let body = match placement {
-            0 => format!("let i = u32:0; {bindings} let pair: Pair = {expr}; [pair]"),
+            0 => format!("let pair: Pair = {expr}; [pair]"),
             1 => format!(
-                "unroll_for! (i, acc) in u32:0..u32:{lanes} {{ {bindings} let pair = {expr}; update(acc, i, pair) }}(zero!<Pairs>())"
+                "unroll_for! (i, acc) in u32:0..u32:{lanes} {{ let pair = {expr}; update(acc, i, pair) }}(zero!<Pairs>())"
             ),
-            2 => format!(
-                "unroll_map! i in u32:0..u32:{lanes} {{ {bindings} let (a, b) = {expr}; (a, b) }}"
-            ),
-            _ => format!("unroll_map! i in u32:0..u32:{lanes} {{ {bindings} {expr} }}"),
+            2 => format!("unroll_map! i in u32:0..u32:{lanes} {{ let (a, b) = {expr}; (a, b) }}"),
+            _ => format!("unroll_map! i in u32:0..u32:{lanes} {{ {expr} }}"),
         };
         source.push_str(&format!("#[allow(combinational_block)]\nblock {name}<SHIFT: u32>(clk, xs: Lanes) -> Pairs {{ {body} }}\n"));
     }

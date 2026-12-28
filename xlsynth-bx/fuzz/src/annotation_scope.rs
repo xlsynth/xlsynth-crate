@@ -122,6 +122,8 @@ fn compare_position(
     let native = format!("{declarations}\nfn {template}\nconst LATER = u32:3;");
     let bx_template = if matches!(position, Position::BlockResult | Position::BlockInput) {
         format!("{declarations}\nblock {template}\nconst LATER = u32:3;")
+    } else if matches!(position, Position::LetInAlias) {
+        format!("{declarations}\n#[allow(local_let_as_const)]\nfn {template}\nconst LATER = u32:3;")
     } else {
         native.clone()
     };

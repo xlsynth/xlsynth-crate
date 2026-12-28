@@ -29,6 +29,38 @@ fn run(source: &str) -> Result<BxTestReport, String> {
 }
 
 #[test]
+fn quickcheck_signature_precedes_shadowing_body_lets() -> Result<(), String> {
+    let report = run(r#"
+const N = u32:4;
+#[quickcheck] block property(x: uN[N]) -> bool {
+    let N = x;
+    N == x
+}
+"#)?;
+    assert_eq!(report.tests[0].failure, None);
+    Ok(())
+}
+
+#[test]
+fn clocked_const_guards_see_forward_helpers_that_shadow_builtins() -> Result<(), String> {
+    let source = r#"
+#[test] block clocked() {
+    let n = u32:3;
+    let y = const if array_size(n) == 3 { true } else { false };
+    assert_eq(y, true);
+}
+fn array_size(n: u32) -> u32 { n }
+"#;
+    assert_eq!(
+        run(source).unwrap_err(),
+        "suite.bx: test 'clocked': compile-time expression captures let binding 'n'; use a const binding or #[allow(local_let_as_const)]"
+    );
+    let report = run(&format!("#[allow(local_let_as_const)]{source}"))?;
+    assert_eq!(report.tests[0].failure, None);
+    Ok(())
+}
+
+#[test]
 fn source_test_assertions_accept_trailing_commas() -> Result<(), String> {
     let report = run(r#"
 #[test] fn pure() {

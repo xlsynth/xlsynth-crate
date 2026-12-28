@@ -13,8 +13,7 @@ fn block_assertions_check_each_specialization_and_emit_no_hardware() -> Result<(
 const MAX_WIDTH = u32:16;
 fn positive<N: u32>() -> bool { N > u32:0 }
 block stage<T, N: u32>(clk, x: T) -> T {
-    let width = bit_count<T>();
-    const_assert!(width <= MAX_WIDTH);
+    const_assert!(bit_count<T>() <= MAX_WIDTH);
     const_assert!(positive<N>());
     reg q: T;
     q := x;
@@ -40,7 +39,7 @@ block stage<T, N: u32>(clk, x: T) -> T {
             assert_eq!(compiled?.to_string(), baseline.to_string());
         } else {
             let error = compiled.unwrap_err();
-            let line = if second.contains("u17") { 6 } else { 7 };
+            let line = if second.contains("u17") { 5 } else { 6 };
             assert!(
                 error.contains(&format!("{line}:5: const_assert!: predicate is false")),
                 "{error}"
@@ -74,10 +73,10 @@ block stage<N:u32, F:fn(u32)->bool>(clk, x:u8)->u8 {
 
 #[test]
 fn block_assertion_requires_a_visible_boolean_constant() -> Result<(), String> {
-    let source = r#"block stage(clk, x: bool) -> bool {
+    let source = r#"const FLAGS = (true, false);
+block stage(clk, x: bool) -> bool {
     reg q: bool = true;
     let w: bool;
-    let (known, other) = (true, false);
     const_assert!(PREDICATE);
     let later = true;
     w = x;
@@ -85,8 +84,8 @@ fn block_assertion_requires_a_visible_boolean_constant() -> Result<(), String> {
     q
 }"#;
     for (predicate, expected) in [
-        ("known && !other", None),
-        ("if true { known } else { q }", None),
+        ("FLAGS.0 && !FLAGS.1", None),
+        ("if true { FLAGS.0 } else { q }", None),
         ("false", Some("predicate is false")),
         ("x", Some("compile-time constant")),
         ("q", Some("compile-time constant")),
@@ -123,7 +122,8 @@ fn block_assertion_requires_a_visible_boolean_constant() -> Result<(), String> {
 
 #[test]
 fn block_let_shadowing_preserves_earlier_dimensions_and_constant_values() -> Result<(), String> {
-    let source = r#"block stage(width: u32) -> u32 {
+    let source = r#"#[allow(local_let_as_const)]
+block stage(width: u32) -> u32 {
     let input = width;
     let width = u32:3;
     let first: uN[width] = 7;
@@ -137,14 +137,14 @@ fn block_let_shadowing_preserves_earlier_dimensions_and_constant_values() -> Res
     let dynamic = source.replace("first == u3:7 && second == u5:31", "width == u32:5");
     assert_eq!(
         check_module(&parse_module(&dynamic)?).unwrap_err(),
-        "block 'stage': 8:5: const_assert!: predicate must evaluate to a compile-time constant"
+        "block 'stage': 9:5: const_assert!: predicate must evaluate to a compile-time constant"
     );
     Ok(())
 }
 
 #[test]
 fn assertion_rechecks_dependencies_of_a_block_let_annotation() -> Result<(), String> {
-    let source = r#"
+    let source = r#"#[allow(local_let_as_const)]
 block stage(clk, x: bool) -> bool {
     let width = { let n = u32:3; x; n };
     let word: uN[width] = 0;

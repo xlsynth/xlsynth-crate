@@ -298,9 +298,9 @@ in BX, bind them separately and write `left == right`. A named scalar
 constant can appear more than once in a pattern, as in `(TAG, .., TAG)`.
 Arms joined with `|` can use wildcards and constant patterns. A visible
 constant in a tuple pattern continues to match its value.
-In BX, a field bound from a compile-time tuple
-can also be used in an arm's `const_assert!` or `const if`, just like a
-destructured `let`. The pinned DSLX frontend rejects that direct use.
+In BX, a field bound by matching a compile-time tuple can also be used in
+an arm's `const_assert!` or `const if`. The pinned DSLX frontend rejects
+that direct use.
 
 ## Module constants
 
@@ -334,10 +334,38 @@ compile-time arguments. For example, after `use config;`, a block can write
 `reg q: u8 = config::initial_value();`. DSLX evaluates the imported helper
 using its own constexpr rules. Extern calls require runtime evaluation.
 
+### Bindings in compile-time expressions
+
+Use `const`, not `let`, to name a value that a type expression, a `const`
+initializer, a `const_assert!` predicate, a `const if` condition, or a
+`const match` subject will read. BX checks this rule before folding, even
+when a `let` has a literal initializer. By convention, name constants in
+`SHOUTY_CAPS`. In a block, use value parametrics, module constants, or
+write the expression directly.
+
+```text
+fn fill<N: u32>(x: u8) -> u8[N] {
+    const LEN = N;
+    const_assert!(LEN > 0);
+    type Row = u8[LEN];
+    Row:[x, ...]
+}
+```
+
+This rule concerns values read from the surrounding scope. A temporary
+inside the expression, as in `const_assert!({ let n = u32:3; n > 0 });`,
+is fine. So is `array_size(xs)` on a let-bound array: it reads the declared
+shape, not the array's value. A selected branch can still use runtime data.
+
+For DSLX compatibility, put `#[allow(local_let_as_const)]` on the declaration
+containing the use. This permits a local `let` only when BX can evaluate its
+value at compile time. The allowance does not extend to callers or callees.
+On tests and invariants, put the allowance before `#[test]`, `#[quickcheck]`,
+or `#[invariant]`. Module-level bindings still require `const`.
+
 ### Compile-time conditionals
 
-`const if` selects a function or block expression at compile time. BX follows
-the rules exercised by the pinned DSLX implementation.
+`const if` selects a function or block expression at compile time.
 
 - BX parses both arms. Even a skipped arm must use valid syntax and refer to
   names visible in its lexical scope. For a known struct, BX also rejects
@@ -923,11 +951,11 @@ Use an explicit binding type when its only width constraint comes from
 a compile-time arm selected by an individual unrolled iteration's element.
 
 Use `const NAME = expression;` or `const NAME: Type = expression;` inside a
-function to require a compile-time value. The initializer can read preceding
-constants, compile-time `let` values, and the function's parametric bindings.
-For example, `let n = width(); const W = n;` is valid if BX can evaluate
-`width()` at compile time. In an elaborated scope, an initializer that needs
-a runtime input is invalid even when the constant is unused.
+function to require a compile-time value. For example, write
+`const W = width();` rather than `let n = width(); const W = n;`.
+See [bindings in compile-time expressions](#bindings-in-compile-time-expressions).
+In an elaborated scope, an initializer that needs a runtime input is invalid
+even when the constant is unused.
 Use `type Name = Type;` to give a concrete type a local alias. Each function
 specialization resolves its own constants and aliases. For a parametric
 struct, supply the bindings needed to make its type concrete, as in
@@ -2961,7 +2989,7 @@ pub block pipeline(clk, data: u8) -> u8 {
 
 The assertion makes a zero-stage instantiation a compile error. Its predicate
 can read a value parametric, a type property such as `bit_count<T>()`, or a
-preceding compile-time `let`. Input signals and register contents have runtime
+module constant. Input signals and register contents have runtime
 values, including registers with constant reset values.
 
 Value arguments can be literals, constant names, or braced expressions such as

@@ -178,6 +178,28 @@ extern fn S::to_bits(x: u16) -> u16;
 }
 
 #[test]
+fn array_size_in_a_const_guard_precedes_a_later_imported_type() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let paths = [dir.path()];
+    let options = search_paths(&paths);
+    write_module(dir.path(), "native.x", "pub type array_size = u32;")?;
+    let source = r#"
+pub block b(xs: u8[3]) -> bool {
+    let a = xs;
+    const if array_size(a) == 3 { true } else { false }
+}
+use native::{array_size};
+"#;
+    check_source_with_options(source, &options)?;
+    write_module(dir.path(), "lib.bx", source)?;
+    check_source_with_options(
+        "use lib; block main(xs: u8[3]) -> bool { let y = lib::b(xs); y }",
+        &options,
+    )?;
+    Ok(())
+}
+
+#[test]
 fn to_bits_map_uses_the_builtin_before_later_type_names() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let paths = [dir.path()];
@@ -1165,7 +1187,7 @@ pub fn widen<N: u32, W: u32 = {N + STEP}>(x: uN[N]) -> uN[W] {
     (x as uN[W]) + (STEP as uN[W])
 }
 pub fn narrow<N: u32>(x: uN[N]) -> u5 {
-    let N = u32:3;
+    const N = u32:3;
     widen<N>(x as uN[N])
 }
 "#,

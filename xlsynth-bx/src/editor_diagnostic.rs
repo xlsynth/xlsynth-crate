@@ -46,9 +46,9 @@ impl EditorDiagnostic {
             let start = byte_offset(source, position)?;
             let spelling = match warning.kind {
                 BxWarningKind::UselessStructSplat => "..",
-                BxWarningKind::CombinationalBlock | BxWarningKind::MissingBlockTiming => {
-                    declaration
-                }
+                BxWarningKind::CombinationalBlock
+                | BxWarningKind::MissingBlockTiming
+                | BxWarningKind::LocalLetAsConst => declaration,
             };
             source[start..].starts_with(spelling).then_some(SourceSpan {
                 start,

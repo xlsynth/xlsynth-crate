@@ -141,9 +141,9 @@ fn type_arguments_refer_to_the_outer_scope() -> Result<(), Box<dyn Error>> {
     let source = r#"
 struct Packet<T: type, N: u32> { tag: uN[N], data: T }
 fn unpack(p: Packet<u8, 4>) -> (u8, u4) {
-    let n = u32:4;
-    let Packet<u8, n> { data, tag: n } = p;
-    (data, n)
+    const N = u32:4;
+    let Packet<u8, N> { data, tag: N } = p;
+    (data, N)
 }
 "#;
     let package = compile(source, empty_package("mixed"), ResetBehavior::default())?;

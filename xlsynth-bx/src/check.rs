@@ -2851,6 +2851,7 @@ fn check_sources_impl(
             ));
         }
     }
+    source_patterns::check_const_bindings(module, tests.is_some(), &declarations, &resolver)?;
     let mut harness_names = Vec::new();
     let mut invariant_harnesses = Vec::new();
     if let Some(suite) = &mut tests {

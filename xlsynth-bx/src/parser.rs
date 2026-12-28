@@ -487,9 +487,11 @@ enum DeclarationAttributes {
     Test {
         quickcheck: Option<QuickCheckCases>,
         keyword: usize,
+        allowed: BTreeSet<BxWarningKind>,
     },
     Invariant {
         keyword: usize,
+        allowed: BTreeSet<BxWarningKind>,
     },
     Ordinary {
         allowed_warnings: BTreeSet<BxWarningKind>,
@@ -1788,14 +1790,20 @@ impl<'s> Parser<'s> {
                 DeclarationAttributes::Test {
                     quickcheck,
                     keyword,
+                    allowed,
                 } => {
                     let test = self.with_name_scope(|p| p.test_declaration(quickcheck, keyword))?;
                     self.finish_item();
+                    if !allowed.is_empty() {
+                        module
+                            .declaration_allowances
+                            .insert(test.name.clone(), allowed);
+                    }
                     module.declaration_order.push(test.name.clone());
                     module.tests.push(test);
                     continue;
                 }
-                DeclarationAttributes::Invariant { keyword } => {
+                DeclarationAttributes::Invariant { keyword, allowed } => {
                     let start = self.pos;
                     if !self.eat("block") {
                         return Err(self.error("expected private block after #[invariant]"));
@@ -1804,7 +1812,7 @@ impl<'s> Parser<'s> {
                     let position = self.position_at(self.tokens[self.pos].start);
                     let mut lemmas = Vec::new();
                     let block = self.with_name_scope(|p| {
-                        p.block(false, position, BTreeSet::new(), Some(&mut lemmas))
+                        p.block(false, position, allowed, Some(&mut lemmas))
                     })?;
                     self.finish_item();
                     let mut labels = HashSet::new();
@@ -1856,10 +1864,12 @@ impl<'s> Parser<'s> {
                 })?;
                 module.declaration_order.push(block.name.clone());
                 module.blocks.push(block);
-            } else if allowed_warnings
-                .iter()
-                .any(|&kind| kind != BxWarningKind::UselessStructSplat)
-            {
+            } else if allowed_warnings.iter().any(|kind| {
+                matches!(
+                    kind,
+                    BxWarningKind::CombinationalBlock | BxWarningKind::MissingBlockTiming
+                )
+            }) {
                 return Err(self.error("expected a block definition after #[allow(...)]"));
             } else if self.eat("fn") {
                 self.begin_item(start, self.pos, public);
@@ -1939,7 +1949,10 @@ impl<'s> Parser<'s> {
                 }
                 continue;
             } else if is_const_assert {
-                if !allowed_warnings.is_empty() {
+                if allowed_warnings
+                    .iter()
+                    .any(|&kind| kind != BxWarningKind::LocalLetAsConst)
+                {
                     return Err(self.error("a const_assert! declaration cannot have an attribute"));
                 }
                 self.pos += 1;
@@ -2196,7 +2209,10 @@ impl<'s> Parser<'s> {
                     return Err(self.error("#[derive(...)] requires a struct declaration"));
                 }
                 self.pos += 1;
-                if !allowed.is_empty() {
+                if allowed
+                    .iter()
+                    .any(|&kind| kind != BxWarningKind::LocalLetAsConst)
+                {
                     return Err(self.error("BX warning allowances apply to hardware declarations"));
                 }
                 let quickcheck = if name == "quickcheck" {
@@ -2207,39 +2223,46 @@ impl<'s> Parser<'s> {
                 self.expect("]")?;
                 self.record_attribute(start);
                 if name == "invariant" {
-                    return Ok(DeclarationAttributes::Invariant { keyword });
+                    return Ok(DeclarationAttributes::Invariant { keyword, allowed });
                 }
                 return Ok(DeclarationAttributes::Test {
                     quickcheck,
                     keyword,
+                    allowed,
                 });
             }
-            self.expect("allow")?;
-            self.expect("(")?;
-            if self.peek(0) == ")" {
-                return Err(self.error("expected a BX warning name in #[allow(...)]"));
-            }
-            loop {
-                let name = self.peek(0);
-                if name == "block_reset_signal" {
-                    return Err(self.error("use #![allow(block_reset_signal)] at module scope"));
-                }
-                let warning = BxWarningKind::from_name(name)
-                    .ok_or_else(|| self.error("unknown BX warning in #[allow(...)]"))?;
-                self.pos += 1;
-                allowed.insert(warning);
-                if !self.eat(",") || self.peek(0) == ")" {
-                    break;
-                }
-            }
-            self.expect(")")?;
-            self.expect("]")?;
+            self.allowance(&mut allowed)?;
             self.record_attribute(start);
         }
         Ok(DeclarationAttributes::Ordinary {
             allowed_warnings: allowed,
             derives,
         })
+    }
+
+    /// Parse an item allowance after its opening bracket.
+    fn allowance(&mut self, allowed: &mut BTreeSet<BxWarningKind>) -> Result<(), String> {
+        self.expect("allow")?;
+        self.expect("(")?;
+        if self.peek(0) == ")" {
+            return Err(self.error("expected a BX warning name in #[allow(...)]"));
+        }
+        loop {
+            let name = self.peek(0);
+            if name == "block_reset_signal" {
+                return Err(self.error("use #![allow(block_reset_signal)] at module scope"));
+            }
+            let warning = BxWarningKind::from_name(name)
+                .ok_or_else(|| self.error("unknown BX warning in #[allow(...)]"))?;
+            self.pos += 1;
+            allowed.insert(warning);
+            if !self.eat(",") || self.peek(0) == ")" {
+                break;
+            }
+        }
+        self.expect(")")?;
+        self.expect("]")?;
+        Ok(())
     }
 
     /// Flatten a use tree in source order. BX also permits module aliases,
@@ -2621,12 +2644,30 @@ impl<'s> Parser<'s> {
         self.record_signature(Some(target_token));
         self.expect("{")?;
         while !self.eat("}") {
+            let mut allowed = BTreeSet::new();
+            while self.eat("#") {
+                let start = self.pos - 1;
+                self.expect("[")?;
+                self.allowance(&mut allowed)?;
+                if allowed
+                    .iter()
+                    .any(|&kind| kind != BxWarningKind::LocalLetAsConst)
+                {
+                    return Err(self.error("expected #[allow(local_let_as_const)] on a method"));
+                }
+                self.record_attribute(start);
+            }
             let start = self.pos;
             let public = self.eat("pub");
             self.expect("fn")?;
             self.begin_item(start, self.pos, public);
             let index = module.declaration_order.len();
             self.add_function(module, public, Some(target))?;
+            if !allowed.is_empty() {
+                module
+                    .declaration_allowances
+                    .insert(module.declaration_order[index].clone(), allowed);
+            }
             self.finish_item();
             self.record_overwritten_types(module, index);
         }

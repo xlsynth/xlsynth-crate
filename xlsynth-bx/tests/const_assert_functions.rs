@@ -10,13 +10,13 @@ const OK = true;
 fn within(x: u32) -> bool { x < u32:4 }
 fn checked(x: u8) -> u8 {
     const_assert!(OK);
-    let inside = within(u32:3);
+    const INSIDE = within(u32:3);
     if false {
-        let OK = inside;
+        const OK = INSIDE;
         const_assert!(OK);
         x
     } else {
-        const_assert!({ let value = (x, inside); value.1 });
+        const_assert!({ let value = (x, INSIDE); value.1 });
         x
     }
 }
@@ -25,11 +25,11 @@ fn checked(x: u8) -> u8 {
     let error = check_module(&parse_module(source)?).unwrap_err();
     assert!(error.contains("12:9: const_assert!"), "{error}");
     check_module(&parse_module(
-        &source.replace("(x, inside)", "(u8:0, inside)"),
+        &source.replace("(x, INSIDE)", "(u8:0, INSIDE)"),
     )?)?;
     for invalid in [
-        "fn f() { const_assert!(later); let later = true; }",
-        "fn f(x:bool) { let v = true; { let v = x; const_assert!(v); }; }",
+        "fn f() { const_assert!(LATER); const LATER = true; }",
+        "#[allow(local_let_as_const)] fn f(x:bool) { let v = true; { let v = x; const_assert!(v); }; }",
         "fn f() { if false { const_assert!(false); } }",
         "fn f() { match false { true => { const_assert!(false); }, _ => () } }",
     ] {
@@ -49,7 +49,7 @@ fn assertions_require_one_boolean_and_a_semicolon() -> Result<(), String> {
         let source = format!("fn f() {{ const_assert!({predicate}); }}");
         assert!(check_module(&parse_module(&source)?).is_err(), "{source}");
     }
-    let zero = parse_module("fn f() { let b = 0; const_assert!(b); }")?;
+    let zero = parse_module("fn f() { const B = 0; const_assert!(B); }")?;
     assert!(check_module(&zero).is_err());
     for invalid in [
         "fn f() { const_assert!(true) }",
@@ -83,11 +83,13 @@ fn predicates_follow_dslx_constexpr_control_flow() -> Result<(), String> {
             true,
         ),
     ] {
-        for statement in [
-            format!("const_assert!({predicate});"),
-            format!("let p = {predicate}; const_assert!(p);"),
+        for function in [
+            format!("fn f(x: bool) {{ const_assert!({predicate}); }}"),
+            format!(
+                "#[allow(local_let_as_const)] fn f(x: bool) {{ let p = {predicate}; const_assert!(p); }}"
+            ),
         ] {
-            let source = format!("{declarations} fn f(x: bool) {{ {statement} }}");
+            let source = format!("{declarations} {function}");
             let checked = check_module(&parse_module(&source)?);
             assert_eq!(checked.is_ok(), valid, "{source}: {:?}", checked.err());
         }
@@ -260,6 +262,7 @@ fn constexpr_bytecode_checks_initializers_on_the_selected_path() -> Result<(), S
 fn specialized_lets_replay_helpers_with_dslx_semantics() -> Result<(), String> {
     let source = r#"
 fn read_at(i: u32) -> bool { [u8:1, u8:2][i]; true }
+#[allow(local_let_as_const)]
 fn guard<N: u32>() {
     if false {
         let first = read_at(N % u32:3);
@@ -347,6 +350,7 @@ fn aggregate_projections_keep_their_initializer_constexpr_dependencies() -> Resu
 struct Pair {{ a: u8, b: u8 }}
 const WORDS = (u8:1, u8:2);
 const FIELDS = Pair {{ a: u8:1, b: u8:2 }};
+#[allow(local_let_as_const)]
 fn check(x: u8) {{ {body} }}
 "#
         );
@@ -386,7 +390,9 @@ fn constexpr_calls_queue_independent_lets_on_the_selected_path() -> Result<(), S
 
 #[test]
 fn assertion_expression_statements_queue_outer_lets() -> Result<(), String> {
-    let mut source = String::from("fn identity(x: bool) -> bool { x } fn check(x: bool) {");
+    let mut source = String::from(
+        "fn identity(x: bool) -> bool { x } #[allow(local_let_as_const)] fn check(x: bool) {",
+    );
     for i in 0..1000 {
         source.push_str(&format!("let b{i} = identity(true);"));
     }
