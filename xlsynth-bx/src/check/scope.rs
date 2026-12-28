@@ -11,9 +11,9 @@ use crate::ast::{
     LetBinding, MatchArm, MatchPattern, ScopeStatement, SourceNode, Stmt, StructArgument,
     UnrollMap, WidthSliceType,
 };
+use crate::constexpr::{ConstantBinding, ConstantUse};
 use crate::infer_literal::{BindingWidths, WidthLookup, binding_widths_using, has_common_bit_type};
-use crate::typed::TEST_DISCARD_PREFIX;
-use crate::typed::{CONSTEXPR_PREFIX, ConstantBinding, ConstantUse, DEFERRED_CALLBACK_VALUE};
+use crate::typed::{CONSTEXPR_PREFIX, DEFERRED_CALLBACK_VALUE, TEST_DISCARD_PREFIX};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;

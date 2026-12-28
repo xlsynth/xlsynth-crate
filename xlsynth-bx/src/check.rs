@@ -19,6 +19,9 @@ use crate::ast::{
     StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
 };
 use crate::bx_import::library_subject;
+use crate::constexpr::{
+    ConstantBinding, ConstantCallees, ConstantFailure, ConstantFunctions, ConstantUse,
+};
 use crate::dslx_import::ImportResolver;
 use crate::import_structs::{CapturedSources, ImportBackend, TypeCapture};
 use crate::infer_literal::{
@@ -62,8 +65,7 @@ mod value_parametrics;
 pub use crate::builtin::BuiltinOp;
 pub use crate::typed::TypedMatchPattern as ScalarPattern;
 use crate::typed::{
-    BoundParametricValue, ConstantBinding, ConstantCallees, ConstantFailure, ConstantFunctions,
-    ConstantUse, TupleWork, TypedExprKind as K, array_storage_work, bits,
+    BoundParametricValue, TupleWork, TypedExprKind as K, array_storage_work, bits,
     check_materialization_work, repr_bits, scalar_value_work,
 };
 pub use crate::typed::{
@@ -3911,7 +3913,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 expr_use,
                 ConstantCallees {
                     local: ctx.functions.as_deref_mut(),
-                    imports: Some(ctx.imports),
+                    imports: Some(&mut |id, args| ctx.imports.evaluate_constant_call(id, args)),
                 },
                 ctx.enums,
             ) {

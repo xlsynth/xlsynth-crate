@@ -48,9 +48,10 @@ use xlsynth_pir::IrValue;
 
 use super::{CheckFailure, StructTable};
 use crate::ast::{BinaryOp, OutputCycles, Param, Type};
+use crate::constexpr::AvailableFunctions;
 use crate::typed::{
-    AvailableFunctions, CheckedBlock, CheckedStmt, CheckedStmtKind, TypedExpr, TypedExprKind as K,
-    TypedMatchArm, is_constexpr_only_name,
+    CheckedBlock, CheckedStmt, CheckedStmtKind, TypedExpr, TypedExprKind as K, TypedMatchArm,
+    is_constexpr_only_name,
 };
 
 mod cases;
