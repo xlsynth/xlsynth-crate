@@ -90,6 +90,7 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_counter_decr`](modules/counter_decr_block.bx) — Decrements a bounded count and exposes the projected value.
 - [`br_delay`](modules/delay_block.bx) — Delays a word with resettable stages and exposes every tap.
 - [`br_delay_nr`](modules/delay_block.bx) — Delays a word with unreset stages and exposes every tap.
+- [`br_delay_shift_reg`](modules/delay_shift_reg_block.bx) — Shifts either the stored words or a new parallel load.
 - [`br_delay_valid`](modules/delay_valid_block.bx) — Delays data and validity together, clearing registered valids on reset.
 - [`br_delay_valid_nr`](modules/delay_valid_nr_block.bx) — Delays data and validity without reset.
 
