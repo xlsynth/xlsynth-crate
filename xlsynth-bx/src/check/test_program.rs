@@ -176,9 +176,9 @@ impl<'m> BodyChecker<'_, 'm> {
         }
         if self.decls.has_asserting_helpers {
             let roots = test.statements.iter().map(super::SourceNode::TestStatement);
-            self.prepare_assertion_guards(roots.clone().collect());
+            self.prepare_assertion_guards(roots.collect());
             if self.assertion_guards.enabled() {
-                ports.site_order = site_order(roots);
+                ports.site_order = site_order(crate::ast::test_runtime_roots(&test.statements));
             }
         }
         let body =
