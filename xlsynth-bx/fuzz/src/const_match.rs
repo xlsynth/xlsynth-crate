@@ -73,8 +73,7 @@ fn match_case(family: u8, subject: &str, selector: u8, literal: u8) -> MatchCase
         ),
         6 => (
             format!(
-                r#"let neg = -(({subject} as s3) + s3:1);
-                const match neg {{ s3:-4..s3:-2 => !x, s3:-3..s3:0 => x, _ => x ^ uN[N]:1 }}"#
+                "const match {subject} {{ s3:-4..s3:-2 => !x, s3:-3..s3:0 => x, _ => x ^ uN[N]:1 }}"
             ),
             true,
         ),
@@ -82,9 +81,7 @@ fn match_case(family: u8, subject: &str, selector: u8, literal: u8) -> MatchCase
             declarations
                 .push_str("\nenum Mode:u2 { Keep=u2:0, Swap=u2:1, Invert=u2:2, Plus=u2:3 }");
             (
-                format!(
-                    "let mode = {subject} as Mode; const match mode {{ Mode::Keep | Mode::Plus => !x, _ => x }}"
-                ),
+                format!("const match {subject} {{ Mode::Keep | Mode::Plus => !x, _ => x }}"),
                 true,
             )
         }
@@ -95,9 +92,7 @@ fn match_case(family: u8, subject: &str, selector: u8, literal: u8) -> MatchCase
                 "\nconst HIGH = {high}; const LOW = uN[129]:{literal};"
             ));
             (
-                format!(
-                    "let key = if {subject} == u2:0 {{ HIGH }} else {{ LOW }}; const match key {{ LOW => x, HIGH => !x }}"
-                ),
+                format!("const match {subject} {{ LOW => x, HIGH => !x }}"),
                 true,
             )
         }
@@ -183,34 +178,55 @@ pub fn check_const_match(data: &[u8]) -> Result<(), String> {
     let block = flags & 4 != 0;
     let width = usize::from(bytes.next().unwrap() % 129) + 1;
     let literal = bytes.next().unwrap();
-    let (setup, subject) = match (flags >> 3) % 4 {
-        0 => ("", "S"),
-        1 => ("let tag = S;", "tag"),
-        2 if block => ("let tag = flip(S) ^ u2:1;", "tag"),
-        2 => ("const TAG = S;", "TAG"),
-        _ => ("let tag = flip(flip(S));", "tag"),
+    // Block selectors are u32 parameters. Keep the two-bit conversion
+    // inside the subject since only function bodies can declare constants.
+    let (signature, selector_type, value) = if block {
+        ("choose<N:u32, K:u32>", "u32", "(K as u2)")
+    } else {
+        ("choose<N:u32, S:u2>", "u2", "S")
+    };
+    let variant = (flags >> 3) % 4;
+    let tag = match variant {
+        2 => format!("(flip({value}) ^ u2:1)"),
+        3 => format!("flip(flip({value}))"),
+        _ => value.to_owned(),
+    };
+    let tag = match family {
+        6 => format!("(-(({tag} as s3) + s3:1))"),
+        7 => format!("({tag} as Mode)"),
+        8 => format!("(if {tag} == u2:0 {{ HIGH }} else {{ LOW }})"),
+        _ => tag,
+    };
+    // Pinned DSLX can lose the type of a parametric in a match on an
+    // inline cast. Name computed selectors in the function form.
+    let (setup, subject) = if !block && variant == 0 && !matches!(family, 6..=8) {
+        (String::new(), "S")
+    } else {
+        (format!("const TAG = {tag};"), "TAG")
     };
     let MatchCase {
         declarations,
         expression,
         valid,
     } = match_case(family, subject, selector, literal);
-    // BX block scalar value parameters have type u32 or bool. Both templates
-    // match the same two-bit selector after binding the concrete argument.
-    let (signature, selector_type, prefix) = if block {
-        ("choose<N:u32, K:u32>", "u32", "let S = K as u2;")
+    let template = format!("{{ {setup}\n{expression} }}");
+    // Family 19 contrasts a discarded runtime input in a preceding let
+    // with family 18's runtime input inside the match subject itself.
+    let allowance = if family == 19 {
+        "#[allow(local_let_as_const)]\n"
     } else {
-        ("choose<N:u32, S:u2>", "u2", "")
+        ""
     };
-    let template = format!("{{ {prefix}\n{setup}\n{expression} }}");
-    let mut functions = format!("{declarations}\nfn {signature}(x:uN[N]) -> uN[N] {template}");
-    let bx_decls = if block {
+    let function = format!("fn {signature}(x:uN[N]) -> uN[N] {template}");
+    let bx_decl = if block {
+        let body = match_case(family, &tag, selector, literal).expression;
         format!(
-            "{declarations}\n#[allow(combinational_block)]\nblock {signature}(clk, x:uN[N]) -> uN[N] {template}"
+            "#[allow(combinational_block)]\nblock {signature}(clk, x:uN[N]) -> uN[N] {{ {body} }}"
         )
     } else {
-        functions.clone()
+        function.clone()
     };
+    let mut functions = format!("{declarations}\n{function}");
     let word = format!("uN[{width}]");
     let params = format!("x:{word}");
     let (result, body) = if family < 9 {
@@ -233,7 +249,10 @@ pub fn check_const_match(data: &[u8]) -> Result<(), String> {
             format!("let selected = choose<u32:{width}, {selector_type}:{selector}>(x); selected"),
         )
     };
-    let bx = format!("{bx_decls}\n{}", bx_source(&params, &result, &body));
+    let bx = format!(
+        "{declarations}\n{allowance}{bx_decl}\n{}",
+        bx_source(&params, &result, &body)
+    );
     if family == 3 {
         // DSLX accepts these tuple binders, but its bytecode emitter and
         // IR converter cannot read them as arm values in a const match.

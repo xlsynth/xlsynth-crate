@@ -101,20 +101,43 @@ pub fn assert_expr_matches_dslx_reference(
     reference: &str,
     cases: impl IntoIterator<Item = (Vec<IrValue>, IrValue)>,
 ) {
-    let evaluator = ExpressionEvaluator::compile_block(
+    assert_block_matches_dslx(
         &bx_source(params, result, body),
-        &ImportOptions::default(),
         compile_dslx(params, result, reference),
-    )
-    .unwrap();
+        cases,
+    );
+}
+
+/// Compare a dimension that uses DSLX's permissive rules for let-bound values.
+pub fn assert_let_dimension_matches_dslx(
+    params: &str,
+    result: &str,
+    body: &str,
+    cases: impl IntoIterator<Item = (Vec<IrValue>, IrValue)>,
+) {
+    let block = bx_source(params, result, body);
+    assert_block_matches_dslx(
+        &format!("#[allow(local_let_as_const)]\n{block}"),
+        compile_dslx(params, result, body),
+        cases,
+    );
+}
+
+fn assert_block_matches_dslx(
+    block: &str,
+    reference: Result<IrFunction, String>,
+    cases: impl IntoIterator<Item = (Vec<IrValue>, IrValue)>,
+) {
+    let evaluator =
+        ExpressionEvaluator::compile_block(block, &ImportOptions::default(), reference).unwrap();
     for (args, expected) in cases {
         let actual = evaluator
             .compare(&args)
-            .unwrap_or_else(|error| panic!("{error}\n{body}"));
+            .unwrap_or_else(|error| panic!("{error}\n{block}"));
         assert_eq!(
             actual,
             expected,
-            "{body} with {}",
+            "{block} with {}",
             IrValue::make_tuple(&args)
         );
     }
@@ -123,7 +146,18 @@ pub fn assert_expr_matches_dslx_reference(
 /// Require a BX frontend error and a clean DSLX compilation error.
 pub fn assert_expr_rejected_by_both(params: &str, result: &str, body: &str) {
     let block = bx_source(params, result, body);
-    let bx = parse_module(&block).and_then(|module| check_module(&module));
+    assert_block_rejected_by_both(&block, params, result, body);
+}
+
+/// Exercise the underlying dimension failure, not BX's let restriction.
+pub fn assert_let_dimension_rejected_by_both(params: &str, result: &str, body: &str) {
+    let block = bx_source(params, result, body);
+    let source = format!("#[allow(local_let_as_const)]\n{block}");
+    assert_block_rejected_by_both(&source, params, result, body);
+}
+
+fn assert_block_rejected_by_both(block: &str, params: &str, result: &str, body: &str) {
+    let bx = parse_module(block).and_then(|module| check_module(&module));
     let dslx = compile_dslx(params, result, body);
     assert!(bx.is_err(), "BX accepted {block}");
     assert!(

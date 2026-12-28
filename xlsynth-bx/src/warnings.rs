@@ -11,7 +11,7 @@ use crate::ast::{
 };
 use crate::bx_import::{LibraryModuleInfo, LinkedSources, UnlinkedBlockScope, library_item};
 
-/// A BX warning category, also used in source-level `#[allow(...)]` attributes.
+/// A BX diagnostic category used in source-level `#[allow(...)]` attributes.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum BxWarningKind {
@@ -22,6 +22,9 @@ pub enum BxWarningKind {
     MissingBlockTiming,
     /// A struct update supplies every member explicitly.
     UselessStructSplat,
+    /// Capturing a local `let` in a const operand is an error unless
+    /// allowed.
+    LocalLetAsConst,
 }
 
 impl BxWarningKind {
@@ -31,6 +34,7 @@ impl BxWarningKind {
             Self::CombinationalBlock => "combinational_block",
             Self::MissingBlockTiming => "missing_block_timing",
             Self::UselessStructSplat => "useless_struct_splat",
+            Self::LocalLetAsConst => "local_let_as_const",
         }
     }
 
@@ -39,6 +43,7 @@ impl BxWarningKind {
             "combinational_block" => Some(Self::CombinationalBlock),
             "missing_block_timing" => Some(Self::MissingBlockTiming),
             "useless_struct_splat" => Some(Self::UselessStructSplat),
+            "local_let_as_const" => Some(Self::LocalLetAsConst),
             _ => None,
         }
     }
@@ -102,6 +107,9 @@ impl BxWarning {
             BxWarningKind::UselessStructSplat => {
                 "all struct fields are supplied explicitly. Remove the trailing struct splat."
                     .into()
+            }
+            BxWarningKind::LocalLetAsConst => {
+                "a compile-time operand uses a local let binding".into()
             }
         }
     }

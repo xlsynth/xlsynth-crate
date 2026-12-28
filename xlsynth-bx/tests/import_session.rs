@@ -186,11 +186,13 @@ pub struct Result { x: u32 }"#,
 fn take<B: u1>(a: records::Flag<B>) -> records::Result {
     records::Result { x: a.x as u32 }
 }
+#[allow(local_let_as_const)]
 fn wide() -> u32 {
     let n = 1;
     const_assert!((!n) as u32 == 254);
     take<u1:1>(records::Flag { x: n }).x
 }
+#[allow(local_let_as_const)]
 fn narrow() -> u32 {
     let n = 1;
     const_assert!((!n) as u32 == 14);

@@ -22,6 +22,12 @@ struct Field<'a> {
     binding: Binding,
 }
 
+/// Only selectors need DSLX's ability to read a destructured let in a guard.
+enum PatternUse<'a> {
+    Value(&'a str),
+    ConstGuard(&'a str),
+}
+
 /// The BX program, its DSLX reference, and their common input width.
 struct Sample {
     bx: String,
@@ -38,16 +44,23 @@ impl Sample {
         functions: String,
         params: String,
         result: String,
-        binding: &str,
+        binding: PatternUse<'_>,
         body: String,
     ) -> Self {
+        let (allowance, binding) = match binding {
+            PatternUse::Value(binding) => ("", binding),
+            PatternUse::ConstGuard(binding) => ("#[allow(local_let_as_const)]\n", binding),
+        };
         let bx = if in_function {
             format!(
-                "{functions}\nfn route({params}) -> {result} {{ {binding} }}\n{}",
+                "{functions}\n{allowance}fn route({params}) -> {result} {{ {binding} }}\n{}",
                 bx_source(&params, &result, "route(x, y)")
             )
         } else {
-            format!("{functions}\n{}", bx_source(&params, &result, binding))
+            format!(
+                "{functions}\n{allowance}{}",
+                bx_source(&params, &result, binding)
+            )
         };
         Self {
             bx,
@@ -198,7 +211,7 @@ fn generate(flags: u8, width: usize, count: u8, order: u8, mask: u8) -> Sample {
         functions,
         params,
         result,
-        &binding,
+        PatternUse::Value(&binding),
         body,
     )
 }
@@ -245,7 +258,7 @@ let sum = const if on {{ (v + x) as {wide} }} else {{ v + (y as {wide}) }};
             "struct Flags { on: bool, pad: bool }".into(),
             params,
             result,
-            &body(""),
+            PatternUse::ConstGuard(&body("")),
             reference,
         );
     }
@@ -281,7 +294,7 @@ let sum = const if on {{ (v + x) as {wide} }} else {{ v + (y as {wide}) }};
         functions,
         params,
         result,
-        &body,
+        PatternUse::Value(&body),
         body.clone(),
     )
 }

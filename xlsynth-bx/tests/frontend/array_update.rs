@@ -160,11 +160,7 @@ fn array_update_in_constant_contexts_requires_an_in_bounds_index() {
     );
     let bad_reset = source.replace("u3:1", "u3:2");
     assert!(check_module(&parse_module(&bad_reset).unwrap()).is_err());
-    assert_expr_rejected_by_both(
-        "x: u8",
-        "u1",
-        "let widths = update([u32:1], u1:1, u32:2); x[0+:uN[widths[0]]]",
-    );
+    assert_expr_rejected_by_both("x: u8", "u1", "x[0+:uN[update([u32:1], u1:1, u32:2)[0]]]");
     // This constant-input call occurs in an ordinary runtime expression.
     assert_expr_matches_dslx(
         "",

@@ -174,7 +174,7 @@ impl Sample {
 
     /// Construct the common declarations and establish the expected outcome
     /// independently of either frontend.
-    fn declarations(&self, imported_floor: bool) -> (String, bool) {
+    fn declarations(&self, imported_floor: bool, allowance: &str) -> (String, bool) {
         let floor = if imported_floor {
             "settings::FLOOR".to_owned()
         } else {
@@ -202,6 +202,8 @@ fn ignores_arg(value: u32) -> bool {{ true }}
             };
             declarations.push_str(&format!("fn read_at(i: u32) -> bool {{ {body} }}\n"));
         }
+        // The assertion belongs to guard, or to apply itself for loops.
+        declarations.push_str(allowance);
         let (pred, first_passes) = self.predicate(self.first);
         let (call, valid) = match self.scope {
             Scope::Module => {
@@ -269,6 +271,7 @@ fn compare_block_assert(bytes: [u8; 6], seed: u64) -> Result<(), String> {
     let mut bx_prefix = String::new();
     let mut dslx_prefix = String::new();
     let mut suffix = "";
+    let let_predicate = flags & 4 != 0 || matches!(predicate % 12, 2..=4);
     let (predicate, valid) = match predicate % 12 {
         0 => (format!("{value} >= FLOOR"), meets_floor),
         1 => (format!("meets({value})"), meets_floor),
@@ -311,6 +314,11 @@ fn compare_block_assert(bytes: [u8; 6], seed: u64) -> Result<(), String> {
         10 => ("false".into(), false),
         _ => ("true".into(), true),
     };
+    let allowance = if let_predicate {
+        "#[allow(local_let_as_const)]\n"
+    } else {
+        ""
+    };
     let assertion = if flags & 4 == 0 {
         format!("const_assert!({predicate});")
     } else {
@@ -318,7 +326,7 @@ fn compare_block_assert(bytes: [u8; 6], seed: u64) -> Result<(), String> {
     };
     let result = format!("(x as u8) ^ ({value} as u8)");
     let bx_decls = format!(
-        "{helpers}\n#[allow(combinational_block)]\nblock guard{bx_formals}(clk,x:{bx_type})->u8 {{ {bx_prefix} {assertion} {suffix} {result} }}"
+        "{helpers}\n{allowance}#[allow(combinational_block)]\nblock guard{bx_formals}(clk,x:{bx_type})->u8 {{ {bx_prefix} {assertion} {suffix} {result} }}"
     );
     let dslx_decls = format!(
         "{helpers}\nfn guard{dslx_formals}(x:{dslx_type})->u8 {{ {dslx_prefix} {assertion} {suffix} {result} }}"
@@ -374,7 +382,7 @@ pub fn check_const_assert(data: &[u8]) -> Result<(), String> {
     };
     let imported_floor = flags & 8 != 0;
     let imported_guard = flags & 16 != 0;
-    let (declarations, valid) = sample.declarations(imported_floor);
+    let (declarations, valid) = sample.declarations(imported_floor, "");
     let mut program = FunctionProgram {
         functions: declarations,
         params: "x: u8".into(),
@@ -397,11 +405,31 @@ pub fn check_const_assert(data: &[u8]) -> Result<(), String> {
         dynamic_index: None,
     };
     let seed = input_seed(data);
-    if !imported_floor && !imported_guard {
+    // Malformed assertions never introduce a predicate binding.
+    let let_predicate =
+        flags & 4 != 0 && sample.scope != Scope::Module && !matches!(sample.predicate, 15..=17);
+    if !imported_floor && !imported_guard && !let_predicate {
         return compare_program(program, seed, DslxExecution::ConcreteConstants, vec![]);
     }
+    let mut bx_decls = if let_predicate {
+        sample
+            .declarations(imported_floor, "#[allow(local_let_as_const)]\n")
+            .0
+    } else {
+        program.functions.clone()
+    };
+    if !imported_floor && !imported_guard {
+        let bx = format!("{bx_decls}\n{}", bx_source("x: u8", "u8", "apply(x)"));
+        return compare_bx_program(
+            &bx,
+            program,
+            seed,
+            DslxExecution::ConcreteConstants,
+            vec![],
+            &[],
+        );
+    }
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let mut bx_decls = program.functions.clone();
     if imported_floor {
         let settings = format!("pub const FLOOR = u32:{};", sample.floor);
         fs::write(dir.path().join("settings.x"), settings).map_err(|e| e.to_string())?;

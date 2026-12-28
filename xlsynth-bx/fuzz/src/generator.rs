@@ -54,7 +54,6 @@ impl fmt::Display for Bits {
 struct Generator<'a> {
     data: &'a [u8],
     variables: Vec<(String, Bits)>,
-    inferred_slice_width: Option<usize>,
     nodes_left: usize,
     domain: EvaluationDomain,
 }
@@ -251,13 +250,12 @@ impl Generator<'_> {
         let result_type = match self.byte() % 4 {
             0 => result.to_string(),
             1 => format!("xN[{}][{}]", result.signed, result.width),
-            2 if self
-                .inferred_slice_width
-                .is_none_or(|width| width == result.width) =>
-            {
-                self.inferred_slice_width = Some(result.width);
-                format!("xN[{}][width]", result.signed)
-            }
+            // An inferred temporary inside the dimension works in a BX
+            // block as well as a DSLX function, without capturing a let.
+            2 => format!(
+                "xN[{}][({{ let width = {}; width as u32 }})]",
+                result.signed, result.width
+            ),
             _ => {
                 let prefix = if result.signed { "sN" } else { "uN" };
                 let split = usize::from(self.byte()) % (result.width + 1);
@@ -377,7 +375,6 @@ pub fn generate(data: &[u8], domain: EvaluationDomain) -> ExpressionSample {
     let mut generator = Generator {
         data,
         variables: Vec::new(),
-        inferred_slice_width: None,
         nodes_left: 32,
         domain,
     };
@@ -427,9 +424,6 @@ pub fn generate(data: &[u8], domain: EvaluationDomain) -> ExpressionSample {
         }
         _ => (result.to_string(), first),
     };
-    if let Some(width) = generator.inferred_slice_width {
-        bindings.insert_str(0, &format!("let width = {width}; "));
-    }
     ExpressionSample {
         params,
         result_type,
