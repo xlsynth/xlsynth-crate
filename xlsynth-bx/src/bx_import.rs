@@ -872,8 +872,8 @@ impl<'a> Graph<'a> {
         Ok(())
     }
 
-    /// Imported templates distinguish calls from comparisons and struct
-    /// type arguments from value arguments.
+    /// Imported declarations distinguish calls from comparisons, type arguments
+    /// from values, and a slice bound from a literal annotation in `x[A:4]`.
     fn import_grammar(
         &mut self,
         source: &str,
@@ -884,6 +884,7 @@ impl<'a> Graph<'a> {
         let mut type_structs = BTreeMap::new();
         let mut unresolved = BTreeSet::new();
         if source.contains('<')
+            || source.contains('[')
             || (source.contains("to_bits") || source.contains("from_bits")) && source.contains("::")
         {
             for path in uses {

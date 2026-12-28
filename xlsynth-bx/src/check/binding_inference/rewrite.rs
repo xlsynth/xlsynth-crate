@@ -68,6 +68,7 @@ pub(super) fn needs_binding_inference(
                         | Expr::Range { .. }
                         | Expr::UnrollFor(_)
                         | Expr::UnrollMap(_)
+                        | Expr::StaticSlice { .. }
                         | Expr::WidthSlice { .. }
                 );
                 match expr {
@@ -329,6 +330,10 @@ macro_rules! annotation_walk {
                                 | Expr::Binary { left, right, .. }
                                 | Expr::Range { start: left, limit: right, .. } => {
                                     pending.extend([Self::Value(left), Self::Value(right)]);
+                                }
+                                Expr::StaticSlice { value, start, limit } => {
+                                    pending.push(Self::Value(value));
+                                    pending.extend(start.$iter().chain(limit).map(|bound| Self::Value(bound)));
                                 }
                                 Expr::WidthSlice { value, start, width } => {
                                     pending.extend([Self::Value(value), Self::Value(start)]);

@@ -205,6 +205,7 @@ impl Dependencies {
                     pending.extend(call.args.iter().chain(&call.active));
                 }
                 K::TupleIndex { value, .. }
+                | K::StaticSlice { value, .. }
                 | K::Unary { value, .. }
                 | K::Cast { value }
                 | K::Sequence { result: value, .. } => {

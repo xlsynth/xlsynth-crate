@@ -2109,6 +2109,11 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
                     .collect::<Result<Vec<_>, _>>()?;
                 op.emit(&mut self.builder, &args)
             }
+            TypedExprKind::StaticSlice { value, start } => {
+                let value = self.expr(value)?;
+                let width = self.layouts.lower(&expr.ty)?.bit_count();
+                self.builder.bit_slice(value, *start, width)
+            }
             TypedExprKind::WidthSlice { value, start } => {
                 let value = self.expr(value)?;
                 let start = self.expr(start)?;

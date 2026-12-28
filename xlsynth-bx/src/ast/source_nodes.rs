@@ -476,6 +476,16 @@ impl<'a> SourceNode<'a> {
                 } => {
                     pending.extend([value.as_ref(), index.as_ref()].map(Expression));
                 }
+                Expr::StaticSlice {
+                    value,
+                    start,
+                    limit,
+                } => {
+                    for bound in limit.iter().chain(start) {
+                        pending.push_const_operand(bound);
+                    }
+                    pending.push(Expression(value));
+                }
                 Expr::WidthSlice {
                     value,
                     start,
@@ -552,22 +562,11 @@ impl<'a> ScopedSourceNodes<'a> {
         }
     }
 
-    /// Find a value read across a const boundary before folding can erase
-    /// its binding. Shape-only calls inspect their operands' types instead.
-    pub(crate) fn captured_let(
-        mut self,
-        shape_operand: impl Fn(&'a Expr) -> Option<&'a Expr>,
-    ) -> Option<&'a str> {
-        while let Some(node) = self.next_with(&shape_operand) {
-            if let Expression(Expr::Name(name)) = node
-                && let Some(boundary) = self.const_boundary
-                && let Some(&Local::Let(index)) = self.locals.get(name.as_str())
-                && index < boundary
-            {
-                return Some(name);
-            }
-        }
-        None
+    /// Whether the current operand reads a let from outside its const boundary.
+    pub(crate) fn is_captured_let(&self, name: &str) -> bool {
+        self.const_boundary.is_some_and(|boundary| {
+            matches!(self.locals.get(name), Some(&Local::Let(index)) if index < boundary)
+        })
     }
 
     /// Return the next node with only its preceding lexical binders visible.
@@ -594,7 +593,8 @@ impl<'a> ScopedSourceNodes<'a> {
         }
     }
 
-    fn next_with(
+    /// Like `next`, but skip value reads in calls inspecting only array shape.
+    pub(crate) fn next_with(
         &mut self,
         shape_operand: &impl Fn(&'a Expr) -> Option<&'a Expr>,
     ) -> Option<SourceNode<'a>> {

@@ -125,6 +125,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_bx_dslx_static_slices"
+path = "fuzz_targets/fuzz_bx_dslx_static_slices.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_bx_dslx_function_calls"
 path = "fuzz_targets/fuzz_bx_dslx_function_calls.rs"
 test = false

@@ -1164,6 +1164,16 @@ impl TypedExpr {
                 }
                 op.evaluate(&args)
             }
+            K::StaticSlice { value, start } => {
+                let value = value.constant_with_budget(names, remaining)?;
+                let width = bits(&self.ty)?.1;
+                Some(IrValue::Bits(
+                    value
+                        .as_bits()
+                        .ok()?
+                        .width_slice(*start as i64, width as i64),
+                ))
+            }
             K::WidthSlice { value, start } => {
                 let value = remaining.eager_operand(value, [start.as_ref()], names)?;
                 let source = value.as_bits().ok()?;

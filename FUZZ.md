@@ -155,6 +155,17 @@ DSLX_STDLIB_PATH=/path/to/xls/xls/dslx/stdlib \
 cargo test -p xlsynth-bx --test frontend packed_slice
 ```
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_static_slices.rs
+
+Generates static bit slices with omitted, negative, named, computed and
+out-of-range bounds in concrete and parametric functions. Compares BX with
+DSLX on source acceptance, folded constants, and the signedness, width and
+bits of hardware results on shared inputs. Checks that BX rejects the same
+slices without `#[allow(static_slices)]`. Differences can expose incorrect
+clipping, empty slices, bound inference, or lowering.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_static_slices -- -max_len=14 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_function_calls.rs
 
 Generates functions with identical definitions in BX and DSLX, including

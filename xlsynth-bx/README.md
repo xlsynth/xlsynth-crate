@@ -43,6 +43,27 @@ fn at_max<N: u32>(x: sN[N]) -> bool {
 
 The expression subset includes arithmetic, comparisons, bitwise and logical operations, shifts, concatenation, bit casts, field selection, array indexing, value-producing `if` and `const if` expressions, and width slices such as `word[offset+:u8]`. See the manual’s [width slice examples](https://google.github.io/xls/dslx_reference/#width-slice).
 
+Prefer width slices in new BX code: `x[0+:u22]` makes the result width
+explicit and the offset can be computed at runtime. For DSLX compatibility,
+put `#[allow(static_slices)]` on the declaration that uses `x[start:limit]`.
+
+```text
+#[allow(static_slices)]
+fn fields(x: u32) -> (u22, u5, u8) {
+    const START = s32:24;
+    (x[0:22], x[-5:], x[START:])
+}
+```
+
+Static slices select bits of an unsigned value. Bit zero is the least
+significant bit. The start is inclusive and the limit exclusive.
+Both bounds must be compile-time values of the same signed type (by default
+`s32`) and fit in a signed 64-bit integer. Omitted bounds default to zero
+and the input width, respectively.
+Negative bounds count back from the input width, so `x[-5:]` takes the top
+five bits. Bounds are clipped to the input; an empty or reversed interval
+produces `uN[0]`.
+
 Use `++` to concatenate arrays with the same element type. The result length is the sum of the operand lengths, and the left operand's elements come first. Each operand is typed independently. For example, `[u8:1, u8:2] ++ [u8:3]` produces a `u8[3]`.
 
 Give an array literal its type directly, as in `u8[4]:[1, 2, 3, 4]`. A trailing `...` fills the remaining slots with the last written value, which can be computed at runtime. For example, `u8[4]:[1, x, ...]` produces `[1, x, x, x]`. An enclosing annotation can supply the length too, as in `let lanes: u8[4] = [1, x, ...];`. When passing a filled literal directly to a pure function, put the size on the argument, as in `sum(u8[4]:[1, x, ...])`.
@@ -336,12 +357,12 @@ using its own constexpr rules. Extern calls require runtime evaluation.
 
 ### Bindings in compile-time expressions
 
-Use `const`, not `let`, to name a value that a type expression, a `const`
-initializer, a `const_assert!` predicate, a `const if` condition, or a
-`const match` subject will read. BX checks this rule before folding, even
-when a `let` has a literal initializer. By convention, name constants in
-`SHOUTY_CAPS`. In a block, use value parametrics, module constants, or
-write the expression directly.
+Use `const`, not `let`, to name a value that a type expression, a static
+slice bound, a `const` initializer, a `const_assert!` predicate, a `const if`
+condition, or a `const match` subject will read. BX checks this rule before
+folding, even when a `let` has a literal initializer. By convention, name
+constants in `SHOUTY_CAPS`. In a block, use value parametrics, module
+constants, or write the expression directly.
 
 ```text
 fn fill<N: u32>(x: u8) -> u8[N] {

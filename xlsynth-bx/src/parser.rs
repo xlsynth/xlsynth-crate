@@ -586,8 +586,9 @@ fn decode_byte_string(text: &str) -> Result<Vec<u8>, String> {
 /// distinguish these calls from tuples of comparisons on imported constants,
 /// distinguish an imported `zero!<callback>()` from the intrinsic
 /// `zero!<Type>()`, resolve an imported type name in a block call, parse type
-/// arguments to imported BX structs, or distinguish `head::from_bits` and
-/// `head::to_bits` on a directly imported type from module functions.
+/// arguments to imported BX structs, distinguish a static slice from an
+/// imported literal annotation in `x[A:4]`, or distinguish `head::from_bits`
+/// and `head::to_bits` on a directly imported type from module functions.
 /// Syntax diagnostics carry one-based line and column.
 pub fn parse_module(source: &str) -> Result<Module, String> {
     parse_module_tracking(source, false)
@@ -761,6 +762,8 @@ struct Parser<'s> {
     /// Pure operands such as counted-loop iterables and map inputs permit
     /// lexical value scopes while keeping the enclosing identifier dialect.
     expression_grammar: ExpressionGrammar,
+    /// A colon after a value in a subscript may introduce a slice limit.
+    in_subscript: bool,
     /// Tracks module and lexical bindings that hide the builtin map in a block.
     block_map_shadowed: bool,
     /// Until its use is reached, an imported map may be a callable or an enum.
@@ -801,6 +804,8 @@ struct Parser<'s> {
     /// Previous bindings hidden by currently active lexical declarations.
     local_names: Vec<(String, Option<NameKind>)>,
     literal_type_context: LiteralTypeContext,
+    /// The checker cannot see slices in discarded literal annotations.
+    allow_static_slices: bool,
 }
 
 /// The visible declaration kind determines whether a name can annotate a
@@ -1285,6 +1290,7 @@ impl<'s> Parser<'s> {
             in_function_body: false,
             test_function: None,
             expression_grammar: ExpressionGrammar::Block,
+            in_subscript: false,
             block_map_shadowed: false,
             forward_map_import: false,
             native_map_import: false,
@@ -1301,6 +1307,7 @@ impl<'s> Parser<'s> {
             match_module_names: BTreeSet::new(),
             local_names: Vec::new(),
             literal_type_context: LiteralTypeContext::Live,
+            allow_static_slices: false,
         }
     }
 
@@ -1951,7 +1958,7 @@ impl<'s> Parser<'s> {
             } else if is_const_assert {
                 if allowed_warnings
                     .iter()
-                    .any(|&kind| kind != BxWarningKind::LocalLetAsConst)
+                    .any(|kind| !kind.is_compatibility_allowance())
                 {
                     return Err(self.error("a const_assert! declaration cannot have an attribute"));
                 }
@@ -2138,8 +2145,9 @@ impl<'s> Parser<'s> {
     /// Record file-wide attributes and identify warning allowances or a test
     /// declaration.
     fn attributes(&mut self, module: &mut Module) -> Result<DeclarationAttributes, String> {
+        self.allow_static_slices = false;
         let first_item = self.pos == 0;
-        let mut allowed = BTreeSet::new();
+        let mut allowed = BTreeSet::<BxWarningKind>::new();
         let mut derives = BitMethods::default();
         while self.eat("#") {
             let start = self.pos - 1;
@@ -2211,7 +2219,7 @@ impl<'s> Parser<'s> {
                 self.pos += 1;
                 if allowed
                     .iter()
-                    .any(|&kind| kind != BxWarningKind::LocalLetAsConst)
+                    .any(|kind| !kind.is_compatibility_allowance())
                 {
                     return Err(self.error("BX warning allowances apply to hardware declarations"));
                 }
@@ -2256,6 +2264,7 @@ impl<'s> Parser<'s> {
                 .ok_or_else(|| self.error("unknown BX warning in #[allow(...)]"))?;
             self.pos += 1;
             allowed.insert(warning);
+            self.allow_static_slices |= warning == BxWarningKind::StaticSlices;
             if !self.eat(",") || self.peek(0) == ")" {
                 break;
             }
@@ -2644,6 +2653,7 @@ impl<'s> Parser<'s> {
         self.record_signature(Some(target_token));
         self.expect("{")?;
         while !self.eat("}") {
+            self.allow_static_slices = false;
             let mut allowed = BTreeSet::new();
             while self.eat("#") {
                 let start = self.pos - 1;
@@ -2651,9 +2661,11 @@ impl<'s> Parser<'s> {
                 self.allowance(&mut allowed)?;
                 if allowed
                     .iter()
-                    .any(|&kind| kind != BxWarningKind::LocalLetAsConst)
+                    .any(|kind| !kind.is_compatibility_allowance())
                 {
-                    return Err(self.error("expected #[allow(local_let_as_const)] on a method"));
+                    return Err(self.error(
+                        "expected #[allow(local_let_as_const)] or #[allow(static_slices)] on a method",
+                    ));
                 }
                 self.record_attribute(start);
             }
@@ -5234,37 +5246,67 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Distinguish array indexing from a packed width slice after parsing the
-    /// offset expression shared by both.
+    /// The separator after the first operand distinguishes indexing, width
+    /// slices and static slices. Only a static slice can omit that operand.
     fn subscript(&mut self, left: ParsedExpr) -> Result<ParsedExpr, String> {
         let needs_parens = left.spelling == ExprSpelling::AnnotatedLiteral
             || (left.spelling == ExprSpelling::Ordinary
                 && matches!(left.value, Expr::If { .. } | Expr::ConstIf { .. }));
         self.expect("[")?;
-        let subscript = self.expr()?;
-        let mut height = left.height.max(subscript.height);
+        let mut height = left.height;
+        let mut operand = |parser: &mut Self| -> Result<Box<Expr>, String> {
+            let expr = parser.expr()?;
+            height = height.max(expr.height);
+            Ok(Box::new(expr.value))
+        };
+        let start =
+            self.with_slice_start(true, |p| (p.peek(0) != ":").then(|| operand(p)).transpose())?;
         let value = Box::new(left.value);
-        let expr = if self.eat("+:") {
-            if needs_parens {
-                return Err(
-                    self.error("parenthesize a typed literal or conditional before slicing")
-                );
+        if needs_parens && matches!(self.peek(0), ":" | "+:") {
+            return Err(self.error("parenthesize a typed literal or conditional before slicing"));
+        }
+        let expr = if self.eat(":") {
+            // The outer literal annotation replaces this type before the
+            // ordinary declaration-level allowance check can see the slice.
+            if self.literal_type_context != LiteralTypeContext::Live && !self.allow_static_slices {
+                return Err(self.error_at(
+                    self.tokens[self.pos - 1].start,
+                    "static slices in discarded literal types require #[allow(static_slices)]; prefer a width slice",
+                ));
             }
-            let (width, type_height) = self.width_slice_type()?;
-            height = height.max(type_height);
-            Expr::WidthSlice {
+            let limit = (self.peek(0) != "]").then(|| operand(self)).transpose()?;
+            Expr::StaticSlice {
                 value,
-                start: Box::new(subscript.value),
-                width,
+                start,
+                limit,
             }
         } else {
-            Expr::Index {
-                value,
-                index: Box::new(subscript.value),
+            let start = start.expect("only a leading colon omits the first operand");
+            if self.eat("+:") {
+                let (width, type_height) = self.width_slice_type()?;
+                height = height.max(type_height);
+                Expr::WidthSlice {
+                    value,
+                    start,
+                    width,
+                }
+            } else {
+                Expr::Index {
+                    value,
+                    index: start,
+                }
             }
         };
         self.expect("]")?;
         self.compose(height, expr)
+    }
+
+    /// Restrict colon disambiguation to expressions that can start a slice.
+    fn with_slice_start<T>(&mut self, enabled: bool, parse: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.in_subscript, enabled);
+        let result = parse(self);
+        self.in_subscript = outer;
+        result
     }
 
     fn atom(&mut self, braces: Braces) -> Result<ParsedExpr, String> {
@@ -6733,7 +6775,31 @@ impl<'s> Parser<'s> {
             return true;
         }
         let qualified = self.peek(offset + 1) == "::" && self.peek(offset + 3) == ":";
-        (bare || qualified) && self.visible_literal_type(head, qualified)
+        (bare || qualified)
+            && self.visible_literal_type(head, qualified)
+            && self.peek(offset + if qualified { 4 } else { 2 }) != "]"
+            && !(self.in_subscript && self.known_value_at(offset))
+    }
+
+    /// In `x[A:4]` and `x[A[i]:4]`, a value starts a slice bound, whereas
+    /// a type can annotate a literal. Without import signatures, retain the
+    /// literal interpretation for ambiguous imported names.
+    fn known_value_at(&self, offset: usize) -> bool {
+        let head = self.peek(offset);
+        let Some(binding) = self.visible_template(head) else {
+            return self.is_visible_value(head);
+        };
+        if binding.members.is_none() {
+            return false;
+        }
+        let qualified;
+        let name = if self.peek(offset + 1) == "::" {
+            qualified = format!("{head}::{}", self.peek(offset + 2));
+            &qualified
+        } else {
+            head
+        };
+        !self.qualified_heads.get(name).is_some_and(|h| h.is_type)
     }
 
     /// A lexical binding can hide a module alias or an imported type name.
@@ -6803,6 +6869,7 @@ impl<'s> Parser<'s> {
         }
         if self.peek(1) == ":"
             && let Some(hint) = explicit_width_hint(name)
+            && !(self.in_subscript && self.known_value_at(0))
         {
             return Err(self.error(&hint));
         }
@@ -6833,7 +6900,7 @@ impl<'s> Parser<'s> {
             };
             index = after;
         }
-        self.tokens[index].text == ":"
+        self.tokens[index].text == ":" && self.tokens[index + 1].text != "]"
     }
 
     /// A tuple, nominal type or type parameter can start a typed array, but
@@ -6856,7 +6923,7 @@ impl<'s> Parser<'s> {
         } else {
             return false;
         }
-        match self.tokens.get(index).map(|t| t.text) {
+        let annotated = match self.tokens.get(index).map(|t| t.text) {
             Some("[") => self.dimensions_before_colon(index),
             // A type parameter can itself denote an array.
             Some(":") => self.tokens[index + 1..]
@@ -6864,7 +6931,20 @@ impl<'s> Parser<'s> {
                 .find(|t| t.text != "(")
                 .is_some_and(|t| t.text == "["),
             _ => false,
+        };
+        if !annotated || !self.in_subscript {
+            return annotated;
         }
+        // A parenthesized array value can also be indexed in a bound.
+        let mut head = 0;
+        while self.peek(head) == "(" {
+            head += 1;
+        }
+        // A tuple type starts with a type name or is empty. In particular,
+        // `(0):[...]` is a slice whose limit starts with an array literal.
+        (is_identifier_word(self.peek(head)) || self.peek(head) == ")")
+            && (head == 0 || self.peek(head + 1) != ":")
+            && !self.known_value_at(head)
     }
 
     fn parse_annotated_literal(&mut self) -> Result<ParsedExpr, String> {
@@ -6916,12 +6996,20 @@ impl<'s> Parser<'s> {
     /// Parse a literal term after a type annotation. Parentheses group the
     /// literal, and the outermost annotation supplies its final type.
     fn annotated_literal(&mut self, ty: ParsedType) -> Result<ParsedExpr, String> {
+        // After the first annotation colon, a second name such as
+        // `lib::Hidden` in `xs[u32:lib::Hidden:0]` must be an annotation,
+        // even when the import doesn't expose it as a type.
+        self.with_slice_start(false, |p| p.literal_payload(ty))
+    }
+
+    /// Consume a literal and any inner annotations replaced by `ty`.
+    fn literal_payload(&mut self, ty: ParsedType) -> Result<ParsedExpr, String> {
         if self.eat("[") {
             return self.array_literal(Some(ty));
         }
         let compound_type = self.starts_array_literal_type();
         if !compound_type && self.eat("(") {
-            let literal = self.nested(|parser| parser.annotated_literal(ty))?;
+            let literal = self.nested(|parser| parser.literal_payload(ty))?;
             self.expect(")")?;
             return Ok(literal);
         }
@@ -6937,7 +7025,7 @@ impl<'s> Parser<'s> {
             self.literal_type_context = previous;
             inner?;
             self.expect(":")?;
-            return self.nested(|parser| parser.annotated_literal(ty));
+            return self.nested(|parser| parser.literal_payload(ty));
         }
         self.literal(Some(ty.value))
     }

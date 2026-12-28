@@ -7,7 +7,7 @@ use crate::ast::{
     MatchPattern, ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
 };
 use crate::infer_literal::has_common_bit_type;
-use crate::typed::{TypedExpr, TypedExprKind};
+use crate::typed::{TypedExpr, TypedExprKind, bits};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use xlsynth_pir::{IrValue, ir_value_utils::ir_bits_to_usize};
@@ -921,6 +921,32 @@ impl BindingInference<'_, '_> {
                     this.expr(&map.result, binding)
                 });
                 self.mapped_array(array, value)
+            }
+            Expr::StaticSlice {
+                value,
+                start,
+                limit,
+            } => {
+                let source = self.expr(value, None);
+                let bounds = start.iter().chain(limit).map(Box::as_ref);
+                // The scalar checker prepares the bounds, including any
+                // arm-local lets. Unifying them here would resize stored
+                // constants to a sibling arm's type before evaluation.
+                // Negative and omitted endpoints, as well as clamping, depend
+                // on the source width. Retry if a later use supplies it.
+                let Some((false, width)) = self
+                    .probe_type(value.as_ref(), source)
+                    .as_ref()
+                    .and_then(bits)
+                else {
+                    return self.fresh_bits();
+                };
+                match self.with_scalar_checker(bounds, |checker| {
+                    checker.static_slice_bounds(width, start.as_deref(), limit.as_deref())
+                }) {
+                    Some(range) => self.canonical(&Type::unsigned(range.len())),
+                    None => self.fresh_bits(),
+                }
             }
             Expr::WidthSlice {
                 value,

@@ -85,8 +85,8 @@ pub(super) fn validate_tuple_pattern_bindings(arms: &[MatchArm]) -> Result<(), S
     Ok(())
 }
 
-/// Retain helper operands for declarations, assertions, ranges and
-/// compile-time match subjects.
+/// Retain helper operands for declarations, assertions, ranges,
+/// compile-time match subjects and static slice bounds.
 pub(super) fn needs_constexpr_operands(module: &Module, include_tests: bool) -> bool {
     if !module.const_asserts.is_empty() {
         return true;
@@ -96,7 +96,9 @@ pub(super) fn needs_constexpr_operands(module: &Module, include_tests: bool) -> 
         if matches!(
             node,
             Statement(Stmt::ConstAssert(_))
-                | Expression(Expr::Range { .. } | Expr::ConstMatch { .. })
+                | Expression(
+                    Expr::Range { .. } | Expr::ConstMatch { .. } | Expr::StaticSlice { .. }
+                )
         ) {
             return true;
         }
@@ -134,32 +136,29 @@ enum Region<'a> {
 
 /// Check the defining scope once, including unused templates. An allowance
 /// at a call site must not change the rules for its callee.
-pub(super) fn check_const_bindings(
+pub(super) fn check_source_allowances(
     module: &Module,
     include_tests: bool,
     decls: &Declarations<'_>,
     resolver: &ImportResolver,
 ) -> Result<(), CheckFailure> {
-    let allowance = BxWarningKind::LocalLetAsConst;
     let has_array_size_fn = module.functions.iter().any(|f| f.name == "array_size")
         || module.externs.iter().any(|f| f.name == "array_size");
     visit_declarations(module, include_tests, |owner, region, roots| {
         let (kind, name, callbacks) = match owner {
-            Owner::Block(b) => {
-                if b.allowed_warnings.contains(&allowance) {
-                    return Ok(());
-                }
-                ("block", b.name.as_str(), b.callback_params.as_slice())
-            }
+            Owner::Block(b) => ("block", b.name.as_str(), b.callback_params.as_slice()),
             Owner::Function(f) => ("fn", f.name.as_str(), f.callback_params.as_slice()),
             Owner::Test(test) => ("test", test.name.as_str(), [].as_slice()),
             Owner::Item(kind, name) => (kind, name, [].as_slice()),
         };
-        if module
-            .declaration_allowances
-            .get(name)
-            .is_some_and(|a| a.contains(&allowance))
-        {
+        let allowances = module.declaration_allowances.get(name);
+        let allowed = |rule| {
+            matches!(owner, Owner::Block(b) if b.allowed_warnings.contains(&rule))
+                || allowances.is_some_and(|a| a.contains(&rule))
+        };
+        let allow_let = allowed(BxWarningKind::LocalLetAsConst);
+        let allow_slices = allowed(BxWarningKind::StaticSlices);
+        if allow_let && allow_slices {
             return Ok(());
         }
         let position = decls.positions.get(name).copied();
@@ -203,13 +202,23 @@ pub(super) fn check_const_bindings(
         };
         let mut nodes = ScopedSourceNodes::default();
         nodes.extend(roots.iter().rev().copied());
-        if let Some(binding) = nodes.captured_let(|expr| array_size_operand(expr, builtin)) {
+        while let Some(node) = nodes.next_with(&|expr| array_size_operand(expr, builtin)) {
+            let reason = match node {
+                Expression(Expr::StaticSlice { .. }) if !allow_slices => format!(
+                    "static slices require #[allow({})]; prefer a width slice such as x[start+:u8]",
+                    BxWarningKind::StaticSlices.name()
+                ),
+                Expression(Expr::Name(binding)) if !allow_let && nodes.is_captured_let(binding) => {
+                    format!(
+                        "compile-time expression captures let binding '{binding}'; use a const binding or #[allow({})]",
+                        BxWarningKind::LocalLetAsConst.name()
+                    )
+                }
+                _ => continue,
+            };
             return Err(CheckFailure::declaration(
                 name,
-                format!(
-                    "{kind} '{name}': compile-time expression captures let binding '{binding}'; use a const binding or #[allow({})]",
-                    allowance.name()
-                ),
+                format!("{kind} '{name}': {reason}"),
             ));
         }
         Ok(())
