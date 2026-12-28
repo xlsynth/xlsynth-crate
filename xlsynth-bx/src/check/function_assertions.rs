@@ -5,7 +5,8 @@
 
 use super::{BodyChecker, CheckedBinding, CheckedStmtKind, K, MatchSelector, TypedExpr};
 use crate::ast::{
-    BinaryOp, Expr, MatchArm, ScopeStatement, SourceNode, SourcePosition, Type, UnaryOp,
+    BinaryOp, Expr, MatchArm, RuntimeEvent, ScopeStatement, SourceNode, SourcePosition, Type,
+    UnaryOp, runtime_postorder,
 };
 use crate::typed::{AssertCall, RuntimeAssertion};
 use std::collections::{BTreeMap, BTreeSet};
@@ -306,102 +307,26 @@ pub(super) type SiteOrder = BTreeMap<SourcePosition, Vec<usize>>;
 /// Number sites in evaluation order, not in the order type inference finds
 /// its witnesses. A structural unroll reserves a slot for its iteration so
 /// checks from distinct copies of the same source stay interleaved.
-pub(super) fn site_order<'a>(roots: impl DoubleEndedIterator<Item = SourceNode<'a>>) -> SiteOrder {
+pub(super) fn site_order<'a>(roots: impl IntoIterator<Item = &'a Expr>) -> SiteOrder {
     let mut order = BTreeMap::new();
     let mut prefix = Vec::new();
-    let mut pending: Vec<_> = roots.rev().map(Step::Visit).collect();
-    enum Step<'a> {
-        Visit(SourceNode<'a>),
-        Check(SourcePosition),
-        EnterUnroll,
-        LeaveUnroll,
-    }
-    let mut children = Vec::new();
-    while let Some(step) = pending.pop() {
-        match step {
-            Step::Check(position) => {
-                let mut key = prefix.clone();
-                key.push(order.len());
-                order.insert(position, key);
+    for event in runtime_postorder(roots) {
+        let site = match event {
+            RuntimeEvent::Assert(position) => Some(position),
+            RuntimeEvent::Expression(expr) => expr.call_site(),
+            RuntimeEvent::EnterUnroll => {
+                prefix.extend([order.len(), 0]);
+                None
             }
-            Step::EnterUnroll => prefix.extend([order.len(), 0]),
-            Step::LeaveUnroll => prefix.truncate(prefix.len() - 2),
-            Step::Visit(SourceNode::Expression(Expr::Scope { statements, result })) => {
-                pending.push(Step::Visit(SourceNode::Expression(result)));
-                for stmt in statements.iter().rev() {
-                    let value = match stmt {
-                        ScopeStatement::Assert {
-                            position,
-                            actual,
-                            expected,
-                            ..
-                        } => {
-                            pending.push(Step::Check(*position));
-                            pending.extend(
-                                expected
-                                    .iter()
-                                    .map(|e| Step::Visit(SourceNode::Expression(e))),
-                            );
-                            actual
-                        }
-                        ScopeStatement::Let(binding) => &binding.value,
-                        ScopeStatement::Expression(expr) => expr,
-                        _ => continue, // Compile-time declarations cannot emit runtime checks.
-                    };
-                    pending.push(Step::Visit(SourceNode::Expression(value)));
-                }
+            RuntimeEvent::LeaveUnroll => {
+                prefix.truncate(prefix.len() - 2);
+                None
             }
-            Step::Visit(SourceNode::Expression(Expr::UnrollFor(fold))) => {
-                pending.push(Step::LeaveUnroll);
-                pending.push(Step::Visit(SourceNode::Expression(&fold.result)));
-                pending.extend(
-                    fold.body
-                        .iter()
-                        .rev()
-                        .map(|s| Step::Visit(SourceNode::Statement(s))),
-                );
-                pending.push(Step::EnterUnroll);
-                pending.push(Step::Visit(SourceNode::Expression(&fold.seed)));
-                pending.push(Step::Visit(SourceNode::Iterable(&fold.iterable)));
-            }
-            Step::Visit(SourceNode::Expression(Expr::UnrollMap(map))) => {
-                pending.push(Step::LeaveUnroll);
-                pending.push(Step::Visit(SourceNode::Expression(&map.result)));
-                pending.extend(
-                    map.body
-                        .iter()
-                        .rev()
-                        .map(|s| Step::Visit(SourceNode::Statement(s))),
-                );
-                pending.push(Step::EnterUnroll);
-                pending.push(Step::Visit(SourceNode::Iterable(&map.iterable)));
-            }
-            Step::Visit(node) => {
-                // Arguments (including a method receiver) execute before
-                // the callee, regardless of which operand supplied its type.
-                if let SourceNode::Expression(expr) = node
-                    && let Some(site) = expr.call_site()
-                {
-                    pending.push(Step::Check(site));
-                }
-                node.push_children(&mut children);
-                // Binding constructs queue their children in stack order;
-                // the other operand lists are in lexical order.
-                if !matches!(
-                    node,
-                    SourceNode::Expression(
-                        Expr::For(_)
-                            | Expr::Map(_)
-                            | Expr::Match { .. }
-                            | Expr::ConstMatch { .. }
-                            | Expr::Range { .. }
-                    ) | SourceNode::Iterable(_)
-                        | SourceNode::Statement(_)
-                ) {
-                    children.reverse();
-                }
-                pending.extend(children.drain(..).map(Step::Visit));
-            }
+        };
+        if let Some(position) = site {
+            let mut key = prefix.clone();
+            key.push(order.len());
+            order.insert(position, key);
         }
     }
     order
@@ -413,7 +338,7 @@ pub(super) fn order_assertions(body: &Expr, bindings: &mut [CheckedBinding]) -> 
     if !bindings.iter().any(|b| b.value.kind.has_assertions()) {
         return false;
     }
-    let order = site_order(std::iter::once(SourceNode::Expression(body)));
+    let order = site_order([body]);
     collect_assertions(bindings, &order);
     true
 }

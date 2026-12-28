@@ -18,6 +18,8 @@ pub use locations::{
     BindingScope, DeclarationSpans, ExpressionSpans, InitializerSpans, LeadingComment, Located,
     LocationError, NameSpans, NodeLocation, NodeSpans, SourceMap,
 };
+mod runtime;
+pub(crate) use runtime::{RuntimeEvent, runtime_postorder, test_runtime_roots};
 mod source_nodes;
 pub(crate) use source_nodes::{ReceiverTypes, ScopedSourceNodes, SourceNode};
 

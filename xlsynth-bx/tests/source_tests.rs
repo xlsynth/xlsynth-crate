@@ -597,6 +597,24 @@ fn require(x: bool) { assert!(x, "set"); }
 }
 
 #[test]
+fn clocked_comparison_samples_the_actual_helper_before_the_expected_helper() -> Result<(), String> {
+    let report = run(r#"fn check(x: u8) -> u8 {
+    assert_eq(x, 0);
+    x
+}
+#[test] block compare() {
+    for i in [u8:1] {
+        if i != 0 { assert_eq(check(i), check(2)); }
+    }
+}"#)?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some("suite.bx:7:31: test 'compare' at tick 0: assertion failed: call to 'check'")
+    );
+    Ok(())
+}
+
+#[test]
 fn asserting_helpers_are_rejected_in_compile_time_expressions() {
     for caller in [
         "block b(clk) -> bool { reg q: bool = wrapper(true); q }",
@@ -714,6 +732,77 @@ fn test_assertions_in_generic_match_arms_see_their_bindings() -> Result<(), Stri
     assert_eq(pair, (u8:1, u8:2));
 }"#)?;
     assert_eq!(report.tests[0].failure, None);
+    Ok(())
+}
+
+#[test]
+fn discarded_loop_checks_only_run_in_the_first_matching_arm() -> Result<(), String> {
+    let report = run(r#"#[test] fn selected() {
+    for i in u8:0..3 {
+        if i != 0 {
+            let _ = match i {
+                1 => (),
+                0..=2 => {
+                    for (_, acc) in u8:0..2 {
+                        assert_eq(i, acc);
+                        acc + 1
+                    }(u8:2);
+                    assert!(false, "after_loop");
+                },
+                _ => { assert!(false, "default"); },
+            };
+        }
+    }
+}"#)?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "suite.bx:8:25: test 'selected': assert_eq failed: actual bits[8]:2, expected bits[8]:3"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn discarded_map_reports_the_first_active_failing_element() -> Result<(), String> {
+    let report = run(r#"#[test] fn guarded_map() {
+    for i in u8:0..2 {
+        if i == 1 {
+            let _ = map(u8:0..4, |x| {
+                if x != 0 {
+                    assert_eq(x, i);
+                    x
+                } else { x }
+            });
+            assert!(false, "after_map");
+        }
+    }
+}"#)?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "suite.bx:6:21: test 'guarded_map': assert_eq failed: actual bits[8]:2, expected bits[8]:1"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn nested_unroll_checks_run_in_iteration_order_before_source_site_order() -> Result<(), String> {
+    let report = run(r#"#[test] fn grid() {
+    let _ = unroll_map! row in u8:0..2 {
+        unroll_for! (col, acc) in u8:0..3 {
+            assert!(row == 0, "later_row");
+            assert!(col < 2, "later_column");
+            assert_eq(acc, 0);
+            acc + 1
+        }(u8:0)
+    };
+}"#)?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some("suite.bx:6:13: test 'grid': assert_eq failed: actual bits[8]:1, expected bits[8]:0")
+    );
     Ok(())
 }
 
