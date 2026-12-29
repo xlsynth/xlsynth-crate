@@ -3,7 +3,7 @@
 //! Check BX examples with both the existing checker and the new IR checker.
 
 use crate::ast::{OutputCycles, StageAnnotation};
-use crate::ir_timing::{CheckResult, Contract, check_block, register_cycle};
+use crate::ir_timing::{CheckResult, Contract, Timing, check_block, register_cycle};
 use crate::{ResetBehavior, check_module, empty_package, lower_module, parse_module};
 
 /// Temporarily remove `@N` so BX will lower even an example that should fail
@@ -226,9 +226,74 @@ fn nested_enables_must_align() -> Result<(), String> {
 }
 
 #[test]
-fn register_feedback_is_unsupported() -> Result<(), String> {
+fn checks_a_simple_accumulator() -> Result<(), String> {
     let source = "block sum(clk, x: u32 @0) -> u32 @1 { reg q: u32; q := q + x; q }";
-    assert_eq!(check_ir(source)?, CheckResult::Unsupported);
+    assert_eq!(check_ir(source)?, CheckResult::Checked);
+    let wrong_output = source.replace("-> u32 @1", "-> u32 @0");
+    assert_eq!(
+        check_ir(&wrong_output).unwrap_err(),
+        "output 'out' is at stage 1, expected stage 0"
+    );
+    Ok(())
+}
+
+#[test]
+fn accumulator_publishes_its_cycle_to_downstream_logic() -> Result<(), String> {
+    let source = r#"block sum(clk, x: u32 @0, r: u32 @1) -> u32 @1 {
+    reg q: u32;
+    q := q + x;
+    q + r
+}"#;
+    assert_eq!(check_ir(source)?, CheckResult::Checked);
+    assert!(check_ir(&source.replace("r: u32 @1", "r: u32 @0")).is_err());
+    Ok(())
+}
+
+#[test]
+fn accumulator_does_not_export_its_next_value() -> Result<(), String> {
+    let shared = r#"block sum(clk, x: u32 @0) -> u32 @0 {
+    reg q: u32;
+    let next = q + x;
+    q := next;
+    next
+}"#;
+    assert_eq!(check_ir(shared)?, CheckResult::Unsupported);
+
+    let duplicated = r#"block sum(clk, x: u32 @0) -> u32 @0 {
+    reg q: u32;
+    q := q + x;
+    q + x
+}"#;
+    assert_eq!(
+        check_ir(duplicated).unwrap_err(),
+        "timing mismatch at add.5: operands are at stages 1 and 0"
+    );
+    Ok(())
+}
+
+#[test]
+fn accumulator_checks_its_enable_and_reset() -> Result<(), String> {
+    let source = r#"block sum(clk, en: bool @0, x: u32 @0) -> u32 @1 {
+    reg q: u32 = u32:0;
+    if en { q := q + x; }
+    q
+}"#;
+    assert_eq!(check_ir(source)?, CheckResult::Checked);
+    let wrong_enable = source.replace("en: bool @0", "en: bool @1");
+    assert_eq!(
+        check_ir(&wrong_enable).unwrap_err(),
+        "write to 'q' has enable at stage 1 and data at stage 0"
+    );
+    Ok(())
+}
+
+#[test]
+fn unanchored_or_larger_feedback_groups_remain_unsupported() -> Result<(), String> {
+    let unanchored = "block sum(clk) -> u32 @1 { reg q: u32; q := q + u32:1; q }";
+    let larger = "block sum(clk, x: u32 @0) -> u32 @1 { reg q: u32; q := q + x + x; q }";
+    for source in [unanchored, larger] {
+        assert_eq!(check_ir(source)?, CheckResult::Unsupported);
+    }
     Ok(())
 }
 
@@ -256,4 +321,22 @@ fn register_cycle_rejects_overflow() {
         register_cycle("q", u64::MAX).unwrap_err(),
         "cycle offset overflow at register 'q'"
     );
+}
+
+#[test]
+fn feedback_join_requires_aligned_new_data() {
+    let historical = Some(Timing::Historical);
+    let constant = Some(Timing::Constant);
+    let cycle0 = Some(Timing::Cycle(0));
+    let cycle2 = Some(Timing::Cycle(2));
+
+    assert_eq!(Timing::join_feedback(historical, cycle0), Ok(cycle0));
+    assert_eq!(Timing::join_feedback(cycle0, historical), Ok(cycle0));
+    assert_eq!(Timing::join_feedback(historical, constant), Ok(historical));
+    assert_eq!(
+        Timing::join_feedback(historical, historical),
+        Ok(historical)
+    );
+    assert_eq!(Timing::join_feedback(historical, None), Ok(None));
+    assert_eq!(Timing::join_feedback(cycle0, cycle2), Err((0, 2)));
 }

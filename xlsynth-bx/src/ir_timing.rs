@@ -6,8 +6,8 @@
 //! the register does not guarantee fresh data or a particular transaction.
 
 use std::collections::BTreeMap;
-use xlsynth_pir::ir::{Block, NodePayload, NodeRef, Unop};
-use xlsynth_pir::ir_utils::{Scc, get_sccs};
+use xlsynth_pir::ir::{Binop, Block, NodePayload, NodeRef, RegisterAccesses, Unop};
+use xlsynth_pir::ir_utils::{Scc, Users, compute_users, get_sccs};
 
 use crate::ast::OutputCycles;
 
@@ -45,26 +45,59 @@ impl From<Scc> for TimingGroup {
     }
 }
 
-/// Either a value belongs to a particular cycle, or it is a constant.
-#[derive(Clone, Copy)]
-enum Timing {
+/// A value's cycle, a constant, or historical register state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Timing {
     Cycle(u64),
     Constant,
+    /// An old register value used inside its feedback group.
+    Historical,
 }
 
 impl Timing {
     /// Combine values used together: cycles must agree, and constants fit any
     /// cycle.
     fn join(a: Option<Self>, b: Option<Self>) -> Result<Option<Self>, (u64, u64)> {
+        let (Some(a), Some(b)) = (a, b) else {
+            // Without both timings, we cannot infer the result.
+            return Ok(None);
+        };
+
         match (a, b) {
+            // Historical state requires a feedback-specific rule. Do not
+            // treat it as a constant or let it acquire an ordinary cycle.
+            (Self::Historical, _) | (_, Self::Historical) => Ok(None),
             // x@0 and y@1 cannot be used by the same operation.
-            (Some(Self::Cycle(a)), Some(Self::Cycle(b))) if a != b => Err((a, b)),
+            (Self::Cycle(a), Self::Cycle(b)) if a != b => Err((a, b)),
             // x@2 + 1 is @2; combining two constants stays constant.
-            (Some(Self::Constant), other) | (other, Some(Self::Constant)) => Ok(other),
+            (Self::Constant, other) | (other, Self::Constant) => Ok(Some(other)),
             // Both cycles are known and equal.
-            (Some(a), Some(_)) => Ok(Some(a)),
-            // At least one value has unknown timing.
-            _ => Ok(None),
+            (Self::Cycle(cycle), Self::Cycle(_)) => Ok(Some(Self::Cycle(cycle))),
+        }
+    }
+
+    /// Inside a feedback group, old state can combine with new data. A timed
+    /// operand anchors the update; state and constants alone cannot do so.
+    pub(super) fn join_feedback(
+        a: Option<Self>,
+        b: Option<Self>,
+    ) -> Result<Option<Self>, (u64, u64)> {
+        let (Some(a), Some(b)) = (a, b) else {
+            return Ok(None);
+        };
+
+        match (a, b) {
+            // q := q + x, with x@0: the old q is allowed, and x anchors
+            // the update calculation at @0. The operand order can be reversed.
+            (Self::Historical, Self::Cycle(cycle)) | (Self::Cycle(cycle), Self::Historical) => {
+                Ok(Some(Self::Cycle(cycle)))
+            }
+            // q + 1 or q + q: there is still only old state, so we have
+            // no new timed input from which to infer an update stage.
+            (Self::Historical, Self::Constant | Self::Historical)
+            | (Self::Constant, Self::Historical) => Ok(Some(Self::Historical)),
+            // x@0 + y@0 is @0; x@0 + y@2 is an error, as in ordinary logic.
+            _ => Self::join(Some(a), Some(b)),
         }
     }
 }
@@ -115,12 +148,20 @@ pub(crate) fn check_block(block: &Block, contract: &Contract<'_>) -> Result<Chec
         _ => None,
     };
     let groups = get_sccs(&block.graph, write_dependency).map_err(|error| error.to_string())?;
+    // The graph is unchanged throughout checking. Build its consumer map only
+    // if feedback needs it, and reuse it for any later feedback groups.
+    let mut users = None;
 
     for group in groups {
         let node_ref = match TimingGroup::from(group) {
             TimingGroup::Node(node) => node,
-            // Feedback timing is not implemented yet.
-            TimingGroup::Feedback(_nodes) => return Ok(CheckResult::Unsupported),
+            TimingGroup::Feedback(nodes) => {
+                let users = users.get_or_insert_with(|| compute_users(&block.graph));
+                match check_feedback(block, &nodes, &registers, users, &mut timings)? {
+                    CheckResult::Checked => continue,
+                    CheckResult::Unsupported => return Ok(CheckResult::Unsupported),
+                }
+            }
         };
         let node = block.get_node(node_ref);
 
@@ -164,49 +205,7 @@ pub(crate) fn check_block(block: &Block, contract: &Contract<'_>) -> Result<Chec
                     result = CheckResult::Unsupported;
                     continue;
                 };
-                let NodePayload::RegisterWrite {
-                    arg,
-                    load_enable,
-                    reset,
-                    ..
-                } = &block.get_node(write).payload
-                else {
-                    unreachable!("register lookup returned a non-write node");
-                };
-
-                // No reset is fine, and the block's designated reset port
-                // does not need to align with the data. A different signal,
-                // such as rst | error, may have timing requirements we do
-                // not know how to check yet.
-                if let Some(signal) = reset
-                    && block.reset.as_ref().map(|reset| reset.port) != Some(*signal)
-                {
-                    result = CheckResult::Unsupported;
-                    continue;
-                }
-
-                let data = timings[arg.index];
-                let capture = match load_enable {
-                    // `if en { q := x; }`: en and x meet before the edge.
-                    Some(enable) => Timing::join(data, timings[enable.index]).map_err(
-                        |(data, enable)| {
-                            format!(
-                                "write to '{register}' has enable at stage {enable} and data at stage {data}"
-                            )
-                        },
-                    )?,
-                    None => data,
-                };
-
-                match capture {
-                    // If q captures x@2, q is @3.
-                    Some(Timing::Cycle(cycle)) => {
-                        Some(Timing::Cycle(register_cycle(register, cycle)?))
-                    }
-                    // A constant alone gives us no starting cycle to count
-                    // from, and an unknown input stays unknown.
-                    Some(Timing::Constant) | None => None,
-                }
+                capture_cycle(block, register, write, &timings)?.map(Timing::Cycle)
             }
             NodePayload::RegisterWrite { .. } => {
                 // A verified block has one read for every register. That read
@@ -257,9 +256,131 @@ pub(crate) fn check_block(block: &Block, contract: &Contract<'_>) -> Result<Chec
                 // be used in any cycle.
             }
             // Keep checking other outputs: one may have a definite error.
-            None => result = CheckResult::Unsupported,
+            Some(Timing::Historical) | None => result = CheckResult::Unsupported,
         }
     }
 
     Ok(result)
+}
+
+/// Check a register's reset and enable, then advance its data by one cycle.
+fn capture_cycle(
+    block: &Block,
+    register: &str,
+    write: NodeRef,
+    timings: &[Option<Timing>],
+) -> Result<Option<u64>, String> {
+    let NodePayload::RegisterWrite {
+        arg,
+        load_enable,
+        reset,
+        ..
+    } = &block.get_node(write).payload
+    else {
+        unreachable!("register lookup returned a non-write node");
+    };
+
+    // No reset is fine, and the block's designated reset port does not need
+    // to align with the data. A different signal, such as rst | error, may
+    // have timing requirements we do not know how to check yet.
+    if let Some(signal) = reset
+        && block.reset.as_ref().map(|reset| reset.port) != Some(*signal)
+    {
+        return Ok(None);
+    }
+
+    let data = timings[arg.index];
+    let capture = match load_enable {
+        // `if en { q := x; }`: en and x meet before the edge.
+        Some(enable) => Timing::join(data, timings[enable.index]).map_err(|(data, enable)| {
+            format!("write to '{register}' has enable at stage {enable} and data at stage {data}")
+        })?,
+        None => data,
+    };
+
+    match capture {
+        // If q captures x@2, q is @3.
+        Some(Timing::Cycle(cycle)) => register_cycle(register, cycle).map(Some),
+        // Constant or historical state alone cannot anchor an update stage.
+        Some(Timing::Constant | Timing::Historical) | None => Ok(None),
+    }
+}
+
+/// Check a feedback group, treating its register read as historical state.
+fn check_feedback(
+    block: &Block,
+    nodes: &[NodeRef],
+    registers: &RegisterAccesses<'_>,
+    users: &Users,
+    timings: &mut [Option<Timing>],
+) -> Result<CheckResult, String> {
+    // For q := q + x, this group contains read(q), add, and write(q).
+    // Find the read: it supplies q's old state to the addition, rather
+    // than a new value from this update.
+    let mut reads = nodes
+        .iter()
+        .filter_map(|&node| match &block.get_node(node).payload {
+            NodePayload::RegisterRead { register } => Some((node, register)),
+            _ => None,
+        });
+    let Some((read, register)) = reads.next() else {
+        return Ok(CheckResult::Unsupported);
+    };
+    // A second register read means the loop involves multiple registers,
+    // which needs a more general feedback rule.
+    if reads.next().is_some() {
+        return Ok(CheckResult::Unsupported);
+    }
+
+    // For q := q + x, look up write(q). Its data argument points to add(q,x).
+    let Ok(write) = registers.unique_write(register) else {
+        return Ok(CheckResult::Unsupported);
+    };
+    let NodePayload::RegisterWrite { arg: update, .. } = &block.get_node(write).payload else {
+        unreachable!("register lookup returned a non-write node");
+    };
+
+    // Only certify a group when these are all of its nodes. More complicated
+    // expressions or feedback through a guard need their own traversal.
+    if nodes.len() != 3 || !nodes.contains(&write) || !nodes.contains(update) {
+        return Ok(CheckResult::Unsupported);
+    }
+
+    // q := q + x is supported, but exposing the addition itself (for example,
+    // returning `next` after q := next) would let a feedback-only timing
+    // judgment escape the group. Only write(q) may consume that addition.
+    let Some(consumers) = users.get(update) else {
+        return Ok(CheckResult::Unsupported);
+    };
+    if consumers.iter().any(|&consumer| consumer != write) {
+        return Ok(CheckResult::Unsupported);
+    }
+
+    // While checking this group, q is historical state. After inferring the
+    // update stage, replace it with q's ordinary cycle for outside users.
+    timings[read.index] = Some(Timing::Historical);
+
+    // Start with a directly captured addition: for q := q + x with x@0,
+    // Historical + Cycle(0) gives the addition Cycle(0).
+    let node = block.get_node(*update);
+    let NodePayload::Binop(Binop::Add, lhs, rhs) = &node.payload else {
+        return Ok(CheckResult::Unsupported);
+    };
+    let timing =
+        Timing::join_feedback(timings[lhs.index], timings[rhs.index]).map_err(|(a, b)| {
+            format!(
+                "timing mismatch at {}.{}: operands are at stages {a} and {b}",
+                node.payload.get_operator(),
+                node.text_id
+            )
+        })?;
+    timings[update.index] = timing;
+
+    // For q := q + x with x@0, the addition is @0 and q's update is @1.
+    // Replace Historical before checking any nodes outside this group.
+    let Some(cycle) = capture_cycle(block, register, write, timings)? else {
+        return Ok(CheckResult::Unsupported);
+    };
+    timings[read.index] = Some(Timing::Cycle(cycle));
+    Ok(CheckResult::Checked)
 }
