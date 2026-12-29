@@ -2420,8 +2420,18 @@ with `x: u8 @0` and `q := Payload { data: x, tag: u8:7 };`, `q.data` is
 cannot establish `@1`. If an `@0` enable guards that write, it supplies the
 stage for capturing the tag and both fields are `@1`.
 
-Stage checking is local to one block. Instances of child blocks are not
-supported inside a timed block. Stages must be fixed and feed-forward. An
+Each child instance uses one offset to translate its stages into the parent's
+stages. For a child with `x @0`, `r @1`, and an output at `@1`, connecting
+`x` at parent stage 4 sets the offset to 4. Connecting `r` at stage 5 then
+passes and the output is at stage 5. Connecting `r` at stage 4 fails. A
+second instance of the same child can start at a different stage.
+
+A constant argument fits any stage. At least one argument with a known stage
+must set the offset, and the checker must be able to follow the other
+arguments. A child without an output annotation supplies no stage to its
+caller, even if its inputs are annotated. An extern block also supplies no stage.
+
+Stage checking requires a feed-forward path and fixed output stages. An
 annotated block with register feedback such as `q := q + x;` or a
 case-dependent output such as `@stage(op)` is rejected. Unannotated blocks
 can still use feedback.
