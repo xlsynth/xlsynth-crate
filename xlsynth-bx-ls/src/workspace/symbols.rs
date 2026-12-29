@@ -51,7 +51,7 @@ impl SourceSnapshot {
 pub(super) struct Source {
     pub path: PathBuf,
     pub index: EditorIndex,
-    text: String,
+    pub text: String,
     ranges: Vec<LspRange>,
 }
 

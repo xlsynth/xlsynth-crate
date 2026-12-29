@@ -53,6 +53,21 @@ struct Lookup<'a> {
 }
 
 impl Workspace {
+    /// Reuse token IDs only with a parse of the same text in the other root.
+    fn reference_source(&self, root: &Path, file: &Source) -> Option<Arc<Source>> {
+        let checked = self.sources.get(root)?;
+        let (text, syntax) = if root == file.path {
+            (self.texts.get(root)?, &checked.root)
+        } else {
+            let (text, syntax) = checked.imports.get(&file.path)?;
+            (text, syntax)
+        };
+        if *text != file.text {
+            return None;
+        }
+        syntax.source(&file.path, text)
+    }
+
     pub(crate) fn navigation(&self, request: Request, cancelled: impl Fn() -> bool) -> Response {
         let mut lookup = Lookup {
             workspace: self,
@@ -262,6 +277,20 @@ impl Lookup<'_> {
         }
     }
 
+    /// Import resolution and parsed sources are specific to a checking root.
+    /// Only unchecked files in the same directory share a disk-only cache.
+    fn select_root(&mut self, root: &PathBuf) {
+        if self.root != *root
+            && (self.root.parent() != root.parent()
+                || self.workspace.sources.contains_key(&self.root)
+                || self.workspace.sources.contains_key(root))
+        {
+            self.imports.clear();
+            self.files.clear();
+        }
+        self.root.clone_from(root);
+    }
+
     /// A public alias may expose fields or variants of a private type.
     /// Filter by spelling first, then require the same source and name token.
     fn references(
@@ -276,7 +305,7 @@ impl Lookup<'_> {
         let name = target.file.word(id);
         let target_path = editor_file_identity(&target.file.path);
         let mut paths = BTreeMap::from([(target_path.clone(), target.file.path.clone())]);
-        let mut importers = BTreeMap::new();
+        let mut importers = BTreeMap::<_, Vec<_>>::new();
         let symbol = &target.file.index.locations.declarations[&id];
         if symbol.public
             || matches!(
@@ -289,19 +318,20 @@ impl Lookup<'_> {
                     return Vec::new();
                 }
                 paths.insert(editor_file_identity(path), path.clone());
-                // Borrow a specialization from another root only if that
-                // root sees the declaration and is the sole such importer.
-                if path != &target.file.path && !checked.imports.contains_key(&target.file.path) {
+                // Unrelated roots must not displace a disk file's standalone
+                // lookup. The selection root already resolved the target, and
+                // DSLX declarations aren't listed in the BX import map.
+                if path != &self.root
+                    && target.file.path.extension().is_some_and(|e| e == "bx")
+                    && path != &target.file.path
+                    && !checked.imports.contains_key(&target.file.path)
+                {
                     continue;
                 }
                 for import in checked.imports.keys() {
-                    if !checked.binding_types.has_bindings_in(import) {
-                        continue;
+                    if checked.binding_types.has_bindings_in(import) {
+                        importers.entry(import).or_default().push(path);
                     }
-                    importers
-                        .entry(import)
-                        .and_modify(|root| *root = None)
-                        .or_insert(Some(path));
                 }
             }
             for folder in &self.workspace.folders {
@@ -327,31 +357,23 @@ impl Lookup<'_> {
         }
         let mut locations = Vec::new();
         let caller = self.root.clone();
-        let checked = self.workspace.sources.get(&caller);
         for (identity, path) in paths {
             if cancelled() {
                 return Vec::new();
             }
-            // The caller can instantiate generics that an imported library's
-            // own check leaves abstract, even when that library is open.
+            // Read the candidate once. Prefer the selection or an open
+            // buffer's own parse; reuse an importing parse for disk files.
             let defining_file = identity == target_path;
-            let root = if defining_file
-                || path == caller
-                || checked.is_some_and(|c| c.binding_types.has_bindings_in(&path))
-            {
+            let mut roots = importers.remove(&path).unwrap_or_default();
+            if self.workspace.sources.contains_key(&path) {
+                roots.push(&path);
+            }
+            let primary = if defining_file {
                 &caller
             } else {
-                importers.get(&path).copied().flatten().unwrap_or(&path)
+                roots.pop().unwrap_or(&path)
             };
-            if self.root != *root
-                && (self.root.parent() != root.parent()
-                    || self.workspace.sources.contains_key(&self.root)
-                    || self.workspace.sources.contains_key(root))
-            {
-                self.imports.clear();
-                self.files.clear();
-            }
-            self.root.clone_from(root);
+            self.select_root(primary);
             let file = if defining_file {
                 Arc::clone(&target.file)
             } else if let Some(file) = self.source(&path, Some(name)) {
@@ -362,15 +384,39 @@ impl Lookup<'_> {
             let Ok(uri) = Url::from_file_path(&path) else {
                 continue;
             };
-            for i in file.occurrences(name) {
-                if !include && identity == target_path && i == id {
-                    continue;
+            // Identical text has the same original token IDs across parses.
+            // Resolve each occurrence until one context finds the target.
+            let mut candidates = file
+                .occurrences(name)
+                .filter(|&i| include || !defining_file || i != id)
+                .map(|i| (i, false))
+                .collect::<Vec<_>>();
+            let workspace = self.workspace;
+            let others = roots
+                .into_iter()
+                .filter(|&root| root != primary)
+                .filter_map(|root| Some((root, workspace.reference_source(root, &file)?)));
+            for (root, source) in std::iter::once((primary, Arc::clone(&file))).chain(others) {
+                if cancelled() {
+                    return Vec::new();
                 }
-                if let Some(found) = self.resolve(&file, i, 0)
-                    && found.id == Some(id)
-                    && (found.file.path == target.file.path
-                        || editor_file_identity(&found.file.path) == target_path)
-                {
+                self.select_root(root);
+                for (i, matched) in &mut candidates {
+                    if !*matched
+                        && let Some(found) = self.resolve(&source, *i, 0)
+                        && found.id == Some(id)
+                        && (found.file.path == target.file.path
+                            || editor_file_identity(&found.file.path) == target_path)
+                    {
+                        *matched = true;
+                    }
+                }
+                if candidates.iter().all(|&(_, matched)| matched) {
+                    break;
+                }
+            }
+            for (i, matched) in candidates {
+                if matched {
                     locations.push(Location::new(uri.clone(), file.range(i..i + 1)));
                 }
             }
