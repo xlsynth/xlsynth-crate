@@ -505,6 +505,275 @@ fn navigation_tracks_imported_type_parameters_without_editing_the_caller() -> Te
 }
 
 #[test]
+fn destructured_bindings_distinguish_imported_and_local_packets() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let library = folder.join("bus.bx")?;
+    let caller = folder.join("reader.bx")?;
+    let bus = r#"pub struct Packet {
+    /// A transfer is ready.
+    valid: bool,
+}"#;
+    let source = r#"use bus as b;
+struct Packet { valid: bool }
+fn read(p: b::Packet, local: Packet) -> bool {
+    let (q, r) = (p, local);
+    q.valid && r.valid
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&library, 1, bus)?;
+    editor.open(&caller, 1, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let at = |needle| cursor(&caller, source, needle);
+    let decl = |needle| cursor(&library, bus, needle);
+    let binding = editor.query("definition", at("q.valid"))?;
+    assert_eq!(binding["uri"], json!(caller));
+    assert_eq!(binding["range"]["start"], at("q, r")["position"]);
+    let ty = editor.query("typeDefinition", at("q.valid"))?;
+    assert_eq!(ty["uri"], json!(library));
+    assert_eq!(ty["range"]["start"], decl("Packet")["position"]);
+    let field = editor.query("definition", at("valid &&"))?;
+    assert_eq!(field["uri"], json!(library));
+    assert_eq!(field["range"]["start"], decl("valid:")["position"]);
+    let hover = editor.query("hover", at("valid &&"))?;
+    assert_eq!(
+        hover["contents"]["value"],
+        "```bx\nvalid: bool\n```\n\nA transfer is ready."
+    );
+    let mut params = decl("valid:");
+    params["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", params.clone())?;
+    assert_eq!(refs.as_array().unwrap().len(), 1);
+    assert_eq!(refs[0]["uri"], json!(caller));
+    assert_eq!(refs[0]["range"]["start"], at("valid &&")["position"]);
+
+    // Swap the inferred types without moving either field use.
+    editor.change(&caller, 2, &source.replace("(p, local)", "(local, p)"))?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let local = editor.query("definition", at("valid &&"))?;
+    assert_eq!(local["uri"], json!(caller));
+    assert_eq!(local["range"]["start"], at("valid:")["position"]);
+    let refs = editor.query("references", params)?;
+    assert_eq!(refs.as_array().unwrap().len(), 1);
+    assert_eq!(refs[0]["range"]["start"], at("valid\n")["position"]);
+    editor.shutdown()
+}
+
+#[test]
+fn checked_binding_navigation_requires_the_same_import_snapshot() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let path = dir.path().join("bus.bx");
+    let library = folder.join("bus.bx")?;
+    let caller = folder.join("reader.bx")?;
+    let packet = "pub struct Packet<T> { data: T }";
+    let other = "pub struct Other { data: bool }";
+    let bus = format!("{packet}\n{other}");
+    fs::write(&path, &bus)?;
+    let modified = fs::metadata(&path)?.modified()?;
+    let source = r#"use bus::Packet;
+fn id<T>(x: T) -> T { x }
+fn read(p: Packet<bool>) -> bool {
+    let q = id(p);
+    let copy = p;
+    q.data && copy.data
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&caller, 1, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let at = |needle| cursor(&caller, source, needle);
+    let ty = editor.query("typeDefinition", at("q.data"))?;
+    assert_eq!(ty["uri"], json!(library));
+    assert_eq!(
+        ty["range"]["start"],
+        cursor(&library, &bus, "Packet")["position"]
+    );
+
+    // Packet's token now names Other despite identical size and mtime.
+    // The annotation is still navigable via copy, but id returns T.
+    let changed = format!("{other}\n{packet}");
+    fs::write(&path, &changed)?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(modified)?;
+    assert!(editor.query("typeDefinition", at("q.data"))?.is_null());
+    let syntax = editor.query("typeDefinition", at("copy.data"))?;
+    assert_eq!(
+        syntax["range"]["start"],
+        cursor(&library, &changed, "Packet")["position"]
+    );
+
+    editor.watched_file(&library, FileChangeType::CHANGED)?;
+    assert_eq!(editor.query("typeDefinition", at("q.data"))?, syntax);
+
+    // A failed check must drop the previous types, not the source index.
+    editor.change(&caller, 2, &format!("{source}\nfn bad() -> u8 {{ true }}"))?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics.len(), 1);
+    assert!(editor.query("typeDefinition", at("q.data"))?.is_null());
+    assert_eq!(editor.query("typeDefinition", at("copy.data"))?, syntax);
+    editor.shutdown()
+}
+
+#[test]
+fn checked_lets_follow_the_callers_transitive_imports() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let types = "pub struct A { valid: bool } pub struct Other { valid: bool }";
+    let facade = r#"use wire;
+pub type Frame = wire::A;
+pub fn ready(p: Frame) -> bool { let (item, _) = (p, false); item.valid }"#;
+    let caller = folder.join("caller.bx")?;
+    let source = r#"use facade;
+fn read(p: facade::Frame) -> bool { let q = p; q.valid && facade::ready(p) }"#;
+    fs::write(dir.path().join("wire.bx"), types)?;
+    fs::write(dir.path().join("facade.bx"), facade)?;
+    fs::create_dir(dir.path().join("lib"))?;
+    let mut editor = Editor::start(&folder, json!({"importPaths":["lib"]}), false)?;
+    let wire = folder.join("wire.bx")?;
+    editor.open(&wire, 1, types)?;
+    assert_eq!(editor.diagnostics(&wire)?.diagnostics, []);
+    editor.open(&caller, 1, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let mut field = cursor(&caller, source, "valid");
+    field["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", field)?;
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    assert_eq!(refs[1]["uri"], json!(folder.join("facade.bx")?));
+    let mut declaration = cursor(&wire, types, "valid");
+    declaration["context"] = json!({"includeDeclaration":false});
+    assert_eq!(editor.query("references", declaration)?, refs);
+
+    // Only the intermediate alias changes, not either endpoint of the
+    // checked type link. Navigation must still agree with the annotation.
+    fs::write(
+        dir.path().join("facade.bx"),
+        facade.replace("wire::A", "wire::Other"),
+    )?;
+    let ty = editor.query("typeDefinition", cursor(&caller, source, "q.valid"))?;
+    assert_eq!(ty["uri"], json!(wire));
+    assert_eq!(
+        ty["range"]["start"],
+        cursor(&wire, types, "Other {")["position"]
+    );
+
+    // Even after a recheck, a higher-priority candidate can appear.
+    editor.watched_file(&folder.join("facade.bx")?, FileChangeType::CHANGED)?;
+    assert_eq!(
+        editor.query("typeDefinition", cursor(&caller, source, "q.valid"))?,
+        ty
+    );
+    fs::write(dir.path().join("lib/wire.bx"), types)?;
+    let ty = editor.query("typeDefinition", cursor(&caller, source, "q.valid"))?;
+    assert_eq!(ty["uri"], json!(folder.join("lib/wire.bx")?));
+    editor.shutdown()
+}
+
+#[test]
+fn field_references_use_the_callers_specialization_of_an_open_library() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let caller = folder.join("caller.bx")?;
+    let library = folder.join("facade.bx")?;
+    let wire = folder.join("wire.bx")?;
+    let packet = "pub struct Packet { valid: bool }";
+    let facade = "pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); q.valid }";
+    let source = r#"use facade;
+use wire::Packet;
+fn read(p: Packet) -> bool { p.valid && facade::ready(p) }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&wire, 1, packet)?;
+    editor.open(&library, 1, facade)?;
+    assert_eq!(editor.diagnostics(&library)?.diagnostics, []);
+    editor.open(&caller, 1, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+
+    // Only the caller instantiates ready<Packet>.
+    let mut at = cursor(&caller, source, "valid");
+    at["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", at)?;
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    assert_eq!(refs[1]["uri"], json!(library));
+    assert_eq!(
+        refs[1]["range"]["start"],
+        cursor(&library, facade, "valid")["position"]
+    );
+    let mut declaration = cursor(&wire, packet, "valid:");
+    declaration["context"] = json!({"includeDeclaration":false});
+    assert_eq!(editor.query("references", declaration.clone())?, refs);
+
+    // A failed importer retains syntax but must not hide the library's
+    // independently checked binding.
+    let concrete =
+        "use wire::Packet; pub fn ready(p: Packet) -> bool { let (q, _) = (p, false); q.valid }";
+    editor.change(&library, 2, concrete)?;
+    assert_eq!(editor.diagnostics(&library)?.diagnostics, []);
+    editor.change(&caller, 2, &format!("{source}\nfn bad() -> u8 {{ true }}"))?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics.len(), 1);
+    let refs = editor.query("references", declaration)?;
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    assert_eq!(refs[1]["uri"], json!(library));
+    editor.shutdown()
+}
+
+#[cfg(unix)]
+#[test]
+fn checked_lets_follow_a_retargeted_import_of_an_open_buffer() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let caller = folder.join("caller.bx")?;
+    let first = folder.join("first.bx")?;
+    let alias = dir.path().join("bus.bx");
+    let bus = "pub struct Packet { valid: bool }";
+    fs::write(dir.path().join("first.bx"), bus)?;
+    fs::write(dir.path().join("second.bx"), bus)?;
+    std::os::unix::fs::symlink("first.bx", &alias)?;
+    let source = "use bus::Packet; fn read(p: Packet) -> bool { let q = p; q.valid }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&first, 1, bus)?;
+    editor.open(&caller, 1, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let at = |s| cursor(&caller, source, s);
+    let ty = editor.query("typeDefinition", at("q.valid"))?;
+    assert_eq!(ty["uri"], json!(first));
+
+    fs::remove_file(&alias)?;
+    std::os::unix::fs::symlink("second.bx", &alias)?;
+    let current = editor.query("typeDefinition", at("p;"))?;
+    assert_eq!(current["uri"], json!(folder.join("bus.bx")?));
+    assert_eq!(editor.query("typeDefinition", at("q.valid"))?, current);
+    editor.shutdown()
+}
+
+#[test]
+fn a_dslx_constant_can_change_a_checked_bx_type() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let caller = folder.join("read.bx")?;
+    let path = dir.path().join("config.x");
+    fs::write(&path, "pub const FLAG = true;")?;
+    let source = r#"use config::FLAG;
+struct A { valid: bool }
+struct B { valid: bool }
+fn read(a: A, b: B) -> bool {
+    let q = const if FLAG { a } else { b };
+    q.valid
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&caller, 1, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let at = |s| cursor(&caller, source, s);
+    let ty = editor.query("typeDefinition", at("q.valid"))?;
+    assert_eq!(ty["range"]["start"], at("A {")["position"]);
+    fs::write(&path, "pub const FLAG = false;")?;
+    assert!(editor.query("typeDefinition", at("q.valid"))?.is_null());
+    editor.watched_file(&folder.join("config.x")?, FileChangeType::CHANGED)?;
+    let ty = editor.query("typeDefinition", at("q.valid"))?;
+    assert_eq!(ty["range"]["start"], at("B {")["position"]);
+    editor.shutdown()
+}
+
+#[test]
 fn imported_docs_follow_the_receiver_and_unsaved_edits() -> TestResult {
     let root = tempdir()?;
     let folder = Url::from_directory_path(root.path()).unwrap();

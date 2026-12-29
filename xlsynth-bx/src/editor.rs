@@ -6,6 +6,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::ast::{BodySpans, Located, LocationError, Module, Type, UsePath};
 use crate::{EditorDiagnostic, ImportOptions, bx_import, check};
@@ -23,6 +24,49 @@ pub struct EditorCheck {
     pub diagnostics: Vec<EditorDiagnostic>,
     /// Paths to watch, including missing import candidates.
     pub dependencies: BTreeSet<PathBuf>,
+    /// Disk observations made while resolving BX and DSLX imports.
+    pub disk_inputs: EditorDiskInputs,
+}
+
+/// Detect import changes between editor notifications without rereading
+/// every dependency. Open buffers are versioned by the client instead.
+#[derive(Debug, Default)]
+pub struct EditorDiskInputs {
+    probes: BTreeMap<PathBuf, Option<FileStamp>>,
+    /// A symlink can stop referring to an open buffer even when neither
+    /// the buffer nor the contents of the files on disk have changed.
+    open_aliases: BTreeMap<PathBuf, PathBuf>,
+}
+
+/// Metadata is a freshness hint, not evidence that token offsets still match.
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+impl EditorDiskInputs {
+    /// Check for changed files and newly shadowing candidates. Clients
+    /// should still verify source text before interpreting token indices.
+    pub fn metadata_matches(&self) -> bool {
+        self.probes
+            .iter()
+            .all(|(path, stamp)| FileStamp::read(path) == *stamp)
+            && self
+                .open_aliases
+                .iter()
+                .all(|(path, buffer)| editor_file_identity(path) == editor_file_identity(buffer))
+    }
 }
 
 /// Types of written `let` bindings in checked BX function and block bodies.
@@ -30,6 +74,14 @@ pub struct EditorCheck {
 #[derive(Debug, Default)]
 pub struct EditorBindingTypes {
     files: BTreeMap<PathBuf, BTreeMap<usize, Option<Type>>>,
+    definitions: BTreeMap<String, EditorTypeDefinition>,
+}
+
+/// The original BX struct or enum declaration in this editor snapshot.
+#[derive(Debug, Eq, PartialEq)]
+pub struct EditorTypeDefinition {
+    pub file: PathBuf,
+    pub name_token: usize,
 }
 
 impl EditorBindingTypes {
@@ -38,6 +90,34 @@ impl EditorBindingTypes {
     /// whose types differ across specializations or iterations return `None`.
     pub fn get(&self, file: &Path, name_token: usize) -> Option<&Type> {
         self.files.get(file)?.get(&name_token)?.as_ref()
+    }
+
+    /// Whether this check supplies any concrete binding types for a file.
+    /// An import can have syntax even if no body was successfully checked.
+    pub fn has_bindings_in(&self, file: &Path) -> bool {
+        self.files
+            .get(file)
+            .is_some_and(|locals| locals.values().any(Option::is_some))
+    }
+
+    /// Look up a checked type from this snapshot. Specializations point to
+    /// their template and aliases to the underlying BX declaration. Primitive,
+    /// structural and imported DSLX types have no BX definition.
+    pub fn definition(&self, ty: &Type) -> Option<&EditorTypeDefinition> {
+        match ty {
+            Type::Named(name) | Type::Enum { name, .. } => self.definitions.get(name),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn insert_definition(&mut self, name: &str, file: &Path, name_token: usize) {
+        self.definitions.insert(
+            name.to_owned(),
+            EditorTypeDefinition {
+                file: file.to_owned(),
+                name_token,
+            },
+        );
     }
 
     pub(crate) fn insert(&mut self, file: &Path, bindings: BTreeMap<usize, Option<Type>>) {
@@ -64,6 +144,7 @@ pub(crate) struct EditorFiles<'a> {
     pub(crate) root: &'a Path,
     open: BTreeMap<PathBuf, (&'a Path, &'a str)>,
     dependencies: RefCell<BTreeSet<PathBuf>>,
+    disk_inputs: RefCell<EditorDiskInputs>,
     imported_sources: RefCell<BTreeMap<PathBuf, EditorSource>>,
     pub(crate) body_spans: RefCell<BTreeMap<String, BodySpans>>,
     diagnostic: OnceCell<EditorDiagnostic>,
@@ -104,6 +185,7 @@ impl<'a> EditorFiles<'a> {
             root,
             open,
             dependencies: RefCell::new(BTreeSet::new()),
+            disk_inputs: RefCell::new(EditorDiskInputs::default()),
             imported_sources: RefCell::new(BTreeMap::new()),
             body_spans: RefCell::new(BTreeMap::new()),
             diagnostic: OnceCell::new(),
@@ -115,14 +197,25 @@ impl<'a> EditorFiles<'a> {
         let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
         let identity = editor_file_identity(&absolute);
         let mut dependencies = self.dependencies.borrow_mut();
-        dependencies.insert(absolute);
+        dependencies.insert(absolute.clone());
         if is_bx && let Some(&(opened_path, _)) = self.open.get(&identity) {
+            if absolute != opened_path {
+                self.disk_inputs
+                    .borrow_mut()
+                    .open_aliases
+                    .insert(absolute, opened_path.to_owned());
+            }
             dependencies.insert(opened_path.to_owned());
             dependencies.insert(identity);
             return true;
         }
         dependencies.insert(identity);
-        path.exists()
+        self.disk_inputs
+            .borrow_mut()
+            .probes
+            .entry(absolute)
+            .or_insert_with_key(|path| FileStamp::read(path))
+            .is_some()
     }
 
     pub(crate) fn open_file(&self, path: &Path) -> Option<OpenFile<'_>> {
@@ -272,6 +365,7 @@ pub fn check_editor_source(
         binding_types,
         diagnostics,
         dependencies: files.dependencies.into_inner(),
+        disk_inputs: files.disk_inputs.into_inner(),
     }
 }
 

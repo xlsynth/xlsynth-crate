@@ -156,6 +156,53 @@ fn imported_names_use_their_own_source_maps() -> Result<(), Box<dyn std::error::
 }
 
 #[test]
+fn nominal_types_resolve_to_bx_declarations() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root.bx");
+    let bus = dir.path().join("bus.bx");
+    let library = r#"struct Packet<T> { data: T }
+pub type Frame = Packet<u8>;
+pub enum State: u1 { Idle = 0, Busy = 1 }"#;
+    let source = r#"use bus as b;
+struct Packet { valid: bool }
+fn read(frame: b::Frame, packet: Packet, state: b::State) -> bool {
+    let (remote, local, mode, flag) = (frame, packet, state, true);
+    flag
+}"#;
+    let open = BTreeMap::from([(bus.clone(), library.to_owned())]);
+    let check = check_editor_source(source, &root, &ImportOptions::default(), &open);
+    assert_eq!(check.diagnostics, []);
+    let tree = check.parsed?;
+    let imported = &check.imports[&bus].parsed.as_ref().unwrap().value;
+    let remote = imported.structs[0].location.as_ref().unwrap().name_token;
+    let local = tree.value.structs[0].location.as_ref().unwrap().name_token;
+    let mode = imported.enums[0].location.as_ref().unwrap().name_token;
+    let bindings: Vec<_> = tree
+        .locations
+        .declarations
+        .keys()
+        .filter_map(|&id| {
+            let ty = check.binding_types.get(&root, id)?;
+            let definition = check.binding_types.definition(ty);
+            Some((
+                tree.locations.word(source, id),
+                definition.map(|d| (&d.file, d.name_token)),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        bindings,
+        [
+            ("remote", Some((&bus, remote))),
+            ("local", Some((&root, local))),
+            ("mode", Some((&bus, mode))),
+            ("flag", None),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn abstract_and_unselected_bodies_supply_no_binding_types() -> Result<(), String> {
     let source = r#"fn apply<F: fn(u8) -> u8>(x: u8) -> u8 {
     let abstract_result = F(x);

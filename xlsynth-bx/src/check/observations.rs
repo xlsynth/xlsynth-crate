@@ -4,7 +4,7 @@
 //! elaborations used to answer inference questions.
 
 use super::{BodyChecker, Declarations};
-use crate::ast::{BindingName, BodySpans, Type};
+use crate::ast::{BindingName, BodySpans, EnumDef, StructDef, Type};
 use crate::bx_import::{LinkedSources, library_subject};
 use crate::editor::EditorBindingTypes;
 use crate::warnings::WarningCollector;
@@ -97,16 +97,38 @@ impl CheckObservations<'_> {
 
     /// Associate file-local tokens with their original paths only after the
     /// entire check has succeeded.
-    pub(super) fn publish(self, editor: EditorContext<'_>, linked: Option<&LinkedSources>) {
+    pub(super) fn publish(
+        self,
+        editor: EditorContext<'_>,
+        linked: Option<&LinkedSources>,
+        structs: &[StructDef],
+        enums: &[EnumDef],
+    ) {
         let Some(bindings) = self.bindings else {
             return;
         };
+        let file = |subject: Option<&str>| match subject {
+            None => editor.root,
+            Some(name) => &linked.expect("qualified library").library_modules[name].path,
+        };
         for (subject, types) in bindings.modules {
-            let file = match subject {
-                None => editor.root,
-                Some(name) => &linked.expect("qualified library").library_modules[name].path,
-            };
-            editor.binding_types.insert(file, types.locals);
+            editor.binding_types.insert(file(subject), types.locals);
+        }
+        // Concrete structs retain the template's location, even when the
+        // checked name includes type or value arguments. Enums use their
+        // linked declaration names directly.
+        let definitions = structs
+            .iter()
+            .map(|d| (&d.name, &d.location))
+            .chain(enums.iter().map(|d| (&d.name, &d.location)));
+        for (name, location) in definitions {
+            if let Some(site) = location.as_ref() {
+                editor.binding_types.insert_definition(
+                    name,
+                    file(library_subject(name)),
+                    site.name_token,
+                );
+            }
         }
     }
 }

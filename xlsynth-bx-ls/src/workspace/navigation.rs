@@ -48,6 +48,8 @@ struct Lookup<'a> {
     resolver: Option<EditorResolver<'a>>,
     imports: BTreeMap<(PathBuf, String), Option<EditorImport>>,
     files: BTreeMap<PathBuf, Arc<Source>>,
+    /// Validate disk imports at most once per checked root in this request.
+    current: BTreeMap<&'a Path, bool>,
 }
 
 impl Workspace {
@@ -58,6 +60,7 @@ impl Workspace {
             resolver: None,
             imports: BTreeMap::new(),
             files: BTreeMap::new(),
+            current: BTreeMap::new(),
         };
         let params = request.params;
         let result = match request.method.as_str() {
@@ -160,18 +163,48 @@ impl Lookup<'_> {
         Some(file)
     }
 
-    /// Follow named types, return types, aliases and simple field projections.
+    /// Both tokens must belong to the check that supplied the binding type.
+    /// In particular, `source` may have fallen back to a newer disk parse.
+    fn checked_type(&mut self, file: &Arc<Source>, id: usize) -> Option<Target> {
+        let (root, checked) = self.workspace.sources.get_key_value(&self.root)?;
+        if !checked.contains(file) {
+            return None;
+        }
+        let ty = checked.binding_types.get(&file.path, id)?;
+        let definition = checked.binding_types.definition(ty)?;
+        if !*self
+            .current
+            .entry(root)
+            .or_insert_with(|| checked.disk_inputs.metadata_matches())
+        {
+            return None;
+        }
+        let file = self.source(&definition.file, None)?;
+        checked.contains(&file).then_some(Target {
+            file,
+            id: Some(definition.name_token),
+        })
+    }
+
+    /// Prefer the checked type of a let. Written types and initializer names
+    /// still work for incomplete edits, unchecked files and DSLX declarations.
     fn ty(&mut self, target: Target, depth: usize) -> Option<Target> {
         if depth >= MAX_LOOKUP_DEPTH {
             return None;
         }
         let file = &target.file;
-        let kind = file.index.kind(target.id?);
+        let id = target.id?;
+        let kind = file.index.kind(id);
         if matches!(kind, DeclarationKind::Struct | DeclarationKind::Enum) {
             return Some(target);
         }
+        if kind == DeclarationKind::Local
+            && let Some(ty) = self.checked_type(file, id)
+        {
+            return Some(ty);
+        }
         let resolved = file
-            .type_name(target.id?)
+            .type_name(id)
             .and_then(|i| self.resolve(file, i, depth + 1))
             .and_then(|t| self.ty(t, depth + 1));
         if resolved.is_none() && kind == DeclarationKind::TypeAlias {
@@ -243,6 +276,7 @@ impl Lookup<'_> {
         let name = target.file.word(id);
         let target_path = editor_file_identity(&target.file.path);
         let mut paths = BTreeMap::from([(target_path.clone(), target.file.path.clone())]);
+        let mut importers = BTreeMap::new();
         let symbol = &target.file.index.locations.declarations[&id];
         if symbol.public
             || matches!(
@@ -250,11 +284,25 @@ impl Lookup<'_> {
                 DeclarationKind::Field | DeclarationKind::EnumMember
             )
         {
-            for path in self.workspace.texts.keys() {
+            for (path, checked) in self.workspace.sources.iter() {
                 if cancelled() {
                     return Vec::new();
                 }
                 paths.insert(editor_file_identity(path), path.clone());
+                // Borrow a specialization from another root only if that
+                // root sees the declaration and is the sole such importer.
+                if path != &target.file.path && !checked.imports.contains_key(&target.file.path) {
+                    continue;
+                }
+                for import in checked.imports.keys() {
+                    if !checked.binding_types.has_bindings_in(import) {
+                        continue;
+                    }
+                    importers
+                        .entry(import)
+                        .and_modify(|root| *root = None)
+                        .or_insert(Some(path));
+                }
             }
             for folder in &self.workspace.folders {
                 let entries = WalkDir::new(folder).into_iter().filter_entry(|entry| {
@@ -279,14 +327,22 @@ impl Lookup<'_> {
         }
         let mut locations = Vec::new();
         let caller = self.root.clone();
+        let checked = self.workspace.sources.get(&caller);
         for (identity, path) in paths {
             if cancelled() {
                 return Vec::new();
             }
-            // Keep the declaration in the context that resolved it. Only
-            // unchecked files in the same directory share a disk-only cache.
+            // The caller can instantiate generics that an imported library's
+            // own check leaves abstract, even when that library is open.
             let defining_file = identity == target_path;
-            let root = if defining_file { &caller } else { &path };
+            let root = if defining_file
+                || path == caller
+                || checked.is_some_and(|c| c.binding_types.has_bindings_in(&path))
+            {
+                &caller
+            } else {
+                importers.get(&path).copied().flatten().unwrap_or(&path)
+            };
             if self.root != *root
                 && (self.root.parent() != root.parent()
                     || self.workspace.sources.contains_key(&self.root)
