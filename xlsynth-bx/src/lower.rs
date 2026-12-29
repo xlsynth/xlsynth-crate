@@ -358,6 +358,9 @@ fn lower_checked_module(
     let mut block_specializations =
         EmptyArrayBudget::new("generic block specialization", empty_array_limit);
     destination.evaluate_test_discards = false;
+    // Blocks lower child-first. Only verified contracts can supply stages
+    // to an instance of a child in a later block.
+    let mut timed_children = BTreeMap::new();
     let first_block = destination.batch.package().members.len();
     for block in &module.blocks {
         let ir_block = block_symbols.ir_name(&block.name);
@@ -382,8 +385,12 @@ fn lower_checked_module(
                 LowerError,
             )
         })?;
-        if let Some(error) = &block.timing_error {
-            return Err(format!("block '{}': {error}", block.name).into());
+        if block.output_cycles.is_some() {
+            let Some(PackageMember::Block(ir)) = destination.batch.package().members.last() else {
+                unreachable!("just appended a block");
+            };
+            crate::ir_timing::check_block(ir, block, &timed_children)?;
+            timed_children.insert(ir_block, block);
         }
     }
     let assertions = destination.assertions;

@@ -619,10 +619,14 @@ pub block saved<T>(clk, x: T @2) -> T @3 {
 }
 "#;
     write_module(dir.path(), "pipe.bx", pipe)?;
-    check_source_with_options(caller, &options)?;
+    let lower = || {
+        let checked = check_source_with_options(caller, &options)?;
+        lower_module(&checked, empty_package("timing"), ResetBehavior::default())
+    };
+    lower()?;
     write_module(dir.path(), "pipe.bx", &pipe.replace("@3", "@4"))?;
     assert_eq!(
-        check_source_with_options(caller, &options).unwrap_err(),
+        lower().unwrap_err(),
         "block 'pipe::saved' (pipe::saved__0): expected cycle 4, got cycle 3"
     );
     Ok(())

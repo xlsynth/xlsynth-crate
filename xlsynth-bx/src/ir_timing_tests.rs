@@ -1,64 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Check BX examples with both the existing checker and the new IR checker.
+//! Exercise stage contracts through the same lowering path as BX compilation.
 
-use crate::ast::{OutputCycles, StageAnnotation};
-use crate::ir_timing::{CheckResult, Contract, check_block, register_cycle};
 use crate::{ResetBehavior, check_module, empty_package, lower_module, parse_module};
 
-/// Temporarily remove `@N` so BX will lower even an example that should fail
-/// timing checking. Then ask the IR checker to check the original `@N`.
-fn check_ir(source: &str) -> Result<CheckResult, String> {
+fn check_ir(source: &str) -> Result<(), String> {
     check_ir_with_reset(source, ResetBehavior::default())
 }
 
-/// Lower the example with a specific physical reset polarity and behavior.
-fn check_ir_with_reset(source: &str, reset: ResetBehavior) -> Result<CheckResult, String> {
-    let mut parsed = parse_module(source)?;
-    let Some(OutputCycles::Uniform(StageAnnotation::Literal(expected))) =
-        parsed.blocks[0].output_cycles.take()
-    else {
-        return Err("fixture requires a uniform literal output cycle".into());
-    };
-    let checked = check_module(&parsed)?;
-    let package = lower_module(&checked, empty_package("timing"), reset)?;
-    let block = &checked.blocks[0];
-    let ir = package
-        .get_block(&block.name)
-        .ok_or_else(|| format!("missing lowered block '{}'", block.name))?;
-    check_block(
-        ir,
-        &Contract {
-            input_cycles: &block.input_cycles,
-            output_cycles: &OutputCycles::Uniform(expected),
-        },
-    )
+fn check_ir_with_reset(source: &str, reset: ResetBehavior) -> Result<(), String> {
+    let checked = check_module(&parse_module(source)?)?;
+    lower_module(&checked, empty_package("timing"), reset)?;
+    Ok(())
 }
 
 #[test]
 fn accepts_aligned_operands_and_constants() -> Result<(), String> {
     let source = "block add(x: u32 @2, y: u32 @2) -> u32 @2 { x + y + u32:1 }";
-    check_module(&parse_module(source)?)?;
-    assert_eq!(check_ir(source)?, CheckResult::Checked);
+    check_ir(source)?;
     Ok(())
 }
 
 #[test]
 fn rejects_the_wrong_output_cycle() -> Result<(), String> {
     let source = "block add(x: u32 @0) -> u32 @1 { x + u32:1 }";
-    assert!(check_module(&parse_module(source)?).is_err());
+    check_module(&parse_module(source)?)?;
     assert_eq!(
         check_ir(source).unwrap_err(),
-        "output 'out' is at stage 0, expected stage 1"
+        "block 'add': expected cycle 1, got cycle 0"
     );
     Ok(())
 }
 
 #[test]
-fn leaves_unannotated_inputs_unknown() -> Result<(), String> {
+fn unannotated_inputs_default_to_zero() -> Result<(), String> {
     let source = "block passthrough(x: u32) -> u32 @1 { x }";
-    assert!(check_module(&parse_module(source)?).is_err());
-    assert_eq!(check_ir(source)?, CheckResult::Unsupported);
+    check_module(&parse_module(source)?)?;
+    check_ir(&source.replace("@1", "@0"))?;
+    assert_eq!(
+        check_ir(source).unwrap_err(),
+        "block 'passthrough': expected cycle 1, got cycle 0"
+    );
     Ok(())
 }
 
@@ -69,53 +51,43 @@ fn checks_mismatched_operands_even_when_the_result_is_unused() -> Result<(), Str
     let unused = x + y;
     x
 }"#;
-    assert!(check_module(&parse_module(used)?).is_err());
-    // BX currently accepts the unused addition because the output is just x.
-    // The IR checker should reject the bad addition whether it is used or not.
-    check_module(&parse_module(unused)?)?;
     for source in [used, unused] {
         assert_eq!(
             check_ir(source).unwrap_err(),
-            "timing mismatch at add.3: operands are at stages 0 and 1"
+            "block 'add': add combines cycle 0 with cycle 1"
         );
     }
     Ok(())
 }
 
 #[test]
-fn cannot_certify_an_unused_operation_with_unknown_timing() -> Result<(), String> {
-    // The output x is fine, but y has no cycle. We cannot prove x + y is OK.
-    let source = r#"block add(x: u32 @0, y: u32) -> u32 @0 {
-    let unused = x + y;
-    x
-}"#;
-    check_module(&parse_module(source)?)?;
-    assert_eq!(check_ir(source)?, CheckResult::Unsupported);
-    Ok(())
+fn unsupported_operations_fail_even_when_the_result_is_unused() {
+    let source = "block b(x: u8[2], y: u8) -> u8 @0 { let unused = x[u1:0]; y }";
+    assert_eq!(
+        check_ir(source).unwrap_err(),
+        "block 'b': unsupported timing operation 'array_index'"
+    );
 }
 
 #[test]
 fn constant_output_can_satisfy_any_cycle() -> Result<(), String> {
     // Returning 42 does not require seven registers: it is always available.
     let source = "block constant() -> u32 @7 { u32:42 }";
-    check_module(&parse_module(source)?)?;
-    assert_eq!(check_ir(source)?, CheckResult::Checked);
+    check_ir(source)?;
     Ok(())
 }
 
 #[test]
 fn checks_an_ordinary_register() -> Result<(), String> {
-    // Both checkers should see q one cycle after x.
     let source = "block delay(clk, x: u32 @0) -> u32 @1 { reg q: u32; q := x; q }";
-    check_module(&parse_module(source)?)?;
-    assert_eq!(check_ir(source)?, CheckResult::Checked);
+    check_ir(source)?;
     Ok(())
 }
 
 #[test]
 fn checks_a_register_after_its_input_expression() -> Result<(), String> {
     let source = "block sum(clk, x: u32 @0, y: u32 @0) -> u32 @1 { reg q: u32; q := x + y; q }";
-    assert_eq!(check_ir(source)?, CheckResult::Checked);
+    check_ir(source)?;
     Ok(())
 }
 
@@ -128,12 +100,12 @@ fn checks_a_two_register_pipeline() -> Result<(), String> {
     b := a;
     b
 }"#;
-    assert_eq!(check_ir(source)?, CheckResult::Checked);
+    check_ir(source)?;
 
     let wrong_cycle = source.replace("-> u32 @2", "-> u32 @1");
     assert_eq!(
         check_ir(&wrong_cycle).unwrap_err(),
-        "output 'out' is at stage 2, expected stage 1"
+        "block 'delay': expected cycle 1, got cycle 2"
     );
     Ok(())
 }
@@ -145,12 +117,12 @@ fn enabled_register_requires_aligned_data_and_enable() -> Result<(), String> {
     if en { q := x; }
     q
 }"#;
-    assert_eq!(check_ir(source)?, CheckResult::Checked);
+    check_ir(source)?;
 
     let wrong_enable = source.replace("en: bool @2", "en: bool @1");
     assert_eq!(
         check_ir(&wrong_enable).unwrap_err(),
-        "write to 'q' has enable at stage 1 and data at stage 2"
+        "block 'capture': write to 'q' has guard at cycle 1 and data at cycle 2"
     );
     Ok(())
 }
@@ -159,7 +131,7 @@ fn enabled_register_requires_aligned_data_and_enable() -> Result<(), String> {
 fn enabled_constant_uses_the_enables_cycle() -> Result<(), String> {
     let source =
         "block capture(clk, en: bool @2) -> u32 @3 { reg q: u32; if en { q := u32:7; } q }";
-    assert_eq!(check_ir(source)?, CheckResult::Checked);
+    check_ir(source)?;
     Ok(())
 }
 
@@ -170,13 +142,12 @@ fn reset_does_not_change_the_capture_stage() -> Result<(), String> {
     if en { q := x; }
     q
 }"#;
-    check_module(&parse_module(source)?)?;
-    assert_eq!(check_ir(source)?, CheckResult::Checked);
+    check_ir(source)?;
 
     let wrong_enable = source.replace("en: bool @2", "en: bool @1");
     assert_eq!(
         check_ir(&wrong_enable).unwrap_err(),
-        "write to 'q' has enable at stage 1 and data at stage 2"
+        "block 'capture': write to 'q' has guard at cycle 1 and data at cycle 2"
     );
     Ok(())
 }
@@ -189,7 +160,7 @@ fn active_low_reset_does_not_change_the_capture_stage() -> Result<(), String> {
             asynchronous,
             active_low: true,
         };
-        assert_eq!(check_ir_with_reset(source, reset)?, CheckResult::Checked);
+        check_ir_with_reset(source, reset)?;
     }
     Ok(())
 }
@@ -202,10 +173,7 @@ block reset_value(clk, rst) -> bool @0 { rst }"#;
         active_low: true,
         ..ResetBehavior::default()
     };
-    assert_eq!(
-        check_ir_with_reset(source, reset)?,
-        CheckResult::Unsupported
-    );
+    assert!(check_ir_with_reset(source, reset).is_err());
     Ok(())
 }
 
@@ -218,7 +186,7 @@ fn nested_enables_must_align() -> Result<(), String> {
     }
     q
 }"#;
-    assert_eq!(check_ir(source)?, CheckResult::Checked);
+    check_ir(source)?;
 
     let wrong_guard = source.replace("ready: bool @2", "ready: bool @1");
     assert!(check_ir(&wrong_guard).is_err());
@@ -228,7 +196,7 @@ fn nested_enables_must_align() -> Result<(), String> {
 #[test]
 fn register_feedback_is_unsupported() -> Result<(), String> {
     let source = "block sum(clk, x: u32 @0) -> u32 @1 { reg q: u32; q := q + x; q }";
-    assert_eq!(check_ir(source)?, CheckResult::Unsupported);
+    assert!(check_ir(source).is_err());
     Ok(())
 }
 
@@ -243,17 +211,7 @@ fn checks_a_register_even_when_nobody_uses_its_value() -> Result<(), String> {
     check_module(&parse_module(&source)?)?;
     assert_eq!(
         check_ir(&source).unwrap_err(),
-        "cycle offset overflow at register 'q'"
+        "block 'delay': cycle offset overflow at 'q'"
     );
     Ok(())
-}
-
-#[test]
-fn register_cycle_rejects_overflow() {
-    assert_eq!(register_cycle("q", 0).unwrap(), 1);
-    assert_eq!(register_cycle("q", u64::MAX - 1).unwrap(), u64::MAX);
-    assert_eq!(
-        register_cycle("q", u64::MAX).unwrap_err(),
-        "cycle offset overflow at register 'q'"
-    );
 }

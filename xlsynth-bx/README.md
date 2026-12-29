@@ -2326,6 +2326,12 @@ An output annotation such as `-> u8 @1` opts a block into stage checking. Data
 inputs default to `@0`. An input annotation such as `r: u8 @1` says the caller
 already supplies that input at stage 1.
 
+The frontend checks annotation names and evaluates stage constants and case
+helpers. Lowering checks the actual stages on verified Block IR before
+optimization. Use `compile` or `lower_module` for that check; `check_module`
+alone does not inspect the datapath. An annotated block is checked even for
+operations that do not reach an output. Unannotated blocks skip this pass.
+
 A stage can also name an earlier BX module constant. For example, these
 annotations give the input stage 2 and the registered output stage 3.
 
@@ -2386,13 +2392,10 @@ does not prove that they belong to the same transaction. A stage-1 output can
 also come from a stage-1 input rather than a register inside the block, and a
 constant can fit any stage.
 
-The checker follows names, unary and binary operators, casts, `if` and `match`
-expressions, and struct and tuple construction and field reads. A scalar
-literal such as `u8:7` can be used at any stage. With `const A = [u8:7];`,
-`A` can also be used at any stage because BX evaluates the constant before
-checking timing. Returning `[u8:7]` directly leaves an array expression whose
-stage BX cannot infer yet. Array indexing has the same limitation. For
-`x: u8[2]`, returning `x[u1:0]` gives `cannot infer output cycle for this expression` even though the index is constant.
+The checker follows combinational operators, selects, tuples and register
+writes in the lowered circuit. A literal or folded constant fits any stage.
+Unsupported operations such as `array_index` produce an error in an
+annotated block rather than silently skipping the contract.
 
 A uniform result such as `-> Ports @1` checks every output port at stage 1.
 For different stages, use `-> Ports @(live: 0, saved: 1)` and list every
@@ -2416,8 +2419,10 @@ A constant argument fits any stage. At least one argument with a known stage
 must set the offset, and the checker must be able to follow the other
 arguments. A child without an output annotation supplies no stage to its
 caller, even if its inputs are annotated. An extern block also supplies no stage.
-Register feedback such as `q := q + x;` is legal BX. Following a timed
-output back through that feedback currently produces a diagnostic.
+Register feedback such as `q := q + x;` is legal BX in an unannotated block.
+The checker rejects feedback at register granularity. For example, writing
+`p.saved` from `p.live` counts as feedback through `p` even if the individual
+fields form a forward pipeline.
 
 #### Output stages by case
 
@@ -2464,6 +2469,10 @@ keeps its stage when disabled, but the checker cannot assume what bits it
 holds. Resettable registers likewise have no exact case value when reset
 could override the write. As with fixed stages, the annotation does not promise
 freshness, validity, or exclusive use of an output.
+
+The checker recognizes equality tests on case inputs and controlling
+Boolean values such as a true input to OR. When it cannot determine a
+selector, it requires all data arms to align.
 
 Controls must be block input ports of Boolean, enum, or small unsigned bit
 type. The checker limits their combined domain to 64 hardware encodings,

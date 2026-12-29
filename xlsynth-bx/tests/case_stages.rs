@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use xlsynth_bx::{check_module, parse_module};
+use xlsynth_bx::{ResetBehavior, check_module, empty_package, lower_module, parse_module};
 
 fn check(source: &str) -> Result<(), String> {
-    check_module(&parse_module(source)?)?;
+    let module = check_module(&parse_module(source)?)?;
+    lower_module(&module, empty_package("cases"), ResetBehavior::default())?;
     Ok(())
 }
 
@@ -113,7 +114,7 @@ block route(clk, op: Op, data: u8) -> u8 @stage(op) {
     check(source)?;
     assert_eq!(
         check(&source.replace("match op_q", "match op")).unwrap_err(),
-        "block 'route': case (op=Op::Fast): match expression has condition at cycle 0 and data at cycle 1"
+        "block 'route': case (op=Op::Fast): select combines cycle 0 with cycle 1"
     );
     Ok(())
 }

@@ -238,7 +238,7 @@ pub block pipeline(clk, data: u8 @2) -> (u8, u8) @(out_0: 3, out_1: 2) {
     assert_eq!(pipeline.instantiations.len(), 1);
     let wrong = source.replace("out_0: 3", "out_0: 2");
     assert_eq!(
-        check_module(&parse_module(&wrong)?).unwrap_err(),
+        compile(&wrong, empty_package("taps"), ResetBehavior::default()).unwrap_err(),
         "block 'pipeline': output 'out_0': expected cycle 2, got cycle 3"
     );
     Ok(())

@@ -15,8 +15,9 @@ use crate::ImportOptions;
 use crate::ast::{
     BinaryOp, BindingName, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock,
     ExternFn, ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm,
-    MatchPattern, Module, Param, SourceNode, SourcePosition, SourceSpan, StatementOrigin, Stmt,
-    StructArgument, StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
+    MatchPattern, Module, OutputCycles, Param, SourceNode, SourcePosition, SourceSpan,
+    StatementOrigin, Stmt, StructArgument, StructDef, StructLiteralArgs, StructSplat, Type,
+    UnaryOp, WidthSliceType,
 };
 use crate::bx_import::library_subject;
 use crate::constexpr::{
@@ -55,8 +56,8 @@ mod source_patterns;
 mod struct_parametrics;
 mod to_bits;
 use struct_parametrics::{BoundStructArgument, StructApplication, StructArguments};
+mod stage_cases;
 mod test_program;
-mod timing;
 mod tuple_match;
 mod unroll;
 mod validity;
@@ -2430,7 +2431,7 @@ fn dependency_order<'a>(
 }
 
 /// Type-check a parsed module without requiring the external functions' IR
-/// bodies.
+/// bodies. Pipeline stage inference runs on Block IR during lowering.
 pub fn check_module(module: &Module) -> Result<CheckedModule, String> {
     check_module_with_options(module, &ImportOptions::default())
 }
@@ -3177,8 +3178,6 @@ fn check_sources_impl(
         .into_iter()
         .filter_map(|i| checked.get_mut(i)?.take())
         .collect();
-    // Harnesses are now mixed in with ordinary blocks. Their generated
-    // names let timing find the ones whose source result is just a predicate.
     let invariant_harnesses = tests
         .iter()
         .flat_map(|suite| &suite.invariants)
@@ -3190,14 +3189,25 @@ fn check_sources_impl(
         &invariant_harnesses,
         editor.is_some(),
     )?;
-    // A parent may call a generic child defined later in the file. At this
-    // point its concrete specialization appears before the parent in `blocks`.
-    timing::check_blocks(
-        &mut blocks,
-        &structs,
-        &invariant_harnesses,
-        &function_registry.available,
-    )?;
+    // Resolve signature annotations while the pure helper registry is live.
+    // The stage of each hardware operation is checked after lowering.
+    for block in &mut blocks {
+        if let Some(OutputCycles::CaseCall { function, inputs }) = &block.output_cycles {
+            block.stage_cases = stage_cases::enumerate(
+                block,
+                function,
+                inputs,
+                &function_registry.available,
+                &structs.enums,
+            )
+            .map_err(|error| {
+                CheckFailure::declaration(
+                    &block.source_name,
+                    format!("block '{}': {error}", block.source_name),
+                )
+            })?;
+        }
+    }
     // Consult the checked helper summaries before finish releases the registry.
     let mut observations = declarations.observations.take();
     let warnings = std::mem::take(&mut observations.warnings).finish(
@@ -4327,6 +4337,21 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .iter()
             .map(|p| p.name.clone())
             .collect::<BTreeSet<_>>();
+        if let Some(OutputCycles::ByPort(expected)) = &stages.output {
+            let mut remaining = if invariant.is_some() {
+                BTreeSet::from(["out".to_owned()])
+            } else {
+                outputs.clone()
+            };
+            for port in expected.keys() {
+                if !remaining.remove(port) {
+                    return Err(format!("unknown output port '{port}' in cycle annotation").into());
+                }
+            }
+            if let Some(port) = remaining.first() {
+                return Err(format!("missing cycle annotation for output port '{port}'").into());
+            }
+        }
         let mut reserved_hardware_names = block_binding_names(block);
         reserved_hardware_names.extend(outputs.iter().cloned());
         let mut c = Self::new(decls, resolver, structs, BodyKind::Block);
@@ -4461,7 +4486,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             output_ports: interface.outputs.clone(),
             output_cycles: stages.output,
             validity: validity::check(block, interface, &c.regs, c.structs)?,
-            timing_error: None,
+            stage_cases: Vec::new(),
+            is_invariant: invariant.is_some(),
             sampled_checks: BTreeMap::new(),
             statements: c.statements,
             output,
@@ -7904,7 +7930,7 @@ mod tests {
     use crate::layout::Layouts;
     use crate::parser::parse_module;
     use crate::typed::{constant_work, value_layout_work};
-    use crate::{ResetBehavior, compile, empty_package};
+    use crate::{ResetBehavior, compile, empty_package, lower_module};
     use std::rc::Rc;
     use xlsynth_pir::IrValue;
     use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
@@ -8101,11 +8127,21 @@ fn nested_scopes(c: bool, x: u8) -> Output {
         Ok(())
     }
 
+    /// Run timing checks without making unrelated warnings fatal.
+    fn check_timing(source: &str) -> Result<(), String> {
+        lower_module(
+            &check_bx(source)?,
+            empty_package("timing"),
+            ResetBehavior::default(),
+        )?;
+        Ok(())
+    }
+
     const TAP_PORTS: &str = "Ports { live: x, saved: q }";
 
     /// Common two-port pipeline used to check result annotations.
-    fn check_tap(annotation: &str, result: &str) -> Result<CheckedModule, String> {
-        check_bx(&format!(
+    fn check_tap(annotation: &str, result: &str) -> Result<(), String> {
+        check_timing(&format!(
             r#"
 struct Ports {{ saved: u8, live: u8 }}
 block tap(clk, x: u8) -> Ports {annotation} {{
@@ -8260,7 +8296,7 @@ fn fold(seed: (u8, u8)) -> (u8, u8) {
     fn declared_output_cycle_must_match_the_inferred_cycle() {
         let check_delay = |cycle| {
             let source = format!("block b(clk, x: u8) -> u8 @{cycle} {{ reg q: u8; q := x; q }}");
-            check_bx(&source)
+            check_timing(&source)
         };
         check_delay(1).unwrap();
         assert_eq!(
@@ -8284,7 +8320,7 @@ fn fold(seed: (u8, u8)) -> (u8, u8) {
 struct Ports { saved: u8, live: u8 }
 block pass(clk, p: Ports @1) -> Ports @1 { p }
 "#;
-        check_bx(source).unwrap();
+        check_timing(source).unwrap();
     }
 
     #[test]
@@ -8296,7 +8332,7 @@ struct Ports {{ saved: u8, live: u8 }}
 block pick(clk, p: Ports @1) -> u8 @{cycle} {{ p.saved }}
 "#
             );
-            check_bx(&source)
+            check_timing(&source)
         };
         check_pick(1).unwrap();
         assert_eq!(
@@ -8322,7 +8358,7 @@ block pick(clk, x: u8) -> u8 @{cycle} {{
 }}
 "#
             );
-            check_bx(&source)
+            check_timing(&source)
         };
         check_pick("saved", 1).unwrap();
         check_pick("live", 0).unwrap();
@@ -8347,14 +8383,17 @@ block pick(clk, x: u8) -> Ports @(saved: 2, live: 1) {{
 }}
 "#
             );
-            check_bx(&source)
+            check_timing(&source)
         };
         check_pick("q").unwrap();
-        check_pick("p.live").unwrap(); // x -> p.live @1 -> p.saved @2
-        assert_eq!(
-            check_pick("p.saved").unwrap_err(),
-            "block 'pick': output 'saved': timing feedback through 'p' is unsupported"
-        );
+        // Feedback detection is at register granularity, even when only
+        // one field depends on a different field from the previous cycle.
+        for saved in ["p.saved", "p.live"] {
+            assert_eq!(
+                check_pick(saved).unwrap_err(),
+                "block 'pick': timing feedback through 'p' is unsupported"
+            );
+        }
     }
 
     #[test]
@@ -8381,10 +8420,10 @@ block b(clk, x: u8) -> Bus @1 {{
 "#
             );
             assert_eq!(
-                check_bx(&source).unwrap_err(),
+                check_timing(&source).unwrap_err(),
                 "block 'b': output 'payload': cannot infer output cycle for this expression"
             );
-            check_bx(&source.replace("tag: u8:7", "tag: x")).unwrap();
+            check_timing(&source.replace("tag: u8:7", "tag: x")).unwrap();
         }
     }
 
@@ -8398,9 +8437,9 @@ block b(clk, en: bool @2, x: u8 @2) -> Bus @3 {
     Bus { payload: q.1 }
 }
 "#;
-        check_bx(source).unwrap();
+        check_timing(source).unwrap();
         assert_eq!(
-            check_bx(&source.replace("if en", "if true")).unwrap_err(),
+            check_timing(&source.replace("if en", "if true")).unwrap_err(),
             "block 'b': output 'payload': cannot infer output cycle for this expression"
         );
     }
@@ -8415,15 +8454,15 @@ block b(clk, en: bool @2, x: u8 @2) -> Bus @3 {
             pipeline.push_str(&format!("reg q{i}: u8; q{i} := q{prev} + u8:1;"));
         }
         for sum in ["v1 + v255", "v255 + v1"] {
-            check_bx(&format!(
+            check_timing(&format!(
                 "block b(clk, x: u8) -> u8 @0 {{ {aliases} {sum} }}"
             ))
             .unwrap();
         }
         let source = format!("block b(clk, x: u8) -> u8 @256 {{ {pipeline} q255 }}");
-        check_bx(&source).unwrap();
+        check_timing(&source).unwrap();
         assert_eq!(
-            check_bx(&source.replace("@256", "@255")).unwrap_err(),
+            check_timing(&source.replace("@256", "@255")).unwrap_err(),
             "block 'b': expected cycle 255, got cycle 256"
         );
     }
@@ -8473,7 +8512,7 @@ block b(clk, x: u8, y: u8 @1) -> u8 @1 {
     q + y
 }
 "#;
-        check_bx(source).unwrap();
+        check_timing(source).unwrap();
     }
 
     #[test]
@@ -8492,9 +8531,9 @@ block top(clk, x: u8 @4) -> u8 @5 {
     pair.1
 }
 "#;
-        check_bx(source)?;
+        check_timing(source)?;
         assert_eq!(
-            check_bx(&source.replace("-> u8 @5", "-> u8 @SAVED")).unwrap_err(),
+            check_timing(&source.replace("-> u8 @5", "-> u8 @SAVED")).unwrap_err(),
             "block 'top': expected cycle 3, got cycle 5"
         );
         Ok(())
@@ -8508,7 +8547,7 @@ block top(clk, x: u8 @4) -> u8 @5 {
             ("const W: u1 = false;", 0),
             ("const W: bool = u1:0;", 0),
         ] {
-            check_bx(&format!(
+            check_timing(&format!(
                 "{declaration} block b(clk, x: u8 @W) -> u8 @{expected} {{ x }}"
             ))?;
         }
@@ -8518,7 +8557,7 @@ block top(clk, x: u8 @4) -> u8 @5 {
     #[test]
     fn stage_constant_must_be_visible_unsigned_and_fit_u64() -> Result<(), String> {
         let block = "block b(clk, x: u8 @W) -> u8 @W { x }";
-        check_bx(&format!("const W = uN[80]:0xffff_ffff_ffff_ffff; {block}"))?;
+        check_timing(&format!("const W = uN[80]:0xffff_ffff_ffff_ffff; {block}"))?;
         for (declaration, diagnostic) in [
             ("", "unknown module constant 'W' in stage annotation"),
             (
@@ -8535,18 +8574,18 @@ block top(clk, x: u8 @4) -> u8 @5 {
             ),
         ] {
             assert_eq!(
-                check_bx(&format!("{declaration} {block}")).unwrap_err(),
+                check_timing(&format!("{declaration} {block}")).unwrap_err(),
                 format!("block 'b': {diagnostic}")
             );
         }
         assert_eq!(
-            check_bx(&format!("{block} const W = u32:0;")).unwrap_err(),
+            check_timing(&format!("{block} const W = u32:0;")).unwrap_err(),
             "block 'b': stage constant 'W' is declared later in the module"
         );
         let prefix = "const W = u32:0; block b(clk, x: u8 @W, W: u8)";
-        check_bx(&format!("{prefix} -> u8 @0 {{ x }}"))?;
+        check_timing(&format!("{prefix} -> u8 @0 {{ x }}"))?;
         assert_eq!(
-            check_bx(&format!("{prefix} -> u8 @W {{ x }}")).unwrap_err(),
+            check_timing(&format!("{prefix} -> u8 @W {{ x }}")).unwrap_err(),
             "block 'b': stage 'W' refers to a block parameter, expected a module constant"
         );
         Ok(())
@@ -8555,21 +8594,21 @@ block top(clk, x: u8 @4) -> u8 @5 {
     #[test]
     fn let_binding_inherits_the_cycle_of_its_initializer() {
         let source = "block b(clk, x: u8) -> u8 @1 { reg q: u8; let saved = q; q := x; saved }";
-        check_bx(source).unwrap();
+        check_timing(source).unwrap();
     }
 
     #[test]
     fn binary_operands_must_agree_on_cycle() {
         let check_sum = |sum| {
             let source = format!("block b(clk, x: u8) -> u8 @1 {{ reg q: u8; q := x; {sum} }}");
-            check_bx(&source)
+            check_timing(&source)
         };
         check_sum("q + q").unwrap();
         check_sum("q + u8:1").unwrap();
         check_sum("u8:1 + q").unwrap();
         assert_eq!(
             check_sum("q + x").unwrap_err(),
-            "block 'b': operator '+' combines cycle 1 with cycle 0"
+            "block 'b': add combines cycle 1 with cycle 0"
         );
     }
 
@@ -8585,7 +8624,7 @@ block capture(clk, en: bool @{enable_cycle}, x: u8 @2, y: u8 @2) -> u8 @3 {{
 }}
 "#
             );
-            check_bx(&source)
+            check_timing(&source)
         };
         assert_eq!(
             check_capture(1).unwrap_err(),
@@ -8603,15 +8642,15 @@ block add_held(clk, en: bool, x: u8, r: u8 @1) -> u8 @1 {
     q + r
 }
 "#;
-        check_bx(source).unwrap();
+        check_timing(source).unwrap();
         assert_eq!(
-            check_bx(&source.replace("r: u8 @1", "r: u8 @0")).unwrap_err(),
-            "block 'add_held': operator '+' combines cycle 1 with cycle 0"
+            check_timing(&source.replace("r: u8 @1", "r: u8 @0")).unwrap_err(),
+            "block 'add_held': add combines cycle 1 with cycle 0"
         );
         let registered = source
             .replace("-> u8 @1", "-> u8 @2")
             .replace("    q + r", "    reg m: u8;\n    m := q + r;\n    m");
-        check_bx(&registered).unwrap();
+        check_timing(&registered).unwrap();
     }
 
     #[test]
@@ -8636,21 +8675,21 @@ block b(clk, en: bool, x: u8, late_en: bool @1, y: u8 @1)
     (a, b0, c, local)
 }
 "#;
-        check_bx(source).unwrap();
+        check_timing(source).unwrap();
         let bad = source.replace("if inner", "if late_en");
         assert_eq!(
-            check_bx(&bad).unwrap_err(),
-            "block 'b': output 'out_0': nested write guards combine cycle 0 with cycle 1"
+            check_timing(&bad).unwrap_err(),
+            "block 'b': and combines cycle 0 with cycle 1"
         );
     }
 
     #[test]
     fn guarded_constant_uses_the_enables_stage_and_checks_offset_overflow() {
         let source = "block b(clk, en: bool @2) -> u8 @3 { reg q: u8; if en { q := u8:7; } q }";
-        check_bx(source).unwrap();
+        check_timing(source).unwrap();
         let overflow = source.replace("en: bool @2", &format!("en: bool @{}", u64::MAX));
         assert_eq!(
-            check_bx(&overflow).unwrap_err(),
+            check_timing(&overflow).unwrap_err(),
             "block 'b': cycle offset overflow at 'q'"
         );
     }
@@ -8659,14 +8698,14 @@ block b(clk, en: bool, x: u8, late_en: bool @1, y: u8 @1)
     fn combinational_if_checks_the_select_and_both_data_inputs() {
         let source =
             "block b(clk, en: bool @1, x: u8 @1, y: u8 @1) -> u8 @1 { if en { x } else { y } }";
-        check_bx(source).unwrap();
+        check_timing(source).unwrap();
         assert_eq!(
-            check_bx(&source.replace("en: bool @1", "en: bool @0")).unwrap_err(),
-            "block 'b': if expression has condition at cycle 0 and data at cycle 1"
+            check_timing(&source.replace("en: bool @1", "en: bool @0")).unwrap_err(),
+            "block 'b': select combines cycle 0 with cycle 1"
         );
         assert_eq!(
-            check_bx(&source.replace("y: u8 @1", "y: u8 @0")).unwrap_err(),
-            "block 'b': if branches combine cycle 1 with cycle 0"
+            check_timing(&source.replace("y: u8 @1", "y: u8 @0")).unwrap_err(),
+            "block 'b': select combines cycle 1 with cycle 0"
         );
     }
 
@@ -8681,7 +8720,7 @@ block capture(clk, en: bool @1, x: u8 @2) -> u8 @3 {
 }
 "#;
         assert_eq!(
-            check_bx(source).unwrap_err(),
+            check_timing(source).unwrap_err(),
             "block 'capture': write to 'q' has guard at cycle 1 and data at cycle 2"
         );
     }
@@ -8689,16 +8728,16 @@ block capture(clk, en: bool @1, x: u8 @2) -> u8 @3 {
     #[test]
     fn unary_and_cast_expressions_inherit_the_operand_cycle() {
         let source = "block b(clk, x: u8) -> u16 @1 { reg q: u8; q := x; (!q) as u16 }";
-        check_bx(source).unwrap();
+        check_timing(source).unwrap();
     }
 
     #[test]
     fn annotated_blocks_require_an_inferred_output_cycle() {
-        check_bx("block b(clk, x: u8[2]) -> u8 { x[u1:0] }").unwrap();
+        check_timing("block b(clk, x: u8[2]) -> u8 { x[u1:0] }").unwrap();
         let timed = "block b(clk, x: u8[2]) -> u8 @0 { x[u1:0] }";
         assert_eq!(
-            check_bx(timed).unwrap_err(),
-            "block 'b': cannot infer output cycle for this expression"
+            check_timing(timed).unwrap_err(),
+            "block 'b': unsupported timing operation 'array_index'"
         );
     }
 
@@ -8719,9 +8758,9 @@ block outer(clk, x: u8) -> u8 @6 {
     pair.1
 }
 "#;
-        check_bx(source)?;
+        check_timing(source)?;
         assert_eq!(
-            check_bx(&source.replace("out_0: 7", "out_0: 6")).unwrap_err(),
+            check_timing(&source.replace("out_0: 7", "out_0: 6")).unwrap_err(),
             "block 'top': output 'out_0': expected cycle 6, got cycle 7"
         );
         Ok(())
@@ -8738,14 +8777,14 @@ block top(clk, x: u8 @4, r: u8 @5) -> u8 @5 {
     joined
 }
 "#;
-        check_bx(source)?;
+        check_timing(source)?;
         assert_eq!(
-            check_bx(&source.replace("r: u8 @5", "r: u8 @4")).unwrap_err(),
+            check_timing(&source.replace("r: u8 @5", "r: u8 @4")).unwrap_err(),
             "block 'top': instance 'joined' input 'r': expected parent cycle 5, got 4"
         );
-        check_bx(&source.replace("child(x, r)", "child(u8:7, r)"))?;
+        check_timing(&source.replace("child(x, r)", "child(u8:7, r)"))?;
         assert_eq!(
-            check_bx(&source.replace("child(x, r)", "child(u8:7, u8:7)")).unwrap_err(),
+            check_timing(&source.replace("child(x, r)", "child(u8:7, u8:7)")).unwrap_err(),
             "block 'top': cannot infer output cycle for this expression"
         );
         Ok(())
@@ -8764,9 +8803,9 @@ block top(clk, x: u8) -> Ports @(live: 0, saved: 1) {
     Ports { live: x + lane.live, saved: lane.saved }
 }
 "#;
-        check_bx(source)?;
+        check_timing(source)?;
         assert_eq!(
-            check_bx(&source.replace("live: 0, saved: 1", "live: 0, saved: 0")).unwrap_err(),
+            check_timing(&source.replace("live: 0, saved: 1", "live: 0, saved: 0")).unwrap_err(),
             "block 'top': output 'saved': expected cycle 0, got cycle 1"
         );
         Ok(())
@@ -8775,7 +8814,6 @@ block top(clk, x: u8) -> Ports @(live: 0, saved: 1) {
     #[test]
     fn missing_child_timing_or_an_unknown_connection_stays_unknown() {
         for (child, argument) in [
-            ("extern block child(clk, x: u8, r: u8) -> u8;", "x"),
             ("block child(clk, x: u8, r: u8) -> u8 { x + r }", "x"),
             ("block child(clk, x: u8 @0, r: u8 @0) -> u8 { x + r }", "x"),
             (
@@ -8786,10 +8824,15 @@ block top(clk, x: u8) -> Ports @(live: 0, saved: 1) {
             let source = format!(
                 "{child}\nblock top(clk, x: u8, arr: u8[2]) -> u8 @0 {{ let y = child({argument}, x); y }}"
             );
-            assert_eq!(
-                check_bx(&source).unwrap_err(),
-                "block 'top': cannot infer output cycle for this expression"
-            );
+            let error = check_timing(&source).unwrap_err();
+            if argument == "x" {
+                assert_eq!(error, "block 'top': instance 'y' has no timing contract");
+            } else {
+                assert_eq!(
+                    error,
+                    "block 'top': unsupported timing operation 'array_index'"
+                );
+            }
         }
     }
 
@@ -8803,7 +8846,7 @@ block top(clk, x: u8 @18446744073709551615) -> u8 @0 {
 }
 "#;
         assert_eq!(
-            check_bx(source).unwrap_err(),
+            check_timing(source).unwrap_err(),
             "block 'top': instance 'lane.out': translated cycle 18446744073709551616 is out of range"
         );
     }
@@ -8827,21 +8870,16 @@ block loopback(clk) -> u8 @0 {
     }
 
     #[test]
-    fn a_deferred_child_timing_error_cannot_supply_a_parent_stage() -> Result<(), String> {
+    fn lowering_checks_the_child_before_using_its_contract() -> Result<(), String> {
         let checked = check_bx(
             r#"
 block child(clk, x: u8) -> u8 @1 { let w: u8; w = x; w }
 block top(clk, x: u8) -> u8 @1 { let y = child(x); y }
 "#,
         )?;
-        let blocks = checked.blocks();
         assert_eq!(
-            blocks[0].timing_error.as_deref(),
-            Some("expected cycle 1, got cycle 0")
-        );
-        assert_eq!(
-            blocks[1].timing_error.as_deref(),
-            Some("cannot infer output cycle for this expression")
+            lower_module(&checked, empty_package("timing"), ResetBehavior::default()).unwrap_err(),
+            "block 'child': expected cycle 1, got cycle 0"
         );
         Ok(())
     }
@@ -8850,10 +8888,10 @@ block top(clk, x: u8) -> u8 @1 { let y = child(x); y }
     fn output_cycle_inference_rejects_register_feedback() {
         for rhs in ["q", "q + x"] {
             let source = format!("block b(clk, x: u8) -> u8 {{ reg q: u8; q := {rhs}; q }}");
-            check_bx(&source).unwrap();
+            check_timing(&source).unwrap();
             let timed = source.replace("-> u8", "-> u8 @1");
             assert_eq!(
-                check_bx(&timed).unwrap_err(),
+                check_timing(&timed).unwrap_err(),
                 "block 'b': timing feedback through 'q' is unsupported"
             );
         }

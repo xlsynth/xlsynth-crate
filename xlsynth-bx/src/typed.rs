@@ -325,6 +325,14 @@ pub struct CheckedValidityPath {
     pub ty: Type,
 }
 
+/// One set of control values and the output stage promised for that case.
+#[derive(Clone, Debug)]
+pub(crate) struct StageCase {
+    pub inputs: BTreeMap<String, IrValue>,
+    pub stage: u64,
+    pub label: String,
+}
+
 /// Ports, static hardware declarations, and connections of a type-checked
 /// block.
 #[derive(Clone, Debug)]
@@ -352,8 +360,10 @@ pub struct CheckedBlock {
     /// Type-checked observability declarations, in source order. These do not
     /// establish that invalid data is unobservable.
     pub validity: Vec<ValidityRule<CheckedValidityPath>>,
-    /// Timing error to report after verifying a block with deferred wires.
-    pub timing_error: Option<String>,
+    /// Evaluated control encodings for an opcode-dependent stage annotation.
+    pub(crate) stage_cases: Vec<StageCase>,
+    /// Only the first physical output of an invariant is its predicate.
+    pub(crate) is_invariant: bool,
     /// Clocked testbench bindings whose assertions are observed at a
     /// procedural step, indexed by binding name to Boolean output ordinal.
     pub(crate) sampled_checks: BTreeMap<String, usize>,
