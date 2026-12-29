@@ -884,3 +884,31 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::ast::{Expr, Stmt};
+    use crate::check::{BodyChecker, BodyKind, Declarations, StructTable};
+    use crate::dslx_import::ImportResolver;
+    use crate::{ImportOptions, parse_module_with_locations};
+
+    #[test]
+    fn refining_a_literal_preserves_the_let_name_token() -> Result<(), String> {
+        let source = "block b(clk) -> u8 { let data = 1; data }";
+        let parsed = parse_module_with_locations(source)?;
+        let block = &parsed.value.blocks[0];
+        let decls = Declarations::default();
+        let mut resolver = ImportResolver::new(&[], &ImportOptions::default())?;
+        let mut structs = StructTable::default();
+        let mut checker = BodyChecker::new(&decls, &mut resolver, &mut structs, BodyKind::Block);
+        let inferred = checker.infer_block_bindings(block, &block.result)?;
+        let Stmt::Let { name, value, .. } = &inferred.statements[0] else {
+            panic!("expected a named let");
+        };
+        assert!(matches!(value, Expr::Literal { ty: Some(ty), .. } if ty == &block.result));
+        let site = name.location.as_ref().expect("written let");
+        assert_eq!(site.name.start, source.find("data").unwrap());
+        assert_eq!(parsed.locations.tokens[site.name_token], site.name);
+        Ok(())
+    }
+}

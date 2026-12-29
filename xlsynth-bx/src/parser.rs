@@ -3149,7 +3149,7 @@ impl<'s> Parser<'s> {
                 }
             });
         }
-        Ok(BindingPattern::Name(name))
+        Ok(BindingPattern::Name(name.into()))
     }
 
     /// Field labels are independent of the names introduced by the pattern.
@@ -3188,7 +3188,7 @@ impl<'s> Parser<'s> {
             if name != "_" && names.insert(name.clone(), self.pos - 1).is_some() {
                 return Err(self.error(&format!("duplicate name '{name}' in binding pattern")));
             }
-            fields.push((field, name));
+            fields.push((field, name.into()));
             if self.eat("}") {
                 break;
             }
@@ -3986,7 +3986,8 @@ impl<'s> Parser<'s> {
         let mut origins = Vec::new();
         let mut editor_initializers = Vec::new();
         while !self.eat("}") {
-            let start = self.tokens[self.pos].start;
+            let start_token = self.pos;
+            let start = self.tokens[start_token].start;
             let mut origin_start = start;
             let mut origin = None;
             let mut nested = Vec::new();
@@ -4010,6 +4011,7 @@ impl<'s> Parser<'s> {
                 });
             } else if self.eat_attribute_start("lemma") {
                 self.expect("]")?;
+                self.record_attribute(start_token);
                 let lemmas = lemmas.as_deref_mut().ok_or_else(|| {
                     self.error("#[lemma] requires the top level of an #[invariant] block")
                 })?;
@@ -4017,18 +4019,21 @@ impl<'s> Parser<'s> {
                 let position = self.position_at(self.tokens[self.pos].start);
                 let head = self.let_head(true)?;
                 let mut statement = self.let_stmt(head, None)?.statement;
-                let Stmt::Let { name, ty, .. } = &mut statement else {
+                let Stmt::Let {
+                    name: binding, ty, ..
+                } = &mut statement
+                else {
                     return Err(self.error("#[lemma] requires a single named let binding"));
                 };
                 ty.get_or_insert(Type::Bool);
                 let observation = Stmt::Let {
                     instance_name: None,
-                    name: InvariantLemma::observation_name(lemmas.len()),
+                    name: InvariantLemma::observation_name(lemmas.len()).into(),
                     ty: Some(Type::Bool),
-                    value: Expr::Name(name.clone()),
+                    value: Expr::Name(binding.name.clone()),
                 };
                 lemmas.push(InvariantLemma {
-                    name: name.clone(),
+                    name: binding.name.clone(),
                     position,
                 });
                 statements.push(statement);
@@ -4209,11 +4214,13 @@ impl<'s> Parser<'s> {
 
     /// Parse a plain or annotated let in a block or structural unroll.
     fn try_parse_block_let(&mut self) -> Result<Option<ParsedBindingStatement>, String> {
+        let start = self.pos;
         let instance_name = if self.eat("let") {
             None
         } else if self.eat_attribute_start("instance_name") {
             let name = self.instance_name_argument()?;
             self.expect("]")?;
+            self.record_attribute(start);
             self.expect("let")?;
             Some(name)
         } else {
@@ -4221,8 +4228,10 @@ impl<'s> Parser<'s> {
         };
         let head = self.let_head(true)?;
         if instance_name.is_none() && self.peek(0) == ";" {
-            let (name, ty) = match (head.pattern, head.ty) {
-                (BindingPattern::Name(name), Some(ty)) if name != "_" => (name, ty),
+            let (mut binding, ty) = match (head.pattern, head.ty) {
+                (BindingPattern::Name(binding), Some(ty)) if !binding.is_wildcard() => {
+                    (binding, ty)
+                }
                 _ => {
                     return Err(
                         self.error("deferred let requires a single name and an explicit type")
@@ -4230,10 +4239,14 @@ impl<'s> Parser<'s> {
                 }
             };
             self.record_value_binding(head.start + 1, ty.name_token);
-            self.shadow_callable(&name);
+            binding.location = self.node_location(head.start, head.start + 1);
+            self.shadow_callable(&binding.name);
             self.needs_body_source = true;
             return Ok(Some(ParsedBindingStatement {
-                statement: Stmt::Wire { name, ty: ty.value },
+                statement: Stmt::Wire {
+                    name: binding,
+                    ty: ty.value,
+                },
                 height: 0,
                 initializer: None,
             }));
@@ -4281,12 +4294,12 @@ impl<'s> Parser<'s> {
             .then(|| self.span_since(self.tokens[equals + 1].start));
         let statement = match binding {
             LetBinding {
-                pattern: BindingPattern::Name(name),
+                pattern: BindingPattern::Name(binding),
                 ty,
                 value,
                 instance_name,
-            } if name != "_" => Stmt::Let {
-                name,
+            } if !binding.is_wildcard() => Stmt::Let {
+                name: binding,
                 ty,
                 value,
                 instance_name,
@@ -4351,7 +4364,7 @@ impl<'s> Parser<'s> {
     /// Parse the initializer in the enclosing scope and introduce the names.
     fn let_initializer(
         &mut self,
-        head: LetHead,
+        mut head: LetHead,
         instance_name: Option<String>,
     ) -> Result<(LetBinding, usize), String> {
         let equals = self.pos;
@@ -4360,9 +4373,12 @@ impl<'s> Parser<'s> {
         // DSLX's single-name let hides a type named '_'. A wildcard inside a
         // destructuring pattern discards the value without hiding the type.
         if self.literal_type_head("_")
-            && matches!(&head.pattern, BindingPattern::Name(name) if name == "_")
+            && matches!(&head.pattern, BindingPattern::Name(binding) if binding.is_wildcard())
         {
             self.shadow_callable("_");
+        }
+        if self.locations.is_some() {
+            self.locate_let_pattern(&mut head.pattern, head.start, &head.names);
         }
         let annotation = head.ty.as_ref().and_then(|ty| ty.name_token);
         for (name, id) in head.names {
@@ -6683,8 +6699,8 @@ impl<'s> Parser<'s> {
         self.compose(
             height.max(seed.height).max(body.height),
             Expr::For(Box::new(ForLoop {
-                element: BindingPattern::Name(element.name),
-                accumulator: BindingPattern::Name(accumulator.name),
+                element: BindingPattern::Name(element.name.into()),
+                accumulator: BindingPattern::Name(accumulator.name.into()),
                 syntax: ForSyntax::Callback(FoldCallback {
                     reverse,
                     accumulator_type: accumulator.ty,
@@ -7344,7 +7360,9 @@ block nested(xs: u8[1]) -> u8[1][1] {
         let Expr::UnrollMap(outer) = &module.blocks[0].output else {
             panic!("expected an outer map");
         };
-        assert!(matches!(&outer.body[..], [Stmt::Let { name, .. }] if name == "singleton"));
+        assert!(
+            matches!(&outer.body[..], [Stmt::Let { name: binding, .. }] if binding.name == "singleton")
+        );
         let Expr::UnrollMap(inner) = &outer.result else {
             panic!("expected a nested map");
         };
@@ -10153,7 +10171,7 @@ block stage<T, N: u32, F: fn(T) -> T, M: u32>(clk, x: T) -> T {
         );
         let [
             Stmt::Let {
-                name,
+                name: binding,
                 value: Expr::Call {
                     name: callee, args, ..
                 },
@@ -10163,7 +10181,7 @@ block stage<T, N: u32, F: fn(T) -> T, M: u32>(clk, x: T) -> T {
         else {
             panic!("expected a child call binding");
         };
-        assert_eq!(name, "lane");
+        assert_eq!(binding.name, "lane");
         assert_eq!(callee, "child");
         assert!(matches!(&args[..], [Expr::Call { name, .. }] if name == "invert"));
     }
@@ -11100,7 +11118,7 @@ block wrapper(clk, xs: u8[2]) -> u8 {
         } if start == "0" && limit == "1"));
         let [
             Stmt::Let {
-                name,
+                name: binding,
                 ty,
                 value: Expr::UnrollFor(inner),
                 ..
@@ -11109,7 +11127,7 @@ block wrapper(clk, xs: u8[2]) -> u8 {
         else {
             panic!("expected a let initialized with the inner fold");
         };
-        assert_eq!(name, "value");
+        assert_eq!(binding.name, "value");
         assert_eq!(ty, &Some(byte));
         assert_eq!(inner.element, BindingPattern::Name("i".into()));
         assert_eq!(inner.accumulator, BindingPattern::Name("sum".into()));

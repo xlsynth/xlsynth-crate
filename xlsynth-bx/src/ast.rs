@@ -397,16 +397,56 @@ pub enum ScopeStatement {
     Expression(Expr),
 }
 
+/// A local name in a let or loop pattern. Each name in a destructuring let
+/// has its own source token, even though the declaration extent is shared.
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub struct BindingName {
+    /// Present for named `let` bindings in a located tree, not wildcards or
+    /// loop parameters.
+    pub location: NodeLocation,
+    pub name: String,
+}
+
+// Symbolic dimensions use Debug for complex expressions. Keep the original
+// spelling without including source offsets or comments in type diagnostics.
+impl fmt::Debug for BindingName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.name, f)
+    }
+}
+
+impl BindingName {
+    /// A wildcard consumes a value without declaring a local.
+    pub fn is_wildcard(&self) -> bool {
+        self.name == "_"
+    }
+}
+
+impl From<String> for BindingName {
+    fn from(name: String) -> Self {
+        Self {
+            location: NodeLocation::default(),
+            name,
+        }
+    }
+}
+
+impl From<&str> for BindingName {
+    fn from(name: &str) -> Self {
+        name.to_owned().into()
+    }
+}
+
 /// An irrefutable binding. Struct fields are selected by name, not position.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum BindingPattern {
-    Name(String),
+    Name(BindingName),
     Tuple(Vec<BindingPattern>),
     /// Struct patterns may only appear at the top level of a let.
     Struct {
         ty: Type,
         /// Source field and local name (`_` discards the value).
-        fields: Vec<(String, String)>,
+        fields: Vec<(String, BindingName)>,
         /// A final `..` opts out of accounting for every field.
         rest: bool,
     },
@@ -429,13 +469,13 @@ impl BindingPattern {
         while let Some(pattern) = next {
             nodes += 1;
             match pattern {
-                Self::Name(name) if name != "_" => visit(name),
+                Self::Name(binding) if !binding.is_wildcard() => visit(&binding.name),
                 Self::Tuple(fields) => pending.extend(fields.iter().rev()),
                 Self::Struct { fields, rest, .. } => {
                     nodes += fields.len() + usize::from(*rest);
-                    for (_, name) in fields {
-                        if name != "_" {
-                            visit(name);
+                    for (_, binding) in fields {
+                        if !binding.is_wildcard() {
+                            visit(&binding.name);
                         }
                     }
                 }
@@ -1293,13 +1333,13 @@ pub enum Stmt {
     },
     Let {
         instance_name: Option<String>,
-        name: String,
+        name: BindingName,
         ty: Option<Type>,
         value: Expr,
     },
     /// Declare a typed combinational value before its driver is available.
     Wire {
-        name: String,
+        name: BindingName,
         ty: Type,
     },
     /// Supply the single driver for a previously declared wire.

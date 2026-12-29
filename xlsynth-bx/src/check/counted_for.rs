@@ -83,13 +83,13 @@ impl BodyChecker<'_, '_> {
         // An independent annotation can size a literal iterable. A dimension
         // referencing the first lambda parameter needs the actual carry type.
         let dependent_carry = match (&fold.accumulator, element_annotation) {
-            (BindingPattern::Name(name), Some(ty))
+            (BindingPattern::Name(binding), Some(ty))
                 if callback.is_some()
                     && SourceNode::Annotation(ty)
                         .free_lookup_names()
-                        .any(|n| n == name) =>
+                        .any(|n| n == binding.name) =>
             {
-                Some(name)
+                Some(&binding.name)
             }
             _ => None,
         };

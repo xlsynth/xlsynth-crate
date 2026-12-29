@@ -5,7 +5,7 @@
 
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
-use xlsynth_bx::ast::NameSpans;
+use xlsynth_bx::ast::{BindingPattern, Expr, NameSpans, ScopeStatement, Stmt};
 use xlsynth_bx::{parse_module, parse_module_with_locations};
 
 #[test]
@@ -76,6 +76,152 @@ fn locations_follow_cloned_nodes_but_do_not_affect_identity() -> Result<(), Stri
         declarations,
         [("Word", "type Word = u32;"), ("Byte", "type Byte = u8;")]
     );
+    Ok(())
+}
+
+#[test]
+fn destructuring_lets_locate_each_local_not_the_field_label() -> Result<(), String> {
+    let source = r#"struct Packet { payload: u8, valid: bool, tag: u8 }
+block read(clk, p: Packet) -> u8 {
+    /// Unpack the packet.
+    let Packet { valid, payload: data, tag: _ } = p;
+    let (data, (.., flag)) = (data, (p.tag, valid));
+    let result: u8;
+    result = data;
+    result
+}"#;
+    let plain = parse_module(source)?;
+    let parsed = parse_module_with_locations(source)?;
+    let statements = &parsed.value.blocks[0].statements;
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    assert_eq!(plain, parsed.value);
+    assert_eq!(
+        hasher.hash_one(&plain.blocks[0].statements),
+        hasher.hash_one(statements)
+    );
+    let [
+        Stmt::LetPattern(record),
+        Stmt::LetPattern(tuple),
+        Stmt::Wire { name: result, .. },
+        ..,
+    ] = &statements[..]
+    else {
+        panic!("expected two patterns and a deferred let");
+    };
+    let BindingPattern::Struct { fields, .. } = &record.pattern else {
+        panic!("expected a struct pattern");
+    };
+    let BindingPattern::Tuple(parts) = &tuple.pattern else {
+        panic!("expected a tuple pattern");
+    };
+    let [BindingPattern::Name(data), BindingPattern::Tuple(nested)] = &parts[..] else {
+        panic!("expected a nested tuple");
+    };
+    let BindingPattern::Name(flag) = &nested[1] else {
+        panic!("expected a binding after the rest marker");
+    };
+    let valid = &fields[0].1.location;
+    let payload = &fields[1].1.location;
+    assert_eq!(payload.doc_comment().unwrap().text, "Unpack the packet.");
+    assert!(fields[2].1.location.as_ref().is_none());
+    let map = &parsed.locations;
+    for (location, name, prefix) in [
+        (valid, "valid", "valid, payload"),
+        (payload, "data", "data, tag"),
+        (&data.location, "data", "data, (.."),
+        (&flag.location, "flag", "flag))"),
+        (&result.location, "result", "result: u8"),
+    ] {
+        let site = location.as_ref().expect("written binding");
+        assert_eq!(site.name.start, source.find(prefix).unwrap());
+        assert_eq!(site.name, map.tokens[site.name_token]);
+        assert_eq!(map.word(source, site.name_token), name);
+        assert_eq!(site.extent, map.declarations[&site.name_token].signature);
+    }
+    Ok(())
+}
+
+#[test]
+fn attributed_lets_keep_docs_only_on_written_bindings() -> Result<(), String> {
+    let source = r#"block child(clk) -> bool { true }
+block parent(clk) -> bool {
+    /// Sample the child.
+    #[instance_name("sample")]
+    let value = child();
+    value
+}
+#[invariant] block prop(clk, value: bool) -> bool {
+    /// Prove the sample.
+    #[lemma] let fact = value;
+    fact
+}"#;
+    let parsed = parse_module_with_locations(source)?;
+    let Stmt::Let { name: value, .. } = &parsed.value.blocks[1].statements[0] else {
+        panic!("expected a child instance");
+    };
+    let statements = &parsed.value.invariants[0].block.statements;
+    let [
+        Stmt::Let { name: fact, .. },
+        Stmt::Let {
+            name: observation, ..
+        },
+    ] = &statements[..]
+    else {
+        panic!("expected the lemma and synthesized observation");
+    };
+    assert_eq!(
+        value.location.doc_comment().unwrap().text,
+        "Sample the child."
+    );
+    assert_eq!(
+        fact.location.doc_comment().unwrap().text,
+        "Prove the sample."
+    );
+    assert!(observation.location.as_ref().is_none());
+    Ok(())
+}
+
+#[test]
+fn let_locations_do_not_leak_into_dimension_display() -> Result<(), String> {
+    for dimension in [
+        r#"({
+    /// Element count.
+    let n = u32:2;
+    n
+})"#,
+        "unroll_for! (i, a) in u32:0..u32:2 { let n = a + u32:1; n }(u32:0)",
+    ] {
+        let source = format!("block sized(clk) -> u8[{dimension}] {{ [u8:0, u8:0] }}");
+        let plain = parse_module(&source)?;
+        let parsed = parse_module_with_locations(&source)?;
+        assert_eq!(
+            parsed.value.blocks[0].result.to_string(),
+            plain.blocks[0].result.to_string()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn callback_let_uses_file_token_indices_after_relexing() -> Result<(), String> {
+    let source = "block b(clk, xs: u8[2]) -> u8[2] { map(xs, |x| { let a!=x; a! }) }";
+    let parsed = parse_module_with_locations(source)?;
+    let Expr::Map(map) = &parsed.value.blocks[0].output else {
+        panic!("expected a map");
+    };
+    let Expr::Scope { statements, .. } = &map.body else {
+        panic!("expected a callback scope");
+    };
+    let ScopeStatement::Let(binding) = &statements[0] else {
+        panic!("expected a let");
+    };
+    let BindingPattern::Name(local) = &binding.pattern else {
+        panic!("expected a named binding");
+    };
+    let site = local.location.as_ref().expect("callback let");
+    assert_eq!(site.name.start, source.find("a!=").unwrap());
+    assert_eq!(parsed.locations.word(source, site.name_token), "a!");
+    assert!(parsed.locations.declarations.contains_key(&site.name_token));
     Ok(())
 }
 

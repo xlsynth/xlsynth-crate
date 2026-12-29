@@ -226,15 +226,18 @@ impl<'a> SourceNode<'a> {
                     pending.push(Annotation(ty));
                 }
                 Stmt::Let {
-                    name, value, ty, ..
+                    name: binding,
+                    value,
+                    ty,
+                    ..
                 } => {
-                    pending.bind_let(name);
+                    pending.bind_let(&binding.name);
                     pending.push(Expression(value));
                     pending.extend(ty.iter().map(Annotation));
                 }
                 Stmt::LetPattern(binding) => pending.push_let(binding),
-                Stmt::Wire { name, ty } => {
-                    pending.bind_name(name);
+                Stmt::Wire { name: binding, ty } => {
+                    pending.bind_name(&binding.name);
                     pending.push(Annotation(ty));
                 }
                 Stmt::Write { value, .. } | Stmt::DriveWire { value, .. } => {

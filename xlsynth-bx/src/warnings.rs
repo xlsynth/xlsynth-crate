@@ -319,8 +319,10 @@ fn template_hardware(block: &Block, hardware_callee: &impl Fn(&str) -> bool) -> 
             SourceNode::Statement(Stmt::Assert { .. } | Stmt::Reg { .. } | Stmt::Write { .. }) => {
                 return TemplateHardware::Known(true);
             }
-            SourceNode::Statement(Stmt::Let { name, .. } | Stmt::Wire { name, .. }) => {
-                binders.insert(name.clone());
+            SourceNode::Statement(
+                Stmt::Let { name: binding, .. } | Stmt::Wire { name: binding, .. },
+            ) => {
+                binders.insert(binding.name.clone());
             }
             SourceNode::Statement(Stmt::LetPattern(binding)) => {
                 bind_pattern(&binding.pattern);

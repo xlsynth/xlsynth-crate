@@ -5,8 +5,8 @@
 use super::conditions::{ScalarConstant, TypedConstant};
 use super::{BindingInference, InferredLiteral, Member, StructUse, Term};
 use crate::ast::{
-    BinaryOp, BindingPattern, Expr, ForIterable, ForLoop, ForSyntax, Function, LetBinding,
-    MatchPattern, ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
+    BinaryOp, BindingName, BindingPattern, Expr, ForIterable, ForLoop, ForSyntax, Function,
+    LetBinding, MatchPattern, ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
 };
 use crate::infer_literal::has_common_bit_type;
 use crate::typed::bits;
@@ -194,15 +194,15 @@ impl BindingInference<'_, '_> {
     /// take precedence over the folded base, even when an update is runtime.
     fn struct_pattern(
         &mut self,
-        fields: &[(String, String)],
+        fields: &[(String, BindingName)],
         ty: Term,
         source: Option<(&Expr, Option<&Type>)>,
     ) {
         let mut pending = BTreeMap::new();
-        for (field, name) in fields {
-            if name != "_" {
+        for (field, binding) in fields {
+            if !binding.is_wildcard() {
                 let term = self.member(ty, Member::Field(field.clone()));
-                pending.insert(field, (name, term));
+                pending.insert(field, (&binding.name, term));
             }
         }
         let mut bindings = Vec::with_capacity(pending.len());
@@ -261,9 +261,9 @@ impl BindingInference<'_, '_> {
         ty: Term,
         source: Option<(&Expr, Option<&Type>)>,
     ) {
-        if let BindingPattern::Name(name) = pattern {
-            if name != "_" {
-                self.bind(name, ty, source);
+        if let BindingPattern::Name(binding) = pattern {
+            if !binding.is_wildcard() {
+                self.bind(&binding.name, ty, source);
             }
             return;
         }
@@ -294,12 +294,12 @@ impl BindingInference<'_, '_> {
         let mut bindings = Vec::new();
         while let Some((pattern, ty, source, constant)) = pending.pop() {
             match pattern {
-                BindingPattern::Name(name) if name != "_" => {
+                BindingPattern::Name(binding) if !binding.is_wildcard() => {
                     let local = match constant {
                         Some((value_ty, value)) => Local::from_constant(ty, value_ty, value),
                         None => self.lexical_local(ty, source),
                     };
-                    bindings.push((name, local));
+                    bindings.push((&binding.name, local));
                 }
                 BindingPattern::Tuple(fields) => {
                     let root = self.root(ty);
@@ -433,7 +433,7 @@ impl BindingInference<'_, '_> {
 
     fn let_binding(&mut self, binding: &LetBinding) {
         let label = match &binding.pattern {
-            BindingPattern::Name(name) => name.as_str(),
+            BindingPattern::Name(local) => local.name.as_str(),
             BindingPattern::Struct { .. } => "struct pattern",
             _ => "tuple pattern",
         };
@@ -463,8 +463,12 @@ impl BindingInference<'_, '_> {
         for stmt in statements {
             match stmt {
                 Stmt::Let {
-                    name, ty, value, ..
+                    name: binding,
+                    ty,
+                    value,
+                    ..
                 } => {
+                    let name = &binding.name;
                     let term = self.initializer(value, ty.is_none().then_some(name));
                     if let Some(ty) = ty {
                         self.require(term, ty);
@@ -480,9 +484,9 @@ impl BindingInference<'_, '_> {
                     }
                     self.bind(name, term, None);
                 }
-                Stmt::Wire { name, ty } => {
+                Stmt::Wire { name: binding, ty } => {
                     let term = self.concrete(ty);
-                    self.bind(name, term, None);
+                    self.bind(&binding.name, term, None);
                 }
                 Stmt::Write { name, value } | Stmt::DriveWire { name, value } => {
                     let value = self.expr(value, None);

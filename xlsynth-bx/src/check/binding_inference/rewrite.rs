@@ -43,7 +43,7 @@ pub(super) fn needs_binding_inference(
                         ty: None,
                         value,
                         ..
-                    } if name != "_" => {
+                    } if !name.is_wildcard() => {
                         initializers.insert(std::ptr::from_ref(value));
                     }
                     Stmt::LetPattern(binding) => {
@@ -153,7 +153,7 @@ fn index_binding(
 /// patterns.
 fn inspect_pattern(pattern: &BindingPattern, excessive_depth: &mut bool) -> bool {
     if let BindingPattern::Name(name) = pattern {
-        return name != "_";
+        return !name.is_wildcard();
     }
     let mut named = false;
     let mut pending = vec![(pattern, 0)];
@@ -164,9 +164,9 @@ fn inspect_pattern(pattern: &BindingPattern, excessive_depth: &mut bool) -> bool
                 pending.extend(fields.iter().map(|field| (field, depth + 1)))
             }
             BindingPattern::Struct { fields, .. } => {
-                named |= fields.iter().any(|(_, name)| name != "_");
+                named |= fields.iter().any(|(_, name)| !name.is_wildcard());
             }
-            BindingPattern::Name(name) => named |= name != "_",
+            BindingPattern::Name(name) => named |= !name.is_wildcard(),
             BindingPattern::Rest => { /* Rest patterns introduce no binding. */ }
         }
     }

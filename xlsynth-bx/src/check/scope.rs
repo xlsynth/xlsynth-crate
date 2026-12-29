@@ -7,9 +7,9 @@ use super::struct_parametrics::{StructApplication, align_struct_fields};
 use super::unroll::Shadowed;
 use super::{BodyChecker, CheckedStmtKind, K, TemporaryConstantBindings, Type, TypedExpr};
 use crate::ast::{
-    BinaryOp, BindingPattern, ConstAssert, ConstDef, Expr, FoldCallback, ForIterable, ForSyntax,
-    LetBinding, MatchArm, MatchPattern, ScopeStatement, SourceNode, Stmt, StructArgument,
-    UnrollMap, WidthSliceType,
+    BinaryOp, BindingName, BindingPattern, ConstAssert, ConstDef, Expr, FoldCallback, ForIterable,
+    ForSyntax, LetBinding, MatchArm, MatchPattern, ScopeStatement, SourceNode, Stmt,
+    StructArgument, UnrollMap, WidthSliceType,
 };
 use crate::constexpr::{ConstantBinding, ConstantUse};
 use crate::infer_literal::{BindingWidths, WidthLookup, binding_widths_using, has_common_bit_type};
@@ -95,7 +95,7 @@ pub(super) struct BindingInitializer {
 
 /// A selected field either binds a name or continues a tuple pattern.
 enum FieldTarget<'p> {
-    Name(&'p str),
+    Name(&'p BindingName),
     Tuple(&'p [BindingPattern]),
 }
 
@@ -192,7 +192,7 @@ impl TuplePatternLayout {
 pub(super) fn take_match_bindings(pattern: &mut MatchPattern) -> BindingPattern {
     match pattern {
         MatchPattern::Binding(name) => {
-            let binding = BindingPattern::Name(std::mem::take(name));
+            let binding = BindingPattern::Name(std::mem::take(name).into());
             *pattern = MatchPattern::Wildcard;
             binding
         }
@@ -200,7 +200,7 @@ pub(super) fn take_match_bindings(pattern: &mut MatchPattern) -> BindingPattern 
             let bindings: Vec<_> = fields.iter_mut().map(take_match_bindings).collect();
             if bindings.iter().any(|p| {
                 matches!(p, BindingPattern::Tuple(_))
-                    || matches!(p, BindingPattern::Name(n) if n != "_")
+                    || matches!(p, BindingPattern::Name(n) if !n.is_wildcard())
             }) {
                 BindingPattern::Tuple(bindings)
             } else {
@@ -493,7 +493,9 @@ impl BodyChecker<'_, '_> {
         };
         let fields = match pattern {
             BindingPattern::Struct { fields, .. } => {
-                return fields.iter().try_for_each(|(_, name)| check_name(name));
+                return fields
+                    .iter()
+                    .try_for_each(|(_, binding)| check_name(&binding.name));
             }
             BindingPattern::Tuple(fields) => fields,
             _ => unreachable!("only destructuring patterns introduce multiple names"),
@@ -503,7 +505,7 @@ impl BodyChecker<'_, '_> {
             let mut saw_rest = false;
             for field in fields {
                 match field {
-                    BindingPattern::Name(name) => check_name(name)?,
+                    BindingPattern::Name(binding) => check_name(&binding.name)?,
                     BindingPattern::Rest if saw_rest => {
                         return Err("duplicate rest marker in tuple pattern".into());
                     }
@@ -1865,7 +1867,7 @@ impl BodyChecker<'_, '_> {
                     *rest,
                     members.iter().map(|member| member.name.as_str()),
                     |index, name| {
-                        if name != "_" {
+                        if !name.is_wildcard() {
                             targets.push((
                                 index,
                                 FieldTarget::Name(name),
@@ -1883,13 +1885,13 @@ impl BodyChecker<'_, '_> {
     /// Preserve the whole initializer's constexpr eligibility at each name.
     fn bind_leaf(
         &mut self,
-        name: &str,
+        binding: &BindingName,
         value: TypedExpr,
         widths: Option<BindingWidths>,
         saved: &mut Vec<Shadowed>,
         prerequisite: Option<&TypedExpr>,
     ) {
-        let value = if name != "_"
+        let value = if !binding.is_wildcard()
             && let Some(prerequisite) = prerequisite
         {
             sequence(vec![prerequisite.clone()], value)
@@ -1897,7 +1899,7 @@ impl BodyChecker<'_, '_> {
             value
         };
         let value = self.share_scoped_value(value);
-        self.bind_scoped_value(name, value, widths, saved);
+        self.bind_scoped_value(&binding.name, value, widths, saved);
     }
 
     /// Tuple patterns alone can recurse. Walk their existing types in place
@@ -1927,7 +1929,7 @@ impl BodyChecker<'_, '_> {
             .enumerate()
             .filter_map(|(i, ty)| {
                 let target = match layout.field(fields, i)? {
-                    BindingPattern::Name(name) if name == "_" => return None,
+                    BindingPattern::Name(name) if name.is_wildcard() => return None,
                     BindingPattern::Name(name) => FieldTarget::Name(name),
                     BindingPattern::Tuple(nested) => FieldTarget::Tuple(nested),
                     _ => unreachable!("validated tuple field"),
@@ -2166,18 +2168,21 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
         for stmt in body {
             match stmt {
                 Stmt::Let {
-                    name, ty, value, ..
+                    name: binding,
+                    ty,
+                    value,
+                    ..
                 } => {
                     if let Some(ty) = ty {
                         rename_type(ty, aliases);
                     }
                     capture_names(value, aliases);
-                    hidden.extend(aliases.remove_entry(name));
+                    hidden.extend(aliases.remove_entry(&binding.name));
                 }
                 Stmt::LetPattern(binding) => capture_binding(binding, aliases, &mut hidden),
-                Stmt::Wire { name, ty } => {
+                Stmt::Wire { name: binding, ty } => {
                     rename_type(ty, aliases);
-                    hidden.extend(aliases.remove_entry(name));
+                    hidden.extend(aliases.remove_entry(&binding.name));
                 }
                 Stmt::DriveWire { value, .. } => capture_names(value, aliases),
                 _ => { /* Other statements are invalid in an unrolled body. */ }
