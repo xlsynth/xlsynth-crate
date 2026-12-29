@@ -2306,6 +2306,16 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
             capture_names(value, aliases);
             rename_type(ty, aliases);
         }
+        Expr::StaticSlice {
+            value,
+            start,
+            limit,
+        } => {
+            capture_names(value, aliases);
+            for bound in start.iter_mut().chain(limit) {
+                capture_names(bound, aliases);
+            }
+        }
         Expr::WidthSlice {
             value,
             start,

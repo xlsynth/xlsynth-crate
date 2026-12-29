@@ -25,6 +25,8 @@ pub enum BxWarningKind {
     /// Capturing a local `let` in a const operand is an error unless
     /// allowed.
     LocalLetAsConst,
+    /// DSLX-style static bit slices are an error unless allowed.
+    StaticSlices,
 }
 
 impl BxWarningKind {
@@ -35,6 +37,7 @@ impl BxWarningKind {
             Self::MissingBlockTiming => "missing_block_timing",
             Self::UselessStructSplat => "useless_struct_splat",
             Self::LocalLetAsConst => "local_let_as_const",
+            Self::StaticSlices => "static_slices",
         }
     }
 
@@ -44,8 +47,15 @@ impl BxWarningKind {
             "missing_block_timing" => Some(Self::MissingBlockTiming),
             "useless_struct_splat" => Some(Self::UselessStructSplat),
             "local_let_as_const" => Some(Self::LocalLetAsConst),
+            "static_slices" => Some(Self::StaticSlices),
             _ => None,
         }
+    }
+
+    /// Compatibility allowances also apply to expressions in methods,
+    /// module assertions, and test harnesses.
+    pub(crate) fn is_compatibility_allowance(self) -> bool {
+        matches!(self, Self::LocalLetAsConst | Self::StaticSlices)
     }
 }
 
@@ -111,6 +121,7 @@ impl BxWarning {
             BxWarningKind::LocalLetAsConst => {
                 "a compile-time operand uses a local let binding".into()
             }
+            BxWarningKind::StaticSlices => "prefer a width slice such as x[start+:u8]".into(),
         }
     }
 }

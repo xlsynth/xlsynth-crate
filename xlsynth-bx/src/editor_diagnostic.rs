@@ -48,6 +48,7 @@ impl EditorDiagnostic {
                 BxWarningKind::UselessStructSplat => "..",
                 BxWarningKind::CombinationalBlock
                 | BxWarningKind::MissingBlockTiming
+                | BxWarningKind::StaticSlices
                 | BxWarningKind::LocalLetAsConst => declaration,
             };
             source[start..].starts_with(spelling).then_some(SourceSpan {

@@ -1440,15 +1440,24 @@ fn structural_range_bounds_determine_which_uses_constrain_a_binding() -> Result<
 
 #[test]
 fn bracketed_slice_result_constrains_an_earlier_integer_binding() -> Result<(), Box<dyn Error>> {
-    for slice_type in ["u8", "uN[8]", "uN[W]", "xN[false][LOCAL]"] {
+    for slice in [
+        "u32:0+:u8",
+        "u32:0+:uN[8]",
+        "u32:0+:uN[W]",
+        "u32:0+:xN[false][LOCAL]",
+        "0:8",
+        "-8:",
+        ":LOCAL as s32",
+    ] {
         let source = format!(
             r#"
             const W = u32:8;
+            #[allow(static_slices)]
             fn probe(v: u16) -> (u16, bool) {{
                 let x = 1;
                 let seen = (!x) as u16;
                 const LOCAL = u32:2 * u32:4;
-                (seen, x == v[u32:0+:{slice_type}])
+                (seen, x == v[{slice}])
             }}
         "#
         );
@@ -1461,9 +1470,33 @@ fn bracketed_slice_result_constrains_an_earlier_integer_binding() -> Result<(), 
         assert_eq!(
             eval_fn_in_package_value(&package, probe, &[IrValue::make_ubits(16, 257)?]),
             IrValue::parse_typed("(bits[16]:254, bits[1]:1)")?,
-            "{slice_type}"
+            "{slice}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn inferred_static_slice_bounds_take_a_later_signed_width_or_the_default()
+-> Result<(), Box<dyn Error>> {
+    let source = r#"
+#[allow(static_slices, local_let_as_const)]
+fn probe(v: u16) -> (u8, u8, s8) {
+    let start = 8;
+    let end = 8;
+    (v[start:], v[:end], end)
+}
+"#;
+    let package = compile(
+        source,
+        empty_package("slice_bounds"),
+        ResetBehavior::default(),
+    )?;
+    let probe = package.get_fn("probe").ok_or("missing probe")?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, probe, &[IrValue::make_ubits(16, 0x1234)?]),
+        IrValue::parse_typed("(bits[8]:18, bits[8]:52, bits[8]:8)")?
+    );
     Ok(())
 }
 

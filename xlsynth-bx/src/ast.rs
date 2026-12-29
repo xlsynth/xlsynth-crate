@@ -868,6 +868,13 @@ pub enum Expr {
         value: Box<Expr>,
         index: Box<Expr>,
     },
+    /// A packed slice with optional, compile-time bounds in
+    /// `value[start:limit]`.
+    StaticSlice {
+        value: Box<Expr>,
+        start: Option<Box<Expr>>,
+        limit: Option<Box<Expr>>,
+    },
     /// A packed slice with a bit offset and a statically declared result type.
     WidthSlice {
         value: Box<Expr>,

@@ -67,6 +67,7 @@ impl Expr {
                 }
             }
             Self::Field { value, .. }
+            | Self::StaticSlice { value, .. }
             | Self::Unary { value, .. }
             | Self::Cast { value, .. }
             | Self::SelectedOperand(value)
@@ -263,6 +264,7 @@ mod tests {
     fn value_order_omits_compile_time_inputs() -> Result<(), String> {
         let module = parse_module(
             r#"
+#[allow(static_slices)]
 fn ordered() {
     const N = dimension;
     type Word = uN[N];
@@ -274,6 +276,7 @@ fn ordered() {
      const if flag { c } else { d },
      const match key { 0 => e, _ => f },
      Packet { b: g, a: h, ..base },
+     word[start:limit], bits_in[offset+:u8],
      for (v, acc) in xs { step }(initial),
      unroll_for! (v, acc) in items { let y = body; result }(seed))
 }
@@ -296,7 +299,7 @@ fn ordered() {
             events.join(" "),
             concat!(
                 "init receiver first second method expected check assert_eq ",
-                "condition yes no tag a b c d e f g h base ",
+                "condition yes no tag a b c d e f g h base word bits_in offset ",
                 "xs initial step items seed enter body result leave"
             )
         );

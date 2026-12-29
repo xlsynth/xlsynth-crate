@@ -1476,6 +1476,21 @@ impl<'a> Scope<'a> {
                 value: Box::new(self.expr(value)?),
                 index: Box::new(self.expr(index)?),
             },
+            Expr::StaticSlice {
+                value,
+                start,
+                limit,
+            } => Expr::StaticSlice {
+                value: Box::new(self.expr(value)?),
+                start: start
+                    .as_ref()
+                    .map(|e| self.expr(e).map(Box::new))
+                    .transpose()?,
+                limit: limit
+                    .as_ref()
+                    .map(|e| self.expr(e).map(Box::new))
+                    .transpose()?,
+            },
             Expr::WidthSlice {
                 value,
                 start,

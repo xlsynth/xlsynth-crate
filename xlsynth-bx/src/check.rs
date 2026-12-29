@@ -81,6 +81,13 @@ use function_specializations::{
 use generic_blocks::{Bindings, BlockPortTypes, TypeArgument};
 use module_constants::ModuleDimensions;
 
+/// Context for a slice operand. Retain the expression that supplied the
+/// type so that even a nested helper invocation is elaborated only once.
+struct SliceContext<'e> {
+    ty: Type,
+    witness: Option<(&'e Expr, TypedExpr)>,
+}
+
 /// Render the common DSLX expressions used in a symbolic type annotation.
 struct Dimension<'e>(&'e Expr);
 
@@ -2851,7 +2858,7 @@ fn check_sources_impl(
             ));
         }
     }
-    source_patterns::check_const_bindings(module, tests.is_some(), &declarations, &resolver)?;
+    source_patterns::check_source_allowances(module, tests.is_some(), &declarations, &resolver)?;
     let mut harness_names = Vec::new();
     let mut invariant_harnesses = Vec::new();
     if let Some(suite) = &mut tests {
@@ -5270,6 +5277,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 Ok((ty.unwrap_or(inferred), kind))
             }
             Expr::Index { value, index } => self.array_index(value, index),
+            Expr::StaticSlice {
+                value,
+                start,
+                limit,
+            } => self.static_slice(value, start.as_deref(), limit.as_deref()),
             Expr::WidthSlice {
                 value,
                 start,
@@ -5690,6 +5702,175 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 constant_index,
             },
         ))
+    }
+
+    /// Resolve a DSLX static slice to an unsigned result and a fixed IR offset.
+    fn static_slice(
+        &mut self,
+        value: &Expr,
+        start: Option<&Expr>,
+        limit: Option<&Expr>,
+    ) -> Result<(Type, K), String> {
+        let value = self.inferred_expr(value)?;
+        let Some((false, width)) = bits(&value.ty) else {
+            return Err(format!(
+                "static slice requires an unsigned bit value, got {}",
+                value.ty
+            ));
+        };
+        let range = self.static_slice_bounds(width, start, limit)?;
+        Ok((
+            Type::unsigned(range.len()),
+            K::StaticSlice {
+                value: Box::new(value),
+                start: range.start,
+            },
+        ))
+    }
+
+    /// Infer the written bounds together. Omitted endpoints don't constrain
+    /// their type: e.g. the implicit limit of an 8-bit value needn't fit s3.
+    fn static_slice_bounds(
+        &mut self,
+        width: usize,
+        start: Option<&Expr>,
+        limit: Option<&Expr>,
+    ) -> Result<std::ops::Range<usize>, String> {
+        if start.is_none() && limit.is_none() {
+            return Ok(0..width);
+        }
+        self.with_erased_declaration(|checker| {
+            checker.with_scope_aliases(|checker| {
+                // A branch may introduce its own constants. Keep their
+                // aliases alive through both type inference and evaluation.
+                let prepared = start
+                    .into_iter()
+                    .chain(limit)
+                    .map(|expr| checker.prepare_value(expr))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let bounds: Vec<_> = prepared.iter().map(|expr| expr.as_ref()).collect();
+                let typed = checker
+                    .with_parametric_context(|checker| checker.static_slice_operands(&bounds))?;
+                let mut index = |i: usize| checker.static_slice_index(&typed[i], width);
+                let start = if start.is_some() { index(0)? } else { 0 };
+                let limit = if limit.is_some() {
+                    index(bounds.len() - 1)?
+                } else {
+                    width
+                };
+                Ok(start.min(limit)..limit)
+            })
+        })
+    }
+
+    /// Find the concrete operand that supplies the signed index type.
+    /// Looking through arithmetic and branches leaves their other operands
+    /// free to use their stored constexpr widths in `dimension_expr`.
+    fn slice_witness<'e>(&mut self, mut expr: &'e Expr) -> Result<&'e Expr, String> {
+        loop {
+            let siblings = match expr {
+                Expr::Unary { value, .. }
+                | Expr::Binary {
+                    op: BinaryOp::Shl | BinaryOp::Shr,
+                    left: value,
+                    ..
+                } => {
+                    expr = value;
+                    continue;
+                }
+                Expr::Binary { op, left, right } if has_common_bit_type(*op) => {
+                    vec![left.as_ref(), right.as_ref()]
+                }
+                Expr::If {
+                    then_value,
+                    else_value,
+                    ..
+                } => {
+                    vec![then_value.as_ref(), else_value.as_ref()]
+                }
+                Expr::Match { arms, .. } if !arms.iter().any(MatchArm::has_bindings) => {
+                    arms.iter().map(|arm| &arm.value).collect()
+                }
+                _ => return Ok(expr),
+            };
+            let CommonTypeHint::FromExpr(i) = self.common_hint(&siblings)? else {
+                return Ok(expr);
+            };
+            expr = siblings[i];
+        }
+    }
+
+    /// DSLX first constrains an unsized start to s32. A later explicit
+    /// limit can size an inline literal, but cannot resize a stored name:
+    /// with `const A = 4`, `x[A:s2:-1]` uses +4 rather than truncating it.
+    fn static_slice_operands(&mut self, bounds: &[&Expr]) -> Result<Vec<TypedExpr>, String> {
+        let default = Type::Bits {
+            signed: true,
+            width: 32,
+        };
+        let hint = self.common_hint(bounds)?;
+        let mut context = match hint {
+            CommonTypeHint::Inferred(_) => SliceContext {
+                ty: default.clone(),
+                witness: None,
+            },
+            CommonTypeHint::FromExpr(i) => {
+                let expr = self.slice_witness(bounds[i])?;
+                let value = self.expr(expr, None)?;
+                if !matches!(bits(&value.ty), Some((true, _))) {
+                    return Err(format!(
+                        "static slice bounds must be signed integers, got {}",
+                        value.ty
+                    ));
+                }
+                SliceContext {
+                    ty: value.ty.clone(),
+                    witness: Some((expr, value)),
+                }
+            }
+        };
+        let mut result = Vec::with_capacity(bounds.len());
+        for (i, &expr) in bounds.iter().enumerate() {
+            if i == 0 && matches!(hint, CommonTypeHint::FromExpr(1)) {
+                self.check_dslx_argument_widths(expr, &default)?;
+                if let Expr::Literal { ty: None, text } = expr {
+                    let (ty, kind) = self.bit_literal(Some(&context.ty), text, None)?;
+                    result.push(TypedExpr { ty, kind });
+                    continue;
+                }
+                if let Expr::Name(_) = expr {
+                    result.push(self.expr(expr, None)?);
+                    continue;
+                }
+            }
+            self.check_dslx_argument_widths(expr, &context.ty)?;
+            result.push(self.dimension_expr(expr, &mut context)?);
+        }
+        Ok(result)
+    }
+
+    /// DSLX converts each bound to a signed 64-bit value before clipping,
+    /// even when the expression has a wider signed type.
+    fn static_slice_index(&mut self, bound: &TypedExpr, width: usize) -> Result<usize, String> {
+        let value = self
+            .checked_constant_for(bound, ConstantUse::Declaration)?
+            .ok_or("static slice bounds must be compile-time constants")?;
+        let index = if matches!(bits(&bound.ty), Some((false, _))) {
+            // DSLX interprets an unsigned stored value as u64 before
+            // converting the offset to its signed 64-bit representation.
+            value.to_u64().map(|v| v as i64)
+        } else {
+            value.to_i64()
+        }
+        .map_err(|_| "static slice bounds must fit in a signed 64-bit integer")?;
+        let magnitude = usize::try_from(index.unsigned_abs())
+            .unwrap_or(width)
+            .min(width);
+        Ok(if index < 0 {
+            width - magnitude
+        } else {
+            magnitude
+        })
     }
 
     /// Check the bit slice and resolve its signedness and width.
@@ -7344,17 +7525,27 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         ))
     }
 
-    /// Check a dimension's operands at the widths used by DSLX constexpr
-    /// evaluation.
-    fn dimension_expr(&mut self, expr: &Expr, context_width: usize) -> Result<TypedExpr, String> {
+    /// Evaluate slice bounds and width-slice dimensions at their DSLX
+    /// storage widths. In particular, with `const N = 5`, `-N` wraps in u3.
+    fn dimension_expr(
+        &mut self,
+        expr: &Expr,
+        context: &mut SliceContext<'_>,
+    ) -> Result<TypedExpr, String> {
+        if let Some((_, value)) = context
+            .witness
+            .take_if(|(source, _)| std::ptr::eq(*source, expr))
+        {
+            return Ok(value);
+        }
+        let (signed, context_width) = bits(&context.ty).expect("bit context for a slice operand");
         match expr {
             Expr::SelectedMatchArm(value) => {
-                self.with_dslx_value_context(|checker| checker.dimension_expr(value, context_width))
+                self.with_dslx_value_context(|checker| checker.dimension_expr(value, context))
             }
             Expr::ConstMatch { subject, arms } => self.with_scope_aliases(|checker| {
                 let arm = checker.const_match_arm(subject, arms)?;
-                checker
-                    .with_dslx_value_context(|checker| checker.dimension_expr(&arm, context_width))
+                checker.with_dslx_value_context(|checker| checker.dimension_expr(&arm, context))
             }),
             Expr::ConstIf {
                 condition,
@@ -7362,13 +7553,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 else_value,
             } => {
                 let arm = self.const_if_arm(condition, then_value, else_value)?;
-                self.dimension_expr(arm, context_width)
+                self.dimension_expr(arm, context)
             }
             Expr::Match { subject, arms } => self.with_dslx_value_context(|checker| {
                 if arms.iter().any(MatchArm::has_bindings) {
                     return checker.with_scope_aliases(|checker| {
                         let value = checker.prepare_bound_match(subject, arms)?;
-                        checker.dimension_expr(&value, context_width)
+                        checker.dimension_expr(&value, context)
                     });
                 }
                 let selector = checker.match_selector(subject, arms)?;
@@ -7378,7 +7569,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 let selected = selector.selected_arm(&subject)?;
                 let values = arms
                     .iter()
-                    .map(|arm| checker.dimension_expr(&arm.value, context_width))
+                    .map(|arm| checker.dimension_expr(&arm.value, context))
                     .collect::<Result<Vec<_>, _>>()?;
                 let ty = values[selected].ty.clone();
                 let mut value = selector.with_values(&mut values.into_iter());
@@ -7398,8 +7589,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     .ok_or("slice type dimension must be a compile-time constant")?
                     .to_bool()
                     .map_err(|e| e.to_string())?;
-                let then_value = self.dimension_expr(then_value, context_width)?;
-                let else_value = self.dimension_expr(else_value, context_width)?;
+                let then_value = self.dimension_expr(then_value, context)?;
+                let else_value = self.dimension_expr(else_value, context)?;
                 let ty = if select_then {
                     &then_value.ty
                 } else {
@@ -7415,7 +7606,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 })
             }
             Expr::Unary { op, value } => {
-                let value = self.dimension_expr(value, context_width)?;
+                let value = self.dimension_expr(value, context)?;
                 Ok(TypedExpr {
                     ty: value.ty.clone(),
                     kind: K::Unary {
@@ -7427,9 +7618,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             Expr::Binary { op, left, right }
                 if has_common_bit_type(*op) || matches!(op, BinaryOp::Shl | BinaryOp::Shr) =>
             {
-                let left = self.dimension_expr(left, context_width)?;
+                let left = self.dimension_expr(left, context)?;
                 let right = if has_common_bit_type(*op) {
-                    let right = self.dimension_expr(right, context_width)?;
+                    let right = self.dimension_expr(right, context)?;
                     if !compatible(&left.ty, &right.ty) {
                         return Err(format!(
                             "'{op}' in slice dimension requires matching operand types, got {} and {}",
@@ -7452,20 +7643,30 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 })
             }
             _ => {
-                let operands = context_operands(expr, &self.inferred_bindings, context_width)?;
-                let context = Type::unsigned(context_width);
-                self.expr(
-                    expr,
-                    (operands != ContextOperands::Bound).then_some(&context),
-                )
+                let bound = if signed {
+                    // A slice gives an inferred name a signed type at the
+                    // reference, but reads its original constexpr value.
+                    matches!(expr, Expr::Name(name) if self.inferred_bindings.contains_key(name))
+                } else {
+                    context_operands(expr, &self.inferred_bindings, context_width)?
+                        == ContextOperands::Bound
+                };
+                self.expr(expr, (!bound).then_some(&context.ty))
             }
         }
     }
 
     /// Evaluate an unsigned DSLX type dimension under its required bit width.
     fn slice_dimension(&mut self, expr: &Expr, context_width: usize) -> Result<usize, String> {
-        let dimension =
-            self.without_runtime_assertions(|checker| checker.dimension_expr(expr, context_width))?;
+        let dimension = self.without_runtime_assertions(|checker| {
+            checker.dimension_expr(
+                expr,
+                &mut SliceContext {
+                    ty: Type::unsigned(context_width),
+                    witness: None,
+                },
+            )
+        })?;
         if !dimension.has_constant_inputs(&self.constexpr_names) {
             return Err("slice type dimension must be a compile-time constant".into());
         }

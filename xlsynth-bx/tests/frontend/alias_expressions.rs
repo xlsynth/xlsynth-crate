@@ -149,6 +149,12 @@ fn overwritten_literal_annotations_require_a_type_for_bare_imports() -> Result<(
         );
     }
     for subject in ["wire", "bus"] {
+        // Inside an index, the outer annotation commits to a literal. The
+        // colon after the overwritten type is not a static slice separator.
+        check_source_with_options(
+            &format!("use {subject}; fn first(xs: u8[2]) -> u8 {{ xs[u32:{subject}::Hidden:0] }}"),
+            &options,
+        )?;
         for (use_path, annotation, accepted) in [
             (subject.to_owned(), subject.to_owned(), false),
             (format!("{subject}::N"), "N".into(), false),

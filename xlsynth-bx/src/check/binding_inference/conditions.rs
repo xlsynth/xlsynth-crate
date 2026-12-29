@@ -309,6 +309,7 @@ impl<'m> BindingInference<'_, 'm> {
                 | Expr::Array(_)
                 | Expr::Field { .. }
                 | Expr::Index { .. }
+                | Expr::StaticSlice { .. }
                 | Expr::If { .. }
                 | Expr::ConstIf { .. }
                 | Expr::Match { .. }

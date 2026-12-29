@@ -2396,6 +2396,16 @@ impl BodyChecker<'_, '_> {
                 self.check_expr_names(left, locals)?;
                 self.check_expr_names(right, locals)?;
             }
+            Expr::StaticSlice {
+                value,
+                start,
+                limit,
+            } => {
+                self.check_expr_names(value, locals)?;
+                for bound in start.iter().chain(limit) {
+                    self.check_expr_names(bound, locals)?;
+                }
+            }
             Expr::WidthSlice {
                 value,
                 start,

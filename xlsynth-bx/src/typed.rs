@@ -611,6 +611,11 @@ pub enum TypedExprKind {
         op: BuiltinOp,
         args: Vec<TypedExpr>,
     },
+    /// A constant bit offset; the result type supplies the resolved width.
+    StaticSlice {
+        value: Box<TypedExpr>,
+        start: usize,
+    },
     WidthSlice {
         value: Box<TypedExpr>,
         start: Box<TypedExpr>,
@@ -976,9 +981,10 @@ impl TypedExpr {
                 .chain(&call.active)
                 .all(|e| e.all_inputs(branches, accept)),
             K::Assert(check) => check.inputs().all(|e| e.all_inputs(branches, accept)),
-            K::TupleIndex { value, .. } | K::Cast { value } | K::Unary { value, .. } => {
-                value.all_inputs(branches, accept)
-            }
+            K::TupleIndex { value, .. }
+            | K::StaticSlice { value, .. }
+            | K::Cast { value }
+            | K::Unary { value, .. } => value.all_inputs(branches, accept),
             K::Index {
                 value: left,
                 index: right,

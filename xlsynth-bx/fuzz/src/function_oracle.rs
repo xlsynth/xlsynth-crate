@@ -22,6 +22,12 @@ use xlsynth_pir::libxls_bridge::value_to_libxls;
 use xlsynth_pir::random_inputs::generate_argument_sets_from_seed;
 use xlsynth_pir::{IrFormatPreference, IrValue};
 
+/// Expose inferred width and signedness even when the result bits are zero.
+pub(crate) const OBSERVATION: &str = "(bool, u32, uN[256])";
+pub(crate) const OBSERVE: &str = r#"fn observe<S:bool, W:u32>(y:xN[S][W]) -> (bool, u32, uN[256]) {
+    (S, W, y as uN[256])
+}"#;
+
 /// Common function declarations and the value expression that drives the block.
 pub(crate) struct FunctionProgram {
     pub functions: String,
