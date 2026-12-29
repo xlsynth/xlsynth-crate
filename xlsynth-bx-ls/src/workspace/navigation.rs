@@ -401,11 +401,14 @@ impl<'a> Lookup<'a> {
                 .map(|i| (i, false))
                 .collect::<Vec<_>>();
             let workspace = self.workspace;
+            // The checker keeps one spelling of a physical import. The
+            // selection can reach it by another spelling in the same root.
+            let primary_context = (primary, &file.path);
             let others = contexts
                 .remove(&identity)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|&(root, _)| root != primary)
+                .filter(|&context| context != primary_context)
                 .filter_map(|(root, path)| {
                     Some((root, workspace.reference_source(root, path, &file.text)?))
                 });
@@ -416,7 +419,10 @@ impl<'a> Lookup<'a> {
                 self.select_root(root);
                 // A new, higher-priority import can detach an unchanged
                 // file from a caller. Its own syntax remains usable.
-                if root != primary && root != &source.path && self.current_check().is_none() {
+                if (root, &source.path) != primary_context
+                    && root != &source.path
+                    && self.current_check().is_none()
+                {
                     continue;
                 }
                 for (i, matched) in &mut candidates {

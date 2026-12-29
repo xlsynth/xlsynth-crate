@@ -862,6 +862,27 @@ fn field_references_match_unopened_imports_through_directory_symlinks() -> TestR
         refs[1]["range"]["start"],
         cursor(&library, facade, "valid")["position"]
     );
+
+    // The same caller can also reach a declaration through two spellings.
+    // The check retains only the first parse, even when selection follows
+    // the second spelling to a field defined alongside the generic body.
+    let facade = format!("pub struct Packet {{ valid: bool }}\n{facade}");
+    fs::write(dir.path().join("src/facade.bx"), &facade)?;
+    let source = r#"use src::facade as f;
+use alias::facade as a;
+fn read(p: a::Packet) -> bool { let t = p; p.valid && t.valid && f::ready(p) }"#;
+    editor.change(&caller, 2, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    for site in ["valid && t", "valid && f"] {
+        let mut at = cursor(&caller, source, site);
+        at["context"] = json!({"includeDeclaration":false});
+        let refs = editor.query("references", at)?;
+        assert_eq!(refs.as_array().unwrap().len(), 3, "{refs:?}");
+        assert_eq!(
+            refs[2]["range"]["start"],
+            cursor(&library, &facade, "valid }")["position"]
+        );
+    }
     editor.shutdown()
 }
 
