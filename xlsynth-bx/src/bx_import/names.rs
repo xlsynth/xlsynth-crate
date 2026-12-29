@@ -848,9 +848,9 @@ impl<'a> Scope<'a> {
             ty: self.optional_type(&binding.ty)?,
             value: self.expr(&binding.value)?,
         };
-        if let BindingPattern::Name(name) = &result.pattern {
+        if let BindingPattern::Name(local) = &result.pattern {
             let record = self.binding_record(binding.ty.as_ref(), &binding.value);
-            self.bind_record(name, Local::Lexical, record);
+            self.bind_record(&local.name, Local::Lexical, record);
         } else {
             self.bind_pattern(&result.pattern);
         }
@@ -1038,7 +1038,7 @@ impl<'a> Scope<'a> {
                 }
             }
             Stmt::Let {
-                name,
+                name: binding,
                 ty,
                 value,
                 instance_name,
@@ -1048,26 +1048,29 @@ impl<'a> Scope<'a> {
                 let value = self.expr(value)?;
                 // After the initializer, a rebound data name also hides a
                 // same-named structural callee, just like a tuple-pattern leaf.
-                let kind = if matches!(self.local(name), Some(Local::Hardware | Local::Lexical)) {
+                let kind = if matches!(
+                    self.local(&binding.name),
+                    Some(Local::Hardware | Local::Lexical)
+                ) {
                     Local::Lexical
                 } else {
                     local
                 };
-                self.bind_record(name, kind, record);
+                self.bind_record(&binding.name, kind, record);
                 Stmt::Let {
                     instance_name: instance_name.clone(),
-                    name: name.clone(),
+                    name: binding.clone(),
                     ty,
                     value,
                 }
             }
             Stmt::LetPattern(binding) => Stmt::LetPattern(self.binding(binding)?),
-            Stmt::Wire { name, ty } => {
+            Stmt::Wire { name: binding, ty } => {
                 let record = self.record_type(ty);
                 let ty = self.ty(ty)?;
-                self.bind_record(name, local, record);
+                self.bind_record(&binding.name, local, record);
                 Stmt::Wire {
-                    name: name.clone(),
+                    name: binding.clone(),
                     ty,
                 }
             }

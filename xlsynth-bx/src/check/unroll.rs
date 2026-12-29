@@ -638,7 +638,8 @@ impl BodyChecker<'_, '_> {
             count.saturating_mul(statements.saturating_add(element_work)),
         )?;
         let mut operands = iteration.operands;
-        let discard_element = matches!(element, BindingPattern::Name(name) if name == "_");
+        let discard_element =
+            matches!(element, BindingPattern::Name(binding) if binding.is_wildcard());
         let observe_folded_array = self.decls.evaluate_pure_test_discards
             && self.source_kind == BodyKind::Function
             && !self.in_erased_operand;
@@ -1029,7 +1030,7 @@ impl BodyChecker<'_, '_> {
             if let Some(span) = spans.and_then(|s| s.statements.get(index)) {
                 self.statement_span = Some(*span);
             }
-            if let Stmt::Wire { name, ty } = stmt {
+            if let Stmt::Wire { name: binding, ty } = stmt {
                 let (ty, shape) = self.source_type_with_shape(ty)?;
                 self.expansion_budget().charge(
                     ExpansionCost::RetainedLayout,
@@ -1043,7 +1044,7 @@ impl BodyChecker<'_, '_> {
                     ty: ty.clone(),
                 });
                 self.bind_scoped_value(
-                    name,
+                    &binding.name,
                     TypedExpr {
                         ty,
                         kind: K::Name(key),
@@ -1077,7 +1078,7 @@ impl BodyChecker<'_, '_> {
                 continue;
             }
             let Stmt::Let {
-                name,
+                name: binding,
                 ty,
                 value: expr,
                 instance_name,
@@ -1087,6 +1088,7 @@ impl BodyChecker<'_, '_> {
                     "{keyword} bodies permit only let bindings and wire drivers before the result"
                 ));
             };
+            let name = &binding.name;
             let ty = ty.as_ref().map(|t| self.source_type(t)).transpose()?;
             let binding_error = |e| format!("{keyword} iteration {ordinal}, let '{name}': {e}");
             // Capture the selected result's widths before its lexical
@@ -1166,16 +1168,17 @@ fn validate_loop_wires(
     let mut wires = BTreeMap::new();
     for (index, stmt) in body.iter().enumerate() {
         match stmt {
-            Stmt::Wire { name, .. } => {
-                if name == "_" || wires.insert(name.clone(), false).is_some() {
+            Stmt::Wire { name: binding, .. } => {
+                let name = &binding.name;
+                if binding.is_wildcard() || wires.insert(name.clone(), false).is_some() {
                     return Err((index, format!("duplicate name '{name}'")));
                 }
             }
             Stmt::DriveWire { name, .. } => {
                 record_wire_driver(&mut wires, name).map_err(|e| (index, e))?;
             }
-            Stmt::Let { name, .. } => {
-                values.insert(name);
+            Stmt::Let { name: binding, .. } => {
+                values.insert(&binding.name);
             }
             Stmt::LetPattern(binding) => {
                 binding.pattern.visit_names(&mut |name| {
@@ -1186,9 +1189,10 @@ fn validate_loop_wires(
         }
     }
     for (index, stmt) in body.iter().enumerate() {
-        let Stmt::Wire { name, .. } = stmt else {
+        let Stmt::Wire { name: binding, .. } = stmt else {
             continue;
         };
+        let name = &binding.name;
         if values.contains(name.as_str()) {
             return Err((index, format!("duplicate name '{name}'")));
         }
@@ -1688,9 +1692,9 @@ impl BodyChecker<'_, '_> {
             locals.bind_pattern(pattern);
         }
         for stmt in body {
-            if let Stmt::Wire { name, ty } = stmt {
+            if let Stmt::Wire { name: binding, ty } = stmt {
                 self.check_type_names(ty, locals)?;
-                locals.bind_pattern_name(name);
+                locals.bind_pattern_name(&binding.name);
                 continue;
             }
             if let Stmt::DriveWire { value, .. } = stmt {
@@ -1707,7 +1711,10 @@ impl BodyChecker<'_, '_> {
                 continue;
             }
             let Stmt::Let {
-                name, value, ty, ..
+                name: binding,
+                value,
+                ty,
+                ..
             } = stmt
             else {
                 return Err(format!(
@@ -1718,7 +1725,7 @@ impl BodyChecker<'_, '_> {
                 self.check_type_names(ty, locals)?;
             }
             self.check_unrolled_initializer_names(value, locals, structural)?;
-            locals.bind_pattern_name(name);
+            locals.bind_pattern_name(&binding.name);
         }
         if keyword == "unroll_map!" {
             self.check_unrolled_initializer_names(result, locals, structural)

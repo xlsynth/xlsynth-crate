@@ -8,8 +8,9 @@ use super::{
     is_dslx_member_name, lex_with_comments, outline,
 };
 use crate::ast::{
-    BindingScope, DeclarationSpans, ExpressionSpans, InitializerSpans, LeadingComment, Located,
-    LocationError, Module, NameSpans, NodeLocation, NodeSpans, SourceMap, SourceSpan, UsePath,
+    BindingName, BindingPattern, BindingScope, DeclarationSpans, ExpressionSpans, InitializerSpans,
+    LeadingComment, Located, LocationError, Module, NameSpans, NodeLocation, NodeSpans, SourceMap,
+    SourceSpan, UsePath,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -253,6 +254,35 @@ impl<'s> Parser<'s> {
                 end: b.consumed_end(&self.tokens, self.pos),
             },
         })))
+    }
+
+    /// The initializer completes the extent shared by all names in this let.
+    /// The parser has already rejected duplicate names and bounded nesting.
+    pub(super) fn locate_let_pattern(
+        &self,
+        pattern: &mut BindingPattern,
+        start: usize,
+        names: &BTreeMap<String, usize>,
+    ) {
+        let locate = |binding: &mut BindingName| {
+            if !binding.is_wildcard() {
+                binding.location = self.node_location(start, names[&binding.name]);
+            }
+        };
+        match pattern {
+            BindingPattern::Name(binding) => locate(binding),
+            BindingPattern::Tuple(fields) => {
+                for field in fields {
+                    self.locate_let_pattern(field, start, names);
+                }
+            }
+            BindingPattern::Struct { fields, .. } => {
+                for (_, binding) in fields {
+                    locate(binding);
+                }
+            }
+            BindingPattern::Rest => { /* No declaration. */ }
+        }
     }
 
     /// A completed item includes visibility and any final semicolon.

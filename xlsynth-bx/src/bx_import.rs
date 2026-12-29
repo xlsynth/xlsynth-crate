@@ -1195,8 +1195,54 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{ImportOptions, MAX_ELABORATION_DEPTH, parse_source, read, read_for_tests};
-    use crate::ast::{BinaryOp, Expr, ScopeStatement, TestStmtKind, Type};
+    use super::{
+        ImportOptions, MAX_ELABORATION_DEPTH, Names, names, parse_source, read, read_for_tests,
+    };
+    use crate::ast::{BinaryOp, BindingPattern, Expr, ScopeStatement, Stmt, TestStmtKind, Type};
+
+    #[test]
+    fn qualification_preserves_library_let_name_tokens() -> Result<(), String> {
+        let source = r#"
+pub fn copy(x: u8) -> u8 { let y = x; y }
+pub block relay(clk, x: u8) -> u8 { let y = copy(x); y }
+"#;
+        let parsed = crate::parse_module_with_locations(source)?;
+        let names = Names::new(&parsed.value, Some("lib"), Default::default())?;
+        let linked = names::qualify(&parsed.value, &names)?;
+        let Expr::Scope { statements, .. } = &linked.functions[0].body else {
+            panic!("expected a function scope");
+        };
+        let ScopeStatement::Let(binding) = &statements[0] else {
+            panic!("expected a function let");
+        };
+        let BindingPattern::Name(local) = &binding.pattern else {
+            panic!("expected a named binding");
+        };
+        let Stmt::Let {
+            name: block_local,
+            value: Expr::Call { name, .. },
+            ..
+        } = &linked.blocks[0].statements[0]
+        else {
+            panic!("expected a block let calling copy");
+        };
+        assert_eq!(super::library_item(name), Some(("lib", "copy")));
+        let declarations: Vec<_> = parsed
+            .locations
+            .declarations
+            .keys()
+            .copied()
+            .filter(|&id| parsed.locations.word(source, id) == "y")
+            .collect();
+        assert_eq!(
+            declarations,
+            [
+                local.location.as_ref().unwrap().name_token,
+                block_local.location.as_ref().unwrap().name_token,
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_runs_check_forward_references_without_compiling_test_bodies() -> Result<(), String> {

@@ -13,10 +13,10 @@ use xlsynth_pir::{IrBits, IrValue};
 
 use crate::ImportOptions;
 use crate::ast::{
-    BinaryOp, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock, ExternFn,
-    ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm, MatchPattern,
-    Module, Param, SourceNode, SourcePosition, SourceSpan, StatementOrigin, Stmt, StructArgument,
-    StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
+    BinaryOp, BindingName, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock,
+    ExternFn, ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm,
+    MatchPattern, Module, Param, SourceNode, SourcePosition, SourceSpan, StatementOrigin, Stmt,
+    StructArgument, StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
 };
 use crate::bx_import::library_subject;
 use crate::constexpr::{
@@ -3473,8 +3473,14 @@ fn block_binding_names(block: &Block) -> BTreeSet<String> {
     while let Some(statement) = pending.pop() {
         match statement {
             Stmt::Reg { name, .. }
-            | Stmt::Let { name, .. }
-            | Stmt::Wire { name, .. }
+            | Stmt::Let {
+                name: BindingName { name, .. },
+                ..
+            }
+            | Stmt::Wire {
+                name: BindingName { name, .. },
+                ..
+            }
             | Stmt::Assert { label: name, .. } => {
                 names.insert(name.clone());
             }
@@ -4363,12 +4369,23 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         )
         .map_err(|e| c.body_failure(&block.name, e))?;
         let undriven = |name: &str, message: String| {
-            let span = decls.body_spans.and_then(|all| all.get(&block.name)).and_then(|spans| {
-                block.statements.iter().zip(&spans.statements).find_map(|(stmt, span)| {
-                    matches!(stmt, Stmt::Wire {name: declared, ..} | Stmt::Reg {name: declared, ..} if declared == name)
-                        .then_some(*span)
-                })
-            });
+            let span = decls
+                .body_spans
+                .and_then(|all| all.get(&block.name))
+                .and_then(|spans| {
+                    block
+                        .statements
+                        .iter()
+                        .zip(&spans.statements)
+                        .find_map(|(stmt, span)| {
+                            let declared = match stmt {
+                                Stmt::Wire { name: binding, .. } => &binding.name,
+                                Stmt::Reg { name, .. } => name,
+                                _ => return None,
+                            };
+                            (declared == name).then_some(*span)
+                        })
+                });
             CheckFailure::in_body(&block.name, span, message)
         };
         for (name, driven) in &c.wires {
@@ -4841,7 +4858,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         reset,
                     }
                 }
-                Stmt::Wire { name, ty } => {
+                Stmt::Wire { name: binding, ty } => {
+                    let name = &binding.name;
                     if conditional {
                         return Err(format!("conditional declaration of wire '{name}'"));
                     }
@@ -4866,11 +4884,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     self.wire_driver(name.clone(), name, &ty, value)?
                 }
                 Stmt::Let {
-                    name,
+                    name: binding,
                     ty,
                     value: initializer,
                     instance_name,
                 } => {
+                    let name = &binding.name;
                     if self.names.contains(name) {
                         if self.is_fixed_block_name(block, name) {
                             return Err(format!("duplicate name '{name}'"));
