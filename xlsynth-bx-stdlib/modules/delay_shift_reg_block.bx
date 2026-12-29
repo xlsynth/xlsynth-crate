@@ -16,3 +16,15 @@ pub block br_delay_shift_reg<N: u32 = {1}, W: u32>
     }
     output
 }
+
+// INIT_VALUE packs all N words. Reset loads it unshifted, while reinit
+// selects it as the source for a possible shift on the same edge.
+pub block br_delay_shift_reg_const<N: u32 = {1}, W: u32, INIT_VALUE: bits[W * N] = {0}>
+    (clk, reinit: bool, shift_en: bool, shift_in: bits[W]) -> Output<W, N> {
+    reg stages: bits[W * N] = INIT_VALUE;
+    let (output, next) = transfer<W, N>(stages, reinit, INIT_VALUE, shift_en, shift_in);
+    if reinit || shift_en {
+        stages := next;
+    }
+    output
+}
