@@ -476,6 +476,14 @@ fn shift_right_quickchecks_prove() {
 }
 
 #[test]
+fn shift_rotate_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_bx_stdlib::shift_rotate_path(),
+        &[xlsynth_bx_stdlib::modules_dir()],
+    );
+}
+
+#[test]
 fn clz_variant_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_bx_stdlib::clz_variants_path(),

@@ -186,6 +186,7 @@ library_sources! {
     "ram_initializer_block.bx" => RAM_INITIALIZER_BLOCK_BX, ram_initializer_block_path;
     "shift_left.x" => SHIFT_LEFT_DSLX, shift_left_path;
     "shift_right.x" => SHIFT_RIGHT_DSLX, shift_right_path;
+    "shift_rotate.x" => SHIFT_ROTATE_DSLX, shift_rotate_path;
     "tracker_freelist.x" => TRACKER_FREELIST_DSLX, tracker_freelist_path;
     "tracker_freelist_block.bx" => TRACKER_FREELIST_BLOCK_BX, tracker_freelist_block_path;
     "tracker_linked_list_ctrl.x" => TRACKER_LINKED_LIST_CTRL_DSLX, tracker_linked_list_ctrl_path;
