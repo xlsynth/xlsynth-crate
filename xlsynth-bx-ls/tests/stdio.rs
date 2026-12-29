@@ -776,13 +776,14 @@ pub struct Other { valid: bool, data: u8 }"#;
 }
 
 #[test]
-fn field_references_find_specializations_in_the_declaring_file() -> TestResult {
+fn member_references_find_specializations_in_the_declaring_file() -> TestResult {
     let dir = tempdir()?;
     let folder = Url::from_directory_path(dir.path()).unwrap();
     let caller = folder.join("caller.bx")?;
     let library = folder.join("facade.bx")?;
     let facade = r#"pub struct Packet { valid: bool }
-pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); q.valid }"#;
+impl Packet { fn ok(self) -> bool { true } }
+pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); q.ok() && q.valid }"#;
     let source = "use facade; fn read(p: facade::Packet) -> bool { p.valid && facade::ready(p) }";
     let mut editor = Editor::start(&folder, json!({}), false)?;
     editor.open(&library, 1, facade)?;
@@ -809,6 +810,58 @@ pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); q.valid }"#;
             cursor(&library, facade, "valid }")["position"]
         );
     }
+    // The method is private, but its caller's specialization is still
+    // needed to identify the receiver inside this file.
+    let mut method = cursor(&library, facade, "ok(self)");
+    method["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", method)?;
+    assert_eq!(refs.as_array().unwrap().len(), 1);
+    assert_eq!(refs[0]["uri"], json!(library));
+    assert_eq!(
+        refs[0]["range"]["start"],
+        cursor(&library, facade, "ok()")["position"]
+    );
+    editor.shutdown()
+}
+
+#[cfg(unix)]
+#[test]
+fn field_references_match_unopened_imports_through_directory_symlinks() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    fs::create_dir(dir.path().join("src"))?;
+    std::os::unix::fs::symlink("src", dir.path().join("alias"))?;
+    let library = folder.join("src/facade.bx")?;
+    let facade = "pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); q.valid }";
+    fs::write(dir.path().join("src/facade.bx"), facade)?;
+    fs::write(
+        dir.path().join("src/wire.bx"),
+        "pub struct Packet { valid: bool }",
+    )?;
+
+    // The reader and the workspace walk use src/. Only the caller that
+    // imports through alias/ knows that q is a Packet.
+    let reader = folder.join("reader.bx")?;
+    let caller = folder.join("caller.bx")?;
+    let source = "use src::wire::Packet; fn read(p: Packet) -> bool { p.valid }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&reader, 1, source)?;
+    editor.open(
+        &caller,
+        1,
+        "use alias::facade; use alias::wire::Packet; fn ok(p: Packet) -> bool { facade::ready(p) }",
+    )?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let mut at = cursor(&reader, source, "valid");
+    at["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", at)?;
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    assert_eq!(refs[0]["uri"], json!(reader));
+    assert_eq!(refs[1]["uri"], json!(library));
+    assert_eq!(
+        refs[1]["range"]["start"],
+        cursor(&library, facade, "valid")["position"]
+    );
     editor.shutdown()
 }
 
@@ -1297,11 +1350,12 @@ pub fn read(p: Packet) -> bool {
 }
 pub fn other(valid: bool) -> bool { valid }"#;
     fs::write(dir.path().join("wire.x"), wire)?;
-    // Only the reader's search path can resolve wire.x from the facade.
+    // Only the reader's search path can resolve wire.x from the facade,
+    // even though the facade has no let bindings to specialize.
     fs::create_dir(dir.path().join("pkg"))?;
     fs::write(
         dir.path().join("pkg/facade.bx"),
-        "use wire::Packet; pub fn ready(p: Packet) -> bool { let v = p.valid; v }",
+        "use wire::Packet; pub fn ready(p: Packet) -> bool { p.valid }",
     )?;
     let source = "use wire::Packet; use pkg::facade; fn test(p: Packet) -> bool { facade::ready(p) && p.valid }";
     let mut editor = Editor::start(&folder, json!({}), false)?;
@@ -1319,6 +1373,46 @@ pub fn other(valid: bool) -> bool { valid }"#;
         refs[2]["range"]["start"],
         cursor(&library, wire, "valid &&")["position"]
     );
+    editor.shutdown()
+}
+
+#[test]
+fn checking_a_caller_preserves_unopened_facade_references_to_local_dslx() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    fs::create_dir_all(dir.path().join("src/pkg"))?;
+    let reader = folder.join("src/pkg/reader.bx")?;
+    let facade = folder.join("src/pkg/facade.bx")?;
+    let top = folder.join("src/top.bx")?;
+    for path in ["src/wire.x", "src/pkg/wire.x"] {
+        fs::write(dir.path().join(path), "pub struct Packet { valid: bool }")?;
+    }
+    let library = "use wire::Packet; pub fn ready(p: Packet) -> bool { let v = p.valid; v }";
+    fs::write(dir.path().join("src/pkg/facade.bx"), library)?;
+    let source = "use wire::Packet; fn ok(p: Packet) -> bool { p.valid }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&reader, 1, source)?;
+    assert_eq!(editor.diagnostics(&reader)?.diagnostics, []);
+    let mut at = cursor(&reader, source, "valid");
+    at["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", at.clone())?;
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    assert_eq!(refs[0]["uri"], json!(facade));
+    assert_eq!(
+        refs[0]["range"]["start"],
+        cursor(&facade, library, "valid")["position"]
+    );
+    assert_eq!(refs[1]["uri"], json!(reader));
+    assert_eq!(refs[1]["range"]["start"], at["position"]);
+
+    // The caller checks the same facade against src/wire.x, not src/pkg/wire.x.
+    editor.open(
+        &top,
+        1,
+        "use pkg::facade; use wire::Packet; fn read(p: Packet) -> bool { facade::ready(p) }",
+    )?;
+    assert_eq!(editor.diagnostics(&top)?.diagnostics, []);
+    assert_eq!(editor.query("references", at)?, refs);
     editor.shutdown()
 }
 
@@ -1692,23 +1786,35 @@ pub fn ready(p: Packet) -> bool { let v = p.valid; v }"#;
     for path in ["src/wire.bx", "src/pkg/wire.bx"] {
         fs::write(dir.path().join(path), wire)?;
     }
-    let source = "use pkg::facade; fn read(p: facade::Frame) -> bool { p.valid }";
+    let source = r#"use pkg::facade;
+use pkg::wire as local;
+fn read(p: facade::Frame, l: local::Packet) -> bool { p.valid && l.valid }"#;
     let mut editor = Editor::start(&folder, json!({}), false)?;
     editor.open(&uri, 1, source)?;
-    // The caller's check does not see pkg/wire. It should not suppress
-    // the standalone interpretation of the unopened facade for that file.
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    // The caller sees both packets. Only l.valid and the facade's standalone
+    // p.valid refer to pkg/wire, even before the facade is opened.
     let local = folder.join("src/pkg/wire.bx")?;
     editor.open(&local, 1, wire)?;
     let mut at = cursor(&local, wire, "valid:");
     at["context"] = json!({"includeDeclaration":false});
-    let refs = editor.query("references", at)?;
-    assert_eq!(refs.as_array().unwrap().len(), 1);
-    assert_eq!(refs[0]["uri"], json!(facade));
     for opened in [false, true] {
         if opened {
             editor.open(&facade, 1, library)?;
         }
-        let def = editor.query("definition", cursor(&uri, source, "valid"))?;
+        let refs = editor.query("references", at.clone())?;
+        assert_eq!(refs.as_array().unwrap().len(), 2);
+        assert_eq!(refs[0]["uri"], json!(facade));
+        assert_eq!(
+            refs[0]["range"]["start"],
+            cursor(&facade, library, "valid")["position"]
+        );
+        assert_eq!(refs[1]["uri"], json!(uri));
+        assert_eq!(
+            refs[1]["range"]["start"],
+            cursor(&uri, source, "valid }")["position"]
+        );
+        let def = editor.query("definition", cursor(&uri, source, "valid &&"))?;
         assert_eq!(def["uri"], json!(folder.join("src/wire.bx")?));
     }
     fs::write(

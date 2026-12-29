@@ -92,14 +92,6 @@ impl EditorBindingTypes {
         self.files.get(file)?.get(&name_token)?.as_ref()
     }
 
-    /// Whether this check supplies any concrete binding types for a file.
-    /// An import can have syntax even if no body was successfully checked.
-    pub fn has_bindings_in(&self, file: &Path) -> bool {
-        self.files
-            .get(file)
-            .is_some_and(|locals| locals.values().any(Option::is_some))
-    }
-
     /// Look up a checked type from this snapshot. Specializations point to
     /// their template and aliases to the underlying BX declaration. Primitive,
     /// structural and imported DSLX types have no BX definition.

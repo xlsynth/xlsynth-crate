@@ -54,18 +54,18 @@ struct Lookup<'a> {
 
 impl Workspace {
     /// Reuse token IDs only with a parse of the same text in the other root.
-    fn reference_source(&self, root: &Path, file: &Source) -> Option<Arc<Source>> {
+    fn reference_source(&self, root: &Path, path: &Path, current: &str) -> Option<Arc<Source>> {
         let checked = self.sources.get(root)?;
-        let (text, syntax) = if root == file.path {
+        let (text, syntax) = if root == path {
             (self.texts.get(root)?, &checked.root)
         } else {
-            let (text, syntax) = checked.imports.get(&file.path)?;
+            let (text, syntax) = checked.imports.get(path)?;
             (text, syntax)
         };
-        if *text != file.text {
+        if text != current {
             return None;
         }
-        syntax.source(&file.path, text)
+        syntax.source(path, text)
     }
 
     pub(crate) fn navigation(&self, request: Request, cancelled: impl Fn() -> bool) -> Response {
@@ -305,35 +305,44 @@ impl Lookup<'_> {
         let name = target.file.word(id);
         let target_path = editor_file_identity(&target.file.path);
         let mut paths = BTreeMap::from([(target_path.clone(), target.file.path.clone())]);
-        let mut importers = BTreeMap::<_, Vec<_>>::new();
         let symbol = &target.file.index.locations.declarations[&id];
-        if symbol.public
-            || matches!(
-                target.file.index.kind(id),
-                DeclarationKind::Field | DeclarationKind::EnumMember
-            )
-        {
-            for (path, checked) in self.workspace.sources.iter() {
+        let kind = target.file.index.kind(id);
+        let cross_file =
+            symbol.public || matches!(kind, DeclarationKind::Field | DeclarationKind::EnumMember);
+        let mut contexts = BTreeMap::<_, Vec<_>>::new();
+        // Even a private method can have a receiver whose type is known
+        // only in an importing check. Keep those contexts file-local.
+        if cross_file || kind == DeclarationKind::Method {
+            let mut by_spelling = BTreeMap::<_, Vec<_>>::new();
+            for (root, checked) in self.workspace.sources.iter() {
                 if cancelled() {
                     return Vec::new();
                 }
-                paths.insert(editor_file_identity(path), path.clone());
-                // Unrelated roots must not displace a disk file's standalone
-                // lookup. The selection root already resolved the target, and
-                // DSLX declarations aren't listed in the BX import map.
-                if path != &self.root
-                    && target.file.path.extension().is_some_and(|e| e == "bx")
-                    && path != &target.file.path
-                    && !checked.imports.contains_key(&target.file.path)
-                {
-                    continue;
-                }
+                by_spelling.entry(root).or_default().push(root);
                 for import in checked.imports.keys() {
-                    if checked.binding_types.has_bindings_in(import) {
-                        importers.entry(import).or_default().push(path);
-                    }
+                    by_spelling.entry(import).or_default().push(root);
                 }
             }
+            // Resolve each spelling once. The workspace walk may visit a
+            // symlink's target, but each check uses its own path for tokens.
+            for (path, roots) in by_spelling {
+                if cancelled() {
+                    return Vec::new();
+                }
+                let identity = editor_file_identity(path);
+                if !cross_file && identity != target_path {
+                    continue;
+                }
+                if self.workspace.sources.contains_key(path) {
+                    paths.insert(identity.clone(), path.clone());
+                }
+                contexts
+                    .entry(identity)
+                    .or_default()
+                    .extend(roots.into_iter().map(|root| (root, path)));
+            }
+        }
+        if cross_file {
             for folder in &self.workspace.folders {
                 let entries = WalkDir::new(folder).into_iter().filter_entry(|entry| {
                     let name = entry.file_name().to_string_lossy();
@@ -361,18 +370,11 @@ impl Lookup<'_> {
             if cancelled() {
                 return Vec::new();
             }
-            // Read the candidate once. Prefer the selection or an open
-            // buffer's own parse; reuse an importing parse for disk files.
+            // Keep the selection in its original context. Every other file
+            // has its own import search path, even when it isn't open.
+            // Importers add interpretations; they must not replace that one.
             let defining_file = identity == target_path;
-            let mut roots = importers.remove(&path).unwrap_or_default();
-            if self.workspace.sources.contains_key(&path) {
-                roots.push(&path);
-            }
-            let primary = if defining_file {
-                &caller
-            } else {
-                roots.pop().unwrap_or(&path)
-            };
+            let primary = if defining_file { &caller } else { &path };
             self.select_root(primary);
             let file = if defining_file {
                 Arc::clone(&target.file)
@@ -392,10 +394,14 @@ impl Lookup<'_> {
                 .map(|i| (i, false))
                 .collect::<Vec<_>>();
             let workspace = self.workspace;
-            let others = roots
+            let others = contexts
+                .remove(&identity)
+                .unwrap_or_default()
                 .into_iter()
-                .filter(|&root| root != primary)
-                .filter_map(|root| Some((root, workspace.reference_source(root, &file)?)));
+                .filter(|&(root, _)| root != primary)
+                .filter_map(|(root, path)| {
+                    Some((root, workspace.reference_source(root, path, &file.text)?))
+                });
             for (root, source) in std::iter::once((primary, Arc::clone(&file))).chain(others) {
                 if cancelled() {
                     return Vec::new();

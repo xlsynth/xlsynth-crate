@@ -112,6 +112,11 @@ If another root instantiates `ready<Header>`, the same occurrence can also
 be a reference to `Header.valid`. This works even when the field and the
 generic function are in the same file.
 
+An unopened file can resolve an import differently from a caller in
+another directory. Find References keeps the file's standalone lookup
+and adds matches from the callers' checks, so opening a caller cannot
+hide a reference that was visible before.
+
 This combines answers from separate checks, not specializations within one
 check. A single check that observes conflicting types for a binding still
 provides no checked type for it.
