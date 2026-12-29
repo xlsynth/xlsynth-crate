@@ -495,9 +495,6 @@ enum MinimumContext<'a> {
     Concrete,
     /// A sibling can supply a type to a call that needs a result constraint.
     Siblings(&'a NeedsResultType<'a>),
-    /// Module declarations need a concrete result even when an operator
-    /// constrains both implicit operands to one bit.
-    ConstantInitializer,
     /// Match subjects unify with patterns before a call supplies its result.
     Deferred {
         zero_is_call: &'a dyn Fn() -> Result<bool, String>,
@@ -572,9 +569,7 @@ fn collect_minimum_with_calls(
             // An intrinsic has an explicit result type; a local zero! function
             // has the same delayed result constraint as any other invocation.
             return match calls {
-                MinimumContext::Concrete
-                | MinimumContext::ConstantInitializer
-                | MinimumContext::Siblings(_) => Ok(false),
+                MinimumContext::Concrete | MinimumContext::Siblings(_) => Ok(false),
                 MinimumContext::Deferred { zero_is_call } => zero_is_call(),
             };
         }
@@ -633,11 +628,7 @@ fn collect_minimum_with_calls(
             left: value,
             ..
         } => return collect_minimum_with_calls(value, bindings, minimum, calls),
-        Expr::Binary { op, left, right }
-            if has_common_bit_type(*op)
-                || (matches!(calls, MinimumContext::ConstantInitializer)
-                    && matches!(op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr)) =>
-        {
+        Expr::Binary { op, left, right } if has_common_bit_type(*op) => {
             return Ok(collect_minimum_with_calls(left, bindings, minimum, calls)?
                 && collect_minimum_with_calls(right, bindings, minimum, calls)?);
         }
@@ -814,13 +805,6 @@ fn literal_witness(signed: bool, width: usize, has_prefix: bool) -> Result<Strin
     } else {
         format!("{sign}{magnitude}")
     })
-}
-
-/// An unannotated module constant needs at least one concrete constraint on
-/// its scalar result. Logical operators also propagate implicit operands
-/// along this edge, while comparisons supply their own boolean result type.
-pub(crate) fn has_implicit_constant_type(expr: &Expr) -> Result<bool, String> {
-    collect_minimum_with_calls(expr, None, &mut None, MinimumContext::ConstantInitializer)
 }
 
 /// An aggregate operand can supply its own literal width unless an implicit

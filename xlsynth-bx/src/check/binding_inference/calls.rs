@@ -333,6 +333,7 @@ impl DeferredApplication {
 #[derive(Eq, Hash, PartialEq)]
 enum ImportedTypeArguments {
     Named,
+    Constant(String),
     Applied(Vec<BoundParametricValue>),
     Call(TypeWitness),
 }
@@ -355,6 +356,11 @@ impl ImportedTypeLookup {
             ImportedTypeArguments::Named => {
                 resolver.resolve_checked_spelling(&self.subject, &self.member)?
             }
+            ImportedTypeArguments::Constant(name) => resolver
+                .resolve_constant(name)?
+                .ok_or_else(|| format!("unknown imported constant '{name}'"))?
+                .ty
+                .clone(),
             ImportedTypeArguments::Applied(values) => {
                 resolver.resolve_applied(&self.subject, &self.member, values)?
             }
@@ -498,6 +504,24 @@ impl DimensionValue {
 }
 
 impl<'m> BindingInference<'_, 'm> {
+    /// A constant can be the first use of a native record. Reflect its layout
+    /// in the same private resolver as other imported result types.
+    pub(super) fn imported_constant_type(&mut self, name: &str) -> Option<Term> {
+        let (subject, member) = self.resolver.constant_binding(name)?;
+        if self.shadows_module(name)
+            || !self
+                .decls
+                .visible(name, self.function_position.or(self.block_position))
+        {
+            return None;
+        }
+        self.reflected_import(ImportedTypeLookup {
+            subject: subject.to_owned(),
+            member: member.to_owned(),
+            arguments: ImportedTypeArguments::Constant(name.to_owned()),
+        })
+    }
+
     /// Look up a caller's imported type without publishing speculative layouts
     /// or native resolution errors.
     pub(super) fn imported_named_type(&mut self, name: &str) -> Option<Term> {
@@ -1008,7 +1032,7 @@ impl<'m> BindingInference<'_, 'm> {
                         .map(BoundParametricArgument::Type)
                 }
                 NativeParametricFormal::Value(ty) => {
-                    let term = self.expr(actual, None);
+                    let term = self.parametric_expr(actual);
                     let formal = self.native_signature_term(&ty, &arguments, actuals);
                     self.same(term, formal);
                     self.scalar_operand(actual.parametric_operand(), &ty)
@@ -1239,7 +1263,7 @@ impl<'m> BindingInference<'_, 'm> {
     ) -> DimensionValue {
         let formal = self.formal(&parameter.ty, scope);
         if let Some(actual) = actual {
-            let actual_type = self.expr(actual, None);
+            let actual_type = self.parametric_expr(actual);
             self.same(actual_type, formal);
             self.dimension(Some(actual), formal, None)
         } else {
@@ -1340,7 +1364,16 @@ impl<'m> BindingInference<'_, 'm> {
                 }
                 self.concrete(dest)
             }
-            _ => self.fresh(), // Derived to_bits obtains its width from the concrete receiver.
+            ("to_bits", [], [receiver]) => {
+                let root = self.root(*receiver);
+                if let Some(Type::Named(name)) = self.nodes[root.0].shape.nominal()
+                    && let Ok(shape) = self.structs.named_shape(name)
+                {
+                    return self.canonical(&Type::unsigned(shape.flat_bits));
+                }
+                self.fresh()
+            }
+            _ => self.fresh(), // Invalid builtin signatures are diagnosed by the checker.
         }
     }
 
@@ -1495,7 +1528,7 @@ impl<'m> BindingInference<'_, 'm> {
                 }
                 StructArgumentRef::Value(expr) => {
                     if outer.is_none() {
-                        let actual = self.expr(expr, None);
+                        let actual = self.parametric_expr(expr);
                         self.same(actual, formal);
                     }
                     expr
@@ -1572,7 +1605,7 @@ impl<'m> BindingInference<'_, 'm> {
                         ),
                         Some(StructArgumentRef::Value(expr)) => {
                             if outer.is_none() {
-                                let actual = self.expr(expr, None);
+                                let actual = self.parametric_expr(expr);
                                 self.same(actual, formal);
                             }
                             self.dimension(Some(expr), formal, outer)

@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+//! Identify source bindings that need inference, then apply solved types to a
+//! checker-owned copy without changing the source module.
+
+use std::collections::{BTreeMap, HashSet};
 
 use super::Refinements;
 use crate::ast::{
-    BindingPattern, Expr, ForIterable, ForSyntax, LetBinding, ScopeStatement, SourceNode, Stmt,
-    StructArgument, StructSplat, Type, WidthSliceType,
+    BindingPattern, ConstDef, Expr, ForIterable, ForSyntax, LetBinding, NodeLocation,
+    ScopeStatement, ScopedSourceNodes, SourceNode, Stmt, StructArgument, StructSplat, Type,
+    WidthSliceType,
 };
 use crate::parser::MAX_SYNTAX_DEPTH;
 
 /// Additional work needed by a body with refinable initializers.
 pub(super) struct InferenceNeeds {
     pub(super) uses_scalar_context: bool,
+    pub(super) open_constants: BTreeMap<*const Expr, NodeLocation>,
 }
 
-/// Find bare integers and contextual calls in unannotated let initializers
-/// before constructing type variables. Check the caller-supplied AST depth
-/// before recursive cloning.
+/// Find open constant types and refinable let initializers. Check the
+/// caller-supplied AST depth before recursive cloning.
 pub(super) fn needs_binding_inference(
     statements: &[Stmt],
     result: &Expr,
@@ -29,6 +33,8 @@ pub(super) fn needs_binding_inference(
         .map(|node| (node, [0usize; 3], false))
         .collect();
     let mut initializers = HashSet::new();
+    let mut open_constants = BTreeMap::new();
+    let mut written = BTreeMap::new();
     let mut children = Vec::new();
     let mut found = false;
     let mut uses_scalar_context = false;
@@ -74,7 +80,13 @@ pub(super) fn needs_binding_inference(
                 match expr {
                     Expr::Scope { statements, .. } => {
                         for statement in statements {
-                            if let ScopeStatement::Let(binding) = statement {
+                            if let ScopeStatement::Const(decl) = statement {
+                                if let Some(ty) = &decl.ty {
+                                    written.insert(std::ptr::from_ref(ty), decl);
+                                } else {
+                                    found = true;
+                                }
+                            } else if let ScopeStatement::Let(binding) = statement {
                                 index_binding(binding, &mut initializers, &mut excessive_depth);
                             }
                         }
@@ -131,11 +143,36 @@ pub(super) fn needs_binding_inference(
                 .map(|child| (child, depths, in_initializer)),
         );
     }
+    // Only lexical captures can make a written type depend on later uses.
+    // Module types remain valid even in arms the constraint walk skips.
+    if !written.is_empty() {
+        let mut nodes = ScopedSourceNodes::default();
+        nodes.push(SourceNode::Expression(result));
+        for statement in statements.iter().rev() {
+            nodes.push(SourceNode::Statement(statement));
+        }
+        while let Some(node) = nodes.next() {
+            if let SourceNode::Annotation(ty) = node
+                && let Some(&decl) = written.get(&std::ptr::from_ref(ty))
+                && node.free_lookup_names().any(|name| nodes.is_local(name))
+            {
+                // Identical declarations in sibling scopes may have different
+                // evidence, even if their source locations are absent or
+                // shared.
+                open_constants.insert(
+                    std::ptr::from_ref(&decl.value),
+                    NodeLocation::new(decl.location.as_ref().cloned()),
+                );
+            }
+        }
+    }
+    found |= !open_constants.is_empty();
     if found && excessive_depth {
         return Err(format!("syntax nesting exceeds {MAX_SYNTAX_DEPTH} levels"));
     }
     Ok(found.then_some(InferenceNeeds {
         uses_scalar_context,
+        open_constants,
     }))
 }
 
@@ -203,24 +240,35 @@ fn copy_annotations(
     mut copy: Vec<Destination<'_>>,
     types: &Refinements,
 ) {
-    while let Some((site, origin, _)) = Source::next_annotation(&mut original) {
-        let (target_site, _, target) = Destination::next_annotation(&mut copy)
+    while let Some(source) = Source::next_annotation(&mut original) {
+        let target = Destination::next_annotation(&mut copy)
             .expect("the cloned body has the same annotation sites");
-        debug_assert_eq!(site, target_site);
-        let by_source = match site {
-            AnnotationSite::Literal => &types.literals,
-            AnnotationSite::Binding => &types.bindings,
-        };
-        if let Some(inferred) = by_source.get(&origin) {
-            *target = Some(inferred.clone());
+        match (source, target) {
+            (AnnotationSite::Constant(decl), AnnotationSite::Constant(target)) => {
+                if let Some(site) = types.open_constants.get(&std::ptr::from_ref(&decl.value)) {
+                    target.location = site.clone();
+                    continue;
+                }
+                Source::push_binding(&mut original, &decl.value, &decl.ty);
+                Destination::push_binding(&mut copy, &mut target.value, &mut target.ty);
+            }
+            (AnnotationSite::Binding(origin, _), AnnotationSite::Binding(_, target)) => {
+                *target = types.bindings.get(&origin).cloned();
+            }
+            (AnnotationSite::Literal(origin, _), AnnotationSite::Literal(_, target)) => {
+                *target = types.literals.get(&origin).cloned();
+            }
+            _ => unreachable!("the cloned body has the same annotation sites"),
         }
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum AnnotationSite {
-    Literal,
-    Binding,
+/// A source or destination where inference can supply a type or defer a
+/// declaration.
+enum AnnotationSite<T, S> {
+    Binding(*const Expr, T),
+    Literal(*const Expr, T),
+    Constant(S),
 }
 
 // Use one child order for the shared and mutable walks, including constexpr
@@ -233,6 +281,7 @@ macro_rules! annotation_walk {
             Statement(&'a $($mut)? Stmt),
             Iterable(&'a $($mut)? ForIterable),
             Annotation(&'a $($mut)? Type),
+            Constant(&'a $($mut)? ConstDef),
             Binding(*const Expr, &'a $($mut)? Option<Type>),
         }
 
@@ -265,10 +314,11 @@ macro_rules! annotation_walk {
                 pending.extend(base.$iter().map(|splat| Self::Value(&$($mut)? splat.value)));
             }
 
-            fn next_annotation(pending: &mut Vec<Self>) -> Option<(AnnotationSite, *const Expr, &'a $($mut)? Option<Type>)> {
+            fn next_annotation(pending: &mut Vec<Self>) -> Option<AnnotationSite<&'a $($mut)? Option<Type>, &'a $($mut)? ConstDef>> {
                 while let Some(node) = pending.pop() {
                     match node {
-                        Self::Binding(origin, ty) => return Some((AnnotationSite::Binding, origin, ty)),
+                        Self::Binding(origin, ty) => return Some(AnnotationSite::Binding(origin, ty)),
+                        Self::Constant(stmt) => return Some(AnnotationSite::Constant(stmt)),
                         Self::Statement(stmt) => match stmt {
                             Stmt::Let { value, ty, .. } => Self::push_binding(pending, value, ty),
                             Stmt::Write { value, .. }
@@ -309,7 +359,7 @@ macro_rules! annotation_walk {
                         Self::Value(expr) => {
                             let origin = std::ptr::from_ref(expr);
                             match expr {
-                                Expr::Literal { ty: ty @ None, .. } => return Some((AnnotationSite::Literal, origin, ty)),
+                                Expr::Literal { ty: ty @ None, .. } => return Some(AnnotationSite::Literal(origin, ty)),
                                 Expr::Tuple(items) | Expr::Array(items) | Expr::Call { args: items, .. }
                                 | Expr::MethodCall { args: items, .. } => pending.extend(items.$iter().map(Self::Value)),
                                 Expr::ArrayLiteral { members, annotation, .. } => {
@@ -378,10 +428,7 @@ macro_rules! annotation_walk {
                                         match statement {
                                             ScopeStatement::Let(binding) => Self::push_let(pending, binding),
                                             ScopeStatement::Expression(value) => pending.push(Self::Value(value)),
-                                            ScopeStatement::Const(definition) => {
-                                                pending.push(Self::Value(&$($mut)? definition.value));
-                                                pending.extend(definition.ty.$iter().map(Self::Annotation));
-                                            }
+                                            ScopeStatement::Const(decl) => pending.push(Self::Constant(decl)),
                                             ScopeStatement::ConstAssert(assertion) => pending.push(Self::Value(&$($mut)? assertion.predicate)),
                                             ScopeStatement::Assert { actual, expected, .. } => {
                                                 pending.extend(expected.$iter().map(Self::Value));

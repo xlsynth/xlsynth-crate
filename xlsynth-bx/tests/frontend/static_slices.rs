@@ -104,7 +104,7 @@ fn high<N: u32>(x: uN[N]) -> u4 {
 }
 #[allow(static_slices)]
 fn middle(x: u8) -> u3 {
-    const start = 1;
+    const start = s32:1;
     x[start:4]
 }
 #[allow(static_slices)]
@@ -124,11 +124,11 @@ const FIELDS = (
 #[test]
 fn inferred_slice_bounds_keep_their_initialized_values() -> Result<(), Box<dyn Error>> {
     let source = r#"
-#[allow(static_slices)]
+#[allow(static_slices, local_let_as_const)]
 fn fields(x: u8) -> (u3, uN[0], u8, u7, u5, u6, u6, uN[0]) {
-    const START = 4;
-    const END = 0x8;
-    const N = 5;
+    let START = 4;
+    let END = 0x8;
+    let N = 5;
     (x[START:s2:-1], x[END:s4:-1], x[s4:0:END], x[0x8:s4:-1],
      x[-N:], x[N + N:], x[-3:s2:-1], x[0:sN[0]:0])
 }
@@ -147,14 +147,14 @@ const RESULT = fields(u8:0xad);
 #[test]
 fn static_bounds_use_the_selected_operands_storage_width() -> Result<(), Box<dyn Error>> {
     let source = r#"
+type Bound = s8;
 #[allow(static_slices, local_let_as_const)]
 fn fields(x: u16) -> (u12, u12, u12, u16, u2, u14) {
-    const A = 4;
     let a = 4;
     (x[if true { -a } else { 0 }:],
-     x[match true { true => -A, _ => s32:0 }:],
+     x[match true { true => -a, _ => s32:0 }:],
      x[-a:], x[a + a:],
-     x[s8:0:if true { const B = 5; !B } else { s8:4 }],
+     x[s8:0:if true { const B: Bound = -3; !B } else { s8:4 }],
      x[if true { let b = 5; !b } else { s8:4 }:])
 }
 const RESULT = fields(u16:0x1234);

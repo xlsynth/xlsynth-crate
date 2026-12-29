@@ -5,8 +5,8 @@
 use super::conditions::TypedConstant;
 use super::{BindingInference, InferredLiteral, Member, StructUse, Term};
 use crate::ast::{
-    BinaryOp, BindingName, BindingPattern, Expr, ForIterable, ForLoop, ForSyntax, Function,
-    LetBinding, MatchPattern, ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
+    BinaryOp, BindingName, BindingPattern, ConstDef, Expr, ForIterable, ForLoop, ForSyntax,
+    Function, LetBinding, MatchPattern, ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
 };
 use crate::infer_literal::has_common_bit_type;
 use crate::typed::bits;
@@ -209,7 +209,8 @@ impl BindingInference<'_, '_> {
     /// Map produces one output element per input, even when a later use
     /// supplies the array length.
     pub(super) fn mapped_array(&mut self, input: Term, element: Term) -> Term {
-        let output = self.array(element, None);
+        let root = self.root(input);
+        let output = self.array(element, self.nodes[root.0].shape.array_size());
         self.same_width.push((input, output));
         output
     }
@@ -438,6 +439,7 @@ impl BindingInference<'_, '_> {
         self.origin = outer_origin;
         if std::mem::replace(&mut self.initializer_needs_result, outer_factory) {
             self.contextual_calls.push((expr, result));
+            self.probe_bindings.insert(expr, result);
         }
         for literal in std::mem::replace(&mut self.initializer_literals, outer) {
             let root = self.root(literal.term);
@@ -450,6 +452,39 @@ impl BindingInference<'_, '_> {
             }
         }
         result
+    }
+
+    /// Capture the type before any later uses or selector retries can supply
+    /// evidence. A written type must resolve independently of the initializer.
+    fn constant_binding(&mut self, decl: &ConstDef) {
+        let (value, known) = if let Some(ty) = &decl.ty {
+            let annotation = self.concrete(ty);
+            let known = self.constant_type(annotation);
+            let value = self.expr(&decl.value, None);
+            self.same(value, annotation);
+            (value, known)
+        } else {
+            let value = self.expr(&decl.value, None);
+            (value, self.constant_type(value))
+        };
+        self.bind(
+            &decl.name,
+            value,
+            Some((&decl.value, known.as_ref().or(decl.ty.as_ref()))),
+        );
+        let Some(ty) = known else {
+            return;
+        };
+        let site = std::ptr::from_ref(&decl.value);
+        if decl.ty.is_none() && self.uses_scalar_context {
+            self.probe_bindings.insert(site, value);
+        }
+        if let Some(declarations) = &mut self.declarations {
+            declarations.open_constants.remove(&site);
+            if decl.ty.is_none() {
+                declarations.bindings.insert(site, ty);
+            }
+        }
     }
 
     fn let_binding(&mut self, binding: &LetBinding) {
@@ -571,21 +606,32 @@ impl BindingInference<'_, '_> {
         Some(self.canonical(&ty))
     }
 
-    /// Record equality along common-type expression edges. Casts, indexes and
-    /// other independently typed operands start fresh edges.
+    /// Dimensions and parametric arguments can be probed after their data
+    /// operands. That context cannot prove a nested constant's declaration
+    /// type, so require an independent annotation there.
+    pub(super) fn parametric_expr(&mut self, expr: &Expr) -> Term {
+        let declarations = self.declarations.take();
+        let term = self.expr(expr, None);
+        self.declarations = declarations;
+        term
+    }
+
+    /// Visit value operands in source order so a later operand cannot supply
+    /// evidence for an earlier declaration. Casts and indexes start fresh
+    /// edges.
     pub(super) fn expr(&mut self, expr: &Expr, binding: Option<&str>) -> Term {
         if let Some(literal) = expr.struct_literal() {
             let result = self
                 .lexical_struct(literal.name, literal.args, StructUse::Constructor)
                 .unwrap_or_else(|| self.concrete(&Type::Named(literal.name.into())));
-            if let Some(base) = literal.base {
-                let base = self.expr(&base.value, binding);
-                self.same(base, result);
-            }
             for (name, value) in literal.fields {
                 let field = self.member(result, Member::Field(name.clone()));
                 let term = self.expr(value, binding);
                 self.same(field, term);
+            }
+            if let Some(base) = literal.base {
+                let base = self.expr(&base.value, binding);
+                self.same(base, result);
             }
             return result;
         }
@@ -615,20 +661,16 @@ impl BindingInference<'_, '_> {
                 if let Some(constant) = self.decls.constants.get(name.as_str()) {
                     self.canonical(&constant.ty)
                 } else {
-                    self.type_member_term(name).unwrap_or_else(|| self.fresh())
+                    self.imported_constant_type(name)
+                        .or_else(|| self.type_member_term(name))
+                        .unwrap_or_else(|| self.fresh())
                 }
             }),
             Expr::Scope { statements, result } => self.scoped(|this| {
                 for statement in statements {
                     match statement {
                         ScopeStatement::Let(binding) => this.let_binding(binding),
-                        ScopeStatement::Const(decl) => {
-                            let term = this.expr(&decl.value, None);
-                            if let Some(ty) = &decl.ty {
-                                this.require(term, ty);
-                            }
-                            this.bind(&decl.name, term, Some((&decl.value, decl.ty.as_ref())));
-                        }
+                        ScopeStatement::Const(decl) => this.constant_binding(decl),
                         ScopeStatement::TypeAlias(alias) => {
                             let ty = this.concrete(&alias.ty);
                             let old = this.aliases.insert(alias.name.clone(), ty);
@@ -732,8 +774,8 @@ impl BindingInference<'_, '_> {
                 result
             }
             Expr::Index { value, index } => {
-                self.expr(index, None);
                 let arr = self.expr(value, binding);
+                self.expr(index, None);
                 self.member(arr, Member::Element)
             }
             Expr::Field { value, name } => {
@@ -989,10 +1031,9 @@ impl BindingInference<'_, '_> {
                                 self.expr(dimension, None);
                             }
                         }
-                        match self
-                            .with_scalar_checker([signed.as_ref(), bit_count.as_ref()], |checker| {
-                                checker.slice_result_type(width)
-                            }) {
+                        match self.probe_pair(signed, bit_count, |checker, signed, count| {
+                            checker.slice_bits_type(signed, count)
+                        }) {
                             Some(ty) => self.canonical(&ty),
                             None => self.fresh_bits(),
                         }

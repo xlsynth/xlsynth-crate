@@ -11,6 +11,14 @@ use xlsynth_pir::block2fn::combinational_block_to_fn;
 use xlsynth_pir::ir::NodePayload;
 use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 
+/// Infer each operand independently so the expected value cannot supply a
+/// missing width. The specialized comparison then checks both type and value.
+fn check_fold_defaults(source: &str) -> Result<(), String> {
+    let same = "fn same<A: type, B: type>(a: A, b: B) -> bool { a == b }";
+    check_module(&parse_module(&format!("{same}\n{source}"))?)?;
+    Ok(())
+}
+
 #[test]
 fn callbacks_infer_the_seed_without_a_result_annotation() -> Result<(), Box<dyn Error>> {
     let source = r#"
@@ -130,20 +138,25 @@ fn generic_calls_use_the_same_fold_type_as_a_bound_result() -> Result<(), Box<dy
     let source = r#"
 fn id<T: type>(x: T) -> T { x }
 fn first<T: type>(a: T, b: T) -> T { a }
-const VAL = fold([u8:3], (1, zero!()), |a, x| (a.0, x));
-const WRAP = id(fold([u8:3], (1, zero!()), |a, x| (a.0, x)));
-const SUM = id(fold([1, 2], zero!(), |a, x| a + x));
-const RANGE = id(rfold(1..3, zero!(), |a, x| a + x));
+fn defaults() -> bool {
+    let val = fold([u8:3], (1, zero!()), |a, x| (a.0, x));
+    let wrap = id(fold([u8:3], (1, zero!()), |a, x| (a.0, x)));
+    let sum = id(fold([1, 2], zero!(), |a, x| a + x));
+    let span = id(rfold(1..3, zero!(), |a, x| a + x));
+    same(wrap, id(val)) && same(wrap, (u1:1, u8:3)) && same(sum, u2:3) && same(span, u2:3)
+}
+const_assert!(defaults());
 const WIDE = first(fold([u8:3], (1, zero!()), |a, x| (a.0, x)), (u16:2, u8:7));
 const PAIR = first(fold([u8:3], (u8:1, zero!()), |a, x| a),
                    rfold([u8:3], (zero!(), u16:2), |a, x| a));
-const_assert!(WRAP == id(VAL) && WRAP == (u1:1, u8:3));
-const_assert!(SUM == u2:3 && RANGE == u2:3);
 const_assert!(WIDE == (u16:1, u8:3));
 const_assert!(PAIR == (u8:1, u16:0));
 "#;
-    check_module(&parse_module(source)?)?;
-    let ambiguous = "fn id<T: type>(x: T) -> T { x } const BAD = id(fold([u8:3], 1, |a, x| a));";
+    check_fold_defaults(source)?;
+    let ambiguous = r#"
+fn id<T: type>(x: T) -> T { x }
+fn bad() -> () { let _ = id(fold([u8:3], 1, |a, x| a)); () }
+"#;
     assert!(check_module(&parse_module(ambiguous)?).is_err());
     Ok(())
 }
@@ -155,15 +168,18 @@ fn id<N: u32>(v: uN[N]) -> uN[N] { v }
 fn pair<N: u32>(v: (uN[N], u8)) -> (uN[N], u8) { v }
 fn first<N: u32>(v: (uN[N], u8), w: uN[N]) -> (uN[N], u8) { v }
 fn defaulted<N: u32 = {u32:16}>(v: uN[N]) -> uN[N] { v }
-const SCALAR = id(fold([1, 2], zero!(), |a, x| a + x));
-const TUPLE = pair(rfold([u8:3], (1, zero!()), |a, x| (a.0, x)));
+fn defaults() -> bool {
+    let scalar = id(fold([1, 2], zero!(), |a, x| a + x));
+    let tuple = pair(rfold([u8:3], (1, zero!()), |a, x| (a.0, x)));
+    same(scalar, u2:3) && same(tuple, (u1:1, u8:3))
+}
+const_assert!(defaults());
 const WIDER = first(fold([u8:3], (1, zero!()), |a, x| (a.0, x)), u16:2);
 const EXPLICIT = id<16>(fold([u8:3], zero!(), |a, x| a));
 const DEFAULT = defaulted(rfold([u8:3], zero!(), |a, x| a));
-const_assert!(SCALAR == u2:3 && TUPLE == (u1:1, u8:3));
 const_assert!(WIDER == (u16:1, u8:3) && EXPLICIT == u16:0 && DEFAULT == u16:0);
 "#;
-    check_module(&parse_module(source)?)?;
+    check_fold_defaults(source)?;
     Ok(())
 }
 
@@ -177,24 +193,29 @@ fn literal_fold_iterables_supply_accumulator_types_in_either_sibling_order()
             r#"
 fn first<T: type>(a: T, b: T) -> T {{ a }}
 fn first_bits<N: u32>(a: uN[N], b: uN[N]) -> uN[N] {{ a }}
-const ARRAY = [{left}, {right}];
-const BRANCH = if true {{ {left} }} else {{ {right} }};
-const TYPE = first({left}, {right});
-const WIDTH = first_bits({left}, {right});
-const_assert!(ARRAY[0] == u2:{result} && BRANCH == u2:{result});
-const_assert!(TYPE == u2:{result} && WIDTH == u2:{result});
+fn defaults() -> bool {{
+    let array = [{left}, {right}];
+    let branch = if true {{ {left} }} else {{ {right} }};
+    let by_type = first({left}, {right});
+    let by_width = first_bits({left}, {right});
+    let shared = first_bits({sum}, fold([3, 4], zero!(), |a, x| a + x));
+    let encoded = first_bits({open}, fold([1, 2], zero!(), |a, x| encode(x)));
+    same(array[0], u2:{result}) && same(branch, u2:{result}) &&
+        same(by_type, u2:{result}) && same(by_width, u2:{result}) &&
+        same(shared, u3:3) && same(encoded, u1:0)
+}}
+const_assert!(defaults());
 const WIDER = first({sum}, u16:0);
 const WIDER_WIDTH = first_bits({sum}, u16:0);
 const_assert!(WIDER == u16:3 && WIDER_WIDTH == u16:3);
-const SHARED = first_bits({sum}, fold([3, 4], zero!(), |a, x| a + x));
-const ENCODED = first_bits({open}, fold([1, 2], zero!(), |a, x| encode(x)));
-const_assert!(SHARED == u3:3 && ENCODED == u1:0);
 "#
         );
-        check_module(&parse_module(&source)?)?;
+        check_fold_defaults(&source)?;
     }
     for step in ["a", "1", "a + 1"] {
-        let source = format!("const OPEN = [{open}, rfold([1, 2], zero!(), |a, x| {step})];");
+        let source = format!(
+            "fn bad() -> () {{ let _ = [{open}, rfold([1, 2], zero!(), |a, x| {step})]; () }}"
+        );
         assert!(
             check_module(&parse_module(&source)?).is_err(),
             "accepted {step}"
@@ -363,15 +384,21 @@ const TRIPLE = if false {
     rfold([u16:7], (u8:1, zero!(), zero!()), |a, x| (a.0, x, a.2))
 };
 const_assert!(TRIPLE == (u8:1, u16:7, u32:0));
-const MINIMA = [
-    fold([u8:7], (1, zero!()), |a, x| a),
-    (zero!(), u16:2)
-];
-const_assert!(MINIMA == [(u1:1, u16:0), (u1:0, u16:2)]);
+fn defaults() -> bool {
+    let minima = [
+        fold([u8:7], (1, zero!()), |a, x| a),
+        (zero!(), u16:2)
+    ];
+    same(minima, [(u1:1, u16:0), (u1:0, u16:2)])
+}
+const_assert!(defaults());
 "#;
-    check_module(&parse_module(source)?)?;
+    check_fold_defaults(source)?;
     let open = r#"
-const OPEN = [fold([u8:7], (zero!(), zero!()), |a, x| (1, a.1)), (zero!(), u16:2)];
+fn bad() -> () {
+    let _ = [fold([u8:7], (zero!(), zero!()), |a, x| (1, a.1)), (zero!(), u16:2)];
+    ()
+}
 "#;
     assert!(check_module(&parse_module(open)?).is_err());
     Ok(())
@@ -407,17 +434,18 @@ fn aggregate_seed_literals_default_after_callback_and_sibling_constraints()
 -> Result<(), Box<dyn Error>> {
     let source = r#"
 const XS = [u8:3];
-const PARTIAL = fold(XS, (1, zero!()), |a, x| (a.0, x));
-const TYPED = fold(XS, (1, u8:0), |a, x| (a.0, x));
-const_assert!(PARTIAL == TYPED);
-const_assert!(PARTIAL == (u1:1, u8:3));
-const NESTED = rfold(XS, (zero!(), [-1, 3]), |a, x| (x, a.1));
-const_assert!(NESTED == (u8:3, [s3:-1, s3:3]));
+fn defaults() -> bool {
+    let partial = fold(XS, (1, zero!()), |a, x| (a.0, x));
+    let typed = fold(XS, (1, u8:0), |a, x| (a.0, x));
+    let nested = rfold(XS, (zero!(), [-1, 3]), |a, x| (x, a.1));
+    same(partial, typed) && same(partial, (u1:1, u8:3)) && same(nested, (u8:3, [s3:-1, s3:3]))
+}
+const_assert!(defaults());
 const CONTEXT = [fold(XS, (1, zero!()), |a, x| (a.0, x)), (u16:2, u8:1)];
 const_assert!(CONTEXT == [(u16:1, u8:3), (u16:2, u8:1)]);
 "#;
-    check_module(&parse_module(source)?)?;
-    let ambiguous = "const R = fold([u8:3], 1, |a, x| a);";
+    check_fold_defaults(source)?;
+    let ambiguous = "fn bad() -> () { let _ = fold([u8:3], 1, |a, x| a); () }";
     assert!(check_module(&parse_module(ambiguous)?).is_err());
     Ok(())
 }

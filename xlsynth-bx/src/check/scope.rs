@@ -550,6 +550,14 @@ impl BodyChecker<'_, '_> {
     /// inferred literal widths for subsequent dimension and argument inference.
     fn local_constant(&mut self, decl: &ConstDef) -> Result<BindingInitializer, String> {
         self.with_erased_declaration(|checker| {
+            if decl.ty.is_none()
+                || decl
+                    .location
+                    .site()
+                    .is_some_and(|site| checker.open_constant_types.contains_key(&site))
+            {
+                return Err(super::module_constants::OPEN_CONSTANT_TYPE.into());
+            }
             let mut init = checker.annotated_binding_initializer(
                 &decl.value,
                 decl.ty.as_ref(),

@@ -3,6 +3,7 @@
 //! Evaluate constexpr probes using lexical constants and inferred operand
 //! types.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::super::{
@@ -216,8 +217,8 @@ impl<'m> BindingInference<'_, 'm> {
     }
 
     /// Verify the entire candidate in the private registry before committing
-    /// the selected carry, including records containing imported fields.
-    pub(super) fn probe_fold_nominals(
+    /// the selected result, including records containing imported fields.
+    pub(super) fn probe_result_nominals(
         &mut self,
         ty: &Type,
         dependencies: &DeferredApplications,
@@ -503,6 +504,54 @@ impl<'m> BindingInference<'_, 'm> {
         Some(expr)
     }
 
+    /// Replay lexical initializers with the same widths as the final checker.
+    /// If any input is open, register all dependencies but visit no arm yet.
+    fn probe_expression<'e>(&mut self, expr: &'e Expr) -> Option<Cow<'e, Expr>> {
+        let mut types = Refinements::default();
+        let mut ready = true;
+        if !self.probe_literals.is_empty() || !self.probe_bindings.is_empty() {
+            let mut remaining = MAX_TYPE_SIZE;
+            let mut pending = vec![SourceNode::Expression(expr)];
+            while let Some(node) = pending.pop() {
+                node.push_children(&mut pending);
+                let SourceNode::Expression(value) = node else {
+                    continue;
+                };
+                let site = std::ptr::from_ref(value);
+                if let Some(&term) = self.probe_literals.get(&site) {
+                    if let Some(ty) = self.probe_type(site, term) {
+                        types.literals.insert(site, ty);
+                    } else {
+                        ready = false;
+                    }
+                }
+                // Only nested declarations can be rewritten here. The probe
+                // caller supplies any context for the operand itself.
+                if !std::ptr::eq(value, expr)
+                    && let Some(&term) = self.probe_bindings.get(&site)
+                {
+                    let ty = self.known_type(term, &mut remaining).or_else(|| {
+                        self.exact_witness_probes.push((site, term));
+                        self.prior_probe_types.get(&site).cloned()
+                    });
+                    if let Some(ty) = ty {
+                        types.bindings.insert(site, ty);
+                    } else {
+                        ready = false;
+                    }
+                }
+            }
+        }
+        if !ready {
+            return None;
+        }
+        Some(if types.is_empty() {
+            Cow::Borrowed(expr)
+        } else {
+            Cow::Owned(rewrite::refine_expr(expr, &types))
+        })
+    }
+
     /// Keep a scalar binding for subsequent compile-time decisions only when
     /// its value is established independently of later width inference.
     pub(super) fn scalar_initializer(
@@ -530,39 +579,14 @@ impl<'m> BindingInference<'_, 'm> {
             Some(ty) if record && ty.constructor_head().is_some() => Some(ty),
             _ => return None,
         };
-        // A later use can set an aggregate field's type and thereby change
-        // a guard such as `pair.0 < 0`. Evaluate the initializer using the
-        // exact same literals that the ordinary checker will materialize.
-        let mut types = Refinements::default();
-        let mut ready = true;
-        if !self.probe_literals.is_empty() {
-            let mut pending = vec![SourceNode::Expression(expr)];
-            while let Some(node) = pending.pop() {
-                if let SourceNode::Expression(literal @ Expr::Literal { ty: None, .. }) = node
-                    && let Some(&term) = self.probe_literals.get(&std::ptr::from_ref(literal))
-                {
-                    if let Some(ty) = self.probe_type(literal, term) {
-                        types.literals.insert(literal, ty);
-                    } else {
-                        ready = false;
-                    }
-                }
-                node.push_children(&mut pending);
-            }
-        }
-        if !ready {
+        let refined = self.probe_expression(expr)?;
+        if matches!(refined, Cow::Borrowed(_))
+            && annotation.is_none()
+            && minimum_type(expr).ok()?.is_some()
+        {
             return None;
         }
-        let refined;
-        let expr = if types.literals.is_empty() {
-            if annotation.is_none() && minimum_type(expr).ok()?.is_some() {
-                return None;
-            }
-            expr
-        } else {
-            refined = rewrite::refine_expr(expr, &types);
-            &refined
-        };
+        let expr = refined.as_ref();
         // Resolve aliases and applications in the same probe as the value.
         // An annotation such as Flags<N> can supply the constructor's only
         // width evidence, and N may be a lexical binding.
@@ -588,6 +612,8 @@ impl<'m> BindingInference<'_, 'm> {
     }
 
     pub(super) fn scalar_operand(&mut self, expr: &Expr, ty: &Type) -> Option<IrValue> {
+        let refined = self.probe_expression(expr)?;
+        let expr = refined.as_ref();
         self.scalar_checker([SourceNode::Expression(expr)], true, None, |checker, _| {
             checker.constexpr_operand_value(expr, ty, "type dimension")
         })
@@ -596,7 +622,7 @@ impl<'m> BindingInference<'_, 'm> {
     /// Collect constraints from the written dimension, including nested lets,
     /// before trying to fold it with its required scalar type.
     fn lexical_dimension(&mut self, expr: &Expr, ty: &Type) -> Option<IrValue> {
-        let term = self.expr(expr, None);
+        let term = self.parametric_expr(expr);
         let expected = self.canonical(ty);
         self.same(term, expected);
         self.scalar_operand(expr, ty)
@@ -618,6 +644,21 @@ impl<'m> BindingInference<'_, 'm> {
         self.lexical_dimension(expr, &Type::Bool)?.to_bool().ok()
     }
 
+    /// Probe both inputs before deferring so either can trigger a retry.
+    pub(super) fn probe_pair<T>(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        check: impl FnOnce(&mut BodyChecker<'_, '_>, &Expr, &Expr) -> Result<T, String>,
+    ) -> Option<T> {
+        let (left, right) = self
+            .probe_expression(left)
+            .zip(self.probe_expression(right))?;
+        self.with_scalar_checker([left.as_ref(), right.as_ref()], |checker| {
+            check(checker, &left, &right)
+        })
+    }
+
     /// Count a structural range at the source width, including signed
     /// endpoints.
     pub(super) fn range_length(
@@ -626,7 +667,7 @@ impl<'m> BindingInference<'_, 'm> {
         limit: &Expr,
         inclusive: bool,
     ) -> Option<usize> {
-        self.with_scalar_checker([start, limit], |checker| {
+        self.probe_pair(start, limit, |checker, start, limit| {
             let range =
                 checker.static_range(start, limit, None, inclusive, "for", ConstantUse::Bx)?;
             Ok(range.count)
@@ -636,7 +677,10 @@ impl<'m> BindingInference<'_, 'm> {
     pub(super) fn condition_value(&mut self, condition: &Expr) -> Option<bool> {
         let condition = self.selected_const_if(condition)?;
         self.bool_value(condition).or_else(|| {
-            self.with_scalar_checker([condition], |checker| checker.constant_predicate(condition))
+            let refined = self.probe_expression(condition)?;
+            self.with_scalar_checker([refined.as_ref()], |checker| {
+                checker.constant_predicate(&refined)
+            })
         })
     }
 
@@ -647,6 +691,8 @@ impl<'m> BindingInference<'_, 'm> {
         subject: &Expr,
         arms: &[MatchArm],
     ) -> Option<(usize, TypedConstant)> {
+        let refined = self.probe_expression(subject)?;
+        let subject = refined.as_ref();
         let patterns = arms.iter().flat_map(|arm| &arm.patterns);
         let operands = std::iter::once(subject).chain(patterns.flat_map(MatchPattern::literals));
         let (index, init) = self.with_scalar_checker(operands, |checker| {

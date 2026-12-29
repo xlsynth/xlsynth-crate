@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use xlsynth_pir::{IrValue, ir_value_utils::ir_bits_to_usize};
 
 use crate::ast::{BitTypeAttribute, Block, BlockStages, ConstDef, Expr, Param, SourceNode, Type};
-use crate::infer_literal::has_implicit_constant_type;
 use crate::typed::bits;
 
 use super::{Bindings, BodyChecker, CheckedConstant, Declarations, TypeResolver, compatible};
+
+pub(super) const OPEN_CONSTANT_TYPE: &str =
+    "constant requires a type annotation or an initializer with a concrete type at its declaration";
 
 /// Module scope visible where a declaration writes its type annotations.
 #[derive(Clone, Copy)]
@@ -341,13 +343,20 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .as_ref()
             .map(|ty| self.source_type(ty))
             .transpose()?;
-        if annotation.is_none() && has_implicit_constant_type(&decl.value)? {
-            return Err("constant with an implicit integer type requires a type annotation".into());
-        }
-        let expr = self.scoped_result(&decl.value, annotation.as_ref(), false)?;
+        let initializer = self.infer_expression_bindings(&decl.value, annotation.as_ref())?;
+        let expr = self.scoped_result(&initializer, annotation.as_ref(), false)?;
         let value = self
             .checked_constant(&expr)?
             .ok_or("initializer must evaluate to a compile-time constant")?;
+        // Probe the original expression: rewritten lets can already contain
+        // minimum widths that are not independent evidence for a constant.
+        if annotation.is_none()
+            && !self
+                .constant_result_type(&decl.value)?
+                .is_some_and(|ty| compatible(&ty, &expr.ty))
+        {
+            return Err(OPEN_CONSTANT_TYPE.into());
+        }
         Ok(CheckedConstant {
             name: decl.name.clone(),
             public: decl.public,
@@ -525,15 +534,11 @@ const C = {{
     }
 
     #[test]
-    fn logical_constant_initializers_need_a_concrete_result_constraint() -> Result<(), String> {
-        for expr in ["0 || 1", "!(0 && 1)", "if true { 0 || 1 } else { 1 && 0 }"] {
-            let error = check_module(&parse_module(&format!("const C = {expr};"))?).unwrap_err();
-            assert!(
-                error.contains("requires a type annotation"),
-                "{expr}: {error}"
-            );
-        }
+    fn logical_operators_supply_a_concrete_bool_result() -> Result<(), String> {
         for expr in [
+            "0 || 1",
+            "!(0 && 1)",
+            "if true { 0 || 1 } else { 1 && 0 }",
             "true || 1",
             "0 || (1 < 2)",
             "(0 || 1) == true",

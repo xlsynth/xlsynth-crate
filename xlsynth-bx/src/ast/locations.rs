@@ -22,7 +22,7 @@ pub struct LeadingComment {
 
 /// Byte offsets in the original input, even if the node is later moved.
 /// The name token also indexes detailed syntax in the originating source map.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeSpans {
     pub name: SourceSpan,
     pub extent: SourceSpan,
@@ -33,11 +33,21 @@ pub struct NodeSpans {
 /// Optional provenance, absent on synthesized nodes and when not requested.
 /// Like `UnrollSpans`, this is not part of structural identity or hashing.
 #[derive(Clone, Debug, Default, Eq)]
-pub struct NodeLocation(pub(crate) Option<Arc<NodeSpans>>);
+pub struct NodeLocation(Option<Arc<Option<NodeSpans>>>);
 
 impl NodeLocation {
+    pub(crate) fn new(spans: Option<NodeSpans>) -> Self {
+        Self(Some(Arc::new(spans)))
+    }
+
+    /// Copies share a source site even when the parser did not retain spans.
+    /// The key is valid only while a copy of this location is alive.
+    pub(crate) fn site(&self) -> Option<usize> {
+        self.0.as_ref().map(|site| Arc::as_ptr(site).addr())
+    }
+
     pub fn as_ref(&self) -> Option<&NodeSpans> {
-        self.0.as_deref()
+        self.0.as_deref()?.as_ref()
     }
 
     /// Return only explicit outer documentation, not ordinary line comments.

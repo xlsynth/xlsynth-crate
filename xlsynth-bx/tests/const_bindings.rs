@@ -2,7 +2,7 @@
 
 //! BX requires explicit constants when a compile-time operand captures a value.
 
-use xlsynth_bx::{check_module, parse_module};
+use xlsynth_bx::{check_module, parse_module, parse_module_with_locations};
 
 #[test]
 fn compile_time_operands_require_const_bindings_by_default() -> Result<(), String> {
@@ -219,5 +219,266 @@ fn caller(w: Word) -> u4 { w.low() }
         check_module(&parse_module(&invalid)?).unwrap_err(),
         "fn 'caller': compile-time expression captures let binding 'n'; use a const binding or #[allow(local_let_as_const)]"
     );
+    Ok(())
+}
+
+const OPEN_TYPE: &str = "const 'C': constant requires a type annotation or an initializer with a concrete type at its declaration";
+
+#[test]
+fn constants_need_an_independently_concrete_result_type() -> Result<(), String> {
+    for initializer in [
+        "0xff",
+        "-3",
+        "1 + 2",
+        "1 & 0",
+        "if true { 1 } else { 2 }",
+        "(true, 1)",
+        "[(1, true), (2, false)]",
+        "const if true { 1 } else { u8:0 }",
+        "{ let n = 0xff; n }",
+        "fold([1, 2], zero!(), |a, x| a + x)",
+    ] {
+        let decl = format!("const C = {initializer};");
+        assert_eq!(
+            check_module(&parse_module(&decl)?).unwrap_err(),
+            OPEN_TYPE,
+            "{decl}"
+        );
+        let local = format!("fn f() {{ {decl} }}");
+        assert_eq!(
+            check_module(&parse_module(&local)?).unwrap_err(),
+            format!("fn 'f': result: {OPEN_TYPE}"),
+            "{local}"
+        );
+    }
+    for decl in [
+        "const C: s8 = 0xff;",
+        "const C = u8:3 + 1;",
+        "const C = (true, 1 < 2, 1 as u32);",
+        "const C = [1, u8:2];",
+        "const C = const if true { u8:1 } else { 0 };",
+        "const SIZE = u32:2; const C = bool[SIZE]:[true, false];",
+        "const C = (true, 1).0;",
+    ] {
+        for source in [decl.to_owned(), format!("fn f() {{ {decl} }}")] {
+            check_module(&parse_module(&source)?).map_err(|e| format!("{source}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn logical_constants_have_the_same_type_directly_and_in_nested_expressions() -> Result<(), String> {
+    let body = r#"
+const A = 1 && 1;
+const B = 0 || 1;
+const PAIR = (1 && 1, 0 || 1);
+const SELECTED = const if true { 1 && 1 } else { u8:0 };
+const_assert!(A && B && PAIR == (true, true) && SELECTED);
+"#;
+    for source in [body.to_owned(), format!("fn f() {{ {body} }}")] {
+        check_module(&parse_module(&source)?).map_err(|e| format!("{source}: {e}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn later_uses_and_selector_retries_cannot_type_a_constant() -> Result<(), String> {
+    for declaration in [
+        "const C = raw;",
+        "const C = (raw, true);",
+        "const C = const if raw < 0 { u8:0 } else { u16:0 };",
+        "const C: uN[if raw < 0 { u32:8 } else { u32:16 }] = 0;",
+        "type A = uN[if raw < 0 { u32:8 } else { u32:16 }]; const C: A = { let _: u8 = A:0; 0 };",
+    ] {
+        let source = |body: &str| {
+            format!("#[allow(local_let_as_const)] fn f() {{ let raw = 0xff; {body} }}")
+        };
+        let anchor = "let _: s8 = raw;";
+        let early = source(&format!("{anchor} {declaration}"));
+        check_module(&parse_module(&early)?).map_err(|e| format!("{early}: {e}"))?;
+        let late = source(&format!("{declaration} {anchor}"));
+        assert_eq!(
+            check_module(&parse_module(&late)?).unwrap_err(),
+            format!("fn 'f': result: {OPEN_TYPE}"),
+            "{late}"
+        );
+    }
+    let body = "fn f() -> s8 { const C = 0xff; C }";
+    assert!(check_module(&parse_module(body)?).is_err());
+    let dead = "fn f() -> bool { const if true { true } else { const C = 1; false } }";
+    check_module(&parse_module(dead)?)?;
+    Ok(())
+}
+
+#[test]
+fn inactive_arms_cannot_type_constants_or_constrain_earlier_lets() -> Result<(), String> {
+    // The signed use makes raw negative. Probing its minimum type (u8)
+    // instead would select the arm that supplies a u16 constraint.
+    let predicate = "{ let raw = 0xff; let _: s8 = raw; raw < 0 }";
+    for selector in [
+        format!("const if {predicate} {{ 1 }} else {{ u16:0 }}"),
+        format!("const match {predicate} {{ true => 1, _ => u16:0 }}"),
+    ] {
+        let module = format!("const C = {selector};");
+        assert_eq!(
+            check_module(&parse_module(&module)?).unwrap_err(),
+            OPEN_TYPE
+        );
+        let typed = selector.replace(" 1", " u16:1");
+        let module = format!("const C = {typed}; const_assert!(C == u16:1);");
+        check_module(&parse_module(&module)?).map_err(|e| format!("{module}: {e}"))?;
+        let indirect = selector.replace("u16:0", "value + u16:0");
+        let prefix = format!("let value = 1; let _ = {indirect};");
+        for source in [
+            format!("fn f() {{ const C = {selector}; }}"),
+            format!("#[allow(local_let_as_const)] fn f() {{ {prefix} const C = value; }}"),
+        ] {
+            assert_eq!(
+                check_module(&parse_module(&source)?).unwrap_err(),
+                format!("fn 'f': result: {OPEN_TYPE}"),
+                "{source}"
+            );
+        }
+        let ordinary = format!("fn f() {{ {prefix} let _: s8 = value; }}");
+        check_module(&parse_module(&ordinary)?).map_err(|e| format!("{ordinary}: {e}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn selectors_replay_established_binding_types() -> Result<(), String> {
+    let module = r#"
+fn pred() -> bool { true }
+const A = const if pred() { u8:1 } else { u16:0 };
+const B = const match pred() { true => u8:1, _ => u16:0 };
+const_assert!(A == u8:1 && B == u8:1);
+"#;
+    check_module(&parse_module(module)?)?;
+    for predicate in [
+        "{ const FLAG = true; FLAG }",
+        "{ let z = zero!(); let _: s8 = z; z == 0 }",
+        "{ let raw = 0xff; let _: s8 = raw; raw < 0 }",
+    ] {
+        let source = format!(
+            r#"
+fn f() {{
+    const A = const if {predicate} {{ u8:1 }} else {{ u16:0 }};
+    const B = const match {predicate} {{ true => u8:1, _ => u16:0 }};
+    const_assert!(A == u8:1 && B == u8:1);
+}}
+"#
+        );
+        check_module(&parse_module(&source)?).map_err(|e| format!("{source}: {e}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn selector_dependencies_use_the_same_refinements_as_the_body() -> Result<(), String> {
+    let size = "({ let raw = 0xff; let _: s8 = raw; if raw < 0 { u32:8 } else { u32:16 } })";
+    for (setup, predicate) in [
+        (format!("type T = uN[{size}];"), "bit_count<T>() == 8"),
+        (format!("let xs = u32:0..{size};"), "array_size(xs) == 8"),
+    ] {
+        let source = format!(
+            r#"
+#[allow(local_let_as_const)]
+fn f() {{
+    let value = 1;
+    {setup}
+    let _ = const if {predicate} {{ 0 }} else {{ value + u16:0 }};
+    const C = value;
+}}
+"#
+        );
+        let error = check_module(&parse_module(&source)?).unwrap_err();
+        assert!(error.ends_with(OPEN_TYPE), "{source}: {error}");
+        check_module(&parse_module(&source.replace("const C =", "let _: s8 ="))?)?;
+    }
+    let slice = format!("fn f() {{ const C = (u16:0)[0+:uN[{size}]]; let _: u8 = C; }}");
+    check_module(&parse_module(&slice)?)?;
+    Ok(())
+}
+
+#[test]
+fn copied_declarations_keep_their_own_type_evidence() -> Result<(), String> {
+    // Binding b copies the selected arm. Its identical sibling is never typed.
+    let arm = "{ const C: uN[raw as u32] = 0; b }";
+    let selection = format!("const match (true, false) {{ (true, b) => {arm}, (_, b) => {arm} }}");
+    let iteration =
+        "unroll_for! (_, acc) in u32:0..u32:1 { { const C: uN[raw as u32] = 0; acc } }(true)";
+    for (expr, context) in [
+        (selection.as_str(), ""),
+        (iteration, "unroll_for! iteration 0: "),
+    ] {
+        let prefix = "#[allow(local_let_as_const)] fn f() { let raw = 1;";
+        let early = format!("{prefix} let _: s8 = raw; let _ = {expr}; }}");
+        check_module(&parse_module(&early)?)?;
+        let late = format!("{prefix} let _ = {expr}; let _: s8 = raw; }}");
+        for module in [
+            parse_module(&late)?,
+            parse_module_with_locations(&late)?.value,
+        ] {
+            assert_eq!(
+                check_module(&module).unwrap_err(),
+                format!("fn 'f': result: {context}{OPEN_TYPE}"),
+                "{late}"
+            );
+        }
+        if expr == iteration {
+            check_module(&parse_module(&late.replace("..u32:1", "..u32:0"))?)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn discarded_constant_annotations_still_resolve_dimension_names() -> Result<(), String> {
+    let discarded = "{ const C: uN[N + BAD] = 1; false }";
+    for selector in [
+        format!("const if true {{ true }} else {discarded}"),
+        format!("const match true {{ true => true, _ => {discarded} }}"),
+    ] {
+        let source = format!("fn f() -> bool {{ const N = u32:1; {selector} }}");
+        assert_eq!(
+            check_module(&parse_module(&source)?).unwrap_err(),
+            "fn 'f': result: unknown value 'BAD'",
+            "{source}"
+        );
+        check_module(&parse_module(&source.replace("BAD", "1"))?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn later_operands_cannot_supply_a_nested_constant_type() -> Result<(), String> {
+    for body in [
+        "let _ = ({ const C = raw; [C] })[{ let _: u8 = raw; u32:0 }];",
+        "let _ = S { x: { const C = raw; C }, ..{ let _: u8 = raw; S { x:0, y:0 } } };",
+        "let _: uN[({ const C = raw; u32:8 })] = { let _: u8 = raw; u8:0 };",
+        "let _ = id<{({ const C = raw; u32:8 })}>({ let _: u8 = raw; u8:0 });",
+    ] {
+        let source = format!(
+            r#"
+struct S {{ x: u8, y: u8 }}
+fn id<N: u32>(x: u8) -> u8 {{ x }}
+#[allow(local_let_as_const)]
+fn f() {{ let raw = 0xff; {body} }}
+"#
+        );
+        let error = check_module(&parse_module(&source)?).unwrap_err();
+        assert!(error.ends_with(OPEN_TYPE), "{body}: {error}");
+        check_module(&parse_module(
+            &source.replace("const C =", "const C: u8 ="),
+        )?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn module_initializers_use_established_local_widths() -> Result<(), String> {
+    let source = "const C = { let raw = 0xff; let _: s8 = raw; raw }; const_assert!(C < 0);";
+    check_module(&parse_module(source)?)?;
     Ok(())
 }
