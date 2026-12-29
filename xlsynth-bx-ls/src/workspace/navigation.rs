@@ -338,7 +338,9 @@ impl<'a> Lookup<'a> {
                 if !cross_file && identity != target_path {
                     continue;
                 }
-                if self.workspace.sources.contains_key(path) {
+                // A second open alias can have different unsaved text.
+                // Keep the URI that supplied the declaration's ranges.
+                if identity != target_path && self.workspace.sources.contains_key(path) {
                     paths.insert(identity.clone(), path.clone());
                 }
                 contexts
@@ -422,7 +424,8 @@ impl<'a> Lookup<'a> {
                         && let Some(found) = self.resolve(&source, *i, 0)
                         && found.id == Some(id)
                         && (found.file.path == target.file.path
-                            || editor_file_identity(&found.file.path) == target_path)
+                            || found.file.text == target.file.text
+                                && editor_file_identity(&found.file.path) == target_path)
                     {
                         *matched = true;
                     }
