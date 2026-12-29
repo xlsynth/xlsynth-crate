@@ -182,10 +182,11 @@ impl<'a> Lookup<'a> {
     /// on the same disk inputs. Validate them once per root per request.
     fn current_check(&mut self) -> Option<&'a CheckedSources> {
         let (root, checked) = self.workspace.sources.get_key_value(&self.root)?;
+        let resolver = self.resolver.as_ref()?;
         let current = self
             .current
             .entry(root)
-            .or_insert_with(|| checked.disk_inputs.metadata_matches());
+            .or_insert_with(|| checked.disk_inputs.metadata_matches(resolver));
         current.then_some(checked)
     }
 

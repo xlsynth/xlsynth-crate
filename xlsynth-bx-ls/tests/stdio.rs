@@ -891,6 +891,28 @@ fn checked_lets_follow_a_retargeted_import_of_an_open_buffer() -> TestResult {
     let current = editor.query("typeDefinition", at("p;"))?;
     assert_eq!(current["uri"], json!(folder.join("bus.bx")?));
     assert_eq!(editor.query("typeDefinition", at("q.valid"))?, current);
+
+    // Conversely, an open symlink can start overriding a disk import
+    // without any change to the imported file or its metadata.
+    editor.close(&first)?;
+    editor.open(
+        &folder.join("bus.bx")?,
+        1,
+        "pub struct Packet { spare: bool, valid: bool }",
+    )?;
+    let source = "use first::Packet; fn read(p: Packet) -> bool { let q = p; p.valid && q.valid }";
+    editor.change(&caller, 2, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let at = |s| cursor(&caller, source, s);
+    assert_eq!(
+        editor.query("typeDefinition", at("q.valid"))?["uri"],
+        json!(first)
+    );
+    fs::remove_file(&alias)?;
+    std::os::unix::fs::symlink("first.bx", &alias)?;
+    let current = editor.query("definition", at("valid &&"))?;
+    assert_eq!(current["uri"], json!(folder.join("bus.bx")?));
+    assert_eq!(editor.query("definition", at("valid }"))?, current);
     editor.shutdown()
 }
 

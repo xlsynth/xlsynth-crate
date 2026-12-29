@@ -32,10 +32,18 @@ pub struct EditorCheck {
 /// every dependency. Open buffers are versioned by the client instead.
 #[derive(Debug, Default)]
 pub struct EditorDiskInputs {
-    probes: BTreeMap<PathBuf, Option<FileStamp>>,
-    /// A symlink can stop referring to an open buffer even when neither
-    /// the buffer nor the contents of the files on disk have changed.
-    open_aliases: BTreeMap<PathBuf, PathBuf>,
+    probes: BTreeMap<PathBuf, ImportProbe>,
+}
+
+/// A symlink can move a BX lookup between disk and an unsaved buffer
+/// without changing the file's size or modification time.
+#[derive(Debug)]
+enum ImportProbe {
+    Buffer(PathBuf),
+    Disk {
+        is_bx: bool,
+        stamp: Option<FileStamp>,
+    },
 }
 
 /// Metadata is a freshness hint, not evidence that token offsets still match.
@@ -58,14 +66,15 @@ impl FileStamp {
 impl EditorDiskInputs {
     /// Check for changed files and newly shadowing candidates. Clients
     /// should still verify source text before interpreting token indices.
-    pub fn metadata_matches(&self) -> bool {
-        self.probes
-            .iter()
-            .all(|(path, stamp)| FileStamp::read(path) == *stamp)
-            && self
-                .open_aliases
-                .iter()
-                .all(|(path, buffer)| editor_file_identity(path) == editor_file_identity(buffer))
+    pub fn metadata_matches(&self, resolver: &EditorResolver<'_>) -> bool {
+        self.probes.iter().all(|(path, probe)| match probe {
+            ImportProbe::Buffer(buffer) => {
+                resolver.0.open_file(path).is_some_and(|f| f.path == buffer)
+            }
+            ImportProbe::Disk { is_bx, stamp } => {
+                FileStamp::read(path) == *stamp && (!is_bx || resolver.0.open_file(path).is_none())
+            }
+        })
     }
 }
 
@@ -191,23 +200,24 @@ impl<'a> EditorFiles<'a> {
         let mut dependencies = self.dependencies.borrow_mut();
         dependencies.insert(absolute.clone());
         if is_bx && let Some(&(opened_path, _)) = self.open.get(&identity) {
-            if absolute != opened_path {
-                self.disk_inputs
-                    .borrow_mut()
-                    .open_aliases
-                    .insert(absolute, opened_path.to_owned());
-            }
+            self.disk_inputs
+                .borrow_mut()
+                .probes
+                .insert(absolute, ImportProbe::Buffer(opened_path.to_owned()));
             dependencies.insert(opened_path.to_owned());
             dependencies.insert(identity);
             return true;
         }
         dependencies.insert(identity);
-        self.disk_inputs
-            .borrow_mut()
+        let mut inputs = self.disk_inputs.borrow_mut();
+        let probe = inputs
             .probes
             .entry(absolute)
-            .or_insert_with_key(|path| FileStamp::read(path))
-            .is_some()
+            .or_insert_with_key(|path| ImportProbe::Disk {
+                is_bx,
+                stamp: FileStamp::read(path),
+            });
+        !matches!(probe, ImportProbe::Disk { stamp: None, .. })
     }
 
     pub(crate) fn open_file(&self, path: &Path) -> Option<OpenFile<'_>> {
