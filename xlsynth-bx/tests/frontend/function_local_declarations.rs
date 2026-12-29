@@ -299,7 +299,7 @@ fn literals(x: u8) -> u8 {
 fn map_lambda_inherits_outer_alias_and_constant() -> Result<(), Box<dyn Error>> {
     let helpers = r#"
 fn adjust(xs: u8[2]) -> u8[2] {
-    const WIDTH = 4;
+    const WIDTH = u32:4;
     type Word = uN[WIDTH];
     const BIAS: Word = 3;
     map(xs, |x| {

@@ -456,7 +456,7 @@ impl BindingInference<'_, '_> {
         self.propagate_builtin_widths(&mut dims.width)?;
         let mut remaining = crate::check::MAX_TYPE_SIZE;
         let mut dependencies = DeferredApplications::new();
-        let Some(mut ty) = self.term_type(
+        let Some(ty) = self.term_type(
             term,
             &mut Some(&mut dims),
             &mut NominalTypeUse::Fold(&mut dependencies),
@@ -465,8 +465,31 @@ impl BindingInference<'_, '_> {
         ) else {
             return Ok(None);
         };
+        self.resolve_result_type(ty, &dependencies)
+    }
+
+    /// Capture only established types, including fully bound imports whose
+    /// nominal identity has not yet been registered in the live checker.
+    pub(super) fn constant_type(&mut self, term: Term) -> Option<Type> {
+        let mut remaining = self.remaining_constant_types;
+        let mut dependencies = DeferredApplications::new();
+        let ty = if self.declarations.is_some() {
+            self.record_argument_type(term, &mut remaining, &mut dependencies)
+        } else {
+            self.known_type(term, &mut remaining)
+        };
+        self.remaining_constant_types = remaining;
+        self.resolve_result_type(ty?, &dependencies).ok().flatten()
+    }
+
+    /// Validate the entire result privately before committing nominal types.
+    fn resolve_result_type(
+        &mut self,
+        mut ty: Type,
+        dependencies: &DeferredApplications,
+    ) -> Result<Option<Type>, String> {
         if !dependencies.is_empty() {
-            if !self.probe_fold_nominals(&ty, &dependencies) {
+            if !self.probe_result_nominals(&ty, dependencies) {
                 return Ok(None);
             }
             if !self.fold_import_probe_only {
@@ -475,7 +498,7 @@ impl BindingInference<'_, '_> {
                 checker.function_registry = self.functions.as_deref_mut();
                 resolve_nominal_leaves(
                     &mut ty,
-                    &dependencies,
+                    dependencies,
                     &mut checker,
                     &mut BTreeMap::new(),
                     crate::check::MAX_ELABORATION_DEPTH,

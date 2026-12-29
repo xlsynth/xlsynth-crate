@@ -103,7 +103,10 @@ fn f<X: u32>() -> uN[X] { zero!() }
 fn pack<N: u32>(flags: bool[N]) -> uN[array_size(flags)] {
     flags as uN[array_size(flags)]
 }
-const RESULT = (f<5>(), pack([false, false, false, false]), pack([true, true, true, true]));
+const RESULT: (u5, u4, u4) = {
+    let values = (f<5>(), pack([false, false, false, false]), pack([true, true, true, true]));
+    values
+};
 "#;
     let checked = check_module(&parse_module(source)?)?;
     assert_eq!(

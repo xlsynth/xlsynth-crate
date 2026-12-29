@@ -15,8 +15,9 @@ use crate::ImportOptions;
 use crate::ast::{
     BinaryOp, BindingName, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock,
     ExternFn, ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm,
-    MatchPattern, Module, Param, SourceNode, SourcePosition, SourceSpan, StatementOrigin, Stmt,
-    StructArgument, StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
+    MatchPattern, Module, NodeLocation, Param, SourceNode, SourcePosition, SourceSpan,
+    StatementOrigin, Stmt, StructArgument, StructDef, StructLiteralArgs, StructSplat, Type,
+    UnaryOp, WidthSliceType,
 };
 use crate::bx_import::library_subject;
 use crate::constexpr::{
@@ -73,6 +74,7 @@ pub use crate::typed::{
     CheckedStmt, CheckedStmtKind, CheckedValidityPath, TypedExpr, TypedExprKind, TypedFor,
     TypedIterable, TypedMap, TypedMatchArm, TypedMatchPattern, ValidityRoot,
 };
+use binding_inference::BindingContext;
 use callables::{BlockCallbackBinding, BlockCallbackFormal, BoundCallback};
 use counted_for::CarryContext;
 use function_specializations::{
@@ -3647,6 +3649,9 @@ struct BodyChecker<'a, 'm> {
     /// Lexical constants and value parametrics eligible as named match
     /// patterns.
     constant_pattern_names: BTreeSet<String>,
+    /// Keep the source sites alive across copying and renaming of loop bodies
+    /// and match arms. Only a live declaration diagnoses an open annotation.
+    open_constant_types: BTreeMap<usize, NodeLocation>,
     /// Concrete alias targets, resolved in the scope of each declaration.
     local_type_aliases: BTreeMap<String, scope::LocalTypeAlias>,
     /// Bare dimension bindings in a struct declaration can have any integer
@@ -4102,6 +4107,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             local_callees: BTreeSet::new(),
             names: BTreeSet::new(),
             constant_pattern_names: BTreeSet::new(),
+            open_constant_types: BTreeMap::new(),
             local_type_aliases: BTreeMap::new(),
             in_struct_definition: false,
             probing_constructor_types: false,
@@ -4252,7 +4258,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         is_test: bool,
     ) -> Result<CheckedFunction, String> {
         self.prepare_assertion_guards(vec![SourceNode::Expression(&function.body)]);
-        let body = self.infer_function_bindings(&function.body, result)?;
+        let body =
+            self.infer_expression_bindings(&function.body, BindingContext::Body(Some(result)))?;
         if function.callback_params.is_empty() || self.function_spec.is_some() {
             self.begin_binding_types();
         }
@@ -4832,7 +4839,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             assertion.position.line, assertion.position.column
                         ));
                     }
-                    self.check_const_assert(assertion)?;
+                    self.check_const_assert(assertion, /* module_scope= */ false)?;
                     continue;
                 }
                 Stmt::Reg { name, ty, reset } => {
@@ -5847,7 +5854,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// DSLX first constrains an unsized start to s32. A later explicit
     /// limit can size an inline literal, but cannot resize a stored name:
-    /// with `const A = 4`, `x[A:s2:-1]` uses +4 rather than truncating it.
+    /// with `#[allow(local_let_as_const)]` and `let A = 4`, `x[A:s2:-1]`
+    /// uses +4 rather than truncating it.
     fn static_slice_operands(&mut self, bounds: &[&Expr]) -> Result<Vec<TypedExpr>, String> {
         let default = Type::Bits {
             signed: true,
@@ -7572,7 +7580,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     }
 
     /// Evaluate slice bounds and width-slice dimensions at their DSLX
-    /// storage widths. In particular, with `const N = 5`, `-N` wraps in u3.
+    /// storage widths. With `#[allow(local_let_as_const)]` and `let N = 5`,
+    /// `-N` wraps in u3.
     fn dimension_expr(
         &mut self,
         expr: &Expr,
@@ -7728,11 +7737,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     fn slice_result_type(&mut self, width: &WidthSliceType) -> Result<Type, String> {
         match width {
             WidthSliceType::Concrete(ty) => self.source_type(ty),
-            WidthSliceType::Bits { signed, bit_count } => Ok(Type::Bits {
-                signed: self.slice_dimension(signed, 1)? != 0,
-                width: self.slice_dimension(bit_count, 32)?,
-            }),
+            WidthSliceType::Bits { signed, bit_count } => self.slice_bits_type(signed, bit_count),
         }
+    }
+
+    fn slice_bits_type(&mut self, signed: &Expr, bit_count: &Expr) -> Result<Type, String> {
+        Ok(Type::Bits {
+            signed: self.slice_dimension(signed, 1)? != 0,
+            width: self.slice_dimension(bit_count, 32)?,
+        })
     }
 
     /// In a self-determined expression, bare numbers take the smallest common

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Collect shared type constraints before materializing the values of local
-//! lets.
+//! Infer shared let constraints and capture concrete constant types before
+//! later uses or selector retries can refine them.
 
 use super::{
     BUILTIN_PREFIX, Bindings, BodyChecker, CallbackParam, Declarations, ImportResolver,
     ResultContext, StructTable,
 };
-use crate::ast::{Block, Expr, ForLoop, SourceNode, Stmt, Type};
+use crate::ast::{Block, Expr, ForLoop, NodeLocation, SourceNode, Stmt, Type};
 use crate::constexpr::ConstantFunctions;
 use crate::typed::TypedExprKind;
 use lattice::Shape;
@@ -33,11 +33,21 @@ enum StructUse {
     Pattern,
 }
 
+/// Module assertions use DSLX operand typing for lets. Only their local
+/// constant declarations need annotations from the first inference pass.
+#[derive(Clone, Copy)]
+pub(super) enum BindingContext<'a> {
+    Body(Option<&'a Type>),
+    ModuleAssertion,
+}
+
 /// The source annotations needed to materialize this body's inferred types.
 #[derive(Default)]
 struct Refinements {
     literals: BTreeMap<*const Expr, Type>,
     bindings: BTreeMap<*const Expr, Type>,
+    /// Written annotations still lacking first-pass evidence.
+    open_constants: BTreeMap<*const Expr, NodeLocation>,
     /// Types needed to evaluate selectors whose lexical operands were open.
     probe_types: BTreeMap<*const Expr, Type>,
     /// Native result types whose inputs became known after visiting their
@@ -50,7 +60,7 @@ struct Refinements {
 
 impl Refinements {
     fn is_empty(&self) -> bool {
-        self.literals.is_empty() && self.bindings.is_empty()
+        self.literals.is_empty() && self.bindings.is_empty() && self.open_constants.is_empty()
     }
 
     /// A nominal result was resolved in its declaration scope. Preserve that
@@ -131,6 +141,10 @@ impl Declarations<'_> {
                 .is_some_and(|(module, member)| resolver.has_public_type(&module, &member))
     }
 
+    fn needs_let_inference(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Literal { ty: None, .. }) || self.contextual_binding_call(expr)
+    }
+
     fn contextual_binding_call(&self, expr: &Expr) -> bool {
         let (name, explicit) = match expr {
             Expr::Call { name, .. } => (name.as_str(), 0),
@@ -196,8 +210,7 @@ impl<'s> InferredBlock<'s> {
     }
 }
 
-/// A type variable. Every reference to a lexical binding uses its declaration's
-/// variable.
+/// A type variable shared by references when inferring a binding from its uses.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Term(usize);
 
@@ -242,6 +255,11 @@ struct BindingInference<'a, 'm> {
     callbacks: BTreeMap<&'a str, &'a CallbackParam>,
     unqualified_builtin_map: bool,
     nodes: Vec<Node>,
+    /// Only the initial walk may establish a local constant's type.
+    declarations: Option<&'a mut Refinements>,
+    remaining_constant_types: usize,
+    /// Whether later uses can refine let initializers, including in probes.
+    infer_lets: bool,
     /// Updates whose index has yet to acquire a scalar or tuple shape.
     indexed_updates: BTreeMap<usize, Vec<(Term, Term)>>,
     anchors: Vec<(Term, Type)>,
@@ -295,6 +313,8 @@ struct BindingInference<'a, 'm> {
     /// Open literals in lexical initializers, including nested scopes replayed
     /// as part of an enclosing constexpr value.
     probe_literals: BTreeMap<*const Expr, Term>,
+    /// Context-dependent lets and constants nested inside a probe operand.
+    probe_bindings: BTreeMap<*const Expr, Term>,
     constant_functions: Option<ConstantFunctions>,
     type_probe: Option<Box<conditions::TypeProbe<'m>>>,
     constant_budgets: super::ConstantBudgets,
@@ -566,9 +586,6 @@ impl BindingInference<'_, '_> {
 }
 
 impl<'a, 'm> BodyChecker<'a, 'm> {
-    fn is_contextual_binding_call(&self, expr: &Expr) -> bool {
-        self.decls.contextual_binding_call(expr)
-    }
     fn binding_inference<'s>(
         &'s mut self,
         uses_scalar_context: bool,
@@ -594,6 +611,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 .as_ref()
                 .or_else(|| self.specialization.map(|s| &s.bindings)),
             nodes: Vec::new(),
+            declarations: None,
+            remaining_constant_types: super::MAX_TYPE_SIZE,
+            infer_lets: true,
             indexed_updates: BTreeMap::new(),
             anchors: Vec::new(),
             literals: Vec::new(),
@@ -625,6 +645,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             probe_inputs: BTreeMap::new(),
             exact_witness_probes: Vec::new(),
             probe_literals: BTreeMap::new(),
+            probe_bindings: BTreeMap::new(),
             constant_functions: None,
             type_probe: None,
             constant_budgets: super::ConstantBudgets::default(),
@@ -644,6 +665,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 name.to_owned(),
                 expressions::Local {
                     ty: term,
+                    independent_uses: false,
                     boolean: literal.and_then(|(_, value)| value.to_bool().ok()),
                     dimension: literal.and_then(|(_, value)| {
                         xlsynth_pir::ir_value_utils::ir_bits_to_usize(value.as_bits().ok()?)
@@ -729,6 +751,19 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         infer.fold_type(result.carry, result.seed_literals)
     }
 
+    /// Determine a module initializer's result without literal defaults or
+    /// retrying open selectors. Earlier functions can decide a selector.
+    pub(super) fn constant_result_type(&mut self, expr: &Expr) -> Result<Option<Type>, String> {
+        let prior = Refinements::default();
+        let mut infer = self.binding_inference(true, &prior, None);
+        infer.constant_functions = infer
+            .functions
+            .as_ref()
+            .map(|registry| ConstantFunctions::new(Rc::clone(&registry.available)));
+        let result = infer.expr(expr, None);
+        infer.exact_type(result)
+    }
+
     /// Combine exact result constraints from folds, their seeds and sibling
     /// operands, including complementary fields of a partially typed tuple.
     pub(super) fn fold_result_type(&mut self, items: &[&Expr]) -> Result<Option<Type>, String> {
@@ -804,7 +839,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         &mut self,
         statements: &[Stmt],
         body: &Expr,
-        ty: &Type,
+        context: BindingContext<'_>,
         needs: rewrite::InferenceNeeds,
     ) -> Result<Refinements, String> {
         let mut prior = Refinements::default();
@@ -814,19 +849,35 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .map(|registry| ConstantFunctions::new(Rc::clone(&registry.available)));
         let mut constant_budgets = super::ConstantBudgets::default();
         let mut remaining = super::MAX_TYPE_SIZE;
+        let mut declarations = Refinements {
+            open_constants: needs.open_constants,
+            ..Default::default()
+        };
+        let mut first = Some(&mut declarations);
         loop {
             let mut infer = self.binding_inference(needs.uses_scalar_context, &prior, None);
+            infer.infer_lets = matches!(context, BindingContext::Body(_));
+            infer.declarations = first.take();
             infer.constant_functions = constant_functions.take();
             infer.constant_budgets = std::mem::take(&mut constant_budgets);
             infer.statements(statements);
             let result = infer.expr(body, None);
-            let expected = infer.canonical(ty);
-            infer.same(result, expected);
+            if let BindingContext::Body(Some(ty)) = context {
+                let expected = infer.canonical(ty);
+                infer.same(result, expected);
+            }
             constant_functions = infer.constant_functions.take();
             constant_budgets = std::mem::take(&mut infer.constant_budgets);
             let work = infer.nodes.len();
-            let solved = infer.refinements()?;
+            let mut solved = infer.refinements()?;
             if !solved.retry_selectors {
+                solved.bindings.extend(declarations.bindings);
+                solved.open_constants = declarations.open_constants;
+                for location in solved.open_constants.values() {
+                    if let Some(site) = location.site() {
+                        self.open_constant_types.insert(site, location.clone());
+                    }
+                }
                 return Ok(solved);
             }
             remaining = remaining.checked_sub(work).ok_or_else(|| {
@@ -839,18 +890,19 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
     }
 
-    pub(super) fn infer_function_bindings<'s>(
+    /// Refine lexical bindings before elaborating an expression root.
+    pub(super) fn infer_expression_bindings<'s>(
         &mut self,
         body: &'s Expr,
-        ty: &Type,
+        context: BindingContext<'_>,
     ) -> Result<Cow<'s, Expr>, String> {
         let Some(needs) = rewrite::needs_binding_inference(&[], body, |expr| {
-            self.is_contextual_binding_call(expr)
+            matches!(context, BindingContext::Body(_)) && self.decls.needs_let_inference(expr)
         })?
         else {
             return Ok(Cow::Borrowed(body));
         };
-        let mut solved = self.binding_refinements(&[], body, ty, needs)?;
+        let mut solved = self.binding_refinements(&[], body, context, needs)?;
         solved.preserve_nominal_results(self)?;
         Ok(if solved.is_empty() {
             Cow::Borrowed(body)
@@ -866,12 +918,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Result<InferredBlock<'s>, String> {
         let Some(needs) =
             rewrite::needs_binding_inference(&block.statements, &block.output, |expr| {
-                self.is_contextual_binding_call(expr)
+                self.decls.needs_let_inference(expr)
             })?
         else {
             return Ok(InferredBlock::borrowed(block));
         };
-        let mut solved = self.binding_refinements(&block.statements, &block.output, ty, needs)?;
+        let mut solved = self.binding_refinements(
+            &block.statements,
+            &block.output,
+            BindingContext::Body(Some(ty)),
+            needs,
+        )?;
         solved.preserve_nominal_results(self)?;
         if solved.is_empty() {
             return Ok(InferredBlock::borrowed(block));

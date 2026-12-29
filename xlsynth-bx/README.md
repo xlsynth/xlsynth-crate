@@ -342,9 +342,20 @@ pub block counter(clk) -> u8 {
 }
 ```
 
-Give an otherwise unsized integer initializer a type, as in `const STEP = u8:3;`.
-Aggregate elements keep their inferred widths at every use. Write
-`const WORDS: u8[2] = [1, 2];` when a consumer expects an array of bytes.
+Both module and local constants need a concrete type at the declaration.
+BX accepts `const STEP = u8:3;` and `const WORDS = [STEP, 2];` because the
+initializer fixes the type, including every aggregate element. For
+`const WORDS: u8[2] = [1, 2];` the annotation supplies the missing width.
+Unlike a `let`, a `const` cannot take its type from a later use or default
+to the minimum width of an integer literal. If inference cannot establish
+the type on its first pass, write the type explicitly. This includes
+constants nested inside type dimensions, parametric arguments and static
+slice bounds, which BX may check out of source order.
+
+BX accepts `const FLAG = 0 || 1;` because logical OR fixes the result
+to `bool`. The pinned DSLX frontend requires an annotation here. Bitwise
+OR leaves the width open, so `const MASK = 0 | 1;` needs a type in both.
+
 BX evaluates pure value expressions and calls to earlier local functions,
 including value-parametric specializations, within its compile-time work limit.
 Evaluation follows the dependencies of the result. For example, an

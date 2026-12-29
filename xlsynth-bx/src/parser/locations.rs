@@ -245,7 +245,7 @@ impl<'s> Parser<'s> {
             return NodeLocation::default();
         };
         let name_token = b.token(self.tokens[name]);
-        NodeLocation(Some(Arc::new(NodeSpans {
+        NodeLocation::new(Some(NodeSpans {
             name: b.map.tokens[name_token],
             name_token,
             leading_comment: b.comments.get(&b.token(self.tokens[start])).cloned(),
@@ -253,7 +253,7 @@ impl<'s> Parser<'s> {
                 start: self.tokens[start].start,
                 end: b.consumed_end(&self.tokens, self.pos),
             },
-        })))
+        }))
     }
 
     /// The initializer completes the extent shared by all names in this let.

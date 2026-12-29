@@ -216,7 +216,9 @@ pub fn check_module_constants(data: &[u8]) -> Result<(), String> {
             let builtin = builtins[usize::from(flags) % builtins.len()];
             writeln!(declarations, "const {builtin} = C0;").unwrap();
         }
-        21 => declarations.push_str("const BAD = 0 || 1;\n"),
+        // Bitwise OR leaves the width open in both languages. Logical OR
+        // already fixes the result to bool in BX, unlike pinned DSLX.
+        21 => declarations.push_str("const BAD = 0 | 1;\n"),
         _ => { /* Valid samples and dimension mutations already have all their declarations. */ }
     }
     let params = format!("x: {ty}, flag: bool");
