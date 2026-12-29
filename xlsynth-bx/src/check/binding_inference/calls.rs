@@ -1441,6 +1441,7 @@ impl<'m> BindingInference<'_, 'm> {
                     name.to_owned(),
                     Local {
                         ty,
+                        independent_uses: false,
                         constant: Some(Box::new(TypedConstant {
                             ty: operand.ty.clone(),
                             value: operand.value.clone(),

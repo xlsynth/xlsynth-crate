@@ -24,7 +24,7 @@ pub(super) struct InferenceNeeds {
 pub(super) fn needs_binding_inference(
     statements: &[Stmt],
     result: &Expr,
-    mut is_contextual_call: impl FnMut(&Expr) -> bool,
+    mut needs_let_inference: impl FnMut(&Expr) -> bool,
 ) -> Result<Option<InferenceNeeds>, String> {
     let mut pending: Vec<_> = statements
         .iter()
@@ -62,8 +62,7 @@ pub(super) fn needs_binding_inference(
                 depths[1] += 1;
                 let is_initializer = initializers.remove(&std::ptr::from_ref(expr));
                 in_initializer |= is_initializer;
-                found |= in_initializer
-                    && (matches!(expr, Expr::Literal { ty: None, .. }) || is_contextual_call(expr));
+                found |= in_initializer && needs_let_inference(expr);
                 uses_scalar_context |= matches!(
                     expr,
                     Expr::ConstIf { .. }

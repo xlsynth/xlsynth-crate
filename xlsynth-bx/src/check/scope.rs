@@ -5,7 +5,9 @@
 
 use super::struct_parametrics::{StructApplication, align_struct_fields};
 use super::unroll::Shadowed;
-use super::{BodyChecker, CheckedStmtKind, K, TemporaryConstantBindings, Type, TypedExpr};
+use super::{
+    BindingContext, BodyChecker, CheckedStmtKind, K, TemporaryConstantBindings, Type, TypedExpr,
+};
 use crate::ast::{
     BinaryOp, BindingName, BindingPattern, ConstAssert, ConstDef, Expr, FoldCallback, ForIterable,
     ForSyntax, LetBinding, MatchArm, MatchPattern, ScopeStatement, SourceNode, Stmt,
@@ -450,15 +452,29 @@ impl BodyChecker<'_, '_> {
         Ok(expr)
     }
 
-    /// Check a declaration in its lexical scope.
-    pub(super) fn check_const_assert(&mut self, assertion: &ConstAssert) -> Result<(), String> {
+    /// Body inference already visited nested assertions. Module assertions
+    /// are separate roots and only AST clients can declare constants in them.
+    pub(super) fn check_const_assert(
+        &mut self,
+        assertion: &ConstAssert,
+        module_scope: bool,
+    ) -> Result<(), String> {
         let result = if self.source_template.is_some() && self.function_spec.is_none() {
             // Callback-only templates have a checked abstract body. Its
             // callback has no concrete target until specialization, so only
             // names can be required here.
             self.check_deferred_expr_names(&assertion.predicate)
         } else {
-            self.constant_predicate(&assertion.predicate)
+            let predicate = if module_scope {
+                self.infer_expression_bindings(
+                    &assertion.predicate,
+                    BindingContext::ModuleAssertion,
+                )
+            } else {
+                Ok(Cow::Borrowed(&assertion.predicate))
+            };
+            predicate
+                .and_then(|expr| self.constant_predicate(&expr))
                 .and_then(|value| {
                     if value {
                         Ok(())
@@ -639,7 +655,7 @@ impl BodyChecker<'_, '_> {
                     return Ok(());
                 }
                 ScopeStatement::ConstAssert(assertion) => {
-                    return self.check_const_assert(assertion);
+                    return self.check_const_assert(assertion, /* module_scope= */ false);
                 }
                 ScopeStatement::Assert {
                     position,

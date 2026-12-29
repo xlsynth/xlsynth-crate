@@ -31,6 +31,8 @@ pub(super) struct ProbeLiteral {
 /// One lexical value and the constexpr evidence available at its declaration.
 pub(super) struct Local {
     pub(super) ty: Term,
+    /// Only unannotated lets in module assertions take per-use context.
+    pub(super) independent_uses: bool,
     pub(super) boolean: Option<bool>,
     pub(super) dimension: Option<usize>,
     pub(super) constant: Option<Box<TypedConstant>>,
@@ -43,6 +45,7 @@ impl Local {
     fn from_constant(term: Term, ty: &Type, value: &IrValue) -> Self {
         Self {
             ty: term,
+            independent_uses: false,
             boolean: value.to_bool().ok(),
             dimension: value.as_bits().ok().and_then(ir_bits_to_usize),
             constant: Some(Box::new(TypedConstant {
@@ -90,6 +93,7 @@ impl BindingInference<'_, '_> {
         let source = initializer.map(|(expr, _)| expr);
         let mut local = Local {
             ty,
+            independent_uses: false,
             constant: None,
             probe_literal: None,
             boolean: source.and_then(|e| self.bool_value(e)),
@@ -432,6 +436,11 @@ impl BindingInference<'_, '_> {
     /// A literal whose type is already fixed by its initializer has no open
     /// type variable for later uses to refine.
     fn initializer(&mut self, expr: &Expr, name: Option<&str>) -> Term {
+        if !self.infer_lets {
+            // Visit nested constants without retyping the let in either a
+            // selector probe or the final expression.
+            return self.expr(expr, None);
+        }
         let outer = std::mem::take(&mut self.initializer_literals);
         let outer_factory = std::mem::take(&mut self.initializer_needs_result);
         let outer_origin = self.origin.replace(std::ptr::from_ref(expr));
@@ -513,6 +522,13 @@ impl BindingInference<'_, '_> {
             value,
             Some((&binding.value, binding.ty.as_ref())),
         );
+        if !self.infer_lets && binding.ty.is_none() {
+            binding.pattern.visit_names(&mut |name| {
+                if let Some(local) = self.names.get_mut(name) {
+                    local.independent_uses = true;
+                }
+            });
+        }
     }
 
     pub(super) fn statements(&mut self, statements: &[Stmt]) {
@@ -529,7 +545,9 @@ impl BindingInference<'_, '_> {
                     if let Some(ty) = ty {
                         self.require(term, ty);
                     }
-                    self.bind(name, term, Some((value, ty.as_ref())));
+                    let mut local = self.lexical_local(term, Some((value, ty.as_ref())));
+                    local.independent_uses = !self.infer_lets && ty.is_none();
+                    self.install_local(name, local);
                 }
                 Stmt::LetPattern(binding) => self.let_binding(binding),
                 Stmt::Reg { name, ty, reset } => {
@@ -616,6 +634,38 @@ impl BindingInference<'_, '_> {
         term
     }
 
+    /// Each DSLX operand gets its own open leaves. Preserve the known parts
+    /// of a tuple or array even when another member is still unsized.
+    fn assertion_operand(&mut self, term: Term, depth: usize) -> Term {
+        if depth == 0 || self.remaining_constant_types == 0 {
+            return self.fresh();
+        }
+        let root = self.root(term).0;
+        if let Some(arity) = self.nodes[root].shape.arity() {
+            if arity > self.remaining_constant_types {
+                return self.fresh();
+            }
+            self.remaining_constant_types -= arity;
+            let fields = (0..arity)
+                .map(|i| {
+                    let field = self.member(term, Member::Tuple(i));
+                    self.assertion_operand(field, depth - 1)
+                })
+                .collect::<Vec<_>>();
+            self.tuple(&fields)
+        } else if self.nodes[root].shape.is_array() {
+            self.remaining_constant_types -= 1;
+            let size = self.nodes[root].shape.array_size();
+            let element = self.member(term, Member::Element);
+            let element = self.assertion_operand(element, depth - 1);
+            self.array(element, size)
+        } else if self.constant_type(term).is_some() {
+            term
+        } else {
+            self.fresh()
+        }
+    }
+
     /// Visit value operands in source order so a later operand cannot supply
     /// evidence for an earlier declaration. Casts and indexes start fresh
     /// edges.
@@ -657,7 +707,15 @@ impl BindingInference<'_, '_> {
                 .ok()
                 .map(|ty| self.canonical(&ty))
                 .unwrap_or_else(|| self.fresh()),
-            Expr::Name(name) => self.names.get(name).map(|v| v.ty).unwrap_or_else(|| {
+            Expr::Name(name) => {
+                if let Some(local) = self.names.get(name) {
+                    let term = local.ty;
+                    return if local.independent_uses {
+                        self.assertion_operand(term, crate::check::MAX_ELABORATION_DEPTH)
+                    } else {
+                        term
+                    };
+                }
                 if let Some(constant) = self.decls.constants.get(name.as_str()) {
                     self.canonical(&constant.ty)
                 } else {
@@ -665,7 +723,7 @@ impl BindingInference<'_, '_> {
                         .or_else(|| self.type_member_term(name))
                         .unwrap_or_else(|| self.fresh())
                 }
-            }),
+            }
             Expr::Scope { statements, result } => self.scoped(|this| {
                 for statement in statements {
                     match statement {
@@ -1024,7 +1082,7 @@ impl BindingInference<'_, '_> {
                         // refinement.
                         for dimension in [signed, bit_count] {
                             if super::rewrite::needs_binding_inference(&[], dimension, |expr| {
-                                self.decls.contextual_binding_call(expr)
+                                self.decls.needs_let_inference(expr)
                             })
                             .is_ok_and(|needs| needs.is_some())
                             {

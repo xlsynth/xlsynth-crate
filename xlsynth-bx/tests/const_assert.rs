@@ -59,6 +59,71 @@ const_assert!(LAST > LIMIT);
     Ok(())
 }
 
+/// Use a function body to construct a predicate with local const declarations,
+/// which the parser only accepts inside functions.
+fn check_constructed_assertion(body: &str) -> Result<(), String> {
+    let mut module = parse_module("const_assert!(true);")?;
+    let mut predicate = parse_module(&format!("fn predicate() -> bool {{ {body} }}"))?;
+    module.const_asserts.values_mut().next().unwrap().predicate =
+        predicate.functions.remove(0).body;
+    check_module(&module).map(|_| ())
+}
+
+#[test]
+fn module_assertion_lets_keep_their_dslx_operand_types() -> Result<(), String> {
+    // The signed use must not retroactively change the stored u8 value,
+    // even when the predicate also needs to infer a constant's type.
+    let body = "let raw = 0xff; let _: s8 = raw; raw >= 0";
+    check_module(&parse_module(&format!("const_assert!({{ {body} }});"))?)?;
+    for decl in ["const C = true;", "const C: bool = true;"] {
+        check_constructed_assertion(&format!("{decl} {body}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn constructed_module_assertions_infer_local_constants_at_declaration() -> Result<(), String> {
+    check_constructed_assertion("const C = true; C")?;
+    // An annotation on one use of raw cannot determine a different use.
+    check_constructed_assertion(
+        "const C = { let raw = 0xff; let _: s8 = raw; raw + u8:0 }; C == u8:0xff",
+    )?;
+    check_constructed_assertion("const C = { let t = [(true, 1)]; t[0].0 }; C")?;
+    // The accumulator still has one type across the whole fold.
+    check_constructed_assertion(
+        "const C = fold([u8:1], zero!(), |a, x| { let _ = a + x; a }); C == 0",
+    )?;
+    for body in [
+        "const C = 1; C",
+        "const C = { let raw = 0xff; let _: s8 = raw; raw }; C < 0",
+    ] {
+        assert_eq!(
+            check_constructed_assertion(body).unwrap_err(),
+            "1:1: const_assert!: const 'C': constant requires a type annotation or an initializer with a concrete type at its declaration",
+            "{body}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn module_assertion_selectors_see_the_same_lets_as_evaluation() -> Result<(), String> {
+    // The stored value is positive. Taking the wrong arm would give C a
+    // spurious u16 annotation, even when the selected literal is unsized.
+    let check = |otherwise: &str| {
+        check_constructed_assertion(&format!(
+            "const C = const if {{ let raw = 0xff; let _: s8 = raw; raw < 0 }} \
+             {{ u16:0 }} else {{ {otherwise} }}; C == 1"
+        ))
+    };
+    check("u8:1")?;
+    assert_eq!(
+        check("1").unwrap_err(),
+        "1:1: const_assert!: const 'C': constant requires a type annotation or an initializer with a concrete type at its declaration"
+    );
+    Ok(())
+}
+
 #[test]
 fn nested_test_assertions_use_the_source_loop_scope() -> Result<(), String> {
     let check = |attribute: &str, predicate: &str| {

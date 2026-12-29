@@ -7,7 +7,9 @@ use xlsynth_pir::{IrValue, ir_value_utils::ir_bits_to_usize};
 use crate::ast::{BitTypeAttribute, Block, BlockStages, ConstDef, Expr, Param, SourceNode, Type};
 use crate::typed::bits;
 
-use super::{Bindings, BodyChecker, CheckedConstant, Declarations, TypeResolver, compatible};
+use super::{
+    BindingContext, Bindings, BodyChecker, CheckedConstant, Declarations, TypeResolver, compatible,
+};
 
 pub(super) const OPEN_CONSTANT_TYPE: &str =
     "constant requires a type annotation or an initializer with a concrete type at its declaration";
@@ -343,7 +345,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .as_ref()
             .map(|ty| self.source_type(ty))
             .transpose()?;
-        let initializer = self.infer_expression_bindings(&decl.value, annotation.as_ref())?;
+        let initializer =
+            self.infer_expression_bindings(&decl.value, BindingContext::Body(annotation.as_ref()))?;
         let expr = self.scoped_result(&initializer, annotation.as_ref(), false)?;
         let value = self
             .checked_constant(&expr)?

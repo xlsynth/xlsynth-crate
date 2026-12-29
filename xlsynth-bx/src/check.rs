@@ -74,6 +74,7 @@ pub use crate::typed::{
     CheckedStmt, CheckedStmtKind, CheckedValidityPath, TypedExpr, TypedExprKind, TypedFor,
     TypedIterable, TypedMap, TypedMatchArm, TypedMatchPattern, ValidityRoot,
 };
+use binding_inference::BindingContext;
 use callables::{BlockCallbackBinding, BlockCallbackFormal, BoundCallback};
 use counted_for::CarryContext;
 use function_specializations::{
@@ -4257,7 +4258,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         is_test: bool,
     ) -> Result<CheckedFunction, String> {
         self.prepare_assertion_guards(vec![SourceNode::Expression(&function.body)]);
-        let body = self.infer_expression_bindings(&function.body, Some(result))?;
+        let body =
+            self.infer_expression_bindings(&function.body, BindingContext::Body(Some(result)))?;
         if function.callback_params.is_empty() || self.function_spec.is_some() {
             self.begin_binding_types();
         }
@@ -4837,7 +4839,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             assertion.position.line, assertion.position.column
                         ));
                     }
-                    self.check_const_assert(assertion)?;
+                    self.check_const_assert(assertion, /* module_scope= */ false)?;
                     continue;
                 }
                 Stmt::Reg { name, ty, reset } => {
