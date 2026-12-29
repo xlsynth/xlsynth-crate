@@ -1789,7 +1789,7 @@ pub fn ready(p: Packet) -> bool { let v = p.valid; v }"#;
     let source = r#"use pkg::facade;
 use pkg::wire as local;
 fn read(p: facade::Frame, l: local::Packet) -> bool { p.valid && l.valid }"#;
-    let mut editor = Editor::start(&folder, json!({}), false)?;
+    let mut editor = Editor::start(&folder, json!({"importPaths":["lib"]}), false)?;
     editor.open(&uri, 1, source)?;
     assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
     // The caller sees both packets. Only l.valid and the facade's standalone
@@ -1817,6 +1817,22 @@ fn read(p: facade::Frame, l: local::Packet) -> bool { p.valid && l.valid }"#;
         let def = editor.query("definition", cursor(&uri, source, "valid &&"))?;
         assert_eq!(def["uri"], json!(folder.join("src/wire.bx")?));
     }
+
+    // Shadow the facade without a watch notification. Its old body no
+    // longer belongs to the caller's import graph, even for syntax lookup.
+    let mut field = cursor(&uri, source, "valid &&");
+    field["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", field.clone())?;
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    assert_eq!(refs[0]["uri"], json!(facade));
+    assert_eq!(refs[1]["uri"], json!(uri));
+    fs::create_dir_all(dir.path().join("lib/pkg"))?;
+    fs::write(
+        dir.path().join("lib/pkg/facade.bx"),
+        "use wire::Packet; pub type Frame = Packet;",
+    )?;
+    assert_eq!(editor.query("references", field)?, json!([refs[1]]));
+
     fs::write(
         dir.path().join("src/leaf.x"),
         "pub struct Header { valid: bool }",

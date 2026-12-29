@@ -23,7 +23,7 @@ use xlsynth_bx::{EditorImport, EditorResolver, editor_file_identity};
 
 use super::index::{DeclarationKind, EditorBinding};
 use super::symbols::Source;
-use super::{Workspace, file_path};
+use super::{CheckedSources, Workspace, file_path};
 
 /// A module target has no name token in its own file.
 struct Target {
@@ -127,7 +127,7 @@ impl Workspace {
 // Bound cyclic aliases and self-referential bindings in partially typed files.
 const MAX_LOOKUP_DEPTH: usize = 48;
 
-impl Lookup<'_> {
+impl<'a> Lookup<'a> {
     fn open(&mut self, uri: &Url) -> Option<Arc<Source>> {
         let path = file_path(uri)?;
         self.workspace.texts.get(&path)?;
@@ -178,22 +178,26 @@ impl Lookup<'_> {
         Some(file)
     }
 
+    /// Both binding types and membership in a caller's import graph depend
+    /// on the same disk inputs. Validate them once per root per request.
+    fn current_check(&mut self) -> Option<&'a CheckedSources> {
+        let (root, checked) = self.workspace.sources.get_key_value(&self.root)?;
+        let current = self
+            .current
+            .entry(root)
+            .or_insert_with(|| checked.disk_inputs.metadata_matches());
+        current.then_some(checked)
+    }
+
     /// Both tokens must belong to the check that supplied the binding type.
     /// In particular, `source` may have fallen back to a newer disk parse.
     fn checked_type(&mut self, file: &Arc<Source>, id: usize) -> Option<Target> {
-        let (root, checked) = self.workspace.sources.get_key_value(&self.root)?;
+        let checked = self.current_check()?;
         if !checked.contains(file) {
             return None;
         }
         let ty = checked.binding_types.get(&file.path, id)?;
         let definition = checked.binding_types.definition(ty)?;
-        if !*self
-            .current
-            .entry(root)
-            .or_insert_with(|| checked.disk_inputs.metadata_matches())
-        {
-            return None;
-        }
         let file = self.source(&definition.file, None)?;
         checked.contains(&file).then_some(Target {
             file,
@@ -407,6 +411,11 @@ impl Lookup<'_> {
                     return Vec::new();
                 }
                 self.select_root(root);
+                // A new, higher-priority import can detach an unchanged
+                // file from a caller. Its own syntax remains usable.
+                if root != primary && root != &source.path && self.current_check().is_none() {
+                    continue;
+                }
                 for (i, matched) in &mut candidates {
                     if !*matched
                         && let Some(found) = self.resolve(&source, *i, 0)
