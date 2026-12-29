@@ -31,7 +31,6 @@ use crate::infer_literal::{
     minimum_operand_type, minimum_type, projected_type_compatible, unify_inferred_members,
 };
 use crate::parser::{character_or_bool_digits, explicit_width_hint};
-use crate::warnings::WarningCollector;
 mod binding_inference;
 mod builtin_arrays;
 mod builtin_calls;
@@ -49,6 +48,7 @@ mod imported_parametrics;
 mod map;
 mod match_patterns;
 mod module_constants;
+mod observations;
 mod scope;
 pub(crate) use scope::TuplePatternLayout;
 mod source_patterns;
@@ -80,6 +80,7 @@ use function_specializations::{
 };
 use generic_blocks::{Bindings, BlockPortTypes, TypeArgument};
 use module_constants::ModuleDimensions;
+use observations::{BindingTypes, CheckObservations, EditorContext};
 
 /// Context for a slice operand. Retain the expression that supplied the
 /// type so that even a nested helper invocation is elaborated only once.
@@ -899,7 +900,7 @@ fn bits_copy_work(bits: &IrBits) -> usize {
 #[derive(Default)]
 struct Declarations<'a> {
     body_spans: Option<&'a BTreeMap<String, BodySpans>>,
-    warnings: RefCell<WarningCollector<'a>>,
+    observations: RefCell<CheckObservations<'a>>,
     /// Pure tests observe IR contracts in discarded tuple fields and array
     /// iterables erased during unrolling.
     evaluate_pure_test_discards: bool,
@@ -2514,6 +2515,7 @@ pub(crate) fn check_sources_for_editor(
     options: &ImportOptions<'_>,
     root_path: &Path,
     body_spans: &BTreeMap<String, BodySpans>,
+    binding_types: &mut crate::EditorBindingTypes,
 ) -> Result<CheckedModule, crate::EditorDiagnostic> {
     let paths: BTreeMap<_, _> = imports
         .libraries
@@ -2530,7 +2532,11 @@ pub(crate) fn check_sources_for_editor(
         imports,
         options,
         CheckRoots::Module,
-        Some(body_spans),
+        Some(EditorContext {
+            root: root_path,
+            body_spans,
+            binding_types,
+        }),
         ImportCheck {
             backend: ImportBackend::Automatic,
             on_import: |_| {},
@@ -2631,7 +2637,7 @@ fn check_sources_impl(
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
     roots: CheckRoots<'_>,
-    body_spans: Option<&BTreeMap<String, BodySpans>>,
+    editor: Option<EditorContext<'_>>,
     import_check: ImportCheck<'_, impl FnMut(xlsynth::dslx::TypecheckedModule)>,
 ) -> Result<Option<CheckedModule>, CheckFailure> {
     let (mut tests, function_root) = match roots {
@@ -2771,7 +2777,8 @@ fn check_sources_impl(
         .map(|f| f.name.as_str())
         .collect();
     let mut declarations = Declarations {
-        body_spans,
+        body_spans: editor.as_ref().map(|e| e.body_spans),
+        observations: RefCell::new(CheckObservations::new(editor.is_some())),
         needs_constexpr_operands: source_patterns::needs_constexpr_operands(
             module,
             tests.is_some(),
@@ -3039,8 +3046,9 @@ fn check_sources_impl(
         )
         .map_err(|e| e.with_context(&block.name, format!("block '{}'", block.name)))?;
         declarations
-            .warnings
+            .observations
             .borrow_mut()
+            .warnings
             .record_block(&block.name, body.has_block_only_behavior);
         checked.push(body.block);
     }
@@ -3138,8 +3146,9 @@ fn check_sources_impl(
             )
         })?;
         declarations
-            .warnings
+            .observations
             .borrow_mut()
+            .warnings
             .record_block(&spec.block.name, block.has_block_only_behavior);
         specialized_blocks.insert(spec.name.clone());
         checked.push(block.block);
@@ -3179,7 +3188,7 @@ fn check_sources_impl(
         &mut blocks,
         &extern_blocks,
         &invariant_harnesses,
-        body_spans.is_some(),
+        editor.is_some(),
     )?;
     // A parent may call a generic child defined later in the file. At this
     // point its concrete specialization appears before the parent in `blocks`.
@@ -3190,18 +3199,20 @@ fn check_sources_impl(
         &function_registry.available,
     )?;
     // Consult the checked helper summaries before finish releases the registry.
-    let warnings =
-        declarations
-            .warnings
-            .take()
-            .finish(root, linked, &declarations.positions, |name| {
-                declarations.is_block(name)
-                    || function_registry
-                        .available
-                        .borrow()
-                        .get(name)
-                        .map_or_else(|| lexical_checks.contains(name), |f| f.has_assertions())
-            });
+    let mut observations = declarations.observations.take();
+    let warnings = std::mem::take(&mut observations.warnings).finish(
+        root,
+        linked,
+        &declarations.positions,
+        |name| {
+            declarations.is_block(name)
+                || function_registry
+                    .available
+                    .borrow()
+                    .get(name)
+                    .map_or_else(|| lexical_checks.contains(name), |f| f.has_assertions())
+        },
+    );
     let mut functions = function_registry.finish(function_bodies)?;
     functions.extend(test_functions);
     let mut checked = CheckedModule {
@@ -3274,6 +3285,9 @@ fn check_sources_impl(
             .collect();
     }
     checked.imports = resolver.finish_with_calls(used.as_ref(), import_check.on_import, session)?;
+    if let Some(editor) = editor {
+        observations.publish(editor, linked);
+    }
     Ok(Some(checked))
 }
 
@@ -3562,6 +3576,8 @@ struct BlockBody {
 
 /// Lexical values, loop elaboration, and any hardware declared in one body.
 struct BodyChecker<'a, 'm> {
+    /// Written lets in this concrete body, pending successful checking.
+    binding_types: Option<BindingTypes>,
     decls: &'a Declarations<'m>,
     structs: &'a mut StructTable<'m>,
     resolver: &'a mut ImportResolver,
@@ -4050,6 +4066,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         kind: BodyKind,
     ) -> Self {
         Self {
+            binding_types: None,
             decls,
             structs,
             resolver,
@@ -4236,6 +4253,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Result<CheckedFunction, String> {
         self.prepare_assertion_guards(vec![SourceNode::Expression(&function.body)]);
         let body = self.infer_function_bindings(&function.body, result)?;
+        if function.callback_params.is_empty() || self.function_spec.is_some() {
+            self.begin_binding_types();
+        }
         let spans = self
             .decls
             .body_spans
@@ -4261,6 +4281,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     format!("result: {e}")
                 }
             })?;
+        self.finish_binding_types(&function.name);
         let mut bindings = self.take_pure_bindings(0);
         let has_assertions = function_assertions::order_assertions(&function.body, &mut bindings);
         Ok(CheckedFunction {
@@ -4357,6 +4378,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let body = c
             .infer_block_bindings(block, result)
             .map_err(|e| c.body_failure(&block.name, e))?;
+        c.begin_binding_types();
         let origins = block
             .source
             .as_ref()
@@ -4422,6 +4444,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         } else {
             main
         };
+        c.finish_binding_types(&block.name);
         let has_block_only_behavior = c.has_block_only_behavior.get();
         let block = CheckedBlock {
             param_origins: origins.map_or_else(Vec::new, |o| o.params.clone()),
@@ -4869,6 +4892,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     }
                     declare(&mut self.names, name)?;
                     self.values.insert(name.clone(), ty.clone());
+                    self.record_binding(binding, &ty);
                     self.wires.insert(name.clone(), false);
                     CheckedStmtKind::Wire {
                         name: name.clone(),
@@ -4906,7 +4930,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             )
                             .map_err(|e| format!("let '{name}': {e}"))?;
                         let value = self.share_scoped_value(init.value);
-                        self.bind_scoped_value(name, value, init.widths, &mut lexical_bindings);
+                        self.bind_scoped_let(binding, value, init.widths, &mut lexical_bindings);
                         if !conditional {
                             lexical_bindings.clear();
                         }
@@ -4916,7 +4940,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         locals.push(name);
                     }
                     self.check_let(
-                        name,
+                        binding,
                         ty.as_ref(),
                         initializer,
                         !conditional,
@@ -5006,12 +5030,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// its type, inferred widths, and any compile-time value.
     fn check_let(
         &mut self,
-        name: &str,
+        binding: &BindingName,
         annotation: Option<&Type>,
         initializer: &Expr,
         structural: bool,
         instance_name: Option<&str>,
     ) -> Result<CheckedStmtKind, String> {
+        let name = binding.name.as_str();
         let scope::BindingInitializer { value, widths } = self
             .block_initializer(
                 Some(name),
@@ -5024,6 +5049,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let constexpr = value.has_constant_inputs(&self.constexpr_names);
         let constant = self.fold_constant(&value, constexpr);
         declare(&mut self.names, name)?;
+        self.record_binding(binding, &value.ty);
         self.values.insert(name.to_owned(), value.ty.clone());
         if constexpr {
             self.constexpr_names.insert(name.to_owned());
@@ -5970,8 +5996,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 && self.structs.definition(name)?.fields.len() == supplied.len()
             {
                 self.decls
-                    .warnings
+                    .observations
                     .borrow_mut()
+                    .warnings
                     .record_useless_splat(owner, splat.position);
             }
             if supplied.is_empty() {

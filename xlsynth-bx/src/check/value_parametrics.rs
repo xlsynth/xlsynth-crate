@@ -2053,12 +2053,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         // and assertion operands. Only the nominal type is a witness.
         let start = self.statements.len();
         let operands = self.assert_operands.take();
-        let result = (|| {
-            let prefix = self.struct_prefix(name, literal.args)?;
+        let (result, _) = self.capture_binding_types(|checker| {
+            let prefix = checker.struct_prefix(name, literal.args)?;
             let source = StructApplication::Applied(name, &prefix);
             let row = struct_field_map(source, literal.fields)?;
-            self.infer_struct_rows(source, template, [&row], child_types)
-        })();
+            checker.infer_struct_rows(source, template, [&row], child_types)
+        });
         self.assert_operands = operands;
         self.discard_temporary_statements(start);
         match result {

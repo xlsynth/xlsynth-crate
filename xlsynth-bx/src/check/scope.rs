@@ -1899,7 +1899,7 @@ impl BodyChecker<'_, '_> {
             value
         };
         let value = self.share_scoped_value(value);
-        self.bind_scoped_value(&binding.name, value, widths, saved);
+        self.bind_scoped_let(binding, value, widths, saved);
     }
 
     /// Tuple patterns alone can recurse. Walk their existing types in place
