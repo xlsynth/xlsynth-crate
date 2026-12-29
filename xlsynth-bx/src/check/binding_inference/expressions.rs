@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::conditions::ScalarConstant;
+//! Collect expression constraints and bind lexical names for constexpr probes.
+
+use super::conditions::{ScalarConstant, TypedConstant};
 use super::{BindingInference, InferredLiteral, Member, StructUse, Term};
 use crate::ast::{
     BinaryOp, BindingPattern, Expr, ForIterable, ForLoop, ForSyntax, Function, LetBinding,
     MatchPattern, ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
 };
 use crate::infer_literal::has_common_bit_type;
-use crate::typed::{TypedExpr, TypedExprKind, bits};
+use crate::typed::bits;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use xlsynth_pir::{IrValue, ir_value_utils::ir_bits_to_usize};
@@ -34,9 +36,9 @@ impl Local {
             ty: term,
             boolean: value.to_bool().ok(),
             dimension: value.as_bits().ok().and_then(ir_bits_to_usize),
-            constant: Some(Box::new(ScalarConstant::Known(TypedExpr {
+            constant: Some(Box::new(ScalarConstant::Known(TypedConstant {
                 ty: ty.clone(),
-                kind: TypedExprKind::Literal(value.clone()),
+                value: value.clone(),
             }))),
         }
     }
@@ -229,9 +231,9 @@ impl BindingInference<'_, '_> {
         if !pending.is_empty()
             && self.uses_scalar_context
             && let Some((expr, annotation)) = inherited
-            && let Some(ScalarConstant::Known(TypedExpr {
+            && let Some(ScalarConstant::Known(TypedConstant {
                 ty: Type::Named(name),
-                kind: TypedExprKind::Literal(IrValue::Tuple(values)),
+                value: IrValue::Tuple(values),
             })) = self.scalar_initializer(ty, expr, annotation)
             && let Some(def) = self
                 .structs
@@ -282,10 +284,7 @@ impl BindingInference<'_, '_> {
             }
         });
         let constant = match &constant {
-            Some(ScalarConstant::Known(TypedExpr {
-                ty,
-                kind: TypedExprKind::Literal(value),
-            })) => Some((ty, value)),
+            Some(ScalarConstant::Known(TypedConstant { ty, value })) => Some((ty, value)),
             _ => None,
         };
         // When the ordinary checker retains constexpr prerequisites, each
@@ -831,13 +830,11 @@ impl BindingInference<'_, '_> {
                 };
                 let arm = &arms[selected];
                 self.scoped(|this| {
-                    if arm.has_bindings()
-                        && let TypedExprKind::Literal(value) = &constant.kind
-                    {
+                    if arm.has_bindings() {
                         this.match_pattern(
                             &arm.patterns[0],
                             subject_type,
-                            Some((&constant.ty, value)),
+                            Some((&constant.ty, &constant.value)),
                         );
                     }
                     this.expr(&arm.value, binding)
