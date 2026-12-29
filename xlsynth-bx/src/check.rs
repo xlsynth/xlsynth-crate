@@ -8297,6 +8297,145 @@ fn fold(seed: (u8, u8)) -> (u8, u8) {
     }
 
     #[test]
+    fn uniform_output_cycle_applies_to_each_field() {
+        check_tap("@1", "Ports { saved: q, live: q }").unwrap();
+        assert_eq!(
+            check_tap("@1", TAP_PORTS).unwrap_err(),
+            "block 'tap': output 'live': expected cycle 1, got cycle 0"
+        );
+    }
+
+    #[test]
+    fn uniform_output_cycle_can_check_an_aggregate_input_as_a_whole() {
+        let source = r#"
+struct Ports { saved: u8, live: u8 }
+block pass(clk, p: Ports @1) -> Ports @1 { p }
+"#;
+        check_timing(source).unwrap();
+    }
+
+    #[test]
+    fn field_projection_inherits_the_aggregate_cycle() {
+        let check_pick = |cycle| {
+            let source = format!(
+                r#"
+struct Ports {{ saved: u8, live: u8 }}
+block pick(clk, p: Ports @1) -> u8 @{cycle} {{ p.saved }}
+"#
+            );
+            check_timing(&source)
+        };
+        check_pick(1).unwrap();
+        assert_eq!(
+            check_pick(0).unwrap_err(),
+            "block 'pick': expected cycle 0, got cycle 1"
+        );
+    }
+
+    #[test]
+    fn field_projection_follows_the_selected_initializer() {
+        let check_pick = |field, cycle| {
+            let source = format!(
+                r#"
+struct Ports {{ saved: u8, live: u8 }}
+struct Envelope {{ tag: u8, ports: Ports }}
+block pick(clk, x: u8) -> u8 @{cycle} {{
+    reg q: u8;
+    q := x;
+    let fields = Ports {{ saved: q, live: x }};
+    let envelope = Envelope {{ tag: x, ports: fields }};
+    let p = envelope;
+    p.ports.{field}
+}}
+"#
+            );
+            check_timing(&source)
+        };
+        check_pick("saved", 1).unwrap();
+        check_pick("live", 0).unwrap();
+        assert_eq!(
+            check_pick("live", 1).unwrap_err(),
+            "block 'pick': expected cycle 1, got cycle 0"
+        );
+    }
+
+    #[test]
+    fn field_projection_adds_the_register_cycle() {
+        let check_pick = |saved| {
+            let source = format!(
+                r#"
+struct Ports {{ saved: u8, live: u8 }}
+block pick(clk, x: u8) -> Ports @(saved: 2, live: 1) {{
+    reg q: u8;
+    reg p: Ports;
+    q := x;
+    p := Ports {{ saved: {saved}, live: x }};
+    Ports {{ saved: p.saved, live: p.live }}
+}}
+"#
+            );
+            check_timing(&source)
+        };
+        check_pick("q").unwrap();
+        // Feedback detection is at register granularity, even when only
+        // one field depends on a different field from the previous cycle.
+        for saved in ["p.saved", "p.live"] {
+            assert_eq!(
+                check_pick(saved).unwrap_err(),
+                "block 'pick': register feedback is unsupported in timed blocks"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_output_cycles_match_fields_by_port_name() {
+        check_tap("@(live: 0, saved: 1)", TAP_PORTS).unwrap();
+        assert_eq!(
+            check_tap("@(live: 0, saved: 0)", TAP_PORTS).unwrap_err(),
+            "block 'tap': output 'saved': expected cycle 0, got cycle 1"
+        );
+    }
+
+    #[test]
+    fn forwarding_a_registered_struct_checks_the_same_fields_as_rebuilding_it() {
+        for result in ["q", "Payload { data: q.data, tag: q.tag }"] {
+            let source = format!(
+                r#"
+struct Payload {{ data: u8, tag: u8 }}
+struct Bus {{ payload: Payload }}
+block b(clk, x: u8) -> Bus @1 {{
+    reg q: Payload;
+    q := Payload {{ data: x, tag: u8:7 }};
+    Bus {{ payload: {result} }}
+}}
+"#
+            );
+            assert_eq!(
+                check_timing(&source).unwrap_err(),
+                "block 'b': output 'payload': cannot infer output cycle for this expression"
+            );
+            check_timing(&source.replace("tag: u8:7", "tag: x")).unwrap();
+        }
+    }
+
+    #[test]
+    fn forwarding_a_registered_tuple_field_uses_its_write_enable() {
+        let source = r#"
+struct Bus { payload: (u8, u8) }
+block b(clk, en: bool @2, x: u8 @2) -> Bus @3 {
+    reg q: (u8, (u8, u8));
+    if en { q := (x, (x, u8:7)); }
+    Bus { payload: q.1 }
+}
+"#;
+        check_timing(source).unwrap();
+        assert_eq!(
+            check_timing(&source.replace("if en", "if true")).unwrap_err(),
+            "block 'b': output 'payload': cannot infer output cycle for this expression"
+        );
+    }
+
+    #[test]
     fn long_timing_dependencies_are_independent_of_operand_order() {
         let mut aliases = String::from("let v0 = x;");
         let mut pipeline = String::from("reg q0: u8; q0 := x;");
@@ -8316,6 +8455,26 @@ fn fold(seed: (u8, u8)) -> (u8, u8) {
         assert_eq!(
             check_timing(&source.replace("@256", "@255")).unwrap_err(),
             "block 'b': expected cycle 255, got cycle 256"
+        );
+    }
+
+    #[test]
+    fn per_port_timing_follows_aggregate_let_bindings() {
+        let result = "let ports = Ports { saved: q, live: x }; let result = ports; result";
+        check_tap("@(saved: 1, live: 0)", result).unwrap();
+    }
+
+    #[test]
+    fn per_port_timing_projects_a_returned_register() {
+        let result = r#"
+    reg p: Ports;
+    p := Ports { saved: q, live: x };
+    p
+"#;
+        check_tap("@(live: 1, saved: 2)", result).unwrap();
+        assert_eq!(
+            check_tap("@(live: 1, saved: 1)", result).unwrap_err(),
+            "block 'tap': output 'saved': expected cycle 1, got cycle 2"
         );
     }
 
@@ -8514,6 +8673,22 @@ block b(clk, en: bool, x: u8, late_en: bool @1, y: u8 @1)
         assert_eq!(
             check_timing(&source.replace("y: u8 @1", "y: u8 @0")).unwrap_err(),
             "block 'b': sel combines cycle 1 with cycle 0"
+        );
+    }
+
+    #[test]
+    fn field_projection_checks_the_register_write_guard() {
+        let source = r#"
+struct Ports { saved: u8 }
+block capture(clk, en: bool @1, x: u8 @2) -> u8 @3 {
+    reg q: Ports;
+    if en { q := Ports { saved: x }; }
+    q.saved
+}
+"#;
+        assert_eq!(
+            check_timing(source).unwrap_err(),
+            "block 'capture': write to 'q' has guard at cycle 1 and data at cycle 2"
         );
     }
 

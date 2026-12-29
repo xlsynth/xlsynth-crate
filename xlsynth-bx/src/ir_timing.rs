@@ -5,13 +5,14 @@
 //! A register's stage describes its normal update path. Holding or resetting
 //! the register does not guarantee fresh data or a particular transaction.
 
-use xlsynth_pir::ir::{Block, NodePayload, Unop};
+use std::rc::Rc;
+use xlsynth_pir::ir::{Block, NodePayload as Op, NodeRef, Unop};
 use xlsynth_pir::ir_utils::{get_sccs, operands};
 
-use crate::ast::OutputCycles;
+use crate::ast::{OutputCycles, Type};
 use crate::typed::CheckedBlock;
 
-/// Either a value belongs to a particular cycle, or it is a constant.
+/// A constant fits any stage, but does not establish a register's input cycle.
 #[derive(Clone, Copy)]
 enum Timing {
     Cycle(u64),
@@ -19,35 +20,75 @@ enum Timing {
 }
 
 impl Timing {
-    /// Combine values used together: cycles must agree, and constants fit any
-    /// cycle.
-    fn join(a: Option<Self>, b: Option<Self>) -> Result<Option<Self>, (u64, u64)> {
-        match (a, b) {
-            // x@0 and y@1 cannot be used by the same operation.
-            (Some(Self::Cycle(a)), Some(Self::Cycle(b))) if a != b => Err((a, b)),
-            // x@2 + 1 is @2; combining two constants stays constant.
-            (Some(Self::Constant), other) | (other, Some(Self::Constant)) => Ok(other),
-            // Both cycles are known and equal.
-            (Some(a), Some(_)) => Ok(Some(a)),
-            // At least one value has unknown timing.
-            _ => Ok(None),
+    /// Values consumed by the same operation must arrive together.
+    fn join(self, other: Self, op: &str) -> Result<Self, String> {
+        match (self, other) {
+            (Self::Cycle(a), Self::Cycle(b)) if a != b => {
+                Err(format!("{op} combines cycle {a} with cycle {b}"))
+            }
+            (Self::Constant, other) => Ok(other),
+            _ => Ok(self),
+        }
+    }
+
+    /// Data and enable must meet at the same edge.
+    fn capture(self, register: &str, enable: Self) -> Result<Option<Self>, String> {
+        let cycle = match (self, enable) {
+            (Self::Cycle(data), Self::Cycle(guard)) if data != guard => {
+                return Err(format!(
+                    "write to '{register}' has guard at cycle {guard} and data at cycle {data}"
+                ));
+            }
+            (Self::Cycle(cycle), _) | (_, Self::Cycle(cycle)) => cycle,
+            (Self::Constant, Self::Constant) => return Ok(None),
+        };
+        let next = cycle
+            .checked_add(1)
+            .ok_or_else(|| format!("cycle offset overflow at '{register}'"))?;
+        Ok(Some(Self::Cycle(next)))
+    }
+}
+
+/// Tuple fields can travel through different pipeline stages. Join them
+/// only when an operation consumes the whole value.
+#[derive(Clone)]
+enum Value {
+    Wire(Timing),
+    Fields(Rc<[Value]>),
+    Untimed,
+}
+
+impl Value {
+    /// An operation consuming a tuple uses all of its fields together.
+    fn stage(&self) -> Result<Timing, String> {
+        match self {
+            Self::Wire(stage) => Ok(*stage),
+            Self::Fields(fields) => fields.iter().try_fold(Timing::Constant, |stage, field| {
+                stage.join(field.stage()?, "tuple")
+            }),
+            Self::Untimed => Err("cannot infer output cycle for this expression".into()),
+        }
+    }
+
+    /// The same write enable guards every field in a register.
+    fn capture(&self, register: &str, enable: Timing) -> Result<Self, String> {
+        match self {
+            Self::Fields(fields) => fields
+                .iter()
+                .map(|field| field.capture(register, enable))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|fields| Self::Fields(fields.into())),
+            Self::Wire(data) => Ok(data
+                .capture(register, enable)?
+                .map_or(Self::Untimed, Self::Wire)),
+            Self::Untimed => Ok(Self::Untimed),
         }
     }
 }
 
-/// If q captures a value at @N, reading q gives @N+1.
-fn register_cycle(register: &str, input_cycle: u64) -> Result<u64, String> {
-    input_cycle
-        .checked_add(1)
-        .ok_or_else(|| format!("cycle offset overflow at '{register}'"))
-}
-
 /// Check a verified, annotated block before optimization.
 pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), String> {
-    // Give every IR node a slot. Start with None (we do not know its cycle),
-    // then fill in the input cycles from annotations like `x: u32 @2`.
-    let mut timings = vec![None; block.nodes.len()];
-
+    let mut values = vec![Value::Untimed; block.nodes.len()];
     for input in block.input_ports() {
         if block
             .reset
@@ -61,7 +102,7 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
             .get(block.port_name(input))
             .copied()
             .unwrap_or(0);
-        timings[input.index] = Some(Timing::Cycle(cycle));
+        values[input.index] = Value::Wire(Timing::Cycle(cycle));
     }
 
     // Build the read/write lookup once for all registers in this block.
@@ -76,7 +117,7 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
     // its write to have been visited: q := x + y must check the addition
     // before assigning q its cycle. This adds an edge only to our traversal.
     let write_dependency = |node_ref| match &block.get_node(node_ref).payload {
-        NodePayload::RegisterRead { register } => registers.unique_write(register).ok(),
+        Op::RegisterRead { register } => registers.unique_write(register).ok(),
         _ => None,
     };
     let groups = get_sccs(&block.graph, write_dependency).map_err(|error| error.to_string())?;
@@ -85,37 +126,26 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
         if group.cyclic {
             return Err("register feedback is unsupported in timed blocks".into());
         }
-        let node_ref = group.nodes[0];
-        let node = block.get_node(node_ref);
-
-        timings[node_ref.index] = match &node.payload {
-            // `u32:1` is available in every cycle.
-            NodePayload::Literal(_) => Some(Timing::Constant),
-            NodePayload::Unop(Unop::Not, arg) if Some(*arg) == active_low_reset_port => {
-                // BX normalizes an active-low reset with !rst_n. This is
-                // still a reset control, not a value with a pipeline cycle.
-                // Leave its timing unknown if ordinary logic uses it.
+        let id = group.nodes[0];
+        let op = &block.get_node(id).payload;
+        let value = |arg: &NodeRef| &values[arg.index];
+        let stage = |arg: &NodeRef| value(arg).stage();
+        values[id.index] = match op {
+            Op::Nil | Op::InputPort { .. } | Op::OutputPort { .. } | Op::RegisterWrite { .. } => {
                 continue;
             }
-            // All changing operands of a combinational operation must align.
-            op @ (NodePayload::Binop(..)
-            | NodePayload::Nary(..)
-            | NodePayload::Unop(..)
-            | NodePayload::BitSlice { .. }
-            | NodePayload::ZeroExt { .. }
-            | NodePayload::SignExt { .. }
-            | NodePayload::PrioritySel { .. }
-            | NodePayload::Sel { .. }) => operands(op)
-                .iter()
-                .try_fold(Some(Timing::Constant), |cycle, operand| {
-                    Timing::join(cycle, timings[operand.index])
-                })
-                .map_err(|(a, b)| {
-                    format!("{} combines cycle {a} with cycle {b}", op.get_operator())
-                })?,
-            NodePayload::RegisterRead { register } => {
+            Op::Literal(_) => Value::Wire(Timing::Constant),
+            Op::Tuple(fields) => {
+                Value::Fields(fields.iter().map(|arg| value(arg).clone()).collect())
+            }
+            Op::TupleIndex { tuple, index } => match value(tuple) {
+                Value::Fields(fields) => fields[*index].clone(),
+                // Aggregate input ports have a single stage for all fields.
+                other => other.clone(),
+            },
+            Op::RegisterRead { register } => {
                 let write = registers.unique_write(register)?;
-                let NodePayload::RegisterWrite {
+                let Op::RegisterWrite {
                     arg,
                     load_enable,
                     reset,
@@ -124,64 +154,45 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
                 else {
                     unreachable!("register lookup returned a non-write node");
                 };
-
-                // No reset is fine, and the block's designated reset port
-                // does not need to align with the data. A different signal,
-                // such as rst | error, may have timing requirements we do
-                // not know how to check yet.
                 if let Some(signal) = reset
                     && block.reset.as_ref().map(|reset| reset.port) != Some(*signal)
                 {
                     return Err(format!("unsupported reset on register '{register}'"));
                 }
-
-                let data = timings[arg.index];
-                let capture = match load_enable {
-                    // `if en { q := x; }`: en and x meet before the edge.
-                    Some(enable) => Timing::join(data, timings[enable.index]).map_err(
-                        |(data, enable)| {
-                            format!(
-                                "write to '{register}' has guard at cycle {enable} and data at cycle {data}"
-                            )
-                        },
-                    )?,
-                    None => data,
-                };
-
-                match capture {
-                    // If q captures x@2, q is @3.
-                    Some(Timing::Cycle(cycle)) => {
-                        Some(Timing::Cycle(register_cycle(register, cycle)?))
-                    }
-                    // A constant alone gives us no starting cycle to count
-                    // from, and an unknown input stays unknown.
-                    Some(Timing::Constant) | None => None,
-                }
+                let guard = load_enable
+                    .as_ref()
+                    .map(stage)
+                    .transpose()?
+                    .unwrap_or(Timing::Constant);
+                value(arg).capture(register, guard)?
             }
-            NodePayload::RegisterWrite { .. } => {
-                // A verified block has one read for every register. That read
-                // checks this write's data and adds the register's cycle.
+            Op::Unop(Unop::Identity, arg) => value(arg).clone(),
+            Op::Unop(Unop::Not, arg) if Some(*arg) == active_low_reset_port => {
+                // BX normalizes an active-low reset with !rst_n. This is
+                // still a reset control, not a value with a pipeline cycle.
+                // Leave its timing unknown if ordinary logic uses it.
                 continue;
             }
-            NodePayload::Nil | NodePayload::InputPort { .. } | NodePayload::OutputPort { .. } => {
-                // Nil is an empty graph slot (index 0, or a deleted node),
-                // not hardware. Inputs were handled above; outputs are
-                // checked below against the values connected to them.
-                continue;
+            Op::Binop(..)
+            | Op::Nary(..)
+            | Op::Unop(..)
+            | Op::BitSlice { .. }
+            | Op::ZeroExt { .. }
+            | Op::SignExt { .. }
+            | Op::PrioritySel { .. }
+            | Op::Sel { .. } => {
+                let result = operands(op).iter().try_fold(Timing::Constant, |acc, arg| {
+                    acc.join(stage(arg)?, op.get_operator())
+                })?;
+                Value::Wire(result)
             }
-            op => {
+            _ => {
                 return Err(format!(
                     "unsupported timing operation '{}'",
                     op.get_operator()
                 ));
             }
         };
-        if timings[node_ref.index].is_none() {
-            return Err(format!(
-                "cannot infer cycle for {}",
-                node.payload.get_operator()
-            ));
-        }
     }
 
     let expected = contract.output_cycles.as_ref().expect("annotated block");
@@ -190,34 +201,36 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
         if contract.is_invariant && index != 0 {
             break;
         }
-        let (cycle, label) = match expected {
-            OutputCycles::Uniform(cycle) => (*cycle, String::new()),
-            OutputCycles::ByPort(ports) => {
-                let name = if contract.is_invariant {
-                    "out"
-                } else {
-                    block.port_name(output)
-                };
-                let stage = ports
-                    .get(name)
-                    .ok_or_else(|| format!("missing stage for output '{name}'"))?;
-                (*stage, format!("output '{name}': "))
-            }
+
+        let name = if contract.is_invariant {
+            "out"
+        } else {
+            block.port_name(output)
+        };
+        let cycle = match expected {
+            OutputCycles::Uniform(cycle) => *cycle,
+            OutputCycles::ByPort(ports) => *ports
+                .get(name)
+                .ok_or_else(|| format!("missing stage for output '{name}'"))?,
             OutputCycles::CaseCall { .. } => {
                 return Err("case-dependent output stages are unsupported".into());
             }
         };
+        let label = if matches!(contract.result, Type::Named(_) | Type::Tuple(_))
+            || matches!(expected, OutputCycles::ByPort(_))
+        {
+            format!("output '{name}': ")
+        } else {
+            String::new()
+        };
         let value = block.output_value(output);
-        match timings[value.index] {
-            Some(Timing::Cycle(actual)) if actual != cycle => {
-                return Err(format!("{label}expected cycle {cycle}, got cycle {actual}"));
-            }
-            Some(Timing::Cycle(_) | Timing::Constant) => {}
-            None => {
-                return Err(format!(
-                    "{label}cannot infer output cycle for this expression"
-                ));
-            }
+        let stage = values[value.index]
+            .stage()
+            .map_err(|error| format!("{label}{error}"))?;
+        if let Timing::Cycle(actual) = stage
+            && actual != cycle
+        {
+            return Err(format!("{label}expected cycle {cycle}, got cycle {actual}"));
         }
     }
     Ok(())

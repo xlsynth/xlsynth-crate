@@ -273,6 +273,21 @@ pub block sample(clk, x: records::Record<u8>, flags: bool[2]) -> records::Record
 }
 
 #[test]
+fn struct_update_checks_timing_per_field() -> Result<(), String> {
+    let source = r#"
+struct Ports { valid: bool, data: u8, tag: u16 }
+
+#[allow(combinational_block)]
+pub block sample(clk, choose: bool, a: Ports, b: Ports, valid_in: bool @1)
+    -> Ports @(valid: 1, data: 0, tag: 0) {
+    Ports { valid: valid_in, ..if choose { a } else { b } }
+}
+"#;
+    compile(source, empty_package("sample"), ResetBehavior::default())?;
+    Ok(())
+}
+
+#[test]
 fn imported_struct_splat_accepts_template_and_alias_context() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     fs::write(

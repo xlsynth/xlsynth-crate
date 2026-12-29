@@ -2356,6 +2356,7 @@ block delay(clk, x: u8 @INPUT) -> u8 @SAVED {
 }
 ```
 
+The same names work in per-port annotations such as `@(live: INPUT, saved: SAVED)`.
 The constant must be an unsigned integer whose value fits in `u64`. BX treats
 `bool` and `u1` alike here, so `false` gives stage 0 and `true` gives stage 1.
 Put arithmetic or calls to pure BX helpers in the constant initializer.
@@ -2402,8 +2403,22 @@ does not prove that they belong to the same transaction. A stage-1 output can
 also come from a stage-1 input rather than a register inside the block, and a
 constant can fit any stage.
 
-The checker supports scalar arithmetic, logic, selects and registers. Other
-operations, including tuple projections and array indexing, report an error.
+The checker follows combinational operators, selects, tuples and register
+writes in the lowered circuit. A literal or folded constant fits any stage.
+Unsupported operations such as `array_index` produce an error in an
+annotated block rather than silently skipping the contract.
+
+A uniform result such as `-> Ports @1` checks every output port at stage 1.
+For different stages, use `-> Ports @(live: 0, saved: 1)` and list every
+output port. A tuple's port names are `out_0`, `out_1`, and so on. A field
+read such as `p.saved` follows that field's driver. Each aggregate input
+supplies a single stage shared by its fields.
+
+A whole registered struct or tuple is checked field by field. For example,
+with `x: u8 @0` and `q := Payload { data: x, tag: u8:7 };`, `q.data` is
+`@1`. The literal supplies no stage for `q.tag`, so forwarding all of `q`
+cannot establish `@1`. If an `@0` enable guards that write, it supplies the
+stage for capturing the tag and both fields are `@1`.
 
 Stage checking is local to one block. Instances of child blocks are not
 supported inside a timed block. Stages must be fixed and feed-forward. An
