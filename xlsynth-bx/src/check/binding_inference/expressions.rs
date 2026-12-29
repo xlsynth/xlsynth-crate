@@ -186,7 +186,7 @@ impl BindingInference<'_, '_> {
             ForIterable::Array(value) => {
                 let arr = self.expr(value, None);
                 let root = self.root(arr);
-                let nonempty = self.nodes[root.0].array_size.map(|n| n != 0);
+                let nonempty = self.nodes[root.0].shape.array_size().map(|n| n != 0);
                 (arr, nonempty)
             }
             ForIterable::Range {
@@ -200,8 +200,7 @@ impl BindingInference<'_, '_> {
                 let count = self
                     .range_length(start, limit, *inclusive)
                     .or_else(|| (start == limit).then_some(usize::from(*inclusive)));
-                let array = self.array(lo);
-                self.nodes[array.0].array_size = count;
+                let array = self.array(lo, count);
                 (array, count.map(|n| n != 0))
             }
         }
@@ -210,7 +209,7 @@ impl BindingInference<'_, '_> {
     /// Map produces one output element per input, even when a later use
     /// supplies the array length.
     pub(super) fn mapped_array(&mut self, input: Term, element: Term) -> Term {
-        let output = self.array(element);
+        let output = self.array(element, None);
         self.same_width.push((input, output));
         output
     }
@@ -324,14 +323,15 @@ impl BindingInference<'_, '_> {
                 }
                 BindingPattern::Tuple(fields) => {
                     let root = self.root(ty);
-                    if self.nodes[root.0].arity.is_none() && !fields.contains(&BindingPattern::Rest)
+                    if self.nodes[root.0].shape.arity().is_none()
+                        && !fields.contains(&BindingPattern::Rest)
                     {
                         let members: Vec<_> = fields.iter().map(|_| self.fresh()).collect();
                         let shape = self.tuple(&members);
                         self.same(ty, shape);
                     }
                     let root = self.root(ty);
-                    let arity = self.nodes[root.0].arity;
+                    let arity = self.nodes[root.0].shape.arity();
                     let mut rest = false;
                     for (i, field) in fields.iter().enumerate() {
                         if matches!(field, BindingPattern::Rest) {
@@ -714,16 +714,14 @@ impl BindingInference<'_, '_> {
                     let value = self.expr(field, binding);
                     self.same(element, value);
                 }
-                let result = self.array(element);
-                if !matches!(
+                let ellipsis = matches!(
                     expr,
                     Expr::ArrayLiteral {
                         has_ellipsis: true,
                         ..
                     }
-                ) {
-                    self.nodes[result.0].array_size = Some(fields.len());
-                }
+                );
+                let result = self.array(element, (!ellipsis).then_some(fields.len()));
                 if let Expr::ArrayLiteral {
                     annotation: Some(ty),
                     ..
@@ -756,7 +754,7 @@ impl BindingInference<'_, '_> {
                 };
                 let root = self.root(receiver);
                 let result = self.fresh();
-                if let Some(Type::Named(record)) = &self.nodes[root.0].nominal {
+                if let Some(Type::Named(record)) = self.nodes[root.0].shape.nominal() {
                     let callee = Function::method_name(record, name);
                     self.call(&callee, &[], &terms, Some((expr, args)), result);
                 }
@@ -887,9 +885,8 @@ impl BindingInference<'_, '_> {
                 let lo = self.expr(start, binding);
                 let hi = self.expr(limit, binding);
                 self.same(lo, hi);
-                let array = self.array(lo);
-                self.nodes[array.0].array_size = self.range_length(start, limit, *inclusive);
-                array
+                let count = self.range_length(start, limit, *inclusive);
+                self.array(lo, count)
             }
             Expr::Map(map) => {
                 let (array, _) = self.iterable(&map.iterable);
@@ -1051,7 +1048,7 @@ impl BindingInference<'_, '_> {
             }
             MatchPattern::Tuple(fields) => {
                 let root = self.root(subject);
-                let arity = self.nodes[root.0].arity;
+                let arity = self.nodes[root.0].shape.arity();
                 let mut rest = false;
                 for (i, field) in fields.iter().enumerate() {
                     if matches!(field, MatchPattern::Rest) {

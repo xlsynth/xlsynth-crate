@@ -530,8 +530,8 @@ impl<'m> BindingInference<'_, 'm> {
     ) -> Option<TypedConstant> {
         let root = self.root(ty).0;
         let nominal = self.nodes[root]
-            .nominal
-            .as_ref()
+            .shape
+            .nominal()
             .filter(|ty| matches!(ty, Type::Named(_)))
             .cloned();
         // The result term also identifies records returned from a scope or

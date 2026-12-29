@@ -10,6 +10,7 @@ use std::rc::Rc;
 use super::conditions::TypedConstant;
 use super::dimensions::BuiltinWidthConstraint;
 use super::expressions::Local;
+use super::lattice::Shape;
 use super::{BindingInference, BodyChecker, ImportResolver, Member, StructTable, StructUse, Term};
 use crate::ast::{
     CallParametricRef, CallbackParam, Expr, Param, ParametricBinding, SourceNode,
@@ -435,9 +436,7 @@ impl ReflectedImport {
             }
             Type::Array { element, size } => {
                 let element = self.child(inference, Member::Element, element)?;
-                let term = inference.array(element);
-                inference.nodes[term.0].array_size = Some(*size);
-                Some(term)
+                Some(inference.array(element, Some(*size)))
             }
             Type::Named(name) | Type::Enum { name, .. } => {
                 if let Some(&term) = self.records.get(name) {
@@ -574,7 +573,7 @@ impl<'m> BindingInference<'_, 'm> {
 
     fn require_bits(&mut self, term: Term, sign: Option<bool>, width: Option<usize>) {
         let root = self.root(term);
-        if !self.nodes[root.0].is_bits {
+        if !self.nodes[root.0].shape.is_bits() {
             let scalar = self.fresh_bits();
             self.same(term, scalar);
         }
@@ -1047,9 +1046,7 @@ impl<'m> BindingInference<'_, 'm> {
             }
             Type::Array { element, size } => {
                 let element = self.native_signature_term(element, arguments, actuals);
-                let term = self.array(element);
-                self.nodes[term.0].array_size = Some(*size);
-                term
+                self.array(element, Some(*size))
             }
             Type::Named(_) | Type::Enum { .. } => {
                 let lookup = self.type_probe.as_ref().and_then(|probe| {
@@ -1680,7 +1677,7 @@ impl<'m> BindingInference<'_, 'm> {
         {
             self.type_probe = None;
         }
-        self.nodes[root].nominal = Some(ty.clone());
+        self.nodes[root].shape.set_nominal(ty.clone());
         Some(ty)
     }
 
@@ -1779,8 +1776,8 @@ impl<'m> BindingInference<'_, 'm> {
             }
             Type::Array { element, .. } | Type::ParametricArray { element, .. } => {
                 let element = self.formal(element, bindings);
-                let array = self.array(element);
-                self.nodes[array.0].array_size = match ty {
+                let array = self.array(element, None);
+                let size = match ty {
                     Type::Array { size, .. } => Some(*size),
                     Type::ParametricArray { size, .. } => {
                         self.link_size(array, size, bindings);
@@ -1788,6 +1785,7 @@ impl<'m> BindingInference<'_, 'm> {
                     }
                     _ => unreachable!(),
                 };
+                self.nodes[array.0].shape.constrain(Shape::Array(size));
                 array
             }
             Type::ParametricBits { signed, width } => {
