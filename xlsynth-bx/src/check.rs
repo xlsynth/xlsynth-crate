@@ -13,13 +13,17 @@ use xlsynth_pir::{IrBits, IrValue};
 
 use crate::ImportOptions;
 use crate::ast::{
-    BinaryOp, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock, ExternFn,
-    ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm, MatchPattern,
-    Module, Param, SourceNode, SourcePosition, SourceSpan, StatementOrigin, Stmt, StructArgument,
-    StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
+    BinaryOp, BindingName, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock,
+    ExternFn, ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm,
+    MatchPattern, Module, Param, SourceNode, SourcePosition, SourceSpan, StatementOrigin, Stmt,
+    StructArgument, StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
+};
+use crate::bx_import::library_subject;
+use crate::constexpr::{
+    ConstantBinding, ConstantCallees, ConstantFailure, ConstantFunctions, ConstantUse,
 };
 use crate::dslx_import::ImportResolver;
-use crate::import_structs::ImportBackend;
+use crate::import_structs::{CapturedSources, ImportBackend, TypeCapture};
 use crate::infer_literal::{
     CommonTypeHint, ContextOperands, InferredBindings, WidthLookup, binding_widths,
     check_argument_widths, check_match_operand_width, check_result_width, common_type_hint,
@@ -27,7 +31,6 @@ use crate::infer_literal::{
     minimum_operand_type, minimum_type, projected_type_compatible, unify_inferred_members,
 };
 use crate::parser::{character_or_bool_digits, explicit_width_hint};
-use crate::warnings::WarningCollector;
 mod binding_inference;
 mod builtin_arrays;
 mod builtin_calls;
@@ -36,6 +39,8 @@ pub(crate) use builtin_calls::{BUILTIN_PREFIX, is_call_builtin};
 mod callables;
 mod counted_for;
 mod enums;
+mod from_bits;
+mod function_assertions;
 mod function_specializations;
 mod generic_blocks;
 mod generic_inputs;
@@ -43,6 +48,7 @@ mod imported_parametrics;
 mod map;
 mod match_patterns;
 mod module_constants;
+mod observations;
 mod scope;
 pub(crate) use scope::TuplePatternLayout;
 mod source_patterns;
@@ -53,19 +59,19 @@ mod test_program;
 mod timing;
 mod tuple_match;
 mod unroll;
+mod validity;
 mod value_parametrics;
 
 pub use crate::builtin::BuiltinOp;
 pub use crate::typed::TypedMatchPattern as ScalarPattern;
 use crate::typed::{
-    BoundParametricValue, ConstantBinding, ConstantCallees, ConstantFailure, ConstantFunctions,
-    ConstantUse, TupleWork, TypedExprKind as K, array_storage_work, bits,
+    BoundParametricValue, TupleWork, TypedExprKind as K, array_storage_work, bits,
     check_materialization_work, repr_bits, scalar_value_work,
 };
 pub use crate::typed::{
     CheckedBinding, CheckedBlock, CheckedConstant, CheckedEnum, CheckedFunction, CheckedModule,
-    CheckedStmt, CheckedStmtKind, TypedExpr, TypedExprKind, TypedFor, TypedIterable, TypedMap,
-    TypedMatchArm, TypedMatchPattern,
+    CheckedStmt, CheckedStmtKind, CheckedValidityPath, TypedExpr, TypedExprKind, TypedFor,
+    TypedIterable, TypedMap, TypedMatchArm, TypedMatchPattern, ValidityRoot,
 };
 use callables::{BlockCallbackBinding, BlockCallbackFormal, BoundCallback};
 use counted_for::CarryContext;
@@ -74,6 +80,14 @@ use function_specializations::{
 };
 use generic_blocks::{Bindings, BlockPortTypes, TypeArgument};
 use module_constants::ModuleDimensions;
+use observations::{BindingTypes, CheckObservations, EditorContext};
+
+/// Context for a slice operand. Retain the expression that supplied the
+/// type so that even a nested helper invocation is elaborated only once.
+struct SliceContext<'e> {
+    ty: Type,
+    witness: Option<(&'e Expr, TypedExpr)>,
+}
 
 /// Render the common DSLX expressions used in a symbolic type annotation.
 struct Dimension<'e>(&'e Expr);
@@ -89,7 +103,7 @@ impl fmt::Display for Dimension<'_> {
             Expr::Binary { op, left, right } => {
                 write!(f, "({} {op} {})", Dimension(left), Dimension(right))
             }
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 write!(f, "{name}(")?;
                 for (index, arg) in args.iter().enumerate() {
                     if index != 0 {
@@ -202,11 +216,13 @@ pub fn output_ports(result: &Type, structs: &[StructDef]) -> Result<Vec<Param>, 
             .iter()
             .enumerate()
             .map(|(i, ty)| Param {
+                location: Default::default(),
                 name: format!("out_{i}"),
                 ty: ty.clone(),
             })
             .collect()),
         _ => Ok(vec![Param {
+            location: Default::default(),
             name: "out".into(),
             ty: result.clone(),
         }]),
@@ -256,6 +272,7 @@ enum IterationWitnessContext {
 
 /// A match subject and its patterns, checked independently of the result
 /// group. Each pattern group consumes exactly one checked arm value.
+#[derive(Clone)]
 struct MatchSelector {
     subject: TypedExpr,
     patterns: Vec<Vec<TypedMatchPattern>>,
@@ -766,6 +783,7 @@ impl<'m> BlockSpecializations<'m> {
                 .iter()
                 .map(|p| {
                     Ok(Param {
+                        location: p.location.clone(),
                         name: p.name.clone(),
                         ty: types.materialize_type_applications(
                             bindings.concrete_type(&p.ty)?,
@@ -830,6 +848,7 @@ struct FunctionInterface {
     /// in the specialization key.
     callback_indices: BTreeMap<String, usize>,
     local: bool,
+    public: bool,
 }
 
 /// A resolved callback signature and the cost of validating a new actual
@@ -881,11 +900,14 @@ fn bits_copy_work(bits: &IrBits) -> usize {
 #[derive(Default)]
 struct Declarations<'a> {
     body_spans: Option<&'a BTreeMap<String, BodySpans>>,
-    warnings: RefCell<WarningCollector<'a>>,
+    observations: RefCell<CheckObservations<'a>>,
     /// Pure tests observe IR contracts in discarded tuple fields and array
     /// iterables erased during unrolling.
     evaluate_pure_test_discards: bool,
     has_test_discards: Cell<bool>,
+    /// Only modules with lexical checks in ordinary functions can introduce
+    /// assertions through a named call, including an unspecialized template.
+    has_asserting_helpers: bool,
     /// A declaration, assertion or range bound may need the constexpr
     /// operands of any visible pure helper.
     needs_constexpr_operands: bool,
@@ -897,6 +919,9 @@ struct Declarations<'a> {
     block_clocks: BTreeMap<&'a str, bool>,
     zero_uses: Option<&'a BTreeMap<String, String>>,
     positions: BTreeMap<&'a str, usize>,
+    /// Method targets become known after lexical declaration-order checking.
+    /// None denotes the root module.
+    ordered_modules: BTreeSet<Option<&'a str>>,
     /// Canonical types evaluated in each alias's declaration scope.
     type_aliases: BTreeMap<&'a str, CheckedTypeAlias>,
     /// Aggregate type nodes copied when substituting transparent aliases.
@@ -1072,7 +1097,7 @@ fn lookup_use(
 /// we go.
 ///
 /// Bound the walk before cloning recursive types from AST callers. When
-/// capture is enabled, save imported struct annotations under their written
+/// capture is enabled, save imported type annotations under their written
 /// names before returning the resolved BX type.
 fn resolve_type<'m>(
     ty: &Type,
@@ -1109,6 +1134,12 @@ fn resolve_type<'m>(
             resolve_struct_application(ty, is_local, bindings, dimensions, types, remaining)
         }
         Type::Named(name) | Type::Applied { name, .. } => {
+            if name == "Self"
+                && matches!(ty, Type::Named(_))
+                && let Some(record) = dimensions.method_receiver
+            {
+                return Ok(Type::Named(record.to_owned()));
+            }
             if is_local(name) {
                 return Err(format!("'{name}' names a local value here"));
             }
@@ -1500,6 +1531,7 @@ fn resolve_fields<'m>(
         .iter()
         .map(|p| {
             Ok(Param {
+                location: p.location.clone(),
                 name: p.name.clone(),
                 ty: resolve_type(
                     &p.ty,
@@ -1538,6 +1570,7 @@ fn resolve_signature<'a, 'm>(
             MAX_ELABORATION_DEPTH,
         )?;
         resolved.push(Param {
+            location: p.location.clone(),
             name: p.name.clone(),
             ty,
         });
@@ -1598,16 +1631,28 @@ fn declare(names: &mut BTreeSet<String>, name: &str) -> Result<(), String> {
     }
 }
 
+/// Record a single driver in the scope that declared the wire.
+fn record_wire_driver(wires: &mut BTreeMap<String, bool>, name: &str) -> Result<(), String> {
+    let driven = wires
+        .get_mut(name)
+        .ok_or_else(|| format!("'{name}' is not a declared wire"))?;
+    if std::mem::replace(driven, true) {
+        return Err(format!("multiple drivers for wire '{name}'"));
+    }
+    Ok(())
+}
+
 /// DSLX installs these builtin bindings before parsing any module constants.
-/// Keep the spellings in sync with GetParametricBuiltins and
-/// GetIoObjectBuiltins in the pinned frontend. Sized type keywords are already
-/// excluded by the lexer.
+/// Keep the spellings in sync with GetParametricBuiltins in the pinned
+/// frontend. Sized type keywords are already excluded by the lexer.
 pub(crate) fn is_dslx_builtin_value(name: &str) -> bool {
     is_call_builtin(name)
         || crate::import_structs::is_token_builtin(name)
         || matches!(
             name,
             "all_ones!"
+                | "emit_fmt!"
+                | "emit_cells!"
                 | "map"
                 | "decode"
                 | "bit_count"
@@ -1627,12 +1672,11 @@ pub(crate) fn is_dslx_builtin_value(name: &str) -> bool {
         )
 }
 
-/// DSLX builtin types can qualify a member in an overwritten annotation.
+/// Only unconditional builtin types can qualify an otherwise unbound name.
+/// BX does not enable DSLX's `io_objects` feature, so names like `Source`
+/// require a declaration.
 pub(crate) fn is_dslx_builtin_type(name: &str) -> bool {
-    matches!(
-        name,
-        "token" | "Source" | "Sink" | "IOResult" | "ChannelConfig"
-    )
+    name == "token"
 }
 
 /// Collect unresolved local names that can refer to type parameters.
@@ -1786,6 +1830,9 @@ struct TypeShape {
     /// Sum of the IR type sizes of fields projected by a recursive tuple
     /// select. Array leaves are selected as single wires.
     projected_type_nodes: usize,
+    /// Sum of the result type sizes when constructing every aggregate and
+    /// scalar individually, including each array element in a derived decoder.
+    constructor_work: usize,
     /// Nodes in the source type copied during substitution.
     source_nodes: usize,
     /// Bytes in nominal names retained when this type is copied.
@@ -1838,14 +1885,9 @@ impl<'a> Declarations<'a> {
                 self.function_templates.insert(name, function);
             }
         }
-        let (params, result) = resolve_signature(
-            params,
-            result,
-            &names,
-            None,
-            self.module_dimensions(name),
-            types,
-        )?;
+        let mut dimensions = self.module_dimensions(name);
+        dimensions.method_receiver = local.and_then(Function::receiver_type);
+        let (params, result) = resolve_signature(params, result, &names, None, dimensions, types)?;
         let TypeResolver {
             resolver, structs, ..
         } = types;
@@ -1887,6 +1929,7 @@ impl<'a> Declarations<'a> {
                     .collect(),
                 callback_params,
                 local: local.is_some(),
+                public: local.is_some_and(|f| f.public),
             },
         );
         Ok(())
@@ -2059,6 +2102,30 @@ impl StructTable<'_> {
             .ok_or_else(|| unknown_declaration("struct", name))
     }
 
+    /// Resolve a source selector to its physical tuple index and member type.
+    fn field<'a>(&'a self, ty: &'a Type, name: &str) -> Result<(usize, &'a Type), String> {
+        match ty {
+            Type::Tuple(items) => {
+                let index: usize = name
+                    .parse()
+                    .map_err(|_| format!("invalid tuple field '{name}'"))?;
+                let ty = items
+                    .get(index)
+                    .ok_or_else(|| format!("tuple field {index} out of bounds"))?;
+                Ok((index, ty))
+            }
+            Type::Named(s) => self
+                .definition(s)?
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.name == name)
+                .map(|(index, field)| (index, &field.ty))
+                .ok_or_else(|| format!("unknown field '{s}.{name}'")),
+            other => Err(format!("cannot project field '{name}' from {other}")),
+        }
+    }
+
     fn validate_type(&self, ty: &Type) -> Result<(), String> {
         self.type_shape(ty, MAX_ELABORATION_DEPTH).map(|_| ())
     }
@@ -2104,6 +2171,7 @@ impl TypeShape {
         depth: 0,
         ir_nodes: 1,
         projected_type_nodes: 0,
+        constructor_work: 1,
         source_nodes: 1,
         name_bytes: 0,
     };
@@ -2148,6 +2216,10 @@ impl TypeShape {
                     depth: child.depth + 1,
                     ir_nodes: child.ir_nodes.saturating_add(1),
                     projected_type_nodes: 0,
+                    constructor_work: child
+                        .ir_nodes
+                        .saturating_add(1)
+                        .saturating_add(size.saturating_mul(child.constructor_work)),
                     source_nodes: child.source_nodes.saturating_add(1),
                     name_bytes: child.name_bytes,
                 }
@@ -2227,6 +2299,12 @@ impl TypeShape {
                 .checked_add(child.flat_bits)
                 .ok_or("packed type width overflow")?;
             shape.ir_nodes = shape.ir_nodes.saturating_add(child.ir_nodes);
+            // Each field contributes both its own construction and its
+            // copy in the resulting tuple's type.
+            shape.constructor_work = shape
+                .constructor_work
+                .saturating_add(child.ir_nodes)
+                .saturating_add(child.constructor_work);
             shape.projected_type_nodes = shape
                 .projected_type_nodes
                 .saturating_add(child.ir_nodes)
@@ -2373,7 +2451,7 @@ pub(crate) fn check_sources(
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    check_sources_with_tests(root, imports, options, None, |_| {}, None)
+    check_sources_with_roots(root, imports, options, CheckRoots::Module, |_| {}, None)
 }
 
 /// A checking failure with its originating declaration and optional body span.
@@ -2437,6 +2515,7 @@ pub(crate) fn check_sources_for_editor(
     options: &ImportOptions<'_>,
     root_path: &Path,
     body_spans: &BTreeMap<String, BodySpans>,
+    binding_types: &mut crate::EditorBindingTypes,
 ) -> Result<CheckedModule, crate::EditorDiagnostic> {
     let paths: BTreeMap<_, _> = imports
         .libraries
@@ -2452,8 +2531,12 @@ pub(crate) fn check_sources_for_editor(
         root,
         imports,
         options,
-        None,
-        Some(body_spans),
+        CheckRoots::Module,
+        Some(EditorContext {
+            root: root_path,
+            body_spans,
+            binding_types,
+        }),
         ImportCheck {
             backend: ImportBackend::Automatic,
             on_import: |_| {},
@@ -2479,28 +2562,35 @@ pub(crate) fn check_sources_for_editor(
     })
 }
 
-/// Elaborate test-only harnesses before draining the shared specialization
-/// queues.
+/// Which definitions must survive checking for the requested lowering.
+pub(crate) enum CheckRoots<'a> {
+    Module,
+    WithTests(&'a mut crate::test_runner::TestSuite),
+    Function(&'a str),
+}
+
+/// Check the source module, then retain the selected roots and their callees.
+/// Test harnesses are elaborated before draining the specialization queues.
 ///
 /// The import callback receives one checked DSLX module per retained batch, in
 /// the order stored on the checked module. Supplying `captured_sources` also
-/// retains written struct annotations, even for imports used only as types.
-pub(crate) fn check_sources_with_tests(
+/// retains the requested annotations, even for imports used only as types.
+pub(crate) fn check_sources_with_roots(
     root: &Module,
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
-    tests: Option<&mut crate::test_runner::TestSuite>,
+    roots: CheckRoots<'_>,
     on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
-    captured_sources: Option<&mut crate::import_structs::CapturedSources>,
+    captured_sources: Option<(TypeCapture, &mut CapturedSources)>,
 ) -> Result<CheckedModule, String> {
     check_sources_impl(
         root,
         imports,
         options,
-        tests,
+        roots,
         None,
         ImportCheck {
-            // LinkedStruct annotations are owned by native DSLX modules.
+            // Written annotations are owned by native DSLX modules.
             backend: if captured_sources.is_some() {
                 ImportBackend::Native
             } else {
@@ -2523,7 +2613,7 @@ pub(crate) fn check_sources_with_rust_imports(
         root,
         imports,
         options,
-        None,
+        CheckRoots::Module,
         None,
         ImportCheck {
             backend: ImportBackend::RustOnly,
@@ -2539,17 +2629,22 @@ pub(crate) fn check_sources_with_rust_imports(
 struct ImportCheck<'a, F> {
     backend: ImportBackend,
     on_import: F,
-    captured_sources: Option<&'a mut crate::import_structs::CapturedSources>,
+    captured_sources: Option<(TypeCapture, &'a mut CapturedSources)>,
 }
 
 fn check_sources_impl(
     root: &Module,
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
-    mut tests: Option<&mut crate::test_runner::TestSuite>,
-    body_spans: Option<&BTreeMap<String, BodySpans>>,
+    roots: CheckRoots<'_>,
+    editor: Option<EditorContext<'_>>,
     import_check: ImportCheck<'_, impl FnMut(xlsynth::dslx::TypecheckedModule)>,
 ) -> Result<Option<CheckedModule>, CheckFailure> {
+    let (mut tests, function_root) = match roots {
+        CheckRoots::Module => (None, None),
+        CheckRoots::WithTests(suite) => (Some(suite), None),
+        CheckRoots::Function(name) => (None, Some(name)),
+    };
     let linked = imports.libraries.as_ref();
     let module = linked.map_or(root, |l| &l.module);
     let mut names = BTreeSet::new();
@@ -2597,12 +2692,14 @@ fn check_sources_impl(
         }
         declare_item(source_name)?;
     }
+    let mut session = imports.native_session;
     let Some(mut resolver) = ImportResolver::with_bindings(
         &module.uses,
         options,
         linked.map(|l| l.dslx_bindings.as_slice()),
         imports.native,
         import_check.backend,
+        session.as_deref_mut(),
     )?
     else {
         return Ok(None);
@@ -2610,7 +2707,9 @@ fn check_sources_impl(
     for order in imports.declaration_orders {
         order.verify(&resolver)?;
     }
-    resolver.capture_written_types(import_check.captured_sources.is_some());
+    if let Some((capture, _)) = &import_check.captured_sources {
+        resolver.capture_written_types(*capture);
+    }
     let mut structs = StructTable::default();
     for alias in &module.type_aliases {
         let name =
@@ -2654,21 +2753,37 @@ fn check_sources_impl(
             structs.declared_records.insert(&def.name, def);
         }
         structs.definitions.push(StructDef {
+            location: def.location.clone(),
             name: def.name.clone(),
             public: def.public,
             derives_to_bits: def.derives_to_bits,
+            derives_from_bits: def.derives_from_bits,
             // Reserve local indices before reflection appends imported layouts.
             fields: Vec::new(),
             value_parametrics: Vec::new(),
             type_params: Vec::new(),
         });
     }
+    // Keep the lexical names for warnings about uninstantiated templates,
+    // where no concrete callee summary is available.
+    let lexical_checks: BTreeSet<_> = module
+        .functions
+        .iter()
+        .filter(|f| {
+            function_assertions::assertion_sites(&f.body, |_| false)
+                .next()
+                .is_some()
+        })
+        .map(|f| f.name.as_str())
+        .collect();
     let mut declarations = Declarations {
-        body_spans,
+        body_spans: editor.as_ref().map(|e| e.body_spans),
+        observations: RefCell::new(CheckObservations::new(editor.is_some())),
         needs_constexpr_operands: source_patterns::needs_constexpr_operands(
             module,
             tests.is_some(),
         ),
+        has_asserting_helpers: !lexical_checks.is_empty(),
         evaluate_pure_test_discards: tests.is_some()
             && module
                 .tests
@@ -2686,6 +2801,13 @@ fn check_sources_impl(
             )
             .collect(),
         zero_uses: linked.map(|l| &l.zero_uses),
+        ordered_modules: linked
+            .into_iter()
+            .flat_map(|l| &l.library_modules)
+            .filter(|(_, info)| info.require_define_before_use)
+            .map(|(subject, _)| Some(subject.as_str()))
+            .chain(root.require_define_before_use.then_some(None))
+            .collect(),
         positions: module
             .declaration_order
             .iter()
@@ -2743,6 +2865,7 @@ fn check_sources_impl(
             ));
         }
     }
+    source_patterns::check_source_allowances(module, tests.is_some(), &declarations, &resolver)?;
     let mut harness_names = Vec::new();
     let mut invariant_harnesses = Vec::new();
     if let Some(suite) = &mut tests {
@@ -2800,6 +2923,7 @@ fn check_sources_impl(
         .map(|f| {
             let interface = &declarations.functions[f.name.as_str()];
             ExternFn {
+                location: f.location.clone(),
                 name: f.name.clone(),
                 params: interface.params.clone(),
                 result: interface.result.clone(),
@@ -2899,6 +3023,7 @@ fn check_sources_impl(
                 CheckFailure::declaration(&b.name, format!("extern block '{}': {e}", b.name))
             })?;
         extern_blocks.push(ExternBlock {
+            location: b.location.clone(),
             name: b.name.clone(),
             clock: b.clock.clone(),
             reset: b.reset.clone(),
@@ -2921,8 +3046,9 @@ fn check_sources_impl(
         )
         .map_err(|e| e.with_context(&block.name, format!("block '{}'", block.name)))?;
         declarations
-            .warnings
+            .observations
             .borrow_mut()
+            .warnings
             .record_block(&block.name, body.has_block_only_behavior);
         checked.push(body.block);
     }
@@ -3020,8 +3146,9 @@ fn check_sources_impl(
             )
         })?;
         declarations
-            .warnings
+            .observations
             .borrow_mut()
+            .warnings
             .record_block(&spec.block.name, block.has_block_only_behavior);
         specialized_blocks.insert(spec.name.clone());
         checked.push(block.block);
@@ -3061,7 +3188,7 @@ fn check_sources_impl(
         &mut blocks,
         &extern_blocks,
         &invariant_harnesses,
-        body_spans.is_some(),
+        editor.is_some(),
     )?;
     // A parent may call a generic child defined later in the file. At this
     // point its concrete specialization appears before the parent in `blocks`.
@@ -3071,15 +3198,23 @@ fn check_sources_impl(
         &invariant_harnesses,
         &function_registry.available,
     )?;
+    // Consult the checked helper summaries before finish releases the registry.
+    let mut observations = declarations.observations.take();
+    let warnings = std::mem::take(&mut observations.warnings).finish(
+        root,
+        linked,
+        &declarations.positions,
+        |name| {
+            declarations.is_block(name)
+                || function_registry
+                    .available
+                    .borrow()
+                    .get(name)
+                    .map_or_else(|| lexical_checks.contains(name), |f| f.has_assertions())
+        },
+    );
     let mut functions = function_registry.finish(function_bodies)?;
     functions.extend(test_functions);
-    let warnings =
-        declarations
-            .warnings
-            .take()
-            .finish(root, linked, &declarations.positions, |name| {
-                declarations.is_block(name)
-            });
     let mut checked = CheckedModule {
         warnings,
         functions_with_test_discards: BTreeSet::new(),
@@ -3120,11 +3255,12 @@ fn check_sources_impl(
             .collect();
         checked.resolve_pure_test_dependencies(harnesses);
     }
-    let used = if linked.is_some()
+    let used = if function_root.is_some()
+        || linked.is_some()
         || declarations.constexpr_instantiated_callee.get()
         || resolver.call_count() != 0
     {
-        let calls = checked.retain_reachable_dependencies();
+        let calls = checked.retain_reachable_dependencies(function_root);
         if linked.is_some() {
             checked.restore_extern_names();
         }
@@ -3132,10 +3268,26 @@ fn check_sources_impl(
     } else {
         None
     };
-    if let Some(sources) = import_check.captured_sources {
+    if let Some((_, sources)) = import_check.captured_sources {
         *sources = resolver.take_sources();
+        sources.types.specializations = structs
+            .instances
+            .into_iter()
+            .map(|(key, instance)| {
+                (
+                    key,
+                    crate::import_structs::BxSpecialization {
+                        template: instance.template.name.clone(),
+                        arguments: instance.args,
+                    },
+                )
+            })
+            .collect();
     }
-    checked.imports = resolver.finish_with_calls(used.as_ref(), import_check.on_import)?;
+    checked.imports = resolver.finish_with_calls(used.as_ref(), import_check.on_import, session)?;
+    if let Some(editor) = editor {
+        observations.publish(editor, linked);
+    }
     Ok(Some(checked))
 }
 
@@ -3154,6 +3306,31 @@ fn check_block_names_and_infer_resets(
         .collect();
     for block in blocks {
         let failure = |message| CheckFailure::declaration(&block.source_name, message);
+        let explicit_instances: BTreeSet<_> = block
+            .statements
+            .iter()
+            .filter_map(|stmt| match &stmt.kind {
+                CheckedStmtKind::Inst {
+                    name,
+                    source_name: Some(_),
+                    ..
+                } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !explicit_instances.is_empty() {
+            let mut seen = BTreeSet::new();
+            for (name, kind) in fixed_hardware_names(block) {
+                if explicit_instances.contains(name)
+                    && (kind != "block instance" || !seen.insert(name))
+                {
+                    return Err(failure(format!(
+                        "block '{}': instance name '{name}' collides with a {kind}",
+                        block.source_name
+                    )));
+                }
+            }
+        }
         let mut labels = BTreeMap::new();
         collect_assertion_labels(&block.statements, &mut labels)
             .map_err(|e| failure(format!("block '{}': {e}", block.source_name)))?;
@@ -3202,6 +3379,7 @@ fn check_block_names_and_infer_resets(
                     CheckedStmtKind::Inst {
                         name,
                         block: target,
+                        ..
                     } => {
                         let Some(child) = resetful.get(target.as_str()) else {
                             continue;
@@ -3240,9 +3418,7 @@ fn collect_assertion_labels<'a>(
     for stmt in statements {
         match &stmt.kind {
             CheckedStmtKind::Assert {
-                label: Some(label),
-                position,
-                ..
+                label, position, ..
             } => {
                 // check_module also accepts ASTs built directly by its callers.
                 let duplicate = labels.insert(label, *position).is_some();
@@ -3274,7 +3450,9 @@ fn fixed_hardware_names(
         )
         .map(|name| (name, "port"))
         .chain(block.statements.iter().filter_map(|s| match &s.kind {
-            CheckedStmtKind::Reg { name, .. } => Some((name.as_str(), "register")),
+            CheckedStmtKind::Reg { name, ir_name, .. } => {
+                Some((ir_name.as_deref().unwrap_or(name), "register"))
+            }
             CheckedStmtKind::Inst { name, .. } => Some((name.as_str(), "block instance")),
             _ => None,
         }))
@@ -3309,11 +3487,15 @@ fn block_binding_names(block: &Block) -> BTreeSet<String> {
     while let Some(statement) = pending.pop() {
         match statement {
             Stmt::Reg { name, .. }
-            | Stmt::Let { name, .. }
-            | Stmt::Wire { name, .. }
-            | Stmt::Assert {
-                label: Some(name), ..
-            } => {
+            | Stmt::Let {
+                name: BindingName { name, .. },
+                ..
+            }
+            | Stmt::Wire {
+                name: BindingName { name, .. },
+                ..
+            }
+            | Stmt::Assert { label: name, .. } => {
                 names.insert(name.clone());
             }
             Stmt::LetPattern(binding) => {
@@ -3394,6 +3576,8 @@ struct BlockBody {
 
 /// Lexical values, loop elaboration, and any hardware declared in one body.
 struct BodyChecker<'a, 'm> {
+    /// Written lets in this concrete body, pending successful checking.
+    binding_types: Option<BindingTypes>,
     decls: &'a Declarations<'m>,
     structs: &'a mut StructTable<'m>,
     resolver: &'a mut ImportResolver,
@@ -3516,9 +3700,11 @@ struct BodyChecker<'a, 'm> {
     /// Counted bodies bind runtime loop values even outside a structural
     /// unroll.
     in_counted_body: bool,
+    assertion_guards: function_assertions::AssertionGuards,
     map_scope: Option<MapScope>,
     next_map: usize,
     next_counted_loop: usize,
+    /// Zero-based ordinal of each enclosing unroll, outermost first.
     iteration_path: Vec<usize>,
     expansion_budget: ExpansionBudget,
     reference_copy_work: Cell<usize>,
@@ -3757,7 +3943,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 expr_use,
                 ConstantCallees {
                     local: ctx.functions.as_deref_mut(),
-                    imports: Some(ctx.imports),
+                    imports: Some(&mut |id, args| ctx.imports.evaluate_constant_call(id, args)),
                 },
                 ctx.enums,
             ) {
@@ -3880,6 +4066,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         kind: BodyKind,
     ) -> Self {
         Self {
+            binding_types: None,
             decls,
             structs,
             resolver,
@@ -3941,6 +4128,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             prepared_loop_iterables: BTreeMap::new(),
             prepared_map_lanes: BTreeMap::new(),
             in_counted_body: false,
+            assertion_guards: Default::default(),
             map_scope: None,
             next_map: 1,
             next_counted_loop: 0,
@@ -3986,9 +4174,23 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let ty = resolve(self, &formal.ty)?;
         self.values.insert(formal.name.clone(), ty.clone());
         Ok(Param {
+            location: formal.location.clone(),
             name: formal.name.clone(),
             ty,
         })
+    }
+
+    /// Bind the receiver's nominal type before any parameter or local can
+    /// shadow its source name.
+    fn bind_self_type(&mut self, record: &str) {
+        self.local_type_aliases.insert(
+            "Self".into(),
+            scope::LocalTypeAlias {
+                ty: Type::Named(record.to_owned()),
+                can_construct: true,
+                constructor: Some(Rc::from(record)),
+            },
+        );
     }
 
     /// Check ordered let bindings and a return expression in a pure scope.
@@ -4029,7 +4231,31 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         for p in &interface.params {
             self.bind_data_parameter(&p.name, &p.ty);
         }
-        let body = self.infer_function_bindings(&function.body, &interface.result)?;
+        if let Some(record) = function.receiver_type() {
+            self.bind_self_type(record);
+        }
+        self.check_function_body(
+            function,
+            &interface.params,
+            &interface.result,
+            /* is_test= */ false,
+        )
+    }
+
+    /// Infer local bindings and check the whole lexical body against its
+    /// declared result, including the implicit unit result of a test.
+    fn check_function_body(
+        &mut self,
+        function: &'m Function,
+        params: &[Param],
+        result: &Type,
+        is_test: bool,
+    ) -> Result<CheckedFunction, String> {
+        self.prepare_assertion_guards(vec![SourceNode::Expression(&function.body)]);
+        let body = self.infer_function_bindings(&function.body, result)?;
+        if function.callback_params.is_empty() || self.function_spec.is_some() {
+            self.begin_binding_types();
+        }
         let spans = self
             .decls
             .body_spans
@@ -4045,21 +4271,21 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         self.function_body_spans = spans.filter(|s| !s.statements.is_empty());
         self.origin = function.source.as_ref().map(|(_, s)| s.output);
         let output = self
-            .scoped_result(&body, Some(&interface.result), false)
-            .map_err(|e| format!("result: {e}"))?;
-        let bindings = self
-            .statements
-            .drain(..)
-            .map(|stmt| match stmt.kind {
-                CheckedStmtKind::Let { name, value } => CheckedBinding {
-                    origin: stmt.origin,
-                    name,
-                    value,
-                },
-                _ => unreachable!("pure expressions can only elaborate let bindings"),
-            })
-            .collect();
+            .scoped_result(&body, Some(result), false)
+            .map_err(|e| {
+                if is_test {
+                    // The test runner reports the position of the failing
+                    // statement.
+                    e
+                } else {
+                    format!("result: {e}")
+                }
+            })?;
+        self.finish_binding_types(&function.name);
+        let mut bindings = self.take_pure_bindings(0);
+        let has_assertions = function_assertions::order_assertions(&function.body, &mut bindings);
         Ok(CheckedFunction {
+            has_assertions,
             source: function.source.as_ref().map(|(f, _)| f.clone()),
             output_origin: function.source.as_ref().map(|(_, s)| s.output),
             name: self
@@ -4067,8 +4293,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 .map_or(&function.name, |s| &s.name)
                 .clone(),
             public: self.function_spec.is_none() && function.public,
-            params: interface.params.clone(),
-            result: interface.result.clone(),
+            params: params.to_vec(),
+            result: result.clone(),
             bindings,
             output,
         })
@@ -4144,9 +4370,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         } else {
             &interface.result
         };
+        if decls.has_asserting_helpers {
+            let mut roots = vec![SourceNode::Expression(&block.output)];
+            roots.extend(block.statements.iter().map(SourceNode::Statement));
+            c.prepare_assertion_guards(roots);
+        }
         let body = c
             .infer_block_bindings(block, result)
             .map_err(|e| c.body_failure(&block.name, e))?;
+        c.begin_binding_types();
         let origins = block
             .source
             .as_ref()
@@ -4159,12 +4391,23 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         )
         .map_err(|e| c.body_failure(&block.name, e))?;
         let undriven = |name: &str, message: String| {
-            let span = decls.body_spans.and_then(|all| all.get(&block.name)).and_then(|spans| {
-                block.statements.iter().zip(&spans.statements).find_map(|(stmt, span)| {
-                    matches!(stmt, Stmt::Wire {name: declared, ..} | Stmt::Reg {name: declared, ..} if declared == name)
-                        .then_some(*span)
-                })
-            });
+            let span = decls
+                .body_spans
+                .and_then(|all| all.get(&block.name))
+                .and_then(|spans| {
+                    block
+                        .statements
+                        .iter()
+                        .zip(&spans.statements)
+                        .find_map(|(stmt, span)| {
+                            let declared = match stmt {
+                                Stmt::Wire { name: binding, .. } => &binding.name,
+                                Stmt::Reg { name, .. } => name,
+                                _ => return None,
+                            };
+                            (declared == name).then_some(*span)
+                        })
+                });
             CheckFailure::in_body(&block.name, span, message)
         };
         for (name, driven) in &c.wires {
@@ -4201,6 +4444,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         } else {
             main
         };
+        c.finish_binding_types(&block.name);
         let has_block_only_behavior = c.has_block_only_behavior.get();
         let block = CheckedBlock {
             param_origins: origins.map_or_else(Vec::new, |o| o.params.clone()),
@@ -4216,7 +4460,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             result: interface.result.clone(),
             output_ports: interface.outputs.clone(),
             output_cycles: stages.output,
+            validity: validity::check(block, interface, &c.regs, c.structs)?,
             timing_error: None,
+            sampled_checks: BTreeMap::new(),
             statements: c.statements,
             output,
         };
@@ -4309,12 +4555,31 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
     }
 
-    /// Keep the source binding as the generated instance name when available
-    /// in IR. An output port or an IR keyword such as `next` needs a suffix.
-    fn call_instance_name(&mut self, binding: &str) -> String {
-        if !self.outputs.contains(binding) && xlsynth_pir::ir_builder::is_valid_identifier(binding)
+    /// Explicit names are fixed. Check collisions on the completed block so
+    /// declaration order cannot cause an automatic name to mask a conflict.
+    fn resolve_instance_name(&mut self, name: Option<&str>, explicit: Option<&str>) -> String {
+        let mut binding = match explicit.or(name) {
+            Some(base) => {
+                let mut binding = base.to_owned();
+                for ordinal in &self.iteration_path {
+                    binding.push_str(&format!("_{ordinal}"));
+                }
+                binding
+            }
+            None => format!("bx_inst_{}", self.statements.len()),
+        };
+        if explicit.is_some() {
+            return binding;
+        }
+        if (name.is_none() || !self.iteration_path.is_empty())
+            && !self.reserved_hardware_names.insert(binding.clone())
         {
-            return binding.to_owned();
+            binding = self.suffixed_hardware_name(&binding, "_");
+        }
+        if !self.outputs.contains(&binding)
+            && xlsynth_pir::ir_builder::is_valid_identifier(&binding)
+        {
+            return binding;
         }
         let base = format!("{binding}_inst");
         if self.reserved_hardware_names.insert(base.clone()) {
@@ -4327,18 +4592,28 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// value.
     fn block_call(
         &mut self,
-        binding: &str,
+        binding: Option<&str>,
+        source_name: Option<&str>,
         target: &str,
         parametrics: &[Expr],
-        positions: &[Option<usize>],
         args: &[Expr],
         expected: Option<&Type>,
     ) -> Result<TypedExpr, String> {
+        let positions = self.check_block_call_signature(
+            target,
+            &parametrics
+                .iter()
+                .map(|p| self.is_type_actual(p))
+                .collect::<Vec<_>>(),
+            self.function_values.contains_key(target)
+                || (!parametrics.is_empty() && self.names.contains(target)),
+        )?;
+        let instance = self.resolve_instance_name(binding, source_name);
         let mut prepared = None;
         let spec;
         let template = self.decls.templates.get(target);
         let (symbol, child) = if let Some(template) = template {
-            let call = self.generic_inputs(template, args, parametrics, positions, expected)?;
+            let call = self.generic_inputs(template, args, parametrics, &positions, expected)?;
             spec = call.specialization;
             prepared = Some(call.inputs.into_iter());
             (spec.name.as_str(), &spec.interface)
@@ -4364,9 +4639,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 args.len()
             ));
         }
-        let instance = self.call_instance_name(binding);
         self.push_statement(CheckedStmtKind::Inst {
             name: instance.clone(),
+            source_name: source_name.map(str::to_owned),
+            source_replica_index: (source_name.is_some() && !self.iteration_path.is_empty())
+                .then(|| self.iteration_path.clone()),
             block: symbol.to_owned(),
         });
         for (arg, param) in args.iter().zip(&child.params) {
@@ -4478,6 +4755,26 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         });
     }
 
+    /// Check the driver against the wire type, retaining its source spelling
+    /// even when unrolling gives the connection a distinct internal name.
+    fn wire_driver(
+        &mut self,
+        name: String,
+        source_name: &str,
+        ty: &Type,
+        value: &Expr,
+    ) -> Result<CheckedStmtKind, String> {
+        let value = self
+            .expr(value, Some(ty))
+            .map_err(|e| format!("driver of wire '{source_name}': {e}"))?;
+        Ok(CheckedStmtKind::DriveWire {
+            name,
+            source_name: source_name.to_owned(),
+            value,
+            span: self.statement_span,
+        })
+    }
+
     /// Check statements in lexical order, preserving a single expression per
     /// guard.
     fn body(
@@ -4555,7 +4852,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         Some(expr) => {
                             let prior_callees = self.callee_specialization_count();
                             let value = self
-                                .expr(expr, Some(&ty))
+                                .without_runtime_assertions(|c| c.expr(expr, Some(&ty)))
                                 .map_err(|e| format!("reset of register '{name}': {e}"))?;
                             if self.callee_specialization_count() > prior_callees {
                                 self.decls.constexpr_instantiated_callee.set(true);
@@ -4584,7 +4881,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         reset,
                     }
                 }
-                Stmt::Wire { name, ty } => {
+                Stmt::Wire { name: binding, ty } => {
+                    let name = &binding.name;
                     if conditional {
                         return Err(format!("conditional declaration of wire '{name}'"));
                     }
@@ -4594,6 +4892,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     }
                     declare(&mut self.names, name)?;
                     self.values.insert(name.clone(), ty.clone());
+                    self.record_binding(binding, &ty);
                     self.wires.insert(name.clone(), false);
                     CheckedStmtKind::Wire {
                         name: name.clone(),
@@ -4604,28 +4903,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     if conditional {
                         return Err(format!("conditional driver for wire '{name}'"));
                     }
-                    let driven = self
-                        .wires
-                        .get_mut(name)
-                        .ok_or_else(|| format!("'{name}' is not a declared wire"))?;
-                    if std::mem::replace(driven, true) {
-                        return Err(format!("multiple drivers for wire '{name}'"));
-                    }
+                    record_wire_driver(&mut self.wires, name)?;
                     let ty = self.values[name].clone();
-                    let value = self
-                        .expr(value, Some(&ty))
-                        .map_err(|e| format!("driver of wire '{name}': {e}"))?;
-                    CheckedStmtKind::DriveWire {
-                        name: name.clone(),
-                        value,
-                        span: self.statement_span,
-                    }
+                    self.wire_driver(name.clone(), name, &ty, value)?
                 }
                 Stmt::Let {
-                    name,
+                    name: binding,
                     ty,
                     value: initializer,
+                    instance_name,
                 } => {
+                    let name = &binding.name;
                     if self.names.contains(name) {
                         if self.is_fixed_block_name(block, name) {
                             return Err(format!("duplicate name '{name}'"));
@@ -4633,10 +4921,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         // The previous producer keeps its checked name. A
                         // direct child call also needs its own instance name.
                         let init = self
-                            .block_initializer(None, ty.as_ref(), initializer, !conditional)
+                            .block_initializer(
+                                None,
+                                ty.as_ref(),
+                                initializer,
+                                !conditional,
+                                instance_name.as_deref(),
+                            )
                             .map_err(|e| format!("let '{name}': {e}"))?;
                         let value = self.share_scoped_value(init.value);
-                        self.bind_scoped_value(name, value, init.widths, &mut lexical_bindings);
+                        self.bind_scoped_let(binding, value, init.widths, &mut lexical_bindings);
                         if !conditional {
                             lexical_bindings.clear();
                         }
@@ -4645,7 +4939,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     if conditional {
                         locals.push(name);
                     }
-                    self.check_let(name, ty.as_ref(), initializer, !conditional)?
+                    self.check_let(
+                        binding,
+                        ty.as_ref(),
+                        initializer,
+                        !conditional,
+                        instance_name.as_deref(),
+                    )?
                 }
                 Stmt::LetPattern(binding) => {
                     let init = self.pattern_initializer(binding, !conditional)?;
@@ -4730,17 +5030,26 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// its type, inferred widths, and any compile-time value.
     fn check_let(
         &mut self,
-        name: &str,
+        binding: &BindingName,
         annotation: Option<&Type>,
         initializer: &Expr,
         structural: bool,
+        instance_name: Option<&str>,
     ) -> Result<CheckedStmtKind, String> {
+        let name = binding.name.as_str();
         let scope::BindingInitializer { value, widths } = self
-            .block_initializer(Some(name), annotation, initializer, structural)
+            .block_initializer(
+                Some(name),
+                annotation,
+                initializer,
+                structural,
+                instance_name,
+            )
             .map_err(|e| format!("let '{name}': {e}"))?;
         let constexpr = value.has_constant_inputs(&self.constexpr_names);
         let constant = self.fold_constant(&value, constexpr);
         declare(&mut self.names, name)?;
+        self.record_binding(binding, &value.ty);
         self.values.insert(name.to_owned(), value.ty.clone());
         if constexpr {
             self.constexpr_names.insert(name.to_owned());
@@ -4765,8 +5074,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         binding: &LetBinding,
         structural: bool,
     ) -> Result<scope::BindingInitializer, String> {
-        self.validate_source_pattern(&binding.pattern)?;
-        self.block_initializer(None, binding.ty.as_ref(), &binding.value, structural)
+        self.with_let_initializer(&binding.value, structural, |checker, expr, structural| {
+            checker.let_binding_initializer(
+                binding,
+                expr,
+                structural,
+                None,
+                |checker, expr, ty, structural| {
+                    checker.let_value(None, expr, ty, structural, binding.instance_name.as_deref())
+                },
+            )
+        })
     }
 
     /// Check a block or unrolled let before entering its source names.
@@ -4776,10 +5094,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         annotation: Option<&Type>,
         initializer: &Expr,
         structural: bool,
+        instance_name: Option<&str>,
     ) -> Result<scope::BindingInitializer, String> {
         self.with_let_initializer(initializer, structural, |checker, expr, structural| {
             checker.annotated_binding_initializer(expr, annotation, |checker, expr, ty| {
-                checker.let_value(name, expr, ty, structural)
+                checker.let_value(name, expr, ty, structural, instance_name)
             })
         })
     }
@@ -4859,20 +5178,30 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         Ok(value)
     }
 
-    /// Finish a newly built expression and account for the IR layout generated
-    /// in each unrolled iteration. Existing wires share their descriptors.
+    /// Preserve an effectful call even if its enclosing value is discarded
+    /// or folds to a constant.
     fn generated_expr(&mut self, value: TypedExpr) -> Result<TypedExpr, String> {
+        self.charge_generated_layout(&value)?;
+        if self.assertion_guards.enabled() && value.kind.has_assertions() {
+            return Ok(self.share_scoped_value(value));
+        }
+        Ok(value)
+    }
+
+    /// Account for the IR layout generated in each unrolled iteration.
+    /// Existing wires share their descriptors.
+    fn charge_generated_layout(&mut self, value: &TypedExpr) -> Result<(), String> {
         if self.iteration_path.is_empty() || repr_bits(&value.ty).is_some() {
-            return Ok(value);
+            return Ok(());
         }
         let select_inputs = match &value.kind {
             K::Name(_) | K::InstanceOutput { .. } | K::Sequence { .. } | K::Literal(_) => {
                 // Names forward wires, sequences forward their checked result,
                 // and literal materialization already charges concrete values.
-                return Ok(value);
+                return Ok(());
             }
             // The call's elaboration charge includes its return type.
-            K::Call { .. } | K::ImportedCall { .. } => return Ok(value),
+            K::Call { .. } | K::AssertCall(_) | K::ImportedCall { .. } => return Ok(()),
             K::If {
                 then_value,
                 else_value,
@@ -4885,12 +5214,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     .filter(|arm| !arm.patterns.is_empty())
                     .map(|arm| &arm.value),
             )),
-            K::For(fold) if fold.trip_count == 0 => return Ok(value),
+            K::For(fold) if fold.trip_count == 0 => return Ok(()),
             _ => None,
         };
         if select_inputs == Some(0) {
             // Lowering forwards the default when every case is the same wire.
-            return Ok(value);
+            return Ok(());
         }
         let shape = self.structs.type_shape(&value.ty, MAX_ELABORATION_DEPTH)?;
         let projections = select_inputs.map_or(0, |count| {
@@ -4904,8 +5233,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             ExpansionCost::RetainedLayout,
             shape.ir_nodes.saturating_add(projections),
             "unrolled expression exceeds",
-        )?;
-        Ok(value)
+        )
     }
 
     /// Check one member of a group of expressions that share their result
@@ -4953,15 +5281,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 iterable,
                 callback,
                 parametrics,
+                ..
             } => self.with_dslx_value_context(|checker| {
-                checker.named_range_map(target, iterable, callback, parametrics)
+                checker.named_range_map(expr, target, iterable, callback, parametrics)
             }),
             Expr::Name(name) => self.named_value(name),
             Expr::Bool(value) => Ok((Type::Bool, K::Literal(IrValue::bool(*value)))),
             Expr::ByteString(bytes) => builtin_types::byte_string(bytes),
             Expr::TypeBuiltin { name, types, args } => self.type_builtin(name, types, args),
             Expr::TypeArgument(ty) => return Err(format!("expected a value, got type '{ty}'")),
-            Expr::Zero(ty) => self.zero_value(ty),
+            Expr::Zero { ty, .. } => self.zero_value(expr, ty),
             Expr::Literal { ty, text } => self.bit_literal(ty.as_ref(), text, expected),
             Expr::Tuple(items) => self.tuple_literal(items, expected),
             Expr::Range {
@@ -4993,6 +5322,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 Ok((ty.unwrap_or(inferred), kind))
             }
             Expr::Index { value, index } => self.array_index(value, index),
+            Expr::StaticSlice {
+                value,
+                start,
+                limit,
+            } => self.static_slice(value, start.as_deref(), limit.as_deref()),
             Expr::WidthSlice {
                 value,
                 start,
@@ -5017,25 +5351,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 })
             }
             Expr::Field { value, name } => self.project_field(value, name),
-            Expr::Call { name, args } => self.function_call(name, args, expected),
-            Expr::MapBeforeUse {
-                name,
-                args,
-                builtin_args,
-            } => {
-                if self.is_builtin_map(name, |target| self.has_local_name(target))? {
-                    let args = builtin_args
-                        .as_deref()
-                        .ok_or("invalid operand syntax for the built-in map")?;
-                    self.with_dslx_value_context(|checker| checker.named_array_map(args))
-                } else {
-                    self.function_call(name, args, expected)
-                }
+            Expr::MethodCall { name, args, .. } => self.method_call(name, args),
+            Expr::Call { name, args, .. } | Expr::MapBeforeUse { name, args, .. } => {
+                self.function_call(expr, name, args, expected)
             }
             Expr::ParametricCall {
                 name,
                 parametrics,
                 args,
+                ..
             } => {
                 if self.decls.is_block(name) && self.callback_index(name).is_none() {
                     self.check_block_call_signature(
@@ -5048,7 +5372,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     )?;
                     return Err(self.block_in_value_error(name));
                 }
-                self.parametric_call(name, parametrics, args, expected)
+                self.parametric_call(expr, name, parametrics, args, expected)
             }
             Expr::Match { subject, arms } if arms.iter().any(MatchArm::has_bindings) => {
                 return self.with_dslx_value_context(|checker| {
@@ -5059,10 +5383,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 });
             }
             Expr::Match { subject, arms } => self.with_dslx_value_context(|checker| {
-                let selector = checker.match_selector(subject, arms)?;
+                let mut selector = checker.match_selector(subject, arms)?;
+                checker.guard_match(&mut selector, arms);
                 let results: Vec<_> = arms.iter().map(|arm| &arm.value).collect();
                 let values = checker
                     .with_match_bytecode(|checker| checker.check_results(&results, expected))?;
+                checker.assertion_guards.leave(expr);
                 let value = selector.with_values(&mut values.into_iter());
                 Ok((value.ty, value.kind))
             }),
@@ -5217,10 +5543,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Resolve zero! to its local function or construct the intrinsic zero
     /// value.
-    fn zero_value(&mut self, ty: &Type) -> Result<(Type, K), String> {
+    fn zero_value(&mut self, expr: &Expr, ty: &Type) -> Result<(Type, K), String> {
         let ty = self.source_type(ty)?;
         if self.zero_calls_function()? {
-            self.function_call(&self.zero_binding.clone(), &[], Some(&ty))
+            self.function_call(expr, &self.zero_binding.clone(), &[], Some(&ty))
         } else {
             let zero = self.intrinsic_zero(&ty)?;
             Ok((ty, zero))
@@ -5423,6 +5749,175 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         ))
     }
 
+    /// Resolve a DSLX static slice to an unsigned result and a fixed IR offset.
+    fn static_slice(
+        &mut self,
+        value: &Expr,
+        start: Option<&Expr>,
+        limit: Option<&Expr>,
+    ) -> Result<(Type, K), String> {
+        let value = self.inferred_expr(value)?;
+        let Some((false, width)) = bits(&value.ty) else {
+            return Err(format!(
+                "static slice requires an unsigned bit value, got {}",
+                value.ty
+            ));
+        };
+        let range = self.static_slice_bounds(width, start, limit)?;
+        Ok((
+            Type::unsigned(range.len()),
+            K::StaticSlice {
+                value: Box::new(value),
+                start: range.start,
+            },
+        ))
+    }
+
+    /// Infer the written bounds together. Omitted endpoints don't constrain
+    /// their type: e.g. the implicit limit of an 8-bit value needn't fit s3.
+    fn static_slice_bounds(
+        &mut self,
+        width: usize,
+        start: Option<&Expr>,
+        limit: Option<&Expr>,
+    ) -> Result<std::ops::Range<usize>, String> {
+        if start.is_none() && limit.is_none() {
+            return Ok(0..width);
+        }
+        self.with_erased_declaration(|checker| {
+            checker.with_scope_aliases(|checker| {
+                // A branch may introduce its own constants. Keep their
+                // aliases alive through both type inference and evaluation.
+                let prepared = start
+                    .into_iter()
+                    .chain(limit)
+                    .map(|expr| checker.prepare_value(expr))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let bounds: Vec<_> = prepared.iter().map(|expr| expr.as_ref()).collect();
+                let typed = checker
+                    .with_parametric_context(|checker| checker.static_slice_operands(&bounds))?;
+                let mut index = |i: usize| checker.static_slice_index(&typed[i], width);
+                let start = if start.is_some() { index(0)? } else { 0 };
+                let limit = if limit.is_some() {
+                    index(bounds.len() - 1)?
+                } else {
+                    width
+                };
+                Ok(start.min(limit)..limit)
+            })
+        })
+    }
+
+    /// Find the concrete operand that supplies the signed index type.
+    /// Looking through arithmetic and branches leaves their other operands
+    /// free to use their stored constexpr widths in `dimension_expr`.
+    fn slice_witness<'e>(&mut self, mut expr: &'e Expr) -> Result<&'e Expr, String> {
+        loop {
+            let siblings = match expr {
+                Expr::Unary { value, .. }
+                | Expr::Binary {
+                    op: BinaryOp::Shl | BinaryOp::Shr,
+                    left: value,
+                    ..
+                } => {
+                    expr = value;
+                    continue;
+                }
+                Expr::Binary { op, left, right } if has_common_bit_type(*op) => {
+                    vec![left.as_ref(), right.as_ref()]
+                }
+                Expr::If {
+                    then_value,
+                    else_value,
+                    ..
+                } => {
+                    vec![then_value.as_ref(), else_value.as_ref()]
+                }
+                Expr::Match { arms, .. } if !arms.iter().any(MatchArm::has_bindings) => {
+                    arms.iter().map(|arm| &arm.value).collect()
+                }
+                _ => return Ok(expr),
+            };
+            let CommonTypeHint::FromExpr(i) = self.common_hint(&siblings)? else {
+                return Ok(expr);
+            };
+            expr = siblings[i];
+        }
+    }
+
+    /// DSLX first constrains an unsized start to s32. A later explicit
+    /// limit can size an inline literal, but cannot resize a stored name:
+    /// with `const A = 4`, `x[A:s2:-1]` uses +4 rather than truncating it.
+    fn static_slice_operands(&mut self, bounds: &[&Expr]) -> Result<Vec<TypedExpr>, String> {
+        let default = Type::Bits {
+            signed: true,
+            width: 32,
+        };
+        let hint = self.common_hint(bounds)?;
+        let mut context = match hint {
+            CommonTypeHint::Inferred(_) => SliceContext {
+                ty: default.clone(),
+                witness: None,
+            },
+            CommonTypeHint::FromExpr(i) => {
+                let expr = self.slice_witness(bounds[i])?;
+                let value = self.expr(expr, None)?;
+                if !matches!(bits(&value.ty), Some((true, _))) {
+                    return Err(format!(
+                        "static slice bounds must be signed integers, got {}",
+                        value.ty
+                    ));
+                }
+                SliceContext {
+                    ty: value.ty.clone(),
+                    witness: Some((expr, value)),
+                }
+            }
+        };
+        let mut result = Vec::with_capacity(bounds.len());
+        for (i, &expr) in bounds.iter().enumerate() {
+            if i == 0 && matches!(hint, CommonTypeHint::FromExpr(1)) {
+                self.check_dslx_argument_widths(expr, &default)?;
+                if let Expr::Literal { ty: None, text } = expr {
+                    let (ty, kind) = self.bit_literal(Some(&context.ty), text, None)?;
+                    result.push(TypedExpr { ty, kind });
+                    continue;
+                }
+                if let Expr::Name(_) = expr {
+                    result.push(self.expr(expr, None)?);
+                    continue;
+                }
+            }
+            self.check_dslx_argument_widths(expr, &context.ty)?;
+            result.push(self.dimension_expr(expr, &mut context)?);
+        }
+        Ok(result)
+    }
+
+    /// DSLX converts each bound to a signed 64-bit value before clipping,
+    /// even when the expression has a wider signed type.
+    fn static_slice_index(&mut self, bound: &TypedExpr, width: usize) -> Result<usize, String> {
+        let value = self
+            .checked_constant_for(bound, ConstantUse::Declaration)?
+            .ok_or("static slice bounds must be compile-time constants")?;
+        let index = if matches!(bits(&bound.ty), Some((false, _))) {
+            // DSLX interprets an unsigned stored value as u64 before
+            // converting the offset to its signed 64-bit representation.
+            value.to_u64().map(|v| v as i64)
+        } else {
+            value.to_i64()
+        }
+        .map_err(|_| "static slice bounds must fit in a signed 64-bit integer")?;
+        let magnitude = usize::try_from(index.unsigned_abs())
+            .unwrap_or(width)
+            .min(width);
+        Ok(if index < 0 {
+            width - magnitude
+        } else {
+            magnitude
+        })
+    }
+
     /// Check the bit slice and resolve its signedness and width.
     fn width_slice(
         &mut self,
@@ -5501,8 +5996,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 && self.structs.definition(name)?.fields.len() == supplied.len()
             {
                 self.decls
-                    .warnings
+                    .observations
                     .borrow_mut()
+                    .warnings
                     .record_useless_splat(owner, splat.position);
             }
             if supplied.is_empty() {
@@ -5588,32 +6084,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Project a tuple element or named struct field from a value.
     fn project_field(&mut self, value: &Expr, name: &str) -> Result<(Type, K), String> {
         let v = self.expr(value, None)?;
-        let (index, ty) = match &v.ty {
-            Type::Tuple(items) => {
-                let index: usize = name
-                    .parse()
-                    .map_err(|_| format!("invalid tuple field '{name}'"))?;
-                (
-                    index,
-                    items
-                        .get(index)
-                        .ok_or_else(|| format!("tuple field {index} out of bounds"))?
-                        .clone(),
-                )
-            }
-            Type::Named(s) => {
-                let fields = &self.structs.definition(s)?.fields;
-                let (i, p) = fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, p)| p.name == name)
-                    .ok_or_else(|| format!("unknown field '{s}.{name}'"))?;
-                (i, p.ty.clone())
-            }
-            other => return Err(format!("cannot project field '{name}' from {other}")),
-        };
+        let (index, ty) = self.structs.field(&v.ty, name)?;
         Ok((
-            ty,
+            ty.clone(),
             K::TupleIndex {
                 value: Box::new(v),
                 index,
@@ -5741,10 +6214,25 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         arms: [&Expr; 2],
         expected: Option<&Type>,
     ) -> Result<TypedExpr, String> {
+        // A statically inactive unit arm has no result type to infer. Check
+        // its source but leave its bindings and assertions out of the IR.
+        if self.assertion_guards.enabled()
+            && function_assertions::is_unit_conditional(expr)
+            && let K::Literal(predicate) = &cond.runtime_result().kind
+        {
+            let active = usize::from(!predicate.to_bool().expect("boolean condition"));
+            let mark = self.statements.len();
+            let unit = Type::Tuple(Vec::new());
+            self.expr_in_group(arms[1 - active], Some(&unit))?;
+            self.discard_temporary_statements(mark);
+            return self.expr_in_group(arms[active], expected);
+        }
+        let cond = self.guard_if(cond, arms);
         let [t, f] = self
             .check_results(&arms, expected)?
             .try_into()
             .expect("two checked branches");
+        self.assertion_guards.leave(expr);
         self.finish_expr(
             expr,
             expected,
@@ -5927,6 +6415,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         ) {
             self.structs.validate_type(&ty)?;
         }
+        let kind = self.guard_call(expr, kind)?;
         let value = TypedExpr { ty, kind };
         if !self.iteration_path.is_empty()
             && matches!(
@@ -5948,7 +6437,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.charge_expansion("unroll_for!", work)?;
             return Ok(value);
         }
-        if witness.is_some_and(|ty| compatible(ty, &value.ty)) {
+        if witness.is_some_and(|ty| compatible(ty, &value.ty)) && !value.kind.has_assertions() {
             return Ok(value);
         }
         self.generated_expr(value)
@@ -6495,7 +6984,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Result<Vec<TypedExpr>, String> {
         let (selectors, branches) = self.result_branches(items)?;
         let values = check(self, &branches)?;
-        self.rebuild_branch_results(selectors, values)
+        self.rebuild_branch_results(items, selectors, values)
     }
 
     /// Separate branch selectors from their results so all results can share
@@ -6513,11 +7002,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     then_value,
                     else_value,
                 } => {
-                    selectors.push(BranchSelector::If(self.expr(condition, Some(&Type::Bool))?));
+                    let cond = self.expr(condition, Some(&Type::Bool))?;
+                    selectors.push(BranchSelector::If(
+                        self.guard_if(cond, [then_value, else_value]),
+                    ));
                     branches.extend([then_value.as_ref(), else_value.as_ref()]);
                 }
                 Expr::Match { subject, arms } => {
-                    selectors.push(BranchSelector::Match(self.match_selector(subject, arms)?));
+                    let mut selector = self.match_selector(subject, arms)?;
+                    self.guard_match(&mut selector, arms);
+                    selectors.push(BranchSelector::Match(selector));
                     branches.extend(arms.iter().map(|arm| &arm.value));
                 }
                 _ => {
@@ -6532,13 +7026,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Attach checked results to the original branch selectors.
     fn rebuild_branch_results(
         &mut self,
+        items: &[&Expr],
         selectors: Vec<BranchSelector>,
         values: Vec<TypedExpr>,
     ) -> Result<Vec<TypedExpr>, String> {
         let mut branches = values.into_iter();
         selectors
             .into_iter()
-            .map(|selector| {
+            .zip(items)
+            .map(|(selector, expr)| {
                 let value = match selector {
                     BranchSelector::Value => {
                         return Ok(branches.next().expect("one value per item"));
@@ -6557,6 +7053,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         }
                     }
                 };
+                self.assertion_guards.leave(expr);
                 self.generated_expr(value)
             })
             .collect()
@@ -6850,10 +7347,54 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
     }
 
+    /// Resolve a method on the concrete receiver, keeping the checked value
+    /// so a chained call elaborates each receiver exactly once.
+    fn method_call(&mut self, name: &str, args: &[Expr]) -> Result<(Type, K), String> {
+        let (receiver, args) = args
+            .split_first()
+            .ok_or("method call requires a receiver")?;
+        let receiver = self.expr(receiver, None)?;
+        let Type::Named(record) = &receiver.ty else {
+            return Err(format!(
+                "method '{name}' requires a struct receiver, got {}",
+                receiver.ty
+            ));
+        };
+        let callee = Function::method_name(record, name);
+        let caller = self.warning_owner.and_then(library_subject);
+        let owner = library_subject(record);
+        // A generic caller can receive a type from another module. Only
+        // declarations in the same source file have a meaningful order.
+        if owner == caller {
+            let position = if self.decls.ordered_modules.contains(&caller) {
+                self.function_position.or(self.block_position)
+            } else {
+                self.function_position
+            };
+            if !self.decls.visible(&callee, position) {
+                return Err(format!("method '{callee}' is declared later in the module"));
+            }
+        }
+        let f = self
+            .decls
+            .functions
+            .get(callee.as_str())
+            .filter(|f| f.params.first().is_some_and(|p| p.ty == receiver.ty))
+            .ok_or_else(|| format!("struct '{record}' has no method '{name}'"))?;
+        if !f.public && owner != caller {
+            return Err(format!(
+                "method '{name}' is private to module '{}'",
+                owner.unwrap_or("<root>")
+            ));
+        }
+        self.direct_function_call(&callee, f, args, Some(receiver))
+    }
+
     /// Resolve a local or extern signature or infer an imported DSLX
     /// specialization.
     fn function_call(
         &mut self,
+        expr: &Expr,
         name: &str,
         args: &[Expr],
         expected: Option<&Type>,
@@ -6883,7 +7424,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         self.reject_type_parameter_value(name)?;
         if self.is_builtin_map(name, |target| self.has_local_name(target))? {
-            return self.with_dslx_value_context(|checker| checker.named_array_map(args));
+            let args = match expr {
+                Expr::MapBeforeUse { builtin_args, .. } => builtin_args
+                    .as_deref()
+                    .ok_or("invalid operand syntax for the built-in map")?,
+                _ => args,
+            };
+            return self.with_dslx_value_context(|checker| checker.named_array_map(expr, args));
         }
         if let Some(builtin) = name.strip_prefix(BUILTIN_PREFIX)
             && is_call_builtin(builtin)
@@ -6920,7 +7467,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     "{kind} '{spelling}' cannot be called as a function"
                 ));
             }
-            if args.iter().any(|arg| self.needs_contextual_import(arg)) {
+            // Only a standalone integer needs this extra context. A compound
+            // argument like `1 + 2` can supply its own width to a generic.
+            if args.iter().any(|arg| {
+                matches!(arg, Expr::Literal { ty: None, .. }) || self.needs_contextual_import(arg)
+            }) {
                 let value = self.contextual_import_call(&subject, &function, &[], args)?;
                 return Ok((value.ty, value.kind));
             }
@@ -6964,7 +7515,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             return self.builtin_call(name, args, expected);
         }
         if self.decls.value_template_callbacks.contains_key(name) {
-            return self.parametric_call(name, &[], args, expected);
+            return self.parametric_call(expr, name, &[], args, expected);
         }
         let (&callee, f) = self
             .decls
@@ -6980,38 +7531,67 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 f.callback_params.len()
             ));
         }
+        self.direct_function_call(callee, f, args, None)
+    }
+
+    /// Check the remaining operands of an ordinary function or method call.
+    fn direct_function_call(
+        &mut self,
+        callee: &str,
+        f: &FunctionInterface,
+        args: &[Expr],
+        receiver: Option<TypedExpr>,
+    ) -> Result<(Type, K), String> {
         if f.local && self.kind == BodyKind::Function {
             self.local_callees.insert(callee.to_owned());
         }
         // BX block-to-extern calls use their declared port width as context.
         // Restore the outer argument's rules after checking a nested call.
         let dslx_arguments = f.local || self.kind == BodyKind::Function;
-        let args = self.call_arguments(
-            name,
+        let params = if receiver.is_some() {
+            &f.params[1..]
+        } else {
+            &f.params
+        };
+        let mut args = self.call_arguments(
+            callee,
             args,
-            f.params.iter().map(|p| (Some(p.name.as_str()), &p.ty)),
+            params.iter().map(|p| (Some(p.name.as_str()), &p.ty)),
             dslx_arguments,
         )?;
+        if let Some(receiver) = receiver {
+            args.insert(0, receiver);
+        }
         Ok((
             f.result.clone(),
             K::Call {
-                name: name.to_owned(),
+                name: callee.to_owned(),
                 args,
             },
         ))
     }
 
-    /// Check a dimension's operands at the widths used by DSLX constexpr
-    /// evaluation.
-    fn dimension_expr(&mut self, expr: &Expr, context_width: usize) -> Result<TypedExpr, String> {
+    /// Evaluate slice bounds and width-slice dimensions at their DSLX
+    /// storage widths. In particular, with `const N = 5`, `-N` wraps in u3.
+    fn dimension_expr(
+        &mut self,
+        expr: &Expr,
+        context: &mut SliceContext<'_>,
+    ) -> Result<TypedExpr, String> {
+        if let Some((_, value)) = context
+            .witness
+            .take_if(|(source, _)| std::ptr::eq(*source, expr))
+        {
+            return Ok(value);
+        }
+        let (signed, context_width) = bits(&context.ty).expect("bit context for a slice operand");
         match expr {
             Expr::SelectedMatchArm(value) => {
-                self.with_dslx_value_context(|checker| checker.dimension_expr(value, context_width))
+                self.with_dslx_value_context(|checker| checker.dimension_expr(value, context))
             }
             Expr::ConstMatch { subject, arms } => self.with_scope_aliases(|checker| {
                 let arm = checker.const_match_arm(subject, arms)?;
-                checker
-                    .with_dslx_value_context(|checker| checker.dimension_expr(&arm, context_width))
+                checker.with_dslx_value_context(|checker| checker.dimension_expr(&arm, context))
             }),
             Expr::ConstIf {
                 condition,
@@ -7019,13 +7599,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 else_value,
             } => {
                 let arm = self.const_if_arm(condition, then_value, else_value)?;
-                self.dimension_expr(arm, context_width)
+                self.dimension_expr(arm, context)
             }
             Expr::Match { subject, arms } => self.with_dslx_value_context(|checker| {
                 if arms.iter().any(MatchArm::has_bindings) {
                     return checker.with_scope_aliases(|checker| {
                         let value = checker.prepare_bound_match(subject, arms)?;
-                        checker.dimension_expr(&value, context_width)
+                        checker.dimension_expr(&value, context)
                     });
                 }
                 let selector = checker.match_selector(subject, arms)?;
@@ -7035,7 +7615,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 let selected = selector.selected_arm(&subject)?;
                 let values = arms
                     .iter()
-                    .map(|arm| checker.dimension_expr(&arm.value, context_width))
+                    .map(|arm| checker.dimension_expr(&arm.value, context))
                     .collect::<Result<Vec<_>, _>>()?;
                 let ty = values[selected].ty.clone();
                 let mut value = selector.with_values(&mut values.into_iter());
@@ -7055,8 +7635,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     .ok_or("slice type dimension must be a compile-time constant")?
                     .to_bool()
                     .map_err(|e| e.to_string())?;
-                let then_value = self.dimension_expr(then_value, context_width)?;
-                let else_value = self.dimension_expr(else_value, context_width)?;
+                let then_value = self.dimension_expr(then_value, context)?;
+                let else_value = self.dimension_expr(else_value, context)?;
                 let ty = if select_then {
                     &then_value.ty
                 } else {
@@ -7072,7 +7652,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 })
             }
             Expr::Unary { op, value } => {
-                let value = self.dimension_expr(value, context_width)?;
+                let value = self.dimension_expr(value, context)?;
                 Ok(TypedExpr {
                     ty: value.ty.clone(),
                     kind: K::Unary {
@@ -7084,9 +7664,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             Expr::Binary { op, left, right }
                 if has_common_bit_type(*op) || matches!(op, BinaryOp::Shl | BinaryOp::Shr) =>
             {
-                let left = self.dimension_expr(left, context_width)?;
+                let left = self.dimension_expr(left, context)?;
                 let right = if has_common_bit_type(*op) {
-                    let right = self.dimension_expr(right, context_width)?;
+                    let right = self.dimension_expr(right, context)?;
                     if !compatible(&left.ty, &right.ty) {
                         return Err(format!(
                             "'{op}' in slice dimension requires matching operand types, got {} and {}",
@@ -7109,19 +7689,30 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 })
             }
             _ => {
-                let operands = context_operands(expr, &self.inferred_bindings, context_width)?;
-                let context = Type::unsigned(context_width);
-                self.expr(
-                    expr,
-                    (operands != ContextOperands::Bound).then_some(&context),
-                )
+                let bound = if signed {
+                    // A slice gives an inferred name a signed type at the
+                    // reference, but reads its original constexpr value.
+                    matches!(expr, Expr::Name(name) if self.inferred_bindings.contains_key(name))
+                } else {
+                    context_operands(expr, &self.inferred_bindings, context_width)?
+                        == ContextOperands::Bound
+                };
+                self.expr(expr, (!bound).then_some(&context.ty))
             }
         }
     }
 
     /// Evaluate an unsigned DSLX type dimension under its required bit width.
     fn slice_dimension(&mut self, expr: &Expr, context_width: usize) -> Result<usize, String> {
-        let dimension = self.dimension_expr(expr, context_width)?;
+        let dimension = self.without_runtime_assertions(|checker| {
+            checker.dimension_expr(
+                expr,
+                &mut SliceContext {
+                    ty: Type::unsigned(context_width),
+                    witness: None,
+                },
+            )
+        })?;
         if !dimension.has_constant_inputs(&self.constexpr_names) {
             return Err("slice type dimension must be a compile-time constant".into());
         }
@@ -8339,6 +8930,40 @@ block top(clk, x: u8) -> u8 @1 { let y = child(x); y }
     }
 
     #[test]
+    fn programmatic_loop_binders_reject_struct_patterns() -> Result<(), String> {
+        for count in [0, 2] {
+            let array = format!("u8[{count}]");
+            for (result, body) in [
+                ("u8", "for (_, acc) in xs { acc }(u8:0)"),
+                ("u8", "unroll_for! (_, acc) in xs { acc }(u8:0)"),
+                (array.as_str(), "unroll_map! _ in xs { u8:0 }"),
+            ] {
+                let mut module = parse_module(&format!(
+                    "struct S {{ x: u8 }} fn probe(xs: S[{count}]) -> {result} {{ {body} }}"
+                ))?;
+                check_module(&module)?;
+                let element = match &mut module.functions[0].body {
+                    Expr::For(fold) => &mut fold.element,
+                    Expr::UnrollFor(fold) => &mut fold.element,
+                    Expr::UnrollMap(map) => &mut map.element,
+                    _ => panic!("expected a loop"),
+                };
+                *element = BindingPattern::Struct {
+                    ty: Type::Named("S".into()),
+                    fields: vec![("x".into(), "x".into())],
+                    rest: false,
+                };
+                assert_eq!(
+                    check_module(&module).unwrap_err(),
+                    "fn 'probe': result: struct pattern requires a top-level let binding",
+                    "{count} elements: {body}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn programmatic_patterns_are_checked_in_empty_and_nonempty_folds() {
         for count in [0, 2] {
             let source = format!(
@@ -8530,7 +9155,8 @@ block wrap(clk) -> u8 {
 }"#;
         let checked = check_module(&parse_module(source).unwrap()).unwrap();
         assert_eq!(checked.extern_blocks()[0].name, "leaf");
-        let CheckedStmtKind::Inst { name, block } = &checked.blocks()[0].statements[0].kind else {
+        let CheckedStmtKind::Inst { name, block, .. } = &checked.blocks()[0].statements[0].kind
+        else {
             panic!("the call must declare an instance");
         };
         assert_eq!((name.as_str(), block.as_str()), ("out_inst_1", "leaf"));

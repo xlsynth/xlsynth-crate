@@ -4,12 +4,13 @@ use crate::toolchain_config::ToolchainConfig;
 use clap::ArgMatches;
 use serde::Serialize;
 use std::io::Write;
-use xlsynth_pir::ir_bool_cones::{
+use xlsynth_pir::ir_emit::HashedIr;
+use xlsynth_pir::ir_parser;
+use xlsynth_pir::ir_utils::{TrivialFnBody, classify_trivial_fn_body};
+use xlsynth_pir_opt::analysis::ir_bool_cones::{
     BoolConeConfig, enumerate_bool_cone_specs, extract_bool_cone, is_trivial_literal_return_cone,
     is_trivial_param_return_cone,
 };
-use xlsynth_pir::ir_parser;
-use xlsynth_pir::ir_utils::{TrivialFnBody, classify_trivial_fn_body};
 
 #[derive(Serialize)]
 struct ConeManifestLine {
@@ -97,6 +98,7 @@ pub fn handle_ir_bool_cones(matches: &ArgMatches, _config: &Option<ToolchainConf
         .open(&manifest_path)
         .unwrap_or_else(|e| panic!("Failed to open manifest {}: {}", manifest_path.display(), e));
 
+    let format = crate::common::parse_ir_format(matches);
     let mut emitted = 0usize;
     for spec in specs.iter() {
         let extracted = extract_bool_cone(top_fn, Some(&pkg.file_table), spec, &cfg);
@@ -127,17 +129,21 @@ pub fn handle_ir_bool_cones(matches: &ArgMatches, _config: &Option<ToolchainConf
                 xlsynth_pir::ir::PackageMember::Block(_) => {}
             }
         }
-        let out_path = out_dir_path.join(format!("{}.ir", extracted.sha256_hex));
+        let HashedIr { text, sha256 } = extracted
+            .package
+            .into_hashed_ir(format)
+            .unwrap_or_else(|e| crate::common::ir_output_error(e));
+        let out_path = out_dir_path.join(format!("{sha256}.ir"));
 
         if !out_path.exists() {
             let mut f = std::fs::File::create(&out_path)
                 .unwrap_or_else(|e| panic!("Failed to create {}: {}", out_path.display(), e));
-            f.write_all(extracted.package.to_string().as_bytes())
+            f.write_all(text.as_bytes())
                 .unwrap_or_else(|e| panic!("Failed to write {}: {}", out_path.display(), e));
         }
 
         let line = ConeManifestLine {
-            sha256: extracted.sha256_hex,
+            sha256,
             sink_node_index: extracted.sink,
             frontier_leaf_indices: extracted.cut.leaves,
             frontier_non_literal_count: extracted.frontier_non_literal_count,

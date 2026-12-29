@@ -4,7 +4,6 @@
 
 use libfuzzer_sys::fuzz_target;
 use log::{debug, info};
-use xlsynth_pir::dce::remove_dead_nodes;
 use xlsynth_pir::greedy_matching_ged::GreedyMatchSelector;
 use xlsynth_pir::matching_ged::{
     IrMatchSet, MatchAction, apply_fn_edits, compute_fn_edit, compute_fn_match,
@@ -15,6 +14,7 @@ use xlsynth_pir_fuzz::equiv::{
     compute_forward_equivalences, compute_reverse_equivalences_to_observable_roots,
 };
 use xlsynth_pir_fuzz::generate_full_random_pir_pair;
+use xlsynth_pir_opt::passes::dce::remove_dead_nodes;
 
 // Returns the pairs of nodes which are CSE-equivalent between old and new
 // graphs. Only unique pairs are returned. If a node is equivalent to multiple

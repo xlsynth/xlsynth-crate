@@ -42,7 +42,8 @@ pub(super) fn needs_binding_inference(
                         name,
                         ty: None,
                         value,
-                    } if name != "_" => {
+                        ..
+                    } if !name.is_wildcard() => {
                         initializers.insert(std::ptr::from_ref(value));
                     }
                     Stmt::LetPattern(binding) => {
@@ -67,6 +68,7 @@ pub(super) fn needs_binding_inference(
                         | Expr::Range { .. }
                         | Expr::UnrollFor(_)
                         | Expr::UnrollMap(_)
+                        | Expr::StaticSlice { .. }
                         | Expr::WidthSlice { .. }
                 );
                 match expr {
@@ -151,7 +153,7 @@ fn index_binding(
 /// patterns.
 fn inspect_pattern(pattern: &BindingPattern, excessive_depth: &mut bool) -> bool {
     if let BindingPattern::Name(name) = pattern {
-        return name != "_";
+        return !name.is_wildcard();
     }
     let mut named = false;
     let mut pending = vec![(pattern, 0)];
@@ -161,7 +163,10 @@ fn inspect_pattern(pattern: &BindingPattern, excessive_depth: &mut bool) -> bool
             BindingPattern::Tuple(fields) => {
                 pending.extend(fields.iter().map(|field| (field, depth + 1)))
             }
-            BindingPattern::Name(name) => named |= name != "_",
+            BindingPattern::Struct { fields, .. } => {
+                named |= fields.iter().any(|(_, name)| !name.is_wildcard());
+            }
+            BindingPattern::Name(name) => named |= !name.is_wildcard(),
             BindingPattern::Rest => { /* Rest patterns introduce no binding. */ }
         }
     }
@@ -232,6 +237,13 @@ macro_rules! annotation_walk {
         }
 
         impl<'a> $node<'a> {
+            fn push_let(pending: &mut Vec<Self>, binding: &'a $($mut)? LetBinding) {
+                if let BindingPattern::Struct { ty, .. } = &$($mut)? binding.pattern {
+                    pending.push(Self::Annotation(ty));
+                }
+                Self::push_binding(pending, &$($mut)? binding.value, &$($mut)? binding.ty);
+            }
+
             fn push_binding(pending: &mut Vec<Self>, value: &'a $($mut)? Expr, ty: &'a $($mut)? Option<Type>) {
                 if ty.is_none() {
                     pending.push(Self::Binding(std::ptr::from_ref(value), ty));
@@ -261,7 +273,7 @@ macro_rules! annotation_walk {
                             Stmt::Let { value, ty, .. } => Self::push_binding(pending, value, ty),
                             Stmt::Write { value, .. }
                             | Stmt::DriveWire { value, .. } => pending.push(Self::Value(value)),
-                            Stmt::LetPattern(binding) => Self::push_binding(pending, &$($mut)? binding.value, &$($mut)? binding.ty),
+                            Stmt::LetPattern(binding) => Self::push_let(pending, binding),
                             Stmt::Reg { ty, reset, .. } => {
                                 pending.push(Self::Annotation(ty));
                                 pending.extend(reset.$iter().map(Self::Value));
@@ -298,7 +310,8 @@ macro_rules! annotation_walk {
                             let origin = std::ptr::from_ref(expr);
                             match expr {
                                 Expr::Literal { ty: ty @ None, .. } => return Some((AnnotationSite::Literal, origin, ty)),
-                                Expr::Tuple(items) | Expr::Array(items) | Expr::Call { args: items, .. } => pending.extend(items.$iter().map(Self::Value)),
+                                Expr::Tuple(items) | Expr::Array(items) | Expr::Call { args: items, .. }
+                                | Expr::MethodCall { args: items, .. } => pending.extend(items.$iter().map(Self::Value)),
                                 Expr::ArrayLiteral { members, annotation, .. } => {
                                     pending.extend(members.$iter().map(Self::Value));
                                     pending.extend(annotation.$iter().map(Self::Annotation));
@@ -317,6 +330,10 @@ macro_rules! annotation_walk {
                                 | Expr::Binary { left, right, .. }
                                 | Expr::Range { start: left, limit: right, .. } => {
                                     pending.extend([Self::Value(left), Self::Value(right)]);
+                                }
+                                Expr::StaticSlice { value, start, limit } => {
+                                    pending.push(Self::Value(value));
+                                    pending.extend(start.$iter().chain(limit).map(|bound| Self::Value(bound)));
                                 }
                                 Expr::WidthSlice { value, start, width } => {
                                     pending.extend([Self::Value(value), Self::Value(start)]);
@@ -359,13 +376,17 @@ macro_rules! annotation_walk {
                                     pending.push(Self::Value(result));
                                     for statement in statements.$iter() {
                                         match statement {
-                                            ScopeStatement::Let(binding) => Self::push_binding(pending, &$($mut)? binding.value, &$($mut)? binding.ty),
+                                            ScopeStatement::Let(binding) => Self::push_let(pending, binding),
                                             ScopeStatement::Expression(value) => pending.push(Self::Value(value)),
                                             ScopeStatement::Const(definition) => {
                                                 pending.push(Self::Value(&$($mut)? definition.value));
                                                 pending.extend(definition.ty.$iter().map(Self::Annotation));
                                             }
                                             ScopeStatement::ConstAssert(assertion) => pending.push(Self::Value(&$($mut)? assertion.predicate)),
+                                            ScopeStatement::Assert { actual, expected, .. } => {
+                                                pending.extend(expected.$iter().map(Self::Value));
+                                                pending.push(Self::Value(actual));
+                                            }
                                             ScopeStatement::TypeAlias(alias) => pending.push(Self::Annotation(&$($mut)? alias.ty)),
                                         }
                                     }
@@ -394,7 +415,7 @@ macro_rules! annotation_walk {
                                     pending.extend([Self::Value(&$($mut)? map.result), Self::Iterable(&$($mut)? map.iterable)]);
                                     pending.extend(map.body.$iter().map(Self::Statement));
                                 }
-                                Expr::TypeArgument(ty) | Expr::Literal { ty: Some(ty), .. } | Expr::Zero(ty) => pending.push(Self::Annotation(ty)),
+                                Expr::TypeArgument(ty) | Expr::Literal { ty: Some(ty), .. } | Expr::Zero { ty, .. } => pending.push(Self::Annotation(ty)),
                                 Expr::Name(_) | Expr::ByteString(_) | Expr::Bool(_) => { /* These leaves have fixed types or refer to bindings. */ }
                             }
                         }

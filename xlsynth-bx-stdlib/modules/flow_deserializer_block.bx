@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_deserializer::{Output, State, transfer};
+use mux_bin::select_width;
+
+// Keep forward and backward signals on separate ports so a downstream
+// ready wire can feed back without depending on the whole output bundle.
+pub struct Observation<P: u32, Q: u32, M: u32> {
+    state: State<P, Q>,
+    push_ready: bool,
+    pop_valid: bool,
+    pop_data: bits[Q],
+    pop_last: bool,
+    pop_last_dont_care_count: bits[select_width(Q / P)],
+    pop_metadata: bits[M],
+}
+
+// Expose the partial word for induction. Reset clears both the index and
+// all saved slices, discarding any incomplete word.
+pub block flow_deserializer_core<P: u32, Q: u32, M: u32, MSB_FIRST: bool>
+    (clk, push_valid: bool, push_data: bits[P], push_last: bool,
+     push_metadata: bits[M], pop_ready: bool) -> Observation<P, Q, M> {
+    reg index: bits[ceillog2(Q / P)] = 0;
+    reg slices: bits[Q - P] = 0;
+    let state = State<P, Q> { index, slices };
+    let (output, next) = transfer<P, Q, M, MSB_FIRST>(
+        state, push_valid, push_data, push_last, push_metadata, pop_ready);
+    index := next.index;
+    slices := next.slices;
+    Observation<P, Q, M> {
+        state,
+        push_ready: output.push_ready,
+        pop_valid: output.pop_valid,
+        pop_data: output.pop_data,
+        pop_last: output.pop_last,
+        pop_last_dont_care_count: output.pop_last_dont_care_count,
+        pop_metadata: output.pop_metadata,
+    }
+}
+
+// A full word or early last pops on the same cycle as its completing
+// slice. Equal widths are wires with a zero tail count.
+pub block br_flow_deserializer
+    <PUSH_WIDTH: u32 = {1}, POP_WIDTH: u32 = {2}, METADATA_WIDTH: u32 = {1},
+     MSB_FIRST: bool = {false}>
+    (clk, push_valid: bool, push_data: bits[PUSH_WIDTH], push_last: bool,
+     push_metadata: bits[METADATA_WIDTH], pop_ready: bool)
+    -> Output<PUSH_WIDTH, POP_WIDTH, METADATA_WIDTH> {
+    let observed = flow_deserializer_core<PUSH_WIDTH, POP_WIDTH, METADATA_WIDTH, MSB_FIRST>(
+        push_valid, push_data, push_last, push_metadata, pop_ready);
+    Output<PUSH_WIDTH, POP_WIDTH, METADATA_WIDTH> {
+        push_ready: observed.push_ready,
+        pop_valid: observed.pop_valid,
+        pop_data: observed.pop_data,
+        pop_last: observed.pop_last,
+        pop_last_dont_care_count: observed.pop_last_dont_care_count,
+        pop_metadata: observed.pop_metadata,
+    }
+}

@@ -75,8 +75,13 @@ impl ImportedStructs {
                 })?;
                 self.enums.contexts.insert(subject.to_owned(), context);
             }
+            let name = export.unwrap_or_else(|| private_name(subject));
+            if self.capture.is_some() {
+                self.linked_types
+                    .record_declaration(&name, subject, &identifier);
+            }
             (
-                export.unwrap_or_else(|| private_name(subject)),
+                name,
                 reflect_values(&def, &self.enums.contexts[subject], width)?,
             )
         };

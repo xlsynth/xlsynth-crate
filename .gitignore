@@ -2,9 +2,9 @@
 target/
 .vscode
 .cursor
-xlsynth-aug-opt/fuzz/Cargo.lock
-xlsynth-aug-opt/fuzz/corpus/
-xlsynth-aug-opt/fuzz/artifacts/
+xlsynth-pir-opt/fuzz/Cargo.lock
+xlsynth-pir-opt/fuzz/corpus/
+xlsynth-pir-opt/fuzz/artifacts/
 xlsynth-bx/fuzz/corpus/
 xlsynth-bx/fuzz/artifacts/
 xlsynth-g8r/fuzz/Cargo.lock
@@ -18,8 +18,6 @@ xlsynth-pir/fuzz/artifacts/
 xlsynth-pir-compiler/fuzz/Cargo.lock
 xlsynth-pir-compiler/fuzz/corpus/
 xlsynth-pir-compiler/fuzz/artifacts/
-xlsynth-mcmc-pir/fuzz/corpus/
-xlsynth-mcmc-pir/fuzz/artifacts/
 __pycache__
 .pytest_cache
 .ruff_cache

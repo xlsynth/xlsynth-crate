@@ -5,7 +5,7 @@ use xlsynth_g8r::gatify::ir2gate::{GatifyOptions, gatify};
 use xlsynth_g8r::gatify::prep_for_gatify::{PrepForGatifyOptions, prep_for_gatify};
 use xlsynth_pir::FnBuilder;
 use xlsynth_pir::desugar_extensions::desugar_extensions_in_fn;
-use xlsynth_pir::ir;
+use xlsynth_pir::ir::{self, NodePayload, Unop};
 use xlsynth_pir::ir_parser;
 use xlsynth_pir::math::ceil_log2;
 
@@ -99,13 +99,47 @@ fn rewrite_triggers_for_all_positive_widths() {
                     ..PrepForGatifyOptions::default()
                 },
             );
-            let prepared_text = prepared.to_string();
-            assert!(
-                prepared_text.contains("ext_prio_encode("),
-                "expected ext_prio_encode rewrite for bit_count={bit_count} lsb_prio={lsb_prio}; got:\n{prepared_text}"
+            assert_eq!(
+                prepared.get_node(prepared.ret_node_ref.unwrap()).payload,
+                NodePayload::ExtPrioEncode {
+                    arg: prepared.params[0],
+                    lsb_prio,
+                },
+                "bit_count={bit_count}"
             );
             assert_ir_fns_equivalent(&pir_fn, &prepared);
         }
+    }
+}
+
+/// Check the original encoding and return the one_hot node for sharing checks.
+fn assert_encode_of_one_hot(f: &ir::Fn, encoded: ir::NodeRef, lsb_prio: bool) -> ir::NodeRef {
+    let NodePayload::Encode { arg } = f.get_node(encoded).payload else {
+        panic!("expected encode of one_hot:\n{f}");
+    };
+    assert_eq!(
+        f.get_node(arg).payload,
+        NodePayload::OneHot {
+            arg: f.params[0],
+            lsb_prio,
+        }
+    );
+    arg
+}
+
+#[test]
+fn disabled_rewrite_preserves_single_use_one_hot() {
+    for lsb_prio in [true, false] {
+        let pir_fn = parse_top_fn(&build_encode_one_hot_ir_text(8, lsb_prio));
+        let prepared = prep_for_gatify(
+            &pir_fn,
+            None,
+            PrepForGatifyOptions {
+                enable_rewrite_prio_encode: false,
+                ..PrepForGatifyOptions::all_opts_enabled()
+            },
+        );
+        assert_encode_of_one_hot(&prepared, prepared.ret_node_ref.unwrap(), lsb_prio);
     }
 }
 
@@ -126,10 +160,14 @@ fn rewrite_does_not_trigger_when_one_hot_has_multiple_users() {
                 ..PrepForGatifyOptions::default()
             },
         );
-        let prepared_text = prepared.to_string();
-        assert!(
-            !prepared_text.contains("ext_prio_encode("),
-            "unexpected ext_prio_encode rewrite when one_hot has multiple users; got:\n{prepared_text}"
+        let result = prepared.get_node(prepared.ret_node_ref.unwrap());
+        let NodePayload::Tuple(outputs) = &result.payload else {
+            panic!("expected a tuple of encode and or_reduce:\n{prepared}");
+        };
+        let one_hot = assert_encode_of_one_hot(&prepared, outputs[0], lsb_prio);
+        assert_eq!(
+            prepared.get_node(outputs[1]).payload,
+            NodePayload::Unop(Unop::OrReduce, one_hot)
         );
         assert_ir_fns_equivalent(&pir_fn, &prepared);
     }

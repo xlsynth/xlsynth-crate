@@ -70,3 +70,136 @@ Each failed `Induct` check suggests a different place to look.
   lemmas hold but the trailing Boolean is false. If the state is unreachable,
   identify the register relationship that rules it out. If a trace from reset
   reaches the violation, check the RTL and the property against the design intent.
+
+## Giving a proof for an induction subgoal
+
+The optional `subgoals` object assigns a rule to `initialization`,
+`preservation`, or `property`. An omitted subgoal uses `{"rule":"Solve"}`,
+which asks the solver to establish it under its existing assumptions.
+
+Use the name of a `fn` or `extern fn` declared in the root BX file when
+calling it from a tactic. For example,
+if the BX file declares `extern fn flip(x: bool) -> bool = "invert";`,
+`{"call":"flip","args":[{"ref":"input.data"}]}` calls the linked function
+`invert`. A name without a matching BX declaration can refer directly to a
+linked IR function. The following expression compares two registers.
+
+```json
+{"call":"same_bit","args":[{"ref":"state.output_q"},{"ref":"state.reference_q"}]}
+```
+
+Use `state.<name>` for a register, `input.<name>` for a data input, and
+`reset` for the physical reset pin. Use `property` for the trailing Boolean
+and `lemma.<name>` for a selected lemma. In a subgoal, the unqualified names
+refer to the sample at which the goal is checked. During preservation that
+is the next sample. Prefix a name with `current.` or `next.` to choose a
+sample explicitly, as in `{"ref":"current.state.q"}`.
+When an array read or update marked `assumed_in_bounds` goes out of range,
+BX also checks an execution with an arbitrary result for that operation. A `property` or
+`lemma.<name>` reference is true when the predicate holds in both executions.
+A literal carries its IR type, as in
+`{"literal":"bits[8]:0"}`. A predicate must return one bit. Function calls
+must type-check for the supplied arguments and be pure and total.
+
+### Proving an intermediate fact with `Have`
+
+`Have` establishes its `fact` with the current assumptions. Its `then`
+subgoal can use the established fact to prove the original goal. Both
+`proof` and `then` default to `Solve`.
+
+A theorem in `theorems` names its typed parameters, premises, and conclusion.
+For example, a gate with a clear data input produces a clear gated value
+for either value of its enable. These BX functions express the premise and
+conclusion.
+
+```dslx
+pub fn clear(x: bool) -> bool { !x }
+pub fn gated_clear(x: bool, enable: bool) -> bool { !(x && enable) }
+```
+
+The following plan uses that theorem in a block with a `q_clear` lemma, a
+register `q`, and an input `enable`. BX first checks the theorem for arbitrary
+parameter values. At the use site, it substitutes the typed actual arguments,
+requires the premise `clear(q)`, then uses the theorem's conclusion.
+
+```json
+{
+  "tactic": "Induct",
+  "lemmas": ["q_clear"],
+  "theorems": {
+    "clear_gate": {
+      "parameters": {"x": "bits[1]", "enable": "bits[1]"},
+      "premises": [{"call": "clear", "args": [{"ref": "param.x"}]}],
+      "conclusion": {
+        "call": "gated_clear", "args": [{"ref": "param.x"}, {"ref": "param.enable"}]
+      }
+    }
+  },
+  "subgoals": {
+    "property": {
+      "rule": "Have",
+      "fact": {"call": "gated_clear", "args": [{"ref": "state.q"}, {"ref": "input.enable"}]},
+      "proof": {
+        "rule": "UseTheorem",
+        "theorem": "clear_gate",
+        "arguments": {"x": {"ref": "state.q"}, "enable": {"ref": "input.enable"}},
+        "premises": [{"rule": "Solve"}]
+      },
+      "then": {"rule": "Solve"}
+    }
+  }
+}
+```
+
+Supply one rule per premise in declaration order, or omit `premises` on
+`UseTheorem` to solve each instantiated premise directly. A failed premise
+leaves the application open even if the original goal could be proved another way.
+
+### Transferring a child property with `UseInvariant`
+
+A declaration in `transfers` names a child invariant in the BX file and
+describes how one run of the parent corresponds to a run of the child. BX
+independently proves the child's original property. Each `state` entry maps a
+child register to a typed parent expression. Each `inputs` entry maps a child
+data input. The reset pin is mapped by the checker.
+
+In the registered-output example, the parent captures a data bit and the
+child captures the same bit XORed with a mask. Its proof-only history bit
+`mask_q` records the mask on each edge, with an explicit reset value. The
+parent's registered output XORed with `history.mask_q` is the child's
+registered output. The same mapping applies to its reference register, so
+equality of the child registers implies equality of the parent registers.
+Run the following commands from the example directory.
+[BX source](../../xlsynth-driver/examples/bx-compositional-invariants/registered_outputs.bx)
+and [tactic plan](../../xlsynth-driver/examples/bx-compositional-invariants/registered_outputs.json)
+
+```bash
+xlsynth-driver bx-prove-invariant registered_outputs.bx --invariant child_registered
+xlsynth-driver bx-prove-invariant registered_outputs.bx --invariant parent_registered --tactic_json registered_outputs.json
+```
+
+BX checks initialization, admissibility of the mapped inputs, correspondence
+across every legal clock edge including later resets, and implication of the
+declared parent `fact` by the child's observation. An optional Boolean
+`match` records an additional condition that must hold initially and persist
+across edges. History has an `initial` value before the first edge and a
+`next` expression evaluated on each pre-edge sample. All history variables
+update together. Their initializers see parent values and fixed indices.
+Updates can also read current history. These total expressions give every
+legal parent trace a history. The exported `fact` refers to parent values
+and fixed indices. Using the mask from two edges ago
+breaks edge correspondence while the standalone child property still proves.
+
+To consume this declaration, use `{"rule":"UseInvariant","transfer":"registered","sample":"current"}`.
+Initialization observes the first post-reset sample for a block with reset.
+Preservation exposes both `current` and `next`. The property subgoal exposes
+`current`. The child guarantee at a matched current sample can justify the
+next edge. The guarantee at the next sample becomes available once the
+match across that edge has been proved.
+
+For an indexed transfer, declare an index such as
+`"indices":{"i":{"type":"bits[2]","actual":{"ref":"input.selected"}}}`.
+Use `index.i` in the state and input mappings and in the transfer's fact.
+BX checks correspondence for an arbitrary value held fixed throughout the
+trace. At a consuming sample, the fact is instantiated with `input.selected`,
+which can select a different lane on each cycle.

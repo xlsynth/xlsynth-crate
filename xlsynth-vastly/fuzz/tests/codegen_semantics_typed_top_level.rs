@@ -123,8 +123,13 @@ fn eval_codegen_with_iverilog_verilog(
         let dut_path = td.join("dut.v");
         let out_vcd_path = td.join("iverilog.vcd");
         std::fs::write(&dut_path, src).map_err(|e| format!("write dut.v failed: {e}"))?;
-        run_iverilog_combo_and_collect_vcd(&dut_path, &m, &[inputs.clone()], &out_vcd_path)
-            .map_err(|e| format!("run_iverilog_combo_and_collect_vcd failed: {e:?}"))?;
+        run_iverilog_combo_and_collect_vcd(
+            &dut_path,
+            &m,
+            std::slice::from_ref(inputs),
+            &out_vcd_path,
+        )
+        .map_err(|e| format!("run_iverilog_combo_and_collect_vcd failed: {e:?}"))?;
         let vcd_text =
             std::fs::read_to_string(&out_vcd_path).map_err(|e| format!("read VCD failed: {e}"))?;
         let vcd = Vcd::parse(&vcd_text).map_err(|e| format!("parse VCD failed: {e:?}"))?;

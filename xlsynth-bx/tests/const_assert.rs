@@ -61,9 +61,9 @@ const_assert!(LAST > LIMIT);
 
 #[test]
 fn nested_test_assertions_use_the_source_loop_scope() -> Result<(), String> {
-    let check = |predicate: &str| {
+    let check = |attribute: &str, predicate: &str| {
         let source = format!(
-            r#"
+            r#"{attribute}
 #[test] fn probe() {{
     for i in u32:0..u32:1 {{
         assert!({{ let (a, _) = (true, i); const_assert!({predicate}); a }}, "ok");
@@ -80,8 +80,12 @@ fn nested_test_assertions_use_the_source_loop_scope() -> Result<(), String> {
             true,
         )
     };
-    assert!(check("a").unwrap_err().contains("compile-time constant"));
-    let passed = check("true")?;
+    assert!(
+        check("#[allow(local_let_as_const)]", "a")
+            .unwrap_err()
+            .contains("compile-time constant")
+    );
+    let passed = check("", "true")?;
     assert_eq!(passed.tests[0].failure, None);
     Ok(())
 }
@@ -118,6 +122,7 @@ fn f(x: u32) -> (u32, u32, u32, u32[1]) {
     for predicate in ["k == u32:3", "ceillog2(k) == u32:2", "get<k>() == u32:3"] {
         let source = format!(
             r#"fn get<N: u32>() -> u32 {{ N }}
+#[allow(local_let_as_const)]
 fn f(x: u32) {{
     let (n, _) = (u32:3, x);
     let k = {{ x; n }};
@@ -132,9 +137,16 @@ fn f(x: u32) {{
 
 #[test]
 fn assertion_helper_replay_does_not_change_ordinary_bx_index_checking() -> Result<(), String> {
-    for assertion in ["", "const_assert!(size == u32:3);"] {
+    for (attribute, assertion) in [
+        ("", ""),
+        (
+            "#[allow(local_let_as_const)]",
+            "const_assert!(size == u32:3);",
+        ),
+    ] {
         let source = format!(
             r#"fn n() -> u32 {{ u32:3 }}
+{attribute}
 fn f() -> u32 {{ let size = n(); {assertion} [u32:1][size] }}"#
         );
         check_module(&parse_module(&source)?)?;
@@ -207,14 +219,17 @@ fn match_bytecode_checks_nested_arm_lets_in_their_defining_scope() -> Result<(),
 
 #[test]
 fn assertion_in_a_match_arm_evaluates_its_let_independently() -> Result<(), String> {
-    let source = "fn f(x:bool) { match false { true=>{ let b={let _=x; true}; const_assert!(b); }, _=>() } }";
-    check_module(&parse_module(source)?)?;
-    for (condition, valid) in [("true", true), ("false", false)] {
+    for (initializer, valid) in [
+        ("{ let _ = x; true }", true),
+        ("if true { true } else { x; true }", true),
+        ("if false { true } else { x; true }", false),
+    ] {
         let source = format!(
-            r#"fn f(x: bool) {{
+            r#"#[allow(local_let_as_const)]
+            fn f(x: bool) {{
                 match false {{
                     true => {{
-                        let b = if {condition} {{ true }} else {{ x; true }};
+                        let b = {initializer};
                         const_assert!(b);
                     }},
                     _ => (),
@@ -233,6 +248,8 @@ fn assertion_replay_checks_erased_type_dimensions_and_range_endpoints() -> Resul
         "(uN[k]:0 as u8) == u8:0",
         "zero!<uN[k]>() == u3:0",
         "S<k> { a: u3:7 }.a == u3:7",
+        "{ let S<k> { a } = S<3> { a: u3:7 }; a == u3:7 }",
+        "{ let S<k> { .. } = S { a: 7 }; true }",
         "{ let t: uN[k] = 0; t == u3:0 }",
         "unroll_for! (i,a) in u32:0..k { true }(false)",
         "for (i,a) in u32:0..k { true }(false)",
@@ -244,7 +261,7 @@ fn assertion_replay_checks_erased_type_dimensions_and_range_endpoints() -> Resul
                 (format!("let b={value}; const_assert!(true);"), true),
             ] {
                 let source = format!(
-                    "struct S<N:u32> {{ a:uN[N] }} fn f(x:bool) {{ let k={operand}; {assertion} }}"
+                    "struct S<N:u32> {{ a:uN[N] }} #[allow(local_let_as_const)] fn f(x:bool) {{ let k={operand}; {assertion} }}"
                 );
                 let checked = check_module(&parse_module(&source)?);
                 assert_eq!(checked.is_ok(), accepted, "{source}: {:?}", checked.err());
@@ -258,15 +275,14 @@ fn assertion_replay_checks_erased_type_dimensions_and_range_endpoints() -> Resul
 fn assertions_replay_explicit_value_arguments_of_let_bound_calls() -> Result<(), String> {
     for (operand, valid) in [("u32:3", true), ("{x; u32:3}", false)] {
         for call in ["val<k>()", "val<{k + u32:0}>()"] {
-            let definitions = format!(
-                "fn val<N:u32>()->u32 {{ N }} fn f(x:bool)->bool {{ let k={operand}; let ok={call}==u32:3;"
-            );
-            let baseline = check_module(&parse_module(&format!("{definitions} ok }}"))?)?;
-            for (assertion, accepted) in [
-                ("const_assert!(true);", true),
-                ("const_assert!(ok);", valid),
+            let helper = "fn val<N:u32>()->u32 { N }";
+            let function = format!("fn f(x:bool)->bool {{ let k={operand}; let ok={call}==u32:3;");
+            let baseline = check_module(&parse_module(&format!("{helper} {function} ok }}"))?)?;
+            for (attribute, assertion, accepted) in [
+                ("", "const_assert!(true);", true),
+                ("#[allow(local_let_as_const)]", "const_assert!(ok);", valid),
             ] {
-                let source = format!("{definitions} {assertion} ok }}");
+                let source = format!("{helper} {attribute} {function} {assertion} ok }}");
                 let checked = check_module(&parse_module(&source)?);
                 assert_eq!(
                     checked.is_ok(),
@@ -304,11 +320,13 @@ fn assertions_replay_erased_builtin_operands_without_changing_ir() -> Result<(),
             );
             let baseline = format!("{definitions} fn wrapper()->bool {{ true }}");
             let baseline = check_module(&parse_module(&baseline)?)?;
-            for body in [
-                "const_assert!(mid()); true".to_owned(),
-                format!("let ok={predicate}; const_assert!(ok); true"),
+            for wrapper in [
+                "fn wrapper()->bool { const_assert!(mid()); true }".to_owned(),
+                format!(
+                    "#[allow(local_let_as_const)] fn wrapper()->bool {{ let ok={predicate}; const_assert!(ok); true }}"
+                ),
             ] {
-                let source = format!("{definitions} fn wrapper()->bool {{ {body} }}");
+                let source = format!("{definitions} {wrapper}");
                 let checked = check_module(&parse_module(&source)?);
                 assert_eq!(
                     checked.is_ok(),
@@ -349,7 +367,7 @@ const_assert!(zero!<u8>() == u8:0);
 use base::zero!;
 const_assert!(zero!<u8>() == u8:7);
 pub const GOOD = true;
-#[test] fn hidden_test() { assert!(false); }
+#[test] fn hidden_test() { assert!(false, "should_not_run"); }
 "#;
     let path = dir.path().join("gate.bx");
     fs::write(&path, library)?;
@@ -357,7 +375,7 @@ pub const GOOD = true;
 const N = u32:100;
 fn fits(x: u32) -> bool { false }
 const_assert!(gate::GOOD);
-#[test] fn visible_test() { assert!(true); }
+#[test] fn visible_test() { assert!(true, "root_test"); }
 "#;
     let run = run_tests(
         root,

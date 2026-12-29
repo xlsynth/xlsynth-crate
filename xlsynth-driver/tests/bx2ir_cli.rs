@@ -3,6 +3,7 @@
 //! Exercise BX source, linked IR, RTL, and mapped netlists at the driver
 //! boundary.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -11,11 +12,15 @@ use anyhow::{Context, Result};
 use prost::Message;
 use tempfile::TempDir;
 use xlsynth_g8r::netlist::proto::pb;
+use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::BlockEvaluator;
 #[cfg(feature = "iverilog-tests")]
 use xlsynth_pir::ir::Block;
 use xlsynth_pir::ir::{MemberType, NodePayload, Package};
+use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir::ir_utils::direct_function_references;
+use xlsynth_pir::validity::{self, SignalKind, ValidityMap};
 use xlsynth_test_helpers::compare_golden_text;
 #[cfg(feature = "iverilog-tests")]
 use xlsynth_test_helpers::rtl_sim::{Icarus, Interface, LogicValue};
@@ -45,6 +50,267 @@ fn stdout(directory: &Path, arguments: &[&str]) -> Result<String> {
 }
 
 #[test]
+fn bx2ir_rejects_aliased_sidecars_before_writing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let source = "pub block design(clk, x: bool) -> bool { x }";
+    fs::write(root.join("design.bx"), source)?;
+    let run = |rules: &str| -> Result<()> {
+        let result = driver(
+            root,
+            &[
+                "bx2ir",
+                "design.bx",
+                "--source-map-out",
+                "map.json",
+                "--validity-out",
+                rules,
+            ],
+        )?;
+        assert!(!result.status.success(), "{result:?}");
+        let error = String::from_utf8(result.stderr)?;
+        assert!(
+            error.contains("require different paths") || error.contains("would overwrite input"),
+            "{error}"
+        );
+        Ok(())
+    };
+    run("./map.json")?;
+    run("./design.bx")?;
+    assert!(!root.join("map.json").exists());
+    assert_eq!(fs::read_to_string(root.join("design.bx"))?, source);
+    fs::write(root.join("map.json"), "unchanged")?;
+    fs::hard_link(root.join("map.json"), root.join("rules.json"))?;
+    run("rules.json")?;
+    assert_eq!(fs::read_to_string(root.join("map.json"))?, "unchanged");
+    Ok(())
+}
+
+#[test]
+fn bx2ir_protects_imports_before_writing_either_sidecar() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let stage = "use leaf; pub block stage(clk, x: bool) -> bool { let y = leaf::identity(x); y }";
+    let leaf = "pub block identity<T>(clk, x: T) -> T { x }";
+    fs::write(root.join("stage.bx"), stage)?;
+    fs::write(root.join("leaf.bx"), leaf)?;
+    fs::write(
+        root.join("design.bx"),
+        r#"use stage::stage;
+pub block design(clk, v: bool, x: bool) -> bool {
+    let y = stage(x);
+    v && y
+}
+prove_validity!(design, { x when v });
+"#,
+    )?;
+    fs::hard_link(root.join("leaf.bx"), root.join("alias.json"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("stage.bx", root.join("link.json"))?;
+    let reject = |map: &str, rules: &str| -> Result<()> {
+        let result = driver(
+            root,
+            &[
+                "bx2ir",
+                "./design.bx",
+                "--source-map-out",
+                map,
+                "--validity-out",
+                rules,
+            ],
+        )?;
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
+        assert!(
+            std::str::from_utf8(&result.stderr)?.contains("would overwrite input"),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(root.join("stage.bx"))?, stage);
+        assert_eq!(fs::read_to_string(root.join("leaf.bx"))?, leaf);
+        assert!(!root.join("other.json").exists());
+        Ok(())
+    };
+    reject("other.json", "stage.bx")?;
+    reject("leaf.bx", "other.json")?;
+    reject("other.json", "alias.json")?;
+    #[cfg(unix)]
+    reject("link.json", "other.json")?;
+
+    // A normal output next to the imports must still work without source
+    // tracking.
+    let ir = stdout(root, &["bx2ir", "./design.bx", "--validity-out=other.json"])?;
+    assert_eq!(ir, stdout(root, &["bx2ir", "./design.bx"])?);
+    let rules: ValidityMap = serde_json::from_slice(&fs::read(root.join("other.json"))?)?;
+    assert_eq!(rules["design"][0].data.name, "x");
+    Ok(())
+}
+
+#[test]
+fn bx2ir_protects_transitive_dslx_sources_without_source_tracking() -> Result<()> {
+    let directory = multiplier_design("")?;
+    let path = "source files/math/multiplier.x";
+    let original = fs::read(directory.path().join(path))?;
+    let args = [EFFECT_ARGS, &["--validity-out", path]].concat();
+    let result = driver(directory.path(), &args)?;
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{result:?}"
+    );
+    assert!(
+        std::str::from_utf8(&result.stderr)?.contains("would overwrite input"),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(directory.path().join(path))?, original);
+    Ok(())
+}
+
+#[test]
+fn bx2ir_rejects_sidecars_aliasing_redirected_ir() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let ir = root.join("design.ir");
+    fs::write(
+        root.join("design.bx"),
+        "pub block design(clk, x: bool) -> bool { x }",
+    )?;
+    fs::write(&ir, "unchanged")?;
+    for option in ["--validity-out", "--source-map-out"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
+            .current_dir(root)
+            .args(["bx2ir", "design.bx", option, "./design.ir"])
+            .stdout(fs::OpenOptions::new().write(true).open(&ir)?)
+            .output()?;
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("must not refer to stdout"),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(&ir)?, "unchanged");
+    }
+    Ok(())
+}
+
+/// Check that the declaration leaves the hardware intact and that one
+/// sidecar resolves against both the PIR and XLS-compatible output.
+fn emit_with_validity(block: &str, rules: &str) -> Result<(Package, Package)> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let path = root.join("design.bx");
+    fs::write(&path, block)?;
+    let plain = stdout(root, &["bx2ir", "design.bx"])?;
+    fs::write(&path, format!("{block}{rules}"))?;
+    let ir = stdout(
+        root,
+        &["bx2ir", "design.bx", "--validity-out", "guards.json"],
+    )?;
+    assert_eq!(ir, plain);
+    let json = fs::read(root.join("guards.json"))?;
+    let xls = stdout(
+        root,
+        &[
+            "bx2ir",
+            "design.bx",
+            "--ir-format=xls-compatible",
+            "--validity-out",
+            "xls.json",
+        ],
+    )?;
+    assert_eq!(json, fs::read(root.join("xls.json"))?);
+    let parse = |text: &str| -> Result<Package> {
+        let mut package = Parser::new(text).parse_and_verify_package()?;
+        let map: ValidityMap = serde_json::from_slice(&json)?;
+        validity::attach(&mut package, map).map_err(anyhow::Error::msg)?;
+        Ok(package)
+    };
+    Ok((parse(&ir)?, parse(&xls)?))
+}
+
+#[test]
+fn bx2ir_validity_resolves_against_the_emitted_ir() -> Result<()> {
+    let block = r#"
+struct Response { valid: bool, data: u8 }
+block capture(clk, req: (bool, u8)) -> Response {
+    reg valid: bool = false;
+    reg data: u8;
+    valid := req.0;
+    data := req.1;
+    Response { valid, data }
+}
+pub block design(clk, req: (bool, u8)) -> Response {
+    #[instance_name("capture_inst")]
+    let captured = capture(req);
+    captured
+}
+"#;
+    let rules = r#"
+prove_validity!(capture, {
+    req.1 when req.0,
+    out.data when out.valid,
+    state data when valid,
+});
+"#;
+    let (package, xls) = emit_with_validity(block, rules)?;
+    // Only PIR keeps the instance source name.
+    for (ir, name) in [(&package, Some("capture_inst")), (&xls, None)] {
+        let top = ir.get_top_block().context("missing design")?;
+        assert_eq!(top.instantiations[0].source_name.as_deref(), name);
+    }
+    let block = package.get_block("capture").context("missing capture")?;
+    let resolved = validity::resolve(block, &block.validity).map_err(anyhow::Error::msg)?;
+    let [input, output, state] = resolved.as_slice() else {
+        anyhow::bail!("expected the two port rules and the declared state lemma");
+    };
+    assert_eq!(input.data.node, block.get_input_port("req").unwrap());
+    assert_eq!(input.data.path.indices, [1]);
+    assert_eq!(input.guard.path.indices, [0]);
+    assert_eq!(state.data.path.kind, SignalKind::Register);
+    assert_eq!(state.data.path.name, "data__1");
+    assert_eq!(state.guard.path.name, "valid__1");
+    assert_eq!(output.data.path.kind, SignalKind::Output);
+    assert_eq!(output.data.path.name, "data");
+    assert!(output.data.path.indices.is_empty());
+    assert_eq!(output.data.node, state.data.node);
+    assert_eq!(output.guard.node, state.guard.node);
+    Ok(())
+}
+
+#[test]
+fn export_bx_stdlib_supplies_transitive_imports_without_overwriting_local_edits() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let export = ["export-bx-stdlib", "--output-dir", "vendor/bx"];
+    stdout(root, &export)?;
+    fs::write(
+        root.join("suite.bx"),
+        r#"use delay_block::br_delay;
+
+#[test]
+block one_cycle() {
+    reg word: u8;
+    let delayed = br_delay<1>(word);
+    word := 42;
+    tick!();
+    word := 0;
+    assert_eq(delayed.out, 42);
+}
+"#,
+    )?;
+    assert_eq!(
+        stdout(root, &["bx-test", "suite.bx", "--dslx-path", "vendor/bx"])?,
+        "test one_cycle ... ok\n1 passed; 0 failed\n"
+    );
+
+    let dependency = root.join("vendor/bx/delay.x");
+    fs::write(&dependency, "// local edits")?;
+    let output = driver(root, &export)?;
+    assert!(!output.status.success());
+    assert_eq!(fs::read_to_string(dependency)?, "// local edits");
+    Ok(())
+}
+
+#[test]
 fn bx_test_runs_root_tests_with_imports_and_linked_functions() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
@@ -54,7 +320,7 @@ fn bx_test_runs_root_tests_with_imports_and_linked_functions() -> Result<()> {
         library.join("math.bx"),
         r#"pub fn twice(x: u8) -> u8 { x + x }
 #[test]
-fn library_only() { assert!(false); }
+fn library_only() { assert!(false, "imported_test_must_not_run"); }
 "#,
     )?;
     fs::write(
@@ -140,7 +406,7 @@ block checked(trace: Drive[4]) -> bool {
     tick!(rst: true);
     assert_eq(q, expected);
     for row in trace {
-        assert!(row.op == Op::Hold || row.op == Op::Load);
+        assert!(row.op == Op::Hold || row.op == Op::Load, "legal_operation");
         d := row;
         if row.op == Op::Load { expected := row.data; }
         tick!();
@@ -152,35 +418,140 @@ block checked(trace: Drive[4]) -> bool {
 block observes_power_up() -> bool {
     reg d: Drive = Drive { op: Op::Hold, data: uN[71]:0 };
     let q = capture(d);
-    if q == uN[71]:0 { assert!(true); }
+    if q == uN[71]:0 { assert!(true, "zero_at_power_up"); }
     true
 }
 "#,
     )?;
-    for active_low in [false, true] {
-        let mut args = vec![
-            "bx-test",
-            "counter.bx",
-            "--quickcheck-trials",
-            "12",
-            "--seed",
-            "38",
-            "--cross-check-vastly",
-        ];
-        if active_low {
-            args.push("--reset-active-low");
+    let base = [
+        "bx-test",
+        "counter.bx",
+        "--quickcheck-trials=12",
+        "--seed=38",
+    ];
+    let concrete = "quickcheck checked: 12 concrete trials (seed 38)\ntest checked ... ok\nquickcheck observes_power_up: 12 concrete trials (seed 38)\ntest observes_power_up ... ok\n2 passed; 0 failed\n";
+    let from_x = "quickcheck checked: 12 concrete trials (seed 38)\n  Vastly from X: 12 true, 0 false, 0 indeterminate\ntest checked ... ok\nquickcheck observes_power_up: 12 concrete trials (seed 38)\n  Vastly from X: 0 true, 0 false, 12 indeterminate\ntest observes_power_up ... ok\n2 passed; 0 failed\n";
+    for primary in ["cranelift", "pir", "vastly"] {
+        let mut args = base.to_vec();
+        args.extend(["--block-backend", primary]);
+        let expected = if primary == "vastly" {
+            from_x
+        } else {
+            concrete
+        };
+        assert_eq!(stdout(directory.path(), &args)?, expected);
+        for peer in ["cranelift", "pir", "vastly"] {
+            let mut args = args.clone();
+            args.extend(["--cross-check-backend", peer]);
+            if peer == primary {
+                let rejected = driver(directory.path(), &args)?;
+                assert!(!rejected.status.success());
+                assert!(
+                    String::from_utf8(rejected.stderr)?
+                        .contains("must differ from --block-backend")
+                );
+            } else {
+                assert_eq!(stdout(directory.path(), &args)?, expected);
+            }
         }
-        let result = driver(directory.path(), &args)?;
-        anyhow::ensure!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(result.stdout)?,
-            "quickcheck checked: 12 concrete trials (seed 38)\n  Vastly from X: 12 true, 0 false, 0 indeterminate\ntest checked ... ok\nquickcheck observes_power_up: 12 concrete trials (seed 38)\n  Vastly from X: 0 true, 0 false, 12 indeterminate\ntest observes_power_up ... ok\n2 passed; 0 failed\n"
-        );
     }
+    let mut legacy = base.to_vec();
+    legacy.extend(["--reset-active-low", "--cross-check-vastly"]);
+    assert_eq!(stdout(directory.path(), &legacy)?, from_x);
+    legacy.extend(["--cross-check-backend", "pir"]);
+    assert!(!driver(directory.path(), &legacy)?.status.success());
+    Ok(())
+}
+
+#[test]
+fn bx_test_prints_one_replayable_seed_for_all_randomized_properties() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("random.bx"),
+        r#"#[quickcheck] fn pure(x: u8) -> bool { x == x }
+#[quickcheck] block clocked(x: u8) -> bool { tick!(); x == x }
+#[invariant] block stable(clk, x: u8) -> bool { x == x }
+#[quickcheck] fn fails(x: u32) -> bool { x == x + 1 }
+"#,
+    )?;
+    let mut args = vec!["bx-test", "random.bx", "--invariant-cycles=1"];
+    let first = driver(root, &args)?;
+    assert_eq!(first.status.code(), Some(1));
+    let stdout = String::from_utf8(first.stdout)?;
+    let seed: u64 = stdout
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("quickcheck pure: 1000 concrete trials (seed "))
+        .and_then(|line| line.strip_suffix(')'))
+        .context("missing seed")?
+        .parse()?;
+    assert_eq!(
+        stdout,
+        format!(
+            r#"quickcheck pure: 1000 concrete trials (seed {seed})
+test pure ... ok
+quickcheck clocked: 1000 concrete trials (seed {seed})
+test clocked ... ok
+invariant stable: 1000 concrete trials of 1 cycles (seed {seed})
+test stable ... ok
+quickcheck fails: 1 concrete trials (seed {seed})
+test fails ... FAILED
+3 passed; 1 failed
+"#
+        )
+    );
+    let replay_flag = format!("--seed={seed}");
+    args.push(&replay_flag);
+    let replay = driver(root, &args)?;
+    assert_eq!(replay.status, first.status);
+    assert_eq!(replay.stdout, stdout.as_bytes());
+    assert_eq!(replay.stderr, first.stderr);
+    Ok(())
+}
+
+#[test]
+fn bx_quickcheck_case_selectors_override_the_default_trial_budget() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("cases.bx"),
+        r#"enum Mode : u8 { Read = 3, Write = 51 }
+#[quickcheck(test_count=3)] fn counted(x: bool) -> bool { x || !x }
+#[quickcheck(test_count=4)] block clocked() -> bool { tick!(); true }
+#[quickcheck(exhaustive)] fn all(modes: Mode[2], x: u2) -> bool {
+    for mode in modes { assert!(mode == Mode::Read || mode == Mode::Write, "legal_mode"); }
+    x == x
+}
+#[quickcheck(exhaustive)] fn last(x: u2) -> bool { x != 3 }
+"#,
+    )?;
+    let output = driver(
+        root,
+        &["bx-test", "cases.bx", "--quickcheck-trials=2", "--seed=0"],
+    )?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        r#"quickcheck counted: 3 concrete trials (seed 0)
+test counted ... ok
+quickcheck clocked: 4 concrete trials (seed 0)
+test clocked ... ok
+quickcheck all: 16 exhaustive cases
+test all ... ok
+quickcheck last: 4 exhaustive cases
+test last ... FAILED
+3 passed; 1 failed
+"#
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr)?,
+        r#"cases.bx:8:52: test 'last': assertion failed: quickcheck property returned false
+  exhaustive case 4
+  inputs: [x=bits[2]:3]
+xlsynth-driver: bx-test: BX tests failed
+"#
+    );
     Ok(())
 }
 
@@ -200,7 +571,7 @@ fn bx_quickcheck_replays_a_concrete_counterexample() -> Result<()> {
     tick!();
     q != d
 }
-#[test] fn after() { assert!(true); }
+#[test] fn after() { assert!(true, "runs_after_quickcheck"); }
 "#,
     )?;
     let args = [
@@ -250,7 +621,7 @@ block wrong_output() {
 }
 
 #[test]
-fn still_runs() { assert!(true); }
+fn still_runs() { assert!(true, "runs_after_failure"); }
 "#,
     )?;
     let output = driver(directory.path(), &["bx-test", "failing.bx"])?;
@@ -394,7 +765,14 @@ pub block adder(a: u8, b: u8) -> Sum {
 }"#,
     )?;
     let ir = stdout(root, &["bx2ir", "adder.bx"])?;
+    assert_eq!(
+        ir,
+        stdout(root, &["bx2ir", "adder.bx", "--ir-format=xls-compatible"])?
+    );
     xlsynth::IrPackage::parse_ir(&ir, None)?;
+    let pir = stdout(root, &["bx2ir", "adder.bx", "--ir-format=pir"])?;
+    Parser::new(&pir).parse_and_verify_package()?;
+    assert_eq!(pir, ir);
     fs::write(root.join("adder.ir"), ir)?;
     let sv = stdout(root, &["block2sv", "adder.ir"])?;
     let module = compile_combo_module(&sv).unwrap();
@@ -429,7 +807,7 @@ pub block adder(a: u8, b: u8) -> Sum {
 }
 
 #[test]
-fn block2sv_and_bx_test_honor_the_rtl_expansion_limit() -> Result<()> {
+fn block2sv_and_vastly_honor_the_rtl_expansion_limit() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     fs::write(
@@ -474,10 +852,25 @@ block through_loop(clk: clock, x: bits[8], out: bits[8]) {
         stdout(root, &["block2sv", "loop.ir"])?
     );
 
+    let passed = "test sample ... ok\n1 passed; 0 failed\n";
     let bx_args = ["bx-test", "suite.bx", "--link-ir=loop.ir"];
-    let mut args = bx_args.to_vec();
-    args.push(small);
-    let rejected = driver(root, &args)?;
+    let mut native = bx_args.to_vec();
+    native.push(small);
+    assert_eq!(stdout(root, &native)?, passed);
+    native.push("--block-backend=cranelift");
+    assert_eq!(stdout(root, &native)?, passed);
+
+    native.push("--cross-check-backend=pir");
+    assert_eq!(stdout(root, &native)?, passed);
+    native.pop();
+    native.push("--cross-check-backend=vastly");
+    let rejected = driver(root, &native)?;
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(String::from_utf8(rejected.stderr)?.contains("exceeds the budget of 5"));
+
+    let mut rtl = bx_args.to_vec();
+    rtl.extend(["--block-backend=vastly", small]);
+    let rejected = driver(root, &rtl)?;
     assert_eq!(rejected.status.code(), Some(1));
     assert_eq!(
         rejected.stdout,
@@ -489,12 +882,9 @@ block through_loop(clk: clock, x: bits[8], out: bits[8]) {
             "suite.bx:2:15: test 'sample' at tick 0: {diagnostic}\nxlsynth-driver: bx-test: BX tests failed\n"
         )
     );
-    let mut args = bx_args.to_vec();
-    args.push(sufficient);
-    assert_eq!(
-        stdout(root, &args)?,
-        "test sample ... ok\n1 passed; 0 failed\n"
-    );
+    rtl.pop();
+    rtl.push(sufficient);
+    assert_eq!(stdout(root, &rtl)?, passed);
     Ok(())
 }
 
@@ -554,11 +944,26 @@ fn bx_test_simulates_chained_forward_registers_with_step_outputs() -> Result<()>
             "3 passed; 0 failed\n",
         )
     );
+    // A mixed suite can use PIR as the comparison engine. Invariants keep
+    // PIR as primary and run the same pair in reverse.
+    let args = [
+        "bx-test",
+        "chain.bx",
+        "--quickcheck-trials=3",
+        "--invariant-cycles=5",
+        "--seed=38",
+    ];
+    let expected = stdout(root, &args)?;
+    for peer in ["pir", "vastly"] {
+        let mut compared = args.to_vec();
+        compared.extend(["--cross-check-backend", peer]);
+        assert_eq!(stdout(root, &compared)?, expected);
+    }
     Ok(())
 }
 
 #[test]
-fn bx_quickcheck_preserves_eager_bounds_when_scheduling_the_pipeline() -> Result<()> {
+fn bx_quickcheck_ignores_bounds_assumptions_across_sibling_calls() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let source = concat!(
@@ -567,7 +972,6 @@ fn bx_quickcheck_preserves_eager_bounds_when_scheduling_the_pipeline() -> Result
 extern block checked(clk, i: u8) -> bool;
 extern block discard(clk, actual: bool) -> bool;
 
-#[quickcheck] block standalone() -> bool { let value = checked(u8:2); value }
 #[quickcheck] block alongside_pipeline() -> bool {
     let output = pipeline(true, u8:11, true);
     let value = checked(u8:2);
@@ -579,12 +983,6 @@ extern block discard(clk, actual: bool) -> bool;
     let ignored = discard(value);
     ignored && output.push_ready
 }
-#[quickcheck] block valid_sibling_actual() -> bool {
-    let output = pipeline(true, u8:11, true);
-    let value = checked(u8:1);
-    let ignored = discard(value);
-    ignored && output.push_ready
-}
 "#
     );
     fs::write(root.join("contracts.bx"), source)?;
@@ -592,9 +990,8 @@ extern block discard(clk, actual: bool) -> bool;
         root.join("linked.ir"),
         r#"package linked
 fn lookup(i: bits[8] id=1) -> bits[1] {
-  xs: bits[8][2] = literal(value=[17, 29], id=2)
-  discarded: bits[8] = array_index(xs, indices=[i], assumed_in_bounds=true, id=3)
-  ret pass: bits[1] = literal(value=1, id=4)
+  xs: bits[1][2] = literal(value=[0, 1], id=2)
+  ret pass: bits[1] = array_index(xs, indices=[i], assumed_in_bounds=true, id=3)
 }
 fn nested(i: bits[8] id=5) -> bits[1] {
   ret observed: bits[1] = invoke(i, to_apply=lookup, id=6)
@@ -614,7 +1011,7 @@ block discard(clk: clock, actual: bits[1], out: bits[1]) {
 }
 "#,
     )?;
-    let output = driver(
+    let report = stdout(
         root,
         &[
             "bx-test",
@@ -626,25 +1023,10 @@ block discard(clk: clock, actual: bits[1], out: bits[1]) {
             "--cross-check-vastly",
         ],
     )?;
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8(output.stderr)?;
-    let failures: Vec<_> = stderr
-        .lines()
-        .filter_map(|line| line.split_once(": test '")?.1.split_once("' at tick 0: "))
-        .collect();
-    let expected = "IR array_index at node 3 was out of bounds despite assumed_in_bounds=true";
     assert_eq!(
-        failures,
-        [
-            ("standalone", expected),
-            ("alongside_pipeline", expected),
-            ("sibling_actual", expected)
-        ],
-        "{stderr}"
-    );
-    assert_eq!(
-        String::from_utf8(output.stdout)?.lines().last(),
-        Some("4 passed; 3 failed")
+        report.lines().last(),
+        Some("5 passed; 0 failed"),
+        "{report}"
     );
     Ok(())
 }
@@ -694,6 +1076,48 @@ fn check_forward_register_handshakes(rtl: &str, pipeline: &Block) -> Result<()> 
 }
 
 #[test]
+fn block2fn_distinguishes_tuple_fields_when_collapsing_a_register() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let source = r#"fn pair(a: u8, b: u8) -> (u8, u8) { (a, b) }
+block delay(clk, x: u8) -> u8 {
+    reg q: u8;
+    q := pair(x, q).0;
+    q
+}"#;
+    let emit = |bx: &str| -> Result<()> {
+        fs::write(root.join("delay.bx"), bx)?;
+        let ir = stdout(root, &["bx2ir", "delay.bx"])?;
+        let package = Parser::new(&ir).parse_and_verify_package()?;
+        let block = package.get_top_block().context("missing delay block")?;
+        assert_eq!(direct_function_references(block), BTreeSet::from(["pair"]));
+        fs::write(root.join("delay.ir"), ir)?;
+        Ok(())
+    };
+    let args = ["block2fn", "--block_ir", "delay.ir"];
+
+    // Only the first field drives the register, so collapsing it yields x.
+    emit(source)?;
+    let ir = stdout(root, &args)?;
+    let package = Parser::new(&ir).parse_and_verify_package()?;
+    let function = package.get_top_fn().context("missing delay function")?;
+    assert!(direct_function_references(function).is_empty());
+    for x in 0..=255 {
+        let input = IrValue::make_ubits(8, x)?;
+        let result = eval_fn_in_package_value(&package, function, std::slice::from_ref(&input));
+        assert_eq!(result, input);
+    }
+
+    // Selecting the second field really does feed q back into itself.
+    emit(&source.replace("pair(x, q).0", "pair(x, q).1"))?;
+    let output = driver(root, &args)?;
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains("cycle detected"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn ir_block_eval_schedules_feedback_through_a_selected_helper_result() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
@@ -729,6 +1153,9 @@ fn step(alt: bits[1], d: bits[8], q: bits[8]) -> (bits[8], (bits[8])) {
 }"#,
     )?;
     let ir = stdout(root, &["bx2ir", "feedback.bx", "--link-ir=helpers.ir"])?;
+    // Upstream XLS must see that the output depends on q and alt even
+    // though step also returns d for the next register value.
+    xlsynth::IrPackage::parse_ir(&ir, None)?;
     fs::write(root.join("feedback.ir"), ir)?;
     fs::write(
         root.join("inputs.irvals"),
@@ -1259,27 +1686,27 @@ block registered_sum(clk, x: u8) -> u8 {
         Some(("registered_sum".into(), MemberType::Block))
     );
     let block = package.get_top_block().context("missing registered_sum")?;
-    assert!(
-        block
-            .nodes
-            .iter()
-            .all(|node| !matches!(node.payload, NodePayload::Invoke { .. }))
+    let helper = package.get_fn("reduce").context("missing BX helper")?;
+    let fold = package
+        .get_fn("__arithmetic__fold")
+        .context("missing DSLX helper")?;
+    assert_eq!(
+        direct_function_references(block),
+        BTreeSet::from([helper.name.as_str()])
+    );
+    assert_eq!(
+        direct_function_references(helper),
+        BTreeSet::from([fold.name.as_str()])
     );
     assert!(
-        block
-            .nodes
+        fold.nodes
             .iter()
             .any(|node| matches!(node.payload, NodePayload::CountedFor { trip_count: 3, .. }))
     );
-    let helper = package.get_fn("reduce").context("missing BX helper")?;
-    assert!(
-        helper
-            .nodes
-            .iter()
-            .any(|node| matches!(node.payload, NodePayload::Invoke { .. }))
-    );
 
     fs::write(root.join("design.ir"), ir)?;
+    // Direct gate lowering also needs the retained callees and loop body.
+    stdout(root, &["ir2g8r", "design.ir"])?;
     let rtl = stdout(root, &["block2sv", "design.ir"])?;
     let module = compile_pipeline_module(&rtl).unwrap();
     let mut runner = FixtureRunner::new(&module).unwrap();
@@ -1510,6 +1937,101 @@ block counter(clk, x: u8) -> Outputs {
     assert!(!missing.status.success());
     assert!(String::from_utf8(missing.stderr)?.contains("unknown"));
     assert!(!root.join("missing").try_exists()?);
+    Ok(())
+}
+
+/// Both commands must reuse the register even when importing it changes its
+/// IR symbol and assertion location. The update and predicate must still match.
+#[test]
+fn lean_projects_share_a_checked_child_with_saved_ir() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let reg = r#"pub block Reg(clk, d: bool) -> bool {
+    reg q: bool = false;
+    assert!(d, "valid");
+    q := d;
+    q
+}"#;
+    let parent = r#"use ip::parts;
+pub block Parent(clk, x: bool) -> bool {
+    let stage = parts::Reg(x);
+    stage
+}"#;
+    fs::create_dir(root.join("ip"))?;
+    fs::write(root.join("ip/parts.bx"), reg)?;
+    fs::write(root.join("design.bx"), parent)?;
+    stdout(
+        root,
+        &[
+            "bx-to-lean",
+            "ip/parts.bx",
+            "--project-dir=lean",
+            "--bx-module=ip.parts",
+        ],
+    )?;
+    let project = root.join("lean");
+    let reg_path = project.join("XlsRaw/Reg.lean");
+    let raw_reg = fs::read_to_string(&reg_path)?;
+    let typed_reg = fs::read(project.join("XlsTyped/Reg.lean"))?;
+    assert!(!project.join("XlsRaw/Parent.lean").exists());
+
+    let saved = stdout(root, &["bx2ir", "design.bx"])?;
+    let package = Parser::new(&saved).parse_and_validate_package()?;
+    let linked = &package.get_top_block().unwrap().instantiations[0].block;
+    fs::write(root.join("saved.ir"), &saved)?;
+    fs::write(root.join("leaf.lean"), "keep")?;
+    let single = driver(
+        root,
+        &["ir-block-to-lean", "saved.ir", "--output=leaf.lean"],
+    )?;
+    assert!(!single.status.success());
+    assert!(String::from_utf8(single.stderr)?.contains("--project-dir"));
+    assert_eq!(fs::read_to_string(root.join("leaf.lean"))?, "keep");
+
+    let save_ir = [
+        "ir-block-to-lean",
+        "saved.ir",
+        "--project-dir=lean",
+        "--block-name",
+    ];
+    let collision = driver(
+        root,
+        &[&save_ir[..], &[&format!("{linked}=Parent")]].concat(),
+    )?;
+    assert!(!collision.status.success());
+    assert!(!project.join("XlsRaw/Parent.lean").exists());
+    stdout(root, &[&save_ir[..], &[&format!("{linked}=Reg")]].concat())?;
+    assert!(project.join("XlsRaw/Parent.lean").is_file());
+    let save_bx = ["bx-to-lean", "design.bx", "--project-dir=lean"];
+    stdout(root, &save_bx)?;
+    assert!(project.join("XlsTyped/Parent.lean").is_file());
+    assert!(saved.contains("assertion failed at"));
+    assert!(
+        raw_reg
+            .lines()
+            .any(|line| line.trim_start().starts_with("-- index=")
+                && line.ends_with("; label=valid"))
+    );
+
+    // Parent's own equations still match. Its imported dependency does not.
+    fs::write(
+        root.join("design.bx"),
+        format!("{parent}\nblock Second(clk, x: bool) -> bool {{ let p = Parent(x); p }}"),
+    )?;
+    for changed_reg in [
+        reg.replace("q := d;", "q := !d;"),
+        reg.replace("assert!(d,", "assert!(q,"),
+    ] {
+        fs::write(root.join("ip/parts.bx"), changed_reg)?;
+        let changed = driver(root, &[&save_bx[..], &["--top=Second"]].concat())?;
+        assert!(!changed.status.success());
+        let diagnostic = String::from_utf8(changed.stderr)?;
+        assert!(diagnostic.contains("Reg.lean"), "{diagnostic}");
+        assert_eq!(fs::read_to_string(&reg_path)?, raw_reg);
+        assert_eq!(fs::read(project.join("XlsTyped/Reg.lean"))?, typed_reg);
+        assert!(!project.join("XlsRaw/Second.lean").exists());
+        assert!(!project.join("XlsTyped/Second.lean").exists());
+    }
     Ok(())
 }
 
@@ -2037,4 +2559,730 @@ fn unused(x: bits[1] id=1) -> bits[1] {
             .all(|signal| signal.source_ids.is_empty())
     );
     Ok(())
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_requires_a_unique_or_explicit_top() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let source = r#"
+pub block safe(clk, v: bool, x: bool) -> bool {
+    reg q: bool = false;
+    q := v && x;
+    q
+}
+pub block leaky(clk, v: bool, x: bool) -> bool {
+    reg q: bool = false;
+    q := v || x;
+    q
+}
+prove_validity!(safe, { x when v });
+prove_validity!(leaky, { x when v });
+"#;
+    let args = ["bx-prove-validity", "design.bx"];
+    let select_safe = ["bx-prove-validity", "design.bx", "--top=safe"];
+    for ambiguous in [source.to_owned(), source.replace("pub block", "block")] {
+        fs::write(root.join("design.bx"), ambiguous)?;
+        let result = driver(root, &args)?;
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
+        assert!(
+            std::str::from_utf8(&result.stderr)?.contains("no unique top block; specify --top"),
+            "{result:?}"
+        );
+        let proved = stdout(root, &select_safe)?;
+        assert!(proved.contains("validity safe ... proved"), "{proved}");
+    }
+    // The unique public block wins even when it is second. An explicit
+    // selection overrides it, without checking the other block's contract.
+    fs::write(
+        root.join("design.bx"),
+        source.replace("pub block safe", "block safe"),
+    )?;
+    let result = driver(root, &args)?;
+    assert!(!result.status.success());
+    assert!(std::str::from_utf8(&result.stdout)?.contains("validity leaky ... DISPROVED"));
+    let proved = stdout(root, &select_safe)?;
+    assert!(proved.contains("validity safe ... proved"), "{proved}");
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_checks_observations_from_a_shared_reset() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let source = r#"
+struct Response { valid: bool, data: u8 }
+block capture(clk, req: (bool, u8)) -> Response {
+    reg valid: bool = false;
+    reg data: u8;
+    valid := req.0;
+    data := req.1;
+    Response { valid, data }
+}
+prove_validity!(capture, { req.1 when req.0, out.data when out.valid });
+"#;
+    let run = |text: &str| -> Result<Output> {
+        fs::write(root.join("capture.bx"), text)?;
+        Ok(driver(root, &["bx-prove-validity", "capture.bx"])?)
+    };
+    let missing = run(source.split_once("prove_validity!").unwrap().0)?;
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("has no prove_validity! rules"),
+        "{missing:?}"
+    );
+    let with_assertion = source.replace(
+        "valid := req.0;",
+        "valid := req.0; assert!(req.0 == req.0, \"identity\");",
+    );
+    let good = run(&with_assertion)?;
+    assert!(good.status.success(), "{good:?}");
+    assert_eq!(
+        std::str::from_utf8(&good.stdout)?,
+        "validity capture ... proved at k=1\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
+    );
+    let active_low = driver(
+        root,
+        &[
+            "bx-prove-validity",
+            "capture.bx",
+            "--top=capture",
+            "--reset-active-low",
+        ],
+    )?;
+    assert!(active_low.status.success(), "{active_low:?}");
+    assert_eq!(active_low.stdout, good.stdout);
+    for (bad, cycle) in [
+        (with_assertion.replace("req.0 == req.0", "req.0"), 0),
+        (source.replace("valid := req.0", "valid := !req.0"), 1),
+        (
+            source.replace("valid := req.0", "valid := req.0 || (req.1 == u8:0)"),
+            1,
+        ),
+        (
+            source.replace(
+                "Response { valid, data }",
+                "Response { valid, data: req.1 }",
+            ),
+            1,
+        ),
+    ] {
+        let result = run(&bad)?;
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("validity capture ... DISPROVED")
+                && String::from_utf8_lossy(&result.stderr).contains(&format!("at cycle {cycle}:"))
+                && String::from_utf8_lossy(&result.stderr).contains("left_req=")
+                && String::from_utf8_lossy(&result.stderr).contains("right_req="),
+            "{result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "has-bitwuzla")]
+enum ValidityOutcome {
+    Proved,
+    LeakAt(usize),
+}
+
+#[cfg(feature = "has-bitwuzla")]
+use ValidityOutcome::{LeakAt, Proved};
+
+#[cfg(feature = "has-bitwuzla")]
+fn check_validity_case(source: &str, expected: ValidityOutcome) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("design.bx"), source)?;
+    let result = driver(
+        directory.path(),
+        &["bx-prove-validity", "design.bx", "--top=design"],
+    )?;
+    let output = std::str::from_utf8(&result.stdout)?;
+    let trace = std::str::from_utf8(&result.stderr)?;
+    match expected {
+        Proved => assert!(
+            result.status.success() && output.contains("validity design ... proved"),
+            "{output}{trace}"
+        ),
+        LeakAt(cycle) => {
+            assert!(
+                !result.status.success() && output.contains("validity design ... DISPROVED"),
+                "{output}{trace}"
+            );
+            assert!(
+                trace.contains(&format!("at cycle {cycle}: property is false")),
+                "{trace}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_distinguishes_ports_with_the_same_input_guard() -> Result<()> {
+    let source = r#"
+#[allow(combinational_block)]
+pub block design(clk, v: bool, x: bool) -> (bool, bool) {
+    (v, x)
+}
+prove_validity!(design, { out.1 when v, x when v });
+"#;
+    check_validity_case(source, Proved)?;
+    // Without the output mask, the invalid payload is observable.
+    check_validity_case(&source.replace("out.1 when v, ", ""), LeakAt(0))?;
+    // The mask cannot hide a leak into the first output. Omitting the
+    // input rule weakens the proof by forcing both copies of x to agree.
+    let leaky = source.replace("(v, x)", "(v || x, x)");
+    check_validity_case(&leaky, LeakAt(0))?;
+    check_validity_case(&leaky.replace(", x when v", ""), Proved)
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_keeps_enum_siblings_legal_on_the_initial_reset_edge() -> Result<()> {
+    let source = r#"
+enum Op : u2 { Idle = 0, Run = 3 }
+struct Request { op: Op, valid: bool, data: bool }
+pub block design(clk, req: Request) -> bool {
+    reg started: bool = false;
+    reg saved: bool;
+    let reserved = req.op != Op::Idle && req.op != Op::Run;
+    saved := req.data && (req.valid || reserved);
+    started := true;
+    !started && saved
+}
+prove_validity!(design, { req.data when req.valid });
+"#;
+    // Only the unreset register's load on the reset edge can be observed.
+    check_validity_case(source, Proved)?;
+    check_validity_case(
+        &source.replace(
+            "req.op != Op::Idle && req.op != Op::Run",
+            "req.op == Op::Run",
+        ),
+        LeakAt(0),
+    )
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_allows_undeclared_enum_bits_only_in_invalid_payloads() -> Result<()> {
+    let source = r#"
+enum Op : u2 { Idle = 0, Run = 3 }
+pub block design(clk, valid: bool, ops: Op[2]) -> bool {
+    let op = ops[u32:1];
+    let reserved = op != Op::Idle && op != Op::Run;
+    if valid { assert!(!reserved, "valid_encoding"); }
+    valid && reserved
+}
+prove_validity!(design, { ops when valid });
+"#;
+    check_validity_case(source, Proved)?;
+    // Only an undeclared encoding with valid low can expose this leak.
+    check_validity_case(&source.replace("valid && reserved", "reserved"), LeakAt(0))
+}
+
+#[test]
+fn validity_checks_stale_outputs_through_helper_calls() -> Result<()> {
+    let block = r#"
+fn pass(x: bool) -> bool { x }
+pub block design(clk, load: bool, x: bool) -> (bool, bool) {
+    reg ready: bool = false;
+    reg saved: bool;
+    ready := true;
+    if load { saved := x; }
+    (pass(ready), pass(saved))
+}
+"#;
+    check_port_contract(block)
+}
+
+/// Wiring is not a declaration. Both sidecars contain just the ports, and
+/// a difference in the power-up payload can still reveal a reachable bug.
+fn check_port_contract(block: &str) -> Result<()> {
+    let rules = "prove_validity!(design, { x when load, out.1 when out.0 });";
+    let (package, _) = emit_with_validity(block, rules)?;
+    let design = package.get_top_block().context("missing design")?;
+    let [input, output] = design.validity.as_slice() else {
+        anyhow::bail!("expected only the two declared port rules");
+    };
+    assert_eq!(input.data.kind, SignalKind::Input);
+    assert_eq!(output.data.kind, SignalKind::Output);
+    #[cfg(feature = "has-bitwuzla")]
+    {
+        let source = format!("{block}{rules}");
+        check_validity_case(&source, LeakAt(1))?;
+        check_validity_case(&source.replace("ready := true", "ready := load"), Proved)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn validity_checks_stale_outputs_through_a_masked_payload() -> Result<()> {
+    let block = r#"
+pub block design(clk, load: bool, x: bool) -> (bool, bool) {
+    reg ready: bool = false;
+    reg saved: bool;
+    ready := true;
+    if load { saved := x; }
+    (ready, (saved && x) || (saved && !x))
+}
+"#;
+    check_port_contract(block)
+}
+
+#[test]
+fn validity_checks_a_gated_comparison_without_adding_register_guards() -> Result<()> {
+    let block = r#"
+pub block design(clk, load: bool, x: u8, y: u8) -> (bool, bool) {
+    reg ready: bool = false;
+    reg left: u8;
+    reg right: u8;
+    ready := load;
+    if load { left := x; right := y; }
+    (ready, left == right)
+}
+"#;
+    let rules = r#"
+prove_validity!(design, {
+    x when load,
+    y when load,
+    out.1 when out.0,
+});
+"#;
+    let (package, _) = emit_with_validity(block, rules)?;
+    let design = package.get_top_block().context("missing design")?;
+    let [left, right, output] = design.validity.as_slice() else {
+        anyhow::bail!("expected only the three declared port rules");
+    };
+    assert_eq!(left.data.name, "x");
+    assert_eq!(right.data.name, "y");
+    assert_eq!(output.data.kind, SignalKind::Output);
+    #[cfg(feature = "has-bitwuzla")]
+    {
+        let source = format!("{block}{rules}");
+        check_validity_case(&source, Proved)?;
+        // Resetting ready high can expose stale operands without a load.
+        check_validity_case(&source.replace("= false;", "= true;"), LeakAt(0))?;
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_checks_uncovered_operands_instead_of_assuming_equality() -> Result<()> {
+    let source = r#"
+pub block design(clk, load: bool, x: bool, y: bool) -> (bool, bool) {
+    reg ready: bool = false;
+    reg a: bool;
+    reg b: bool;
+    ready := true;
+    if load { a := x; b := y; }
+    (ready, a != b)
+}
+prove_validity!(design, { out.1 when out.0 });
+"#;
+    check_validity_case(source, LeakAt(1))?;
+    check_validity_case(&source.replace("ready := true", "ready := load"), Proved)
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_reports_a_false_state_lemma_even_when_the_ports_agree() -> Result<()> {
+    let block = r#"struct Response { ready: bool, data: u8 }
+pub block design(clk, v: bool, x: u8) -> Response {
+    reg ready: bool = true;
+    reg armed: bool = false;
+    reg data: u8;
+    ready := v;
+    armed := true;
+    data := x;
+    Response { ready: ready && armed, data }
+}
+"#;
+    let rules = r#"prove_validity!(design, {
+    x when v,
+    out.data when out.ready,
+});
+"#;
+    // On reset ready is set, but data can capture an invalid x. Only
+    // the output's armed bit masks that first sample.
+    let source = format!("{block}{rules}");
+    check_validity_case(&source, Proved)?;
+    check_validity_case(
+        &source.replace("ready && armed", "ready || armed"),
+        LeakAt(0),
+    )?;
+
+    // Asking to prove the state lemma explicitly must report its BX
+    // spelling and location, not the uniquified physical register names.
+    let declared = source.replace("x when v", "state data when ready, x when v");
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("design.bx"), declared)?;
+    let bad = driver(dir.path(), &["bx-prove-validity", "design.bx"])?;
+    assert!(!bad.status.success(), "{bad:?}");
+    let trace = std::str::from_utf8(&bad.stderr)?;
+    assert!(trace.contains("design.bx:12:5:"), "{trace}");
+    assert!(
+        trace.contains("at cycle 0: lemma 'state data when ready' is false"),
+        "{trace}"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_observes_resetless_power_up_only_through_the_ports() -> Result<()> {
+    let source = r#"
+pub block design(clk, v: bool, x: u8) -> u8 {
+    reg old: u8;
+    old := x;
+    if v { x } else { old }
+}
+prove_validity!(design, { x when v, out when v });
+"#;
+    // The two old values can differ, but are never observed. Selecting the
+    // old value even once when v is high exposes independent power-up bits.
+    check_validity_case(source, Proved)?;
+    check_validity_case(&source.replace("if v", "if !v"), LeakAt(0))
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_constrains_inputs_even_on_the_initial_reset_edge() -> Result<()> {
+    let source = r#"
+pub block design(clk, v: bool, x: u8) -> (bool, u8) {
+    reg ready: bool = true;
+    reg saved: u8;
+    ready := v;
+    saved := x;
+    (ready, saved)
+}
+prove_validity!(design, { out.1 when out.0 });
+"#;
+    // Reset sets ready and captures a shared x into the unreset register.
+    check_validity_case(source, Proved)?;
+    // Either permitting distinct x on that edge or letting saved hold an
+    // independent power-up value can expose a mismatch at cycle zero.
+    check_validity_case(
+        &source.replace("out.1 when out.0", "x when v, out.1 when out.0"),
+        LeakAt(0),
+    )?;
+    check_validity_case(
+        &source.replace("saved := x;", "if v { saved := x; }"),
+        LeakAt(0),
+    )
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_state_lemma_checks_the_guard_even_for_equal_payloads() -> Result<()> {
+    let block = r#"
+pub block design(clk, v: bool, x: bool) -> bool {
+    reg item: (bool, bool) = (false, false);
+    item := (v, x);
+    if v { x } else { item.1 }
+}
+"#;
+    let ports = "prove_validity!(design, { x when v, out when v });";
+    let declared = ports.replace("x when v", "state item.1 when item.0, x when v");
+    emit_with_validity(block, &declared)?;
+    check_validity_case(&format!("{block}{declared}"), Proved)?;
+    let broken = block.replace("item := (v, x)", "item := (x, false)");
+    check_validity_case(&format!("{broken}{ports}"), Proved)?;
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("design.bx"), format!("{broken}{declared}"))?;
+    let bad = driver(dir.path(), &["bx-prove-validity", "design.bx"])?;
+    assert!(!bad.status.success(), "{bad:?}");
+    let trace = std::str::from_utf8(&bad.stderr)?;
+    assert!(
+        trace.contains("at cycle 1: lemma 'state item.1 when item.0' is false"),
+        "{trace}"
+    );
+    // Flattening keeps the child's metadata, but its false lemma is not
+    // an obligation or an assumption of the selected parent.
+    let child = format!("{broken}{declared}").replace("design", "child");
+    let parent = r#"
+pub block design(clk, v: bool, x: bool) -> bool {
+    let result = child(v, x);
+    result
+}
+"#;
+    check_validity_case(&format!("{child}{parent}{ports}"), Proved)
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_induction_can_exclude_an_unreachable_cycle() -> Result<()> {
+    let source = r#"
+pub block design(clk, v: bool, x: bool) -> (bool, bool) {
+    reg ready: bool = false;
+    reg saved: bool;
+    ready := ready;
+    saved := x;
+    (ready, saved)
+}
+prove_validity!(design, { x when v, out.1 when out.0 });
+"#;
+    // With ready high the equal copies can alternate saved forever,
+    // then diverge on an invalid x. Reset cannot reach that loop. There
+    // are only two different agreeing pairs with ready high.
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("design.bx"), source)?;
+    let result = driver(
+        dir.path(),
+        &["bx-prove-validity", "design.bx", "--max-depth=3"],
+    )?;
+    assert!(result.status.success(), "{result:?}");
+    assert!(std::str::from_utf8(&result.stdout)?.contains("... proved at k=3"));
+    check_validity_case(
+        &source.replace("ready := ready", "ready := ready || !v"),
+        LeakAt(1),
+    )
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_distinguishes_an_open_step_from_a_reachable_replay_leak() -> Result<()> {
+    let source = r#"
+pub block replay(clk, v: bool, again: bool, x: u8) -> (bool, u8) {
+    reg ready: bool = false;
+    reg pending: bool = false;
+    reg saved: u8;
+    ready := v || pending;
+    pending := v && again;
+    if v || !pending { saved := x; }
+    (ready, saved)
+}
+prove_validity!(replay, { x when v, out.1 when out.0 });
+"#;
+    let dir = tempfile::tempdir()?;
+    for active_low in [false, true] {
+        let run = |text: &str, options: &[&str]| -> Result<Output> {
+            fs::write(dir.path().join("replay.bx"), text)?;
+            let mut args = vec!["bx-prove-validity", "replay.bx"];
+            args.extend_from_slice(options);
+            if active_low {
+                args.push("--reset-active-low");
+            }
+            Ok(driver(dir.path(), &args)?)
+        };
+        // An arbitrary pair can have pending && !ready. No initialized
+        // trajectory can reach it. The first open step is NOT a failure.
+        let open = run(source, &["--max-depth=1"])?;
+        assert!(!open.status.success(), "{open:?}");
+        assert!(std::str::from_utf8(&open.stdout)?.contains("... INCONCLUSIVE"));
+        assert!(std::str::from_utf8(&open.stderr)?.contains("step remains open at k=1"));
+        let good = run(source, &[])?;
+        assert!(good.status.success(), "{good:?}");
+        assert_eq!(
+            std::str::from_utf8(&good.stdout)?,
+            "validity replay ... proved at k=2\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
+        );
+
+        // Accepting a replay request on an invalid input makes the same
+        // failure reachable, but only after two sampled edges.
+        let broken = source.replace("v && again", "again");
+        let bounded = run(&broken, &["--mode=bmc", "--max-depth=2"])?;
+        assert!(bounded.status.success(), "{bounded:?}");
+        assert_eq!(
+            std::str::from_utf8(&bounded.stdout)?,
+            "validity replay ... passed 2 bounded cycles\n0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
+        );
+        for mode in ["--mode=induction", "--mode=bmc"] {
+            let bad = run(&broken, &[mode, "--max-depth=3"])?;
+            assert!(!bad.status.success(), "{bad:?}");
+            assert!(std::str::from_utf8(&bad.stdout)?.contains("... DISPROVED"));
+            let trace = std::str::from_utf8(&bad.stderr)?;
+            assert!(trace.contains("at cycle 2: property is false"), "{trace}");
+            // BX traces print logical assertion, not the physical reset level.
+            assert!(
+                trace
+                    .lines()
+                    .any(|line| line.contains("initial reset edge:")
+                        && line.ends_with("rst=true]")),
+                "{trace}"
+            );
+        }
+        let uninitialized = run(&source.replace(" = false;", ";"), &[])?;
+        let trace = std::str::from_utf8(&uninitialized.stderr)?;
+        assert!(!uninitialized.status.success(), "{uninitialized:?}");
+        assert!(trace.contains("at cycle 0: property is false"), "{trace}");
+        assert!(!trace.contains("initial reset edge:"), "{trace}");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_can_use_a_checked_state_lemma_for_a_stalled_output() -> Result<()> {
+    let block = r#"
+pub block design(clk, advance: bool, v: bool, x: u8) -> (bool, u8) {
+    reg ready: bool = false;
+    reg saved: u8;
+    if advance { ready := v; }
+    if advance && v { saved := x; }
+    (ready && advance, saved)
+}
+"#;
+    let ports = "prove_validity!(design, { x when v, out.1 when out.0 });";
+    let declared = ports.replace("x when v", "state saved when ready, x when v");
+    let dir = tempfile::tempdir()?;
+    let run = |text: String, depth: &str| -> Result<Output> {
+        fs::write(dir.path().join("design.bx"), text)?;
+        Ok(driver(
+            dir.path(),
+            &["bx-prove-validity", "design.bx", "--max-depth", depth],
+        )?)
+    };
+    // A stall can hide an inconsistent pair for the previous sample.
+    let open = run(format!("{block}{ports}"), "1")?;
+    assert!(!open.status.success(), "{open:?}");
+    assert!(std::str::from_utf8(&open.stdout)?.contains("... INCONCLUSIVE"));
+    let proved = run(format!("{block}{declared}"), "1")?;
+    assert!(proved.status.success(), "{proved:?}");
+    assert!(std::str::from_utf8(&proved.stdout)?.contains("... proved at k=1"));
+    // Even coincident enables must not silently add a state lemma.
+    let same_enable = block.replace("advance && v", "advance");
+    let shallow = run(format!("{same_enable}{ports}"), "1")?;
+    assert!(!shallow.status.success(), "{shallow:?}");
+    assert_eq!(shallow.stdout, open.stdout);
+    let deeper = run(format!("{same_enable}{ports}"), "2")?;
+    assert!(deeper.status.success(), "{deeper:?}");
+    assert!(std::str::from_utf8(&deeper.stdout)?.contains("... proved at k=2"));
+    // A false lemma must not exclude an actual failure from the base.
+    let bad_enable = block.replace("advance && v", "advance && !v");
+    let broken = run(format!("{bad_enable}{declared}"), "2")?;
+    assert!(!broken.status.success(), "{broken:?}");
+    assert!(std::str::from_utf8(&broken.stdout)?.contains("... DISPROVED"));
+    assert!(
+        std::str::from_utf8(&broken.stderr)?.contains("lemma 'state saved when ready' is false")
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_checks_a_delayed_accumulator_from_the_input_contract_alone() -> Result<()> {
+    let source = r#"
+pub block design(clk, valid_in: bool, data_in: u8) -> u8 {
+    reg pending: bool = false;
+    reg payload_q: u8;
+    reg total: u8 = u8:0;
+    pending := valid_in;
+    payload_q := data_in + u8:1;
+    if pending { total := total + payload_q; }
+    total
+}
+prove_validity!(design, { data_in when valid_in });
+"#;
+    check_validity_case(source, Proved)?;
+    check_validity_case(&source.replace("if pending", "if !pending"), LeakAt(1))?;
+    check_validity_case(
+        &source.replace("pending := valid_in", "pending := !valid_in"),
+        LeakAt(2),
+    )
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_tracks_each_nested_stage_through_bubbles() -> Result<()> {
+    let source = r#"
+block hold(clk, item: (bool, u8)) -> (bool, u8) {
+    reg saved: (bool, u8);
+    saved := item;
+    saved
+}
+prove_validity!(hold, {
+    item.1 when item.0,
+    out.1 when out.0,
+    state saved.1 when saved.0,
+});
+
+block pipeline(clk, item: (bool, u8)) -> (bool, u8) {
+    let first = hold(item);
+    let second = hold(first);
+    second
+}
+
+pub block design(clk, item: (bool, u8)) -> (bool, u8) {
+    let result = pipeline(item);
+    result
+}
+"#;
+    // Imported register guards must not substitute for a top-level contract.
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("design.bx"), source)?;
+    let missing = driver(
+        directory.path(),
+        &["bx-prove-validity", "design.bx", "--top=design"],
+    )?;
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("has no prove_validity! rules"),
+        "{missing:?}"
+    );
+    let contract =
+        format!("{source}prove_validity!(design, {{ item.1 when item.0, out.1 when out.0 }});");
+    // Neither copy can rely on an uninitialized valid bit. Resetting the
+    // stages makes induction possible without changing the port rules.
+    check_validity_case(&contract, LeakAt(0))?;
+    let initialized = contract.replace(
+        "reg saved: (bool, u8);",
+        "reg saved: (bool, u8) = (false, u8:0);",
+    );
+    check_validity_case(&initialized, Proved)?;
+    // A child declaration cannot mask the parent's unguarded output.
+    check_validity_case(
+        &initialized.replace("item.0, out.1 when out.0", "item.0"),
+        LeakAt(2),
+    )
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_rejects_stale_child_data_becoming_valid_without_a_load() -> Result<()> {
+    // Inputs always agree. Only the invalid child's old data can differ.
+    check_validity_case(
+        r#"
+block hold(clk, load: bool, x: u8) -> (bool, u8) {
+    reg valid: bool = false;
+    reg data: u8;
+    valid := true;
+    if load { data := x; }
+    (valid, data)
+}
+prove_validity!(hold, { out.1 when out.0 });
+
+pub block design(clk, load: bool, x: u8) -> (bool, u8) {
+    let result = hold(load, x);
+    result
+}
+prove_validity!(design, { out.1 when out.0 });
+"#,
+        LeakAt(1),
+    )
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_rejects_invalid_input_corrupting_an_unguarded_accumulator() -> Result<()> {
+    // Both outputs initially agree. The invalid update leaks one cycle later.
+    check_validity_case(
+        r#"
+pub block design(clk, valid: bool, data: u8) -> u8 {
+    reg total: u8 = u8:0;
+    total := if valid { total } else { total + data };
+    total
+}
+prove_validity!(design, { data when valid });
+"#,
+        LeakAt(1),
+    )
 }

@@ -14,8 +14,8 @@ use tempfile::tempdir;
 use xlsynth::dslx::{ImportData, parse_and_typecheck};
 use xlsynth_bx::ast::Type;
 use xlsynth_bx::{
-    ImportOptions, ResetBehavior, check_module_with_options, check_source_with_options,
-    compile_with_options, empty_package, lower_module, parse_module,
+    CompilationSession, ImportOptions, ResetBehavior, check_module_with_options,
+    check_source_with_options, compile_with_options, empty_package, lower_module, parse_module,
 };
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block2fn::combinational_block_to_fn;
@@ -308,7 +308,7 @@ pub fn label<T:type, N:u32>(p:T[Count { N:u32:1 }.N], w:uN[N]) -> u32 {
     (p[u32:0].data as u32) + (w as u32)
 }
 pub fn from_data<T:type>(lanes:u8[13], pair:(T,uN[array_size(lanes)])) -> u32 { pair.1 as u32 }
-pub fn local<T:type, N:u32>(p:Packet[if true { let N=u32:1; N } else { u32:1 }], w:uN[N]) -> u32 {
+pub fn local<T:type, N:u32>(w:uN[N], p:Packet[if true { let w = u32:1; w } else { u32:1 }]) -> u32 {
     (p[u32:0].data as u32) + (w as u32)
 }
 "#,
@@ -323,7 +323,7 @@ fn observe(w:u8) -> u32 {
     let n = 1;
     let mask = (!n) as u32;
     let _ = wire::from_data<wire::Packet>(u8[13]:[w, ...], (b[u32:0], n));
-    mask + before + wire::label<wire::Packet>(a,w) + wire::local<u8>(b,w)
+    mask + before + wire::label<wire::Packet>(a,w) + wire::local<u8>(w,b)
 }
 #[allow(combinational_block)] block circuit(w:u8) -> u32 { observe(w) }
 "#;
@@ -421,6 +421,79 @@ fn assert_import_rejected(module: &str, body: &str, result: &str, options: &Impo
         .is_err(),
         "{native}"
     );
+}
+
+#[test]
+fn imported_from_bits_uses_the_specialized_dslx_layout() -> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "wire.x",
+        r#"
+pub enum Flag : u1 { OFF = 0, ON = 1 }
+#[derive(ToBits, FromBits)]
+pub struct Word<N: u32> { value: uN[N] }
+#[derive(FromBits)]
+pub struct Header { flag: Flag, words: Word<3>[2] }
+pub type Alias = Header;
+"#,
+    )?;
+    let options = search_paths(&[root.path()]);
+    check_source_with_options(
+        r#"
+use wire;
+use wire::Header;
+#[derive(ToBits, FromBits)]
+struct Foo<N: u32> { flag: wire::Flag, words: wire::Word<N>[2] }
+const F = Foo<3>::from_bits(u7:0b1_010_110);
+const_assert!(F.flag == wire::Flag::ON);
+const_assert!(F.words[0].value == 2 && F.words[1].value == 6);
+const_assert!(Foo<4>::from_bits(u9:0x182).to_bits() == u9:0x182);
+const H: Header = wire::Alias::from_bits(F.to_bits());
+const_assert!(H.words == F.words && H.flag == F.flag);
+const_assert!(wire::Word<3>::from_bits(u3:6) == H.words[1]);
+"#,
+        &options,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn imported_from_bits_does_not_replace_handwritten_or_shadowed_decoders()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    let options = search_paths(&[root.path()]);
+    for (traits, extra) in [
+        ("FromBits", "trait FromBits {}"),
+        (
+            "FromBits",
+            "impl S { fn from_bits(x: u8) -> Self { S { a: !x } } }",
+        ),
+        ("Unknown, FromBits", ""),
+        (
+            "ToBits, FromBits",
+            "trait ToBits { fn from_bits(x: u8) -> Self; }",
+        ),
+        (
+            "FromBits, ToBits",
+            "impl S { fn to_bits(self) -> u8 { !self.a } }",
+        ),
+    ] {
+        let native =
+            format!("#![feature(traits)]\n#[derive({traits})] pub struct S {{ a: u8 }}\n{extra}");
+        write_module(root.path(), "records.x", &native)?;
+        check_source_with_options("use records; fn get(s: records::S) -> u8 { s.a }", &options)?;
+        let error = check_source_with_options(
+            "use records; fn unpack(x: u8) -> records::S { records::S::from_bits(x) }",
+            &options,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("does not derive FromBits"),
+            "{native}\n{error}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -922,9 +995,9 @@ use config::bump;
 const BOOT = config::state<81>(uN[81]:0x1_0000_0000_0000_0001);
 fn next(x: s8) -> s8 { bump(x) }
 fn nibble(x:u8) -> u4 {
-    let w = config::width();
-    let width = w;
-    x[0+:uN[width]]
+    const W = config::width();
+    const WIDTH = W;
+    x[0+:uN[WIDTH]]
 }
 pub block delay(clk, x:s8) -> s8 {
     let seed = next(s8:-4);
@@ -1142,6 +1215,133 @@ fn invalid_explicit_import_arguments_are_rejected_for_direct_and_mapped_calls()
         ] {
             assert_import_rejected("logic", &call, result, &options);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_width_native_annotations_preserve_signedness_and_specialization_checks()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "ops.x",
+        r#"
+pub fn increase<K: u1>(x: u64) -> u64 {
+    const_assert!(K == u1:1);
+    x + (K as u64)
+}
+pub fn offset<K: s1>(x: s64) -> s64 { x + (K as s64) }
+"#,
+    )?;
+    let options = search_paths(&[root.path()]);
+    let source = r#"use ops;
+#[allow(combinational_block)]
+block sample(x: u8) -> (u64, s64) {
+    let a = ops::increase<1>(x as u64);
+    let b = ops::offset<s1:-1>(x as s64);
+    (a, b)
+}"#;
+    let mut session = CompilationSession::new(&options);
+    let reset = ResetBehavior::default();
+    session.compile(source, empty_package("test"), reset)?;
+    let package = session.compile(source, empty_package("test"), reset)?;
+    // Once the ordinary and inference contexts are warm, these annotations
+    // should require no isolated typechecking snapshots.
+    let stats = session.last_import_stats();
+    assert!(stats.inference_probes > 0);
+    assert_eq!(stats.native_contexts, 0);
+    assert_eq!(
+        run_block(&package, 2)?,
+        IrValue::parse_typed("(bits[64]:3, bits[64]:1)")?
+    );
+    // The signature accepts zero, but the specialized DSLX body rejects it.
+    assert_import_rejected("ops", "ops::increase<0>(x as u64)", "u64", &options);
+    Ok(())
+}
+
+#[test]
+fn native_annotation_names_outside_the_keyword_set_resolve_as_declared()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "ops.x",
+        r#"
+type u65 = u3;
+pub enum s128 : u8 { MAX = 255 }
+type u032 = u5;
+pub fn mix<N: u32, K: u65>(x: s128, y: u032) -> (uN[N], u032) {
+    (((x as u8) as uN[N]) + (K as uN[N]), y)
+}
+"#,
+    )?;
+    let package = compile_with_options(
+        r#"use ops;
+#[allow(combinational_block)]
+block sample(x: u8) -> (u9, u5) {
+    let pair = ops::mix<9, 3>(ops::s128::MAX, x as u5);
+    pair
+}"#,
+        empty_package("test"),
+        ResetBehavior::default(),
+        &search_paths(&[root.path()]),
+    )?;
+    assert_eq!(
+        run_block(&package, 255)?,
+        IrValue::parse_typed("(bits[9]:258, bits[5]:31)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn imported_calls_infer_integer_arguments_without_explicit_parametrics()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "operands.x",
+        r#"
+pub fn decode(command: u8, step: u7) -> u8 { command + (step as u8) }
+pub fn offset(step: s7) -> s16 { step as s16 }
+pub fn add<S: bool, N: u32>(x: xN[S][N], y: xN[S][N]) -> xN[S][N] { x + y }
+pub fn widen<N: u32, M: u32 = {N + u32:1}>(x: uN[N], y: uN[M]) -> uN[M] { (x as uN[M]) + y }
+"#,
+    )?;
+    let options = search_paths(&[root.path()]);
+    let source = r#"
+use operands;
+use operands::add;
+fn sample(command: u8) -> (u8, s16, s16, u8, s8) {
+    (operands::decode(command, 3), operands::offset(-3), operands::offset(0x7f),
+     add(command, 3), add(-3, command as s8))
+}
+#[allow(combinational_block)]
+block circuit(x: u8) -> ((u8, s16, s16, u8, s8), u9) {
+    (sample(x), operands::widen(x, 3))
+}
+"#;
+    let package = compile_with_options(
+        source,
+        empty_package("design"),
+        ResetBehavior::default(),
+        &options,
+    )?;
+    assert_eq!(
+        run_block(&package, 255)?,
+        IrValue::parse_typed(
+            "((bits[8]:2, bits[16]:-3, bits[16]:-1, bits[8]:2, bits[8]:-4), bits[9]:258)"
+        )?
+    );
+    for body in [
+        "operands::decode(x, 128)",
+        "operands::decode(x, -1)",
+        "operands::decode(x, u6:3)",
+        "operands::offset(64) as u8",
+        "operands::add(1, 3) as u8",
+        "operands::add(1, if x == 0 { 1 } else { 2 }) as u8",
+    ] {
+        assert_import_rejected("operands", body, "u8", &options);
     }
     Ok(())
 }
@@ -1655,6 +1855,33 @@ fn retained_struct_annotations_use_evaluated_arguments() -> Result<(), Box<dyn E
         let link = compiled.imported_structs.get(written, checked).unwrap();
         assert_eq!(word_bindings(link)?, expected);
     }
+    Ok(())
+}
+
+// Verifies: A written reference matches only its own BX annotation.
+// Catches: Treating a checked name as an application with the same display.
+#[test]
+fn retained_annotation_requires_the_written_type() -> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "words.x",
+        "pub struct Word<N: u32> { data: uN[N] }",
+    )?;
+    let compiled = xlsynth_bx::compile_with_source(
+        "use words; block demo(clk, w: words::Word<{u32:8}>) -> u8 { w.data }",
+        empty_package("demo"),
+        ResetBehavior::default(),
+        &search_paths(&[root.path()]),
+    )?;
+    let written = &compiled.source.blocks[0].params[0].ty;
+    let checked = &compiled.checked.blocks()[0].params[0].ty;
+    // The application and the checked record name can both print as
+    // words::Word<u32:8>. Only the application was written in BX.
+    assert_ne!(written, checked);
+    let types = &compiled.imported_structs;
+    assert_eq!(word_bindings(types.get(written, checked).unwrap())?["N"], 8);
+    assert!(types.get(checked, checked).is_none());
     Ok(())
 }
 

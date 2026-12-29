@@ -18,9 +18,9 @@ from publish_crates import (
 )
 
 
-CRATE_NAME = "xlsynth-mcmc-pir"
+CRATE_NAME = "xlsynth-driver"
 VERSION = "0.52.0"
-PACKAGE_DIR = "xlsynth-mcmc-pir"
+PACKAGE_DIR = CRATE_NAME
 
 
 def cargo_result(returncode=0, stderr=""):
@@ -81,7 +81,7 @@ def test_publish_retries_transient_failure():
 def test_publish_retries_when_post_failure_sparse_index_lookup_is_transient():
     failure = cargo_result(101, "failed to get a 200 OK response, got 503")
     index_error = urllib.error.HTTPError(
-        "https://index.crates.io/xl/sy/xlsynth-mcmc-pir",
+        f"https://index.crates.io/xl/sy/{CRATE_NAME}",
         503,
         "Service Unavailable",
         {},

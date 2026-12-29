@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Lowers SystemVerilog array selections to offsets in Vastly's flat values.
+
 use std::collections::BTreeMap;
 
 use crate::Error;
@@ -11,6 +13,7 @@ use crate::ast::Expr;
 use crate::ast_spanned::SpannedExpr;
 use crate::ast_spanned::SpannedExprKind;
 use crate::compiled_module::DeclInfo;
+use crate::eval::eval_ast_with_calls;
 use crate::sv_ast::Lhs;
 use crate::sv_ast::Span;
 use crate::sv_ast::Stmt;
@@ -48,6 +51,30 @@ fn selection_dims(info: &DeclInfo) -> Vec<u32> {
     dims.extend_from_slice(&info.unpacked_dims);
     dims.extend_from_slice(&info.packed_dims);
     dims
+}
+
+/// A range selects whole elements of the first remaining packed dimension.
+fn slice_stride(info: &DeclInfo, depth: usize) -> Result<u32> {
+    let Some(packed_depth) = depth.checked_sub(info.unpacked_dims.len()) else {
+        return Err(Error::Parse(
+            "unpacked array slices are not supported".into(),
+        ));
+    };
+    stride_after(&info.packed_dims, packed_depth)
+}
+
+/// Convert element bounds [hi:lo] to bit bounds [hi*stride+stride-1:lo*stride].
+fn scale_slice<T>(
+    msb: T,
+    lsb: T,
+    stride: u32,
+    mul: impl Fn(T, u32) -> T,
+    add: impl Fn(T, u32) -> T,
+) -> (T, T) {
+    if stride == 1 {
+        return (msb, lsb);
+    }
+    (add(mul(msb, stride), stride - 1), mul(lsb, stride))
 }
 
 fn build_linear_index<T: Clone, FMul, FAdd>(
@@ -134,16 +161,15 @@ fn literal_u32_spanned(value: u32, span: Span) -> SpannedExpr {
     }
 }
 
-/// Evaluate the original subscript at its own width before the synthetic
-/// stride multiplication or offset addition can widen its operands.
+/// Evaluate the subscript at its own width, then reserve enough high bits for
+/// the stride so an oversized index cannot wrap back into the array.
 fn mul_expr(index: Expr, factor: u32) -> Expr {
-    let lhs = Expr::Concat(vec![index]);
     if factor == 1 {
-        lhs
+        Expr::Concat(vec![index])
     } else {
         Expr::Binary {
             op: BinaryOp::Mul,
-            lhs: Box::new(lhs),
+            lhs: Box::new(Expr::Concat(vec![literal_u32(0), index])),
             rhs: Box::new(literal_u32(factor)),
         }
     }
@@ -152,7 +178,11 @@ fn mul_expr(index: Expr, factor: u32) -> Expr {
 fn mul_expr_spanned(index: SpannedExpr, factor: u32, span: Span) -> SpannedExpr {
     let lhs = SpannedExpr {
         span: index.span,
-        kind: SpannedExprKind::Concat(vec![index]),
+        kind: SpannedExprKind::Concat(if factor == 1 {
+            vec![index]
+        } else {
+            vec![literal_u32_spanned(0, span), index]
+        }),
     };
     if factor == 1 {
         lhs
@@ -333,11 +363,23 @@ pub fn rewrite_packed_expr(expr: Expr, decls: &BTreeMap<String, DeclInfo>) -> Re
             expr: Box::new(rewrite_packed_expr(*expr, decls)?),
             index: Box::new(rewrite_packed_expr(*index, decls)?),
         }),
-        Expr::Slice { expr, msb, lsb } => Ok(Expr::Slice {
-            expr: Box::new(rewrite_packed_expr(*expr, decls)?),
-            msb: Box::new(rewrite_packed_expr(*msb, decls)?),
-            lsb: Box::new(rewrite_packed_expr(*lsb, decls)?),
-        }),
+        Expr::Slice { expr, msb, lsb } => {
+            let mut msb = rewrite_packed_expr(*msb, decls)?;
+            let mut lsb = rewrite_packed_expr(*lsb, decls)?;
+            if let Some((name, indices)) = collect_index_chain(&expr)
+                && let Some(info) = decls.get(&name)
+            {
+                let stride = slice_stride(info, indices.len())?;
+                (msb, lsb) = scale_slice(msb, lsb, stride, mul_expr, |a, n| {
+                    add_expr(a, literal_u32(n))
+                });
+            }
+            Ok(Expr::Slice {
+                expr: Box::new(rewrite_packed_expr(*expr, decls)?),
+                msb: Box::new(msb),
+                lsb: Box::new(lsb),
+            })
+        }
         Expr::IndexedSlice {
             expr,
             base,
@@ -433,14 +475,31 @@ pub fn rewrite_packed_spanned_expr(
             expr: inner,
             msb,
             lsb,
-        } => Ok(SpannedExpr {
-            span: expr.span,
-            kind: SpannedExprKind::Slice {
-                expr: Box::new(rewrite_packed_spanned_expr(*inner, decls)?),
-                msb: Box::new(rewrite_packed_spanned_expr(*msb, decls)?),
-                lsb: Box::new(rewrite_packed_spanned_expr(*lsb, decls)?),
-            },
-        }),
+        } => {
+            let mut msb = rewrite_packed_spanned_expr(*msb, decls)?;
+            let mut lsb = rewrite_packed_spanned_expr(*lsb, decls)?;
+            if let Some((base, indices)) = collect_spanned_index_chain(&inner)
+                && let SpannedExprKind::Ident(name) = &base.kind
+                && let Some(info) = decls.get(name)
+            {
+                let stride = slice_stride(info, indices.len())?;
+                (msb, lsb) = scale_slice(
+                    msb,
+                    lsb,
+                    stride,
+                    |a, n| mul_expr_spanned(a, n, expr.span),
+                    |a, n| add_expr_spanned(a, literal_u32_spanned(n, expr.span), expr.span),
+                );
+            }
+            Ok(SpannedExpr {
+                span: expr.span,
+                kind: SpannedExprKind::Slice {
+                    expr: Box::new(rewrite_packed_spanned_expr(*inner, decls)?),
+                    msb: Box::new(msb),
+                    lsb: Box::new(lsb),
+                },
+            })
+        }
         SpannedExprKind::IndexedSlice {
             expr: inner,
             base,
@@ -495,11 +554,49 @@ pub fn rewrite_packed_lhs(lhs: Lhs, decls: &BTreeMap<String, DeclInfo>) -> Resul
             }
             Ok(Lhs::PackedIndex { base, indices: out })
         }
-        Lhs::Slice { base, msb, lsb } => Ok(Lhs::Slice {
+        Lhs::Slice {
             base,
-            msb: rewrite_packed_expr(msb, decls)?,
-            lsb: rewrite_packed_expr(lsb, decls)?,
-        }),
+            mut indices,
+            msb,
+            lsb,
+        } => {
+            let info = decls
+                .get(&base)
+                .ok_or_else(|| Error::Parse(format!("no decl for {base}")))?;
+            let (msb, lsb) = if indices.is_empty() {
+                let stride = slice_stride(info, 0)?;
+                scale_slice(
+                    rewrite_packed_expr(msb, decls)?,
+                    rewrite_packed_expr(lsb, decls)?,
+                    stride,
+                    mul_expr,
+                    |a, n| add_expr(a, literal_u32(n)),
+                )
+            } else {
+                // Check each endpoint in its own dimension before flattening,
+                // so an invalid write cannot spill into an adjacent row.
+                let mut endpoint = |bound: &Expr| {
+                    let index = eval_ast_with_calls(bound, &crate::Env::new(), None, None)?
+                        .to_u32_if_known()
+                        .ok_or_else(|| {
+                            Error::Parse("expected constant packed slice bound".into())
+                        })?;
+                    indices.push(index);
+                    let selection = packed_index_selection(info, &indices);
+                    indices.pop();
+                    selection
+                };
+                let (hi, width) = endpoint(&msb)?;
+                let (lo, _) = endpoint(&lsb)?;
+                (literal_u32(hi + width - 1), literal_u32(lo))
+            };
+            Ok(Lhs::Slice {
+                base,
+                indices: vec![],
+                msb,
+                lsb,
+            })
+        }
     }
 }
 

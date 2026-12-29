@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use clap::ArgMatches;
-use xlsynth_pir::ir_outline;
+use xlsynth_pir::ir_emit::GeneratedIr;
 use xlsynth_pir::ir_rebase_ids::rebase_fn_ids;
 use xlsynth_pir::{
     ir, ir_parser,
@@ -12,6 +12,7 @@ use xlsynth_pir::{
         extract_dual_difference_subgraphs_with_shared_params_and_metadata,
     },
 };
+use xlsynth_pir_opt::passes::ir_outline;
 
 use crate::toolchain_config::ToolchainConfig;
 use comfy_table::presets::ASCII_MARKDOWN;
@@ -380,6 +381,9 @@ pub fn handle_ir_structural_similarity(matches: &ArgMatches, config: &Option<Too
         rhs_inner_text, lhs_outer_text
     );
 
+    let format = crate::common::parse_ir_format(matches);
+    let lhs_diff_pkg = crate::common::emit_ir_text(GeneratedIr::Pir(&lhs_diff_pkg), format);
+    let rhs_diff_pkg = crate::common::emit_ir_text(GeneratedIr::Pir(&rhs_diff_pkg), format);
     let lhs_diff_path = out_dir.join("lhs_diff.ir");
     let rhs_diff_path = out_dir.join("rhs_diff.ir");
     std::fs::write(&lhs_diff_path, lhs_diff_pkg.as_bytes()).unwrap();

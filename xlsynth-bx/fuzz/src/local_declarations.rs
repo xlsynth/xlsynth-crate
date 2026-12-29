@@ -4,7 +4,7 @@
 //! declarations.
 
 use crate::eval::expr_eval::bx_source;
-use crate::function_oracle::{DslxExecution, FunctionProgram, compare_bx_program, compare_program};
+use crate::function_oracle::{DslxExecution, FunctionProgram, compare_bx_program};
 use crate::input_seed;
 
 /// One concrete input type and the result type of its specialization.
@@ -68,8 +68,8 @@ fn value_parameters(
     let local = format!(
         r#"
 fn apply<S:bool,N:u32>(x:xN[S][N], sel:bool)->(xN[S][N],u32,u32) {{
-    let pad = u32:{pad};
-    const W = N + pad;
+    const PAD = u32:{pad};
+    const W = N + PAD;
     type Word = xN[S][W];
     const MASK:Word = N as Word;
     let (inner, inner_width) = {{
@@ -192,8 +192,8 @@ fn branch_scopes(width: usize, bias: u8, seed: u64) -> Result<(), String> {
         r#"{module}
 fn one() -> Word {{ Word:1 }}
 fn apply(x:{ty}, sel:bool)->{ty} {{
-    let step = {delta};
-    const MASK:Word=MASK + step;
+    const STEP = {delta};
+    const MASK:Word=MASK + STEP;
     {local_body}
 }}"#
     );
@@ -225,7 +225,8 @@ fn hoisted_{label}(x:{ty}, sel:bool)->{ty} {{ {hoisted_body} }}"#
 /// Check failures at the declaration and at references crossing a lexical
 /// boundary.
 fn rejected(mutation: u8, seed: u64) -> Result<(), String> {
-    let body = match mutation % 14 {
+    let mutation = mutation % 14;
+    let body = match mutation {
         0 => "const BAD=x; x",
         1 => "let runtime=x; const BAD=runtime; BAD",
         2 => "type Word=uN[x as u32]; (x as Word) as u8",
@@ -241,9 +242,22 @@ fn rejected(mutation: u8, seed: u64) -> Result<(), String> {
         12 => "const BAD={ x; u8:1 }; BAD",
         _ => "let (a,_)=(u8:4,x); const BAD=a; BAD",
     };
-    compare_program(
+    // Reject these two captures for their runtime dependencies, not simply
+    // because the initializer reads a let.
+    let allowance = if matches!(mutation, 1 | 13) {
+        "#[allow(local_let_as_const)]\n"
+    } else {
+        ""
+    };
+    let functions = format!("fn apply(x:u8)->u8 {{ {body} }}");
+    let bx = format!(
+        "{allowance}{functions}\n{}",
+        bx_source("x:u8", "u8", "apply(x)")
+    );
+    compare_bx_program(
+        &bx,
         FunctionProgram {
-            functions: format!("fn apply(x:u8)->u8 {{ {body} }}"),
+            functions,
             params: "x:u8".into(),
             result: "u8".into(),
             body: "apply(x)".into(),
@@ -254,6 +268,7 @@ fn rejected(mutation: u8, seed: u64) -> Result<(), String> {
         seed,
         DslxExecution::ConcreteConstants,
         Vec::new(),
+        &[],
     )
 }
 

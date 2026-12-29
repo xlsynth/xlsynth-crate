@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_serializer::{Output, transfer};
+use mux_bin::select_width;
+
+// Keep forward and backward signals on separate ports so a downstream
+// ready wire can feed back without depending on the whole output bundle.
+pub struct Observation<P: u32, Q: u32, M: u32> {
+    index: bits[ceillog2(P / Q)],
+    push_ready: bool,
+    pop_valid: bool,
+    pop_data: bits[Q],
+    pop_last: bool,
+    pop_metadata: bits[M],
+}
+
+// Expose the slice index for induction. Reset restarts at the first slice;
+// the wide word is held by the producer, not stored here.
+pub block flow_serializer_core<P: u32, Q: u32, M: u32, MSB_FIRST: bool>
+    (clk, push_valid: bool, push_data: bits[P], push_last: bool,
+     push_last_dont_care_count: bits[select_width(P / Q)], push_metadata: bits[M], pop_ready: bool)
+    -> Observation<P, Q, M> {
+    reg index: bits[ceillog2(P / Q)] = 0;
+    let (output, next) = transfer<P, Q, M, MSB_FIRST>(
+        index, push_valid, push_data, push_last, push_last_dont_care_count, push_metadata, pop_ready);
+    index := next;
+    Observation<P, Q, M> {
+        index,
+        push_ready: output.push_ready,
+        pop_valid: output.pop_valid,
+        pop_data: output.pop_data,
+        pop_last: output.pop_last,
+        pop_metadata: output.pop_metadata,
+    }
+}
+
+// The first slice is available immediately. A wide input transfers only
+// when its final meaningful slice is accepted. Equal widths are wires.
+pub block br_flow_serializer
+    <PUSH_WIDTH: u32 = {2}, POP_WIDTH: u32 = {1}, METADATA_WIDTH: u32 = {1},
+     MSB_FIRST: bool = {false}>
+    (clk, push_valid: bool, push_data: bits[PUSH_WIDTH], push_last: bool,
+     push_last_dont_care_count: bits[select_width(PUSH_WIDTH / POP_WIDTH)],
+     push_metadata: bits[METADATA_WIDTH], pop_ready: bool) -> Output<POP_WIDTH, METADATA_WIDTH> {
+    let observed = flow_serializer_core<PUSH_WIDTH, POP_WIDTH, METADATA_WIDTH, MSB_FIRST>(
+        push_valid, push_data, push_last, push_last_dont_care_count, push_metadata, pop_ready);
+    Output<POP_WIDTH, METADATA_WIDTH> {
+        push_ready: observed.push_ready,
+        pop_valid: observed.pop_valid,
+        pop_data: observed.pop_data,
+        pop_last: observed.pop_last,
+        pop_metadata: observed.pop_metadata,
+    }
+}

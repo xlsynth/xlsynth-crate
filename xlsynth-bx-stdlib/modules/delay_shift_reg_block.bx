@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use delay_shift_reg::{Output, transfer};
+
+// Reset samples the live initial_value unshifted, even on a shift edge.
+// Both outputs show the stored stages until that edge.
+pub block br_delay_shift_reg<N: u32 = {1}, W: u32>
+    (clk, rst, reinit: bool, initial_value: bits[W * N], shift_en: bool, shift_in: bits[W])
+    -> Output<W, N> {
+    reg stages: bits[W * N];
+    let (output, next) = transfer<W, N>(stages, reinit, initial_value, shift_en, shift_in);
+    if rst || reinit || shift_en {
+        stages := if rst { initial_value } else { next };
+    }
+    output
+}

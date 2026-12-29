@@ -47,6 +47,7 @@ mod aig_toggle_hotspots;
 mod blif2g8r;
 mod block2fn;
 mod block2sv;
+mod block_legalize;
 mod bx;
 mod common;
 mod dslx2ir;
@@ -118,10 +119,9 @@ mod ir_fn_to_json;
 mod ir_fn_to_lean;
 mod ir_fn_to_z3_smtlib;
 mod ir_ged;
+mod ir_hoist;
 mod ir_inline;
 mod ir_localized_eco;
-mod ir_mcmc_minimize;
-mod ir_mcmc_opt;
 mod ir_op_histo;
 mod ir_prove_operand_gate;
 mod ir_query;
@@ -714,6 +714,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("dslx2pipeline")
+                .args(common::ir_output_args())
                 .about("Converts DSLX to SystemVerilog")
                 .arg(
                     clap::Arg::new("output_unopt_ir")
@@ -743,6 +744,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("dslx-stitch-pipeline")
+                .args(common::ir_output_args())
                 .about("Stitches DSLX pipeline stages")
                 .add_stitch_input_args("output_module_name")
                 .arg(
@@ -919,6 +921,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("dslx2ir")
+                .args(common::ir_output_args())
                 .about("Converts DSLX to IR")
                 .add_dslx_input_args(false)
                 .arg(
@@ -952,12 +955,16 @@ fn main() {
                     "Convert test procs/functions to IR",
                 )
         )
+        .subcommand(bx::export_bx_stdlib_command())
         .subcommand(bx::bx2ir_command())
         .subcommand(bx::bx_to_lean_command())
         .subcommand(bx::extern_to_lean_command())
+        .subcommand(bx::verify_ir_command())
         .subcommand(bx::bx2gv_command())
+        .subcommand(bx::bx_fn_eval_command())
         .subcommand(bx::bx_test_command())
         .subcommand(bx::bx_prove_quickcheck_command())
+        .subcommand(bx::bx_prove_validity_command())
         .subcommand(bx::bx_prove_invariant_command())
         // dslx2sv-types converts all the definitions in the .x file to SV types
         .subcommand(
@@ -1078,6 +1085,7 @@ fn main() {
         // ir2opt subcommand requires a top symbol
         .subcommand(
             clap::Command::new("ir-inline")
+                .args(common::ir_output_args())
                 .about("Converts IR to call-inlined IR")
                 .arg(
                     Arg::new("ir_input_file")
@@ -1105,6 +1113,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir2opt")
+                .args(common::ir_output_args())
                 .about("Converts IR to optimized IR")
                 .arg(
                     Arg::new("ir_input_file")
@@ -1141,29 +1150,12 @@ fn main() {
                         .help("Recover split additions within aug-opt (default: true)"),
                 ),
         )
-        .subcommand(
-            xlsynth_mcmc_pir::driver_cli::add_pir_mcmc_args(
-                clap::Command::new("ir-mcmc-opt")
-                    .about("Optimizes PIR IR with MCMC and emits best artifacts"),
-            )
-            .arg(
-                clap::Arg::new("verify_origin_alignment")
-                    .long("verify-origin-alignment")
-                    .help("Verify origin g8r metrics against the external ir2g8r -> postprocess -> aig-stats flow")
-                    .action(clap::ArgAction::SetTrue),
-            ),
-        )
-        .subcommand(
-            xlsynth_mcmc_pir::driver_cli::add_pir_mcmc_minimize_args(
-                clap::Command::new("ir-mcmc-minimize")
-                    .about("Minimizes a stored PIR MCMC winning lineage to an earlier prefix"),
-            ),
-        )
         // ir2pipeline subcommand
         // requires a delay model flag
         // takes either a --clock_period_ps or pipeline_stages flag
         .subcommand(
             clap::Command::new("ir2pipeline")
+                .args(common::ir_output_args())
                 .about("Converts IR to a pipeline")
                 .arg(
                     Arg::new("ir_input_file")
@@ -1194,6 +1186,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir2combo")
+                .args(common::ir_output_args())
                 .about("Converts IR to combinational SystemVerilog")
                 .arg(
                     Arg::new("ir_input_file")
@@ -1223,6 +1216,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-fn-to-block")
+                .args(common::ir_output_args())
                 .about("Converts an IR function to Block IR (requires external toolchain)")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -1525,6 +1519,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-rewrite")
+                .args(common::ir_output_args())
                 .about("Rewrites all IR nodes matching a query expression in a function")
                 .arg(
                     Arg::new("ir_input_file")
@@ -1661,6 +1656,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-structural-similarity")
+                .args(common::ir_output_args())
                 .about("Computes a depth-to-discrepancy histogram between two IR functions")
                 .arg(
                     Arg::new("lhs_ir_file")
@@ -1700,6 +1696,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-localized-eco")
+                .args(common::ir_output_args())
                 .about("Computes a localized ECO diff (old → new) and emits JSON edits and a summary")
                 .arg(
                     Arg::new("old_ir_file")
@@ -1764,6 +1761,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-round-trip")
+                .args(common::ir_output_args())
                 .about("Parses an IR file and writes it back out to stdout")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -1783,6 +1781,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-annotate-ranges")
+                .args(common::ir_output_args())
                 .about("Reads an IR package and emits it with per-node range/known-bits annotations")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -1794,6 +1793,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-prep-for-gates")
+                .args(common::ir_output_args())
                 .about("Runs prep_for_gatify on IR and emits the residual PIR to stdout")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -1807,6 +1807,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir2gates")
+                .args(common::ir_output_args())
                 .about("Converts IR to GateFn and emits it to stdout as JSON")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -1919,6 +1920,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("dslx2pipeline-eco")
+                .args(common::ir_output_args())
                 .about("Produces Verilog with minimal edits from baseline_unopt_ir to current DSLX, using greedy GED edits; accepts dslx2pipeline args + --baseline_unopt_ir")
                 .arg(
                     clap::Arg::new("output_unopt_ir")
@@ -2077,8 +2079,10 @@ fn main() {
                         .action(ArgAction::SetTrue),
                 ),
         )
+        .subcommand(block_legalize::command())
         .subcommand(
             clap::Command::new("block2fn")
+                .args(common::ir_output_args())
                 .about("Inlines a block and converts it to a PIR function")
                 .arg(
                     Arg::new("block_ir")
@@ -2116,8 +2120,17 @@ fn main() {
                     Arg::new("output")
                         .long("output")
                         .value_name("FILE")
-                        .help("Write to a file instead of stdout"),
-                ),
+                        .help("Write a single leaf block to a file instead of stdout"),
+                )
+                .arg(
+                    Arg::new("project-dir")
+                        .long("project-dir")
+                        .value_name("DIR")
+                        .value_parser(clap::value_parser!(std::path::PathBuf))
+                        .conflicts_with("output")
+                        .help("Write importable models for the selected block and its children, reusing identical sources"),
+                )
+                .arg(ir_block_to_lean::block_name_arg()),
         )
         .subcommand(
             clap::Command::new("block2sv")
@@ -2222,6 +2235,7 @@ fn main() {
         .subcommands(gv_proto::commands())
         .subcommand(
             clap::Command::new("gv2block")
+                .args(common::ir_output_args())
                 .about("Converts a gate-level netlist and Liberty proto to block IR")
                 .arg(
                     Arg::new("netlist")
@@ -2240,6 +2254,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("gv2ir")
+                .args(common::ir_output_args())
                 .about("Converts a gate-level netlist and Liberty proto to XLS IR")
                 .arg(
                     Arg::new("netlist")
@@ -2962,6 +2977,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("g8r2ir-block")
+                .args(common::ir_output_args())
                 .about("Converts a .g8r or .g8rbin SequentialGateFn design to an XLS block IR package on stdout.")
                 .arg(
                     clap::Arg::new("g8r_input_file")
@@ -2972,6 +2988,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("g8r2ir-fn")
+                .args(common::ir_output_args())
                 .about("Projects a clockless and register-free .g8r or .g8rbin SequentialGateFn design to an XLS function IR package on stdout.")
                 .arg(
                     clap::Arg::new("g8r_input_file")
@@ -3078,6 +3095,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("aig2ir")
+                .args(common::ir_output_args())
                 .about("Converts an AIGER file to an XLS IR package on stdout.")
                 .arg(
                     clap::Arg::new("aig_input_file")
@@ -3549,6 +3567,7 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
                         .action(clap::ArgAction::Append),
                 ),
         )
+        .subcommand(ir_hoist::command())
         .subcommand(ir_block_eval::command())
         .subcommand(
             clap::Command::new("ir-fn-eval")
@@ -3641,6 +3660,7 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         )
         .subcommand(
             clap::Command::new("ir-fn-cone-extract")
+                .args(common::ir_output_args())
                 .about("Extracts the backward cone feeding a selected node down to primary inputs (function parameters)")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -3662,6 +3682,7 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         )
         .subcommand(
             clap::Command::new("ir-fn-mffcs")
+                .args(common::ir_output_args())
                 .about("Extracts ranked MFFCs (maximal fanout-free cones) from an IR function and writes selected cones to an output directory")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -3716,6 +3737,7 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         )
         .subcommand(
             clap::Command::new("ir-fn-rm-asserts")
+                .args(common::ir_output_args())
                 .about("Removes assert operations from one IR function and DCEs the result")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -3727,6 +3749,7 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         )
         .subcommand(
             clap::Command::new("ir-strip-pos-data")
+                .args(common::ir_output_args())
                 .about("Reads an .ir file and emits the same IR with all position data removed (file table and pos= attributes)")
                 .arg(
                     clap::Arg::new("ir_file")
@@ -3737,6 +3760,7 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         )
         .subcommand(
             clap::Command::new("ir-bool-cones")
+                .args(common::ir_output_args())
                 .about("Extracts all k-feasible boolean cones (cuts with frontier <= K) feeding bits[1] nodes and writes them to an output directory")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -4109,6 +4133,20 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         );
 
     let matches = cmd.get_matches();
+    // Exporting bundled sources needs no project or toolchain configuration.
+    if let Some(subm) = matches.subcommand_matches("export-bx-stdlib") {
+        if let Err(error) = bx::export_bx_stdlib(subm) {
+            report_cli_error_and_exit(&format!("{error:#}"), Some("export-bx-stdlib"), vec![]);
+        }
+        return;
+    }
+
+    // Validate even when no optional IR output was requested.
+    if let Some((_, args)) = matches.subcommand()
+        && args.try_contains_id("extension-lowering").unwrap_or(false)
+    {
+        common::parse_ir_format(args);
+    }
 
     let start = std::time::Instant::now();
     let config = read_toolchain_config(matches.get_one::<String>("toolchain").map(String::as_str))
@@ -4193,6 +4231,11 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
                 report_cli_error_and_exit(&format!("{error:#}"), Some("bx-extern-to-lean"), vec![]);
             }
         }
+        Some(("bx-verify-ir", subm)) => {
+            if let Err(error) = bx::verify_ir(subm, &config) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some("bx-verify-ir"), vec![]);
+            }
+        }
         Some(("ir-block-to-lean", subm)) => {
             if let Err(error) = ir_block_to_lean::handle(subm) {
                 report_cli_error_and_exit(&format!("{error:#}"), Some("ir-block-to-lean"), vec![]);
@@ -4201,6 +4244,11 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         Some(("bx2gv", subm)) => {
             if let Err(error) = bx::bx2gv(subm, &config) {
                 report_cli_error_and_exit(&format!("{error:#}"), Some("bx2gv"), vec![]);
+            }
+        }
+        Some(("bx-fn-eval", subm)) => {
+            if let Err(error) = bx::bx_fn_eval(subm, &config) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some("bx-fn-eval"), vec![]);
             }
         }
         Some(("bx-test", subm)) => {
@@ -4215,6 +4263,11 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
                     Some("bx-prove-invariant"),
                     vec![],
                 );
+            }
+        }
+        Some(("bx-prove-validity", subm)) => {
+            if let Err(error) = bx::bx_prove_validity(subm, &config) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some("bx-prove-validity"), vec![]);
             }
         }
         Some(("bx-prove-quickcheck", subm)) => {
@@ -4234,12 +4287,6 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         }
         Some(("ir-inline", subm)) => {
             ir_inline::handle_ir_inline(subm, &config);
-        }
-        Some(("ir-mcmc-opt", subm)) => {
-            ir_mcmc_opt::handle_ir_mcmc_opt(subm);
-        }
-        Some(("ir-mcmc-minimize", subm)) => {
-            ir_mcmc_minimize::handle_ir_mcmc_minimize(subm);
         }
         Some(("ir2pipeline", subm)) => {
             ir2pipeline::handle_ir2pipeline(subm, &config);
@@ -4350,8 +4397,18 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         Some(("lib-query", subm)) => {
             lib_query::handle_lib_query(subm, &config);
         }
+        Some(("block-legalize", subm)) => {
+            if let Err(error) = block_legalize::run(subm) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some("block-legalize"), vec![]);
+            }
+        }
         Some(("block2fn", subm)) => {
             block2fn::handle_block2fn(subm, &config);
+        }
+        Some(("ir-hoist", subm)) => {
+            if let Err(error) = ir_hoist::run(subm) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some("ir-hoist"), vec![]);
+            }
         }
         Some(("block2sv", subm)) => {
             if let Err(error) = block2sv::handle_block2sv(subm) {

@@ -10,7 +10,8 @@ use std::rc::Rc;
 use super::calls::{
     DeferredApplication, DeferredApplications, FoldRecordFields, resolve_nominal_leaves,
 };
-use super::{BindingInference, InferredLiteral, Member, Refinements, Term, minima::Minima};
+use super::lattice::{BitConstraints, Constraint};
+use super::{BindingInference, InferredLiteral, Member, Refinements, Term};
 use crate::ast::{Expr, Type};
 use crate::check::{BodyChecker, BodyKind, builtin_calls::BuiltinWidth};
 use crate::infer_literal::LiteralWidth;
@@ -23,20 +24,27 @@ pub(super) struct BuiltinWidthConstraint {
     pub(super) builtin: BuiltinWidth,
 }
 
-/// Equality classes for one component of a bit type, with exact and minimum
-/// evidence.
-struct Dimension<T> {
-    parents: Vec<usize>,
-    fixed: BTreeMap<usize, (T, Option<T>)>,
-    minima: BTreeMap<usize, T>,
+/// The meet is order-independent. Keep the first distinct exact witnesses
+/// separately for provisional branch selection and ordered diagnostics.
+#[derive(Default)]
+struct Evidence<T> {
+    fact: Constraint<T>,
+    first: Option<T>,
+    conflict: Option<T>,
 }
 
-impl<T: Copy + Ord + std::fmt::Display> Dimension<T> {
+/// Equality classes for one component of a type. All joins precede evidence
+/// collection; width classes can include array lengths as well as bit widths.
+struct Dimension<T> {
+    parents: Vec<usize>,
+    evidence: BTreeMap<usize, Evidence<T>>,
+}
+
+impl<T: Copy + Ord + Default + std::fmt::Display> Dimension<T> {
     fn new(count: usize) -> Self {
         Self {
             parents: (0..count).collect(),
-            fixed: BTreeMap::new(),
-            minima: BTreeMap::new(),
+            evidence: BTreeMap::new(),
         }
     }
 
@@ -54,33 +62,42 @@ impl<T: Copy + Ord + std::fmt::Display> Dimension<T> {
         self.parents[a.max(b)] = a.min(b);
     }
 
-    fn fix(&mut self, i: usize, value: T) {
+    fn constrain(&mut self, i: usize, fact: Constraint<T>) {
         let root = self.root(i);
-        let (first, conflict) = self.fixed.entry(root).or_insert((value, None));
-        if *first != value {
-            conflict.get_or_insert(value);
+        let evidence = self.evidence.entry(root).or_default();
+        evidence.fact = evidence.fact.meet(fact);
+        if let Constraint::Exact(value) = fact
+            && *evidence.first.get_or_insert(value) != value
+        {
+            evidence.conflict.get_or_insert(value);
         }
     }
 
-    fn require(&mut self, i: usize, value: T) {
-        let root = self.root(i);
-        self.minima
-            .entry(root)
-            .and_modify(|v| *v = (*v).max(value))
-            .or_insert(value);
+    fn fix(&mut self, i: usize, value: T) {
+        self.constrain(i, Constraint::Exact(value));
     }
 
-    fn value(&mut self, i: usize) -> Option<T> {
+    /// A retry may discard the arm that caused a conflict. Continue probing
+    /// with its first witness until the selected constraints have stabilized.
+    fn provisional(&mut self, i: usize) -> Constraint<T> {
         let root = self.root(i);
-        self.fixed
-            .get(&root)
-            .map(|(v, _)| *v)
-            .or_else(|| self.minima.get(&root).copied())
+        let Some(evidence) = self.evidence.get(&root) else {
+            return Constraint::Top;
+        };
+        match (evidence.fact, evidence.first) {
+            (Constraint::Bottom, Some(first)) => Constraint::Exact(first),
+            (fact, _) => fact,
+        }
     }
 
     fn check(&mut self, i: usize, name: &str, component: &str) -> Result<(), String> {
         let root = self.root(i);
-        if let Some((a, Some(b))) = self.fixed.get(&root) {
+        if let Some(Evidence {
+            first: Some(a),
+            conflict: Some(b),
+            ..
+        }) = self.evidence.get(&root)
+        {
             return Err(format!(
                 "conflicting {component} for inferred binding '{name}': {a} and {b}"
             ));
@@ -89,11 +106,39 @@ impl<T: Copy + Ord + std::fmt::Display> Dimension<T> {
     }
 }
 
+/// Sharing a width does not imply sharing signedness (e.g. smulp returns
+/// unsigned partial products at the width of its signed inputs).
+struct Dimensions {
+    sign: Dimension<bool>,
+    width: Dimension<usize>,
+}
+
+impl Dimensions {
+    fn provisional_bits(&mut self, root: usize) -> BitConstraints {
+        BitConstraints::from_dimensions(self.sign.provisional(root), self.width.provisional(root))
+    }
+
+    /// Collect all sign requirements before choosing the width bound each
+    /// literal contributes to its independently shared width class.
+    fn constrain_literals(
+        &mut self,
+        classes: impl Iterator<Item = (usize, BitConstraints)> + Clone,
+    ) {
+        for (root, bits) in classes.clone() {
+            self.sign.constrain(root, bits.signed);
+        }
+        for (root, bits) in classes {
+            let signed = self.sign.provisional(root).default_value().unwrap_or(false);
+            self.width.constrain(root, bits.width(signed));
+        }
+    }
+}
+
 /// The literal minima from one full type class and whether a separate
 /// expression contributed to those minima. An isolated initializer keeps
 /// ordinary BX defaulting.
 struct Bounds {
-    minima: Minima,
+    literals: BitConstraints,
     first_owner: (Option<*const Expr>, Option<Term>),
     separate: bool,
     first_minimum: (bool, usize),
@@ -109,22 +154,6 @@ enum NominalTypeUse<'a> {
     SourceAnnotation,
     ScalarProbe(&'a mut bool),
     Capture(&'a mut super::calls::DeferredApplications),
-}
-
-/// Set lower bounds on signedness before deriving the matching width for each
-/// literal class. Exact dimensions retain precedence over these defaults.
-fn apply_literal_minima<'a>(
-    sign: &mut Dimension<bool>,
-    width: &mut Dimension<usize>,
-    classes: impl Iterator<Item = (usize, &'a Minima)> + Clone,
-) {
-    for (root, minima) in classes.clone() {
-        sign.require(root, minima.requires_signed());
-    }
-    for (root, minima) in classes {
-        let signed = sign.value(root).unwrap_or(false);
-        width.require(root, minima.width_for(signed));
-    }
 }
 
 impl BindingInference<'_, '_> {
@@ -143,12 +172,17 @@ impl BindingInference<'_, '_> {
         }
         let mut pending: Vec<_> = dependents
             .keys()
-            .filter_map(|&input| width.value(input).map(|size| (input, size)))
+            .filter_map(|&input| {
+                width
+                    .provisional(input)
+                    .default_value()
+                    .map(|size| (input, size))
+            })
             .collect();
         while let Some((input, size)) = pending.pop() {
             for (output, builtin) in dependents.remove(&input).unwrap_or_default() {
                 let computed = builtin.result_width(size)?;
-                if !width.fixed.contains_key(&output) && dependents.contains_key(&output) {
+                if !width.provisional(output).is_exact() && dependents.contains_key(&output) {
                     pending.push((output, computed));
                 }
                 width.fix(output, computed);
@@ -208,7 +242,7 @@ impl BindingInference<'_, '_> {
     fn term_type(
         &mut self,
         term: Term,
-        solved: &mut Option<(&mut Dimension<bool>, &mut Dimension<usize>)>,
+        solved: &mut Option<&mut Dimensions>,
         imports: &mut NominalTypeUse<'_>,
         depth: usize,
         remaining: &mut usize,
@@ -218,7 +252,7 @@ impl BindingInference<'_, '_> {
         }
         *remaining -= 1;
         let root = self.root(term).0;
-        if let Some(ty) = &self.nodes[root].nominal {
+        if let Some(ty) = self.nodes[root].shape.nominal() {
             return Some(ty.clone());
         }
         if let Some(ty) = self.materialize_record(root) {
@@ -248,7 +282,7 @@ impl BindingInference<'_, '_> {
         {
             return self.fold_record_type(root, solved, dependencies, depth, remaining);
         }
-        if let Some(arity) = self.nodes[root].arity {
+        if let Some(arity) = self.nodes[root].shape.arity() {
             if arity > *remaining {
                 return None;
             }
@@ -261,8 +295,8 @@ impl BindingInference<'_, '_> {
         }
         if let Some(&term) = self.nodes[root].members.get(&Member::Element) {
             let size = match solved {
-                Some((_, width)) => width.value(root)?,
-                None => self.nodes[root].array_size?,
+                Some(dims) => dims.width.provisional(root).default_value()?,
+                None => self.nodes[root].shape.array_size()?,
             };
             let element = self.term_type(term, solved, imports, depth - 1, remaining)?;
             return Some(Type::Array {
@@ -278,10 +312,7 @@ impl BindingInference<'_, '_> {
                 // Preserve bool inside a nominal argument such as Box<bool>.
                 Some(self.anchors[anchor].1.clone())
             }
-            Some((sign, width)) => Some(Type::Bits {
-                signed: sign.value(root)?,
-                width: width.value(root)?,
-            }),
+            Some(dims) => dims.provisional_bits(root).default_type(),
             None => Some(self.anchors[self.nodes[root].anchor?].1.clone()),
         }
     }
@@ -292,7 +323,7 @@ impl BindingInference<'_, '_> {
     fn fold_record_type(
         &mut self,
         root: usize,
-        solved: &mut Option<(&mut Dimension<bool>, &mut Dimension<usize>)>,
+        solved: &mut Option<&mut Dimensions>,
         dependencies: &mut DeferredApplications,
         depth: usize,
         remaining: &mut usize,
@@ -347,13 +378,13 @@ impl BindingInference<'_, '_> {
                 depth,
             )
             .ok()?;
-        self.nodes[root].nominal = Some(ty.clone());
+        self.nodes[root].shape.set_nominal(ty.clone());
         Some(ty)
     }
 
     /// Solve exact width and signedness evidence before applying literal
     /// defaults.
-    fn exact_dimensions(&mut self) -> (Dimension<bool>, Dimension<usize>) {
+    fn exact_dimensions(&mut self) -> Dimensions {
         let mut sign = Dimension::new(self.nodes.len());
         let mut width = Dimension::new(self.nodes.len());
         for (a, b) in std::mem::take(&mut self.same_width) {
@@ -364,7 +395,7 @@ impl BindingInference<'_, '_> {
         }
         for (i, node) in self.nodes.iter().enumerate() {
             if node.parent == Term(i)
-                && let Some(length) = node.array_size
+                && let Some(length) = node.shape.array_size()
             {
                 width.fix(i, length);
             }
@@ -387,7 +418,7 @@ impl BindingInference<'_, '_> {
             }
         }
 
-        (sign, width)
+        Dimensions { sign, width }
     }
 
     /// Recover the type of an open fold accumulator from exact callback
@@ -403,39 +434,31 @@ impl BindingInference<'_, '_> {
         term: Term,
         seed_literals: Range<usize>,
     ) -> Result<Option<Type>, String> {
-        let (mut sign, mut width) = self.exact_dimensions();
+        let mut dims = self.exact_dimensions();
         let root = self.root(term).0;
-        let mut minima = BTreeMap::<usize, Minima>::new();
+        let mut minima = BTreeMap::<usize, BitConstraints>::new();
         for (leaf, text) in std::mem::take(&mut self.fold_iterable_literals) {
-            minima
-                .entry(self.root(leaf).0)
-                .or_default()
-                .include(&LiteralWidth::parse(&text)?);
+            let facts = minima.entry(self.root(leaf).0).or_default();
+            *facts = facts.meet(BitConstraints::literal(&LiteralWidth::parse(&text)?));
         }
-        if self.nodes[root].arity.is_some()
-            || self.nodes[root].members.contains_key(&Member::Element)
+        if self.nodes[root].shape.arity().is_some()
+            || self.nodes[root].shape.is_array()
             || self.record_applications.contains_key(&root)
         {
             for index in seed_literals {
                 let (leaf, ref text, _) = self.bounds[index];
                 let literal = LiteralWidth::parse(text)?;
-                minima
-                    .entry(self.root(leaf).0)
-                    .or_default()
-                    .include(&literal);
+                let facts = minima.entry(self.root(leaf).0).or_default();
+                *facts = facts.meet(BitConstraints::literal(&literal));
             }
         }
-        apply_literal_minima(
-            &mut sign,
-            &mut width,
-            minima.iter().map(|(&root, m)| (root, m)),
-        );
-        self.propagate_builtin_widths(&mut width)?;
+        dims.constrain_literals(minima.iter().map(|(&root, &bits)| (root, bits)));
+        self.propagate_builtin_widths(&mut dims.width)?;
         let mut remaining = crate::check::MAX_TYPE_SIZE;
         let mut dependencies = DeferredApplications::new();
         let Some(mut ty) = self.term_type(
             term,
-            &mut Some((&mut sign, &mut width)),
+            &mut Some(&mut dims),
             &mut NominalTypeUse::Fold(&mut dependencies),
             crate::check::MAX_ELABORATION_DEPTH,
             &mut remaining,
@@ -474,8 +497,8 @@ impl BindingInference<'_, '_> {
             return Ok(solved);
         }
         self.finish_native_probes(&mut solved);
-        let (mut sign, mut width) = self.exact_dimensions();
-        self.propagate_builtin_widths(&mut width)?;
+        let mut dims = self.exact_dimensions();
+        self.propagate_builtin_widths(&mut dims.width)?;
 
         // A generic call may need a later argument or result use to
         // supply its full type. Finish these probes before inserting
@@ -489,7 +512,7 @@ impl BindingInference<'_, '_> {
             }
             if let Some(ty) = self.term_type(
                 term,
-                &mut Some((&mut sign, &mut width)),
+                &mut Some(&mut dims),
                 &mut NominalTypeUse::Live,
                 crate::check::MAX_ELABORATION_DEPTH,
                 &mut remaining,
@@ -506,7 +529,7 @@ impl BindingInference<'_, '_> {
             let literal = LiteralWidth::parse(&text)?;
             let minimum = (literal.negative, literal.width);
             let bounds = classes.entry(root).or_insert_with(|| Bounds {
-                minima: Minima::default(),
+                literals: BitConstraints::default(),
                 first_owner: origin,
                 separate: false,
                 first_minimum: minimum,
@@ -514,30 +537,19 @@ impl BindingInference<'_, '_> {
             });
             bounds.separate |= origin != bounds.first_owner;
             bounds.different_minima |= minimum != bounds.first_minimum;
-            bounds.minima.include(&literal);
+            bounds.literals = bounds.literals.meet(BitConstraints::literal(&literal));
         }
-        apply_literal_minima(
-            &mut sign,
-            &mut width,
-            classes.iter().map(|(&root, b)| (root, &b.minima)),
-        );
+        dims.constrain_literals(classes.iter().map(|(&root, b)| (root, b.literals)));
         // Propagate exact evidence before falling back to literal minima. A
         // newly selected arm may determine another guard's operand type.
         let mut defaults = BTreeMap::new();
         for (site, (term, observed)) in std::mem::take(&mut self.probe_inputs) {
             let root = self.root(term).0;
-            if let (Some(s), Some(w)) = (sign.value(root), width.value(root)) {
-                let ty = Type::Bits {
-                    signed: s,
-                    width: w,
-                };
-                let sign_root = sign.root(root);
-                let width_root = width.root(root);
-                if observed.as_ref().and_then(bits) == Some((s, w)) {
+            let facts = dims.provisional_bits(root);
+            if let Some(ty) = facts.default_type() {
+                if observed.as_ref().and_then(bits) == bits(&ty) {
                     solved.probe_types.insert(site, ty);
-                } else if sign.fixed.contains_key(&sign_root)
-                    && width.fixed.contains_key(&width_root)
-                {
+                } else if facts.concrete_type().is_some() {
                     solved.probe_types.insert(site, ty);
                     solved.retry_selectors = true;
                 } else {
@@ -562,32 +574,24 @@ impl BindingInference<'_, '_> {
         } in std::mem::take(&mut self.literals)
         {
             let root = self.root(term).0;
-            let width_root = width.root(root);
-            let sign_root = sign.root(root);
-            if needs_exact_type
-                && !(width.fixed.contains_key(&width_root) && sign.fixed.contains_key(&sign_root))
-            {
+            let facts = dims.provisional_bits(root);
+            if needs_exact_type && facts.concrete_type().is_none() {
                 continue;
             }
-            sign.check(root, &name, "signedness")?;
-            width.check(root, &name, "widths")?;
+            dims.sign.check(root, &name, "signedness")?;
+            dims.width.check(root, &name, "widths")?;
             let bounds = &classes[&root];
-            let s = sign.value(root).unwrap();
-            let w = width.value(root).unwrap();
-            let ty = Type::Bits {
-                signed: s,
-                width: w,
-            };
-            if !bounds.minima.fits(&ty) {
+            let ty = facts
+                .default_type()
+                .expect("literal supplies both dimensions");
+            if !bounds.literals.fits(&ty) {
                 return Err(format!(
                     "integer literal in inferred binding '{name}' does not fit in {ty}"
                 ));
             }
             if (bounds.separate && bounds.different_minima)
-                || width.fixed.contains_key(&width_root)
-                || sign.fixed.contains_key(&sign_root)
-                || w != bounds.minima.width_for(s)
-                || s != bounds.minima.requires_signed()
+                || facts.has_exact_dimension()
+                || bounds.literals.default_type().as_ref() != Some(&ty)
             {
                 solved.literals.insert(site, ty);
             }
@@ -595,7 +599,7 @@ impl BindingInference<'_, '_> {
         for (initializer, term) in std::mem::take(&mut self.contextual_calls) {
             if let Some(ty) = self.term_type(
                 term,
-                &mut Some((&mut sign, &mut width)),
+                &mut Some(&mut dims),
                 &mut NominalTypeUse::SourceAnnotation,
                 crate::check::MAX_ELABORATION_DEPTH,
                 &mut remaining,
@@ -609,5 +613,61 @@ impl BindingInference<'_, '_> {
             .map(|application| (application.alias.clone(), application))
             .collect();
         Ok(solved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Dimension, Dimensions};
+    use crate::ast::Type;
+    use crate::check::binding_inference::lattice::{BitConstraints, Constraint};
+    use crate::infer_literal::LiteralWidth;
+
+    #[test]
+    fn signedness_can_raise_another_width_minimum() -> Result<(), String> {
+        // The decimal shares signedness with -1, but width with an unsigned
+        // operand. Both widths must include the decimal's extra sign bit.
+        let literals = [
+            (0, BitConstraints::literal(&LiteralWidth::parse("255")?)),
+            (1, BitConstraints::literal(&LiteralWidth::parse("-1")?)),
+            (2, BitConstraints::literal(&LiteralWidth::parse("0xff")?)),
+        ];
+        for order in [literals, [literals[2], literals[1], literals[0]]] {
+            let mut dims = Dimensions {
+                sign: Dimension::new(3),
+                width: Dimension::new(3),
+            };
+            dims.sign.join(0, 1);
+            dims.width.join(0, 2);
+            dims.sign.fix(2, false);
+            dims.constrain_literals(order.into_iter());
+            assert_eq!(
+                dims.provisional_bits(0).default_type(),
+                Some(Type::Bits {
+                    signed: true,
+                    width: 9
+                })
+            );
+            let other = dims.provisional_bits(2);
+            assert_eq!(other.concrete_type(), None);
+            assert_eq!(other.default_type(), Some(Type::unsigned(9)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conflicts_keep_diagnostic_order_without_changing_the_meet() {
+        let mut width = Dimension::new(1);
+        width.fix(0, 16);
+        width.constrain(0, Constraint::AtLeast(17));
+        assert_eq!(width.provisional(0), Constraint::Exact(16));
+        width.fix(0, 8);
+        width.fix(0, 32);
+        assert_eq!(width.evidence[&0].fact, Constraint::Bottom);
+        assert_eq!(width.provisional(0), Constraint::Exact(16));
+        assert_eq!(
+            width.check(0, "x", "widths").unwrap_err(),
+            "conflicting widths for inferred binding 'x': 16 and 8"
+        );
     }
 }

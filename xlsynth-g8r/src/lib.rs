@@ -21,6 +21,7 @@ pub mod gate_fn_optimize;
 pub mod gate_random;
 pub mod ir2gate_utils;
 pub mod ir2gates;
+pub mod ir_cost;
 pub mod ir_toggle_hotspots;
 pub mod liberty;
 pub(crate) mod prefix_scan_utils;
@@ -43,7 +44,6 @@ pub mod liberty_model {
 pub mod result_proto {
     include!(concat!(env!("OUT_DIR"), "/g8r_results.rs"));
 }
-pub mod mcmc_logic;
 pub mod netlist;
 pub mod process_ir_path;
 pub mod propose_equiv;

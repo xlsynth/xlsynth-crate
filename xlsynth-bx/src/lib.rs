@@ -6,11 +6,13 @@ pub mod ast;
 mod builtin;
 mod bx_import;
 pub mod check;
+mod constexpr;
 mod cycle_diagnostic;
 mod dslx_import;
 mod editor;
 mod editor_diagnostic;
 mod effect_diagnostic;
+mod function_eval;
 mod import_link;
 mod import_structs;
 mod infer_literal;
@@ -23,6 +25,8 @@ mod ir_timing_tests;
 mod layout;
 pub mod lower;
 pub mod parser;
+mod rust_bindings;
+mod session;
 mod test_runner;
 mod typed;
 mod warnings;
@@ -30,33 +34,40 @@ mod warnings;
 pub use bx_import::library_item;
 pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
-pub use editor::{EditorCheck, check_editor_source, editor_file_identity};
+pub use editor::{
+    EditorBindingTypes, EditorCheck, EditorImport, EditorResolver, EditorSource, EditorUse,
+    check_editor_source, editor_file_identity,
+};
 pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
-pub use import_structs::{ImportNames, LinkedStructs};
+pub use function_eval::{FunctionEvalMode, FunctionEvaluator};
+pub use import_structs::{ImportNames, LinkedTypes, LinkedTypes as LinkedStructs};
 pub use lower::{BlockSymbols, SourceTracking, lower_module};
 pub use parser::outline::{
     DslxOutline, OutlineDecl, OutlineFunctionParametric, OutlineKind, OutlineShape, OutlineType,
-    parse_dslx_outline,
+    parse_dslx_outline, parse_dslx_outline_with_locations,
 };
-pub use parser::parse_module;
-pub(crate) use test_runner::invariant::BxInvariantObligation;
+pub use parser::{parse_module, parse_module_with_locations};
+pub use rust_bindings::emit_rust_bindings;
+pub use session::{CompilationSession, ImportStats};
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
     prepare_block_assertion_proof, prepare_invariant_proofs,
     prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
+    prepare_validity_proof,
 };
 pub use test_runner::{
-    BxProofCase, BxProofSuite, BxQuickCheckProof, BxTestOptions, BxTestReport, BxTestResult,
-    BxTestRun, FourValuedReport, QuickCheckOptions, QuickCheckReport, prepare_quickcheck_proofs,
-    run_tests, run_tests_with_options, run_tests_with_quickcheck,
+    BlockBackend, BxProofCase, BxProofSuite, BxQuickCheckProof, BxTestOptions, BxTestReport,
+    BxTestResult, BxTestRun, FourValuedReport, QuickCheckOptions, QuickCheckReport,
+    prepare_quickcheck_proofs, run_tests, run_tests_with_options, run_tests_with_quickcheck,
 };
 pub use typed::{BoundParametricArgument, BoundParametricValue};
 pub use warnings::{BxWarning, BxWarningKind};
 pub use xlsynth_pir::ir_builder::ResetBehavior;
 
+use import_structs::{CapturedSources, TypeCapture};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use xlsynth::dslx;
 use xlsynth_pir::ir::{FileTable, Package};
@@ -78,7 +89,7 @@ pub fn compile(source: &str, package: Package, reset: ResetBehavior) -> Result<P
 }
 
 /// Parse BX source using imported declarations to distinguish parametric calls
-/// from comparisons and derived map callbacks from module functions.
+/// from comparisons and associated bit conversions from module functions.
 pub fn parse_module_with_options(
     source: &str,
     options: &ImportOptions<'_>,
@@ -93,15 +104,22 @@ pub fn check_source_with_options(
     source: &str,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    check_source(source, options, false)
+    check_source(source, options, false, None)
 }
 
 fn check_source(
     source: &str,
     options: &ImportOptions<'_>,
     retain_sources: bool,
+    dependencies: Option<&mut BTreeSet<PathBuf>>,
 ) -> Result<CheckedModule, String> {
-    let (module, imports) = bx_import::read(source, options, retain_sources)?;
+    let (module, mut imports) = bx_import::read(source, options, retain_sources)?;
+    if let Some(paths) = dependencies {
+        if let Some(libraries) = &imports.libraries {
+            paths.extend(libraries.library_modules.values().map(|m| m.path.clone()));
+        }
+        imports.native.dependencies = Some(paths);
+    }
     check::check_sources(&module, imports, options).map_err(bx_import::diagnostic)
 }
 
@@ -145,7 +163,21 @@ pub fn compile_source_file(
     reset: ResetBehavior,
     tracking: Option<SourceTracking>,
 ) -> Result<CompiledFile, String> {
-    let mut checked = check_source(source, options, tracking.is_some())?;
+    compile_source_file_with_import_paths(source, path, options, package, reset, tracking, None)
+}
+
+/// Like [`compile_source_file`], optionally collecting physical BX and DSLX
+/// import paths from the same snapshot, independently of IR positions.
+pub fn compile_source_file_with_import_paths(
+    source: &str,
+    path: &Path,
+    options: &ImportOptions<'_>,
+    package: Package,
+    reset: ResetBehavior,
+    tracking: Option<SourceTracking>,
+    dependencies: Option<&mut BTreeSet<PathBuf>>,
+) -> Result<CompiledFile, String> {
+    let mut checked = check_source(source, options, tracking.is_some(), dependencies)?;
     set_root_path(&mut checked, path);
     let (package, source_ranges) = match tracking {
         Some(tracking) => lower::lower_module_with_sources(&checked, package, reset, tracking)?,
@@ -182,6 +214,16 @@ pub fn compile_with_options(
     options: &ImportOptions<'_>,
 ) -> Result<Package, String> {
     let checked = check_source_with_options(source, options)?;
+    compile_checked(checked, package, reset)
+}
+
+/// Apply the same linking, verification and warning policy to both entry
+/// points.
+fn compile_checked(
+    checked: CheckedModule,
+    package: Package,
+    reset: ResetBehavior,
+) -> Result<Package, String> {
     // Keep link errors actionable even when the source also has warnings.
     let package = lower_module(&checked, package, reset)?;
     if !checked.warnings().is_empty() {
@@ -224,14 +266,81 @@ pub struct LinkedImport {
     pub symbols: BTreeMap<String, String>,
 }
 
-/// A written DSLX struct reference resolved by the same import graph as BX.
-pub struct LinkedStruct {
+/// A written DSLX type reference resolved by the same import graph as BX.
+pub struct LinkedType {
     /// Checked probe containing the parameter whose type was written in BX.
     pub module: dslx::TypecheckedModule,
     /// Maps modules referenced by the annotation back to their source names.
     pub module_names: ImportNames,
     /// Parameter annotation, including any alias or concrete type arguments.
     pub annotation: dslx::TypeAnnotation,
+}
+
+pub use LinkedType as LinkedStruct;
+
+/// Written and checked BX declarations from one import snapshot.
+pub struct CheckedSource {
+    /// BX library declarations and references use the linker's qualified names.
+    pub source: ast::Module,
+    /// Checked declarations with concrete layouts and diagnostics.
+    pub checked: CheckedModule,
+    /// DSLX annotations for imported types and their checked struct instances.
+    pub imported_types: LinkedTypes,
+}
+
+impl CheckedSource {
+    /// Find the written declaration for an index in
+    /// [`CheckedModule::extern_blocks`]. Checking can discard unused externs
+    /// and restore short names shared by several BX libraries.
+    pub fn written_extern_block(&self, index: usize) -> Option<&ast::ExternBlock> {
+        let checked = self.checked.extern_blocks().get(index)?;
+        let name = self
+            .checked
+            .library_extern_blocks
+            .get(&index)
+            .unwrap_or(&checked.name);
+        self.source.extern_blocks.iter().find(|b| &b.name == name)
+    }
+}
+
+/// Check BX while retaining written types, without lowering blocks or requiring
+/// an implementation for each extern. Warnings remain on the checked module.
+pub fn check_with_source(
+    source: &str,
+    options: &ImportOptions<'_>,
+) -> Result<CheckedSource, String> {
+    let (source, checked, sources) =
+        check_linked_source(source, options, TypeCapture::All, |_| {})?;
+    Ok(CheckedSource {
+        source,
+        checked,
+        imported_types: sources.types,
+    })
+}
+
+/// Preserve the qualified BX source before checking resolves its annotations.
+fn check_linked_source(
+    source: &str,
+    options: &ImportOptions<'_>,
+    capture: TypeCapture,
+    on_import: impl FnMut(dslx::TypecheckedModule),
+) -> Result<(ast::Module, CheckedModule, CapturedSources), String> {
+    let mut sources = CapturedSources::default();
+    let (source, libraries) = bx_import::read(source, options, false)?;
+    let linked_source = libraries
+        .libraries
+        .as_ref()
+        .map(|linked| linked.module.clone());
+    let checked = check::check_sources_with_roots(
+        &source,
+        libraries,
+        options,
+        check::CheckRoots::Module,
+        on_import,
+        Some((capture, &mut sources)),
+    )
+    .map_err(bx_import::diagnostic)?;
+    Ok((linked_source.unwrap_or(source), checked, sources))
 }
 
 /// The checked source and its linked hardware, with the import graphs that
@@ -252,7 +361,8 @@ pub struct CompiledModule {
     /// Original module subjects in the frozen DSLX import graph, including
     /// unused imports.
     pub imported_modules: BTreeSet<String>,
-    /// DSLX annotations for the written BX types and their concrete instances.
+    /// Written DSLX annotations, checked struct instances (including those
+    /// nested inside transparent aliases), and BX specialization bindings.
     pub imported_structs: LinkedStructs,
 }
 
@@ -269,24 +379,11 @@ pub fn compile_with_source(
     options: &ImportOptions<'_>,
 ) -> Result<CompiledModule, String> {
     let mut modules = Vec::new();
-    let mut sources = import_structs::CapturedSources::default();
-    let (source, libraries) = bx_import::read(source, options, false)?;
-    let linked_source = libraries
-        .libraries
-        .as_ref()
-        .map(|linked| linked.module.clone());
-    let checked = check::check_sources_with_tests(
-        &source,
-        libraries,
-        options,
-        None,
-        |m| modules.push(m),
-        Some(&mut sources),
-    )
-    .map_err(bx_import::diagnostic)?;
+    let (source, checked, sources) =
+        check_linked_source(source, options, TypeCapture::Structs, |m| modules.push(m))?;
     let mut modules = modules.into_iter();
     let mut imports = Vec::new();
-    let (package, block_symbols) = lower::lower_with_imports(&checked, package, reset, |linked| {
+    let lowered = lower::lower_with_imports(&checked, package, reset, |linked| {
         let module = modules.next().expect("one checked module per linked batch");
         let symbols: BTreeMap<_, _> = linked
             .into_iter()
@@ -302,10 +399,10 @@ pub fn compile_with_source(
         });
     })?;
     Ok(CompiledModule {
-        source: linked_source.unwrap_or(source),
+        source,
         checked,
-        block_symbols,
-        package,
+        block_symbols: lowered.block_symbols,
+        package: lowered.package,
         imports,
         imported_structs: sources.types,
         imported_modules: sources.modules,

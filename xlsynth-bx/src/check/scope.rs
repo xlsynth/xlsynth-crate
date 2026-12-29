@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Elaborate lexical scopes and project irrefutable bindings from shared
+//! values.
+
+use super::struct_parametrics::{StructApplication, align_struct_fields};
 use super::unroll::Shadowed;
 use super::{BodyChecker, CheckedStmtKind, K, TemporaryConstantBindings, Type, TypedExpr};
 use crate::ast::{
-    BinaryOp, BindingPattern, ConstAssert, ConstDef, Expr, FoldCallback, ForIterable, ForSyntax,
-    LetBinding, MatchArm, MatchPattern, ScopeStatement, SourceNode, Stmt, StructArgument,
-    UnrollMap, WidthSliceType,
+    BinaryOp, BindingName, BindingPattern, ConstAssert, ConstDef, Expr, FoldCallback, ForIterable,
+    ForSyntax, LetBinding, MatchArm, MatchPattern, ScopeStatement, SourceNode, Stmt,
+    StructArgument, UnrollMap, WidthSliceType,
 };
+use crate::constexpr::{ConstantBinding, ConstantUse};
 use crate::infer_literal::{BindingWidths, WidthLookup, binding_widths_using, has_common_bit_type};
-use crate::typed::TEST_DISCARD_PREFIX;
-use crate::typed::{CONSTEXPR_PREFIX, ConstantBinding, ConstantUse, DEFERRED_CALLBACK_VALUE};
+use crate::typed::{CONSTEXPR_PREFIX, DEFERRED_CALLBACK_VALUE, TEST_DISCARD_PREFIX};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::Arc;
 use xlsynth_pir::IrValue;
 
 /// Select the independently typed operands to retain while preparing lexical
@@ -90,6 +93,12 @@ pub(super) struct BindingInitializer {
     pub widths: Option<BindingWidths>,
 }
 
+/// A selected field either binds a name or continues a tuple pattern.
+enum FieldTarget<'p> {
+    Name(&'p BindingName),
+    Tuple(&'p [BindingPattern]),
+}
+
 /// A resolved alias also records whether the written type can name a struct
 /// during lexical checking of a skipped expression.
 pub(super) struct LocalTypeAlias {
@@ -160,15 +169,21 @@ impl TuplePatternLayout {
         patterns: &'p [MatchPattern],
         index: usize,
     ) -> &'p MatchPattern {
+        self.field(patterns, index)
+            .unwrap_or(&MatchPattern::Wildcard)
+    }
+
+    /// A rest marker has no written subpattern at the indices it covers.
+    fn field<'p, P>(&self, patterns: &'p [P], index: usize) -> Option<&'p P> {
         if let Some(rest) = self.rest
             && index >= rest
         {
             if index < rest + self.rest_fields {
-                return &MatchPattern::Wildcard;
+                return None;
             }
-            return &patterns[index - self.rest_fields + 1];
+            return Some(&patterns[index - self.rest_fields + 1]);
         }
-        &patterns[index]
+        Some(&patterns[index])
     }
 }
 
@@ -177,7 +192,7 @@ impl TuplePatternLayout {
 pub(super) fn take_match_bindings(pattern: &mut MatchPattern) -> BindingPattern {
     match pattern {
         MatchPattern::Binding(name) => {
-            let binding = BindingPattern::Name(std::mem::take(name));
+            let binding = BindingPattern::Name(std::mem::take(name).into());
             *pattern = MatchPattern::Wildcard;
             binding
         }
@@ -185,7 +200,7 @@ pub(super) fn take_match_bindings(pattern: &mut MatchPattern) -> BindingPattern 
             let bindings: Vec<_> = fields.iter_mut().map(take_match_bindings).collect();
             if bindings.iter().any(|p| {
                 matches!(p, BindingPattern::Tuple(_))
-                    || matches!(p, BindingPattern::Name(n) if n != "_")
+                    || matches!(p, BindingPattern::Name(n) if !n.is_wildcard())
             }) {
                 BindingPattern::Tuple(bindings)
             } else {
@@ -463,30 +478,42 @@ impl BodyChecker<'_, '_> {
     /// Check each source pattern on the first visit to its enclosing folds.
     /// An empty fold visits the same patterns during lexical name checking.
     pub(super) fn validate_source_pattern(&self, pattern: &BindingPattern) -> Result<(), String> {
-        let fields = match pattern {
-            BindingPattern::Name(_) => return Ok(()),
-            BindingPattern::Rest => return Err("rest marker requires a tuple pattern".into()),
-            BindingPattern::Tuple(fields) => fields,
-        };
-        if self.iteration_path.iter().any(|&ordinal| ordinal != 0) {
+        if matches!(pattern, BindingPattern::Rest) {
+            return Err("rest marker requires a tuple pattern".into());
+        }
+        if !pattern.is_destructuring() || self.iteration_path.iter().any(|&ordinal| ordinal != 0) {
             return Ok(());
         }
         let mut names = BTreeSet::new();
+        let mut check_name = |name| {
+            if name != "_" && !names.insert(name) {
+                return Err(format!("duplicate name '{name}' in let pattern"));
+            }
+            Ok(())
+        };
+        let fields = match pattern {
+            BindingPattern::Struct { fields, .. } => {
+                return fields
+                    .iter()
+                    .try_for_each(|(_, binding)| check_name(&binding.name));
+            }
+            BindingPattern::Tuple(fields) => fields,
+            _ => unreachable!("only destructuring patterns introduce multiple names"),
+        };
         let mut tuples = vec![fields];
         while let Some(fields) = tuples.pop() {
             let mut saw_rest = false;
             for field in fields {
                 match field {
-                    BindingPattern::Name(name) => {
-                        if name != "_" && !names.insert(name.as_str()) {
-                            return Err(format!("duplicate name '{name}' in let pattern"));
-                        }
-                    }
+                    BindingPattern::Name(binding) => check_name(&binding.name)?,
                     BindingPattern::Rest if saw_rest => {
                         return Err("duplicate rest marker in tuple pattern".into());
                     }
                     BindingPattern::Rest => saw_rest = true,
                     BindingPattern::Tuple(nested) => tuples.push(nested),
+                    BindingPattern::Struct { .. } => {
+                        return Err("struct pattern cannot be nested in a tuple".into());
+                    }
                 }
             }
         }
@@ -606,6 +633,19 @@ impl BodyChecker<'_, '_> {
                 ScopeStatement::ConstAssert(assertion) => {
                     return self.check_const_assert(assertion);
                 }
+                ScopeStatement::Assert {
+                    position,
+                    actual,
+                    expected,
+                    label,
+                } => {
+                    return self.check_runtime_assertion(
+                        *position,
+                        actual,
+                        expected.as_ref(),
+                        label,
+                    );
+                }
                 ScopeStatement::Expression(expr) => {
                     let init = self.binding_initializer(expr, None, |checker, expr| {
                         checker.elaborate_result(expr, None, false)
@@ -617,11 +657,12 @@ impl BodyChecker<'_, '_> {
                     return Ok(());
                 }
             };
-            self.validate_source_pattern(&binding.pattern)?;
-            let init = self.annotated_binding_initializer(
+            let init = self.let_binding_initializer(
+                binding,
                 &binding.value,
-                binding.ty.as_ref(),
-                |checker, expr, ty| checker.elaborate_result(expr, ty, false),
+                /* structural= */ false,
+                Some(&mut operands),
+                Self::elaborate_result,
             )?;
             self.bind_pattern_initializer(
                 &binding.pattern,
@@ -642,6 +683,88 @@ impl BodyChecker<'_, '_> {
             self.statement_span = Some(spans.output);
         }
         Ok(EnteredScope { saved, operands })
+    }
+
+    /// Resolve the pattern in the enclosing scope. A complete struct head
+    /// supplies context just like an annotation, even if no field is bound.
+    pub(super) fn let_binding_initializer(
+        &mut self,
+        binding: &LetBinding,
+        expr: &Expr,
+        structural: bool,
+        scope_operands: Option<&mut Vec<TypedExpr>>,
+        check_value: impl FnOnce(&mut Self, &Expr, Option<&Type>, bool) -> Result<TypedExpr, String>,
+    ) -> Result<BindingInitializer, String> {
+        self.validate_source_pattern(&binding.pattern)?;
+        let BindingPattern::Struct { ty: head, .. } = &binding.pattern else {
+            return self.annotated_binding_initializer(
+                expr,
+                binding.ty.as_ref(),
+                |checker, expr, ty| check_value(checker, expr, ty, structural),
+            );
+        };
+        let value = self.with_assert_operands(|checker| {
+            let args;
+            let source = if let Some((name, actuals)) = head.struct_application() {
+                args = checker.struct_prefix(name, actuals)?;
+                StructApplication::Applied(name, &args)
+            } else if let Type::Named(name) = head {
+                StructApplication::Named(name)
+            } else {
+                return Err(format!("expected a struct name, got {head}"));
+            };
+            // Erased pattern arguments belong to the scope even if every
+            // field is discarded. The projected values retain them as well.
+            if let Some(scope) = scope_operands
+                && let Some(checks) = &checker.assert_operands
+            {
+                scope.extend_from_slice(checks);
+            }
+            let expected = match &binding.ty {
+                Some(ty) => Some(checker.source_type(ty)?),
+                None => checker.struct_pattern_context(source)?,
+            };
+            let value = checker.with_prepared_value(expr, |checker, expr| {
+                if expected.is_none()
+                    && let StructApplication::Applied(name, prefix) = source
+                    && binding.instance_name.is_none()
+                    && (expr.struct_literal().is_some()
+                        || matches!(
+                            expr,
+                            Expr::If { .. }
+                                | Expr::Match { .. }
+                                | Expr::Scope { .. }
+                                | Expr::For(_)
+                                | Expr::UnrollFor(_)
+                        ))
+                {
+                    // A partial head constrains constructors and loop seeds
+                    // even when the pattern binds no names.
+                    return checker.struct_value_with_prefix(expr, name, prefix, structural);
+                }
+                check_value(checker, expr, expected.as_ref(), structural)
+            })?;
+            if expected.is_none() || binding.ty.is_some() {
+                let Type::Named(canonical) = &value.ty else {
+                    return Err(format!(
+                        "struct pattern requires a struct, got {}",
+                        value.ty
+                    ));
+                };
+                if !checker.struct_application_matches(source, canonical)? {
+                    return Err(format!(
+                        "struct pattern '{source}' does not match {}",
+                        value.ty
+                    ));
+                }
+            }
+            Ok(value)
+        })?;
+        // Struct fields have concrete types in the resolved specialization.
+        Ok(BindingInitializer {
+            value,
+            widths: None,
+        })
     }
 
     /// Retain any erased dimensions of a let's source annotation alongside
@@ -938,6 +1061,16 @@ impl BodyChecker<'_, '_> {
         mode: PrepareOperands,
         before_scope: &mut dyn FnMut(&mut Self) -> Result<(), String>,
     ) -> Result<Cow<'e, Expr>, String> {
+        // Resolve match binders to lexical aliases first. On re-entry, leave
+        // the arm scopes intact until the selector can guard their checks.
+        if self.assertion_guards.enabled()
+            && matches!(expr, Expr::If { .. } | Expr::Match { .. })
+            && !expr.needs_scope_preparation()
+            && (super::function_assertions::is_unit_conditional(expr)
+                || self.assertion_guards.has_sites(expr))
+        {
+            return Ok(Cow::Borrowed(expr));
+        }
         if let Expr::ConstIf {
             condition,
             then_value,
@@ -1174,8 +1307,13 @@ impl BodyChecker<'_, '_> {
                 limit,
                 inclusive,
             } => {
-                let lo = self.prepare_scopes(start, PrepareOperands::ScopesOnly, before_scope)?;
-                let hi = self.prepare_scopes(limit, PrepareOperands::ScopesOnly, before_scope)?;
+                let (lo, hi) = self.without_runtime_assertions(|checker| {
+                    let lo =
+                        checker.prepare_scopes(start, PrepareOperands::ScopesOnly, before_scope)?;
+                    let hi =
+                        checker.prepare_scopes(limit, PrepareOperands::ScopesOnly, before_scope)?;
+                    Ok((lo, hi))
+                })?;
                 if matches!(lo, Cow::Owned(_)) || matches!(hi, Cow::Owned(_)) {
                     prepared = Cow::Owned(Expr::Range {
                         start: Box::new(lo.into_owned()),
@@ -1283,6 +1421,7 @@ impl BodyChecker<'_, '_> {
             iterable: ForIterable::Array(Expr::Name(alias)),
             element: map.element.clone(),
             body: map.body.clone(),
+            body_spans: map.body_spans.clone(),
             result: map.result.clone(),
         })))
     }
@@ -1642,7 +1781,8 @@ impl BodyChecker<'_, '_> {
         Ok(sequence(operands, result))
     }
 
-    /// Project the members selected by a tuple pattern from its initializer.
+    /// Project the members selected by an irrefutable pattern from its
+    /// initializer.
     pub(super) fn bind_pattern(
         &mut self,
         pattern: &BindingPattern,
@@ -1675,7 +1815,7 @@ impl BodyChecker<'_, '_> {
         // constexpr from the whole initializer. Keep one deferred definition
         // shared by all of the leaves.
         let prerequisite = if self.preserve_assert_inputs
-            && matches!(pattern, BindingPattern::Tuple(_))
+            && pattern.is_destructuring()
             && matches!(&value.kind, K::Tuple(fields) if fields.iter().any(|field| !matches!(field.kind, K::Literal(_))))
         {
             Some(self.retain_constexpr_operand(value.clone()))
@@ -1698,130 +1838,190 @@ impl BodyChecker<'_, '_> {
                 });
             }
         }
-        self.bind_pattern_with_prerequisite(pattern, value, widths, saved, prerequisite.as_ref())
+        let prerequisite = prerequisite.as_ref();
+        match pattern {
+            BindingPattern::Name(name) => {
+                self.bind_leaf(name, value, widths, saved, prerequisite);
+                Ok(())
+            }
+            BindingPattern::Rest => Err("rest marker requires a tuple pattern".into()),
+            BindingPattern::Tuple(fields) => {
+                self.bind_tuple(fields, value, widths, saved, prerequisite)
+            }
+            BindingPattern::Struct { fields, rest, .. } => {
+                let Type::Named(canonical) = &value.ty else {
+                    return Err(format!(
+                        "struct pattern requires a struct, got {}",
+                        value.ty
+                    ));
+                };
+                if self.replaying_body() {
+                    let count = self.structs.definition(canonical)?.fields.len();
+                    self.charge_expansion("struct pattern", count.max(fields.len()))?;
+                }
+                let members = &self.structs.definition(canonical)?.fields;
+                let mut targets = Vec::with_capacity(fields.len());
+                align_struct_fields(
+                    StructApplication::Named(canonical),
+                    fields,
+                    *rest,
+                    members.iter().map(|member| member.name.as_str()),
+                    |index, name| {
+                        if !name.is_wildcard() {
+                            targets.push((
+                                index,
+                                FieldTarget::Name(name),
+                                members[index].ty.clone(),
+                            ));
+                        }
+                    },
+                )?;
+                let input = self.projection_input(value);
+                self.bind_fields(input, targets.into_iter(), None, saved, prerequisite)
+            }
+        }
     }
 
-    /// Project the source pattern while retaining its shared tuple prerequisite
-    /// at named leaves.
-    fn bind_pattern_with_prerequisite(
+    /// Preserve the whole initializer's constexpr eligibility at each name.
+    fn bind_leaf(
         &mut self,
-        pattern: &BindingPattern,
+        binding: &BindingName,
+        value: TypedExpr,
+        widths: Option<BindingWidths>,
+        saved: &mut Vec<Shadowed>,
+        prerequisite: Option<&TypedExpr>,
+    ) {
+        let value = if !binding.is_wildcard()
+            && let Some(prerequisite) = prerequisite
+        {
+            sequence(vec![prerequisite.clone()], value)
+        } else {
+            value
+        };
+        let value = self.share_scoped_value(value);
+        self.bind_scoped_let(binding, value, widths, saved);
+    }
+
+    /// Tuple patterns alone can recurse. Walk their existing types in place
+    /// rather than allocating a pattern for each field skipped by `..`.
+    fn bind_tuple(
+        &mut self,
+        fields: &[BindingPattern],
         value: TypedExpr,
         widths: Option<BindingWidths>,
         saved: &mut Vec<Shadowed>,
         prerequisite: Option<&TypedExpr>,
     ) -> Result<(), String> {
-        match pattern {
-            BindingPattern::Name(name) => {
-                let value = if name != "_"
-                    && let Some(prerequisite) = prerequisite
-                {
-                    sequence(vec![prerequisite.clone()], value)
-                } else {
-                    value
+        let mut input = self.projection_input(value);
+        let Type::Tuple(types) = &mut input.value.ty else {
+            return Err(format!(
+                "tuple pattern requires a tuple, got {}",
+                input.value.ty
+            ));
+        };
+        if self.replaying_body() {
+            self.charge_expansion("tuple pattern", types.len().max(fields.len()))?;
+        }
+        let layout = TuplePatternLayout::new(fields, types.len())?;
+        let widths = widths.map(|w| w.tuple_fields(types.len()));
+        let targets = std::mem::take(types)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, ty)| {
+                let target = match layout.field(fields, i)? {
+                    BindingPattern::Name(name) if name.is_wildcard() => return None,
+                    BindingPattern::Name(name) => FieldTarget::Name(name),
+                    BindingPattern::Tuple(nested) => FieldTarget::Tuple(nested),
+                    _ => unreachable!("validated tuple field"),
                 };
-                let value = self.share_scoped_value(value);
-                self.bind_scoped_value(name, value, widths, saved)
-            }
-            BindingPattern::Rest => return Err("rest marker requires a tuple pattern".into()),
-            BindingPattern::Tuple(patterns) => {
-                // A tuple constructor or literal already owns its fields.
-                // Materialize other expressions once and project by IR name.
-                let value = if matches!(&value.kind, K::Tuple(_) | K::Literal(_)) {
-                    value
-                } else {
-                    self.share_scoped_value(value)
-                };
-                let ProjectionInput { value, operands } = ProjectionInput::from_shared(value);
-                let Type::Tuple(types) = value.ty else {
-                    return Err(format!("tuple pattern requires a tuple, got {}", value.ty));
-                };
-                let count = types.len();
-                if self.replaying_body() {
-                    // Selecting just one field can still scan the tuple or
-                    // a long wildcard pattern. Charge once for the traversal.
-                    self.charge_expansion("tuple pattern", count.max(patterns.len()))?;
-                }
-                let layout = TuplePatternLayout::new(patterns, count)?;
-                let mut widths = widths.map(|w| w.tuple_fields(count));
-                let literal_members = match &value.kind {
-                    K::Literal(IrValue::Tuple(fields)) => Some(Arc::clone(fields)),
-                    _ => None,
-                };
-                // A constructor owns the field computations. A named tuple has
-                // already evaluated them and a literal has no runtime
-                // contracts.
-                let evaluate_discards = self.decls.evaluate_pure_test_discards
-                    && self.source_kind == super::BodyKind::Function
-                    && matches!(&value.kind, K::Tuple(_));
-                let mut fields: Box<dyn Iterator<Item = TypedExpr>> = match value.kind {
-                    K::Tuple(fields) => Box::new(fields.into_iter()),
-                    K::Literal(IrValue::Tuple(fields)) => {
-                        Box::new(types.into_iter().enumerate().map(move |(i, ty)| TypedExpr {
-                            ty,
-                            kind: K::Literal(fields[i].clone()),
-                        }))
-                    }
-                    K::Name(name) => Box::new(types.into_iter().enumerate().map(
-                        move |(index, ty)| TypedExpr {
-                            ty,
-                            kind: K::BindingTupleIndex {
-                                name: name.clone(),
-                                index,
-                            },
-                        },
-                    )),
-                    _ => unreachable!("shared tuple expression is a name, literal, or constructor"),
-                };
-                let mut cursor = 0;
-                for (i, pattern) in patterns.iter().enumerate() {
-                    if matches!(pattern, BindingPattern::Rest)
-                        || matches!(pattern, BindingPattern::Name(n) if n == "_")
-                    {
+                Some((i, target, ty))
+            });
+        self.bind_fields(input, targets, widths, saved, prerequisite)
+    }
+
+    /// Constructors already own their fields. Materialize other expressions
+    /// once so all projections read the same result.
+    fn projection_input(&mut self, value: TypedExpr) -> ProjectionInput {
+        let value = if matches!(&value.kind, K::Tuple(_) | K::Literal(_)) {
+            value
+        } else {
+            self.share_scoped_value(value)
+        };
+        ProjectionInput::from_shared(value)
+    }
+
+    /// Project selected fields in physical order, retaining effects of
+    /// discarded constructor fields when executing pure tests.
+    fn bind_fields<'p>(
+        &mut self,
+        input: ProjectionInput,
+        targets: impl Iterator<Item = (usize, FieldTarget<'p>, Type)>,
+        mut widths: Option<Vec<Option<BindingWidths>>>,
+        saved: &mut Vec<Shadowed>,
+        prerequisite: Option<&TypedExpr>,
+    ) -> Result<(), String> {
+        let ProjectionInput {
+            mut value,
+            operands,
+        } = input;
+        let evaluate_discards =
+            self.decls.evaluate_pure_test_discards && self.source_kind == super::BodyKind::Function;
+        let mut constructed = match &mut value.kind {
+            K::Tuple(fields) => std::mem::take(fields).into_iter(),
+            _ => Vec::new().into_iter(),
+        };
+        let mut cursor = 0;
+        for (index, target, ty) in targets {
+            let field = match &value.kind {
+                K::Tuple(_) => {
+                    for discarded in constructed.by_ref().take(index - cursor) {
                         if evaluate_discards {
-                            let skipped = if matches!(pattern, BindingPattern::Rest) {
-                                layout.rest_fields
-                            } else {
-                                1
-                            };
-                            for field in fields.by_ref().take(skipped) {
-                                self.observe_pure_test_discard(field);
-                            }
-                            cursor += skipped;
+                            self.observe_pure_test_discard(discarded);
                         }
-                        continue;
                     }
-                    let index = layout.field_index(i);
-                    if let Some(members) = &literal_members {
-                        // The iterator copies this selected literal into a
-                        // new lexical binding; other tuple fields stay shared.
-                        self.charge_reference_copy(super::literal_copy_work(&members[index]))?;
-                    }
-                    let field = fields
-                        .nth(index - cursor)
-                        .expect("tuple pattern arity checked");
                     cursor = index + 1;
-                    if self.replaying_body() {
-                        let work = match &field.kind {
-                            K::BindingTupleIndex { .. } => {
-                                self.structs
-                                    .type_shape(&field.ty, super::MAX_ELABORATION_DEPTH)?
-                                    .ir_nodes
-                            }
-                            K::Literal(value) => crate::typed::constant_work(value),
-                            _ => 0, // Tuple constructors already own their checked fields.
-                        };
-                        self.charge_expansion("tuple pattern projection", work)?;
-                    }
-                    let widths = widths.as_mut().and_then(|w| w[index].take());
-                    self.bind_pattern_with_prerequisite(
-                        pattern,
-                        sequence(operands.clone(), field),
-                        widths,
-                        saved,
-                        prerequisite,
-                    )?;
+                    constructed.next().expect("checked constructor")
                 }
+                K::Literal(IrValue::Tuple(members)) => {
+                    self.charge_reference_copy(super::literal_copy_work(&members[index]))?;
+                    TypedExpr {
+                        ty,
+                        kind: K::Literal(members[index].clone()),
+                    }
+                }
+                K::Name(name) => TypedExpr {
+                    ty,
+                    kind: K::BindingTupleIndex {
+                        name: name.clone(),
+                        index,
+                    },
+                },
+                _ => unreachable!("shared aggregate is a name, literal, or constructor"),
+            };
+            if self.replaying_body() {
+                let work = match &field.kind {
+                    K::BindingTupleIndex { .. } => {
+                        self.structs
+                            .type_shape(&field.ty, super::MAX_ELABORATION_DEPTH)?
+                            .ir_nodes
+                    }
+                    K::Literal(value) => crate::typed::constant_work(value),
+                    _ => 0, // Tuple constructors already own their checked fields.
+                };
+                self.charge_expansion("tuple pattern projection", work)?;
+            }
+            let widths = widths.as_mut().and_then(|w| w[index].take());
+            let field = sequence(operands.clone(), field);
+            match target {
+                FieldTarget::Name(name) => self.bind_leaf(name, field, widths, saved, prerequisite),
+                FieldTarget::Tuple(fields) => {
+                    self.bind_tuple(fields, field, widths, saved, prerequisite)?
+                }
+            }
+        }
+        if evaluate_discards {
+            for discarded in constructed {
+                self.observe_pure_test_discard(discarded);
             }
         }
         Ok(())
@@ -1946,6 +2146,9 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
         aliases: &mut BTreeMap<String, String>,
         hidden: &mut Vec<(String, String)>,
     ) {
+        if let BindingPattern::Struct { ty, .. } = &mut binding.pattern {
+            rename_type(ty, aliases);
+        }
         if let Some(ty) = &mut binding.ty {
             rename_type(ty, aliases);
         }
@@ -1963,15 +2166,26 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
         mut hidden: Vec<(String, String)>,
     ) {
         for stmt in body {
-            // The checker accepts only lets in an unrolled body.
-            if let Stmt::Let { name, ty, value } = stmt {
-                if let Some(ty) = ty {
-                    rename_type(ty, aliases);
+            match stmt {
+                Stmt::Let {
+                    name: binding,
+                    ty,
+                    value,
+                    ..
+                } => {
+                    if let Some(ty) = ty {
+                        rename_type(ty, aliases);
+                    }
+                    capture_names(value, aliases);
+                    hidden.extend(aliases.remove_entry(&binding.name));
                 }
-                capture_names(value, aliases);
-                hidden.extend(aliases.remove_entry(name));
-            } else if let Stmt::LetPattern(binding) = stmt {
-                capture_binding(binding, aliases, &mut hidden);
+                Stmt::LetPattern(binding) => capture_binding(binding, aliases, &mut hidden),
+                Stmt::Wire { name: binding, ty } => {
+                    rename_type(ty, aliases);
+                    hidden.extend(aliases.remove_entry(&binding.name));
+                }
+                Stmt::DriveWire { value, .. } => capture_names(value, aliases),
+                _ => { /* Other statements are invalid in an unrolled body. */ }
             }
         }
         capture_names(result, aliases);
@@ -1983,10 +2197,11 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
             /* No names to capture. */
         }
         Expr::TypeArgument(ty) | Expr::Literal { ty: Some(ty), .. } => rename_type(ty, aliases),
-        Expr::Zero(ty) => {
+        Expr::Zero { ty, site } => {
             rename_type(ty, aliases);
             if let Some(alias) = aliases.get("zero!") {
                 *expr = Expr::Call {
+                    site: *site,
                     name: alias.clone(),
                     args: Vec::new(),
                 };
@@ -2000,7 +2215,7 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
                 capture_names(arg, aliases);
             }
         }
-        Expr::Tuple(fields) | Expr::Array(fields) => {
+        Expr::Tuple(fields) | Expr::Array(fields) | Expr::MethodCall { args: fields, .. } => {
             fields.iter_mut().for_each(|f| capture_names(f, aliases))
         }
         Expr::ArrayLiteral {
@@ -2050,7 +2265,7 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
                 _ => { /* The other constructors have no source parametrics to rename. */ }
             }
         }
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, .. } => {
             rename(name, aliases);
             for arg in args {
                 capture_names(arg, aliases);
@@ -2060,6 +2275,7 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
             name,
             args,
             builtin_args,
+            ..
         } => {
             rename(name, aliases);
             for arg in args.iter_mut().chain(builtin_args.iter_mut().flatten()) {
@@ -2070,6 +2286,7 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
             name,
             parametrics,
             args,
+            ..
         } => {
             rename(name, aliases);
             for arg in parametrics.iter_mut().chain(args) {
@@ -2093,6 +2310,16 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
         Expr::Cast { value, ty } => {
             capture_names(value, aliases);
             rename_type(ty, aliases);
+        }
+        Expr::StaticSlice {
+            value,
+            start,
+            limit,
+        } => {
+            capture_names(value, aliases);
+            for bound in start.iter_mut().chain(limit) {
+                capture_names(bound, aliases);
+            }
         }
         Expr::WidthSlice {
             value,
@@ -2155,6 +2382,14 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
                     }
                     ScopeStatement::ConstAssert(assertion) => {
                         capture_names(&mut assertion.predicate, aliases)
+                    }
+                    ScopeStatement::Assert {
+                        actual, expected, ..
+                    } => {
+                        capture_names(actual, aliases);
+                        if let Some(expected) = expected {
+                            capture_names(expected, aliases);
+                        }
                     }
                     ScopeStatement::Expression(expr) => capture_names(expr, aliases),
                 }
@@ -2219,6 +2454,7 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
             iterable,
             callback,
             parametrics,
+            ..
         } => {
             rename(target, aliases);
             capture_iterable(iterable, aliases);

@@ -7,7 +7,7 @@ use xlsynth_vast::{VastFile, VastFileType};
 #[test]
 fn casez_function_patterns_and_default_have_explicit_assignments() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("encoder");
+    let module = file.add_module("encoder").unwrap();
     let ty = file.make_bit_vector_type(2, false).unwrap();
     let function = file.add_function(module, "leading", &ty).unwrap();
     let input = file
@@ -55,7 +55,7 @@ fn binary_patterns_reject_empty_invalid_and_excessive_widths() {
 #[test]
 fn casez_keeps_grouping_for_multi_statement_arms_and_function_bodies() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("grouped");
+    let module = file.add_module("grouped").unwrap();
     let ty = file.make_scalar_type();
     let function = file.add_function(module, "invert", &ty).unwrap();
     let input = file
@@ -98,7 +98,7 @@ endmodule
 #[test]
 fn automatic_function_matches_compact_systemverilog_helper_layout() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("multiply");
+    let module = file.add_module("multiply").unwrap();
     let unsigned = file.make_bit_vector_type(32, false).unwrap();
     let signed = file.make_bit_vector_type(32, true).unwrap();
     let left = file.add_input(module, "left", &unsigned).unwrap();
@@ -172,7 +172,7 @@ endmodule
 #[test]
 fn scalar_functions_use_systemverilog_logic_return_types() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("predicates");
+    let module = file.add_module("predicates").unwrap();
     let scalar = file.make_scalar_type();
     let unsigned = file.make_bit_vector_type(8, false).unwrap();
     let output = file.add_output(module, "enabled", &scalar).unwrap();
@@ -229,11 +229,11 @@ endmodule
 #[test]
 fn function_inputs_and_locals_preserve_types_and_insertion_order() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("ordered_helpers");
+    let module = file.add_module("ordered_helpers").unwrap();
     let scalar = file.make_scalar_type();
     let signed = file.make_bit_vector_type(5, true).unwrap();
     let vector = file.make_bit_vector_type(12, false).unwrap();
-    let external = file.make_extern_package_type("types", "word_t");
+    let external = file.make_extern_package_type("types", "word_t").unwrap();
 
     let helper = file
         .add_function(module, "convert", &signed)
@@ -272,7 +272,7 @@ endmodule
 #[test]
 fn functions_preserve_module_member_order_and_separate_local_namespaces() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("ordered");
+    let module = file.add_module("ordered").unwrap();
     let scalar = file.make_scalar_type();
     let input = file.add_input(module, "value", &scalar).unwrap();
     let comment = file.make_comment("before helper");
@@ -325,11 +325,11 @@ endmodule
 #[test]
 fn function_return_types_preserve_packed_shapes_and_external_typedefs() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("result_types");
+    let module = file.add_module("result_types").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let signed_byte = file.make_bit_vector_type(8, true).unwrap();
     let packed = file.make_packed_array_type(signed_byte, &[2, 3]).unwrap();
-    let external = file.make_extern_package_type("types", "word_t");
+    let external = file.make_extern_package_type("types", "word_t").unwrap();
     let packed_external = file.make_packed_array_type(external, &[2]).unwrap();
     for (name, ty) in [
         ("unsigned_result", byte),
@@ -382,7 +382,7 @@ endmodule
 #[test]
 fn verilog_function_return_types_do_not_introduce_systemverilog_keywords() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("result_types");
+    let module = file.add_module("result_types").unwrap();
     let byte = file.make_bit_vector_type(8, true).unwrap();
     let function = file.add_function(module, "signed_result", &byte).unwrap();
     let zero = file.make_unsized_decimal_literal(0);
@@ -407,7 +407,7 @@ endmodule
 #[test]
 fn rejected_function_and_local_names_preserve_existing_output() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("duplicates");
+    let module = file.add_module("duplicates").unwrap();
     let scalar = file.make_scalar_type();
     file.add_input(module, "existing", &scalar).unwrap();
 
@@ -449,7 +449,7 @@ fn rejected_function_and_local_names_preserve_existing_output() {
 #[test]
 fn anonymous_unpacked_function_results_are_rejected() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("helpers");
+    let module = file.add_module("helpers").unwrap();
     let integer = file.make_integer_type(false);
     let unpacked = file.make_unpacked_array_type(integer, &[2]).unwrap();
     let before = file.emit();
@@ -467,7 +467,7 @@ fn anonymous_unpacked_function_results_are_rejected() {
 #[test]
 fn indexing_compound_expressions_inserts_required_parentheses() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("indexing");
+    let module = file.add_module("indexing").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let left = file.add_input(module, "left", &byte).unwrap();
     let right = file.add_input(module, "right", &byte).unwrap();
@@ -495,7 +495,7 @@ fn indexing_compound_expressions_inserts_required_parentheses() {
 #[test]
 fn function_calls_are_atomic_with_nested_and_system_function_arguments() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("calls");
+    let module = file.add_module("calls").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let left = file.add_input(module, "left", &byte).unwrap();
     let right = file.add_input(module, "right", &byte).unwrap();
@@ -522,7 +522,7 @@ fn function_inputs_reject_foreign_data_types() {
     let mut original = VastFile::new(VastFileType::SystemVerilog);
     let foreign = original.make_scalar_type();
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("ownership");
+    let module = file.add_module("ownership").unwrap();
     let local = file.make_scalar_type();
     let helper = file
         .add_function(module, "helper", &local)

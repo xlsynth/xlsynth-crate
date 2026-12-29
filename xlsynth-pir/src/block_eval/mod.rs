@@ -5,6 +5,8 @@
 //! Prepare a block once and select its initial register values explicitly.
 //! Each step samples the data inputs and old register values, produces the
 //! pre-edge outputs, and returns the register state for the following cycle.
+//! Array reads clamp out-of-range indices and out-of-range updates leave
+//! the array unchanged, including operations marked `assumed_in_bounds`.
 //!
 //! ```
 //! use xlsynth_pir::{IrValue, block_eval::{BlockEvaluator, RegisterInit}, ir_parser::Parser};
@@ -29,13 +31,17 @@
 //! # }
 //! ```
 
+mod block_call_lowering;
+mod block_eval_graph_builder;
+mod events;
 mod observe;
 mod plan;
-mod prepare;
 #[doc(hidden)]
 pub mod test_fixtures;
 
-pub use plan::{BlockCycleEvents, BlockRegisterSource, PreparedBlock};
+pub use block_eval_graph_builder::{BlockEvalGraph, RegisterUpdate, Write as RegisterWrite};
+pub use events::{BlockEvent, BlockEventLayout};
+pub use plan::{BlockCycleEvents, BlockEvalPlan, BlockRegisterSource};
 use std::fmt;
 use std::sync::Arc;
 
@@ -116,7 +122,7 @@ pub struct BlockCycleResult {
 }
 
 /// Runtime contract failures and other diagnostics from the same evaluation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockRuntimeFailure {
     pub assertion_failures: Vec<AssertionFailure>,
     pub assumption_failures: Vec<BlockAssumptionFailure>,
@@ -142,7 +148,7 @@ impl fmt::Display for BlockValueKind {
 
 /// Preparation, interface or evaluation failure. A failed step leaves its input
 /// state intact.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum BlockEvalError {
     InvalidPackage(Box<VerifyError>),
     Preparation(String),
@@ -232,13 +238,13 @@ impl std::error::Error for BlockEvalError {}
 /// An interpreter for one prepared block and its package functions.
 pub struct BlockEvaluator<'p> {
     package: &'p Package,
-    plan: PreparedBlock,
+    plan: BlockEvalPlan,
 }
 
 impl<'p> BlockEvaluator<'p> {
     /// Validate and prepare the selected block and its reachable instances.
     pub fn prepare(package: &'p Package, top: &str) -> Result<Self, BlockEvalError> {
-        let plan = PreparedBlock::prepare(package, top)?;
+        let plan = BlockEvalPlan::prepare(package, top)?;
         Ok(Self { package, plan })
     }
 
@@ -344,6 +350,6 @@ impl<'p> BlockEvaluator<'p> {
                 )?,
             ),
         };
-        self.plan.finish_cycle(state, samples, events)
+        self.plan.resolve_cycle_result(state, samples, events)
     }
 }

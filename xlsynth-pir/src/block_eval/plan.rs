@@ -1,29 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use rand::SeedableRng;
 use rand_pcg::Pcg64Mcg;
 
-use super::prepare::{self, Prepared};
+use super::block_eval_graph_builder::{self, CycleBody, Prepared};
 use super::{
     BlockAssumptionFailure, BlockCoverCount, BlockCycleResult, BlockEvalError, BlockEvalField,
-    BlockEvalSite, BlockRuntimeFailure, BlockState, BlockValueKind, RegisterInit,
+    BlockEvalGraph, BlockEvalSite, BlockRuntimeFailure, BlockState, BlockValueKind, RegisterInit,
+    RegisterUpdate, RegisterWrite,
 };
 use crate::IrValue;
 use crate::block_inline::reject_reachable_opaque_extern_blocks;
-use crate::ir::{Fn, NodePayload, Package, Type};
+use crate::ir::{Fn, NodeGraph, NodePayload, NodeRef, Package, Type};
 use crate::ir_eval::{AssertionFailure, AssumptionFailure, CoverCount, TraceMessage};
 use crate::ir_value_utils::zero_ir_value_for_type;
 use crate::ir_verify::verify_package;
 use crate::random_inputs::generate_uniform_value_with_rng;
 
-/// Backend-independent cycle function, ordered interface and update rules for a
-/// block. States created by separate preparations are distinct even for
-/// identical source blocks.
-pub struct PreparedBlock {
-    pub(super) prepared: Prepared,
+/// A scheduled cycle and its ordered interface and update rules. The
+/// interpreter uses a function. Native backends can request a `BlockEvalGraph`
+/// with independent outputs and write operands. Each preparation owns its
+/// own register states.
+pub struct BlockEvalPlan<G = Fn> {
+    pub(super) prepared: Prepared<G>,
     owner: Arc<()>,
     origin_by_id: HashMap<usize, usize>,
 }
@@ -47,16 +50,146 @@ pub enum BlockRegisterSource<'a> {
     Reset(&'a IrValue),
 }
 
-impl PreparedBlock {
+impl BlockEvalPlan {
     /// Validate the package and prepare the selected block and its block
     /// instances.
     pub fn prepare(package: &Package, top: &str) -> Result<Self, BlockEvalError> {
+        Self::prepare_cycle(package, top)
+    }
+
+    /// Projected function with data inputs followed by old registers as
+    /// arguments. Its result begins with pre-edge outputs, followed by
+    /// sampled register-write operands.
+    pub fn function(&self) -> &Fn {
+        &self.prepared.body
+    }
+
+    /// Pair each register's old-value parameter with each of its write-data
+    /// fields in the cycle result. Independent ports have distinct fields.
+    pub fn register_write_samples(&self) -> impl Iterator<Item = (NodeRef, usize)> + '_ {
+        self.write_samples(&self.prepared.body.params)
+    }
+
+    /// Resolve a typed result of the projected function against the original
+    /// state.
+    pub fn resolve_cycle_result(
+        &self,
+        state: &BlockState,
+        samples: IrValue,
+        events: BlockCycleEvents,
+    ) -> Result<BlockCycleResult, BlockEvalError> {
+        self.validate_state(state)?;
+        let expected = &self.function().ret_ty;
+        let results = match &samples {
+            IrValue::Tuple(results) if value_matches_type(&samples, expected) => results,
+            _ => {
+                return Err(BlockEvalError::CycleResultType {
+                    expected: expected.clone(),
+                    actual: samples.type_(),
+                });
+            }
+        };
+        let mut values = state.values.clone();
+        self.resolve_writes(
+            |sample| {
+                results[sample]
+                    .to_bool()
+                    .expect("checked one-bit cycle sample")
+            },
+            |register, source| match source {
+                BlockRegisterSource::Hold => { /* The staged value already holds the old state. */ }
+                BlockRegisterSource::Reset(value) => values[register].clone_from(value),
+                BlockRegisterSource::Sample(sample) => {
+                    values[register].clone_from(&results[sample])
+                }
+            },
+        )?;
+        Ok(BlockCycleResult {
+            outputs: results[..self.outputs().len()].to_vec(),
+            next_state: BlockState {
+                owner: self.owner.clone(),
+                values,
+            },
+            trace_messages: events.trace_messages,
+            cover_counts: events.cover_counts,
+        })
+    }
+}
+
+impl BlockEvalPlan<BlockEvalGraph> {
+    /// Validate and schedule the graph without constructing a PIR function.
+    pub fn prepare_graph(package: &Package, top: &str) -> Result<Self, BlockEvalError> {
+        Self::prepare_cycle(package, top)
+    }
+
+    /// Native source nodes and the roots of all port and register computations.
+    pub fn graph(&self) -> &BlockEvalGraph {
+        &self.prepared.body
+    }
+
+    /// Prepare the top graph and its retained child graphs in definition order.
+    /// The policy receives the verified, reachable hierarchy and returns the
+    /// names of child blocks to keep as calls. Preparation may still inline
+    /// instances to break call-induced cycles. Independent events within
+    /// a cycle may be observed in any order.
+    /// Ordinary function callees remain in the source package.
+    pub fn prepare_program(
+        package: &Package,
+        top: &str,
+        plan_block_inlining: impl FnOnce(&Package) -> HashSet<&str>,
+    ) -> Result<(Self, Vec<BlockEvalGraph>), BlockEvalError> {
+        Self::validate_package(package, top)?;
+        let (prepared, callees) =
+            block_eval_graph_builder::prepare_program(package, top, plan_block_inlining)
+                .map_err(BlockEvalError::Preparation)?;
+        Ok((Self::new(prepared), callees))
+    }
+
+    /// Get the event layout for the top graph or one of its retained
+    /// definitions. Only block-local sites require instance-specific slots.
+    /// Ordinary functions retain their package-wide identities.
+    pub fn event_layout(&self, name: &str) -> super::BlockEventLayout {
+        self.prepared
+            .event_layouts
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Update indices relative to a retained child's graph results.
+    pub fn callee_register_updates(&self, name: &str) -> Option<&[RegisterUpdate]> {
+        self.prepared.callee_updates.get(name).map(Vec::as_slice)
+    }
+
+    /// Pair each register's old-value parameter with each of its write-data
+    /// fields in the cycle result. Independent ports have distinct fields.
+    pub fn register_write_samples(&self) -> impl Iterator<Item = (NodeRef, usize)> + '_ {
+        self.write_samples(&self.prepared.body.params)
+    }
+}
+
+impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
+    fn prepare_cycle(package: &Package, top: &str) -> Result<Self, BlockEvalError>
+    where
+        G: CycleBody,
+    {
+        Self::validate_package(package, top)?;
+        let prepared =
+            block_eval_graph_builder::prepare(package, top).map_err(BlockEvalError::Preparation)?;
+        Ok(Self::new(prepared))
+    }
+
+    fn validate_package(package: &Package, top: &str) -> Result<(), BlockEvalError> {
         reject_reachable_opaque_extern_blocks(package, Some(top))
             .map_err(BlockEvalError::Preparation)?;
         verify_package(package).map_err(|err| BlockEvalError::InvalidPackage(Box::new(err)))?;
-        let prepared = prepare::prepare(package, top).map_err(BlockEvalError::Preparation)?;
+        Ok(())
+    }
+
+    /// Bind state to this plan and index the original sites of runtime events.
+    fn new(prepared: Prepared<G>) -> Self {
         let origin_by_id = prepared
-            .function
+            .body
             .nodes
             .iter()
             .enumerate()
@@ -76,11 +209,11 @@ impl PreparedBlock {
             })
             .map(|(i, node)| (node.text_id, i))
             .collect();
-        Ok(Self {
+        Self {
             prepared,
             owner: Arc::new(()),
             origin_by_id,
-        })
+        }
     }
 
     /// Data inputs in port order, including reset pins. The clock is implicit.
@@ -126,11 +259,10 @@ impl PreparedBlock {
         })
     }
 
-    /// Projected function with data inputs followed by old registers as
-    /// arguments. Its result begins with pre-edge outputs, followed by
-    /// sampled register-write operands.
-    pub fn function(&self) -> &Fn {
-        &self.prepared.function
+    /// One update for each register in public snapshot order. Reset, enable
+    /// and data indices refer to the corresponding cycle results.
+    pub fn register_updates(&self) -> &[RegisterUpdate] {
+        &self.prepared.updates
     }
 
     /// Reject register state originating from another preparation.
@@ -187,6 +319,32 @@ impl PreparedBlock {
         }
     }
 
+    /// Precompute write selection when no control bit can change it.
+    /// Multiple writes always go through the ordinary conflict checks.
+    pub fn fixed_write_sources(&self) -> Option<Vec<BlockRegisterSource<'static>>> {
+        self.prepared
+            .updates
+            .iter()
+            .map(|update| match (&update.reset, update.writes.as_slice()) {
+                (None, []) => Some(BlockRegisterSource::Hold),
+                (None, [write]) if write.enable.is_none() => {
+                    Some(BlockRegisterSource::Sample(write.data))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn write_samples<'a>(
+        &'a self,
+        params: &'a [NodeRef],
+    ) -> impl Iterator<Item = (NodeRef, usize)> + 'a {
+        params[self.inputs().len()..]
+            .iter()
+            .zip(&self.prepared.updates)
+            .flat_map(|(&old, update)| update.writes.iter().map(move |write| (old, write.data)))
+    }
+
     /// Resolve all writes using reset and enable bits from the projected
     /// result.
     ///
@@ -198,82 +356,51 @@ impl PreparedBlock {
         mut sample_bit: impl FnMut(usize) -> bool,
         mut select: impl FnMut(usize, BlockRegisterSource<'a>),
     ) -> Result<(), BlockEvalError> {
-        for (index, update) in self.prepared.updates.iter().enumerate() {
-            if let Some((sample, active_low, value)) = &update.reset
-                && sample_bit(*sample) != *active_low
-            {
-                select(index, BlockRegisterSource::Reset(value));
-                continue;
-            }
-            let mut enabled: Option<&prepare::Write> = None;
-            for write in &update.writes {
-                if write.enable.is_none_or(&mut sample_bit) {
-                    if let Some(first) = enabled {
-                        return Err(BlockEvalError::ConflictingWrites {
-                            register: self.registers()[index].name.clone(),
-                            first: first.node_id,
-                            second: write.node_id,
-                        });
-                    }
-                    enabled = Some(write);
-                }
-            }
-            let source = enabled.map_or(BlockRegisterSource::Hold, |write| {
-                BlockRegisterSource::Sample(write.data)
-            });
-            select(index, source);
+        for index in 0..self.prepared.updates.len() {
+            select(index, self.resolve_write(index, &mut sample_bit)?);
         }
         Ok(())
     }
 
-    /// Resolve a typed result of the projected function against the original
-    /// state.
-    pub fn finish_cycle(
+    /// Resolve one register's reset and enables. A compiler can evaluate
+    /// unambiguous writes natively and check only the remaining registers.
+    ///
+    /// The index must come from this plan's register list.
+    pub fn resolve_write(
         &self,
-        state: &BlockState,
-        samples: IrValue,
-        events: BlockCycleEvents,
-    ) -> Result<BlockCycleResult, BlockEvalError> {
-        self.validate_state(state)?;
-        let expected = &self.function().ret_ty;
-        let results = match &samples {
-            IrValue::Tuple(results) if value_matches_type(&samples, expected) => results,
-            _ => {
-                return Err(BlockEvalError::CycleResultType {
-                    expected: expected.clone(),
-                    actual: samples.type_(),
-                });
-            }
-        };
-        let mut values = state.values.clone();
-        self.resolve_writes(
-            |sample| {
-                results[sample]
-                    .to_bool()
-                    .expect("checked one-bit cycle sample")
-            },
-            |register, source| match source {
-                BlockRegisterSource::Hold => { /* The staged value already holds the old state. */ }
-                BlockRegisterSource::Reset(value) => values[register].clone_from(value),
-                BlockRegisterSource::Sample(sample) => {
-                    values[register].clone_from(&results[sample])
+        index: usize,
+        mut sample_bit: impl FnMut(usize) -> bool,
+    ) -> Result<BlockRegisterSource<'_>, BlockEvalError> {
+        let update = &self.prepared.updates[index];
+        if let Some((sample, active_low, value)) = &update.reset
+            && sample_bit(*sample) != *active_low
+        {
+            return Ok(BlockRegisterSource::Reset(value));
+        }
+        let mut enabled: Option<&RegisterWrite> = None;
+        for write in &update.writes {
+            if write.enable.is_none_or(&mut sample_bit) {
+                if let Some(first) = enabled {
+                    return Err(BlockEvalError::ConflictingWrites {
+                        register: self.registers()[index].name.clone(),
+                        first: first.node_id,
+                        second: write.node_id,
+                    });
                 }
-            },
-        )?;
-        Ok(BlockCycleResult {
-            outputs: results[..self.outputs().len()].to_vec(),
-            next_state: BlockState {
-                owner: self.owner.clone(),
-                values,
-            },
-            trace_messages: events.trace_messages,
-            cover_counts: events.cover_counts,
-        })
+                enabled = Some(write);
+            }
+        }
+        Ok(enabled.map_or(BlockRegisterSource::Hold, |write| {
+            BlockRegisterSource::Sample(write.data)
+        }))
     }
 
     /// Resolve a projected event back to its instance, retaining package IDs of
     /// called functions.
     fn site(&self, id: usize) -> BlockEvalSite {
+        if let Some(site) = self.prepared.retained_covers.get(&id) {
+            return site.clone();
+        }
         match self
             .origin_by_id
             .get(&id)
@@ -363,10 +490,84 @@ fn value_matches_type(value: &IrValue, ty: &Type) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_eval::test_fixtures::{CALLED_COVER, MODELED_EXTERNAL, SIBLING_STATE};
     use crate::ir_parser::Parser;
 
+    /// A policy can request calls even for tiny blocks. Only feedback
+    /// should force their expansion.
     #[test]
-    fn finish_cycle_checks_state_and_backend_result_shape_before_selecting_writes() {
+    fn retain_calls_when_scheduling_allows() -> Result<(), Box<dyn std::error::Error>> {
+        for (ir, top, child, expected) in [
+            (MODELED_EXTERNAL, "top", "delay_model", Some("delay_model")),
+            (CALLED_COVER, "pair", "leaf", Some("leaf")),
+            (SIBLING_STATE, "pair", "leaf", None),
+        ] {
+            let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+            let (_, callees) =
+                BlockEvalPlan::prepare_program(&package, top, |_| HashSet::from([child]))?;
+            assert_eq!(
+                callees
+                    .iter()
+                    .map(|graph| graph.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected.as_slice(),
+                "{ir}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Scheduling must remap both the data input and the later register
+    /// read while preserving the two independent roots.
+    #[test]
+    fn native_cycle_keeps_separate_port_and_write_roots() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let ir = r#"package test
+top block delay(clk: clock, x: bits[8], y: bits[8]) {
+  reg q(bits[8])
+  x: bits[8] = input_port(name=x, id=1)
+  old: bits[8] = register_read(register=q, id=2)
+  w: () = register_write(x, register=q, id=3)
+  y: () = output_port(old, name=y, id=4)
+}"#;
+        let pkg = Parser::new(ir)
+            .parse_and_validate_package()
+            .map_err(|e| e.to_string())?;
+        let plan = BlockEvalPlan::prepare_graph(&pkg, "delay")?;
+        let cycle = plan.graph();
+        let [x, q] = cycle.params[..] else {
+            panic!("expected input port and register read")
+        };
+        assert!(matches!(
+            cycle.get_node(x).payload,
+            NodePayload::InputPort { .. }
+        ));
+        assert!(matches!(
+            cycle.get_node(q).payload,
+            NodePayload::RegisterRead { .. }
+        ));
+        assert!(
+            !cycle
+                .nodes
+                .iter()
+                .any(|n| matches!(&n.payload, NodePayload::Param)
+                    || matches!(&n.payload, NodePayload::Tuple(args) if !args.is_empty()))
+        );
+        // The projected port and register read refer to the original sources
+        // through identity nodes until the caller simplifies the wiring.
+        assert_eq!(cycle.results.len(), 2);
+        for (&result, source) in cycle.results.iter().zip([q, x]) {
+            assert_eq!(
+                cycle.get_node(result).payload,
+                NodePayload::Unop(crate::ir::Unop::Identity, source)
+            );
+        }
+        assert_eq!(plan.register_write_samples().collect::<Vec<_>>(), [(q, 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_cycle_result_checks_state_and_backend_result_shape_before_selecting_writes() {
         let ir = r#"package test
 top block sink(clk: clock, x: bits[1]) {
   reg q(bits[1])
@@ -375,12 +576,12 @@ top block sink(clk: clock, x: bits[1]) {
   w: () = register_write(x, register=q, id=2)
 }"#;
         let pkg = Parser::new(ir).parse_and_validate_package().unwrap();
-        let plan = PreparedBlock::prepare(&pkg, "sink").unwrap();
+        let plan = BlockEvalPlan::prepare(&pkg, "sink").unwrap();
         let state = plan.initial_state(RegisterInit::AllZeros).unwrap();
-        let other = PreparedBlock::prepare(&pkg, "sink").unwrap();
+        let other = BlockEvalPlan::prepare(&pkg, "sink").unwrap();
         let valid = IrValue::make_tuple(&[IrValue::bool(true)]);
         assert!(matches!(
-            other.finish_cycle(&state, valid.clone(), BlockCycleEvents::default()),
+            other.resolve_cycle_result(&state, valid.clone(), BlockCycleEvents::default()),
             Err(BlockEvalError::ForeignState)
         ));
 
@@ -392,14 +593,14 @@ top block sink(clk: clock, x: bits[1]) {
         ] {
             let malformed_ty = malformed.type_();
             let error = plan
-                .finish_cycle(&state, malformed, BlockCycleEvents::default())
+                .resolve_cycle_result(&state, malformed, BlockCycleEvents::default())
                 .unwrap_err();
             assert!(
                 matches!(error, BlockEvalError::CycleResultType { expected: e, actual } if e == expected && actual == malformed_ty)
             );
         }
         let next = plan
-            .finish_cycle(&state, valid, BlockCycleEvents::default())
+            .resolve_cycle_result(&state, valid, BlockCycleEvents::default())
             .unwrap()
             .next_state;
         assert_eq!(state.values(), &[IrValue::bool(false)]);

@@ -18,6 +18,8 @@ mod bits_array_casts;
 mod builtins;
 #[path = "frontend/counted_for.rs"]
 mod counted_for;
+#[path = "frontend/derive_from_bits.rs"]
+mod derive_from_bits;
 #[path = "frontend/derive_to_bits.rs"]
 mod derive_to_bits;
 #[path = "support/directed_expr_eval.rs"]
@@ -54,6 +56,10 @@ mod numeric_enums;
 mod range_values;
 #[path = "frontend/scalar_match.rs"]
 mod scalar_match;
+#[path = "frontend/static_slices.rs"]
+mod static_slices;
+#[path = "frontend/struct_methods.rs"]
+mod struct_methods;
 #[path = "frontend/tuple_match.rs"]
 mod tuple_match;
 #[path = "frontend/typed_array_literals.rs"]
@@ -65,7 +71,8 @@ use std::path::Path;
 use support::search_paths;
 
 use directed_expr_eval::{
-    assert_expr_matches_dslx, assert_expr_rejected_by_both, compile_dslx, compile_dslx_module,
+    assert_expr_matches_dslx, assert_expr_rejected_by_both, assert_let_dimension_matches_dslx,
+    assert_let_dimension_rejected_by_both, compile_dslx, compile_dslx_module,
 };
 use expr_eval::ExpressionEvaluator;
 
@@ -714,7 +721,7 @@ fn packed_slice_dimensions_retain_projected_literal_widths() {
         (x[0+:uN[(1, 2).0]], x[0+:uN[[1, 2][1]]], x[0+:uN[pair.0]],
          x[0+:uN[pair.1]], x[0+:uN[two]], x[0+:xN[(0, 1).0][1]])
     "#;
-    assert_expr_matches_dslx(
+    assert_let_dimension_matches_dslx(
         "x: u8",
         "(u1, u2, u2, u3, u2, u1)",
         body,
@@ -728,12 +735,16 @@ fn packed_slice_dimensions_retain_projected_literal_widths() {
     );
     for expr in [
         "x[0+:uN[(u1:1, 2).0]]",
-        "let a = [1, u3:2]; x[0+:uN[a[0]]]",
-        "let a: (u1, u2) = (1, 2); x[0+:uN[a.0]]",
         "x[0+:uN[(1, 2).0 + 0]]",
         "true[[1, 2][0]+:u1]",
     ] {
         assert_expr_rejected_by_both("x: u8", "u1", expr);
+    }
+    for expr in [
+        "let a = [1, u3:2]; x[0+:uN[a[0]]]",
+        "let a: (u1, u2) = (1, 2); x[0+:uN[a.0]]",
+    ] {
+        assert_let_dimension_rejected_by_both("x: u8", "u1", expr);
     }
 }
 
@@ -939,7 +950,7 @@ fn packed_slice_constexpr_widths_and_signedness_match_dslx() {
         "(bits[4]:10, bits[4]:10, bits[8]:0xfa, bits[8]:0xfa, bits[8]:10, bits[2]:2, bits[3]:2, bits[4]:10, bits[0]:0)",
     )
     .unwrap();
-    assert_expr_matches_dslx(
+    assert_let_dimension_matches_dslx(
         "x: u8",
         "(u4, u4, s8, s8, u8, u2, u3, u4, uN[0])",
         body,
@@ -1003,12 +1014,6 @@ fn packed_slices_require_unsigned_operands_and_a_bit_result_that_fits_the_source
         ("x: u8", "x[0+:u4[1]]", "u4[1]"),
         ("x: u8, width: u32", "x[0+:uN[width]]", "u4"),
         ("x: u8", "x[0+:uN[u3:4]]", "u4"),
-        ("x: u8", "let a = 3; x[0+:uN[a - 2]]", "u1"),
-        (
-            "x: u8",
-            "let a = 3; x[0+:uN[(if true { a } else { 4 }) + 0]]",
-            "u3",
-        ),
         ("x: u8, flag: bool", "x[0+:xN[flag][4]]", "s4"),
         ("x: u8", "x[0+:xN[u2:1][4]]", "s4"),
         ("x: u8", "x[0+:(u1)]", "u1"),
@@ -1023,40 +1028,46 @@ fn packed_slices_require_unsigned_operands_and_a_bit_result_that_fits_the_source
     ] {
         assert_expr_rejected_by_both(inputs, result, expr);
     }
+    for (expr, result) in [
+        ("let a = 3; x[0+:uN[a - 2]]", "u1"),
+        ("let a = 3; x[0+:uN[(if true { a } else { 4 }) + 0]]", "u3"),
+    ] {
+        assert_let_dimension_rejected_by_both("x: u8", result, expr);
+    }
 }
 
 #[test]
 fn packed_slice_dimensions_check_runtime_inputs_in_untaken_branches() {
-    for (inputs, body, result) in [
+    // The bundled frontend folds these branches. Current DSLX requires all
+    // inputs to a type dimension to be constexpr.
+    let external = std::env::var_os("BX_DSLX_IR_CONVERTER").is_some();
+    for (attribute, inputs, body) in [
         (
+            "",
             "x: u8, width: u32",
             "x[0+:uN[if true { 1 } else { width }]]",
-            "u1",
         ),
         (
+            "#[allow(local_let_as_const)]",
             "x: u8, width: u32",
             "let w = if true { u32:1 } else { width }; let n = w; x[0+:uN[n]]",
-            "u1",
         ),
         (
+            "",
             "x: u8, flag: bool",
             "x[0+:xN[if false { flag } else { false }][1]]",
-            "u1",
         ),
     ] {
-        if std::env::var_os("BX_DSLX_IR_CONVERTER").is_some() {
-            assert_expr_rejected_by_both(inputs, result, body);
-        } else {
-            // libxls v0.61.0 folds these branches. Current DSLX requires all
-            // inputs to a type dimension to be constexpr. Move these cases to
-            // the common rejection matrix when the bundled frontend catches up.
-            let source = format!("block invalid(clk, {inputs}) -> {result} {{ {body} }}");
-            assert!(
-                check_module(&parse_module(&source).unwrap()).is_err(),
-                "{source}"
-            );
-            assert!(compile_dslx(inputs, result, body).is_ok(), "{body}");
-        }
+        let source = format!("{attribute} block invalid(clk, {inputs}) -> u1 {{ {body} }}");
+        assert!(
+            check_module(&parse_module(&source).unwrap()).is_err(),
+            "{source}"
+        );
+        assert_eq!(
+            compile_dslx(inputs, "u1", body).is_err(),
+            external,
+            "{body}"
+        );
     }
 }
 

@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+
+VERSION 5.8 ;
+BUSBITCHARS "<>" ;
+DESIGN Patch ;
+UNITS DISTANCE MICRONS 100 ;
+DIEAREA ( -50 -25 ) ( 450 325 ) ;
+
+ROW low Tile -50 0 N DO 10 BY 1 STEP 50 0 ;
+ROW mid Tile -50 100 FS DO 10 BY 1 STEP 50 0 ;
+ROW left Tile 0 200 S ;
+ROW right Tile 50 200 FN ;
+TRACKS Y 0 DO 13 STEP 25 LAYER Wire ;
+
+COMPONENTS 4 ;
+  - lock<2> Seed + HALO 1 2 3 4 + FIXED ( 0 0 ) N ;
+  - fill Gap + COVER ( 300 100 ) FS ;
+  - loose Seed + PLACED ( 150 0 ) N ;
+  - spare Seed + UNPLACED ;
+END COMPONENTS
+
+PINS 6 ;
+  - lane<1> + NET a + LAYER Wire ( -2 -3 ) ( 2 3 ) + FIXED ( -50 50 ) E ;
+  - lane\<1\> + NET b + PLACED ( 450 150 ) W ;
+  - top + NET c + COVER ( 150 325 ) FS ;
+  - bottom + NET d + FIXED ( 200 -25 ) N ;
+  - supply + NET p + USE POWER ;
+  - return + NET g + USE GROUND ;
+END PINS
+
+BLOCKAGES 2 ;
+  - LAYER Wire RECT ( 100 0 ) ( 150 50 ) ;
+  - PLACEMENT RECT ( 200 100 ) ( 250 200 ) RECT ( 350 0 ) ( 400 100 ) ;
+END BLOCKAGES
+
+NETS 1 ;
+  - a ( PIN lane<1> ) ( lock<2> A ) ;
+END NETS
+END DESIGN

@@ -2,10 +2,11 @@
 
 use clap::ArgMatches;
 use xlsynth::{DslxConvertOptions, IrPackage};
-use xlsynth_aug_opt::{AugOptOptions, run_aug_opt_over_ir_text};
+use xlsynth_pir::ir_emit::GeneratedIr;
+use xlsynth_pir_opt::AugOptOptions;
 
 use crate::{
-    common::{parse_aug_opt_options, parse_bool_flag_or},
+    common::{parse_aug_opt_options, parse_bool_flag_or, run_aug_opt},
     toolchain_config::{ToolchainConfig, get_dslx_path, get_dslx_stdlib_path},
     tools::{run_ir_converter_main, run_opt_main},
 };
@@ -21,7 +22,7 @@ fn dslx2ir(
     opt: bool,
     aug_options: AugOptOptions,
     convert_tests: bool,
-) {
+) -> String {
     log::info!("dslx2ir");
 
     let dslx_module_name = input_file.file_stem().unwrap().to_str().unwrap();
@@ -48,9 +49,9 @@ fn dslx2ir(
             std::fs::write(temp_file_path, output).unwrap();
             let ir_top = xlsynth::mangle_dslx_name(dslx_module_name, dslx_top.unwrap()).unwrap();
             if aug_options.enable {
-                output = run_aug_opt_over_ir_text(
+                output = run_aug_opt(
                     &std::fs::read_to_string(temp_file_path).unwrap(),
-                    Some(&ir_top),
+                    &ir_top,
                     aug_options,
                 )
                 .unwrap();
@@ -58,7 +59,7 @@ fn dslx2ir(
                 output = run_opt_main(temp_file_path, Some(&ir_top), tool_path);
             }
         }
-        println!("{}", output);
+        output
     } else {
         if aug_options.enable && !opt {
             eprintln!("error: dslx2ir: --aug-opt=true requires --opt=true");
@@ -93,10 +94,10 @@ fn dslx2ir(
             );
         }
 
-        let result_text: String = if opt {
+        if opt {
             let ir_top = xlsynth::mangle_dslx_name(dslx_module_name, dslx_top.unwrap()).unwrap();
             if aug_options.enable {
-                run_aug_opt_over_ir_text(&result.ir, Some(&ir_top), aug_options).unwrap()
+                run_aug_opt(&result.ir, &ir_top, aug_options).unwrap()
             } else {
                 let ir_package = IrPackage::parse_ir(&result.ir, Some(&ir_top)).unwrap();
                 let optimized_ir_package = xlsynth::optimize_ir(&ir_package, &ir_top).unwrap();
@@ -104,9 +105,7 @@ fn dslx2ir(
             }
         } else {
             result.ir
-        };
-
-        println!("{}", result_text);
+        }
     }
 }
 
@@ -152,7 +151,7 @@ pub fn handle_dslx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
         );
     }
 
-    dslx2ir(
+    let text = dslx2ir(
         input_path,
         top,
         dslx_stdlib_path,
@@ -164,4 +163,10 @@ pub fn handle_dslx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
         aug_options,
         convert_tests,
     );
+    let generated = if aug_options.enable {
+        GeneratedIr::Pir(&text)
+    } else {
+        GeneratedIr::NativeXls(&text)
+    };
+    crate::common::write_generated_ir(matches, generated);
 }

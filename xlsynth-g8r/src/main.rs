@@ -174,6 +174,7 @@ fn main() {
         cut_db_enable_large_cone_bottom_up_rewrite: args.cut_db_enable_large_cone_bottom_up_rewrite,
         cut_db_rewrite_mode,
         prepared_ir_out: None,
+        prepared_ir_format: xlsynth_pir::ir::IrFormat::Pir,
     };
     let input_path = std::path::Path::new(&args.input);
     let stats = process_ir_path_for_cli(input_path, &options);

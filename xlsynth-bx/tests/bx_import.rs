@@ -178,6 +178,28 @@ extern fn S::to_bits(x: u16) -> u16;
 }
 
 #[test]
+fn array_size_in_a_const_guard_precedes_a_later_imported_type() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let paths = [dir.path()];
+    let options = search_paths(&paths);
+    write_module(dir.path(), "native.x", "pub type array_size = u32;")?;
+    let source = r#"
+pub block b(xs: u8[3]) -> bool {
+    let a = xs;
+    const if array_size(a) == 3 { true } else { false }
+}
+use native::{array_size};
+"#;
+    check_source_with_options(source, &options)?;
+    write_module(dir.path(), "lib.bx", source)?;
+    check_source_with_options(
+        "use lib; block main(xs: u8[3]) -> bool { let y = lib::b(xs); y }",
+        &options,
+    )?;
+    Ok(())
+}
+
+#[test]
 fn to_bits_map_uses_the_builtin_before_later_type_names() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let paths = [dir.path()];
@@ -195,6 +217,45 @@ block apply(clk, xs: S[1]) -> u8[1] { map(xs, S::to_bits) }
     ] {
         check_source_with_options(&format!("{before}{later}"), &options)?;
     }
+    Ok(())
+}
+
+#[test]
+fn from_bits_calls_and_maps_resolve_the_declaring_bx_type() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "records.bx",
+        r#"
+#[derive(FromBits)] pub struct Word<N: u32> { value: uN[N] }
+#[derive(FromBits)] pub struct Byte { hi: Word<4>, lo: Word<4> }
+pub fn from_bits(x: u8) -> Byte { Byte::from_bits(!x) }
+"#,
+    )?;
+    let source = r#"
+use records;
+use records::Byte;
+type Alias = Byte;
+const XS = [u8:0xa3, u8:0x5c];
+const A = records::Byte::from_bits(XS[0]);
+const B = Alias::from_bits(XS[1]);
+const_assert!(A.hi.value == 10 && A.lo.value == 3);
+const_assert!(B.hi.value == 5 && B.lo.value == 12);
+const_assert!(records::from_bits(XS[0]) == B);
+const_assert!(map(XS, records::from_bits) == [B, A]);
+const_assert!(map(XS, Byte::from_bits) == [A, B]);
+const_assert!(map(XS, records::Byte::from_bits) == [A, B]);
+fn unpack<receiver: u32>(xs: uN[receiver][2]) -> records::Word<receiver>[2] {
+    map(xs, records::Word<receiver>::from_bits)
+}
+const_assert!(unpack<4>([u4:10, u4:3]) == [A.hi, A.lo]);
+fn decode<T: type>(x: u8) -> T { T::from_bits(x) }
+const_assert!(decode<Byte>(XS[0]) == A);
+#[allow(combinational_block)]
+block sample(clk, x: u8) -> Byte { Byte::from_bits(x) }
+"#;
+    let options = search_paths(&[dir.path()]);
+    compile_design(source, &options)?;
     Ok(())
 }
 
@@ -975,6 +1036,60 @@ block circuit(clk, x: u8) -> (u8, u8, u8) {
 }
 
 #[test]
+fn module_aliases_share_specializations_by_path_not_local_name() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+use west::scoreboard as left;
+use west::scoreboard as again;
+use east::scoreboard as right;
+type Port = left::Release;
+#[allow(combinational_block)]
+block circuit(x: u8) -> (u8, u8, u8, u8) {
+    let port: Port = again::Release { value: x + left::BIAS, state: left::State::Ready };
+    (left::read(port), left::adjust<8>(x), again::adjust<8>(x), right::adjust<8>(x))
+}
+"#;
+    for extension in ["bx", "x"] {
+        let root = tempdir()?;
+        write_module(
+            root.path(),
+            &format!("west/scoreboard.{extension}"),
+            r#"
+pub enum State : u8 { Ready = 3 }
+pub struct Release { value: u8, state: State }
+pub const BIAS = u8:2;
+pub fn read(port: Release) -> u8 { port.value + (port.state as u8) }
+pub fn adjust<N: u32>(x: uN[N]) -> uN[N] { x + (BIAS as uN[N]) }
+"#,
+        )?;
+        write_module(
+            root.path(),
+            &format!("east/scoreboard.{extension}"),
+            "pub fn adjust<N: u32>(x: uN[N]) -> uN[N] { !x }",
+        )?;
+        let options = search_paths(&[root.path()]);
+        let package = compile_design(source, &options)?;
+        // One top, one read, and one specialization of adjust per module.
+        assert_eq!(package.members.len(), 4);
+        if extension == "x" {
+            assert!(package.get_fn("__west_scoreboard__adjust__8").is_some());
+            assert!(package.get_fn("__east_scoreboard__adjust__8").is_some());
+        }
+        assert_eq!(
+            run(package, 5)?,
+            IrValue::parse_typed("(bits[8]:10, bits[8]:7, bits[8]:7, bits[8]:250)")?
+        );
+        let invalid =
+            "use west::scoreboard as left; fn bad() -> u8 { left::BIAS + scoreboard::BIAS }";
+        assert!(check_source_with_options(invalid, &options).is_err());
+        assert_eq!(
+            check_source_with_options("use west::scoreboard::read as get;", &options).unwrap_err(),
+            "could not resolve module 'west::scoreboard::read' for alias 'get': only modules can be aliased"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn diamond_dependencies_keep_private_bindings_and_dslx_imports_in_their_own_modules()
 -> Result<(), Box<dyn Error>> {
     let root = tempdir()?;
@@ -1072,7 +1187,7 @@ pub fn widen<N: u32, W: u32 = {N + STEP}>(x: uN[N]) -> uN[W] {
     (x as uN[W]) + (STEP as uN[W])
 }
 pub fn narrow<N: u32>(x: uN[N]) -> u5 {
-    let N = u32:3;
+    const N = u32:3;
     widen<N>(x as uN[N])
 }
 "#,

@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use tracker_sequence_block::br_tracker_sequence;
+
+#[test]
+block full_ring_from_nonzero_cursor() {
+    reg budget: u2;
+    reg release: bool;
+    reg size: u2;
+    let s = br_tracker_sequence<3, 3, 8>(budget, release, size);
+    tick!(rst: true);
+
+    // Allocate and return ID zero to leave the empty ring starting at one.
+    budget := 1;
+    release := false;
+    size := 1;
+    tick!();
+    budget := 0;
+    release := true;
+    tick!();
+    release := false;
+    budget := 3;
+    assert_eq((s.alloc_sendable, s.alloc_entry_id), (3, [1, 2, 0]));
+    tick!();
+
+    // The full batch consumes all free IDs without moving the cursor.
+    // Even a full return cannot fund an allocation on the same edge.
+    release := true;
+    size := 3;
+    assert_eq((s.alloc_sendable, s.free_entry_count, s.allocated_entry_count), (0, 0, 3));
+    assert_eq(s.alloc_entry_id, [1, 2, 0]);
+    tick!();
+    assert_eq((s.alloc_sendable, s.alloc_entry_id), (3, [1, 2, 0]));
+}
+
+#[test]
+block simultaneous_return_and_allocation() {
+    reg take: bool;
+    reg release: bool;
+    let s = br_tracker_sequence(take, release, true);
+    tick!(rst: true);
+    take := true;
+    release := false;
+    assert_eq(s.alloc_entry_id, [0]);
+    tick!();
+
+    // Return zero and take one. Occupancy holds while the cursor wraps.
+    release := true;
+    assert_eq((s.allocated_entry_count, s.alloc_entry_id), (1, [1]));
+    tick!();
+    assert_eq((s.allocated_entry_count, s.alloc_entry_id), (1, [0]));
+    tick!(rst: true);
+    assert_eq((s.free_entry_count, s.alloc_entry_id), (2, [0]));
+}

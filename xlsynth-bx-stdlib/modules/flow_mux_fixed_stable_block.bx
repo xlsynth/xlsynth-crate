@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_core_stable::{Output, State};
+use flow_mux_fixed_stable::transfer;
+
+// Expose the head and optional skid slot for induction. Reset clears
+// occupancy, but enabled payload writes still take place on the reset edge.
+pub block flow_mux_fixed_stable_core<N: u32, W: u32, REGISTER_POP_READY: bool>
+    (clk, push_valid: bits[N], push_data: bits[W][N], pop_ready: bool)
+    -> (State<W, REGISTER_POP_READY>, Output<N, W>) {
+    reg pop_valid: bool = false;
+    reg pop_data: bits[W];
+    reg buffer_ready: bits[REGISTER_POP_READY as u32] = true as bits[REGISTER_POP_READY as u32];
+    reg skid_data: bits[W * (REGISTER_POP_READY as u32)];
+    let state = State<W, REGISTER_POP_READY> { pop_valid, pop_data, buffer_ready, skid_data };
+    let (output, next) = transfer<N, W, REGISTER_POP_READY>(state, push_valid, push_data, pop_ready);
+    pop_valid := next.pop_valid;
+    pop_data := next.pop_data;
+    buffer_ready := next.buffer_ready;
+    skid_data := next.skid_data;
+    (state, output)
+}
+
+// Fixed priority needs no cursor. Even a singleton retains the registered
+// output and, with REGISTER_POP_READY, a second slot for backpressure.
+pub block br_flow_mux_fixed_stable<N: u32 = {1}, W: u32 = {1}, REGISTER_POP_READY: bool = {false}>
+    (clk, push_valid: bits[N], push_data: bits[W][N], pop_ready: bool) -> Output<N, W> {
+    let (_, output) = flow_mux_fixed_stable_core<N, W, REGISTER_POP_READY>(
+        push_valid, push_data, pop_ready);
+    output
+}

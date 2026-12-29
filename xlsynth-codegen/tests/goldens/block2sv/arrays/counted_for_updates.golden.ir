@@ -1,0 +1,44 @@
+package counted_for_updates_package
+
+fn body(i: bits[3] id=1, carry: bits[3][5] id=2) -> bits[3][5] {
+  zero_ext.3: bits[129] = zero_ext(i, new_bit_count=129, id=3)
+  ret updated: bits[3][5] = array_update(carry, i, indices=[zero_ext.3], id=4)
+}
+
+top block counted_for_updates(data: bits[3][5], out: bits[3][5]) {
+  data: bits[3][5] = input_port(name=data, id=5)
+  filled: bits[3][5] = counted_for(data, trip_count=3, stride=2, body=body, id=6)
+  out: () = output_port(filled, name=out, id=7)
+}
+
+// OPTIONS: # BlockCodegenOptions defaults
+// EXPECT-SV: module counted_for_updates(
+// EXPECT-SV:   input logic [4:0][2:0] data,
+// EXPECT-SV:   output logic [4:0][2:0] out
+// EXPECT-SV: );
+// EXPECT-SV:   logic [2:0] literal_8;
+// EXPECT-SV:   logic [4:0][2:0] invoke_9_updated;
+// EXPECT-SV:   logic [4:0][2:0] identity_9;
+// EXPECT-SV:   logic [2:0] literal_10;
+// EXPECT-SV:   logic [4:0][2:0] invoke_11_updated;
+// EXPECT-SV:   logic [4:0][2:0] identity_11;
+// EXPECT-SV:   logic [2:0] literal_12;
+// EXPECT-SV:   logic [4:0][2:0] invoke_13_updated;
+// EXPECT-SV:   logic [4:0][2:0] identity_13;
+// EXPECT-SV:   logic [4:0][2:0] filled;
+// EXPECT-SV:   assign literal_8 = 3'h0;
+// EXPECT-SV:   assign invoke_9_updated[4:1] = data[4:1];
+// EXPECT-SV:   assign invoke_9_updated[0] = literal_8;
+// EXPECT-SV:   assign identity_9 = invoke_9_updated;
+// EXPECT-SV:   assign literal_10 = 3'h2;
+// EXPECT-SV:   assign invoke_11_updated[4:3] = identity_9[4:3];
+// EXPECT-SV:   assign invoke_11_updated[2] = literal_10;
+// EXPECT-SV:   assign invoke_11_updated[1:0] = identity_9[1:0];
+// EXPECT-SV:   assign identity_11 = invoke_11_updated;
+// EXPECT-SV:   assign literal_12 = 3'h4;
+// EXPECT-SV:   assign invoke_13_updated[4] = literal_12;
+// EXPECT-SV:   assign invoke_13_updated[3:0] = identity_11[3:0];
+// EXPECT-SV:   assign identity_13 = invoke_13_updated;
+// EXPECT-SV:   assign filled = identity_13;
+// EXPECT-SV:   assign out = filled;
+// EXPECT-SV: endmodule

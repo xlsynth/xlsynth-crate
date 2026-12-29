@@ -4,8 +4,8 @@ use crate::ir_equiv::{IrEquivRequest, IrModule, dispatch_ir_equiv};
 use crate::toolchain_config::ToolchainConfig;
 use xlsynth_prover::prover::types::EquivParallelism;
 
-use xlsynth_pir::block2fn::combinational_block_to_fn;
-use xlsynth_pir::ir::{self as ir_mod, Block, FileTable, MemberType, Package, PackageMember};
+use xlsynth_pir::block2fn::combinational_block_to_fn_package;
+use xlsynth_pir::ir::{Block, Package};
 use xlsynth_pir::ir_parser;
 use xlsynth_prover::prover::SolverChoice;
 use xlsynth_prover::prover::types::AssertionSemantics;
@@ -90,7 +90,7 @@ pub fn handle_ir_equiv_blocks(matches: &clap::ArgMatches, config: &Option<Toolch
     };
 
     fn select_block_from_package<'a>(
-        pkg: &'a ir_mod::Package,
+        pkg: &'a Package,
         name_opt: Option<&str>,
     ) -> Option<&'a Block> {
         if let Some(name) = name_opt {
@@ -120,55 +120,27 @@ pub fn handle_ir_equiv_blocks(matches: &clap::ArgMatches, config: &Option<Toolch
         }
     };
 
-    // Explicitly lower combinational interfaces for the function equivalence
-    // checker; sequential blocks need a separate state-transition lowering.
-    let lower = |block| {
-        combinational_block_to_fn(block).unwrap_or_else(|error| {
+    // Project the combinational interface and resolve each side's transitive
+    // calls in its own package. Identically named helpers can differ.
+    let lower = |package: &Package, block: &Block| {
+        combinational_block_to_fn_package(package, block).unwrap_or_else(|error| {
             eprintln!("[{SUBCOMMAND}] Cannot lower block for equivalence: {error}");
             std::process::exit(1);
         })
     };
-    let mut lhs_fn = lower(lhs_block);
-    let mut rhs_fn = lower(rhs_block);
-
-    if let Some(name) = lhs_top {
-        lhs_fn.name = name.to_string();
-    } else {
-        lhs_top = Some(lhs_fn.name.as_str());
-    }
-    if let Some(name) = rhs_top {
-        rhs_fn.name = name.to_string();
-    } else {
-        rhs_top = Some(rhs_fn.name.as_str());
-    }
-
-    let lhs_pkg = Package {
-        name: "lhs_pkg".to_string(),
-        file_table: FileTable::new(),
-        members: vec![PackageMember::Function(lhs_fn.clone())],
-        top: Some((lhs_fn.name.clone(), MemberType::Function)),
-    };
-    let rhs_pkg = Package {
-        name: "rhs_pkg".to_string(),
-        file_table: FileTable::new(),
-        members: vec![PackageMember::Function(rhs_fn.clone())],
-        top: Some((rhs_fn.name.clone(), MemberType::Function)),
-    };
-    let lhs_pkg_text = lhs_pkg.to_string();
-    let rhs_pkg_text = rhs_pkg.to_string();
-
-    // Need owned Strings for tops
-    let lhs_top_owned = lhs_top.unwrap().to_string();
-    let rhs_top_owned = rhs_top.unwrap().to_string();
+    let lhs = lower(&lhs_pkg_parsed, lhs_block);
+    let rhs = lower(&rhs_pkg_parsed, rhs_block);
+    let lhs_pkg_text = lhs.to_string();
+    let rhs_pkg_text = rhs.to_string();
 
     let tool_path_ref = tool_path.map(Path::new);
 
     let request = IrEquivRequest::new(
         IrModule::new(&lhs_pkg_text)
-            .with_top(Some(lhs_top_owned.as_str()))
+            .with_top(lhs.get_top_fn().map(|f| f.name.as_str()))
             .with_fixed_implicit_activation(lhs_fixed_implicit_activation),
         IrModule::new(&rhs_pkg_text)
-            .with_top(Some(rhs_top_owned.as_str()))
+            .with_top(rhs.get_top_fn().map(|f| f.name.as_str()))
             .with_fixed_implicit_activation(rhs_fixed_implicit_activation),
     )
     .with_drop_params(&drop_params)

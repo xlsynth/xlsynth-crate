@@ -58,7 +58,7 @@ impl BodyChecker<'_, '_> {
         let seed = match context {
             CarryContext::Prepared(seed) => seed,
             CarryContext::StructPrefix { name, args } if annotation.is_none() => {
-                self.splat_base_with_prefix(seed, name, args)?
+                self.struct_value_with_prefix(seed, name, args, /* structural= */ false)?
             }
             _ => check(self, annotation.or(expected))?,
         };
@@ -83,13 +83,13 @@ impl BodyChecker<'_, '_> {
         // An independent annotation can size a literal iterable. A dimension
         // referencing the first lambda parameter needs the actual carry type.
         let dependent_carry = match (&fold.accumulator, element_annotation) {
-            (BindingPattern::Name(name), Some(ty))
+            (BindingPattern::Name(binding), Some(ty))
                 if callback.is_some()
                     && SourceNode::Annotation(ty)
                         .free_lookup_names()
-                        .any(|n| n == name) =>
+                        .any(|n| n == binding.name) =>
             {
-                Some(name)
+                Some(&binding.name)
             }
             _ => None,
         };
@@ -168,10 +168,12 @@ impl BodyChecker<'_, '_> {
         let id = self.next_counted_loop;
         self.next_counted_loop += 1;
         let element = Param {
+            location: Default::default(),
             name: format!("$for_element_{id}"),
             ty: iteration.ty,
         };
         let accumulator = Param {
+            location: Default::default(),
             name: format!("$for_carry_{id}"),
             ty: seed.ty.clone(),
         };
@@ -219,6 +221,14 @@ impl BodyChecker<'_, '_> {
         }
     }
 
+    /// Only a let may unpack a struct; loop binders accept names and tuples.
+    pub(super) fn validate_loop_pattern(&self, pattern: &BindingPattern) -> Result<(), String> {
+        if matches!(pattern, BindingPattern::Struct { .. }) {
+            return Err("struct pattern requires a top-level let binding".into());
+        }
+        self.validate_source_pattern(pattern)
+    }
+
     /// Validate both patterns, including names repeated across the two binders.
     pub(super) fn validate_loop_binders(
         &self,
@@ -228,7 +238,7 @@ impl BodyChecker<'_, '_> {
         let mut names = BTreeSet::new();
         let mut duplicate = None;
         for pattern in [element, accumulator] {
-            self.validate_source_pattern(pattern)?;
+            self.validate_loop_pattern(pattern)?;
             pattern.visit_names(&mut |name| {
                 if !names.insert(name.to_owned()) {
                     duplicate = Some(name.to_owned());
@@ -250,20 +260,11 @@ impl BodyChecker<'_, '_> {
         inclusive: bool,
         hint: Option<&Type>,
     ) -> Result<Iteration, String> {
-        self.with_scoped_results(&[start, limit], |checker, bounds| {
-            let range = checker.static_range(
-                bounds[0],
-                bounds[1],
-                hint,
-                inclusive,
-                "for",
-                super::ConstantUse::Bx,
-            )?;
-            if i64::try_from(range.count).is_err() {
-                return Err("for range trip count exceeds XLS IR limits".into());
-            }
-            Ok(range.into())
-        })
+        let range = self.scoped_range(start, limit, hint, inclusive, "for")?;
+        if i64::try_from(range.count).is_err() {
+            return Err("for range trip count exceeds XLS IR limits".into());
+        }
+        Ok(range.into())
     }
 
     /// Use the binder's element annotation as context for array constructors.

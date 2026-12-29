@@ -14,7 +14,7 @@ use clap::Parser;
 
 use xlsynth_g8r::aig::GateFn;
 use xlsynth_g8r::aig_serdes::g8r::load_gate_fn_from_path;
-use xlsynth_g8r::mcmc_logic::oracle_equiv_sat;
+use xlsynth_g8r::prove_gate_fn_equiv_sat::oracle_equiv_sat;
 
 /// Simple CLI to compare two GateFns.
 #[derive(Parser, Debug)]

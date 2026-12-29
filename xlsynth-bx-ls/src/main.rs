@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! BX diagnostics over the Language Server Protocol's stdio transport.
+//! BX diagnostics and navigation over the Language Server Protocol's stdio
+//! transport.
 
 mod workspace;
 
 use std::error::Error;
+use std::sync::Arc;
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
-    DidSaveTextDocument, Exit, Notification as _, PublishDiagnostics,
+    DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders, DidCloseTextDocument,
+    DidOpenTextDocument, DidSaveTextDocument, Exit, Notification as _, PublishDiagnostics,
 };
 use lsp_types::{InitializeParams, Url};
 use serde_json::json;
@@ -42,7 +44,12 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
         json!({
             "capabilities": {
                 "positionEncoding": "utf-16",
-                "workspace": { "workspaceFolders": { "supported": true, "changeNotifications": false } },
+                "definitionProvider": true,
+                "typeDefinitionProvider": true,
+                "hoverProvider": true,
+                "referencesProvider": true,
+                "documentSymbolProvider": true,
+                "workspace": { "workspaceFolders": { "supported": true, "changeNotifications": true } },
                 "textDocumentSync": { "openClose": true, "change": 1, "save": true }
             },
             "serverInfo": { "name": "xlsynth-bx-ls", "version": env!("CARGO_PKG_VERSION") }
@@ -62,8 +69,31 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
         );
         connection.sender.send(request.into())?;
     }
-    let mut shutdown = false;
+    // A workspace walk must not hold up hovers, edits or diagnostics.
+    // Bound queued snapshots when the user repeats a reference request.
+    let (search, pending) = std::sync::mpsc::sync_channel::<(Workspace, Request)>(1);
+    // Shutdown drops the search writer. A worker blocked in a file read
+    // must not keep the stdio thread alive while the client exits.
+    let writer = Arc::new(connection.sender.clone());
+    let responses = Arc::downgrade(&writer);
+    std::thread::spawn(move || {
+        let cancelled = || responses.strong_count() == 0;
+        for (snapshot, request) in pending {
+            if cancelled() {
+                break;
+            }
+            let response = snapshot.navigation(request, cancelled);
+            let Some(writer) = responses.upgrade() else {
+                break;
+            };
+            if writer.send(response.into()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut search_writer = Some(writer);
     for message in &connection.receiver {
+        let shutdown = search_writer.is_none();
         match message {
             Message::Request(request) => {
                 let response = if shutdown {
@@ -73,14 +103,23 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
                         "Server is shutting down".into(),
                     )
                 } else if request.method == "shutdown" {
-                    shutdown = true;
+                    search_writer = None;
                     Response::new_ok(request.id, ())
-                } else {
+                } else if request.method == "textDocument/references" {
+                    let id = request.id.clone();
+                    if search
+                        .try_send((workspace.reference_snapshot(), request))
+                        .is_ok()
+                    {
+                        continue;
+                    }
                     Response::new_err(
-                        request.id,
-                        ErrorCode::MethodNotFound as i32,
-                        format!("Unsupported method '{}'", request.method),
+                        id,
+                        ErrorCode::ServerCancelled as i32,
+                        "Reference search busy".into(),
                     )
+                } else {
+                    workspace.navigation(request, || false)
                 };
                 connection.sender.send(response.into())?;
             }
@@ -146,6 +185,11 @@ fn file_event(
             let p: lsp_types::DidSaveTextDocumentParams =
                 serde_json::from_value(notification.params)?;
             vec![p.text_document.uri]
+        }
+        DidChangeWorkspaceFolders::METHOD => {
+            let p: lsp_types::DidChangeWorkspaceFoldersParams =
+                serde_json::from_value(notification.params)?;
+            workspace.folders_changed(p.event)
         }
         DidChangeWatchedFiles::METHOD => {
             let p: lsp_types::DidChangeWatchedFilesParams =

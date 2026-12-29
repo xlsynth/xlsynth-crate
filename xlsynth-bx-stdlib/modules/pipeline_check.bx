@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Advance the reference on every edge, including bubbles. Reset discards
+// pending transactions by clearing validity alone.
+block history_stage<T>(clk, item: (bool, T)) -> (bool, T) {
+    reg valid: bool = false;
+    reg data: T;
+    valid := item.0;
+    data := item.1;
+    (valid, data)
+}
+
+// Check a fixed-latency pipeline against the reference result computed from
+// this cycle's inputs. Compare valid every cycle and payload only when due.
+// N = 0 compares the live signals, including during reset.
+pub block matches_after<T, N: u32>
+    (clk, valid_in: bool, expected: T, valid_out: bool, actual: T) -> bool {
+    let (due, result) = unroll_for! (_, prev): (u32, (bool, T)) in 0..N {
+        let next = history_stage(prev);
+        next
+    }((valid_in, expected));
+    valid_out == due && (!due || actual == result)
+}

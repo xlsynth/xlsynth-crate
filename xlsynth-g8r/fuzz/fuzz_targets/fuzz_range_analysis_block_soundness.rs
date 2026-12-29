@@ -10,9 +10,9 @@ use xlsynth_pir::ir_random::{
     BlockTopology, DepletableBytes, EntropySource, RandomBlockOptions, RandomFnOptions, StopPolicy,
     generate_block_package,
 };
-use xlsynth_pir::known_bits;
 use xlsynth_pir::random_inputs::generate_mixed_values_with_rng;
-use xlsynth_pir::range_analysis::analyze_block;
+use xlsynth_pir_opt::analysis::known_bits;
+use xlsynth_pir_opt::analysis::range_analysis::analyze_block;
 
 fuzz_target!(|data: &[u8]| {
     let mut entropy = DepletableBytes::new(data);

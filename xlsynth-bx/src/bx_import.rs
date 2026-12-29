@@ -15,17 +15,42 @@ use std::rc::Rc;
 
 use crate::ImportOptions;
 use crate::ast::{
-    CallParametricKind, CallParametricRef, Module, StructParametricKind, TestKind, UsePath,
+    CallParametricKind, CallParametricRef, Located, LocationError, Module, ReceiverTypes,
+    StructParametricKind, TestKind, UsePath,
 };
 use crate::check::MAX_ELABORATION_DEPTH;
-use crate::editor::EditorFiles;
-use crate::import_structs::DslxSourceLoader;
+use crate::editor::{EditorFiles, EditorImport, EditorSource, EditorUse};
+use crate::import_structs::{DslxSourceLoader, NativeSession, SourceCache};
 use crate::parser;
 use declaration_order::DeclarationOrder;
-use lookup::{BxUse, UseLookup};
+use lookup::{BxUse, ResolvedUse, UseLookup};
 
 pub(crate) use lookup::validate_use_path;
 pub(crate) use names::{UnlinkedBlockScope, local_callee_name, mark_local_callee};
+
+/// Resolve a use without linking or checking imported bodies.
+pub(crate) fn editor_import(
+    import: &EditorUse,
+    options: &ImportOptions<'_>,
+    files: &EditorFiles<'_>,
+) -> Option<EditorImport> {
+    let mut lookup = UseLookup::new(options);
+    lookup.native.set_editor_files(files);
+    let (path, member) = match import {
+        EditorUse::DslxModule(subject) => (lookup.native.dslx_file(subject)?.to_owned(), None),
+        EditorUse::DslxUse(components) => lookup.native.dslx_use_file(components)?,
+        EditorUse::Bx { path, .. } => match lookup.resolve(path).ok()?? {
+            ResolvedUse::Dslx { path, member } => (path, member),
+            ResolvedUse::Bx(bx) => {
+                let path = files
+                    .open_file(&bx.path)
+                    .map_or(bx.path, |file| file.path.to_owned());
+                (path, bx.member)
+            }
+        },
+    };
+    Some(EditorImport { path, member })
+}
 
 /// Return the dotted module name and local item name encoded by the BX linker.
 ///
@@ -35,12 +60,17 @@ pub fn library_item(name: &str) -> Option<(&str, &str)> {
     name.strip_prefix("$bx$")?.split_once('$')
 }
 
+/// The module that owns a linked declaration, or None for the root.
+pub(crate) fn library_subject(name: &str) -> Option<&str> {
+    library_item(name).map(|(subject, _)| subject)
+}
+
 fn qualified(subject: Option<&str>, name: &str) -> String {
     subject.map_or_else(|| name.to_owned(), |s| format!("$bx${s}${name}"))
 }
 
 pub(crate) fn zero_binding(owner: &str) -> String {
-    qualified(library_item(owner).map(|(subject, _)| subject), "zero!")
+    qualified(library_subject(owner), "zero!")
 }
 
 pub(crate) const BUILTIN_MAP: &str = "$builtin$map";
@@ -110,9 +140,10 @@ enum ReferenceKind<'a> {
 }
 
 /// Bindings available in one file before its declarations are linked together.
-struct Names {
+struct Names<'m> {
     subject: Option<String>,
     order: Option<DeclarationOrder>,
+    receivers: ReceiverTypes<'m>,
     /// The unlinked checker handles ordinary binding errors on the original
     /// AST.
     verification_only: bool,
@@ -131,7 +162,7 @@ struct Names {
     positions: BTreeMap<String, usize>,
 }
 
-impl Names {
+impl<'m> Names<'m> {
     fn new(
         module: &Module,
         subject: Option<&str>,
@@ -212,6 +243,7 @@ impl Names {
         Ok(Self {
             subject: subject.map(str::to_owned),
             order: None,
+            receivers: ReceiverTypes::default(),
             verification_only: false,
             zero_binding,
             definitions,
@@ -243,13 +275,14 @@ impl Names {
     /// Enable source-reference collection only for the initial pass over an
     /// opted-in file. Subsequent elaboration uses the ordinary namespace.
     fn for_source(
-        module: &Module,
+        module: &'m Module,
         library: Option<&BxUse>,
         uses: BTreeMap<String, Binding>,
     ) -> Result<Self, String> {
         let mut names = Self::new(module, library.map(|lib| lib.subject.as_str()), uses)?;
         if module.require_define_before_use {
             names.order = Some(DeclarationOrder::new(module, &names, library)?);
+            names.receivers = ReceiverTypes::new(module);
         }
         Ok(names)
     }
@@ -405,6 +438,7 @@ pub(crate) struct LibraryModuleInfo {
     pub path: PathBuf,
     pub allow_block_reset_signal: bool,
     pub require_block_timing: bool,
+    pub require_define_before_use: bool,
 }
 
 /// The checked frontend consumes a single declaration graph. Each DSLX use
@@ -425,6 +459,7 @@ pub(crate) struct SourceImports<'a> {
     pub(crate) declaration_orders: Vec<DeclarationOrder>,
     pub libraries: Option<LinkedSources>,
     pub native: DslxSourceLoader<'a>,
+    pub native_session: Option<&'a mut NativeSession>,
 }
 
 /// An imported file awaiting resolution of its uses before its body is parsed.
@@ -546,16 +581,19 @@ impl<'a> Graph<'a> {
                     return Ok(done.bindings);
                 };
                 let library = self
-                    .finish_library(&source, done.bindings, done.depth)
+                    .finish_library(
+                        &source.target,
+                        source.text,
+                        &source.uses,
+                        done.bindings,
+                        done.depth,
+                    )
                     .map_err(|e| {
                         if let Some(editor) = self.editor {
                             editor.record_error(&source.target.path, &e);
                         }
                         source.target.context(e)
                     })?;
-                if let Some(editor) = self.editor {
-                    editor.remember_source(&source.target.path, source.text);
-                }
                 let library = Rc::new(library);
                 self.loaded
                     .insert(source.canonical_path, Rc::clone(&library));
@@ -571,7 +609,7 @@ impl<'a> Graph<'a> {
             if current.bindings.contains_key(&leaf) {
                 return Err(format!("duplicate use binding '{leaf}'"));
             }
-            let Some(mut target) = target else {
+            let Some(ResolvedUse::Bx(mut target)) = target else {
                 let subject = current.source.as_ref().map(|s| s.target.subject.as_str());
                 let alias = qualified(subject, &leaf);
                 current.bindings.insert(leaf, Binding::Dslx(alias));
@@ -644,23 +682,47 @@ impl<'a> Graph<'a> {
     /// Parse and link a file after all its imported template signatures exist.
     fn finish_library(
         &mut self,
-        source: &LibrarySource,
+        target: &BxUse,
+        text: String,
+        uses: &[UsePath],
         bindings: BTreeMap<String, Binding>,
         depth: usize,
     ) -> Result<Library, String> {
-        let mut module =
-            self.parse_with_bindings(&source.text, Some(&source.target), &source.uses, &bindings)?;
+        let grammar = self.import_grammar(&text, uses, &bindings)?;
+        if let Some(editor) = self.editor {
+            let mut parsed = parse_editor_module(&text, editor, Some(target), |_| Some(grammar));
+            let result = match &mut parsed {
+                Ok(tree) => self.link_library(&mut tree.value, target, bindings, depth),
+                Err(error) => Err(error.message.clone()),
+            };
+            editor.remember_source(&target.path, EditorSource { text, parsed });
+            result
+        } else {
+            let mut module = parser::parse_with_grammar(&text, grammar, self.retain_sources)?;
+            self.link_library(&mut module, target, bindings, depth)
+        }
+    }
+
+    /// Link a copy of the declarations, preserving the original spellings for
+    /// editor queries in the importing root's namespace.
+    fn link_library(
+        &mut self,
+        module: &mut Module,
+        target: &BxUse,
+        bindings: BTreeMap<String, Binding>,
+        depth: usize,
+    ) -> Result<Library, String> {
         for function in &mut module.functions {
             if let Some((file, _)) = &mut function.source {
-                file.path = Some(source.target.path.clone());
+                file.path = Some(target.path.clone());
             }
         }
         for block in &mut module.blocks {
             if let Some(block_source) = &mut block.source {
-                block_source.file.path = Some(source.target.path.clone());
+                block_source.file.path = Some(target.path.clone());
             }
         }
-        let names = Names::for_source(&module, Some(&source.target), bindings)?;
+        let names = Names::for_source(module, Some(target), bindings)?;
         let exports = module
             .structs
             .iter()
@@ -690,18 +752,19 @@ impl<'a> Graph<'a> {
                 )
             })
             .collect();
-        self.append(&module, &names)?;
+        self.append(module, &names)?;
         self.declaration_orders.extend(names.order);
         self.linked.library_modules.insert(
-            source.target.subject.clone(),
+            target.subject.clone(),
             LibraryModuleInfo {
-                path: source.target.path.clone(),
+                path: target.path.clone(),
                 allow_block_reset_signal: module.allow_block_reset_signal,
                 require_block_timing: module.require_block_timing,
+                require_define_before_use: module.require_define_before_use,
             },
         );
         Ok(Library {
-            subject: source.target.subject.clone(),
+            subject: target.subject.clone(),
             exports,
             depth,
         })
@@ -809,18 +872,21 @@ impl<'a> Graph<'a> {
         Ok(())
     }
 
-    /// Imported templates distinguish calls from comparisons and struct
-    /// type arguments from value arguments.
-    fn parse_with_bindings(
+    /// Imported declarations distinguish calls from comparisons, type arguments
+    /// from values, and a slice bound from a literal annotation in `x[A:4]`.
+    fn import_grammar(
         &mut self,
         source: &str,
-        target: Option<&BxUse>,
         uses: &[UsePath],
         bindings: &BTreeMap<String, Binding>,
-    ) -> Result<Module, String> {
+    ) -> Result<parser::ImportGrammar, String> {
         let mut names = BTreeMap::new();
         let mut type_structs = BTreeMap::new();
-        if source.contains('<') || source.contains("to_bits") && source.contains("::") {
+        let mut unresolved = BTreeSet::new();
+        if source.contains('<')
+            || source.contains('[')
+            || (source.contains("to_bits") || source.contains("from_bits")) && source.contains("::")
+        {
             for path in uses {
                 let head = path.binding().expect("validated use");
                 match &bindings[head] {
@@ -846,44 +912,24 @@ impl<'a> Graph<'a> {
                         }
                     }
                     Binding::Dslx(_) => {
-                        self.lookup
-                            .native
-                            .parser_bindings(path, &mut names, &mut type_structs)?
+                        let found = self.lookup.native.parser_bindings(
+                            path,
+                            &mut names,
+                            &mut type_structs,
+                        )?;
+                        if !found && self.editor.is_some() {
+                            unresolved.insert(head.to_owned());
+                        }
                     }
                 }
             }
         }
-        let native_map_import = matches!(bindings.get("map"), Some(Binding::Dslx(_)));
-        let parsed = parser::parse_with_imports_diagnostic(
-            source,
-            &names,
-            &type_structs,
-            native_map_import,
-            self.editor.is_some(),
-            self.retain_sources,
-        );
-        self.parsed_module(parsed, target)
-    }
-
-    /// Preserve statement ranges under the same qualified names used by
-    /// checking.
-    fn parsed_module(
-        &self,
-        parsed: Result<parser::ParsedModule, parser::SyntaxError>,
-        target: Option<&BxUse>,
-    ) -> Result<Module, String> {
-        let parsed =
-            parsed.map_err(|error| self.syntax_error(error, target.map(|t| t.path.as_path())))?;
-        if let Some(editor) = self.editor {
-            let subject = target.map(|t| t.subject.as_str());
-            editor.body_spans.borrow_mut().extend(
-                parsed
-                    .body_spans
-                    .into_iter()
-                    .map(|(owner, spans)| (qualified(subject, &owner), spans)),
-            );
-        }
-        Ok(parsed.module)
+        Ok(parser::ImportGrammar {
+            templates: names,
+            type_structs,
+            unresolved,
+            native_map_import: matches!(bindings.get("map"), Some(Binding::Dslx(_))),
+        })
     }
 
     fn syntax_error(&self, error: parser::SyntaxError, file: Option<&Path>) -> String {
@@ -927,6 +973,7 @@ impl<'a> Graph<'a> {
         Ok(SourceImports {
             libraries: linked.then_some(self.linked),
             native: self.lookup.native,
+            native_session: None,
             declaration_orders: self.declaration_orders,
         })
     }
@@ -970,16 +1017,13 @@ impl Graph<'_> {
     /// snapshot.
     fn parse_root(&mut self, source: &str) -> Result<(Module, BTreeMap<String, Binding>), String> {
         if !source.contains("use") {
-            let module = if self.editor.is_some() {
-                self.parsed_module(parser::parse_module_diagnostic(source), None)?
-            } else {
-                parser::parse_module_tracking(source, self.retain_sources)?
-            };
+            let module = parser::parse_module_tracking(source, self.retain_sources)?;
             return Ok((module, BTreeMap::new()));
         }
         let uses = parser::module_uses(source).map_err(|e| self.syntax_error(e, None))?;
         let bindings = self.bindings(uses.clone())?;
-        let module = self.parse_with_bindings(source, None, &uses, &bindings)?;
+        let grammar = self.import_grammar(source, &uses, &bindings)?;
+        let module = parser::parse_with_grammar(source, grammar, self.retain_sources)?;
         Ok((module, bindings))
     }
 }
@@ -1003,14 +1047,77 @@ pub(crate) fn read<'a>(
     read_root(source, graph, false)
 }
 
-/// Read an editor snapshot while retaining diagnostic locations and probed
-/// paths.
+/// Attach the snapshot before resolving BX vs DSLX uses or parsing any
+/// imported template arguments.
+pub(crate) fn read_in_session<'a>(
+    source: &str,
+    options: &'a ImportOptions<'a>,
+    sources: &'a mut SourceCache,
+    native: &'a mut NativeSession,
+) -> Result<(Module, SourceImports<'a>), String> {
+    let mut graph = Graph::new(options, None);
+    graph.lookup.native.set_source_cache(sources);
+    let (module, mut imports) = read_root(source, graph, false)?;
+    imports.native_session = Some(native);
+    Ok((module, imports))
+}
+
+/// Keep statement spans under the qualified names used by checking, while
+/// the source locations and AST retain their local spellings.
+fn parse_editor_module(
+    source: &str,
+    editor: &EditorFiles<'_>,
+    target: Option<&BxUse>,
+    resolve: impl FnOnce(&[UsePath]) -> Option<parser::ImportGrammar>,
+) -> Result<Located<Module>, LocationError> {
+    let path = target.map_or(editor.root, |t| t.path.as_path());
+    let tree = parser::parse_module_diagnostic(source, resolve, |error| {
+        editor.record_diagnostic(error.editor(path));
+    })?;
+    let subject = target.map(|t| t.subject.as_str());
+    editor.body_spans.borrow_mut().extend(
+        tree.value
+            .body_spans
+            .into_iter()
+            .map(|(owner, spans)| (qualified(subject, &owner), spans)),
+    );
+    Ok(Located {
+        value: tree.value.module,
+        locations: tree.locations,
+    })
+}
+
+/// Linking may fail independently of parsing the editor's own source.
+pub(crate) struct EditorRoot<'a> {
+    pub(crate) parsed: Located<Module>,
+    pub(crate) imports: Result<SourceImports<'a>, String>,
+}
+
+/// Resolve imports during the root parser's binding scan. Even when a
+/// dependency is broken, parse the root once with provisional syntax.
 pub(crate) fn read_editor<'a>(
     source: &str,
     options: &'a ImportOptions<'a>,
     editor: &'a EditorFiles<'a>,
-) -> Result<(Module, SourceImports<'a>), String> {
-    read_root(source, Graph::new(options, Some(editor)), false)
+) -> Result<EditorRoot<'a>, LocationError> {
+    let mut graph = Graph::new(options, Some(editor));
+    let mut bindings = Ok(BTreeMap::new());
+    let parsed = parse_editor_module(source, editor, None, |uses| {
+        let mut grammar = None;
+        bindings = graph.bindings(uses.to_vec()).and_then(|resolved| {
+            grammar = Some(graph.import_grammar(source, uses, &resolved)?);
+            Ok(resolved)
+        });
+        if let Err(error) = &bindings {
+            // Give the import failure precedence over any provisional syntax
+            // error.
+            editor.record_error(editor.root, error);
+        }
+        grammar
+    })?;
+    let imports =
+        bindings.and_then(|bindings| graph.finish(&parsed.value, bindings, false, BTreeSet::new()));
+    Ok(EditorRoot { parsed, imports })
 }
 
 /// Resolve the root's test bodies in their original import and declaration
@@ -1088,8 +1195,54 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{ImportOptions, MAX_ELABORATION_DEPTH, parse_source, read, read_for_tests};
-    use crate::ast::{BinaryOp, Expr, ScopeStatement, TestStmtKind, Type};
+    use super::{
+        ImportOptions, MAX_ELABORATION_DEPTH, Names, names, parse_source, read, read_for_tests,
+    };
+    use crate::ast::{BinaryOp, BindingPattern, Expr, ScopeStatement, Stmt, TestStmtKind, Type};
+
+    #[test]
+    fn qualification_preserves_library_let_name_tokens() -> Result<(), String> {
+        let source = r#"
+pub fn copy(x: u8) -> u8 { let y = x; y }
+pub block relay(clk, x: u8) -> u8 { let y = copy(x); y }
+"#;
+        let parsed = crate::parse_module_with_locations(source)?;
+        let names = Names::new(&parsed.value, Some("lib"), Default::default())?;
+        let linked = names::qualify(&parsed.value, &names)?;
+        let Expr::Scope { statements, .. } = &linked.functions[0].body else {
+            panic!("expected a function scope");
+        };
+        let ScopeStatement::Let(binding) = &statements[0] else {
+            panic!("expected a function let");
+        };
+        let BindingPattern::Name(local) = &binding.pattern else {
+            panic!("expected a named binding");
+        };
+        let Stmt::Let {
+            name: block_local,
+            value: Expr::Call { name, .. },
+            ..
+        } = &linked.blocks[0].statements[0]
+        else {
+            panic!("expected a block let calling copy");
+        };
+        assert_eq!(super::library_item(name), Some(("lib", "copy")));
+        let declarations: Vec<_> = parsed
+            .locations
+            .declarations
+            .keys()
+            .copied()
+            .filter(|&id| parsed.locations.word(source, id) == "y")
+            .collect();
+        assert_eq!(
+            declarations,
+            [
+                local.location.as_ref().unwrap().name_token,
+                block_local.location.as_ref().unwrap().name_token,
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_runs_check_forward_references_without_compiling_test_bodies() -> Result<(), String> {
@@ -1148,7 +1301,7 @@ pub type Word = u8;
 pub type Pred = bool;
 pub const VALUE = u8:4;
 pub fn double(x: Word) -> Word { x + x }
-#[test] fn private_test() { assert!(false); }
+#[test] fn private_test() { assert!(false, "private_test_ran"); }
 #[quickcheck] block private_property(x: bool) -> bool { x }
 "#,
         )?;
@@ -1185,7 +1338,7 @@ use lib::{Word, Pred, VALUE, double};
             panic!("expected a loop")
         };
         assert!(
-            matches!(&body[0].kind, TestStmtKind::Assign { value: Expr::Call { name, args }, .. } if name == "$bx$lib$double" && args == &[Expr::Name("VALUE".into())])
+            matches!(&body[0].kind, TestStmtKind::Assign { value: Expr::Call { name, args, .. }, .. } if name == "$bx$lib$double" && args == &[Expr::Name("VALUE".into())])
         );
         assert!(
             matches!(&statements[2].kind, TestStmtKind::AssertEq { expected: Expr::Name(name), .. } if name == "$bx$lib$VALUE")
@@ -1196,7 +1349,7 @@ use lib::{Word, Pred, VALUE, double};
         assert_eq!(signature.params[0].ty, Type::Named("$bx$lib$Word".into()));
         assert_eq!(signature.result, Type::Named("$bx$lib$Pred".into()));
         assert!(matches!(&property.statements[0].kind,
-            TestStmtKind::Let(binding) if matches!(&binding.value, Expr::Call { name, args }
+            TestStmtKind::Let(binding) if matches!(&binding.value, Expr::Call { name, args, .. }
                 if name == "$bx$lib$double" && args == &[Expr::Name("VALUE".into())])));
         assert!(matches!(&property.statements[1].kind,
             TestStmtKind::Property(Expr::Binary { left, .. })
@@ -1357,7 +1510,7 @@ fn word_size() -> u32 { zero!<Word>() }
 "#;
         let (_, imports) = read(source, &options, false)?;
         let parsed = crate::parse_module(source)?;
-        assert!(matches!(parsed.functions[1].body, Expr::Zero(_)));
+        assert!(matches!(parsed.functions[1].body, Expr::Zero { .. }));
         let linked = super::link(&parsed, &options)?.libraries.unwrap().module;
         assert_eq!(
             linked.functions,

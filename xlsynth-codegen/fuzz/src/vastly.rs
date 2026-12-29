@@ -3,13 +3,15 @@
 //! Replay a flat native-codegen block trace in Vastly's four-state RTL
 //! simulator.
 
+use std::collections::BTreeMap;
 use xlsynth_test_helpers::rtl_sim::Bindings;
 use xlsynth_vastly::{
-    Env, Signedness, State, Value4, compile_pipeline_module_without_spans, eval_combo_seeded,
-    irbits_to_value4, plan_combo_eval, step_pipeline_state_with_env,
+    ComboEvalPlan, CompiledComboModule, Env, Signedness, State, Value4, compile_combo_module,
+    compile_pipeline_module_without_spans, eval_combo_seeded, irbits_to_value4, plan_combo_eval,
+    step_pipeline_state_with_env,
 };
 
-use crate::semantics::Trace;
+use crate::semantics::{Sample, Trace};
 
 /// Binds one PIR stimulus to an RTL signal, rejecting width changes before
 /// Vastly can resize the value to match its declaration.
@@ -57,6 +59,55 @@ fn compare<'a>(
     Ok(())
 }
 
+/// Settle the data inputs against any current register state and check only
+/// the declared outputs, not the internal signals Vastly also returns.
+fn settle(
+    module: &CompiledComboModule,
+    plan: &ComboEvalPlan,
+    mut seed: Env,
+    cycle: usize,
+    sample: &Sample,
+) -> Result<BTreeMap<String, Value4>, String> {
+    if module.input_ports.len() != sample.inputs.len() {
+        return Err(format!(
+            "cycle {cycle}: RTL has {} inputs, trace has {}",
+            module.input_ports.len(),
+            sample.inputs.len()
+        ));
+    }
+    for port in &module.input_ports {
+        seed.insert(
+            port.name.clone(),
+            drive(&sample.inputs, &port.name, port.width)?,
+        );
+    }
+    let settled = eval_combo_seeded(module, plan, &seed)
+        .map_err(|error| format!("cycle {cycle} Vastly combinational evaluation: {error:?}"))?;
+    compare(
+        cycle,
+        "outputs",
+        module
+            .output_ports
+            .iter()
+            .map(|port| (&port.name, &settled[&port.name])),
+        &sample.outputs,
+    )
+    .map_err(|error| format!("{error}; inputs: {:?}", sample.inputs))?;
+    Ok(settled)
+}
+
+/// Compare all outputs of a register-free block with a precomputed PIR trace.
+pub fn check_combo_trace(rtl: &str, trace: &Trace) -> Result<(), String> {
+    let module = compile_combo_module(rtl)
+        .map_err(|error| format!("Vastly could not compile RTL: {error:?}"))?;
+    let plan = plan_combo_eval(&module)
+        .map_err(|error| format!("Vastly could not schedule combinational logic: {error:?}"))?;
+    for (index, sample) in trace.samples.iter().enumerate() {
+        settle(&module, &plan, Env::new(), index, sample)?;
+    }
+    Ok(())
+}
+
 /// Drives independently supplied register state and named inputs through the
 /// emitted RTL. Each edge consumes the simulator's own previous register state.
 pub fn check_rtl_trace(rtl: &str, trace: &Trace) -> Result<(), String> {
@@ -80,22 +131,9 @@ pub fn check_rtl_trace(rtl: &str, trace: &Trace) -> Result<(), String> {
         *value = drive(&trace.initial_state, name, value.width)?.into_signedness(value.signedness);
     }
     for (cycle, sample) in trace.samples.iter().enumerate() {
-        if module.combo.input_ports.len() != sample.inputs.len() {
-            return Err(format!(
-                "cycle {cycle}: RTL has {} inputs, trace has {}",
-                module.combo.input_ports.len(),
-                sample.inputs.len()
-            ));
-        }
         let mut seed = Env::new();
         for (name, value) in &state {
             seed.insert(name.clone(), value.clone());
-        }
-        for port in &module.combo.input_ports {
-            seed.insert(
-                port.name.clone(),
-                drive(&sample.inputs, &port.name, port.width)?,
-            );
         }
         // Native block RTL only uses its clock for the edge. Settle once with
         // old Q before executing the nonblocking register assignments.
@@ -103,19 +141,7 @@ pub fn check_rtl_trace(rtl: &str, trace: &Trace) -> Result<(), String> {
             module.clk_name.clone(),
             Value4::from_u64(1, Signedness::Unsigned, 1),
         );
-        let settled = eval_combo_seeded(&module.combo, &plan, &seed)
-            .map_err(|error| format!("cycle {cycle} Vastly combinational evaluation: {error:?}"))?;
-        compare(
-            cycle,
-            "outputs",
-            module
-                .combo
-                .output_ports
-                .iter()
-                .map(|port| (&port.name, &settled[&port.name])),
-            &sample.outputs,
-        )
-        .map_err(|error| format!("{error}; inputs: {:?}", sample.inputs))?;
+        let settled = settle(&module.combo, &plan, seed, cycle, sample)?;
 
         let expected = sample
             .next_state

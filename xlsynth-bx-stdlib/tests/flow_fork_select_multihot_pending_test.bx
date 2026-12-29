@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_fork_select_multihot_pending_block::flow_fork_select_multihot_pending;
+
+#[test]
+block staggered_and_back_to_back() {
+    reg valid: bool;
+    reg selected: u4;
+    reg ready: u4;
+    let fork = flow_fork_select_multihot_pending<4>(valid, selected, ready);
+    let ports = (fork.push_ready, fork.pop_valid);
+    tick!(rst: true);
+
+    // Lane 1 is never selected. The other three are never ready together.
+    valid := true;
+    selected := 0b1101;
+    ready := 0b0011;
+    assert_eq(ports, (false, 0b1101));
+    tick!();
+    // Lane 0 stays ready but cannot take a second copy.
+    assert_eq(ports, (false, 0b1100));
+    tick!();
+    ready := 0b1000;
+    assert_eq(ports, (false, 0b1100));
+    tick!();
+    ready := 0b0100;
+    assert_eq(ports, (true, 0b0100));
+    tick!();
+
+    // The same mask now denotes a fresh transaction on every cycle.
+    ready := 0b1101;
+    assert_eq(ports, (true, 0b1101));
+    tick!();
+    assert_eq(ports, (true, 0b1101));
+    tick!();
+    selected := 0;
+    ready := 0;
+    assert_eq(ports, (true, 0));
+    tick!();
+    valid := false;
+    selected := 0b1111;
+    assert_eq(ports, (false, 0));
+}
+
+#[test]
+block reset_partial_delivery() {
+    reg ready: u3;
+    let fork = flow_fork_select_multihot_pending<3>(true, 0b111, ready);
+    let ports = (fork.push_ready, fork.pop_valid);
+    tick!(rst: true);
+    ready := 0b001;
+    assert_eq(ports, (false, 0b111));
+    tick!();
+    ready := 0b010;
+    assert_eq(ports, (false, 0b110));
+    tick!(rst: true);
+    // Neither the earlier acceptance nor the one on the reset edge survives.
+    ready := 0b111;
+    assert_eq(ports, (true, 0b111));
+}

@@ -735,6 +735,30 @@ impl IrValue {
         }))
     }
 
+    /// Apply an XLS array update, copying only shared arrays along the path.
+    /// An empty path replaces the whole value. An out-of-bounds index leaves
+    /// it unchanged. The replacement must have the selected element's type.
+    pub fn update_array(&mut self, indices: &[usize], value: Self) -> Result<(), ValueError> {
+        let mut target = self;
+        for &index in indices {
+            let Self::Array(array) = target else {
+                return Err(ValueError("array update indexes a non-array value".into()));
+            };
+            if index >= array.elements.len() {
+                return Ok(());
+            }
+            target = &mut Arc::make_mut(&mut array.elements)[index];
+        }
+        let expected = target.type_();
+        if value.type_() != expected {
+            return Err(ValueError(format!(
+                "array update value does not match expected type {expected}"
+            )));
+        }
+        *target = value;
+        Ok(())
+    }
+
     pub fn from_bits(bits: &IrBits) -> Self {
         Self::Bits(bits.clone())
     }
@@ -749,7 +773,36 @@ impl IrValue {
     /// element types of empty arrays. Callers can compare the parsed type
     /// against their interface to diagnose any mismatches.
     pub fn parse_typed_with_hint(text: &str, hint: Option<&Type>) -> Result<Self, ValueError> {
-        let mut parser = TypedValueParser::new(text);
+        Self::parse_typed_with_limits(text, hint, usize::MAX, usize::MAX)
+    }
+
+    /// Bound recursive aggregate parsing and the total bit storage requested
+    /// by typed literals, including widths encoded in a few decimal digits.
+    /// With finite limits, hinted arrays may not exceed their declared length:
+    /// even a zero-bit element can own a large type descriptor.
+    pub fn parse_typed_with_limits(
+        text: &str,
+        hint: Option<&Type>,
+        max_depth: usize,
+        mut max_bits: usize,
+    ) -> Result<Self, ValueError> {
+        Self::parse_typed_with_budget(text, hint, max_depth, &mut max_bits)
+    }
+
+    /// Share one bit budget across separately parsed values in a named record.
+    pub(crate) fn parse_typed_with_budget(
+        text: &str,
+        hint: Option<&Type>,
+        max_depth: usize,
+        remaining_bits: &mut usize,
+    ) -> Result<Self, ValueError> {
+        let mut parser = TypedValueParser {
+            text,
+            offset: 0,
+            remaining_depth: max_depth,
+            remaining_bits: *remaining_bits,
+            bound_arrays: max_depth != usize::MAX || *remaining_bits != usize::MAX,
+        };
         let value = parser.parse_value(hint)?;
         parser.skip_whitespace();
         if !parser.is_at_end() {
@@ -757,6 +810,9 @@ impl IrValue {
                 "unexpected trailing text in typed value: {:?}",
                 parser.remaining()
             )));
+        }
+        if *remaining_bits != usize::MAX {
+            *remaining_bits = parser.remaining_bits;
         }
         Ok(value)
     }
@@ -1000,21 +1056,31 @@ fn group_from_right(digits: &str) -> String {
     groups.join("_")
 }
 
+/// Cursor and remaining resource limits for a single typed value.
 struct TypedValueParser<'a> {
     text: &'a str,
     offset: usize,
+    remaining_depth: usize,
+    remaining_bits: usize,
+    bound_arrays: bool,
 }
 
 impl<'a> TypedValueParser<'a> {
-    fn new(text: &'a str) -> Self {
-        Self { text, offset: 0 }
-    }
-
     fn parse_value(&mut self, hint: Option<&Type>) -> Result<IrValue, ValueError> {
         self.skip_whitespace();
         match self.peek_char() {
-            Some('[') => self.parse_array(hint),
-            Some('(') => self.parse_tuple(hint),
+            Some(c @ ('[' | '(')) => {
+                self.remaining_depth = self.remaining_depth.checked_sub(1).ok_or_else(|| {
+                    ValueError("typed value exceeds the nesting limit".to_owned())
+                })?;
+                let result = if c == '[' {
+                    self.parse_array(hint)
+                } else {
+                    self.parse_tuple(hint)
+                };
+                self.remaining_depth += 1;
+                result
+            }
             Some(_) if self.remaining().starts_with("token") => {
                 self.offset += "token".len();
                 Ok(IrValue::Token)
@@ -1028,9 +1094,9 @@ impl<'a> TypedValueParser<'a> {
     }
 
     fn parse_array(&mut self, hint: Option<&Type>) -> Result<IrValue, ValueError> {
-        let element_hint = match hint {
-            Some(Type::Array(array)) => Some(array.element_type.as_ref()),
-            _ => None,
+        let (element_hint, limit) = match hint {
+            Some(Type::Array(array)) => (Some(array.element_type.as_ref()), array.element_count),
+            _ => (None, usize::MAX),
         };
         self.expect_char('[')?;
         self.skip_whitespace();
@@ -1044,6 +1110,11 @@ impl<'a> TypedValueParser<'a> {
         }
         let mut elements = Vec::new();
         loop {
+            if self.bound_arrays && elements.len() == limit {
+                return Err(ValueError(format!(
+                    "array exceeds the expected length of {limit}"
+                )));
+            }
             elements.push(self.parse_value(element_hint)?);
             self.skip_whitespace();
             if self.consume_char(']') {
@@ -1088,6 +1159,10 @@ impl<'a> TypedValueParser<'a> {
         let width = width_text
             .parse::<usize>()
             .map_err(|error| ValueError(format!("invalid bits width {width_text:?}: {error}")))?;
+        self.remaining_bits = self
+            .remaining_bits
+            .checked_sub(width)
+            .ok_or_else(|| ValueError("typed value exceeds the bit storage limit".to_owned()))?;
         self.expect_char(']')?;
         self.expect_char(':')?;
         self.skip_whitespace();
@@ -1262,6 +1337,34 @@ mod tests {
             nested.type_(),
             Type::new_array(Type::new_array(Type::Bits(8), 0), 2)
         );
+    }
+
+    #[test]
+    fn array_update_detaches_only_the_modified_path() -> Result<(), ValueError> {
+        let row = IrValue::make_array(&[IrValue::bool(false), IrValue::bool(true)])?;
+        let original = IrValue::make_array(&[row.clone(), row.clone()])?;
+        let mut updated = original.clone();
+        updated.update_array(&[1, 0], IrValue::bool(true))?;
+        let rows = updated.as_elements()?;
+        assert_eq!(original.as_elements()?, &[row.clone(), row.clone()]);
+        assert_eq!(rows[0].as_elements()?.as_ptr(), row.as_elements()?.as_ptr());
+        assert_eq!(
+            rows[1].as_elements()?,
+            &[IrValue::bool(true), IrValue::bool(true)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn array_update_preserves_element_types_and_ignores_out_of_bounds() -> Result<(), ValueError> {
+        let row = IrValue::make_array(&[IrValue::bool(false)])?;
+        let mut a = IrValue::make_array(std::slice::from_ref(&row))?;
+        a.update_array(&[0, usize::MAX], IrValue::bool(true))?;
+        assert!(a.update_array(&[0], IrValue::bool(true)).is_err());
+        assert!(a.update_array(&[0, 0, 0], IrValue::bool(true)).is_err());
+        assert!(a.update_array(&[], IrValue::make_token()).is_err());
+        assert_eq!(a.as_elements()?, &[row]);
+        Ok(())
     }
 
     #[test]

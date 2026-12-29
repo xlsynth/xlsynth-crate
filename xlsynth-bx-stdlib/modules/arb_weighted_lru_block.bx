@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use arb_weight::weight_width;
+use arb_weighted_lru::{State, init, transfer};
+
+pub struct Output<N: u32> { grant: bits[N] }
+
+// Expose the order and balances for induction. The synchronous reset
+// edge restores lower-index priority and clears every balance.
+pub block arb_weighted_lru_core<N: u32, MAX_WEIGHT: u32, MAX_ACCUMULATED_WEIGHT: u32>
+    (clk, enable_priority_update: bool, request: bits[N], request_weight: bits[weight_width(MAX_WEIGHT)][N])
+    -> (State<N, MAX_ACCUMULATED_WEIGHT>, bits[N]) {
+    reg state: State<N, MAX_ACCUMULATED_WEIGHT> = init<N, MAX_ACCUMULATED_WEIGHT>();
+    let (grant, next) = transfer<N, MAX_WEIGHT, MAX_ACCUMULATED_WEIGHT>(
+        state, enable_priority_update, request, request_weight);
+    state := next;
+    (state, grant)
+}
+
+// Grants are combinational, even during reset or while updates are disabled.
+// The singleton wires request to grant. An explicit reset port keeps its
+// interface identical to that of larger arbiters with clocked state.
+#[allow(combinational_block)]
+pub block br_arb_weighted_lru<N: u32 = {1}, MAX_WEIGHT: u32 = {1},
+                              MAX_ACCUMULATED_WEIGHT: u32 = {MAX_WEIGHT}>
+    (clk, rst, enable_priority_update: bool, request: bits[N], request_weight: bits[weight_width(MAX_WEIGHT)][N])
+    -> Output<N> {
+    const_assert!(N >= 1 && MAX_WEIGHT >= 1 && MAX_ACCUMULATED_WEIGHT >= MAX_WEIGHT);
+    let (_, grant) = const if N == 1 {
+        (init<N, MAX_ACCUMULATED_WEIGHT>(), request)
+    } else {
+        arb_weighted_lru_core<N, MAX_WEIGHT, MAX_ACCUMULATED_WEIGHT>(
+            enable_priority_update, request, request_weight)
+    };
+    Output<N> { grant }
+}

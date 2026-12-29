@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 
 use crate::ir::{Fn, Instantiation, Node, NodeGraph, NodePayload, NodeRef, Register, Type};
+use crate::validity::ValidityRule;
 
 /// A block-local electrical net referenced by port nodes, child bindings, and
 /// local accesses.
@@ -45,6 +46,9 @@ pub struct Block {
     pub reset: Option<BlockReset>,
     pub registers: Vec<Register>,
     pub instantiations: Vec<Instantiation>,
+    /// Unproven payload guards. Export separately with
+    /// [`crate::validity::catalog`] when writing standard XLS IR.
+    pub validity: Vec<ValidityRule>,
 }
 
 /// The read and write nodes for each declared register in an unchanged block.
@@ -144,11 +148,7 @@ impl Block {
 
     /// Collects the names already in use when adding ports or inlining nodes.
     pub fn occupied_names(&self) -> HashSet<String> {
-        let mut names: HashSet<_> = self
-            .nodes
-            .iter()
-            .filter_map(|node| node.name.clone())
-            .collect();
+        let mut names = self.occupied_node_names();
         names.extend(self.clock_port_name().map(str::to_owned));
         names.extend(self.registers.iter().map(|reg| reg.name.clone()));
         names.extend(
@@ -157,20 +157,6 @@ impl Block {
                 .map(|instance| instance.name.clone()),
         );
         names.extend(self.inout_nets.iter().map(|net| net.name.clone()));
-        for node in &self.nodes {
-            match &node.payload {
-                NodePayload::InputPort { name, .. }
-                | NodePayload::ExtInoutPort { name, .. }
-                | NodePayload::OutputPort { name, .. }
-                | NodePayload::Assert { label: name, .. }
-                | NodePayload::Cover { label: name, .. } => {
-                    names.insert(name.clone());
-                }
-                _ => {
-                    // Other operations have no additional module-scoped names.
-                }
-            }
-        }
         names
     }
 
@@ -232,6 +218,7 @@ impl Block {
             reset: None,
             registers: Vec::new(),
             instantiations: Vec::new(),
+            validity: Vec::new(),
         };
         for node_ref in function.params {
             let node = block.get_node_mut(node_ref);
@@ -283,7 +270,7 @@ impl Block {
                 let node_ref = NodeRef {
                     index: block.nodes.len(),
                 };
-                let text_id = block.next_node_id()?;
+                let text_id = crate::ir_utils::next_node_text_id(&block.nodes);
                 block.nodes.push(Node {
                     text_id,
                     name: None,
@@ -325,6 +312,7 @@ impl Block {
             reset: None,
             registers: Vec::new(),
             instantiations: Vec::new(),
+            validity: Vec::new(),
         }
     }
 
@@ -442,22 +430,12 @@ impl Block {
         Ok(())
     }
 
-    fn next_node_id(&self) -> Result<usize, String> {
-        self.nodes
-            .iter()
-            .map(|node| node.text_id)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| "block node IDs overflow usize".to_string())
-    }
-
     /// Appends an input node and records it at the end of the port order.
     pub fn add_input_port(&mut self, name: &str, ty: Type) -> Result<NodeRef, String> {
         self.check_new_port_name(name)?;
         ty.checked_bit_count()
             .ok_or_else(|| "input type width overflows usize".to_string())?;
-        let text_id = self.next_node_id()?;
+        let text_id = crate::ir_utils::next_node_text_id(&self.nodes);
         let port = NodeRef {
             index: self.nodes.len(),
         };
@@ -486,7 +464,7 @@ impl Block {
         {
             return Err(format!("output source node {} is invalid", value.index));
         }
-        let text_id = self.next_node_id()?;
+        let text_id = crate::ir_utils::next_node_text_id(&self.nodes);
         let port = NodeRef {
             index: self.nodes.len(),
         };

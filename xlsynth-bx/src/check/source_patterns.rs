@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
+//! Check lexical source rules before specialization and folding erase bindings.
+
+use super::{
+    BUILTIN_PREFIX, CheckFailure, Declarations, ImportResolver, MAX_ELABORATION_DEPTH,
+    MAX_TYPE_SIZE,
+};
 use crate::ast::SourceNode::{Annotation, Expression, Statement, TestStatement};
 use crate::ast::{
-    CallbackParam, Expr, MatchArm, MatchPattern, Module, Param, ParametricBinding, ScopeStatement,
-    SourceNode, Stmt, Type, TypeParametricDeclaration,
+    Block, CallParametricRef, Expr, Function, MatchArm, MatchPattern, Module, Param,
+    ParametricBinding, ScopeStatement, ScopedSourceNodes, SourceNode, Stmt, TestDecl, TestKind,
+    Type,
 };
+use crate::warnings::BxWarningKind;
 use std::collections::HashSet;
 
 /// Bound match patterns throughout a supplied AST before any recursive clones.
@@ -78,8 +85,8 @@ pub(super) fn validate_tuple_pattern_bindings(arms: &[MatchArm]) -> Result<(), S
     Ok(())
 }
 
-/// Retain helper operands for declarations, assertions, ranges and
-/// compile-time match subjects.
+/// Retain helper operands for declarations, assertions, ranges,
+/// compile-time match subjects and static slice bounds.
 pub(super) fn needs_constexpr_operands(module: &Module, include_tests: bool) -> bool {
     if !module.const_asserts.is_empty() {
         return true;
@@ -89,7 +96,9 @@ pub(super) fn needs_constexpr_operands(module: &Module, include_tests: bool) -> 
         if matches!(
             node,
             Statement(Stmt::ConstAssert(_))
-                | Expression(Expr::Range { .. } | Expr::ConstMatch { .. })
+                | Expression(
+                    Expr::Range { .. } | Expr::ConstMatch { .. } | Expr::StaticSlice { .. }
+                )
         ) {
             return true;
         }
@@ -110,53 +119,223 @@ pub(super) fn needs_constexpr_operands(module: &Module, include_tests: bool) -> 
     false
 }
 
-/// Source roots for checking an AST, including the procedural harnesses when
+/// Functions and blocks can shadow builtins with their callback parameters;
+/// other declarations only see the module namespace.
+enum Owner<'a> {
+    Function(&'a Function),
+    Block(&'a Block),
+    Test(&'a TestDecl),
+    Item(&'static str, &'a str),
+}
+
+/// A signature sees only the callbacks already declared to its left.
+enum Region<'a> {
+    Signature(&'a HashSet<&'a str>),
+    Body,
+}
+
+/// Check the defining scope once, including unused templates. An allowance
+/// at a call site must not change the rules for its callee.
+pub(super) fn check_source_allowances(
+    module: &Module,
+    include_tests: bool,
+    decls: &Declarations<'_>,
+    resolver: &ImportResolver,
+) -> Result<(), CheckFailure> {
+    let has_array_size_fn = module.functions.iter().any(|f| f.name == "array_size")
+        || module.externs.iter().any(|f| f.name == "array_size");
+    visit_declarations(module, include_tests, |owner, region, roots| {
+        let (kind, name, callbacks) = match owner {
+            Owner::Block(b) => ("block", b.name.as_str(), b.callback_params.as_slice()),
+            Owner::Function(f) => ("fn", f.name.as_str(), f.callback_params.as_slice()),
+            Owner::Test(test) => ("test", test.name.as_str(), [].as_slice()),
+            Owner::Item(kind, name) => (kind, name, [].as_slice()),
+        };
+        let allowances = module.declaration_allowances.get(name);
+        let allowed = |rule| {
+            matches!(owner, Owner::Block(b) if b.allowed_warnings.contains(&rule))
+                || allowances.is_some_and(|a| a.contains(&rule))
+        };
+        let allow_let = allowed(BxWarningKind::LocalLetAsConst);
+        let allow_slices = allowed(BxWarningKind::StaticSlices);
+        if allow_let && allow_slices {
+            return Ok(());
+        }
+        let position = decls.positions.get(name).copied();
+        let (at, shadowed) = match region {
+            Region::Signature(prefix) => (
+                position.map(|p| p.saturating_sub(1)),
+                prefix.contains("array_size"),
+            ),
+            Region::Body => {
+                let forward = matches!(
+                    owner,
+                    Owner::Block(_)
+                        | Owner::Test(TestDecl {
+                            kind: TestKind::Block,
+                            ..
+                        })
+                );
+                (
+                    if forward { None } else { position },
+                    callbacks.iter().any(|c| c.name == "array_size"),
+                )
+            }
+        };
+        // Mirror function_call: a block body can see later functions, but
+        // a later type (including a linked DSLX use) leaves the builtin
+        // visible.
+        let builtin = |callee: &str| {
+            if shadowed {
+                return false;
+            }
+            if !decls.visible(callee, at) {
+                return callee == "array_size";
+            }
+            match resolver.lookup(callee) {
+                Ok(Some((subject, member))) => {
+                    !decls.visible(callee, position) && resolver.has_public_type(&subject, &member)
+                }
+                Ok(None) => callee == "array_size" && !has_array_size_fn,
+                Err(_) => false, // Leave invalid use bindings to ordinary name resolution.
+            }
+        };
+        let mut nodes = ScopedSourceNodes::default();
+        nodes.extend(roots.iter().rev().copied());
+        while let Some(node) = nodes.next_with(&|expr| array_size_operand(expr, builtin)) {
+            let reason = match node {
+                Expression(Expr::StaticSlice { .. }) if !allow_slices => format!(
+                    "static slices require #[allow({})]; prefer a width slice such as x[start+:u8]",
+                    BxWarningKind::StaticSlices.name()
+                ),
+                Expression(Expr::Name(binding)) if !allow_let && nodes.is_captured_let(binding) => {
+                    format!(
+                        "compile-time expression captures let binding '{binding}'; use a const binding or #[allow({})]",
+                        BxWarningKind::LocalLetAsConst.name()
+                    )
+                }
+                _ => continue,
+            };
+            return Err(CheckFailure::declaration(
+                name,
+                format!("{kind} '{name}': {reason}"),
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// Only the builtin reads an array's shape without reading the array value.
+fn array_size_operand(expr: &Expr, builtin_visible: impl Fn(&str) -> bool) -> Option<&Expr> {
+    let (callee, args) = match expr {
+        Expr::Call { name, args, .. } => (name, args),
+        Expr::ParametricCall {
+            name,
+            args,
+            parametrics,
+            ..
+        } if parametrics.is_empty() => (name, args),
+        _ => return None,
+    };
+    let [array] = args.as_slice() else {
+        return None;
+    };
+    let spelling = crate::bx_import::library_item(callee).map_or(callee.as_str(), |(_, name)| name);
+    (callee.strip_prefix(BUILTIN_PREFIX) == Some("array_size")
+        || spelling == "array_size" && builtin_visible(callee))
+    .then_some(array)
+}
+
+/// Source roots for checking an AST, including procedural harnesses when
 /// enabled.
 fn module_nodes(module: &Module, include_tests: bool) -> Vec<SourceNode<'_>> {
     let mut pending = Vec::new();
-    pending.extend(
-        module
-            .type_aliases
-            .iter()
-            .map(|alias| Annotation(&alias.ty)),
-    );
+    let Ok(()) = visit_declarations(module, include_tests, |_, _, roots| {
+        pending.extend_from_slice(roots);
+        Ok::<_, std::convert::Infallible>(())
+    });
+    pending
+}
+
+/// Present roots in lexical order so block statements and their output
+/// share one scope, but subsequent declarations start fresh.
+fn visit_declarations<'a, E>(
+    module: &'a Module,
+    include_tests: bool,
+    mut visit: impl FnMut(Owner<'a>, Region<'_>, &[SourceNode<'a>]) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut pending = Vec::new();
+    for alias in &module.type_aliases {
+        visit(
+            Owner::Item("type", &alias.name),
+            Region::Body,
+            &[Annotation(&alias.ty)],
+        )?;
+    }
     for def in &module.structs {
         pending.extend(def.fields.iter().map(|p| Annotation(&p.ty)));
         pending.extend(parametrics(&def.value_parametrics));
+        visit(Owner::Item("struct", &def.name), Region::Body, &pending)?;
+        pending.clear();
     }
     for def in &module.enums {
         pending.extend(def.underlying.iter().map(Annotation));
         pending.extend(def.members.iter().map(|m| Expression(&m.value)));
+        visit(Owner::Item("enum", &def.name), Region::Body, &pending)?;
+        pending.clear();
     }
     for def in &module.constants {
         pending.extend(def.ty.iter().map(Annotation));
         pending.push(Expression(&def.value));
+        visit(Owner::Item("const", &def.name), Region::Body, &pending)?;
+        pending.clear();
     }
-    pending.extend(
-        module
-            .const_asserts
-            .values()
-            .map(|a| Expression(&a.predicate)),
-    );
+    for (label, assertion) in &module.const_asserts {
+        visit(
+            Owner::Item("const_assert!", label),
+            Region::Body,
+            &[Expression(&assertion.predicate)],
+        )?;
+    }
+    let no_callbacks = HashSet::new();
     for f in &module.externs {
         pending.extend(signature(&f.params, &f.result));
+        visit(
+            Owner::Item("extern fn", &f.name),
+            Region::Signature(&no_callbacks),
+            &pending,
+        )?;
+        pending.clear();
     }
     for f in &module.functions {
-        pending.extend(signature(&f.params, &f.result));
-        pending.extend(callbacks(&f.callback_params));
-        pending.extend(parametrics(&f.value_parametrics));
-        pending.extend(type_defaults(&f.type_parametric_declarations));
-        pending.push(Expression(&f.body));
+        visit_signature(
+            f.all_parametric_bindings(),
+            &f.params,
+            &f.result,
+            |prefix, roots| visit(Owner::Function(f), Region::Signature(prefix), roots),
+        )?;
+        visit(Owner::Function(f), Region::Body, &[Expression(&f.body)])?;
     }
     for b in &module.extern_blocks {
         pending.extend(signature(&b.params, &b.result));
+        visit(
+            Owner::Item("extern block", &b.name),
+            Region::Signature(&no_callbacks),
+            &pending,
+        )?;
+        pending.clear();
     }
     if include_tests {
         for test in &module.tests {
-            pending.extend(test.statements.iter().map(TestStatement));
             if let Some(q) = &test.quickcheck {
                 pending.extend(signature(&q.params, &q.result));
             }
+            if let Some(function) = &test.function {
+                pending.push(Expression(&function.body));
+            }
+            pending.extend(test.statements.iter().map(TestStatement));
+            visit(Owner::Test(test), Region::Body, &pending)?;
+            pending.clear();
         }
     }
     for b in module.blocks.iter().chain(
@@ -166,14 +345,18 @@ fn module_nodes(module: &Module, include_tests: bool) -> Vec<SourceNode<'_>> {
             .filter(|_| include_tests)
             .map(|i| &i.block),
     ) {
-        pending.extend(signature(&b.params, &b.result));
-        pending.extend(callbacks(&b.callback_params));
-        pending.extend(parametrics(&b.value_parametrics));
-        pending.extend(type_defaults(&b.type_parametric_declarations));
+        visit_signature(
+            b.all_parametric_bindings(),
+            &b.params,
+            &b.result,
+            |prefix, roots| visit(Owner::Block(b), Region::Signature(prefix), roots),
+        )?;
         pending.extend(b.statements.iter().map(Statement));
         pending.push(Expression(&b.output));
+        visit(Owner::Block(b), Region::Body, &pending)?;
+        pending.clear();
     }
-    pending
+    Ok(())
 }
 
 fn signature<'a>(params: &'a [Param], result: &'a Type) -> impl Iterator<Item = SourceNode<'a>> {
@@ -183,17 +366,37 @@ fn signature<'a>(params: &'a [Param], result: &'a Type) -> impl Iterator<Item = 
         .chain([Annotation(result)])
 }
 
-fn callbacks(formals: &[CallbackParam]) -> impl Iterator<Item = SourceNode<'_>> {
-    formals
-        .iter()
-        .flat_map(|c| c.params.iter().chain([&c.result]).map(Annotation))
-}
-
-fn type_defaults(formals: &[TypeParametricDeclaration]) -> impl Iterator<Item = SourceNode<'_>> {
-    formals
-        .iter()
-        .filter_map(|p| p.default.as_ref())
-        .map(Annotation)
+/// A callback enters scope after its own signature, before later defaults.
+fn visit_signature<'a, E>(
+    formals: impl Iterator<Item = CallParametricRef<'a>>,
+    params: &'a [Param],
+    result: &'a Type,
+    mut visit: impl FnMut(&HashSet<&'a str>, &[SourceNode<'a>]) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut prefix = HashSet::new();
+    let mut roots = Vec::new();
+    for formal in formals {
+        match formal {
+            CallParametricRef::Type(_, decl) => roots.extend(decl.default.iter().map(Annotation)),
+            CallParametricRef::Value(value) => {
+                roots.extend(parametrics(std::slice::from_ref(value)))
+            }
+            CallParametricRef::Callback(callback) => {
+                roots.extend(
+                    callback
+                        .params
+                        .iter()
+                        .chain([&callback.result])
+                        .map(Annotation),
+                );
+                visit(&prefix, &roots)?;
+                roots.clear();
+                prefix.insert(callback.name.as_str());
+            }
+        }
+    }
+    roots.extend(signature(params, result));
+    visit(&prefix, &roots)
 }
 
 fn parametrics(formals: &[ParametricBinding]) -> impl Iterator<Item = SourceNode<'_>> {

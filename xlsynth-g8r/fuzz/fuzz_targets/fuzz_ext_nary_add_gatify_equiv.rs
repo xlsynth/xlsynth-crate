@@ -11,8 +11,7 @@ use xlsynth_g8r::aig_serdes::gate2ir;
 use xlsynth_g8r::gatify::ir2gate::{self, GatifyOptions};
 #[cfg(feature = "has-bitwuzla")]
 use xlsynth_g8r_fuzz::fuzz_bitwuzla_options;
-use xlsynth_pir::desugar_extensions::emit_package_as_xls_ir_text;
-use xlsynth_pir::ir::{self, ExtNaryAddArchitecture, Package, Type};
+use xlsynth_pir::ir::{self, ExtNaryAddArchitecture, IrFormat, Package, Type};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_verify;
 use xlsynth_pir::{FnBuilder, IrBits, IrValue, NaryAddOptions, NaryAddTerm};
@@ -130,10 +129,11 @@ fuzz_target!(|data: &[u8]| {
     // The in-process prover works over PIR functions, so we prove equivalence
     // against the exported/desugared XLS IR form of the same package.
     let export_start = Instant::now();
-    let exported_ir_text =
-        emit_package_as_xls_ir_text(&pkg).expect("exporting generated ext_nary_add IR should work");
+    let exported_ir_text = pkg
+        .emit_ir(IrFormat::XLS_COMPATIBLE)
+        .expect("exporting generated ext_nary_add IR should work");
     log::info!(
-        "emit_package_as_xls_ir_text completed in {:?} ({} bytes)",
+        "XLS-compatible IR emission completed in {:?} ({} bytes)",
         export_start.elapsed(),
         exported_ir_text.len()
     );

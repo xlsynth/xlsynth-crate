@@ -983,8 +983,29 @@ impl IncrementalSta<'_> {
                 _ => None,
             })
             .collect();
-        let mut queue = BTreeSet::from([(self.positions[i], i)]);
-        let mut affected = BTreeSet::from([i]);
+        let mut plan = self.prepare_loads(changed_loads, Some(i), undo)?;
+        work.rebuilt_instances = 1;
+        work.touched_nets = undo.nets.len();
+        plan.endpoints.extend(self.capture_endpoint[i]);
+        if constants_may_change {
+            plan.coverage = CoverageUpdate::Rescan;
+        }
+        Ok(plan)
+    }
+
+    /// Refresh both the replaced pins and all independently moved wires.
+    /// A displaced neighbor can invalidate a driver outside the resize cone.
+    fn prepare_loads(
+        &mut self,
+        changed_loads: BTreeSet<NormalizedBitIndex>,
+        resized: Option<usize>,
+        undo: &mut TransactionUndo,
+    ) -> Result<EditPlan> {
+        let mut queue: BTreeSet<_> = resized
+            .into_iter()
+            .map(|i| (self.positions[i], i))
+            .collect();
+        let mut affected: BTreeSet<_> = resized.into_iter().collect();
         for bit in changed_loads {
             if let Some(driver) = self.drivers[bit.index()] {
                 affected.insert(driver);
@@ -998,18 +1019,11 @@ impl IncrementalSta<'_> {
                 }
             }
         }
-        work.rebuilt_instances = 1;
-        work.touched_nets = undo.nets.len();
-        let endpoints = self.capture_endpoint[i].into_iter().collect();
         Ok(EditPlan {
             queue,
             affected,
-            endpoints,
-            coverage: if constants_may_change {
-                CoverageUpdate::Rescan
-            } else {
-                CoverageUpdate::Unchanged
-            },
+            endpoints: BTreeSet::new(),
+            coverage: CoverageUpdate::Unchanged,
         })
     }
 

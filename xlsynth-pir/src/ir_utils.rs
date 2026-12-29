@@ -4,8 +4,15 @@
 
 use crate::IrValue;
 use crate::ir::{self, Binop, Fn, NaryOp, Node, NodeGraph, NodePayload, NodeRef, Package, Type};
+use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// Content address used by the cone and MFFC manifests. Hash the final text
+/// because each output format can produce a different graph.
+pub fn ir_text_sha256(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
 
 /// Bitwise operations recognized when classifying trivial function bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,17 +168,15 @@ pub fn external_function_references(f: &Fn) -> BTreeSet<String> {
 /// Names referenced by call, map, and loop nodes in this function or block.
 /// Includes all stored nodes and keeps self-references for cycle validation.
 pub fn direct_function_references(graph: &NodeGraph) -> BTreeSet<&str> {
+    callees_in_node_order(graph).collect()
+}
+
+/// Enumerates call sites in storage order, independent of linker renaming.
+pub(crate) fn callees_in_node_order(graph: &NodeGraph) -> impl DoubleEndedIterator<Item = &str> {
     graph
         .nodes
         .iter()
-        .filter_map(|node| match &node.payload {
-            NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
-                Some(to_apply.as_str())
-            }
-            NodePayload::CountedFor { body, .. } => Some(body.as_str()),
-            _ => None,
-        })
-        .collect()
+        .filter_map(|node| node.payload.callee_name())
 }
 
 /// Returns true when `f` references another function via `invoke`, `map`, or
@@ -395,15 +400,7 @@ pub fn operands(payload: &NodePayload) -> Vec<NodeRef> {
 /// Block state and instantiation nodes are intentionally excluded:
 /// reachability of those nodes is determined by block-to-function conversion.
 pub fn is_observable_effect_root(payload: &NodePayload) -> bool {
-    matches!(
-        payload,
-        NodePayload::Assert { .. }
-            | NodePayload::Trace { .. }
-            | NodePayload::Cover { .. }
-            | NodePayload::Invoke { .. }
-            | NodePayload::Map { .. }
-            | NodePayload::CountedFor { .. }
-    )
+    payload.is_side_effecting() || payload.callee_name().is_some()
 }
 
 /// Orders every stored node after its operands using iterative DFS.
@@ -513,10 +510,6 @@ where
 {
     let n = graph.nodes.len();
     let mut dependencies = vec![Vec::new(); n];
-    let mut users = vec![Vec::new(); n];
-
-    // Record both directions once. Kosaraju's algorithm walks dependencies
-    // first, then walks these edges backwards to collect each component.
     for (index, node) in graph.nodes.iter().enumerate() {
         let node_ref = NodeRef { index };
         for dependency in operands(&node.payload)
@@ -530,7 +523,18 @@ where
                 });
             }
             dependencies[index].push(dependency.index);
-            users[dependency.index].push(index);
+        }
+    }
+    Ok(sccs_from_dependencies(&dependencies))
+}
+
+/// Kosaraju's algorithm on validated edges, including implicit block wiring.
+pub(crate) fn sccs_from_dependencies(dependencies: &[Vec<usize>]) -> Vec<Scc> {
+    let n = dependencies.len();
+    let mut users = vec![Vec::new(); n];
+    for (index, inputs) in dependencies.iter().enumerate() {
+        for &input in inputs {
+            users[input].push(index);
         }
     }
 
@@ -582,7 +586,7 @@ where
 
     // The reverse-graph walk discovers users before dependencies.
     components.reverse();
-    Ok(components)
+    components
 }
 
 /// Applies [`get_topological`]'s ordering to a standalone node list.
@@ -590,15 +594,31 @@ pub fn get_topological_nodes(nodes: &[Node]) -> Vec<NodeRef> {
     topo_from_nodes(nodes)
 }
 
+/// Allocate a fresh PIR text ID only when inserting a node. Keeping the last
+/// assigned ID lets the final representable ID be used without overflow.
+///
+/// # Panics
+///
+/// Panics if no higher ID is representable.
+pub fn allocate_node_id(last_id: &mut usize) -> usize {
+    *last_id = last_id.checked_add(1).expect("IR node ID overflow");
+    *last_id
+}
+
+/// Largest text ID in a graph, or zero for an empty graph.
+pub fn max_node_text_id(nodes: &[Node]) -> usize {
+    nodes.iter().map(|n| n.text_id).max().unwrap_or(0)
+}
+
 /// Returns one plus the package's largest text ID, or 1 if empty.
 pub fn next_text_id(pkg: &Package) -> usize {
-    pkg.members
+    let mut last_id = pkg
+        .members
         .iter()
-        .flat_map(|member| &member.graph().nodes)
-        .map(|n| n.text_id)
+        .map(|member| max_node_text_id(&member.graph().nodes))
         .max()
-        .unwrap_or(0)
-        + 1
+        .unwrap_or(0);
+    allocate_node_id(&mut last_id)
 }
 
 /// Looks up a parameter node by its position, starting at zero.
@@ -902,18 +922,18 @@ pub fn compute_users(f: &NodeGraph) -> Users {
     Users { users }
 }
 
+/// Returns the next function-local text ID. Panics on ID overflow.
+pub fn next_node_text_id(nodes: &[Node]) -> usize {
+    let mut last_id = max_node_text_id(nodes);
+    allocate_node_id(&mut last_id)
+}
+
 /// Appends an unnamed IR node with a fresh function-local text ID.
 ///
 /// The node has no source location. Existing node references remain valid;
 /// callers update the function's parameter list or return value when needed.
 pub fn push_node(f: &mut ir::Fn, ty: Type, payload: NodePayload) -> NodeRef {
-    let text_id = f
-        .nodes
-        .iter()
-        .map(|node| node.text_id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+    let text_id = next_node_text_id(&f.nodes);
     let index = f.nodes.len();
     f.nodes.push(ir::Node {
         text_id,
@@ -1979,6 +1999,23 @@ fn main(x: bits[8] id=1) -> bits[8] {
         );
         // And ret should be last in topo (since it depends on a3 only).
         assert_eq!(order.last().unwrap().index, f.nodes.len() - 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "IR node ID overflow")]
+    fn allocating_after_the_last_node_id_panics() {
+        let mut last_id = usize::MAX - 1;
+        assert_eq!(allocate_node_id(&mut last_id), usize::MAX);
+        allocate_node_id(&mut last_id);
+    }
+
+    #[test]
+    #[should_panic(expected = "IR node ID overflow")]
+    fn pushing_a_node_never_reuses_an_exhausted_id() {
+        let mut f = parse_fn("fn f(x: bits[1] id=1) -> bits[1] { ret y: bits[1] = not(x, id=2) }");
+        f.nodes.last_mut().unwrap().text_id = usize::MAX;
+        let x = f.params[0];
+        push_node(&mut f, Type::Bits(1), NodePayload::Unop(ir::Unop::Not, x));
     }
 
     #[test]

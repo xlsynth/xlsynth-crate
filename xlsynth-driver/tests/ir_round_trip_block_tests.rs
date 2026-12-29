@@ -79,7 +79,7 @@ block myb(a: bits[1], out: bits[1]) {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("parse IR package should succeed"),
+        stderr.contains("failed to parse IR package") && stderr.contains("top fn broken"),
         "unexpected stderr: {stderr}"
     );
 }

@@ -1,0 +1,40 @@
+package constant_aggregate_updates_package
+
+top block constant_aggregate_updates(data: (bits[3], bits[8])[4][2], row: (bits[3], bits[8])[4], value: (bits[3], bits[8]), row_index: bits[1], out: (bits[3], bits[8])[4][2]) {
+  data: (bits[3], bits[8])[4][2] = input_port(name=data, id=1)
+  row: (bits[3], bits[8])[4] = input_port(name=row, id=2)
+  value: (bits[3], bits[8]) = input_port(name=value, id=3)
+  row_index: bits[1] = input_port(name=row_index, id=4)
+  literal.5: bits[1] = literal(value=0, id=5)
+  literal.6: bits[1] = literal(value=1, id=6)
+  literal.7: bits[2] = literal(value=2, id=7)
+  literal.8: bits[3] = literal(value=4, id=8)
+  row_update: (bits[3], bits[8])[4][2] = array_update(data, row, indices=[literal.5], id=9)
+  cell_update: (bits[3], bits[8])[4][2] = array_update(row_update, value, indices=[literal.6, literal.7], id=10)
+  unchanged: (bits[3], bits[8])[4][2] = array_update(cell_update, value, indices=[row_index, literal.8], id=11)
+  out: () = output_port(unchanged, name=out, id=12)
+}
+
+// OPTIONS: layout = "pipeline"
+// EXPECT-SV: module constant_aggregate_updates(
+// EXPECT-SV:   input logic [1:0][3:0][10:0] data,
+// EXPECT-SV:   input logic [3:0][10:0] row,
+// EXPECT-SV:   input logic [10:0] value,
+// EXPECT-SV:   input logic row_index,
+// EXPECT-SV:   output logic [1:0][3:0][10:0] out
+// EXPECT-SV: );
+// EXPECT-SV:   // ===== Pipe stage 0:
+// EXPECT-SV:   logic [2:0] p0_literal_8_comb;
+// EXPECT-SV:   logic [1:0][3:0][10:0] p0_row_update_comb;
+// EXPECT-SV:   logic [1:0][3:0][10:0] p0_cell_update_comb;
+// EXPECT-SV:   logic [1:0][3:0][10:0] p0_unchanged_comb;
+// EXPECT-SV:   assign p0_literal_8_comb = 3'h4;
+// EXPECT-SV:   assign p0_row_update_comb[1:1] = data[1:1];
+// EXPECT-SV:   assign p0_row_update_comb[0] = row;
+// EXPECT-SV:   assign p0_cell_update_comb[1][3:3] = p0_row_update_comb[1][3:3];
+// EXPECT-SV:   assign p0_cell_update_comb[1][2] = value;
+// EXPECT-SV:   assign p0_cell_update_comb[1][1:0] = p0_row_update_comb[1][1:0];
+// EXPECT-SV:   assign p0_cell_update_comb[0:0] = p0_row_update_comb[0:0];
+// EXPECT-SV:   assign p0_unchanged_comb = p0_cell_update_comb;
+// EXPECT-SV:   assign out = p0_unchanged_comb;
+// EXPECT-SV: endmodule

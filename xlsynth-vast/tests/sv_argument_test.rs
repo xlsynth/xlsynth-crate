@@ -118,7 +118,7 @@ fn anonymous_unpacked_types_require_a_typedef_at_each_argument_boundary() {
 #[test]
 fn mixed_instantiation_rejects_mismatched_names_without_mutating_the_file() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Top");
+    let module = file.add_module("Top").unwrap();
     let value = file.make_unsized_decimal_literal(4);
     let before = file.emit();
     let error = file

@@ -96,6 +96,7 @@ impl OutlineGraph {
                                     ))
                                 })?;
                                 Ok(Param {
+                                    location: field.location.clone(),
                                     name: field.name.clone(),
                                     ty,
                                 })
@@ -111,9 +112,11 @@ impl OutlineGraph {
                                 str::to_owned,
                             );
                             definitions.push(StructDef {
+                                location: Default::default(),
                                 name: canonical.clone(),
                                 public: public.is_some(),
                                 derives_to_bits: false,
+                                derives_from_bits: false,
                                 type_params: Vec::new(),
                                 value_parametrics: Vec::new(),
                                 fields,
@@ -574,6 +577,7 @@ pub type Input = r::Source;
             Param {
                 name,
                 ty: Type::Named(hidden),
+                ..
             },
         ] = &graph.checked_struct(inner).unwrap().fields[..]
         else {
@@ -601,10 +605,12 @@ pub type Input = r::Source;
             fields,
             &[
                 Param {
+                    location: Default::default(),
                     name: "W".into(),
                     ty: Type::unsigned(8)
                 },
                 Param {
+                    location: Default::default(),
                     name: "self".into(),
                     ty: Type::Bits {
                         signed: true,
@@ -612,6 +618,7 @@ pub type Input = r::Source;
                     }
                 },
                 Param {
+                    location: Default::default(),
                     name: "_".into(),
                     ty: Type::Tuple(Vec::new())
                 },

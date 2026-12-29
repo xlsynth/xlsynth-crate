@@ -37,10 +37,12 @@ impl FieldNodes {
 pub(crate) fn schedule_with_tuple_fields<G: DerefMut<Target = NodeGraph>, T>(
     graph: &mut G,
     schedule: impl Fn(&mut G) -> Result<T, String>,
-    fresh_id: impl FnMut() -> Result<usize, &'static str>,
+    fresh_id: impl FnMut() -> usize,
 ) -> Result<T, String> {
     schedule(graph).or_else(|error| {
-        if error.starts_with(CYCLE_ERROR_PREFIX) && materialize_tuple_fields(graph, fresh_id)? {
+        if error.starts_with(CYCLE_ERROR_PREFIX)
+            && materialize_selected_tuple_fields(graph, |_| true, fresh_id)?
+        {
             schedule(graph)
         } else {
             Err(error)
@@ -48,12 +50,12 @@ pub(crate) fn schedule_with_tuple_fields<G: DerefMut<Target = NodeGraph>, T>(
     })
 }
 
-/// Rewrites tuple reads in a verified, connected graph before retrying its
-/// schedule. Original whole values remain available to observers and users.
+/// Project only the requested reads, sharing producers across those paths.
 /// Returns whether any field could bypass a whole-value dependency.
-fn materialize_tuple_fields(
+pub(crate) fn materialize_selected_tuple_fields(
     graph: &mut NodeGraph,
-    mut fresh_id: impl FnMut() -> Result<usize, &'static str>,
+    selected: impl Fn(NodeRef) -> bool,
+    mut fresh_id: impl FnMut() -> usize,
 ) -> Result<bool, String> {
     let mut fields = FieldNodes {
         base: graph.nodes.len(),
@@ -66,6 +68,7 @@ fn materialize_tuple_fields(
             tuple,
             index: field,
         } = node.payload
+            && selected(NodeRef { index })
             && matches!(
                 graph
                     .nodes
@@ -140,7 +143,7 @@ fn materialize_tuple_fields(
         graph.nodes.push(Node {
             ty: ty.clone(),
             payload,
-            text_id: fresh_id()?,
+            text_id: fresh_id(),
             name: None,
             pos: None,
         });

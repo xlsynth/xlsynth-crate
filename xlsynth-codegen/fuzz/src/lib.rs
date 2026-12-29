@@ -4,6 +4,7 @@
 
 #[cfg(test)]
 mod aggregate_audit;
+pub mod counted_for_array_updates;
 pub mod coverage;
 mod dslx_types;
 pub mod input;

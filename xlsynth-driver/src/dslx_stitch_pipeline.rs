@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::common::{get_dslx_paths, write_stdout, write_stdout_line};
+use crate::common::{get_dslx_paths, parse_ir_format, write_stdout, write_stdout_line};
 use crate::report_cli_error::report_cli_error_and_exit;
 use crate::toolchain_config::ToolchainConfig;
 use clap::ArgMatches;
@@ -85,7 +85,10 @@ pub fn handle_dslx_stitch_pipeline(matches: &ArgMatches, config: &Option<Toolcha
             if rtl_options.validate_no_constant_flops {
                 pipeline.validate_no_constant_flops()?;
             }
-            Ok(pipeline.emit_block_ir()?.to_string())
+            pipeline
+                .emit_block_ir()?
+                .into_ir(parse_ir_format(matches))
+                .map_err(|err| XlsynthError(err.to_string()))
         } else {
             pipeline.emit_rtl(&rtl_options)
         }

@@ -19,6 +19,7 @@ pub(super) struct ModuleDimensions<'a, 'm> {
     zero_binding: ZeroBinding<'a>,
     pub(super) block_formals: Option<&'a BlockDimensionFormals<'a>>,
     pub(super) data_parameters: Option<DataParameters<'a>>,
+    pub(super) method_receiver: Option<&'m str>,
 }
 
 /// Bindings that become concrete when a block's data ports are specialized.
@@ -63,6 +64,7 @@ impl<'m> Declarations<'m> {
             position: self.positions.get(owner).copied(),
             warning_owner: self.positions.get_key_value(owner).map(|(&name, _)| name),
             zero_binding: ZeroBinding::Owner(owner),
+            method_receiver: None,
             block_formals: None,
             data_parameters: None,
         }
@@ -79,6 +81,7 @@ impl<'m> Declarations<'m> {
             position,
             warning_owner,
             zero_binding: ZeroBinding::Resolved(zero_binding),
+            method_receiver: None,
             block_formals: None,
             data_parameters: None,
         }

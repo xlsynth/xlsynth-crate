@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use tracker_sequence::{Output, State, transfer};
+
+// A synchronous reset edge frees all N IDs and starts allocation at zero.
+// Offers and counts stay live until the edge. Deallocation returns IDs in
+// allocation order, so the tracker needs only a cursor and a free count.
+pub block br_tracker_sequence<N: u32 = {2}, A: u32 = {1}, ID_WIDTH: u32 = {ceillog2(N)}>
+    (clk, alloc_receivable: bits[ceillog2(A + 1)], dealloc_valid: bool,
+     dealloc_size: bits[ceillog2(A + 1)]) -> Output<N, A, ID_WIDTH> {
+    reg next_id: bits[ceillog2(N)] = 0;
+    reg free_count: bits[ceillog2(N + 1)] = N as bits[ceillog2(N + 1)];
+    let (ports, next) = transfer<N, A, ID_WIDTH>(
+        State<N> { next_id, free_count }, alloc_receivable, dealloc_valid, dealloc_size);
+    next_id := next.next_id;
+    free_count := next.free_count;
+    ports
+}

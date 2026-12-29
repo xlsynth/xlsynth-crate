@@ -1,26 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Check test expressions in their declaring module and compile the circuit
-//! once. The runner drives typed inputs for stimulus, loop rows and snapshots.
+//! Check test and property functions as ordinary BX functions. Only clocked
+//! testbenches expose ports for stimulus, loop rows and snapshots.
 
 use std::collections::BTreeMap;
 
+use super::function_assertions::{SiteOrder, assertion_key, site_order};
 use super::unroll::Shadowed;
 use super::{
-    BodyChecker, CheckedBinding, CheckedBlock, CheckedFunction, CheckedStmt, CheckedStmtKind, K,
-    TypedExpr, TypedIterable,
+    BodyChecker, CheckedBlock, CheckedFunction, CheckedStmt, CheckedStmtKind, K, TypedExpr,
+    TypedIterable,
 };
 use crate::ast::{
     BindingPattern, Param, QuickCheckSignature, TestDecl, TestKind, TestStmt, TestStmtKind, Type,
 };
-use crate::test_runner::{TestAction, TestIterable, TestProgram, TestStep, TestSuite, input_name};
-use crate::typed::is_constexpr_only_name;
+use crate::test_runner::{
+    TestAction, TestBody, TestIterable, TestProgram, TestStep, TestSuite, input_name,
+};
+use xlsynth_pir::IrValue;
 
 /// The synthetic harness interface and the source registers that can be driven.
 struct TestPorts {
     inputs: Vec<Param>,
     outputs: Vec<TypedExpr>,
     drivers: BTreeMap<String, usize>,
+    sampled_checks: BTreeMap<String, usize>,
+    site_order: SiteOrder,
 }
 
 impl TestPorts {
@@ -28,6 +33,7 @@ impl TestPorts {
         let index = self.inputs.len();
         let name = input_name(index);
         self.inputs.push(Param {
+            location: Default::default(),
             name: name.clone(),
             ty: ty.clone(),
         });
@@ -46,47 +52,42 @@ impl TestPorts {
         index
     }
 
-    /// Keep a reached pure statement's lexical initializers and operands in
-    /// one IR cone, including initializers unused by its final value.
-    fn group_pure_outputs(
+    /// A helper in a procedural expression runs when this step is reached,
+    /// not on every clock edge. The block lowering connects each predicate
+    /// port to the assertions in that binding's private token chain.
+    fn sample_checks(
         &mut self,
-        kind: TestKind,
-        first: usize,
-        bindings: &[CheckedStmt],
-    ) -> Option<usize> {
-        if kind != TestKind::Function || bindings.is_empty() {
-            return None;
+        bindings: &mut [CheckedStmt],
+        steps: &mut Vec<TestStep>,
+        position: super::SourcePosition,
+    ) {
+        // Inference can open a later operand's scope first. Order the samples,
+        // not the hardware bindings, which must stay in dependency order.
+        let mut samples = Vec::new();
+        for binding in bindings {
+            let CheckedStmtKind::Let { name, value } = &mut binding.kind else {
+                continue;
+            };
+            if let Some(key) = assertion_key(&mut value.kind, &self.site_order) {
+                samples.push((key, name, &value.kind));
+            }
         }
-        let operands = &self.outputs[first..];
-        let bindings: Vec<_> = bindings
-            .iter()
-            .filter_map(|binding| {
-                let CheckedStmtKind::Let { name, value } = &binding.kind else {
-                    unreachable!("pure test expressions cannot elaborate hardware");
-                };
-                if is_constexpr_only_name(name)
-                    || operands
-                        .iter()
-                        .any(|e| matches!(&e.kind, K::Name(n) if n == name))
-                {
-                    return None;
-                }
-                Some(TypedExpr {
-                    ty: value.ty.clone(),
-                    kind: K::Name(name.clone()),
-                })
-            })
-            .collect();
-        if bindings.is_empty() {
-            return None;
+        samples.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, name, kind) in samples {
+            let predicate = self.output(TypedExpr {
+                ty: Type::Bool,
+                kind: K::Literal(IrValue::bool(true)),
+            });
+            self.sampled_checks.insert(name.clone(), predicate);
+            let (position, label) = match kind {
+                K::AssertCall(call) => (call.position, format!("call to '{}'", call.name)),
+                _ => (position, "loop body".to_owned()),
+            };
+            steps.push(TestStep {
+                position,
+                action: TestAction::Assert { predicate, label },
+            });
         }
-        let mut fields = self.outputs.split_off(first);
-        fields.extend(bindings);
-        let ty = Type::Tuple(fields.iter().map(|e| e.ty.clone()).collect());
-        Some(self.output(TypedExpr {
-            ty,
-            kind: K::Tuple(fields),
-        }))
     }
 
     fn check_pattern(&self, pattern: &BindingPattern) -> Result<(), String> {
@@ -105,7 +106,7 @@ impl TestPorts {
 
 impl<'m> BodyChecker<'_, 'm> {
     /// Use normal BX type inference, specialization and block call elaboration
-    /// for test code. Only the sequence of actions is interpreted separately.
+    /// for test code. Only clocked testbenches need a step schedule.
     pub(super) fn check_test(
         &mut self,
         test: &'m TestDecl,
@@ -118,11 +119,13 @@ impl<'m> BodyChecker<'_, 'm> {
             inputs: Vec::new(),
             outputs: Vec::new(),
             drivers: BTreeMap::new(),
+            sampled_checks: BTreeMap::new(),
+            site_order: SiteOrder::new(),
         };
-        let quickcheck_params = test
+        let quickcheck = test
             .quickcheck
             .as_ref()
-            .map(|signature| self.check_quickcheck_signature(signature, &mut ports))
+            .map(|signature| self.check_quickcheck_signature(test.kind, signature, &mut ports))
             .transpose()
             .map_err(|message| {
                 format!(
@@ -130,7 +133,56 @@ impl<'m> BodyChecker<'_, 'm> {
                     test.position.line, test.position.column, test.name
                 )
             })?;
-        let steps = self.test_steps(test, &test.statements, &mut ports, true)?;
+        if let Some(function) = &test.function {
+            let (params, result) = quickcheck
+                .as_ref()
+                .map_or((&function.params, &function.result), |signature| {
+                    (&signature.params, &signature.result)
+                });
+            // Tests need no entry in the design's callable interface table.
+            let mut checked = self
+                .check_function_body(function, params, result, /* is_test= */ true)
+                .map_err(|error| {
+                    let message = format!("test '{}': {error}", test.name);
+                    match (&function.source, self.origin) {
+                        (Some((source, _)), Some(span)) => {
+                            crate::parser::diagnostic(&source.text, span.start, &message)
+                        }
+                        _ => format!("{}: {message}", test.position.location(None)),
+                    }
+                })?;
+            checked.name.clone_from(&harness);
+            let result = function
+                .source
+                .as_ref()
+                .filter(|_| quickcheck.is_some())
+                .map_or(test.position, |(file, spans)| {
+                    crate::parser::source_position(&file.text, spans.output.start)
+                });
+            functions.push(checked);
+            suite.programs.push(TestProgram {
+                name: test.name.clone(),
+                position: test.position,
+                kind: test.kind,
+                quickcheck,
+                stimulus_names: BTreeMap::new(),
+                harness,
+                body: TestBody::Function { result },
+            });
+            return Ok(());
+        }
+        if test.kind != TestKind::Block {
+            return Err(format!("missing function body for test '{}'", test.name));
+        }
+        if self.decls.has_asserting_helpers {
+            let roots = test.statements.iter().map(super::SourceNode::TestStatement);
+            self.prepare_assertion_guards(roots.collect());
+            if self.assertion_guards.enabled() {
+                ports.site_order = site_order(crate::ast::test_runtime_roots(&test.statements));
+            }
+        }
+        let body =
+            TestBody::Procedure(self.test_steps(test, &test.statements, &mut ports, true)?);
         let result = Type::Tuple(
             ports
                 .outputs
@@ -143,79 +195,63 @@ impl<'m> BodyChecker<'_, 'm> {
             kind: K::Tuple(ports.outputs),
         };
         let statements = std::mem::take(&mut self.statements);
-        match test.kind {
-            TestKind::Function => {
-                let bindings = statements
-                    .into_iter()
-                    .map(|stmt| match stmt.kind {
-                        CheckedStmtKind::Let { name, value } => CheckedBinding {
-                            origin: stmt.origin,
-                            name,
-                            value,
-                        },
-                        _ => unreachable!("pure test expressions cannot elaborate hardware"),
-                    })
-                    .collect();
-                functions.push(CheckedFunction {
-                    output_origin: None,
-                    source: None,
-                    name: harness.clone(),
-                    public: false,
-                    params: ports.inputs,
-                    result,
-                    bindings,
-                    output,
-                });
-            }
-            TestKind::Block => blocks.push(CheckedBlock {
-                param_origins: Vec::new(),
-                output_origin: None,
-                name: harness.clone(),
-                source_name: test.name.clone(),
-                source: None,
-                public: false,
-                clock: Some("clk".into()),
-                reset: Some("rst".into()),
-                params: ports.inputs,
-                input_cycles: BTreeMap::new(),
-                output_ports: super::output_ports(&result, &self.structs.definitions)?,
-                result,
-                output_cycles: None,
-                timing_error: None,
-                statements,
-                output,
-            }),
-        }
+        blocks.push(CheckedBlock {
+            param_origins: Vec::new(),
+            output_origin: None,
+            name: harness.clone(),
+            source_name: test.name.clone(),
+            source: None,
+            public: false,
+            clock: Some("clk".into()),
+            reset: Some("rst".into()),
+            params: ports.inputs,
+            input_cycles: BTreeMap::new(),
+            output_ports: super::output_ports(&result, &self.structs.definitions)?,
+            result,
+            output_cycles: None,
+            validity: Vec::new(),
+            timing_error: None,
+            sampled_checks: ports.sampled_checks,
+            statements,
+            output,
+        });
         suite.programs.push(TestProgram {
             name: test.name.clone(),
             position: test.position,
             kind: test.kind,
-            quickcheck_params,
+            quickcheck,
             stimulus_names: ports
                 .drivers
                 .into_iter()
                 .map(|(name, port)| (port, name))
                 .collect(),
             harness,
-            steps,
+            body,
         });
         Ok(())
     }
 
-    /// Bind each generated argument to a fixed harness input before allocating
-    /// any stimulus or procedural snapshot ports.
+    /// Resolve the stimulus domain and bind arguments by source name for
+    /// functions or as the initial input ports of a clocked harness.
     fn check_quickcheck_signature(
         &mut self,
+        kind: TestKind,
         signature: &QuickCheckSignature,
         ports: &mut TestPorts,
-    ) -> Result<Vec<Param>, String> {
+    ) -> Result<QuickCheckSignature, String> {
         let mut checked = Vec::with_capacity(signature.params.len());
         for param in &signature.params {
             super::declare(&mut self.names, &param.name)?;
             let ty = self.source_type(&param.ty)?;
-            let (_, input) = ports.input(ty.clone());
-            self.function_values.insert(param.name.clone(), input);
+            match kind {
+                TestKind::Function => self.bind_data_parameter(&param.name, &ty),
+                TestKind::Block => {
+                    let (_, input) = ports.input(ty.clone());
+                    self.function_values.insert(param.name.clone(), input);
+                }
+            }
             checked.push(Param {
+                location: param.location.clone(),
                 name: param.name.clone(),
                 ty,
             });
@@ -223,10 +259,14 @@ impl<'m> BodyChecker<'_, 'm> {
         let result = self.source_type(&signature.result)?;
         if !super::compatible(&result, &Type::Bool) {
             return Err(format!(
-                "BX quickcheck blocks must return bool, got {result}"
+                "BX quickcheck {kind}s must return bool, got {result}"
             ));
         }
-        Ok(checked)
+        Ok(QuickCheckSignature {
+            cases: signature.cases,
+            params: checked,
+            result,
+        })
     }
 
     /// A clocked test's initial declarations form a static circuit. Lets in
@@ -250,43 +290,39 @@ impl<'m> BodyChecker<'_, 'm> {
             };
             setup &= matches!(stmt.kind, TestStmtKind::Let(_) | TestStmtKind::Reg { .. });
             let first_binding = self.statements.len();
-            let first_output = ports.outputs.len();
-            let group_outputs = |checker: &Self, ports: &mut TestPorts| {
-                ports.group_pure_outputs(
-                    test.kind,
-                    first_output,
-                    &checker.statements[first_binding..],
-                )
+            let mut sample = |checker: &mut Self, ports: &mut TestPorts| {
+                ports.sample_checks(
+                    &mut checker.statements[first_binding..],
+                    &mut steps,
+                    stmt.position,
+                );
             };
-            let (action, group) = match &stmt.kind {
+            let action = match &stmt.kind {
                 TestStmtKind::For {
                     pattern,
                     iterable,
                     body,
                 } => {
                     ports.check_pattern(pattern).map_err(at_stmt)?;
-                    self.validate_source_pattern(pattern).map_err(at_stmt)?;
+                    self.validate_loop_pattern(pattern).map_err(at_stmt)?;
                     let iteration = self.counted_iteration(iterable, None).map_err(at_stmt)?;
                     let iterable = match iteration.iterable {
                         TypedIterable::Range { start } => TestIterable::Range(start),
                         TypedIterable::Array(array) => TestIterable::Array(ports.output(array)),
                     };
-                    let group = group_outputs(self, ports);
+                    sample(self, ports);
                     let (port, element) = ports.input(iteration.ty);
                     let mut loop_scope = Vec::new();
                     self.bind_pattern(pattern, element, iteration.widths, &mut loop_scope)
                         .map_err(at_stmt)?;
                     let body = self.test_steps(test, body, ports, false)?;
                     self.leave_scope(loop_scope);
-                    (
-                        TestAction::For {
-                            port,
-                            iterable,
-                            count: iteration.count,
-                            body,
-                        },
-                        group,
-                    )
+                    TestAction::For {
+                        port,
+                        iterable,
+                        count: iteration.count,
+                        body,
+                    }
                 }
                 TestStmtKind::If {
                     condition,
@@ -295,28 +331,31 @@ impl<'m> BodyChecker<'_, 'm> {
                 } => {
                     let condition =
                         ports.output(self.expr(condition, Some(&Type::Bool)).map_err(at_stmt)?);
-                    let group = group_outputs(self, ports);
-                    (
-                        TestAction::If {
-                            condition,
-                            then_body: self.test_steps(test, then_body, ports, false)?,
-                            else_body: self.test_steps(test, else_body, ports, false)?,
-                        },
-                        group,
-                    )
+                    sample(self, ports);
+                    TestAction::If {
+                        condition,
+                        then_body: self.test_steps(test, then_body, ports, false)?,
+                        else_body: self.test_steps(test, else_body, ports, false)?,
+                    }
                 }
-                kind => match self
-                    .test_action(test.kind, kind, ports, setup, &mut saved)
-                    .map_err(at_stmt)?
-                {
-                    Some(action) => (action, group_outputs(self, ports)),
-                    None => continue,
-                },
+                kind => {
+                    let action = self
+                        .test_action(kind, ports, setup, &mut saved)
+                        .map_err(at_stmt)?;
+                    // Initial lets are circuit wiring. Everything else,
+                    // including a discarded helper result, is a sample.
+                    if !matches!(kind, TestStmtKind::Let(_) if setup) {
+                        sample(self, ports);
+                    }
+                    let Some(action) = action else {
+                        continue;
+                    };
+                    action
+                }
             };
             steps.push(TestStep {
                 position: stmt.position,
                 action,
-                group,
             });
         }
         self.leave_scope(saved);
@@ -325,19 +364,24 @@ impl<'m> BodyChecker<'_, 'm> {
 
     fn test_action(
         &mut self,
-        kind: TestKind,
         stmt: &TestStmtKind,
         ports: &mut TestPorts,
         setup: bool,
         saved: &mut Vec<Shadowed>,
     ) -> Result<Option<TestAction>, String> {
         Ok(Some(match stmt {
+            TestStmtKind::Call(call) => {
+                // Effectful calls have their own bindings. Do not observe
+                // the discarded result (which may be unit or contain Xs).
+                self.expr(call, None)?;
+                return Ok(None);
+            }
             TestStmtKind::Property(value) => TestAction::Assert {
                 predicate: ports.output(self.expr(value, Some(&Type::Bool))?),
-                label: Some("quickcheck property returned false".into()),
+                label: "quickcheck property returned false".into(),
             },
             TestStmtKind::Reg { name, ty, init } => {
-                if kind != TestKind::Block || !setup {
+                if !setup {
                     return Err("declare stimulus registers in the initial block test setup".into());
                 }
                 if name == "_" || self.names.contains(name) {
@@ -370,18 +414,15 @@ impl<'m> BodyChecker<'_, 'm> {
             }
             TestStmtKind::Let(binding) => {
                 ports.check_pattern(&binding.pattern)?;
-                let mut init =
-                    self.pattern_initializer(binding, setup && kind == TestKind::Block)?;
-                if setup && kind == TestKind::Block {
+                let mut init = self.pattern_initializer(binding, setup)?;
+                if setup {
                     self.bind_pattern(&binding.pattern, init.value, init.widths, saved)?;
                     return Ok(None);
                 }
-                if kind == TestKind::Function
-                    || init.value.has_constant_inputs(&self.constexpr_names)
-                {
-                    // Destructuring a tuple constructor preserves the constexpr
+                if init.value.has_constant_inputs(&self.constexpr_names) {
+                    // Destructuring a constructor preserves the constexpr
                     // status of each field, even when another field varies.
-                    let value = if matches!(&binding.pattern, BindingPattern::Tuple(_))
+                    let value = if binding.pattern.is_destructuring()
                         && matches!(&init.value.kind, K::Tuple(_))
                     {
                         init.value
@@ -393,7 +434,7 @@ impl<'m> BodyChecker<'_, 'm> {
                     return Ok(Some(TestAction::Evaluate(output)));
                 }
                 let (port, input) = ports.input(init.value.ty.clone());
-                let value = if matches!(&binding.pattern, BindingPattern::Tuple(_)) {
+                let value = if binding.pattern.is_destructuring() {
                     self.snapshot_pattern_value(&mut init.value, input)
                 } else {
                     input
@@ -404,17 +445,12 @@ impl<'m> BodyChecker<'_, 'm> {
                     value: ports.output(init.value),
                 }
             }
-            TestStmtKind::Tick { reset } => {
-                if kind != TestKind::Block {
-                    return Err("tick! requires a block test".into());
-                }
-                TestAction::Tick(
-                    reset
-                        .as_ref()
-                        .map(|r| self.expr(r, Some(&Type::Bool)).map(|e| ports.output(e)))
-                        .transpose()?,
-                )
-            }
+            TestStmtKind::Tick { reset } => TestAction::Tick(
+                reset
+                    .as_ref()
+                    .map(|r| self.expr(r, Some(&Type::Bool)).map(|e| ports.output(e)))
+                    .transpose()?,
+            ),
             TestStmtKind::Assert { predicate, label } => TestAction::Assert {
                 predicate: ports.output(self.expr(predicate, Some(&Type::Bool))?),
                 label: label.clone(),

@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// This implementation saves both inputs. Only the previous x is observable.
+pub block delay(clk, x: u8, y: u8) -> u8 {
+    reg saved: (u8, u8) = (u8:0, u8:0);
+    saved := (x, y);
+    saved.0
+}

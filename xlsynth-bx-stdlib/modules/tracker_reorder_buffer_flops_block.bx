@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use tracker_reorder_buffer_ctrl_1r1w::read_request;
+use tracker_reorder_buffer_flops::{Output, State, reset_control, transfer_with_read};
+
+// Reset blocks reads immediately and clears the sender balance. The credit
+// receiver reports reset one cycle later, extending both effects. The reset
+// edge discards outstanding work but still captures enabled payload writes.
+// Allocation offers and already buffered pops remain live until the edge.
+pub block tracker_reorder_buffer_flops_core<N: u32, ID_WIDTH: u32, W: u32, REGISTER_POP: bool>
+    (clk, rst, alloc_ready: bool, unordered_resp_push_valid: bool,
+     unordered_resp_push_entry_id: bits[ID_WIDTH], unordered_resp_push_data: bits[W],
+     reordered_resp_pop_ready: bool) -> (State<N, W, REGISTER_POP>, bool, Output<ID_WIDTH, W>) {
+    reg state: State<N, W, REGISTER_POP>;
+    reg previous_reset: bool;
+    previous_reset := rst;
+    let (request, balance) = read_request<N, W, 0, REGISTER_POP>(state.ctrl);
+    let blocked = rst || previous_reset;
+    let (ports, proposed) = transfer_with_read<N, ID_WIDTH, W, REGISTER_POP>(
+        state, request && !blocked, if blocked { 0 } else { balance },
+        alloc_ready, unordered_resp_push_valid, unordered_resp_push_entry_id,
+        unordered_resp_push_data, reordered_resp_pop_ready);
+    state := if rst { reset_control<N, W, REGISTER_POP>(proposed) } else { proposed };
+    (state, previous_reset, ports)
+}
+
+// The ID-indexed flop array has a combinational read and no write bypass.
+// Reading a completed ID frees it even when its payload is stalled at pop.
+pub block br_tracker_reorder_buffer_flops
+    <N: u32 = {2}, ID_WIDTH: u32 = {ceillog2(N)}, W: u32 = {1}, REGISTER_POP: bool = {false}>
+    (clk, alloc_ready: bool, unordered_resp_push_valid: bool,
+     unordered_resp_push_entry_id: bits[ID_WIDTH], unordered_resp_push_data: bits[W],
+     reordered_resp_pop_ready: bool) -> Output<ID_WIDTH, W> {
+    let (_, _, ports) = tracker_reorder_buffer_flops_core<N, ID_WIDTH, W, REGISTER_POP>(
+        alloc_ready, unordered_resp_push_valid, unordered_resp_push_entry_id,
+        unordered_resp_push_data, reordered_resp_pop_ready);
+    ports
+}

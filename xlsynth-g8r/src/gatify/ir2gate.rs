@@ -15,10 +15,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use xlsynth_pir::IrBits;
 use xlsynth_pir::ir::{self, StartAndLimit};
-use xlsynth_pir::ir_range_info::IrRangeInfo;
 use xlsynth_pir::ir_utils;
 use xlsynth_pir::ir_verify;
-use xlsynth_pir::known_bits::KnownBits;
+use xlsynth_pir_opt::analysis::ir_range_info::IrRangeInfo;
+use xlsynth_pir_opt::analysis::known_bits::KnownBits;
 use xlsynth_prover::prover::SolverChoice;
 
 use crate::ir2gate_utils::{
@@ -34,9 +34,9 @@ use crate::ir2gate_utils::{
 use crate::gate_builder::ReductionKind;
 
 mod arithmetic_cluster;
-mod demanded_bits;
 use arithmetic_cluster::ArithmeticClusterPlan;
 pub(super) use arithmetic_cluster::gatify_arithmetic_cluster;
+use xlsynth_pir_opt::analysis::demanded_bits;
 mod region;
 pub use region::{IrRegion, gatify_region};
 

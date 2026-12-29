@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use tracker_reorder::{Output, State, transfer};
+use tracker_sequence;
+
+// Expose the before-state for induction over pending IDs behind a stalled
+// head. Synchronous reset clears both cursors and all pending bits, frees
+// every ID and leaves the current offers and counts live until the edge.
+pub block tracker_reorder_core<N: u32, ID_WIDTH: u32>
+    (clk, alloc_ready: bool, dealloc_valid: bool, dealloc_entry_id: bits[ID_WIDTH],
+     dealloc_complete_ready: bool) -> (State<N>, Output<N, ID_WIDTH>) {
+    reg next_id: bits[ceillog2(N)] = 0;
+    reg free_count: bits[ceillog2(N + 1)] = N as bits[ceillog2(N + 1)];
+    reg retire_id: bits[ceillog2(N)] = 0;
+    reg pending: bits[N] = 0;
+    let seq = tracker_sequence::State<N> { next_id, free_count };
+    let state = State<N> { seq, retire_id, pending };
+    let (ports, next) = transfer<N, ID_WIDTH>(
+        state, alloc_ready, dealloc_valid, dealloc_entry_id, dealloc_complete_ready);
+    next_id := next.seq.next_id;
+    free_count := next.seq.free_count;
+    retire_id := next.retire_id;
+    pending := next.pending;
+    (state, ports)
+}
+
+// Completions may arrive in any order. Each must name an allocated ID that
+// has yet to complete. A dealloc_complete handshake retires the oldest ID.
+pub block br_tracker_reorder<N: u32 = {2}, ID_WIDTH: u32 = {ceillog2(N)}>
+    (clk, alloc_ready: bool, dealloc_valid: bool, dealloc_entry_id: bits[ID_WIDTH],
+     dealloc_complete_ready: bool) -> Output<N, ID_WIDTH> {
+    let (_, ports) = tracker_reorder_core<N, ID_WIDTH>(
+        alloc_ready, dealloc_valid, dealloc_entry_id, dealloc_complete_ready);
+    ports
+}

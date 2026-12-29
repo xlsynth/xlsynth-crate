@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use xlsynth::{IrPackage, IrProcRuntime, TraceMessage, XlsIrValue, XlsynthError};
+use std::path::Path;
+use xlsynth::dslx::{ImportData, parse_and_typecheck};
+use xlsynth::{
+    DslxConvertOptions, IrPackage, IrProcRuntime, TraceMessage, XlsIrValue, XlsynthError,
+    convert_dslx_to_ir_text,
+};
 
 type RuntimeConstructor = fn(IrPackage) -> Result<IrProcRuntime, XlsynthError>;
 const BACKENDS: [RuntimeConstructor; 2] = [IrProcRuntime::new, IrProcRuntime::new_jit];
@@ -21,6 +26,39 @@ top proc sum<input: bits[8] in, output: bits[8] out>(total: bits[8], init={7}) {
   update: () = next_value(state_element=total, value=sum_value)
 }
 "#;
+
+#[test]
+fn converted_dslx_exposes_proc_scoped_channels() -> Result<(), XlsynthError> {
+    let source = r#"proc Counter {
+    tx: chan<u8> out;
+    config(tx: chan<u8> out) { (tx,) }
+    init { u8:7 }
+    next(state: u8) {
+        let _ = send(join(), tx, state);
+        state + 1
+    }
+}
+"#;
+    let ir = convert_dslx_to_ir_text(
+        source,
+        Path::new("counter.x"),
+        &DslxConvertOptions::default(),
+    )?
+    .ir;
+    let mut imports = ImportData::new(None, &[]);
+    let checked = parse_and_typecheck(source, "counter.x", "counter", &mut imports)?;
+    assert_eq!(checked.to_ir_text()?, ir);
+
+    for create in BACKENDS {
+        let mut runtime = create(IrPackage::parse_ir(&ir, None)?)?;
+        runtime.tick()?;
+        assert_eq!(
+            runtime.try_read("_tx")?,
+            Some(XlsIrValue::make_ubits(8, 7)?)
+        );
+    }
+    Ok(())
+}
 
 #[test]
 fn ticks_preserve_proc_state_and_transfer_owned_outputs() -> Result<(), XlsynthError> {
@@ -68,6 +106,9 @@ fn channel_errors_leave_the_runtime_usable() -> Result<(), XlsynthError> {
         assert!(runtime.try_read("output\0ignored").is_err());
 
         runtime.write("input", &input)?;
+        // Wrong-direction operations must leave both queues untouched.
+        assert!(runtime.try_read("input").is_err());
+        assert!(runtime.write("output", &input).is_err());
         runtime.tick()?;
         assert_eq!(
             runtime.try_read("output")?,

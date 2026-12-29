@@ -212,14 +212,11 @@ fn read(x: R<u8>) -> u4 { x.val }
 block route(x: u32, data: uN[match (u32:3, true) { (x, _) => x }]) -> u3 { data }
 "#;
     assert!(parse_module(port).and_then(|m| check_module(&m)).is_err());
-    for name in ["self", "Source", "rev"] {
-        let source = format!("fn f(p: (u8,)) -> u8 {{ match p {{ ({name},) => {name} }} }}");
-        assert!(
-            parse_module(&source)
-                .and_then(|m| check_module(&m))
-                .is_err(),
-            "{name}"
-        );
+    for (name, valid) in [("self", false), ("Source", true), ("rev", false)] {
+        let source = format!("fn sample(p: (u8,)) -> u8 {{ match p {{ ({name},) => {name} }} }}");
+        let bx = parse_module(&source).and_then(|m| check_module(&m));
+        assert_eq!(bx.is_ok(), valid, "{name}");
+        assert_eq!(compile_dslx_module(&source, &[]).is_ok(), valid, "{name}");
     }
     Ok(())
 }
@@ -281,8 +278,8 @@ fn tuple_match_constant_references_and_whole_bindings_fold_and_lower() -> Result
 
 #[test]
 fn tuple_match_can_infer_a_rest_pattern_from_a_call_subject() -> Result<(), String> {
-    // Pinned DSLX v0.65.2 needs the call bound to a typed local for this rest
-    // pattern.
+    // The pinned DSLX frontend needs the call bound to a typed local for
+    // this rest pattern.
     let source = r#"
         fn key(x: (bool, u8)) -> (bool, u8) { x }
         fn pick(x: (bool, u8)) -> u8 {

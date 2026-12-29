@@ -1035,12 +1035,14 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let outer_erased = self.in_erased_operand;
         self.in_erased_operand |= retain_operand;
         self.enable_constant_functions();
-        let result = self.with_parametric_context(|checker| {
-            let value = checker.dslx_argument(expr, ty)?;
-            let constant = checker
-                .checked_constant_for(&value, checker.dslx_constant_use)?
-                .ok_or_else(|| format!("{purpose} requires a compile-time constant"))?;
-            Ok((constant, value))
+        let result = self.without_runtime_assertions(|checker| {
+            checker.with_parametric_context(|checker| {
+                let value = checker.dslx_argument(expr, ty)?;
+                let constant = checker
+                    .checked_constant_for(&value, checker.dslx_constant_use)?
+                    .ok_or_else(|| format!("{purpose} requires a compile-time constant"))?;
+                Ok((constant, value))
+            })
         });
         // Scope elaboration may materialize lets while computing an actual
         // or dimension. Their values have been consumed at compile time.
@@ -1462,6 +1464,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 callback_params: callbacks,
                 callback_indices: self.decls.value_template_callbacks[f.name.as_str()].clone(),
                 local: true,
+                public: f.public,
             },
         })
     }
@@ -2050,12 +2053,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         // and assertion operands. Only the nominal type is a witness.
         let start = self.statements.len();
         let operands = self.assert_operands.take();
-        let result = (|| {
-            let prefix = self.struct_prefix(name, literal.args)?;
+        let (result, _) = self.capture_binding_types(|checker| {
+            let prefix = checker.struct_prefix(name, literal.args)?;
             let source = StructApplication::Applied(name, &prefix);
             let row = struct_field_map(source, literal.fields)?;
-            self.infer_struct_rows(source, template, [&row], child_types)
-        })();
+            checker.infer_struct_rows(source, template, [&row], child_types)
+        });
         self.assert_operands = operands;
         self.discard_temporary_statements(start);
         match result {
@@ -3348,10 +3351,12 @@ const R = f(1, S{item:1});
         );
         // Reading the skipped scope's local K as the module constant would
         // hide a data-dependent cast width.
-        let runtime_width = format!("const K = u32:32; {source}").replace(
-            "let t = pending; t as u32",
-            "let K = pending as u32; pending as uN[K]",
-        );
+        let runtime_width = format!("const K = u32:32; {source}")
+            .replace("fn f", "#[allow(local_let_as_const)] fn f")
+            .replace(
+                "let t = pending; t as u32",
+                "let K = pending as u32; pending as uN[K]",
+            );
         let error = check_module(&parse_module(&runtime_width)?).unwrap_err();
         assert!(error.contains("unknown value 'pending'"), "{error}");
         Ok(())

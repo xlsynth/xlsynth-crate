@@ -279,7 +279,8 @@ cargo run --release --manifest-path fuzz/Cargo.toml \
   /tmp/sentinel-corpus
 ```
 
-Omit replay arguments to audit the built-in matrix. Run this standalone audit
-in addition to the mutation smoke target; CI wiring is pending. Per-sample reporting records exact input bytes
-and lowering/proof counts; retain logs, seeds and libFuzzer artifacts for replay.
+Omit replay arguments to audit the built-in matrix. The Ubuntu 24.04 aux job checks
+the same matrix in the `sentinel_matrix_requires_proved_canonical_and_fallback_lowerings`
+unit test. Per-sample reporting records exact input bytes and
+lowering/proof counts. Retain logs, seeds and libFuzzer artifacts for replay.
 `with-bitwuzla-system` is also supported.

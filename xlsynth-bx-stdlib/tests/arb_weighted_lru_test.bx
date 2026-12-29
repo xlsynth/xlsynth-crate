@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_weighted_lru_block::br_arb_weighted_lru;
+
+const RIVALS: u3[8] = [0b010, 0b100, 0b010, 0b100, 0b010, 0b100, 0b010, 0b100];
+
+#[test]
+block reaches_the_eight_loss_bound() {
+    reg request: u3;
+    reg enable: bool;
+    let weights: u2[3] = [1, 3, 3];
+    let p = br_arb_weighted_lru<3, 3, 4>(enable, request, weights);
+    tick!(rst: true);
+
+    // Lane zero spends its only credit on each refill. Two refills
+    // saturate each idle rival's balance at four.
+    enable := true;
+    request := 0b001;
+    assert_eq(p.grant, 0b001);
+    tick!();
+    assert_eq(p.grant, 0b001);
+    tick!();
+
+    // A disabled update offers a grant without spending a credit or
+    // changing the order. Then each rival wins four times.
+    request := 0b111;
+    enable := false;
+    assert_eq(p.grant, 0b010);
+    tick!();
+    enable := true;
+    for winner in RIVALS {
+        assert_eq(p.grant, winner);
+        tick!();
+    }
+    assert_eq(p.grant, 0b001);
+    tick!();
+    assert_eq(p.grant, 0b010);
+    tick!(rst: true);
+    assert_eq(p.grant, 0b001);
+}
+
+#[test]
+block singleton_follows_request() {
+    reg request: bool;
+    let weights: u1[1] = [1];
+    let p = br_arb_weighted_lru(false, request, weights);
+    tick!(rst: true);
+    request := true;
+    assert_eq(p.grant, true);
+    request := false;
+    assert_eq(p.grant, false);
+}

@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_weighted_lru_invariant::order_and_service;
+use flow_mux_weighted_lru_block::{br_flow_mux_weighted_lru, flow_mux_weighted_lru_core};
+
+#[invariant]
+block single_lane(clk, rst, weight: u1[1], valid: bool, data: u8, ready: bool) -> bool {
+    let ports = br_flow_mux_weighted_lru<1, 8>(weight, valid, [data], ready);
+    ports.push_ready == (valid && ready) && ports.pop_valid_unstable == valid &&
+    ports.pop_data_unstable == data
+}
+
+// A one-hot tag identifies the offered lane even while all push_ready bits
+// are low. The independent LRU model advances only on a pop. It checks the
+// whole state and bounds each lane's losses at eight competing transfers.
+#[invariant]
+block handshake_and_service(clk, rst, raw: u2[3], valid: u3, data: u5[3], ready: bool) -> bool {
+    let weights = map(raw, |w| if w == 0 { 1 } else { w });
+    let words = [u3:1 ++ data[0], u3:2 ++ data[1], u3:4 ++ data[2]];
+    let (state, ports) = flow_mux_weighted_lru_core<3, 8, 3, 4>(weights, valid, words, ready);
+    let lane = ports.pop_data_unstable[5+:u3];
+    let pop = ports.pop_valid_unstable && ready;
+    let service = order_and_service(state, pop, valid, weights, lane);
+    let accepted = valid & ports.push_ready;
+    let one_push = accepted == 1 || accepted == 2 || accepted == 4;
+    let word = if lane == 1 { data[0] } else if lane == 2 { data[1] }
+               else if lane == 4 { data[2] } else { u5:0 };
+
+    // A stalled winner keeps its offer if it stays valid and no new lane
+    // joins. A new contender may preempt it even if producers hold data.
+    reg previous_valid: u3 = 0;
+    reg stalled_lane: u3 = 0;
+    previous_valid := valid;
+    stalled_lane := if ready { 0 } else { lane };
+    let retained = (valid & stalled_lane) != 0 && (valid & !previous_valid) == 0;
+
+    service && ports.pop_valid_unstable == (valid != 0) && ports.pop_data_unstable as u5 == word &&
+    ports.push_ready == (if ready { lane } else { 0 }) && one_push == pop &&
+    (!retained || lane == stalled_lane)
+}
+
+// Select any nonempty set of producers after reset and keep it fixed.
+// Each accepted push consumes one unit of the weight sampled at refill.
+// When active balances reach zero, every lane has received its exact share.
+#[invariant]
+block weighted_shares(clk, rst, mask: u3, raw: u2[3], ready: bool) -> bool {
+    reg active: u3 = 0;
+    let valid = if active != 0 { active } else if mask != 0 { mask } else { u3:1 };
+    active := valid;
+    let weights = map(raw, |w| if w == 0 { 1 } else { w });
+    let tags: u3[3] = [1, 2, 4];
+    let (state, ports) = flow_mux_weighted_lru_core<3, 3, 3, 4>(weights, valid, tags, ready);
+    let credit = state.accumulated_weight;
+    let empty = for (i, empty): (u32, bool) in 0..3 {
+        empty && (!valid[i+:u1] || credit[i] == 0)
+    }(true);
+    let accepted = valid & ports.push_ready;
+    let lane = ports.pop_data_unstable;
+    let offered = (lane == 1 || lane == 2 || lane == 4) && (lane & valid) != 0;
+    reg shares: u2[3] = zero!<u2[3]>();
+    reg served: u3[3] = zero!<u3[3]>();
+    if ready && empty { shares := weights; }
+    if ready {
+        served := map(0..3, |i| {
+            let previous = if empty { 0 } else { served[i] };
+            previous + (accepted[i+:u1] as u3)
+        });
+    }
+    for (i, ok): (u32, bool) in 0..3 {
+        let accounted = (served[i] as u4) + (credit[i] as u4);
+        ok && (!valid[i+:u1] || accounted == shares[i] as u4)
+    }(offered && ports.pop_valid_unstable && accepted == (if ready { lane } else { 0 }))
+}

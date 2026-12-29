@@ -202,6 +202,9 @@ pub enum Lhs {
     },
     Slice {
         base: String,
+        /// Constant selectors preceding the final part-select, e.g.
+        /// `a[1][3:2]`.
+        indices: Vec<u32>,
         msb: VExpr,
         lsb: VExpr,
     },

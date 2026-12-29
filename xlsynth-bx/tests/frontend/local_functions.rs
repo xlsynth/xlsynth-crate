@@ -1365,16 +1365,17 @@ fn use16(x: u16) -> () { () }
         "const match MODE + u32:2 { u32:2..=u32:3 => use8(x), _ => use16(x) }",
         "const match ACTIVE { true => use8(x), false => use16(x) }",
     ] {
-        let body = format!(
-            "let ACTIVE = MODE * u32:2 == u32:2; let x = 1; let _ = {selection}; (!x) as u32"
-        );
+        let body = format!("let x = 1; let _ = {selection}; (!x) as u32");
         let source = format!(
             r#"
             {helpers}
-            fn choose<MODE: u32>() -> u32 {{ {body} }}
+            fn choose<MODE: u32>() -> u32 {{
+                const ACTIVE = MODE * u32:2 == u32:2;
+                {body}
+            }}
             fn probe() -> (u32, u32) {{ (choose<1>(), choose<5>()) }}
             #[allow(combinational_block)]
-            block stage<MODE: u32>() -> u32 {{ {body} }}
+            block stage<MODE: u32, ACTIVE: bool = {{MODE * u32:2 == u32:2}}>() -> u32 {{ {body} }}
             pub block stages() -> (u32, u32) {{
                 let byte = stage<1>();
                 let word = stage<5>();
@@ -1439,15 +1440,24 @@ fn structural_range_bounds_determine_which_uses_constrain_a_binding() -> Result<
 
 #[test]
 fn bracketed_slice_result_constrains_an_earlier_integer_binding() -> Result<(), Box<dyn Error>> {
-    for slice_type in ["u8", "uN[8]", "uN[W]", "xN[false][local]"] {
+    for slice in [
+        "u32:0+:u8",
+        "u32:0+:uN[8]",
+        "u32:0+:uN[W]",
+        "u32:0+:xN[false][LOCAL]",
+        "0:8",
+        "-8:",
+        ":LOCAL as s32",
+    ] {
         let source = format!(
             r#"
             const W = u32:8;
+            #[allow(static_slices)]
             fn probe(v: u16) -> (u16, bool) {{
                 let x = 1;
                 let seen = (!x) as u16;
-                let local = u32:2 * u32:4;
-                (seen, x == v[u32:0+:{slice_type}])
+                const LOCAL = u32:2 * u32:4;
+                (seen, x == v[{slice}])
             }}
         "#
         );
@@ -1460,9 +1470,33 @@ fn bracketed_slice_result_constrains_an_earlier_integer_binding() -> Result<(), 
         assert_eq!(
             eval_fn_in_package_value(&package, probe, &[IrValue::make_ubits(16, 257)?]),
             IrValue::parse_typed("(bits[16]:254, bits[1]:1)")?,
-            "{slice_type}"
+            "{slice}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn inferred_static_slice_bounds_take_a_later_signed_width_or_the_default()
+-> Result<(), Box<dyn Error>> {
+    let source = r#"
+#[allow(static_slices, local_let_as_const)]
+fn probe(v: u16) -> (u8, u8, s8) {
+    let start = 8;
+    let end = 8;
+    (v[start:], v[:end], end)
+}
+"#;
+    let package = compile(
+        source,
+        empty_package("slice_bounds"),
+        ResetBehavior::default(),
+    )?;
+    let probe = package.get_fn("probe").ok_or("missing probe")?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, probe, &[IrValue::make_ubits(16, 0x1234)?]),
+        IrValue::parse_typed("(bits[8]:18, bits[8]:52, bits[8]:8)")?
+    );
     Ok(())
 }
 
@@ -1502,6 +1536,7 @@ fn f<W: u32>() -> (u16, u32, u32) {
     (observed, z as u32, array_size(values))
 }
 fn probe() -> ((u16, u32, u32), (u16, u32, u32)) { (f<5>(), f<7>()) }
+#[allow(local_let_as_const)]
 fn lexical() -> (u32, u16, u16) {
     let k = 2;
     let observed = (!k) as u32;
@@ -1544,6 +1579,7 @@ fn selected_arm_uses_the_exact_type_of_an_initially_unsized_constant() -> Result
             r#"
 fn use8(x: u8) -> () {{ () }}
 fn use16(x: u16) -> () {{ () }}
+#[allow(local_let_as_const)]
 fn probe() -> u32 {{
     let x = 1;
     let y = {initializer};
@@ -1571,64 +1607,96 @@ fn probe() -> u32 {{
 #[test]
 fn constexpr_selectors_refine_bindings_through_helpers_tuples_and_later_uses()
 -> Result<(), Box<dyn Error>> {
-    for (selector, later, expected) in [
+    // Only the cases that infer a selector from an unsized let need the
+    // compatibility rule.
+    let from_let = "#[allow(local_let_as_const)]";
+    for (allowance, selector, later, expected) in [
         (
+            "",
             "const if bit_count<u8>() == u32:8 { use8(x) } else { use16(x) }",
             "",
             254,
         ),
         (
+            "",
             "const if bit_count<u8>() != u32:8 { use8(x) } else { use16(x) }",
             "",
             65534,
         ),
         (
+            "",
             "const if ceillog2(u8:4) == u8:2 { use8(x) } else { use16(x) }",
             "",
             254,
         ),
         (
+            "",
             "const if ceillog2(u8:4) != u8:2 { use8(x) } else { use16(x) }",
             "",
             65534,
         ),
         (
+            "",
             "const if is_negative(s8:-1) { use8(x) } else { use16(x) }",
             "",
             254,
         ),
         (
+            "",
             "const match (false, true) { (true, _) => use8(x), (_, true) => use16(x), _ => () }",
             "",
             65534,
         ),
         (
+            from_let,
             "const if y < 0 { use8(x) } else { use16(x) }",
             "let _: s8 = y;",
             254,
         ),
         (
+            from_let,
             "const if y < 0 { use8(x) } else { use16(x) }",
             "let gate = 1; let _ = const if gate == 1 { let _: s8 = y; use8(x) } else { () }; let _: u8 = gate;",
             254,
         ),
         (
+            from_let,
             "const if y < 0 { use8(x) } else { use16(x) }",
             "let _: s16 = y;",
             65534,
         ),
         (
+            from_let,
+            "{ let alias = y; const if alias < 0 { use8(x) } else { use16(x) } }",
+            "let _: s8 = y;",
+            254,
+        ),
+        (
+            from_let,
+            "{ let alias = y; const if alias < 0 { use8(x) } else { use16(x) } }",
+            "let _: s16 = y;",
+            65534,
+        ),
+        (
+            from_let,
             "const if pair.0 < 0 { use8(x) } else { use16(x) }",
             "let _: s8 = pair.0;",
             254,
         ),
         (
+            from_let,
             "const if pair.0 < 0 { use8(x) } else { use16(x) }",
             "let _: s16 = pair.0;",
             65534,
         ),
-        ("const match y { s8:-1 => use8(x), _ => use16(x) }", "", 254),
         (
+            from_let,
+            "const match y { s8:-1 => use8(x), _ => use16(x) }",
+            "",
+            254,
+        ),
+        (
+            "",
             "const match (false, true) { (_, state) => const if state { use8(x) } else { use16(x) } }",
             "",
             254,
@@ -1642,8 +1710,10 @@ fn constexpr_selectors_refine_bindings_through_helpers_tuples_and_later_uses()
 fn use8(x: u8) -> () {{ () }}
 fn use16(x: u16) -> () {{ () }}
 fn is_negative(x: s8) -> bool {{ x < s8:0 }}
+{allowance}
 fn probe() -> u32 {{ {body} }}
 #[allow(combinational_block)]
+{allowance}
 block dut() -> u32 {{ {body} }}
 "#
         );
@@ -1677,6 +1747,32 @@ fn constexpr_selectors_recover_scoped_and_destructured_binding_values() -> Resul
         "let (on, _) = (true, false);",
         "let (_, (.., on)) = (runtime, (runtime, true));",
         "let pair = (true, false); let (on, _) = pair;",
+        "let Flags { on, .. } = Flags { pad: runtime, on: true };",
+        "let Flags { on: off, .. } = zero!(); let on = !off;",
+        "let Flags { on: off, .. } = zero!<Flags>(); let on = !off;",
+        "let flags = Flags { pad: false, on: true }; let Flags { on, .. } = flags;",
+        "let flags: Flags = Flags { pad: false, on: true }; let Flags { on, .. } = flags;",
+        "let flags = Flags { pad: false, on: true }; let Flags { on, .. }: Flags = flags;",
+        "let flags = Flags { pad: false, on: true }; let Flags { on, .. } = Flags { pad: false, ..flags };",
+        "let flags = Flags { pad: false, on: true }; let Flags { pad: flags, on } = Flags { pad: runtime, ..flags };",
+        "let flags = Flags { pad: false, on: false }; let Flags { on, .. } = Flags { on: true, ..flags };",
+        "let Word { n } = Word { n: 1 + 2 }; let on = n == u8:3;",
+        "let Bundle { pair } = Bundle { pair: (!0, true) }; let (n, _) = pair; let on = n == u8:255;",
+        "let word = Word { n: 1 + 2 }; let Word { n } = word; let on = n == u8:3;",
+        "let flags = SizedFlags<8> { pad: 0, on: true }; let SizedFlags { pad, .. } = SizedFlags { pad: !0, ..flags }; let on = pad == u8:255;",
+        "let flags = SizedFlags<8> { pad: 0, on: true }; let SizedFlags<8> { on, .. } = flags;",
+        "let SizedFlags<8> { on, .. } = { let flag = true; SizedFlags<8> { on: flag, pad: u8:0 } };",
+        "let flags = if true { SizedFlags<8> { on: true, pad: 0 } } else { zero!<SizedFlags<8>>() }; let SizedFlags { on, .. } = flags;",
+        "let SizedFlags<8> { on: off, .. } = zero!(); let on = !off;",
+        "let SizedFlags<8> { on: off, .. } = if true { zero!() } else { zero!() }; let on = !off;",
+        "let SizedFlags<8> { on: off, .. } = { let t = true; zero!() }; let on = !off;",
+        "let flags: SizedFlags<8> = SizedFlags<8> { pad: 0, on: true }; let SizedFlags { on, .. } = flags;",
+        "let flags = SizedFlags<8> { pad: 0, on: true }; let SizedFlags { on, .. }: SizedFlags<8> = flags;",
+        "let n: u32 = 8; let flags: SizedFlags<n> = SizedFlags { pad: !0, on: true }; let SizedFlags { pad, .. } = flags; let on = pad == u8:255;",
+        "let flags = SizedFlags<8> { pad: 0, on: true }; let other = SizedFlags<4> { pad: 0, on: runtime }; let SizedFlags { on, .. } = flags;",
+        "let flags = F { pad: false, on: true }; let F { on, .. } = flags;",
+        "let flags: F = F { pad: false, on: true }; let F { on, .. } = flags;",
+        "let flags = F { pad: false, on: true }; let F { on, .. }: F = flags;",
         "let earlier = true; let (earlier, on) = (false, earlier);",
         "let on = if true { true } else { false };",
         "let on: bool = { let t = true; t };",
@@ -1696,10 +1792,16 @@ fn constexpr_selectors_recover_scoped_and_destructured_binding_values() -> Resul
         };
         let source = format!(
             r#"
+struct Flags {{ on: bool, pad: bool }}
+type F = Flags;
+struct Word {{ n: u8 }}
+struct Bundle {{ pair: (u8, bool) }}
+struct SizedFlags<N: u32> {{ on: bool, pad: uN[N] }}
 fn use8(x: u8) -> () {{ () }}
 {helper}
+#[allow(local_let_as_const)]
 fn probe(runtime: bool) -> u16 {{ {body} }}
-#[allow(combinational_block)]
+#[allow(combinational_block, local_let_as_const)]
 block dut(runtime: bool) -> u16 {{ {body} }}
 "#
         );
@@ -1725,10 +1827,15 @@ block dut(runtime: bool) -> u16 {{ {body} }}
             "{setup}"
         );
     }
-    let source = r#"fn use8(x: u8) -> () { () }
+    let source = r#"struct Flags { on: bool }
+fn use8(x: u8) -> () { () }
+#[allow(local_let_as_const)]
 fn local_alias() -> u16 {
     let x = 1;
     let on: bool = { type Flag = bool; let t: Flag = true; t };
+    type F = Flags;
+    let flags: F = F { on };
+    let F { on }: F = flags;
     let _ = const if on { use8(x) } else { () };
     (!x) as u16
 }"#;

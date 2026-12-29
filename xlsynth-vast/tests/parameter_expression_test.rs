@@ -8,9 +8,9 @@ use xlsynth_vast::{ParameterKind, VastFile, VastFileType};
 #[test]
 fn structured_parameter_defaults_retain_type_and_member_names() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Leaf");
+    let module = file.add_module("Leaf").unwrap();
     file.add_module_import(module, "p", "DEFAULT_CFG").unwrap();
-    let cfg_t = file.make_extern_package_type("p", "cfg_t");
+    let cfg_t = file.make_extern_package_type("p", "cfg_t").unwrap();
     let config = file
         .add_type_parameter_port(module, "Config", ParameterKind::Parameter, Some(&cfg_t))
         .unwrap();
@@ -27,7 +27,7 @@ fn structured_parameter_defaults_retain_type_and_member_names() {
         Some(&reset),
     )
     .unwrap();
-    let state_t = file.make_extern_package_type("p", "state_t");
+    let state_t = file.make_extern_package_type("p", "state_t").unwrap();
     let state = file
         .add_type_parameter_port(module, "State", ParameterKind::Parameter, Some(&state_t))
         .unwrap();

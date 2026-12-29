@@ -8,7 +8,10 @@ use super::{
     ResultContext, StructTable,
 };
 use crate::ast::{Block, Expr, ForLoop, SourceNode, Stmt, Type};
-use crate::typed::{ConstantFunctions, TypedExprKind};
+use crate::constexpr::ConstantFunctions;
+use crate::typed::TypedExprKind;
+use lattice::Shape;
+use shape::ShapeEvidence;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -17,8 +20,18 @@ mod calls;
 mod conditions;
 mod dimensions;
 mod expressions;
-mod minima;
+mod lattice;
 mod rewrite;
+mod shape;
+
+/// Patterns leave omitted arguments open even when the declaration has
+/// defaults: the initializer may already have a different specialization.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StructUse {
+    Annotation,
+    Constructor,
+    Pattern,
+}
 
 /// The source annotations needed to materialize this body's inferred types.
 #[derive(Default)]
@@ -199,17 +212,14 @@ enum Member {
     RecordArgument(String, usize),
 }
 
-/// A union-find class together with its observed tuple or array member types.
+/// A union-find class, its outer shape, and the terms for observed members.
 struct Node {
     parent: Term,
     size: usize,
     members: BTreeMap<Member, Term>,
-    arity: Option<usize>,
-    array_size: Option<usize>,
-    is_bits: bool,
+    shape: ShapeEvidence,
     /// First exact bits type in this class, indexed into the anchor list.
     anchor: Option<usize>,
-    nominal: Option<Type>,
 }
 
 /// An integer initializer that can acquire a type from uses of its binding.
@@ -289,6 +299,7 @@ struct BindingInference<'a, 'm> {
     type_probe: Option<Box<conditions::TypeProbe<'m>>>,
     constant_budgets: super::ConstantBudgets,
     function_position: Option<usize>,
+    warning_owner: Option<&'m str>,
     zero_binding: String,
     block_position: Option<usize>,
     shadows: Vec<expressions::Shadow>,
@@ -301,26 +312,22 @@ impl BindingInference<'_, '_> {
             parent: id,
             size: 1,
             members: BTreeMap::new(),
-            arity: None,
-            array_size: None,
-            is_bits: false,
+            shape: ShapeEvidence::default(),
             anchor: None,
-            nominal: None,
         });
         id
     }
 
     fn fresh_bits(&mut self) -> Term {
         let term = self.fresh();
-        self.nodes[term.0].is_bits = true;
+        self.nodes[term.0].shape.constrain(Shape::Bits);
         term
     }
 
     /// Link the replacement to the element at the depth selected by its index.
     /// A scalar consumes one dimension and a tuple consumes its arity.
     fn update_edge(&mut self, index: Term, array: Term, value: Term) -> Option<(Term, Term)> {
-        let node = &self.nodes[index.0];
-        let Some(depth) = node.arity.or(node.is_bits.then_some(1)) else {
+        let Some(depth) = self.nodes[index.0].shape.index_depth() else {
             self.indexed_updates
                 .entry(index.0)
                 .or_default()
@@ -354,13 +361,9 @@ impl BindingInference<'_, '_> {
             }
             self.nodes[b.0].parent = a;
             self.nodes[a.0].size += self.nodes[b.0].size;
-            self.nodes[a.0].arity = self.nodes[a.0].arity.or(self.nodes[b.0].arity);
-            self.nodes[a.0].array_size = self.nodes[a.0].array_size.or(self.nodes[b.0].array_size);
+            let shape = std::mem::take(&mut self.nodes[b.0].shape);
+            self.nodes[a.0].shape.merge(shape);
             self.nodes[a.0].anchor = self.nodes[a.0].anchor.or(self.nodes[b.0].anchor);
-            self.nodes[a.0].is_bits |= self.nodes[b.0].is_bits;
-            if self.nodes[a.0].nominal.is_none() {
-                self.nodes[a.0].nominal = self.nodes[b.0].nominal.take();
-            }
             if let Some(ty) = self.deferred_applications.remove(&b.0) {
                 self.deferred_applications.entry(a.0).or_insert(ty);
             }
@@ -406,7 +409,7 @@ impl BindingInference<'_, '_> {
             if let Some(updates) = self.indexed_updates.remove(&b.0) {
                 self.indexed_updates.entry(a.0).or_default().extend(updates);
             }
-            if (self.nodes[a.0].is_bits || self.nodes[a.0].arity.is_some())
+            if self.nodes[a.0].shape.index_depth().is_some()
                 && let Some(updates) = self.indexed_updates.remove(&a.0)
             {
                 for (array, value) in updates {
@@ -426,6 +429,9 @@ impl BindingInference<'_, '_> {
             .record_fields
             .get_mut(&parent.0)
             .and_then(|fields| fields.remove(&member));
+        if member == Member::Element {
+            self.nodes[parent.0].shape.constrain(Shape::Array(None));
+        }
         self.nodes[parent.0].members.insert(member, ty);
         if let Some(declarations) = declarations {
             let mut edges = Vec::new();
@@ -440,7 +446,7 @@ impl BindingInference<'_, '_> {
     fn tuple(&mut self, fields: &[Term]) -> Term {
         let result = self.fresh();
         let node = &mut self.nodes[result.0];
-        node.arity = Some(fields.len());
+        node.shape.constrain(Shape::Tuple(fields.len()));
         node.members.extend(
             fields
                 .iter()
@@ -451,8 +457,9 @@ impl BindingInference<'_, '_> {
         result
     }
 
-    fn array(&mut self, element: Term) -> Term {
+    fn array(&mut self, element: Term, size: Option<usize>) -> Term {
         let result = self.fresh();
+        self.nodes[result.0].shape.constrain(Shape::Array(size));
         self.nodes[result.0]
             .members
             .insert(Member::Element, element);
@@ -472,7 +479,7 @@ impl BindingInference<'_, '_> {
     fn annotation(&mut self, ty: &Type, lexical: bool) -> Term {
         if lexical
             && let Some((name, args)) = ty.struct_application()
-            && let Some(term) = self.lexical_struct(name, args, /* is_annotation= */ true)
+            && let Some(term) = self.lexical_struct(name, args, StructUse::Annotation)
         {
             return term;
         }
@@ -486,12 +493,13 @@ impl BindingInference<'_, '_> {
             }
             Type::Array { element, .. } | Type::ParametricArray { element, .. } => {
                 let field = self.annotation(element, lexical);
-                let result = self.array(field);
-                self.nodes[result.0].array_size = match ty {
+                let result = self.array(field, None);
+                let size = match ty {
                     Type::Array { size, .. } => Some(*size),
                     Type::ParametricArray { size, .. } if lexical => self.dimension_value(size),
                     _ => None,
                 };
+                self.nodes[result.0].shape.constrain(Shape::Array(size));
                 result
             }
             Type::Named(name) => {
@@ -514,7 +522,9 @@ impl BindingInference<'_, '_> {
                     let fields = def.fields.clone();
                     let term = self.fresh();
                     self.nominal_types.insert(name.clone(), term);
-                    self.nodes[term.0].nominal = Some(Type::Named(name.clone()));
+                    self.nodes[term.0]
+                        .shape
+                        .set_nominal(Type::Named(name.clone()));
                     for field in fields {
                         let ty = self.canonical(&field.ty);
                         self.nodes[term.0]
@@ -547,7 +557,7 @@ impl BindingInference<'_, '_> {
             }
             Type::Enum { .. } => {
                 let term = self.fresh();
-                self.nodes[term.0].nominal = Some(ty.clone());
+                self.nodes[term.0].shape.set_nominal(ty.clone());
                 term
             }
             _ => self.fresh(), // Other type applications are resolved during specialization.
@@ -619,6 +629,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             type_probe: None,
             constant_budgets: super::ConstantBudgets::default(),
             function_position: self.function_position,
+            warning_owner: self.warning_owner,
             zero_binding: self.zero_binding.clone(),
             block_position: self.block_position,
             shadows: Vec::new(),
@@ -637,9 +648,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     dimension: literal.and_then(|(_, value)| {
                         xlsynth_pir::ir_value_utils::ir_bits_to_usize(value.as_bits().ok()?)
                     }),
-                    constant: literal.filter(|_| uses_scalar_context).map(|(typed, _)| {
-                        Box::new(conditions::ScalarConstant::Known(typed.clone()))
-                    }),
+                    constant: literal
+                        .filter(|_| uses_scalar_context)
+                        .map(|(typed, value)| {
+                            Box::new(conditions::TypedConstant {
+                                ty: typed.ty.clone(),
+                                value: value.clone(),
+                            })
+                        }),
+                    probe_literal: None,
                 },
             );
         };
@@ -664,6 +681,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         } else {
             for (name, ty) in &self.values {
                 add_value(name, ty, self.function_values.get(name));
+            }
+            for (name, alias) in &self.local_type_aliases {
+                let term = infer.canonical(&alias.ty);
+                infer.aliases.insert(name.clone(), term);
             }
         }
         infer
@@ -859,5 +880,33 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             statements: Cow::Owned(rewrite::refine_statements(&block.statements, &solved)),
             output: Cow::Owned(rewrite::refine_expr(&block.output, &solved)),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ast::{Expr, Stmt};
+    use crate::check::{BodyChecker, BodyKind, Declarations, StructTable};
+    use crate::dslx_import::ImportResolver;
+    use crate::{ImportOptions, parse_module_with_locations};
+
+    #[test]
+    fn refining_a_literal_preserves_the_let_name_token() -> Result<(), String> {
+        let source = "block b(clk) -> u8 { let data = 1; data }";
+        let parsed = parse_module_with_locations(source)?;
+        let block = &parsed.value.blocks[0];
+        let decls = Declarations::default();
+        let mut resolver = ImportResolver::new(&[], &ImportOptions::default())?;
+        let mut structs = StructTable::default();
+        let mut checker = BodyChecker::new(&decls, &mut resolver, &mut structs, BodyKind::Block);
+        let inferred = checker.infer_block_bindings(block, &block.result)?;
+        let Stmt::Let { name, value, .. } = &inferred.statements[0] else {
+            panic!("expected a named let");
+        };
+        assert!(matches!(value, Expr::Literal { ty: Some(ty), .. } if ty == &block.result));
+        let site = name.location.as_ref().expect("written let");
+        assert_eq!(site.name.start, source.find("data").unwrap());
+        assert_eq!(parsed.locations.tokens[site.name_token], site.name);
+        Ok(())
     }
 }

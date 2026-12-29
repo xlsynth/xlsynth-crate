@@ -11,7 +11,7 @@ import tempfile
 
 BASE_URL = (
     "https://github.com/xlsynth/boolector-build/releases/download/"
-    "iverilog-binaries-ea26587b5ef485f2ca82a3e4364e58ec3307240f"
+    "iverilog-binaries-eb2f75a2a2dc3ef110a323b0e32b08f162b05eae"
 )
 DOWNLOAD_AND_VERIFY = Path(__file__).resolve().parent / "download_and_verify.py"
 

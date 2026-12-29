@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
+block Counter(clk, stop: bool) -> bool {
+    let next_count: bool;
+    let count = Reg(!stop, next_count);
+    next_count = !count;
+    count
+}

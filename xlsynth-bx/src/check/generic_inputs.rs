@@ -562,9 +562,21 @@ impl<'m> BodyChecker<'_, 'm> {
         items: &[&Expr],
         infer_literal_widths: bool,
     ) -> Result<Option<Vec<TypedExpr>>, String> {
+        self.with_tentative_bindings(
+            |checker| checker.try_constructors(items, infer_literal_widths),
+            |result| matches!(result, Ok(Some(_))),
+        )
+    }
+
+    /// The whole group succeeds or defers together, including nested rows.
+    fn try_constructors(
+        &mut self,
+        items: &[&Expr],
+        infer_literal_widths: bool,
+    ) -> Result<Option<Vec<TypedExpr>>, String> {
         if items.iter().any(|expr| expr.needs_scope_preparation()) {
             return self.with_scoped_results(items, |checker, prepared| {
-                checker.infer_constructors(prepared, infer_literal_widths)
+                checker.try_constructors(prepared, infer_literal_widths)
             });
         }
         if items
@@ -575,10 +587,15 @@ impl<'m> BodyChecker<'_, 'm> {
                 .any(|expr| self.contains_type_struct_constructor(expr))
         {
             let (selectors, branches) = self.result_branches(items)?;
+            let Some(values) = self.try_constructors(&branches, infer_literal_widths)? else {
+                for expr in items {
+                    self.assertion_guards.leave(expr);
+                }
+                return Ok(None);
+            };
             return self
-                .infer_constructors(&branches, infer_literal_widths)?
-                .map(|values| self.rebuild_branch_results(selectors, values))
-                .transpose();
+                .rebuild_branch_results(items, selectors, values)
+                .map(Some);
         }
         if let Some(Expr::Tuple(first)) = items.first()
             && let Some(tuples) = items
@@ -593,7 +610,7 @@ impl<'m> BodyChecker<'_, 'm> {
             let mut ir_nodes = 1usize;
             for index in 0..first.len() {
                 let fields: Vec<_> = tuples.iter().map(|tuple| &tuple[index]).collect();
-                let Some(checked) = self.infer_constructors(&fields, infer_literal_widths)? else {
+                let Some(checked) = self.try_constructors(&fields, infer_literal_widths)? else {
                     return Ok(None);
                 };
                 // Reject an over-budget tuple as it grows, before copying the
@@ -625,7 +642,7 @@ impl<'m> BodyChecker<'_, 'm> {
             // An unresolved element (such as Wrap { value: 9 }) must wait for
             // another port to bind its type before the array can be checked.
             return self.check_array_rows(items, rows, |checker, elements| {
-                checker.infer_constructors(elements, infer_literal_widths)
+                checker.try_constructors(elements, infer_literal_widths)
             });
         }
         let mut deferred = false;
@@ -697,6 +714,11 @@ impl<'m> BodyChecker<'_, 'm> {
                 ty: checked_type,
                 values: mut checked,
             } = pattern.take_branches();
+            let selector = if selector.is_none() && self.assertion_guards.has_sites(arg) {
+                self.result_branches(&[arg])?.0.pop()
+            } else {
+                selector
+            };
             match arg {
                 Expr::If {
                     then_value,
@@ -1008,6 +1030,11 @@ impl<'m> BodyChecker<'_, 'm> {
                     })?,
                     _ => unreachable!("branches are collected from conditionals and matches"),
                 };
+                // A whole-argument witness was already checked (including
+                // its assertions) before its branches were split apart.
+                if checked_type.is_none() {
+                    self.assertion_guards.leave(expr);
+                }
                 if checked_type
                     .as_ref()
                     .is_some_and(|prior| super::compatible(prior, ty))

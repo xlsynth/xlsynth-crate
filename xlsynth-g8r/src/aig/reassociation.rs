@@ -519,7 +519,7 @@ fn add_tags(builder: &mut GateBuilder, aig_ref: AigRef, tags: &[String]) {
 mod tests {
     use super::*;
     use crate::aig::get_summary_stats::get_aig_stats;
-    use crate::mcmc_logic::oracle_equiv_sat;
+    use crate::prove_gate_fn_equiv_sat::oracle_equiv_sat;
 
     fn build_linear_and4() -> GateFn {
         let mut builder = GateBuilder::new("and4".to_string(), GateBuilderOptions::opt());

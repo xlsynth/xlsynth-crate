@@ -5,9 +5,9 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::block_cycles::BlockHierarchy;
 use super::{BValue, Builder, BuilderError, check_name, check_package_name, checked_flat_width};
 use crate::IrValue;
+use crate::block_cycles::BlockHierarchy;
 use crate::ir::{
     self, Block, BlockPort, BlockReset, Instantiation, InstantiationKind, NodePayload, NodeRef,
     OpaqueExternPort, OpaqueExternPortKind, Package, PackageMember, Register, Type, Unop,
@@ -18,6 +18,7 @@ use crate::ir_verify::{
     CalleeLookup, ExternModelBindings, validate_block_with_targets, validate_opaque_extern_ports,
     verify_function_signature, verify_package,
 };
+use crate::validity::{self, ValidityRule};
 
 /// A register belonging to exactly one block builder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -128,6 +129,7 @@ pub struct BlockState {
     registers: Vec<RegisterState>,
     instances: Vec<InstanceState>,
     wires: BTreeSet<usize>,
+    validity: Vec<ValidityRule>,
 }
 
 impl super::sealed::State for BlockState {
@@ -149,6 +151,14 @@ impl super::sealed::State for BlockState {
 /// builder usable. Completeness checks (such as a register needing a write)
 /// run when building. Instances and function calls require package context.
 ///
+/// Construction checks structural wiring with
+/// [`verify_block_wiring_cycles`](crate::block_cycles::verify_block_wiring_cycles).
+/// Independent ranges of a bus can feed through the same instance. Consumers
+/// that schedule whole vectors can check
+/// [`verify_block_combinational_cycles`](crate::block_cycles::verify_block_combinational_cycles)
+/// or explicitly [legalize the
+/// wiring](crate::block_cycles::legalize_block_wiring).
+///
 /// ```
 /// use xlsynth_pir::{BlockBuilder, ir::Type};
 /// let mut builder = BlockBuilder::new("inverter");
@@ -165,6 +175,11 @@ impl Builder<BlockState> {
     /// Creates an empty builder; the block name is checked when building.
     pub fn new(name: &str) -> Self {
         Self::from_state(name, BlockState::default())
+    }
+
+    /// Record payload guards. Names and projections are checked at build time.
+    pub fn set_validity(&mut self, rules: Vec<ValidityRule>) {
+        self.state.validity = rules;
     }
 
     /// Declares a typed wire that can be read before its driver is attached.
@@ -612,7 +627,24 @@ impl Builder<BlockState> {
         name: &str,
         block: &Block,
     ) -> Result<BInstantiation, BuilderError> {
-        self.instantiate_block(name, block, InstantiationKind::Block)
+        self.instantiate_with_source_name(name, block, None, None)
+    }
+
+    /// Declares a child with its source name and optional unroll coordinates.
+    pub fn instantiate_with_source_name(
+        &mut self,
+        name: &str,
+        block: &Block,
+        source_name: Option<&str>,
+        source_replica_index: Option<Vec<usize>>,
+    ) -> Result<BInstantiation, BuilderError> {
+        self.instantiate_block(
+            name,
+            block,
+            InstantiationKind::Block,
+            source_name,
+            source_replica_index,
+        )
     }
 
     /// Declares an RTL module instance backed by a block in the same package.
@@ -652,6 +684,8 @@ impl Builder<BlockState> {
                 parameters,
                 input_casts: BTreeMap::new(),
             },
+            None,
+            None,
         )
     }
 
@@ -711,6 +745,8 @@ impl Builder<BlockState> {
         self.add_instance(
             Instantiation {
                 name: name.to_string(),
+                source_name: None,
+                source_replica_index: None,
                 block: module_name.to_string(),
                 kind: InstantiationKind::OpaqueExternBlock {
                     ports,
@@ -732,6 +768,8 @@ impl Builder<BlockState> {
         name: &str,
         block: &Block,
         kind: InstantiationKind,
+        source_name: Option<&str>,
+        source_replica_index: Option<Vec<usize>>,
     ) -> Result<BInstantiation, BuilderError> {
         check_name(&block.name)?;
         let signature = block_signature(block)?;
@@ -758,6 +796,8 @@ impl Builder<BlockState> {
         self.add_instance(
             Instantiation {
                 name: name.to_string(),
+                source_name: source_name.map(str::to_owned),
+                source_replica_index,
                 block: block.name.clone(),
                 kind,
             },
@@ -791,6 +831,8 @@ impl Builder<BlockState> {
         self.add_instance(
             Instantiation {
                 name: name.to_string(),
+                source_name: None,
+                source_replica_index: None,
                 block: function.name.clone(),
                 kind: InstantiationKind::Extern,
             },
@@ -813,6 +855,7 @@ impl Builder<BlockState> {
         let name = definition.name.as_str();
         let target = definition.block.as_str();
         check_name(name)?;
+        definition.validate_source_site().map_err(invalid)?;
         let has_package_target = !matches!(signature, InstanceSignature::Opaque);
         if has_package_target && target == self.graph.name {
             return Err(invalid("a block cannot instantiate itself"));
@@ -969,6 +1012,7 @@ impl Builder<BlockState> {
             graph: self.graph,
             ports: self.state.ports,
             inout_nets: self.state.inout_nets,
+            validity: self.state.validity,
             reset: self.state.reset,
             registers: self
                 .state
@@ -1006,6 +1050,7 @@ impl Builder<BlockState> {
         }
         validate_block_with_targets(&block, get_block, CalleeLookup::Verified(get_fn))
             .map_err(|error| invalid(error.to_string()))?;
+        validity::resolve(&block, &block.validity).map_err(invalid)?;
         if !has_wires && (!block.instantiations.is_empty() || !block.inout_nets.is_empty()) {
             hierarchy.check(&block, get_block, get_fn)?;
         }
@@ -1026,7 +1071,7 @@ impl Builder<BlockState> {
                 "blocks containing calls or instances require package-aware finalization",
             ));
         }
-        self.finish_block(&|_| None, &|_| None, &mut BlockHierarchy::default())
+        self.finish_block(&|_| None, &|_| None, &mut BlockHierarchy::wiring())
     }
 
     /// Builds a one-block package with the block selected as top.
@@ -1059,7 +1104,7 @@ impl Builder<BlockState> {
             &|name| package.get_block(name),
             &|name| package.get_fn(name),
             package_max_emitted_node_id(package),
-            &mut BlockHierarchy::default(),
+            &mut BlockHierarchy::wiring(),
         )?;
         if block.instantiations.iter().any(|instance| {
             matches!(

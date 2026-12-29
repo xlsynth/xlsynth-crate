@@ -262,7 +262,7 @@ pub fn build_pipeline(
         ));
     }
 
-    let outer_module: VastModule = file.add_module(&config.top_module_name);
+    let outer_module: VastModule = file.add_module(&config.top_module_name)?;
 
     let bit_type = file.make_bit_vector_type(1, false)?;
     let clk_port = file.add_input(outer_module, &config.clk_port_name, &bit_type)?;
@@ -439,7 +439,7 @@ mod tests {
     ) -> Result<String, xlsynth::XlsynthError> {
         let _ = env_logger::builder().is_test(true).try_init();
         let mut file = VastFile::new(VastFileType::Verilog);
-        let module = file.add_module("add32");
+        let module = file.add_module("add32").unwrap();
         let u32 = file.make_bit_vector_type(32, false).unwrap();
         let a = file.add_input(module, "a", &u32).unwrap();
         let b = file.add_input(module, "b", &u32).unwrap();

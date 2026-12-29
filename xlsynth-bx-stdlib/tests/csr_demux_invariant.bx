@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use csr_demux::Request;
+use csr_demux_block::{AddressMasks, Timing, br_csr_demux, br_csr_demux_select_onehot};
+
+const TIMING = Timing<3> { stages: [0, 2, 1] };
+const MASKS = AddressMasks<5, 3> { masks: [15, 27, 23] };
+
+struct Replies { offer: u3, data: u32[3], decerr: u3, slverr: u3 }
+
+// Check the half-open interval in widened arithmetic. A disabled or
+// overflowing interval cannot select its lane.
+fn hit(key: u5, base: u5, size: u5) -> bool {
+    let limit = (base as u6) + (size as u6);
+    key >= base && (key as u6) < limit && limit <= 32
+}
+
+fn payload(replies: Replies, lane: u32) -> u34 {
+    replies.data[lane] ++ replies.decerr[lane+:u1] ++ replies.slverr[lane+:u1]
+}
+
+// Follow one transaction from issue to return. The model, not the DUT,
+// decides when a request may be issued or a downstream may respond.
+block check<ONEHOT: bool, DEFAULT: bool>
+    (clk, offer: bool, req: Request<5, 32>, abort: bool, select: u3, bases: u5[3], sizes: u5[3],
+     replies: Replies) -> bool {
+    // Request and reply delays are 0, 2, 1 cycles on lanes 0, 1, 2.
+    reg two_away: bool = false;
+    reg lane1_due: bool = false;
+    reg lane2_due: bool = false;
+    reg waiting: u3 = 0;
+    reg returning: bool = false;
+    reg response_due: bool = false;
+    let slots = two_away ++ lane1_due ++ lane2_due ++ waiting ++ returning ++ response_due;
+
+    // Only lane 1 normalizes. Hold its base stable from selection through
+    // delivery, as required by Bedrock. All other map entries and sizes
+    // remain free to change. The scoreboard translates at issue time.
+    reg saved_base: u5;
+    let base1 = if two_away || lane1_due { saved_base } else { bases[1] };
+    let key = req.addr & 29;
+    let a = hit(key, bases[0], sizes[0]);
+    let b = hit(key, base1, sizes[1]);
+    let c = if DEFAULT { !a && !b } else { hit(key, bases[2], sizes[2]) };
+    let route = if ONEHOT { select } else { c ++ b ++ a };
+    // Require a unique hit or a miss only on issue, not while idle.
+    let unique = (route & (route - 1)) == 0;
+    let issue = offer && slots == 0 && !abort && unique;
+    let selected = if issue { route } else { 0 };
+    let miss = issue && route == 0;
+    let deliver = lane2_due ++ lane1_due ++ selected[0+:u1];
+    two_away := selected[1+:u1];
+    lane1_due := two_away;
+    lane2_due := selected[2+:u1];
+    if selected[1+:u1] { saved_base := base1; }
+
+    // Each port can reply at most once and only after delivery. It need
+    // not ever reply: the proof checks timing, not peripheral liveness.
+    // Abort is a separate broadcast: it does not retire the transaction.
+    let reply = waiting & replies.offer;
+    waiting := (waiting & !reply) | deliver;
+    returning := reply[1+:u1];
+    response_due := miss || reply[2+:u1] || returning;
+    let base = const if DEFAULT { [bases[0], base1] } else { [bases[0], base1, bases[2]] };
+    let size = const if DEFAULT { [sizes[0], sizes[1]] } else { sizes };
+    let ports = const if ONEHOT {
+        br_csr_demux_select_onehot<5, 32, 3, TIMING>(
+            select, issue, req.write, req.addr, req.wdata, req.wstrb, req.privileged, req.secure,
+            abort, reply, replies.data, replies.decerr, replies.slverr)
+    } else {
+        br_csr_demux<5, 32, 3, TIMING, DEFAULT, 2, 29, MASKS>(
+            issue, req.write, req.addr, req.wdata, req.wstrb, req.privileged, req.secure,
+            abort, base, size, reply, replies.data, replies.decerr, replies.slverr)
+    };
+
+    let addr = if ONEHOT {
+        req.addr
+    } else if route == 2 {
+        (req.addr - base1) & 27
+    } else if route == 4 {
+        req.addr & 23
+    } else {
+        req.addr & 15
+    };
+    reg saved: Request<5, 32>;
+    let expected = if issue { Request<5, 32> { addr, ..req } } else { saved };
+    saved := expected;
+    let payload_ok = for (i, ok): (u32, bool) in 0..3 {
+        let observed = Request<5, 32> {
+            write: ports.downstream_req_write[i+:u1],
+            addr: ports.downstream_req_addr[i],
+            wdata: ports.downstream_req_wdata[i],
+            wstrb: ports.downstream_req_wstrb[i],
+            privileged: ports.downstream_req_privileged[i+:u1],
+            secure: ports.downstream_req_secure[i+:u1],
+        };
+        ok && (!deliver[i+:u1] || observed == expected)
+    }(true);
+    reg previous: bool = false;
+    reg older: bool = false;
+    previous := abort;
+    older := previous;
+    let aborts = previous ++ older ++ abort;
+
+    // The expected response is either a one-cycle local decode error, a
+    // saved reply from a retimed lane, or a live reply from lane zero.
+    reg saved_reply: u34;
+    saved_reply := if miss {
+        u32:0 ++ true ++ false
+    } else if reply == 2 {
+        payload(replies, 1)
+    } else if reply == 4 {
+        payload(replies, 2)
+    } else {
+        saved_reply
+    };
+    let response = if reply == 1 {
+        payload(replies, 0)
+    } else if response_due {
+        saved_reply
+    } else {
+        0
+    };
+    let actual = ports.upstream_resp_rdata ++ ports.upstream_resp_decerr ++
+                 ports.upstream_resp_slverr;
+
+    // Exactly one occupied slot per issued request not yet answered.
+    reg outstanding: bool = false;
+    outstanding := issue || (outstanding && !ports.upstream_resp_valid);
+    outstanding == (slots != 0) && (slots & (slots - 1)) == 0 &&
+    ports.downstream_req_valid == deliver && payload_ok && ports.downstream_req_abort == aborts &&
+    ports.upstream_resp_valid == (reply == 1 || response_due) && actual == response
+}
+
+#[invariant]
+block onehot(clk, rst, offer: bool, req: Request<5, 32>, abort: bool, select: u3,
+             replies: Replies) -> bool {
+    let ok = check<true, false>(offer, req, abort, select, [0, 0, 0], [0, 0, 0], replies);
+    ok
+}
+
+#[invariant]
+block decode_miss(clk, rst, offer: bool, req: Request<5, 32>, abort: bool,
+                  bases: u5[3], sizes: u5[3], replies: Replies) -> bool {
+    let ok = check<false, false>(offer, req, abort, 0, bases, sizes, replies);
+    ok
+}
+
+#[invariant]
+block decode_default(clk, rst, offer: bool, req: Request<5, 32>, abort: bool,
+                     bases: u5[3], sizes: u5[3], replies: Replies) -> bool {
+    let ok = check<false, true>(offer, req, abort, 0, bases, sizes, replies);
+    ok
+}

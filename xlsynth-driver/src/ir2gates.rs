@@ -177,7 +177,7 @@ pub fn handle_ir2gates(matches: &ArgMatches, _config: &Option<ToolchainConfig>) 
     let prepared_ir_out = matches.get_one::<String>("prepared_ir_out");
 
     let input_path = std::path::Path::new(input_file);
-    let options = crate::g8r_cli::build_process_ir_path_options_for_cli(
+    let mut options = crate::g8r_cli::build_process_ir_path_options_for_cli(
         matches,
         quiet,
         /* emit_netlist= */ false,
@@ -185,6 +185,7 @@ pub fn handle_ir2gates(matches: &ArgMatches, _config: &Option<ToolchainConfig>) 
         ir_top,
         prepared_ir_out.map(|s| std::path::Path::new(s)),
     );
+    options.prepared_ir_format = crate::common::parse_ir_format(matches);
     let stats = process_ir_path::process_ir_path_for_cli(input_path, &options);
     if quiet {
         serde_json::to_writer(std::io::stdout(), &stats).unwrap();
@@ -205,10 +206,11 @@ pub fn handle_ir_prep_for_gates(matches: &ArgMatches, _config: &Option<Toolchain
     let ir_text = std::fs::read_to_string(input_path)
         .unwrap_or_else(|e| panic!("Failed to read {}: {}", input_path.display(), e));
     let lowering_options = crate::g8r_cli::parse_g8r_cli_options(matches);
-    let prepared_ir = process_ir_path::canonical_ir_text_to_prepared_gatify_ir(
+    let prepared_ir = process_ir_path::canonical_ir_text_to_prepared_gatify_ir_with_format(
         &ir_text,
         ir_top,
         &lowering_options,
+        crate::common::parse_ir_format(matches),
     )
     .unwrap_or_else(|err| {
         eprintln!("Error encountered preparing IR for gates: {}", err);

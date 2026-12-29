@@ -14,7 +14,9 @@ use crate::ast::{
     TestStmtKind, Type, TypeAlias, TypeParametricDeclaration, UnrollFor, UnrollMap, WidthSliceType,
     align_call_parametrics,
 };
-use crate::ast::{ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, ScopeStatement};
+use crate::ast::{
+    ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, MAP_BITS_ELEMENT_NAME, ScopeStatement,
+};
 use crate::check::{BUILTIN_PREFIX, is_call_builtin};
 use crate::parser::MAX_SYNTAX_DEPTH;
 
@@ -66,6 +68,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
     for def in &module.type_aliases {
         let mut scope = Scope::new(names, position(&def.name), &def.name);
         out.type_aliases.push(TypeAlias {
+            location: def.location.clone(),
             name: names.declared(&def.name),
             public: def.public,
             ty: scope.ty(&def.ty)?,
@@ -86,9 +89,11 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         // A struct field can name a later declaration.
         scope.at = None;
         out.structs.push(StructDef {
+            location: def.location.clone(),
             name: names.declared(&def.name),
             public: def.public,
             derives_to_bits: def.derives_to_bits,
+            derives_from_bits: def.derives_from_bits,
             type_params: def.type_params.clone(),
             value_parametrics,
             fields: scope.fields(&def.fields)?,
@@ -98,6 +103,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         let at = position(&def.name);
         let mut scope = Scope::new(names, at, &def.name);
         out.enums.push(EnumDef {
+            location: def.location.clone(),
             name: names.declared(&def.name),
             public: def.public,
             underlying: scope.optional_type(&def.underlying)?,
@@ -106,6 +112,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
                 .iter()
                 .map(|member| {
                     Ok(EnumMember {
+                        location: member.location.clone(),
                         name: member.name.clone(),
                         value: scope.expr(&member.value)?,
                     })
@@ -117,6 +124,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         let at = position(&def.name);
         let mut scope = Scope::new(names, at, &def.name);
         out.constants.push(ConstDef {
+            location: def.location.clone(),
             name: names.declared(&def.name),
             public: def.public,
             ty: scope.optional_type(&def.ty)?,
@@ -133,6 +141,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
     for def in &module.externs {
         let mut scope = Scope::new(names, None, &def.name);
         out.externs.push(ExternFn {
+            location: def.location.clone(),
             name: names.declared(&def.name),
             params: scope.params(&def.params, Local::Lexical)?,
             result: scope.ty(&def.result)?,
@@ -143,6 +152,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         let mut scope = Scope::new(names, None, &def.name);
         scope.timing_ports(def.clock.as_deref(), def.reset.as_deref());
         out.extern_blocks.push(ExternBlock {
+            location: def.location.clone(),
             name: names.declared(&def.name),
             clock: def.clock.clone(),
             reset: def.reset.clone(),
@@ -151,8 +161,20 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         });
     }
     for def in &module.functions {
-        let at = position(&def.name);
-        let mut scope = Scope::new(names, at, &def.name);
+        let mut scope = Scope::new(names, position(&def.name), &def.name);
+        out.functions.push(scope.function(def)?);
+    }
+    let hardware_callees = hardware_callees(module);
+    for def in &module.blocks {
+        out.blocks
+            .push(qualify_block(def, names, &hardware_callees)?);
+    }
+    Ok(out)
+}
+
+impl<'a> Scope<'a> {
+    /// Resolve ordinary and test functions with the same lexical scope rules.
+    fn function(&mut self, def: &'a Function) -> Result<Function, String> {
         // Value and callback annotations see every function type parameter.
         // A type default sees only the prefix at its own declaration.
         let type_parametric_declarations = if def
@@ -160,7 +182,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             .iter()
             .any(|d| d.default.is_some())
         {
-            let mut prefix = Scope::new(names, at, &def.name);
+            let mut prefix = Scope::new(self.names, self.at, &def.name);
             let mut declarations = Vec::with_capacity(def.type_params.len());
             for formal in def.all_parametric_bindings() {
                 match formal {
@@ -184,25 +206,29 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             def.type_parametric_declarations.clone()
         };
         for name in &def.type_params {
-            scope.bind_as(name, Local::TypeFormal);
+            self.bind_as(name, Local::TypeFormal);
         }
         let mut callback_params = Vec::with_capacity(def.callback_params.len());
         let mut value_parametrics = Vec::with_capacity(def.value_parametrics.len());
         for formal in def.parametric_bindings() {
             match formal {
                 FunctionParametricRef::Value(value) => {
-                    value_parametrics.push(scope.value_parametric(value)?);
+                    value_parametrics.push(self.value_parametric(value)?);
                 }
                 FunctionParametricRef::Callback(callback) => {
-                    callback_params.push(scope.callback(callback)?);
+                    callback_params.push(self.callback(callback)?);
                 }
             }
         }
-        let params = scope.params(&def.params, Local::Lexical)?;
-        let result = scope.ty(&def.result)?;
-        out.functions.push(Function {
+        if let Some(target) = def.receiver_type() {
+            self.bind_record("Self", Local::TypeAlias, self.names.receivers.get(target));
+        }
+        let params = self.params(&def.params, Local::Lexical)?;
+        let result = self.ty(&def.result)?;
+        Ok(Function {
+            location: def.location.clone(),
             source: def.source.clone(),
-            name: names.declared(&def.name),
+            name: self.names.declared(&def.name),
             public: def.public,
             type_params: def.type_params.clone(),
             type_parametric_declarations,
@@ -210,15 +236,9 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             value_parametrics,
             params,
             result,
-            body: scope.expr(&def.body)?,
-        });
+            body: self.expr(&def.body)?,
+        })
     }
-    let hardware_callees = hardware_callees(module);
-    for def in &module.blocks {
-        out.blocks
-            .push(qualify_block(def, names, &hardware_callees)?);
-    }
-    Ok(out)
 }
 
 fn hardware_callees(module: &Module) -> BTreeSet<&str> {
@@ -247,24 +267,30 @@ pub(super) fn qualify_tests(module: &Module, names: &Names) -> Result<Vec<TestDe
                 scope.region = DeclarationRegion::BlockSignature;
                 scope.hardware_callees = Some(&hardware);
             }
-            let quickcheck = test
-                .quickcheck
-                .as_ref()
-                .map(|signature| -> Result<_, String> {
-                    Ok(QuickCheckSignature {
-                        params: scope.params(&signature.params, Local::Lexical)?,
-                        result: scope.ty(&signature.result)?,
-                    })
-                })
+            let function = test
+                .function
+                .as_deref()
+                .map(|f| scope.function(f).map(Box::new))
                 .transpose()?;
+            let quickcheck = match (&test.quickcheck, &function) {
+                (None, _) => None,
+                (Some(q), Some(f)) => Some(QuickCheckSignature::for_function(f, q.cases)),
+                (Some(q), None) => Some(QuickCheckSignature {
+                    params: scope.params(&q.params, Local::Lexical)?,
+                    result: scope.ty(&q.result)?,
+                    cases: q.cases,
+                }),
+            };
             if test.kind == TestKind::Block {
                 scope.region = DeclarationRegion::BlockBody;
             }
             Ok(TestDecl {
+                location: test.location.clone(),
                 kind: test.kind,
                 name: test.name.clone(),
                 position: test.position,
                 quickcheck,
+                function,
                 statements: scope.test_body(&test.statements, 0)?,
                 overwritten_literal_types: test.overwritten_literal_types.clone(),
             })
@@ -307,7 +333,7 @@ fn qualify_block(
 /// Resolve local callees in an unlinked, uninstantiated block template whose
 /// possible child names overlap data binders.
 pub(crate) struct UnlinkedBlockScope<'m> {
-    names: Names,
+    names: Names<'m>,
     hardware_callees: BTreeSet<&'m str>,
 }
 
@@ -365,18 +391,26 @@ enum DeclarationRegion {
     BlockBody,
 }
 
+/// The source order pass also tracks a known receiver across shadowing.
+/// A generic receiver stays unresolved until specialization.
+#[derive(Clone, Copy, PartialEq)]
+struct LocalBinding<'a> {
+    kind: Local,
+    record: Option<&'a str>,
+}
+
 /// Local binders hide module names until the end of their lexical scope.
 struct Scope<'a> {
-    names: &'a Names,
+    names: &'a Names<'a>,
     at: Option<usize>,
     value_at: Option<usize>,
     /// Source declaration whose selected references are being verified.
     source_owner: Option<&'a str>,
-    locals: BTreeMap<String, Local>,
+    locals: BTreeMap<String, LocalBinding<'a>>,
     /// A declaration's type and callable formals keep module callees hidden
     /// even when a nearer data binding shadows the formal itself.
     formals: BTreeSet<String>,
-    introduced: Vec<(String, Option<Local>)>,
+    introduced: Vec<(String, Option<LocalBinding<'a>>)>,
     hardware_callees: Option<&'a BTreeSet<&'a str>>,
     region: DeclarationRegion,
     /// Branches retain type-qualified source names until the checker selects an
@@ -387,7 +421,7 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    fn new(names: &'a Names, at: Option<usize>, owner: &'a str) -> Self {
+    fn new(names: &'a Names<'a>, at: Option<usize>, owner: &'a str) -> Self {
         Self {
             names,
             at,
@@ -404,16 +438,51 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn bind_as(&mut self, name: &str, binding: Local) {
-        if binding.is_formal() {
+    fn local(&self, name: &str) -> Option<&Local> {
+        self.locals.get(name).map(|binding| &binding.kind)
+    }
+
+    fn bind_as(&mut self, name: &str, kind: Local) {
+        self.bind_record(name, kind, None);
+    }
+
+    fn bind_record(&mut self, name: &str, kind: Local, record: Option<&'a str>) {
+        if kind.is_formal() {
             self.formals.insert(name.to_owned());
         }
-        if (name != "_" || matches!(binding, Local::Hardware | Local::TypeAlias))
+        let binding = LocalBinding { kind, record };
+        if (name != "_" || matches!(kind, Local::Hardware | Local::TypeAlias))
             && self.locals.get(name) != Some(&binding)
         {
             let previous = self.locals.insert(name.to_owned(), binding);
             self.introduced.push((name.to_owned(), previous));
         }
+    }
+
+    /// Only local structs have method positions in this source file.
+    fn record_type(&self, ty: &Type) -> Option<&'a str> {
+        self.names.order.as_ref()?;
+        let name = ty.constructor_head()?;
+        match self.locals.get(name) {
+            Some(binding) if binding.kind == Local::TypeAlias => binding.record,
+            Some(_) => None,
+            None => self.names.receivers.get(name),
+        }
+    }
+
+    fn receiver(&self, expr: &Expr) -> Option<&'a str> {
+        self.names.order.as_ref()?;
+        self.names
+            .receivers
+            .receiver(expr, |name| match self.locals.get(name) {
+                Some(binding) => binding.record,
+                None => self.names.receivers.get(name),
+            })
+    }
+
+    fn binding_record(&self, ty: Option<&Type>, value: &Expr) -> Option<&'a str> {
+        ty.and_then(|ty| self.record_type(ty))
+            .or_else(|| self.receiver(value))
     }
 
     fn bind(&mut self, name: &str) {
@@ -450,9 +519,11 @@ impl<'a> Scope<'a> {
         at: Option<usize>,
         kind: ReferenceKind<'_>,
     ) -> Result<String, String> {
-        // The parser binds these two private names in the generated step call.
-        if matches!(name, FOLD_ACCUMULATOR_NAME | FOLD_ELEMENT_NAME)
-            && self.locals.get(name) == Some(&Local::Lexical)
+        // The parser binds these private names in generated fold and map calls.
+        if matches!(
+            name,
+            FOLD_ACCUMULATOR_NAME | FOLD_ELEMENT_NAME | MAP_BITS_ELEMENT_NAME
+        ) && self.local(name) == Some(&Local::Lexical)
         {
             return Ok(name.to_owned());
         }
@@ -462,7 +533,7 @@ impl<'a> Scope<'a> {
                 .unresolved(name, format!("invalid source reference '{name}'"));
         }
         if let Some((head, member)) = name.split_once("::") {
-            if let Some(binding) = self.locals.get(head) {
+            if let Some(binding) = self.local(head) {
                 if *binding == Local::TypeAlias || self.in_const_arm && binding.is_formal() {
                     // The checker determines which formals can qualify a
                     // member.
@@ -493,7 +564,7 @@ impl<'a> Scope<'a> {
     fn callee(&self, name: &str, site: CallSite) -> Result<String, String> {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         if self.formals.contains(head)
-            && !self.locals.get(head).is_some_and(Local::is_formal)
+            && !self.local(head).is_some_and(Local::is_formal)
             && self.names.definitions.contains(name)
         {
             // Keep the source spelling so the checker sees both the formal
@@ -504,7 +575,7 @@ impl<'a> Scope<'a> {
         // value called `chip` does not hide the extern `chip::step`.
         if let Some((head, _)) = name.split_once("::")
             && self.names.definitions.contains(name)
-            && !self.locals.get(head).is_some_and(Local::is_formal)
+            && !self.local(head).is_some_and(Local::is_formal)
         {
             return self.names.resolve(
                 name,
@@ -514,7 +585,7 @@ impl<'a> Scope<'a> {
                 self.in_const_arm,
             );
         }
-        match self.locals.get(name) {
+        match self.local(name) {
             Some(Local::Hardware)
                 if site != CallSite::Parametric
                     && self
@@ -725,6 +796,7 @@ impl<'a> Scope<'a> {
 
     fn param(&mut self, p: &Param) -> Result<Param, String> {
         Ok(Param {
+            location: p.location.clone(),
             name: p.name.clone(),
             ty: self.ty(&p.ty)?,
         })
@@ -735,7 +807,7 @@ impl<'a> Scope<'a> {
         params
             .iter()
             .map(|p| {
-                self.bind_as(&p.name, local);
+                self.bind_record(&p.name, local, self.record_type(&p.ty));
                 self.param(p)
             })
             .collect()
@@ -762,12 +834,26 @@ impl<'a> Scope<'a> {
     }
 
     fn binding(&mut self, binding: &LetBinding) -> Result<LetBinding, String> {
+        let pattern = match &binding.pattern {
+            BindingPattern::Struct { ty, fields, rest } => BindingPattern::Struct {
+                ty: self.ty(ty)?,
+                fields: fields.clone(),
+                rest: *rest,
+            },
+            pattern => copy_pattern(pattern, 0)?,
+        };
         let result = LetBinding {
-            pattern: copy_pattern(&binding.pattern, 0)?,
+            instance_name: binding.instance_name.clone(),
+            pattern,
             ty: self.optional_type(&binding.ty)?,
             value: self.expr(&binding.value)?,
         };
-        self.bind_pattern(&result.pattern);
+        if let BindingPattern::Name(local) = &result.pattern {
+            let record = self.binding_record(binding.ty.as_ref(), &binding.value);
+            self.bind_record(&local.name, Local::Lexical, record);
+        } else {
+            self.bind_pattern(&result.pattern);
+        }
         Ok(result)
     }
 
@@ -788,11 +874,13 @@ impl<'a> Scope<'a> {
         body.iter()
             .map(|stmt| {
                 let kind = match &stmt.kind {
+                    TestStmtKind::Call(value) => TestStmtKind::Call(self.expr(value)?),
                     TestStmtKind::Property(value) => TestStmtKind::Property(self.expr(value)?),
                     TestStmtKind::Reg { name, ty, init } => {
+                        let record = self.record_type(ty);
                         let ty = self.ty(ty)?;
                         let init = init.as_ref().map(|e| self.expr(e)).transpose()?;
-                        self.bind(name);
+                        self.bind_record(name, Local::Lexical, record);
                         TestStmtKind::Reg {
                             name: name.clone(),
                             ty,
@@ -905,6 +993,7 @@ impl<'a> Scope<'a> {
             .map(|stmt| self.statement(stmt, Local::Hardware))
             .collect::<Result<_, _>>()?;
         Ok(Block {
+            location: def.location.clone(),
             name: self.names.declared(&def.name),
             name_position: def.name_position,
             source: def.source.clone(),
@@ -920,6 +1009,7 @@ impl<'a> Scope<'a> {
             input_cycles: stages.inputs,
             result,
             output_cycles: stages.output,
+            validity: def.validity.clone(),
             statements,
             output: self.expr(&def.output)?,
         })
@@ -938,39 +1028,49 @@ impl<'a> Scope<'a> {
                 position: *position,
             },
             Stmt::Reg { name, ty, reset } => {
+                let record = self.record_type(ty);
                 let ty = self.ty(ty)?;
-                self.bind_as(name, local);
+                self.bind_record(name, local, record);
                 Stmt::Reg {
                     name: name.clone(),
                     ty,
                     reset: reset.as_ref().map(|v| self.expr(v)).transpose()?,
                 }
             }
-            Stmt::Let { name, ty, value } => {
+            Stmt::Let {
+                name: binding,
+                ty,
+                value,
+                instance_name,
+            } => {
+                let record = self.binding_record(ty.as_ref(), value);
                 let ty = self.optional_type(ty)?;
                 let value = self.expr(value)?;
                 // After the initializer, a rebound data name also hides a
                 // same-named structural callee, just like a tuple-pattern leaf.
-                if matches!(
-                    self.locals.get(name),
+                let kind = if matches!(
+                    self.local(&binding.name),
                     Some(Local::Hardware | Local::Lexical)
                 ) {
-                    self.bind(name);
+                    Local::Lexical
                 } else {
-                    self.bind_as(name, local);
-                }
+                    local
+                };
+                self.bind_record(&binding.name, kind, record);
                 Stmt::Let {
-                    name: name.clone(),
+                    instance_name: instance_name.clone(),
+                    name: binding.clone(),
                     ty,
                     value,
                 }
             }
             Stmt::LetPattern(binding) => Stmt::LetPattern(self.binding(binding)?),
-            Stmt::Wire { name, ty } => {
+            Stmt::Wire { name: binding, ty } => {
+                let record = self.record_type(ty);
                 let ty = self.ty(ty)?;
-                self.bind_as(name, local);
+                self.bind_record(&binding.name, local, record);
                 Stmt::Wire {
-                    name: name.clone(),
+                    name: binding.clone(),
                     ty,
                 }
             }
@@ -1033,7 +1133,7 @@ impl<'a> Scope<'a> {
         let (head, member) = name
             .split_once("::")
             .map_or((name.as_str(), None), |(h, m)| (h, Some(m)));
-        if let Some(local) = self.locals.get(head) {
+        if let Some(local) = self.local(head) {
             return matches!(local, Local::TypeAlias | Local::TypeFormal) && member.is_none();
         }
         let export = match (self.names.uses.get(head), member) {
@@ -1147,8 +1247,10 @@ impl<'a> Scope<'a> {
                             ScopeStatement::Const(def) => {
                                 let ty = scope.optional_type(&def.ty)?;
                                 let value = scope.expr(&def.value)?;
-                                scope.bind(&def.name);
+                                let record = scope.binding_record(def.ty.as_ref(), &def.value);
+                                scope.bind_record(&def.name, Local::Lexical, record);
                                 Ok(ScopeStatement::Const(ConstDef {
+                                    location: def.location.clone(),
                                     name: def.name.clone(),
                                     public: def.public,
                                     ty,
@@ -1157,8 +1259,10 @@ impl<'a> Scope<'a> {
                             }
                             ScopeStatement::TypeAlias(alias) => {
                                 let ty = scope.ty(&alias.ty)?;
-                                scope.bind_as(&alias.name, Local::TypeAlias);
+                                let record = scope.record_type(&alias.ty);
+                                scope.bind_record(&alias.name, Local::TypeAlias, record);
                                 Ok(ScopeStatement::TypeAlias(TypeAlias {
+                                    location: alias.location.clone(),
                                     name: alias.name.clone(),
                                     public: alias.public,
                                     ty,
@@ -1167,6 +1271,17 @@ impl<'a> Scope<'a> {
                             ScopeStatement::ConstAssert(assertion) => scope
                                 .const_assert(assertion)
                                 .map(ScopeStatement::ConstAssert),
+                            ScopeStatement::Assert {
+                                position,
+                                actual,
+                                expected,
+                                label,
+                            } => Ok(ScopeStatement::Assert {
+                                position: *position,
+                                actual: scope.expr(actual)?,
+                                expected: expected.as_ref().map(|e| scope.expr(e)).transpose()?,
+                                label: label.clone(),
+                            }),
                             ScopeStatement::Expression(expr) => {
                                 scope.expr(expr).map(ScopeStatement::Expression)
                             }
@@ -1192,7 +1307,7 @@ impl<'a> Scope<'a> {
                 text: text.clone(),
             },
             Expr::TypeArgument(ty) => Expr::TypeArgument(self.ty(ty)?),
-            Expr::Zero(ty) => {
+            Expr::Zero { site, ty } => {
                 // A syntax-only parse of an imported zero! preserves the
                 // intrinsic syntax until its template signature is known.
                 if let Some(Binding::Member(export)) = self.names.uses.get("zero!")
@@ -1209,6 +1324,7 @@ impl<'a> Scope<'a> {
                         other => Expr::TypeArgument(other.clone()),
                     };
                     return Ok(Expr::ParametricCall {
+                        site: *site,
                         name: self.callee("zero!", CallSite::Parametric)?,
                         parametrics: self.call_parametrics("zero!", &[actual])?,
                         args: Vec::new(),
@@ -1237,7 +1353,10 @@ impl<'a> Scope<'a> {
                     self.names
                         .record_reference(self.source_owner, "zero!", "zero!", native);
                 }
-                Expr::Zero(self.ty(ty)?)
+                Expr::Zero {
+                    site: *site,
+                    ty: self.ty(ty)?,
+                }
             }
             Expr::TypeBuiltin { name, types, args } => Expr::TypeBuiltin {
                 name: name.clone(),
@@ -1247,6 +1366,23 @@ impl<'a> Scope<'a> {
                     .collect::<Result<_, _>>()?,
                 args: self.expressions(args)?,
             },
+            Expr::MethodCall { site, name, args } => {
+                let qualified_args = self.expressions(args)?;
+                // A skipped arm or unused template may never reach type
+                // checking.
+                if let Some(record) = args.first().and_then(|e| self.receiver(e)) {
+                    let method = Function::method_name(record, name);
+                    if self.names.positions.contains_key(&method) {
+                        self.names
+                            .record_reference(self.source_owner, &method, &method, None);
+                    }
+                }
+                Expr::MethodCall {
+                    site: *site,
+                    name: name.clone(),
+                    args: qualified_args,
+                }
+            }
             Expr::Tuple(fields) => Expr::Tuple(self.expressions(fields)?),
             Expr::Array(items) => Expr::Array(self.expressions(items)?),
             Expr::Range {
@@ -1343,6 +1479,21 @@ impl<'a> Scope<'a> {
                 value: Box::new(self.expr(value)?),
                 index: Box::new(self.expr(index)?),
             },
+            Expr::StaticSlice {
+                value,
+                start,
+                limit,
+            } => Expr::StaticSlice {
+                value: Box::new(self.expr(value)?),
+                start: start
+                    .as_ref()
+                    .map(|e| self.expr(e).map(Box::new))
+                    .transpose()?,
+                limit: limit
+                    .as_ref()
+                    .map(|e| self.expr(e).map(Box::new))
+                    .transpose()?,
+            },
             Expr::WidthSlice {
                 value,
                 start,
@@ -1358,7 +1509,10 @@ impl<'a> Scope<'a> {
                     },
                 },
             },
-            Expr::Call { name, args } | Expr::MapBeforeUse { name, args, .. } => {
+            Expr::Call { site, name, args }
+            | Expr::MapBeforeUse {
+                site, name, args, ..
+            } => {
                 let callee = self.callee(name, CallSite::Direct)?;
                 let builtin_args = match expr {
                     Expr::MapBeforeUse { builtin_args, .. } => builtin_args.as_deref(),
@@ -1380,7 +1534,11 @@ impl<'a> Scope<'a> {
                             _ => self.expr(arg),
                         })
                         .collect::<Result<_, String>>()?;
-                    return Ok(Expr::Call { name: callee, args });
+                    return Ok(Expr::Call {
+                        site: *site,
+                        name: callee,
+                        args,
+                    });
                 }
                 let later_dslx_map = name == "map"
                     && matches!(self.names.uses.get(name), Some(Binding::Dslx(alias)) if alias == &callee)
@@ -1404,6 +1562,7 @@ impl<'a> Scope<'a> {
                         && self.reference(callback, self.value_at).as_ref() != Ok(&callable)
                     {
                         return Ok(Expr::NamedMap {
+                            site: *site,
                             target: callee,
                             iterable: Box::new(ForIterable::Array(self.expr(array)?)),
                             callback: callable,
@@ -1421,6 +1580,7 @@ impl<'a> Scope<'a> {
                     let args = self.expressions(args);
                     self.source_owner = owner;
                     Expr::MapBeforeUse {
+                        site: *site,
                         name: callee,
                         args: args?,
                         builtin_args: builtin_args
@@ -1429,16 +1589,19 @@ impl<'a> Scope<'a> {
                     }
                 } else {
                     Expr::Call {
+                        site: *site,
                         name: callee,
                         args: self.expressions(args)?,
                     }
                 }
             }
             Expr::ParametricCall {
+                site,
                 name,
                 parametrics,
                 args,
             } => Expr::ParametricCall {
+                site: *site,
                 name: self.callee(
                     name,
                     if parametrics.is_empty() {
@@ -1454,11 +1617,13 @@ impl<'a> Scope<'a> {
             },
             Expr::Map(map) => Expr::Map(Box::new(self.map(map)?)),
             Expr::NamedMap {
+                site,
                 target,
                 iterable,
                 callback,
                 parametrics,
             } => Expr::NamedMap {
+                site: *site,
                 target: self.map_reference(target)?,
                 iterable: Box::new(self.iterable(iterable)?),
                 callback: self.map_callback(callback)?,
@@ -1547,6 +1712,7 @@ impl<'a> Scope<'a> {
                     element,
                     iterable,
                     body,
+                    body_spans: map.body_spans.clone(),
                     result,
                 }))
             }
@@ -1624,7 +1790,7 @@ impl<'a> Scope<'a> {
         })
     }
 
-    /// Resolve an unrolled body's lets in iteration order before its result.
+    /// Resolve an unrolled body's statements in source order before its result.
     fn unrolled_fold(&mut self, fold: &UnrollFor) -> Result<UnrollFor, String> {
         let annotation = self.loop_annotation(&fold.annotation)?;
         let iterable = self.iterable(&fold.iterable)?;
@@ -1642,6 +1808,7 @@ impl<'a> Scope<'a> {
             annotation,
             iterable,
             body,
+            body_spans: fold.body_spans.clone(),
             result,
             seed,
         })
@@ -1667,6 +1834,9 @@ fn copy_pattern(pattern: &BindingPattern, depth: usize) -> Result<BindingPattern
     Ok(match pattern {
         BindingPattern::Name(name) => BindingPattern::Name(name.clone()),
         BindingPattern::Rest => BindingPattern::Rest,
+        BindingPattern::Struct { .. } => {
+            return Err("struct pattern requires a top-level let binding".into());
+        }
         BindingPattern::Tuple(fields) => BindingPattern::Tuple(
             fields
                 .iter()

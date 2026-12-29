@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use tracker_reorder_buffer_ctrl_1r1w::Output;
+use tracker_reorder_buffer_ctrl_1r1w_block::br_tracker_reorder_buffer_ctrl_1r1w;
+
+// Sample RAM data on issue. The response arrives three cycles later.
+block with_ram(clk, take: bool, push: bool, id: u1, data: u8, ready: bool) -> Output<2, 1, 8> {
+    reg ram: u8[2];
+    reg samples: u8[3];
+    reg valid: u3 = 0;
+    let p = br_tracker_reorder_buffer_ctrl_1r1w<2, 1, 8, 3>(
+        take, push, id, data, ready, samples[2], valid[2+:u1]);
+    ram := if p.ram_wr_valid { update(ram, p.ram_wr_addr, p.ram_wr_data) } else { ram };
+    samples := [ram[p.ram_rd_addr], samples[0], samples[1]];
+    valid := (valid << 1) | (p.ram_rd_addr_valid as u3);
+    p
+}
+
+#[test]
+block overwrite_reused_ids_while_stalled() {
+    reg take: bool;
+    reg push: bool;
+    reg id: u1;
+    reg data: u8;
+    reg ready: bool;
+    let p = with_ram(take, push, id, data, ready);
+    let alloc = (p.alloc_valid, p.alloc_entry_id);
+    let read = (p.ram_rd_addr_valid, p.ram_rd_addr);
+    let pop = (p.resp_pending, p.reordered_resp_pop_valid, p.reordered_resp_pop_data);
+    tick!(rst: true);
+    take := true;
+    ready := false;
+    push := false;
+    assert_eq(alloc, (true, 0));
+    tick!();
+    assert_eq(alloc, (true, 1));
+    tick!();
+
+    // Complete one before zero. Reads must still issue in allocation order.
+    push := true;
+    id := 1;
+    data := 11;
+    tick!();
+    id := 0;
+    data := 10;
+    assert_eq(p.ram_rd_addr_valid, false);
+    tick!();
+    push := false;
+    assert_eq(read, (true, 0));
+    tick!();
+    assert_eq(read, (true, 1));
+    assert_eq(alloc, (true, 0));
+    tick!();
+
+    // Overwrite zero while its old read is in flight. Reallocate one.
+    push := true;
+    data := 20;
+    assert_eq(alloc, (true, 1));
+    assert_eq(p.reordered_resp_pop_valid, false);
+    tick!();
+    take := false;
+    push := false;
+    assert_eq(pop, (true, true, 10));
+    assert_eq(read, (true, 0));
+    tick!();
+    tick!();
+
+    // Now both old words are buffered. Overwrite one with zero still stalled.
+    push := true;
+    id := 1;
+    data := 21;
+    assert_eq(pop, (true, true, 10));
+    tick!();
+    push := false;
+    assert_eq(read, (true, 1));
+    tick!();
+
+    ready := true;
+    assert_eq(pop, (true, true, 10));
+    tick!();
+    assert_eq(pop, (true, true, 11));
+    tick!();
+    assert_eq(pop, (true, true, 20));
+    tick!();
+    assert_eq(pop, (true, true, 21));
+    tick!();
+    assert_eq((p.resp_pending, p.reordered_resp_pop_valid), (false, false));
+}

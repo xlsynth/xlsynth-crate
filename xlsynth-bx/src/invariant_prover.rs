@@ -1,62 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Bounded checking and k-induction for clocked BX invariants.
+//! Prepare BX invariant suites and report results from the clocked prover.
 
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use serde::Deserialize;
-use xlsynth_pir::IrValue;
-use xlsynth_pir::ir::Package;
+use xlsynth_prover::clocked_tactics::solve_query;
 use xlsynth_prover::prover::Prover;
-use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 
-use crate::BxInvariantObligation::{Base, LemmaStep, PropertyStep};
 use crate::{
-    BxInvariantProof, BxInvariantSuite, ImportOptions, ResetBehavior, empty_package,
-    prepare_invariant_proofs,
+    BxInvariantSuite, ImportOptions, ResetBehavior, empty_package, prepare_invariant_proofs,
 };
-
-/// Selects a bounded prefix from reset or an unbounded proof by induction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InvariantMode {
-    Bmc,
-    Induction,
-}
-
-/// A proof strategy for the original Boolean result of one BX invariant.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "tactic", deny_unknown_fields)]
-pub enum InvariantTactic {
-    /// The conjunction of the named `#[lemma]` observations is inductive and
-    /// implies the property. An empty conjunction is true.
-    Induct { lemmas: Vec<String> },
-}
+pub use xlsynth_prover::clocked_tactics::{
+    FixedIndex, History, InvariantMode, InvariantQueryResult, InvariantResult, InvariantTactic,
+    ProofExpr, Rule, Sample, Subgoals, Theorem, Transfer, check_invariant,
+};
 
 /// A root invariant named by its BX declaration and its optional proof tactic.
 #[derive(Clone, Copy)]
 pub struct InvariantSelection<'a> {
     pub name: &'a str,
     pub tactic: Option<&'a InvariantTactic>,
-}
-
-/// Result of asking the solver whether the Boolean top function is universally
-/// true.
-pub enum InvariantQueryResult {
-    Proved,
-    Counterexample(Vec<IrValue>),
-    Inconclusive(String),
-}
-
-/// An unbounded proof, bounded success, reachable failure, or an open
-/// obligation.
-#[derive(Debug, PartialEq, Eq)]
-pub enum InvariantResult {
-    Proved { depth: usize },
-    Bounded { cycles: usize },
-    Disproved { trace: String },
-    Inconclusive { reason: String },
 }
 
 /// The outcome of checking one named invariant, including solver execution
@@ -159,120 +124,6 @@ pub fn check_invariant_suite(
             result,
         }
     }))
-}
-
-/// Solves one Boolean obligation, preserving argument order for trace replay.
-fn solve_query(package: &Package, prover: &dyn Prover) -> Result<InvariantQueryResult, String> {
-    let top = package
-        .get_top_fn()
-        .ok_or("invariant query has no top function")?;
-    match prover.prove_ir_fn_quickcheck(&ProverFn::new(top, Some(package))) {
-        BoolPropertyResult::Proved => Ok(InvariantQueryResult::Proved),
-        BoolPropertyResult::Disproved { inputs, .. } => Ok(InvariantQueryResult::Counterexample(
-            inputs.into_iter().map(|input| input.value).collect(),
-        )),
-        BoolPropertyResult::Inconclusive(reason) => Ok(InvariantQueryResult::Inconclusive(reason)),
-        BoolPropertyResult::Error(error) | BoolPropertyResult::ToolchainDisproved(error) => {
-            Err(error)
-        }
-    }
-}
-
-/// Check that reset establishes the relation, one clock preserves it, and it
-/// implies the original property at every legal sample.
-fn check_induct(
-    property: &BxInvariantProof,
-    lemmas: &[String],
-    mut solve: impl FnMut(&Package) -> Result<InvariantQueryResult, String>,
-) -> Result<InvariantResult, String> {
-    for (obligation, label) in [
-        (Base, "Induct reset establishment"),
-        (LemmaStep, "Induct clock preservation"),
-        (PropertyStep, "Induct property implication"),
-    ] {
-        let result = match property.induct_query(obligation) {
-            Ok(query) => solve(&query).map_err(|e| format!("{label}: {e}"))?,
-            Err(reason) => InvariantQueryResult::Inconclusive(reason),
-        };
-        let reason = match result {
-            InvariantQueryResult::Proved => continue,
-            InvariantQueryResult::Counterexample(_) => {
-                // Even a reachable failure of the proposed relation can leave
-                // the original property true.
-                format!("failed for lemmas {lemmas:?}")
-            }
-            InvariantQueryResult::Inconclusive(reason) => reason,
-        };
-        return Ok(InvariantResult::Inconclusive {
-            reason: format!("{label}: {reason}"),
-        });
-    }
-    Ok(InvariantResult::Proved { depth: 1 })
-}
-
-/// Checks initialized prefixes and establishes every helper before using it
-/// to strengthen the main induction step. Only a base witness is reachable.
-pub fn check_invariant(
-    property: &BxInvariantProof,
-    mode: InvariantMode,
-    max_depth: NonZeroUsize,
-    mut solve: impl FnMut(&Package) -> Result<InvariantQueryResult, String>,
-) -> Result<InvariantResult, String> {
-    if let Some(InvariantTactic::Induct { lemmas }) = &property.tactic {
-        if mode == InvariantMode::Bmc {
-            return Err("Induct requires induction mode".into());
-        }
-        return check_induct(property, lemmas, solve);
-    }
-    let mut helpers_proved = !property.has_lemmas();
-    let last = max_depth.get();
-    let first = if mode == InvariantMode::Bmc { last } else { 1 };
-    for depth in first..=last {
-        for obligation in [Base, LemmaStep, PropertyStep] {
-            if matches!(obligation, LemmaStep) && helpers_proved {
-                continue;
-            }
-            let query = match property.query(obligation, depth) {
-                Ok(query) => query,
-                Err(reason) => return Ok(InvariantResult::Inconclusive { reason }),
-            };
-            match solve(&query)? {
-                InvariantQueryResult::Proved => match obligation {
-                    Base if mode == InvariantMode::Bmc => {
-                        return Ok(InvariantResult::Bounded { cycles: depth });
-                    }
-                    Base => {
-                        // The initialized prefix establishes the base for both
-                        // steps.
-                    }
-                    LemmaStep => helpers_proved = true,
-                    PropertyStep => return Ok(InvariantResult::Proved { depth }),
-                },
-                InvariantQueryResult::Counterexample(inputs) => {
-                    if matches!(obligation, Base) {
-                        let trace = property
-                            .replay(depth, &inputs)
-                            .map_err(|e| format!("counterexample replay failed: {e}"))?;
-                        return Ok(InvariantResult::Disproved { trace });
-                    }
-                    // The step began in arbitrary state. Increase k and check
-                    // the base again.
-                    break;
-                }
-                InvariantQueryResult::Inconclusive(reason) => {
-                    return Ok(InvariantResult::Inconclusive { reason });
-                }
-            }
-        }
-    }
-    let open = if helpers_proved {
-        "property"
-    } else {
-        "lemma group"
-    };
-    Ok(InvariantResult::Inconclusive {
-        reason: format!("{open} induction step remains open at k={last}"),
-    })
 }
 
 #[cfg(test)]

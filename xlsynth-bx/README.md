@@ -43,6 +43,27 @@ fn at_max<N: u32>(x: sN[N]) -> bool {
 
 The expression subset includes arithmetic, comparisons, bitwise and logical operations, shifts, concatenation, bit casts, field selection, array indexing, value-producing `if` and `const if` expressions, and width slices such as `word[offset+:u8]`. See the manual’s [width slice examples](https://google.github.io/xls/dslx_reference/#width-slice).
 
+Prefer width slices in new BX code: `x[0+:u22]` makes the result width
+explicit and the offset can be computed at runtime. For DSLX compatibility,
+put `#[allow(static_slices)]` on the declaration that uses `x[start:limit]`.
+
+```text
+#[allow(static_slices)]
+fn fields(x: u32) -> (u22, u5, u8) {
+    const START = s32:24;
+    (x[0:22], x[-5:], x[START:])
+}
+```
+
+Static slices select bits of an unsigned value. Bit zero is the least
+significant bit. The start is inclusive and the limit exclusive.
+Both bounds must be compile-time values of the same signed type (by default
+`s32`) and fit in a signed 64-bit integer. Omitted bounds default to zero
+and the input width, respectively.
+Negative bounds count back from the input width, so `x[-5:]` takes the top
+five bits. Bounds are clipped to the input; an empty or reversed interval
+produces `uN[0]`.
+
 Use `++` to concatenate arrays with the same element type. The result length is the sum of the operand lengths, and the left operand's elements come first. Each operand is typed independently. For example, `[u8:1, u8:2] ++ [u8:3]` produces a `u8[3]`.
 
 Give an array literal its type directly, as in `u8[4]:[1, 2, 3, 4]`. A trailing `...` fills the remaining slots with the last written value, which can be computed at runtime. For example, `u8[4]:[1, x, ...]` produces `[1, x, x, x]`. An enclosing annotation can supply the length too, as in `let lanes: u8[4] = [1, x, ...];`. When passing a filled literal directly to a pure function, put the size on the argument, as in `sum(u8[4]:[1, x, ...])`.
@@ -50,6 +71,140 @@ Give an array literal its type directly, as in `u8[4]:[1, 2, 3, 4]`. A trailing 
 Use `as` to unpack a bit value into a one-dimensional array of bits or to pack the array back into a bit value. The scalar width must equal the element width times the array length. Element zero holds the most significant bits. For example, `u16:0x12ab as u8[2]` gives `[u8:0x12, u8:0xab]`, and casting that array to `u16` gives `0x12ab`. Signed, unsigned, and `bool` elements preserve their bit patterns. The rule also applies to zero-width values and empty arrays.
 
 BX uses the declared signedness in both hardware and constant expressions. For example, `([u4:8, u4:3] as s8) as s16` sign-extends to `-125`. Compiled DSLX hardware agrees. The pinned DSLX bytecode evaluator can lose the signed tag on an array cast and evaluate the same constant as `131`. BX preserves empty-array types in its IR. The pinned XLS IR interpreter and constant-folding pass can fail when they need to materialize an empty array value.
+
+### Block validity
+
+Use `prove_validity!` to specify which input differences a block must
+tolerate and which outputs a consumer may observe. For `transform_pipe`
+above:
+
+```text
+prove_validity!(transform_pipe, {
+    x when valid_in,
+    out.data when out.valid,
+});
+```
+
+Write each port rule as `payload when guard`, without an `input` or
+`output` prefix. The payload determines the direction: `out` names the
+result, and block parameters name inputs.
+
+- `x when valid_in`: on any cycle with `valid_in` low, two copies
+  may receive completely different values of `x`. When high, they receive
+  the same value. All other inputs, including `valid_in`, must agree.
+- `out.data when out.valid`: the copies must produce the same
+  `out.valid` every cycle and the same `out.data` whenever `out.valid` is
+  high. A consumer must ignore `out.data` otherwise.
+
+Omitting an input rule forces the two copies to receive the same value,
+so the proof cannot detect leaks caused by varying that input. Omitting
+an output rule requires that output to agree on every cycle. Internal
+registers may differ as long as the differences never reach an observable
+output, even much later. This does **not** prove that the block produces
+a valid result on schedule or computes the right value.
+
+As in `bx-prove-invariant`, observable enum inputs range over their
+declared members. When a payload's guard is low, either copy may instead
+receive any bit pattern in that payload, including undeclared enum
+encodings. This applies to enums inside aggregates without relaxing the
+domain of unguarded fields.
+
+Write one declaration per block in its defining file, with at least one
+port rule. Paths can select struct fields or tuple indices. An input
+guard must be an input. An output guard can be an input or part of the
+result. Guards must have type `bool` or `u1`. Payloads cannot overlap or
+contain a guard. A block input or register named `out` makes references
+to the result ambiguous.
+
+#### What the solver checks
+
+```shell
+xlsynth-driver bx-prove-validity transform.bx --top transform_pipe
+```
+
+`prepare_validity_proof` builds a two-copy transition for the ordinary
+BX invariant runner. Each copy starts with **independent arbitrary**
+register values. If the block has synchronous reset, both copies take
+one asserted reset edge before cycle 0. Registers without a reset value
+still execute their normal load or hold on that edge. Without reset,
+cycle 0 observes the independent power-up states directly. Input rules
+apply on every edge, including initialization. Later resets are shared
+and may occur at any time.
+
+The runner checks output agreement at every sample, starting at cycle 0.
+For example, writing invalid data into a register is fine if it is
+overwritten before use. Forwarding that data later with a high valid bit
+fails the proof. With no reset, even a pipeline that always forwards data
+correctly after its first load fails if its uninitialized valid bits can
+disagree at cycle 0.
+
+By default the runner proves the port contract directly by k-induction.
+It checks the first k samples from initialization, then proves that
+agreement for k consecutive samples implies agreement at the next one.
+It does not infer register guards or require internal registers to agree.
+For a resetless block, a successful first sample already covers every
+possible state pair.
+
+In the induction step, BX rules out loops among the preceding
+paired states. A shortest counterexample cannot repeat a state pair:
+remove the loop and replay the same remaining inputs to fail sooner.
+This restriction never applies to initialized traces. Use `--max-depth K`
+to change the induction limit (default 16), or `--mode bmc --max-depth K`
+to check only the first K samples.
+
+Only a failure from initialization is reported as a counterexample.
+An open induction step is inconclusive, not a trace of a reachable bug.
+Replay shows both copies with `left_` and `right_` prefixes. Hardware
+assertions are checked on both copies, except on reset edges.
+
+#### Optional state lemmas
+
+A long pipeline or stall can hide a mismatch during the induction step.
+If the step stays open, increase `--max-depth` or add a `state` rule at
+an intermediate stage:
+
+```text
+prove_validity!(transform_pipe, {
+    x when valid_in,
+    out.data when out.valid,
+    state data_q when valid_q,
+});
+```
+
+Register rules require the `state` prefix. This example asks BX to
+**prove**, not assume, that the two `valid_q` bits agree and that `data_q`
+agrees whenever `valid_q` is high. Both paths must name registers or
+register fields. A false explicit lemma is reported at the `state` rule
+even if the output would mask the difference. Unlisted registers do not
+gain an equality requirement.
+
+#### Scope and IR metadata
+
+The proof covers one selected BX block. Only its own port rules and
+explicit state lemmas contribute proof obligations. Flattening does not
+assume or prove a child's contract or check that a downstream consumer
+respects this block's output masks.
+
+`CheckedBlock::validity` contains the explicit rules in source order.
+Each PIR block carries only the lowered declarations in `block.validity`.
+These are not proof results. A pass must justify any reliance on them.
+`xlsynth_pir::validity::resolve(block, &block.validity)` finds the
+corresponding input nodes, register reads and output values. Lowering
+splits the outermost result fields into individual output ports. The
+generated hardware is unchanged.
+
+Neither PIR text nor XLS-compatible IR stores these rules. To pass them
+between tools, save the matching JSON file with the IR.
+
+```shell
+xlsynth-driver bx2ir transform.bx --validity-out transform.validity.json > transform.ir
+```
+
+Deserialize the file as `xlsynth_pir::validity::ValidityMap` and call
+`xlsynth_pir::validity::attach(&mut package, map)` to restore the rules.
+A pass that renames or removes signals must update or discard the affected
+rules. When PIR flattens a child instance, it renames register-to-register
+rules and drops rules that reference the eliminated child ports.
 
 ### Pure DSLX builtins
 
@@ -164,9 +319,9 @@ in BX, bind them separately and write `left == right`. A named scalar
 constant can appear more than once in a pattern, as in `(TAG, .., TAG)`.
 Arms joined with `|` can use wildcards and constant patterns. A visible
 constant in a tuple pattern continues to match its value.
-In BX, a field bound from a compile-time tuple
-can also be used in an arm's `const_assert!` or `const if`, just like a
-destructured `let`. Pinned DSLX v0.65.2 rejects that direct use.
+In BX, a field bound by matching a compile-time tuple can also be used in
+an arm's `const_assert!` or `const if`. The pinned DSLX frontend rejects
+that direct use.
 
 ## Module constants
 
@@ -200,10 +355,38 @@ compile-time arguments. For example, after `use config;`, a block can write
 `reg q: u8 = config::initial_value();`. DSLX evaluates the imported helper
 using its own constexpr rules. Extern calls require runtime evaluation.
 
+### Bindings in compile-time expressions
+
+Use `const`, not `let`, to name a value that a type expression, a static
+slice bound, a `const` initializer, a `const_assert!` predicate, a `const if`
+condition, or a `const match` subject will read. BX checks this rule before
+folding, even when a `let` has a literal initializer. By convention, name
+constants in `SHOUTY_CAPS`. In a block, use value parametrics, module
+constants, or write the expression directly.
+
+```text
+fn fill<N: u32>(x: u8) -> u8[N] {
+    const LEN = N;
+    const_assert!(LEN > 0);
+    type Row = u8[LEN];
+    Row:[x, ...]
+}
+```
+
+This rule concerns values read from the surrounding scope. A temporary
+inside the expression, as in `const_assert!({ let n = u32:3; n > 0 });`,
+is fine. So is `array_size(xs)` on a let-bound array: it reads the declared
+shape, not the array's value. A selected branch can still use runtime data.
+
+For DSLX compatibility, put `#[allow(local_let_as_const)]` on the declaration
+containing the use. This permits a local `let` only when BX can evaluate its
+value at compile time. The allowance does not extend to callers or callees.
+On tests and invariants, put the allowance before `#[test]`, `#[quickcheck]`,
+or `#[invariant]`. Module-level bindings still require `const`.
+
 ### Compile-time conditionals
 
-`const if` selects a function or block expression at compile time. BX follows
-the rules exercised by the pinned DSLX implementation.
+`const if` selects a function or block expression at compile time.
 
 - BX parses both arms. Even a skipped arm must use valid syntax and refer to
   names visible in its lexical scope. For a known struct, BX also rejects
@@ -220,9 +403,9 @@ the rules exercised by the pinned DSLX implementation.
 For example, `const if true { u8:7 } else { u8:1 + u16:1 }` produces
 `u8:7` even though the skipped addition has incompatible widths. Replacing
 the addition with an undeclared name is an error. The pinned DSLX sources show
-how the conditional is processed by the [parser](https://github.com/xlsynth/xlsynth/blob/v0.65.2/xls/dslx/frontend/parser.cc#L1479-L1511),
-[typechecker](https://github.com/xlsynth/xlsynth/blob/v0.65.2/xls/dslx/type_system_v2/inference_table_converter_impl.cc#L471-L489),
-and [IR converter](https://github.com/xlsynth/xlsynth/blob/v0.65.2/xls/dslx/ir_convert/function_converter.cc#L5674-L5687).
+how the conditional is processed by the [parser](https://github.com/xlsynth/xlsynth/blob/v0.67.0/xls/dslx/frontend/parser.cc#L1554-L1597),
+[typechecker](https://github.com/xlsynth/xlsynth/blob/v0.67.0/xls/dslx/type_system_v2/inference_table_converter_impl.cc#L473-L491),
+and [IR converter](https://github.com/xlsynth/xlsynth/blob/v0.67.0/xls/dslx/ir_convert/function_converter.cc#L6006-L6020).
 
 ```text
 block stage<T, BYPASS: bool>(clk, data: T) -> T {
@@ -300,13 +483,13 @@ even when it accepts the same expression inside a constexpr helper.
 ### Runtime assertions in blocks
 
 Write `assert!(predicate, "label");` in an ordinary block to check a
-`bool` computed from inputs, registers, or local values. The optional label
+`bool` computed from inputs, registers, or local values. The required label
 names the assertion in Block IR and generated SystemVerilog. Choose a name
 unique within the block, such as `reserved_payload`. It must start with an
 ASCII letter or underscore and contain only ASCII letters, digits, and
 underscores. SystemVerilog keywords are reserved.
-You can also write `assert!(predicate);`. Failures report the BX line and column
-and include the source filename when available.
+A trailing comma after the label is optional. Failures report the BX line
+and column and include the source filename when available.
 
 ```text
 block capture(clk, valid: bool, payload: u8) -> u8 {
@@ -331,9 +514,19 @@ generates for internal signals, such as `xs_unflattened` for an array port
 named `xs`. Using one of those as a label works with `block2sv` but can fail
 with the stock emitter.
 
+A block can also call a [BX helper that asserts](#unit-tests). Its checks
+become block assertions with the same guard and reset behavior as checks
+written in the block. A standalone call such as `check(x);` is equivalent
+to `let _ = check(x);`. In `if valid { checked(x) } else { x }`,
+the helper's checks are inactive when `valid` is false. BX inlines only
+the calls and loop iterations needed to expose these checks in Block IR.
+This step is limited to 16,777,216 additional IR nodes per package and
+takes place before the separate RTL expansion budget applies.
+
 Inside a clocked `bx-test` harness, `tick!()` checks assertions in its
-flattened DUT, including child blocks. An assertion written directly in the
-test body executes when the test reaches that statement.
+flattened DUT, including child blocks. A check in the test procedure,
+whether written directly or called through a helper, runs when the test
+reaches that statement.
 
 ### Proving inline block assertions
 
@@ -369,25 +562,27 @@ below. Each label selects every matching instance, including child blocks.
 Use the source label (`selected`) even when replay identifies an instance as
 `b__selected`. Empty or unknown labels are errors. Unselected assertions are neither checked
 nor assumed during induction. Omitting the flag checks all assertions, including
-unlabeled ones.
+unlabeled assertions in linked IR.
 
 The prover checks the assertions together using fresh legal inputs each cycle.
 It samples pre-edge values, respects statement guards, and skips assertions
 on reset edges. Registers without a reset value can start with arbitrary bits.
 For a clockless block the check covers all legal input combinations. A direct
-proof requires at least one assertion. For a parametric design, select a
+proof requires an assertion or an array access marked `assumed_in_bounds`.
+For marked accesses the prover also compares ordinary data outputs and
+committed registers. For a parametric design, select a
 concrete wrapper such as the
-[three-requester grant holder](../xlsynth-dslx-routines/tests/arb_grant_hold_assertions.bx).
+[three-requester grant holder](../xlsynth-bx-stdlib/tests/arb_grant_hold_assertions.bx).
 From the workspace root, run the following command with `--top grant_holder_3`
 for unrestricted upstream grants. Use `--top checked_grant_holder` to also
 prove one-hot-or-zero grants and capture behavior under one-hot-or-zero stimulus.
 
 ```shell
-xlsynth-driver bx-prove-invariant xlsynth-dslx-routines/tests/arb_grant_hold_assertions.bx \
-    --dslx-path xlsynth-dslx-routines/src/dslx --top grant_holder_3
+xlsynth-driver bx-prove-invariant xlsynth-bx-stdlib/tests/arb_grant_hold_assertions.bx \
+    --dslx-path xlsynth-bx-stdlib/modules --top grant_holder_3
 ```
 
-The [round-robin arbiter](../xlsynth-dslx-routines/src/dslx/arb_rr_block.bx)
+The [round-robin arbiter](../xlsynth-bx-stdlib/modules/arb_rr_block.bx)
 illustrates why proving assertions together helps. The internal assertion
 `last_grant_one_hot` establishes that the priority register has exactly one
 set bit. Induction can then exclude unreachable priority values when proving
@@ -395,8 +590,8 @@ the grant checks. The prover also has to establish and preserve that register
 assertion.
 
 ```shell
-xlsynth-driver bx-prove-invariant xlsynth-dslx-routines/tests/arb_rr_invariant.bx \
-    --dslx-path xlsynth-dslx-routines/src/dslx --top round_robin_3
+xlsynth-driver bx-prove-invariant xlsynth-bx-stdlib/tests/arb_rr_invariant.bx \
+    --dslx-path xlsynth-bx-stdlib/modules --top round_robin_3
 ```
 
 An existing `#[invariant]` also checks inline assertions in the blocks it
@@ -590,6 +785,97 @@ BX recognizes the derive on structs from both `.bx` and `.x` modules. To
 use a handwritten DSLX `to_bits` implementation, call an exported DSLX
 function that invokes the method.
 
+### Unpacking a struct with FromBits
+
+Put `#[derive(FromBits)]` on a struct to unpack an unsigned value with
+exactly `bit_count<Self>()` bits. You can derive either conversion alone
+or list both in one attribute.
+
+```text
+#[derive(ToBits, FromBits)]
+struct Header { kind: u3, urgent: bool, tag: u4 }
+
+const H = Header::from_bits(u8:0xb2);
+const_assert!(H == Header { kind: 5, urgent: true, tag: 2 });
+const_assert!(H.to_bits() == u8:0xb2);
+```
+
+The decoder reads fields from the most significant end in the same order
+as `to_bits()`. For a parametric struct, use a concrete type such as
+`Word<8>::from_bits(x)`. Use `map(bytes, Header::from_bits)` to decode an
+array. A field named `from_bits` can be read normally but conflicts with
+the derived function.
+
+Every input must decode to a valid value. Each enum in the target type,
+including inside tuples, arrays and nested structs, must cover every bit
+pattern. For example, a `u2` enum needs four distinct encodings. Aliases
+for the same encoding count once. When both derives are listed, the first
+call to either conversion checks enum coverage. To pack a struct with
+sparse enums, derive `ToBits` alone.
+
+Each nested struct that the decoder constructs must also derive
+`FromBits`. BX recognizes the derive on imported `.bx` structs and on
+`.x` declarations that list only the builtin bit conversions. The pinned
+DSLX compiler cannot yet derive `FromBits` inside DSLX code. To use a
+handwritten DSLX decoder from BX, call an exported DSLX wrapper function.
+
+### Driving a BX block from Rust
+
+A BX testbench can name a field like `bus.requests[1].tag`. After lowering,
+IR knows the tuple positions and widths but not the field names. Generate
+the Rust interface from the checked BX block, before lowering.
+
+For example, the [exchange block](tests/rust_bindings.rs) has this input:
+
+```text
+pub struct Request { tag: u3, delta: s5, payload: uN[67] }
+pub struct Bus { valid: u2, requests: Request[2] }
+```
+
+In `build.rs`, use `xlsynth-bx` as a build dependency:
+
+```rust,no_run
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use xlsynth_bx::{ImportOptions, check_source_with_options, emit_rust_bindings};
+
+println!("cargo:rerun-if-changed=exchange.bx");
+let source = std::fs::read_to_string("exchange.bx")?;
+let module = check_source_with_options(&source, &ImportOptions::default())?;
+let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+std::fs::write(out.join("exchange.rs"), emit_rust_bindings(&module, "exchange")?)?;
+# Ok(())
+# }
+```
+
+Include the generated file in its own module. The client needs
+`xlsynth-pir-compiler` and `xlsynth-pir-compiler-runtime`. Given a compiled
+`exchange` block and a `Request`, drive the second request like this:
+
+```rust,ignore
+mod exchange {
+    include!(concat!(env!("OUT_DIR"), "/exchange.rs"));
+}
+
+let mut sim = exchange::Simulation::new(&block, RegisterInit::AllZeros)?;
+sim.inputs.bus.requests[1] = request;
+sim.inputs.bus.valid.set(1);
+sim.tick()?;
+assert_eq!(sim.outputs()?.selected.tag, request.tag);
+sim.inputs.bus.valid.clear(1);
+```
+
+The clock is implicit. Inputs, including any reset pin, start at zero and
+hold until changed. A tick samples outputs before advancing the registers.
+Borrow the last successful sample with `outputs()?` or copy a field to
+keep it across ticks.
+
+The generator preserves named structs, fixed-size arrays, booleans, and
+nonzero-width signed and unsigned bit vectors. A packed bit vector stays
+a bit vector: only a BX array declares an element type and count.
+[Struct methods](#struct-methods) run in the compiled block. For example,
+Rust drives the two requests and the mask. BX calls `bus.selected()` to
+choose which request appears on the output.
+
 ### Struct updates
 
 Use `..base` at the end of a struct literal to copy fields that the literal
@@ -609,11 +895,43 @@ fn invalidate<T>(previous: FlowOut<T>) -> FlowOut<T> {
 }
 ```
 
+### Struct let patterns
+
+In a function or block, destructure the source by name when wiring fields
+into a different struct. The update still takes its defaults from an `Out`:
+
+```text
+struct Decoded { opcode: u8, valid: bool }
+struct Out { alu_valid: bool, opcode: u8, saved: u8 }
+
+fn wire_up(decoded: Decoded, base: Out) -> Out {
+    let Decoded { opcode, valid: alu_valid } = decoded;
+    Out { opcode, alu_valid, ..base }
+}
+```
+
+`opcode` binds the field under its own name; `valid: alu_valid` renames it.
+Field order doesn't matter. Adding `tag` to `Decoded` makes this pattern
+incomplete: bind it, explicitly ignore it with `tag: _`, or end the pattern
+with `..` to allow any unlisted fields. Unlike `..base`, this `..` takes no
+value.
+
+The initializer is evaluated once, before any new names enter scope.
+As in DSLX, a struct pattern must be the entire left-hand side of a `let`.
+Each field binds a name or `_`. To unpack a tuple or struct field, use a
+second `let`: `let Packet { header, .. } = p; let (id, _) = header;`
+The struct must be the same nominal type, including any explicit arguments;
+omitted arguments come from the initializer. For example, both
+`let lib::Pair { lo, .. } = p;` and `let lib::Pair<8> { lo, .. } = p;`
+can read a `lib::Pair<8>`. Explicit arguments also constrain the initializer:
+if `Word<N: u32>` has a `data: uN[N]` field, then
+`let Word<8> { data } = Word { data: 1 };` binds `data` as `u8`.
+
 ## Defining functions
 
 Write `fn name(parameters) -> ResultType { ... }` or `pub fn` at module scope. Function signatures can include bits, structs, tuples, and arrays. In function type annotations, both `(u8)` and `(u8,)` mean a one-element tuple. In a value expression, write `(x,)` to construct that tuple.
 
-Inside a function, `let` can bind a name or destructure a tuple, as in `let (data, valid) = packet;`. Braced expressions and `if` arms can introduce their own local bindings. The final expression supplies the result. A function that returns `()` may omit the result annotation and end with a semicolon or an empty body.
+Inside a function, `let` can bind a name, destructure a tuple as in `let (data, valid) = packet;`, or use a [struct pattern](#struct-let-patterns). Braced expressions and `if` arms can introduce their own local bindings. The final expression supplies the result. A function that returns `()` may omit the result annotation and end with a semicolon or an empty body.
 
 In functions and blocks, uses of a local integer literal can determine the
 type of its unannotated `let` binding. In this example, `take8(x)` fixes
@@ -654,11 +972,11 @@ Use an explicit binding type when its only width constraint comes from
 a compile-time arm selected by an individual unrolled iteration's element.
 
 Use `const NAME = expression;` or `const NAME: Type = expression;` inside a
-function to require a compile-time value. The initializer can read preceding
-constants, compile-time `let` values, and the function's parametric bindings.
-For example, `let n = width(); const W = n;` is valid if BX can evaluate
-`width()` at compile time. In an elaborated scope, an initializer that needs
-a runtime input is invalid even when the constant is unused.
+function to require a compile-time value. For example, write
+`const W = width();` rather than `let n = width(); const W = n;`.
+See [bindings in compile-time expressions](#bindings-in-compile-time-expressions).
+In an elaborated scope, an initializer that needs a runtime input is invalid
+even when the constant is unused.
 Use `type Name = Type;` to give a concrete type a local alias. Each function
 specialization resolves its own constants and aliases. For a parametric
 struct, supply the bindings needed to make its type concrete, as in
@@ -690,6 +1008,55 @@ wider call, but its interpreter can retain the narrower value and IR conversion
 can fail on the mismatched signature.
 
 Define a helper before the functions that call it, as in DSLX. By default, a BX block can call a local function declared anywhere in the file. Calls in value expressions become XLS IR `invoke` nodes. Functions can also call imported DSLX functions and declared externs. Registers, register writes, and child instances belong in blocks. The checker rejects direct and indirect recursion.
+
+### Evaluating a function
+
+Use `xlsynth-driver bx-fn-eval math.bx --top add --input-ir-path inputs.irvals`
+to call a function without a block or test harness. For example, with
+`fn add(a: u8, b: u8) -> u8 { a + b }`, the record
+`{b: bits[8]:22, a: bits[8]:20}` prints `bits[8]:42`. The input file can
+instead contain positional tuples such as `(bits[8]:20, bits[8]:22)`.
+
+The entry point must be a concrete free function in the input file. To call
+a parametric helper, define a non-parametric wrapper that supplies its
+bindings. BX checks the module but only lowers the selected function and
+its dependencies. Use `--eval-mode=jit` to compile once with Cranelift
+instead of interpreting PIR for each record.
+
+In Rust, use `FunctionEvaluator::prepare` to resolve the function,
+`parse_inputs` to bind records by parameter name or position, and
+`evaluate` to call it with an argument tuple.
+
+### Struct methods
+
+Use an `impl` block to define combinational helpers on a struct. The first
+parameter, `self`, is an immutable value of the enclosing type (`Self`).
+Return a new value to update a field.
+
+```text
+struct Pos { row: u8, col: u8 }
+
+impl Pos {
+    fn next_row(self, stride: u8) -> Self {
+        Self { row: self.row + stride, ..self }
+    }
+
+    fn is_legal(self) -> bool { self.row < u8:16 && self.col < u8:16 }
+}
+
+fn can_advance(pos: Pos, stride: u8) -> bool {
+    pos.next_row(stride).is_legal()
+}
+```
+
+BX resolves the method on the receiver's struct type and passes the
+receiver once as the first argument of an ordinary function call. Methods
+follow the same purity and declaration order rules as functions. Use
+`pub fn` to expose a method to other BX modules.
+
+Declare the struct earlier in the same module. Both the struct and the
+method must be non-parametric. The name `to_bits` is reserved for
+[`#[derive(ToBits)]`](#packing-a-struct-with-tobits).
 
 ### Module declaration order
 
@@ -825,6 +1192,10 @@ For example, `array_size(flags)` can supply a width because the length is
 part of the declared array type. Every value of `flags: bool[4]` gives the
 same width of four. The same rule applies to typed lets and local type aliases.
 
+BX allows a nested `let` to shadow a value parametric. The original binding
+is visible again after the nested scope ends. When sharing source with DSLX,
+give the local a distinct name because DSLX rejects parametric shadowing.
+
 Explicit arguments bind a prefix of the declared parameters in source order.
 Use a bare name, number, boolean, or typed literal for a simple argument.
 Enclose a computed argument in braces, as in `resize<8, {width + u32:4}>(x)`.
@@ -906,7 +1277,9 @@ The lambda can read enclosing values, including function arguments, earlier
 `let` bindings, register values, and child-block outputs. In `offsets`, every
 element uses the current value of `base`. A nested lambda can also capture
 the outer lambda's element. Parameters and local lets shadow enclosing names.
-The callback is pure and can call visible pure helpers.
+A callback can call a BX helper with [runtime assertions](#unit-tests)
+from either a function or a block. In a function, a lambda can also write
+the assertions directly.
 
 Captured values keep their inferred type across the lambda boundary. For
 example, in `let bias = 3; map(xs, |x| x + bias)`, a `u8[4]` input fixes
@@ -916,13 +1289,14 @@ capturing callback that returns a tuple or array literal, as in
 
 Write `|x: u8| -> u16 { ... }` to give explicit types. Give input literals their intended width before mapping. For example, `[1, 3]` supplies two-bit elements, so `map([1, 3], |x| x + 1)` yields `[2, 0]`. For eight-bit arithmetic, write `map([u8:1, u8:3], |x| x + 1)`. A result annotation is useful for a body that returns an unsized literal, as in `|_| -> u16 { 0 }`. A constant integer range is also a valid input, for example `map(u8:0..=u8:3, |x| x * x)`.
 
-BX emits an XLS IR `map` when the callback needs no enclosing wires. A named
-callback maps directly to its linked function. For a
-capturing callback, BX evaluates the first element directly and lowers the
-remaining elements to a `counted_for` with the captures as invariant
-arguments. Structural unrolling and generic block specialization
-charge each copy of the callback to the elaboration work limit. `block2sv`
-expands both forms when preparing the selected block hierarchy for RTL.
+BX emits an XLS IR `map` when the callback needs no enclosing wires and
+has no runtime assertions. A named callback in this case maps directly to
+its linked function. For a callback with captures or checks, BX evaluates
+the first element directly and lowers the remaining elements to a
+`counted_for` with the captures as invariant arguments. Structural unrolling
+and generic block specialization charge each copy of the callback to the
+elaboration work limit. `block2sv` expands both forms when preparing the
+selected block hierarchy for RTL.
 
 ```shell
 xlsynth-driver bx2ir offsets.bx > offsets.ir
@@ -982,7 +1356,7 @@ BX preserves the width of a let-bound value used as an iterable or seed. For a `
 
 If only the body supplies the signed type of an aggregate member, give the seed or the accumulator that type explicitly. For example, with `x: s8`, write `let q = for (_, c) in u8:0..u8:1 { [x] }([s8:-1]);`. An accumulator annotation of `(u8, s8[1])` also gives the inline seed `[0xff]` the intended signed element type.
 
-BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation. `block2sv` and clocked BX unit tests unroll it during RTL preparation. Direct `block2sv` runs have no default node cap. To bound expansion, pass `--max-rtl-expansion-nodes`; each emitted module counts once. Clocked BX tests default to 16,777,216 additional IR nodes, including nested helper calls and each copy in the flattened circuit. Set the same flag on `bx-test` or use `BxTestOptions::max_rtl_expansion_nodes` in Rust. Use `unroll_for!` for structural replication of child blocks.
+BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation unless it needs to expose [helper assertions in a block](#runtime-assertions-in-blocks). `block2sv` and the Vastly simulator unroll it during RTL preparation. Direct `block2sv` runs have no default node cap. To bound expansion, pass `--max-rtl-expansion-nodes`. Each emitted module counts once. Vastly runs in `bx-test` default to 16,777,216 additional IR nodes, including nested helper calls and each copy in the flattened circuit. Set the same flag on `bx-test` or use `BxTestOptions::max_rtl_expansion_nodes` in Rust. Use `unroll_for!` for structural replication of child blocks.
 
 ```shell
 xlsynth-driver bx2ir checksum.bx > checksum.ir
@@ -992,19 +1366,78 @@ xlsynth-driver block2sv checksum.ir > checksum.sv
 ## Unit tests
 
 Put a `#[test] fn` beside the function it exercises. A test takes no
-arguments. Its body can bind values with `let`, iterate over a table with
-`for`, and check values with `assert_eq(actual, expected)` or
-`assert!(condition)`.
+arguments and returns `()` (the default when you omit `-> ()`). Its body
+uses ordinary function scope and type inference. You can check results with
+`assert_eq(actual, expected)` and `assert!(condition, "label")`. Both forms
+allow an optional trailing comma after the last argument.
 
 ```text
 fn twice(x: u8) -> u8 { x + x }
 
+fn check_twice(x: u8, expected: u8) {
+    assert_eq(twice(x), expected);
+}
+
 #[test]
 fn twice_wraps() {
-    assert_eq(twice(u8:129), u8:2);
-    assert!(twice(u8:3) == u8:6);
+    check_twice(u8:129, u8:2);
+    assert!(twice(u8:3) == u8:6, "twice_three");
 }
 ```
+
+An ordinary BX function can use the same assertions as a test. As in
+DSLX, each `assert!` needs a string literal matching
+`[A-Za-z_][A-Za-z0-9_]*`. Labels must be unique within the declaration,
+even across branches. Different functions can reuse a label.
+
+Functions, [blocks](#runtime-assertions-in-blocks), tests and QuickCheck
+properties can all call a helper that asserts. A helper can return a value
+or just run checks. Discarding its result does not skip the checks.
+In a function run, BX reports the first failure at the assertion in the
+helper. A failed `assert_eq` also shows the actual and expected values.
+
+A compile-time expression cannot call a helper that performs runtime
+assertions, even indirectly. BX checks this per concrete specialization.
+Use `const_assert!` for compile-time checks.
+
+As in an ordinary function, a seeded `for` is an expression.
+The binder annotation is optional, and the accumulator
+can be any value type, including a tuple, array, struct, or `()`. Use the
+result in an expression or discard it with `;`. Assertions still run in
+each reached iteration. A trailing `;` inside the body makes its result
+`()`, so use `()` as the seed too.
+
+```text
+#[test]
+fn running_sum() {
+    let sum = for (i, acc): (u8, u16) in 0..4 {
+        assert!(acc <= 6, "partial_sum");
+        acc + (i as u16)
+    }(0);
+    assert_eq(sum, 6);
+    for (x, _) in [u8:1, u8:2] {
+        assert!(x != 0, "nonzero");
+    }(());
+}
+```
+
+BX lowers `#[test] fn` and `#[quickcheck] fn` as ordinary PIR functions.
+Their private entry points keep the source signatures. `bx-test` compiles
+each function once with the Cranelift JIT, falling back to the PIR
+interpreter for unsupported operations or types. It calls a unit test once
+and a property once per input.
+
+Internally, BX uses DSLX's implicit-token (`itok`) calling convention for
+functions that can assert. The implementation receives a token and an
+activation bit before the source arguments and returns the updated token
+alongside the result. The token orders checks. The activation bit ensures
+that only checks in the selected branch can fail, even when both branches
+compute values. Loops carry the token and activation bit alongside the
+accumulator. Assertions and failure-only traces run inside the PIR
+`counted_for` body. A table loop without a seed uses a `()` accumulator.
+
+In clocked tests, use a loop without a seed (`for row in rows { ... }`)
+to drive inputs or tick the clock.
 
 A `#[test] block` can drive data inputs, advance the clock, and check
 outputs. Declare stimulus registers and wire child blocks with `let` at the
@@ -1015,14 +1448,19 @@ to the block under test creates one instance, so reading its output after
 tick, assertion, loop, or conditional executes, each subsequent `let`
 samples its value at that statement. For example, `let before = total;`
 at that point saves the current total for a comparison after another tick.
+A helper called in an initial circuit binding checks its assertions on
+each unmasked edge. The same call in a later snapshot or an assertion
+checks them when execution reaches that statement, even without a tick.
+A standalone call like `check(total);` is also a procedural step.
 `tick!()` advances one edge with reset deasserted. `tick!(rst: true)`
 asserts reset for that edge and releases it afterward. The optional `rst:`
 clause belongs to `tick!`, much like `target:` in Rust’s
 [`log::info!(target: "sim", "tick")`](https://docs.rs/log/latest/log/macro.info.html).
 
 A stimulus declaration without an initializer starts at the typed zero.
-DUT registers retain their usual power-up behavior. Sampling a value that
-contains unknown bits fails the test.
+By default, Cranelift compiles the test circuit and starts every register
+in the device under test (DUT) at zero. Use `tick!(rst: true)` to load
+the declared synchronous reset values.
 
 This counter uses a table of `(Drive, u8)` pairs. The middle row disables
 the update and checks that the counter holds the previous total.
@@ -1061,10 +1499,95 @@ Run `xlsynth-driver bx-test counter.bx` to execute the tests declared in
 the second row to `6` makes `counter_steps` fail at that assertion. The
 diagnostic gives its source location, clock edge, and compared values.
 
-Clocked `#[test]` blocks use synchronous reset and the same SystemVerilog lowering as
-`block2sv`. The runner executes procedural `for` statements in a test on
-the host. RTL preparation expands value-producing counted loops and maps
-in the DUT, the test circuit, and their helpers.
+To check for reads of uninitialized state, run
+`xlsynth-driver bx-test counter.bx --block-backend vastly`. Vastly simulates
+the SystemVerilog generated by the same lowering as `block2sv`, with DUT
+registers initially unknown. Sampling a value with unknown bits fails the
+test. `--block-backend pir` runs the two-state PIR interpreter.
+
+Use `--cross-check-backend <cranelift|pir|vastly>` to compare against a
+different simulator. Unit tests compare from identical zeroed state.
+Vastly as primary also runs the test from X. Vastly as the peer runs
+only the concrete comparison. In Rust, set `BxTestOptions::block_backend`
+and optionally `BxTestOptions::cross_check_backend` using `BlockBackend`.
+
+These choices also apply to `#[quickcheck] block`. When running alone,
+Cranelift falls back to PIR for an unsupported type or operation, such as
+a zero-length array. A requested comparison fails if either engine cannot
+run. All backends use synchronous reset. The host executes procedural
+`for` statements. After BX exposes hardware assertions, only Vastly needs
+RTL expansion of the remaining counted loops and maps.
+
+On `tick!(rst: true)`, the runner applies register updates and suppresses
+hardware assertion failures throughout the hierarchy, including linked blocks
+without a reset port. The next ordinary `tick!()` checks hardware assertions
+again. Reading an output between edges does not sample hardware assertions.
+Procedural assertions in the test run at their source statements.
+
+Unit tests, QuickChecks and invariant trials ignore the IR annotation
+`assumed_in_bounds`.
+An out-of-range read selects the last element of the affected dimension.
+An out-of-range update leaves the array unchanged. To require a valid index
+in simulation, write an explicit assertion. BX removes the annotation from
+the simulation RTL it generates for Vastly. Production RTL can still use
+the annotation to omit clamping.
+
+### Function QuickCheck properties
+
+Use a private `#[quickcheck] fn` to check a combinational property. Give
+each parameter a concrete type and end the function with a `bool`
+expression. The body uses ordinary function syntax. For example, use
+`check_twice` above to check the result against a shift, then check that
+the result is even, including when the sum wraps:
+
+```text
+#[quickcheck]
+fn twice_is_even(x: u8) -> bool {
+    check_twice(x, x << u32:1);
+    (twice(x) & 1) == 0
+}
+```
+
+```shell
+xlsynth-driver bx-test twice.bx
+xlsynth-driver bx-test twice.bx --seed 42
+xlsynth-driver bx-prove-quickcheck twice.bx
+```
+
+`bx-test` draws fresh arguments for each randomized trial. A failed
+assertion reports its source location; a false result points to the final
+expression. Both reports include the seed, trial number and named inputs.
+Use a `#[quickcheck] block` instead for registers, block instances or `tick!`.
+
+`bx-prove-quickcheck` checks all active assertions, including those in BX
+helpers, and the final expression for every legal input, with no clock or
+initial state. Both commands restrict enum arguments to declared members,
+including enums inside arrays and structs.
+
+### Choosing and replaying QuickCheck inputs
+
+By default, `bx-test` runs 1,000 randomized trials per function, block or
+invariant. It chooses a fresh seed once per run and prints it with each
+randomized result. Each property starts its own stream from that seed, so
+changing the order of properties does not change their inputs. To replay a
+failure, repeat the original command with the reported `--seed` value.
+An explicit seed of zero is reproducible too.
+
+Use `--quickcheck-trials` to change the default trial count. A function or
+block can set its own positive count with `#[quickcheck(test_count=500)]`.
+For a small function, `#[quickcheck(exhaustive)]` instead enumerates every
+legal input tuple once, regardless of the seed or trial count:
+
+```text
+#[quickcheck(exhaustive)]
+fn increment_wraps(x: u4) -> bool {
+    (x + 1 == 0) == (x == 15)
+}
+```
+
+Exhaustive testing accepts at most 48 input bits in total. Its cost grows
+exponentially, so prefer `bx-prove-quickcheck` for wide inputs. Proofs ignore
+trial counts and seeds.
 
 ### Clocked QuickCheck properties
 
@@ -1091,36 +1614,47 @@ block counter_matches(trace: Drive[4]) -> bool {
 ```
 
 ```shell
-xlsynth-driver bx-test counter.bx --seed 42 --quickcheck-trials 100 --cross-check-vastly
+xlsynth-driver bx-test counter.bx --seed 42 --quickcheck-trials 100 --cross-check-backend vastly
 ```
 
-The PIR interpreter starts each trial with independently drawn bits in every
-DUT register, including registers with a synchronous reset value. A reset edge
-loads that value. Testbench stimulus registers use their declared initializers
-or typed zero. Enum parameters draw from their declared members. PIR checks
-hardware assertions on rising edges with the flattened block's reset
-deasserted. Procedural BX assertions sample at their source statement.
-If a hardware predicate depends on a linked array operation marked
-`assumed_in_bounds=true`, PIR checks that contract when sampling the
-predicate. A block-level `if` guards the assertion, while the array
-operation remains part of the predicate's combinational logic.
-When a linked IR function executes a hardware assertion, PIR also checks
-the bounds contracts in that invocation, including its executed loop iterations.
+The simulator options determine how each block QuickCheck trial runs.
+
+| `--block-backend` | `--cross-check-backend` | Concrete trial | Additional run from X |
+| --- | --- | --- | --- |
+| `cranelift` (default) | omitted | Cranelift | None |
+| `pir` | omitted | PIR interpreter | None |
+| `vastly` | omitted | Vastly | Vastly |
+| `cranelift` or `pir` | a different backend | Compare both simulators | None |
+| `vastly` | `cranelift` or `pir` | Compare both simulators | Vastly |
+
+Concrete trials use the same seeded inputs and initial registers across
+simulators. The runner draws independent bits for every DUT register,
+including those with a synchronous reset value. A reset edge loads that
+value. Testbench stimulus registers use their declared initializers or
+typed zero. Enum parameters draw from their declared members.
+
 A failed concrete trial reports its seed, trial number, parameters, initial
 register values, and stimulus trace. If a clock edge fails, the trace includes
 the attempted tick and its reset setting.
 
-`--cross-check-vastly` first compares every sampled PIR value with generated
-RTL running from the same concrete register values. It also runs the RTL from
-all-X DUT register state with the same stimulus parameters. This second run
+The simulators compare every sampled value, whether an edge assertion fired
+and each register after a successful edge. With Vastly as primary,
+QuickCheck also runs the RTL from all-X DUT register state
+using the same stimulus parameters. This separate run
 reports true, false, or indeterminate. An indeterminate trial identifies the
 first procedural sample containing X or Z, including a snapshot or a branch
 condition. The four-valued counts are reported separately from the concrete
 property result. A failed concrete property, backend error, or concrete
 mismatch makes `bx-test` exit unsuccessfully. For the optional RTL run,
 maps and counted loops share the `--max-rtl-expansion-nodes` allowance per
-property harness, including nested body copies. The Vastly test
-harness samples hardware assertion predicates on the same edges as PIR.
+property harness, including nested body copies.
+
+`#[invariant]` trials use the PIR interpreter regardless of `--block-backend`.
+They compare against the requested peer. If the peer is PIR, they compare
+against the selected block backend instead. The legacy `--cross-check-vastly`
+option selects Vastly as peer and retains the separate X report for block
+QuickChecks and invariants. Use only one cross-check flag.
+The simulator choice does not affect formal proofs.
 
 ### Bounded proofs for clocked properties
 
@@ -1148,18 +1682,38 @@ in `tick!(rst: drive.reset)` can itself be symbolic.
 
 A property that exceeds the static expansion limit is reported as inconclusive.
 The command continues checking the other properties in the file.
-For `array_index` and `array_update` marked `assumed_in_bounds=true`, the
-solver proves that every index fits its array dimension whenever the test
-samples the expression or clocks a register update that depends on it. This
-includes operations in called functions. A violated bound disproves the
-property even when the sampled values compare equal. Each `tick!()` checks
-inline block assertions and the bounds of their predicates when reset is
-inactive. Merely reading a port does not sample a hardware assertion.
+For IR marked `assumed_in_bounds=true`, BX builds an equivalence miter.
+Two copies of the transition receive the same inputs and current registers.
+The reference clamps out-of-range reads and leaves the array unchanged for
+out-of-range updates. If any index is out of range, the other copy may
+substitute any value of the operation's result type. For an update, this
+means the entire resulting array. In-range operations behave identically.
+
+A single node shares its symbolic value across all its consumers. Different
+calls, loop iterations and frames get independent values. The solver checks
+that the copies agree on samples taken by the test, active hardware
+assertions and every next register value on each tick. If a write is
+disabled or overridden by reset, only the committed value matters.
+An internal register difference fails this check even if the register
+would be overwritten before it reaches an output.
+
+For example, in `if enabled { table[i] } else { u8:0 }`, a marked,
+out-of-range read cannot affect the result if `enabled` is false. Likewise,
+`v ^ v` is zero for every choice of a shared value `v`. An explicit
+assertion that `i` is in range still has to hold whenever it is sampled.
+
 The bounded and inductive provers still reject assertions inside linked IR
 function bodies. Bounded proof also rejects partial-product multiplies
-(`umulp` and `smulp`). A solver counterexample is replayed through the
-concrete BX runner to report the failing observation, clock edge, and stimulus
-trace. The proof covers the edges executed by the property.
+(`umulp` and `smulp`). The proof covers the edges executed by the property.
+
+If a reference assertion or property fails, BX replays the original circuit
+to report the source location, failing check and stimulus trace. This takes
+precedence if the same counterexample also changes an observation.
+
+If only the observability check fails, BX reports the solver's inputs,
+initial state and arbitrary values directly, without replay. The report
+includes all symbolic choices. Only choices at out-of-range accesses can
+affect the result. The report does not identify which observation changed.
 
 ### Clocked invariants and helper lemmas
 
@@ -1257,55 +1811,98 @@ fn parity_equivalence() -> Result<(), String> {
 errors, and searches for imports alongside the fixture and in the supplied
 search paths. For prelinked IR, other reset settings, or bounded checking,
 pass a suite from `prepare_invariant_proofs` to `check_invariant_suite`. Each
-iteration returns the named result, including the replayed trace for a
+iteration returns the named result, including a counterexample for a
 reachable failure.
 
 Concrete trials and bounded proofs check the helpers and the trailing Boolean
-on every sampled cycle. They also check marked array accesses in each sampled
-expression and register update, including updates on the initial reset edge
-and the last edge of a bounded trace. A reachable failure identifies the
-failing predicate or array operation and the stimulus trace. An induction step
-that remains open at the depth limit is inconclusive. The word-level proof
-has the same linked-IR operation limits as bounded clocked QuickChecks.
+on every sampled cycle. Proofs also compare both executions for marked
+array accesses. All committed registers must agree, including on the
+initial reset and the last bounded edge. This lets the prover carry a
+single shared state to the next frame. As in QuickCheck proofs, only
+reference failures trigger a replay of the original circuit. For an
+observability failure alone, BX reports the solver's initial state, input
+frames and arbitrary values for the full query. An induction step that
+remains open at the depth limit is inconclusive. The word-level proof has
+the same linked-IR operation limits as bounded clocked QuickChecks.
 
 For runnable observational equivalence proofs, see the widened accumulator,
 binary versus one-hot detector, and parity machine with an unreachable state.
 Each harness imports the two DSLX step functions and compares their outputs
 on a shared input stream. [Observational equivalence case studies](../xlsynth-driver/examples/bx-observational-equivalence/README.md)
 
+### Comparing a fixed-latency pipeline with a function
+
+Use [`matches_after<N>`](../xlsynth-bx-stdlib/modules/pipeline_check.bx)
+in an invariant when the pipeline advances on every clock. Compute the
+reference result from the current inputs. The checker delays that result and
+the input valid bit by `N` cycles, including bubbles. It checks output validity
+on every sample, so dropping a result fails even if the pipeline never raises
+output valid. It compares the payload only when a result is due.
+
+For example, the [SECDED decoder proof](../xlsynth-bx-stdlib/tests/pipeline_check_invariant.bx)
+compares a pipeline with input, syndrome and output registers against a
+pure DSLX function. The checker infers the payload type from the arguments.
+
+```text
+use ecc_secded_decoder::{Decoded, ecc_secded_decode};
+use ecc_secded_decoder_block::br_ecc_secded_decoder;
+use pipeline_check::matches_after;
+
+#[invariant]
+block three_stage_decoder(clk, rst, valid: bool, data: u5, parity: u5) -> bool {
+    let out = br_ecc_secded_decoder<5, true, true, true>(valid, data, parity);
+    let expected = ecc_secded_decode(data, parity);
+    let actual = Decoded<5> {
+        codeword: out.dec_codeword, ce: out.dec_error_ce, due: out.dec_error_due,
+        syndrome: out.dec_error_syndrome, data: out.dec_data,
+    };
+    let ok = matches_after<3>(valid, expected, out.dec_valid, actual);
+    ok
+}
+```
+
+Run the checked-in example from the repository root with a Bitwuzla-enabled driver.
+
+```shell
+xlsynth-driver bx-prove-invariant xlsynth-bx-stdlib/tests/pipeline_check_invariant.bx \
+  --dslx-path xlsynth-bx-stdlib/modules --invariant three_stage_decoder
+```
+
+A reset edge clears pending validity. With `N = 0`, the checker compares the
+live signals even during reset. For a pipeline with backpressure, track
+accepted transactions and check the head through stalls as in the
+[flow buffer proof](../xlsynth-bx-stdlib/tests/flow_buffer_invariant.bx).
+
 ### Clocked testing and proof glossary
 
 | Term | Meaning in BX |
 | --- | --- |
 | Invariant trial | One run of an `#[invariant]` block with a chosen starting register state and a concrete sequence of inputs. `bx-test` generates these values and checks the invariant on each sampled cycle. |
-| Symbolic query | A question for the solver in which inputs or register values are variables. For example, can any legal input make a sampled array index go out of bounds? |
+| Symbolic query | A question for the solver in which inputs or register values are variables. For example, can an out-of-range result change an observation? |
 | Property and predicate | A property is a claim about the circuit. A predicate is a Boolean expression that states a condition, such as `index < u2:3`. |
 | Clocked invariant | A property claimed to hold on every sampled cycle of every legal execution, however long the circuit runs. |
 | Harness | The test circuit BX builds to connect the design, drive its inputs, and expose the expressions the runner or prover needs to observe. |
 | Stimulus and stimulus domain | Stimulus is the input supplied to the circuit. Its domain is the set of allowed values. For example, an enum input ranges over its declared members. |
 | Frame and trace | A frame describes the inputs and current register values at one point in execution. A trace records a starting state and the sequence of inputs and clock edges that follow. |
 | Sample and tick | Sampling reads a value using the current inputs and register state. A tick advances the clock and applies the register updates together. |
-| Guard | The condition that determines whether a procedural check executes. In `if enabled { assert!(ok); }`, the guard is `enabled`. |
-| Proof obligation | A condition the prover must establish. For a marked array access, every index must be smaller than its dimension's length whenever the access is checked. |
+| Guard | The condition that determines whether a procedural check executes. In `if enabled { assert!(ok, "ready"); }`, the guard is `enabled`. |
+| Proof obligation | A condition the prover must establish. For marked array accesses, arbitrary out-of-range results must leave the observations unchanged. |
 | Bounded model checking (BMC) | Checking whether any legal execution from initialization can violate a property within a specified number of cycles. |
 | Base check and induction step | The base checks the first `k` sampled cycles from legal initialization. The induction step asks whether the property holding for `k` consecutive cycles guarantees it holds on the next one. Together they can prove an invariant for all cycles. |
 | Helper lemma | An additional property marked `#[lemma]`. BX proves the helpers before using them in the main induction step. |
-| Counterexample and replay | A counterexample gives values that make a check fail. For a failure reachable from initialization, replay runs those values through the original circuit to locate the failing check or array access. |
+| Counterexample and replay | A counterexample gives values that make a check fail. BX replays reachable reference failures to locate the failing check. It reports bounds-only counterexamples directly. |
 | Transition function | A function that takes the current inputs and register values and returns the sampled outputs followed by the next register values. |
 | PIR transition package | The transition function and the functions it calls, stored in the project's Rust representation of XLS IR (PIR). |
 | Dependency cone | The operations and operands that feed a particular value. Two outputs of the same block can depend on different array accesses. |
-| Bounds instrumentation | Adding Boolean checks to the proof's transition function and its callees so the prover can verify accesses marked `assumed_in_bounds=true`. |
-| Contract projection | Selecting the Boolean bounds-check field that belongs to a particular output or next register value in the transition's result tuple. |
-
-For example, a transition that returns `(out, next_q)` can return
-`(out, next_q, out_in_bounds, next_q_in_bounds)` in the proof. Sampling
-`out` selects `out_in_bounds`. Clocking the update to `q` selects
-`next_q_in_bounds`. Each selection is a **contract projection**. The
-selected bit says whether all bounds checks associated with that value hold.
+| Equivalence miter | A solver query comparing two executions with shared inputs and state. For marked accesses, one execution allows arbitrary out-of-range results. |
 
 ## Compile and link
 
-Use `parse_module` to inspect BX syntax without reading imports. For a source file with library imports, `parse_module_with_options` uses the exported declarations to distinguish multi-callback template calls from comma-separated comparisons. It also resolves whether the qualifier in `map(xs, head::to_bits)` denotes a directly imported type or a module exporting a function. Pass the parsed module and the same search paths to `check_module_with_options` to inspect its checked declarations. The checker resolves BX and DSLX module imports and accepts signatures for prelinked externs. Pass the checked result to `lower_module`, or use `compile` for all three stages. Supply a PIR package containing your externs, or `empty_package("design")` when all calls use local definitions or imports.
+Use `parse_module` to inspect BX syntax without reading imports. For a source file with library imports, `parse_module_with_options` uses the exported declarations to distinguish multi-callback template calls from comma-separated comparisons. It also resolves whether the qualifier in `head::from_bits(x)` or `map(xs, head::to_bits)` denotes a directly imported type or a module exporting a function. Pass the parsed module and the same search paths to `check_module_with_options` to inspect its checked declarations. The checker resolves BX and DSLX module imports and accepts signatures for prelinked externs. Pass the checked result to `lower_module`, or use `compile` for all three stages. Supply a PIR package containing your externs, or `empty_package("design")` when all calls use local definitions or imports.
+
+For tools that need source ranges or documentation comments, use
+`parse_module_with_locations`. It returns the module in `value` and a token
+index in `locations`. See [Source locations and AST identity](docs/DESIGN.md#source-locations-and-ast-identity).
 
 ```rust
 use xlsynth_bx::{compile, ResetBehavior};
@@ -1336,7 +1933,7 @@ The linker checks argument order, widths, aggregate shapes, and result type befo
 
 ### BX warnings
 
-`compile`, `compile_with_options`, `bx-test`, `bx2ir`, and `bx2gv` treat BX warnings as
+`compile`, `compile_with_options`, `bx-fn-eval`, `bx-test`, `bx2ir`, and `bx2gv` treat BX warnings as
 errors by default. The `combinational_block` warning points to a block that
 only computes a value. Prefer a `fn` for this kind of helper. A block with a
 register, a child instance, or a runtime assertion already serves a hardware
@@ -1408,9 +2005,44 @@ searches the input file's directory. Use `--dslx-path` to add a library
 directory. Library API callers supply directories in
 `ImportOptions::additional_search_paths`.
 
+Use `as` to give a BX or DSLX module a local name. For example, these imports
+bind two modules whose paths both end in `register_scoreboard`:
+
+```text
+use vector_backend::register_scoreboard as scoreboard;
+use scalar_backend::register_scoreboard as scalar;
+
+type Port = scoreboard::Release;
+type ScalarPort = scalar::Release;
+```
+
+Only the alias is bound in the importing file. Use it to qualify any public
+member, including constants, enum variants and parametric functions. Lookup,
+type identity, specialization and IR linkage still use the original module
+path. The `as` syntax applies to modules, not individual members.
+
+To use the [BX standard library](../xlsynth-bx-stdlib/README.md#using-the-bx-routines)
+without a repository checkout, export it once and add the directory to the
+search path. For example, a design can import the Bedrock round-robin arbiter
+with `use arb_rr_block::br_arb_rr;`.
+
+```shell
+xlsynth-driver export-bx-stdlib --output-dir third_party/bx-stdlib
+xlsynth-driver bx2ir design.bx --dslx-path third_party/bx-stdlib
+```
+
 ### Using DSLX modules and members
 
-`use arithmetic;` resolves `arithmetic.x` on DSLX's module search path. For a nested module, `use ip::arithmetic;` makes its public functions, constants, structs, and numeric enums available as `arithmetic::name`. To bind individual members, write `use ip::arithmetic::clamp;` or group several under the same path, as in `use ip::arithmetic::{clamp, Limits};`. Each leaf binds its final name in the BX module. To migrate an aliased import, use the module’s final name or select the member directly. If two modules export the same member name, qualify it with distinct module bindings. If the module names also collide, bind one module and the other member directly. For example, `use a::math; use b::math::clamp;` gives you `math::clamp(...)` and `clamp(...)`. BX checks every `use` declaration, including unused ones. A direct DSLX member import requires a public declaration in the selected module.
+`use arithmetic;` resolves `arithmetic.x` on DSLX's module search path. For a
+nested module, `use ip::arithmetic;` makes its public members available as
+`arithmetic::name`. To translate DSLX's `import ip.arithmetic as math;`, write
+`use ip::arithmetic as math;` and keep references such as `math::clamp(x)`.
+
+To bind individual members, write `use ip::arithmetic::clamp;` or group several
+under the same path, as in `use ip::arithmetic::{clamp, Limits};`. Each member
+binds its final name in the BX module. BX checks every `use` declaration,
+including unused ones. A direct DSLX member import requires a public
+declaration in the selected module.
 
 DSLX evaluates each imported `pub const` in its declaring module. BX reads its
 typed value, including signedness and the identity of any structs or numeric
@@ -1466,6 +2098,66 @@ let package = compile_with_options(&source, empty_package("design"), ResetBehavi
 
 The importer consults the additional directories in the supplied order. `dslx_stdlib_path` can override the bundled library location. The Rust frontend records imports, type declarations, aliases, and field order from one source snapshot. Its `parse_dslx_outline` API exposes the written types and enum values.
 
+For a batch of independent BX modules that import overlapping DSLX libraries,
+use a `CompilationSession`. If two roots both import `shared.x`, the second
+check can reuse its native DSLX declarations even when the BX sources and
+their direct imports differ.
+
+```rust,no_run
+use std::path::Path;
+use xlsynth_bx::{CompilationSession, ImportOptions, ResetBehavior, empty_package};
+
+let options = ImportOptions {
+    additional_search_paths: vec![Path::new("dslx")],
+    ..ImportOptions::default()
+};
+let mut session = CompilationSession::new(&options);
+let mut package = empty_package("design");
+for path in ["producer.bx", "consumer.bx"] {
+    let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    package = session.compile(&source, package, ResetBehavior::default())?;
+}
+# Ok::<(), String>(())
+```
+
+`session.compile` verifies the destination package and treats warnings as
+errors on every call. Use `session.check_source(&source)` to inspect warnings
+or lower the returned module later with `lower_module`. Each BX check has
+its own bindings, specializations and diagnostics.
+
+The session captures DSLX paths, misses and outlined sources on first use.
+Keep the files and lookup environment fixed for the batch. Start a fresh
+session after edits, changes to search path order, runfiles or working
+directory, or a change of standard library. A failed native check discards
+the native context so the next check can rebuild it from the frozen sources.
+BX also rebuilds when a new graph needs incompatible private aliases or
+relocated paths. Drop the session to release its cached sources and native
+probes. The one-shot APIs continue to take a fresh snapshot per call.
+
+Binding inference can try types and calls that ordinary checking never sees.
+BX keeps one idle native context for these speculative checks, separate from
+the one used to compile the program. Independent passes reuse checked DSLX
+dependencies and the last matching declaration probe. Each pass builds its
+own layouts, bindings, diagnostics and call IDs. Nested passes can need an
+additional context, and a failed native resolution discards the affected
+context. Probes that rewrite DSLX sources still use isolated snapshots.
+
+`session.last_import_stats()` reports the number of fresh native contexts,
+native declaration checks and inference probes for the most recent call.
+Run `cargo bench -p xlsynth-bx --bench import_session` to compare one and
+four independent inference passes over imported records. The benchmark also
+measures cold, warm and partially overlapping imports separately from
+lowering and verification.
+
+Run `cargo bench -p xlsynth-bx --bench function_annotations` to measure full
+compilation of 16 distinct parametric calls into a DSLX module with a chain of
+six dependencies. All bindings use `N: u32`. The fixed workload also uses
+`u32` for every parameter and result. The mixed workload replaces half of
+those signatures with a private alias or `uN[N]`. The benchmark reports the
+median, range and fresh native context count for the first and second compile
+in each of nine sessions. Fixture generation and IR comparison are outside
+the timer.
+
 BX can check a complete DSLX import graph in Rust when its modules contain ordinary `import` declarations, concrete non-parametric structs with distinct field names, and type aliases. Fields and aliases can use bits, tuples, arrays with literal dimensions, and earlier visible types.
 
 ```text
@@ -1486,7 +2178,13 @@ fn as_header(x: Payload) -> Header { x }
 
 `compile_with_source` checks imports with the native DSLX frontend so it can return the original checked type annotations alongside the lowered package. For native checking, BX gives DSLX a private copy of the snapshot with relocated import paths, so DSLX evaluates dimensions and specializes functions against the selected modules. Emitted IR uses the original module names and source positions. For separate checking and lowering, pass the same options to `check_module_with_options`. The checked module retains the imported type definitions and function implementations, so `lower_module` uses the sources resolved at check time.
 
-BX checks the arguments, then asks the DSLX typechecker to infer the concrete function signature. Here `std::umul` returns `u13` because its result width is the sum of the operand widths. A call with `u8` and `u12` in the same block gets a separate `u20` specialization. Write a standalone integer argument with its type, as in `std::round_up_to_nearest(x, u32:4)`.
+BX asks the DSLX typechecker to infer the concrete function signature. Here `std::umul` returns `u13` because its result width is the sum of the operand widths. A call with `u8` and `u12` in the same block gets a separate `u20` specialization.
+
+A bare integer argument takes its width and signedness from the parameter.
+For example, `std::round_up_to_nearest(x, 4)` takes a `u32` as its second
+argument. For a parametric function, another argument can determine the type:
+in `std::ceil_div(x, 4)`, both arguments have the same unsigned width.
+If the width is independent, specify it explicitly, as in `std::umul(x, u5:3)`.
 
 An imported DSLX function accepts an explicit prefix of type and value
 parametrics in declaration order. This DSLX helper returns the supplied
@@ -1590,7 +2288,7 @@ If an imported function requires an implicit token, BX reports the DSLX call pat
 
 BX can follow a direct helper call in the body of a counted loop over a nonempty literal range, such as `for (_, acc) in u32:0..u32:1 { leaf::checked(acc) }(x)`. If the body branches between helpers, the range might be empty, or the initializer could introduce an earlier effect, BX reports the call path it can verify.
 
-Lowering emits an ordinary IR `invoke` and includes the specialized function and its callees. When writing block IR, `bx2ir` inlines calls in block bodies, including nested calls, and retains the function definitions. Rust callers can prepare the selected hierarchy for RTL with `xlsynth_codegen::inline_invokes_for_codegen`. This expands loops in imported helpers such as `std::popcount`.
+Lowering emits an ordinary IR `invoke` and includes the specialized function and its callees. `bx2ir` keeps calls and function definitions in the emitted package. It expands calls and simplifies tuple reads on feedback paths when needed for whole-node scheduling. Rust callers can prepare the selected hierarchy for RTL with `xlsynth_codegen::inline_invokes_for_codegen`. This expands loops in imported helpers such as `std::popcount`.
 
 ## Clocked blocks
 
@@ -1836,9 +2534,9 @@ its arguments, and literals in a selected `const match` arm follow the
 same inference rules as in a value arm. Each specialization emits only the
 selected wiring.
 
-An ordinary block `let` or a tuple pattern can shadow a data input or an earlier `let`. The initializer reads the bindings visible before the statement. For example, `let previous = x; let x = x + u8:1;` keeps the original input in `previous` and makes the sum available as `x`. A binding inside a guarded update is visible only in that guard's body. Clock, reset, register, and deferred wire names remain reserved.
+A block `let` can shadow a data input or an earlier `let`. The initializer reads the bindings visible before the statement. For example, `let previous = x; let x = x + u8:1;` keeps the original input in `previous` and makes the sum available as `x`. A binding inside a guarded update is visible only in that guard's body. Clock, reset, register, and deferred wire names remain reserved.
 
-Block lets accept DSLX tuple patterns. For example, `let (valid, (first, .., last)) = packet;` binds the valid bit and the first and last members of the nested tuple. Use `_` to discard one member and `..` to skip zero or more members at that tuple level. An optional annotation after the pattern gives the type of the entire initializer. Each nested pattern must match a tuple of the corresponding shape. In `let (x, previous) = (x + u8:1, x);`, both uses on the right read the previous `x`.
+Block lets accept [struct patterns](#struct-let-patterns) and DSLX tuple patterns. For example, `let (valid, (first, .., last)) = packet;` binds the valid bit and the first and last members of the nested tuple. Use `_` to discard one member and `..` to skip zero or more members at that tuple level. An optional annotation after the pattern gives the type of the entire initializer. Each nested tuple pattern must match a tuple of the corresponding shape. In `let (x, previous) = (x + u8:1, x);`, both uses on the right read the previous `x`.
 
 A pattern can also bind a child's tuple result directly, as in `let (valid_out, data_out) = pipe_reg(valid, payload);`. This instantiates the child once, and both bindings read that instance's outputs. Patterns also work in guarded register updates, value-producing `if` arms, and `unroll_for!` bodies.
 
@@ -1855,9 +2553,232 @@ block pair(clk, x: u8, y: u8) -> (LaneOut, LaneOut) {
 
 Use the same call syntax for a BX block. By default, the child may be declared later in the module. An `extern block` declaration supplies the signature of an existing block in the linked IR package. Include `clk` if the linked block has a clock port and `rst` if it has a reset port. BX checks data-port names, directions and types. It identifies the physical clock and reset by their roles and checks that the reset policy matches. Inside the parent, the result has the child's declared type, so `left.valid` selects one output.
 
+### Naming a child instance
+
+Use `#[instance_name("left")]` on a `let` that directly instantiates a block
+to choose the instance name in Block IR and generated SystemVerilog. The
+`let` binding names the result in BX and may differ from the hardware name.
+Destructured bindings also accept the attribute.
+
+```text
+block delay<T>(clk, data: T) -> T {
+    reg q: T;
+    q := data;
+    q
+}
+
+pub block pair(clk, x: u8, y: u8) -> (u8, u8) {
+    #[instance_name("left")]
+    let a = delay(x);
+    let b = delay(y);
+    (a, b)
+}
+```
+
+The two hardware instances are `left` and `b`. Renaming `a` preserves
+`left`. The attribute takes a literal identifier matching
+`[A-Za-z_][A-Za-z0-9_]*`. String interpolation and reserved XLS IR and
+SystemVerilog names are unsupported. Explicit names must be unique within
+the entire declaring block, including nested scopes. The hardware name
+must be distinct from ports, registers, assertion labels and other
+instances, including implicitly named instances. An ordinary value binding
+or deferred wire can share the instance name.
+
+Inside `unroll_map!` and `unroll_for!`, put the attribute on the `let`
+in the loop body. BX appends a zero-based iteration ordinal for each
+enclosing loop, outermost first. For example, `#[instance_name("lane")]`
+in a loop over `u32:4..u32:6` produces `lane_0` and `lane_1`. BX checks
+each expanded hardware name for collisions.
+
+By default, `bx2ir` emits PIR and records the explicit name in
+`source_name`. Inside unrolled loops, `source_replica_index` records
+the same ordinals used in the hardware name. For example, `lane_1`
+carries `source_name=lane, source_replica_index=[1]` even though its
+loop variable is 5. A named instance outside a loop has only
+`source_name`. Implicitly named instances have neither attribute.
+
+Two nested loops of lengths 3 and 2 produce six copies. For example,
+`lane_1_0` has `source_replica_index=[1, 0]`. PIR infers the shape
+`[3, 2]` from all six indices. A loop with one iteration contributes
+a zero index and retains its dimension of size 1.
+
+For upstream XLS tools, use `--ir-format=xls-compatible`. Both
+[`--extension-lowering` strategies](../xlsynth-driver/README.md#ir-output-formats)
+preserve the concrete hardware names while omitting source names and
+replica metadata.
+
+### Selecting named instances for hoisting
+
+Naming a child leaves the hierarchy intact. Each path component passed
+to [`ir-hoist`](../xlsynth-driver/README.md#ir-hoist) must match an
+explicit `#[instance_name("...")]` attribute in BX.
+In the example above, `left` selects the first block instantiation.
+Neither the result binding `a` nor the implicit hardware name `b` is
+selectable.
+
+The [RGB pipeline example](../xlsynth-driver/tests/ir_hoist_cli.rs) in
+`RGB_PIPELINE` runs a transform three times on each color channel.
+Save its BX source as `rgb.bx` and the following
+[protobuf configuration](../xlsynth-driver/proto/hoist.proto) as
+`hoists.textproto`.
+
+```textproto
+hoists {
+  instance_paths: "red"
+  emit_block: "channel_impl"
+  ports { instance_port: "x" external: true }
+  ports { instance_port: "out" hoisted_port: "red_result" }
+}
+hoists {
+  instance_paths: "blue"
+  emit_block: "channel_impl"
+  ports { instance_port: "x" external: true }
+  ports { instance_port: "out" hoisted_port: "blue_result" }
+}
+hoists {
+  instance_paths: ["red.step.bias", "blue.step.bias"]
+  ports { instance_port: "x" hoisted_port: "bias_input" }
+  ports { instance_port: "out" hoisted_port: "bias_output" }
+}
+```
+
+Every path starts at the selected top. The first two entries hoist
+`red` and `blue` and share one `channel_impl` definition. Each names a
+different input on the remaining mixer logic, `red_result` or
+`blue_result`. The channel inputs come directly from the wrapper, so
+they need no new logic ports. The green channel stays intact.
+
+Bind each non-clock `instance_port` exactly once. Here `external: true`
+connects `x` to the original wrapper input. That input can also feed the
+remaining mixer logic. The `hoisted_port` on `out` creates a mixer input
+for the channel result. The third request uses the same bindings for the
+increment ports inside both channels.
+
+`emit_block` independently controls who supplies the implementation.
+Omitting it leaves the increment implementation to the caller.
+
+Each step matches every loop replica of the named instantiation. For
+example, `red.step.bias` selects the increment in `step_0`, `step_1` and
+`step_2` under `red`. The compiler specializes enclosing blocks when
+different uses of a definition require different hoists. At each selected
+step, replicas within a parent must reference the same concrete block.
+For example, BX can instantiate `transform<i>` in an unrolled loop, but
+`ir-hoist` reports an unimplemented operation if the selected replicas
+refer to different specializations.
+
+```sh
+xlsynth-driver bx2ir rgb.bx > rgb.ir
+xlsynth-driver ir-hoist rgb.ir --logic-top=mixer --output-dir=out --hoists=hoists.textproto
+xlsynth-driver block2sv out/mixer.block.ir > out/mixer.sv
+xlsynth-driver block2sv out/channel_impl.block.ir > out/channel_impl.sv
+```
+
+`rgb.ir` contains the complete executable design. Keep it in PIR format so
+`ir-hoist` can read the source names. The command writes the shared channel
+implementation to `out/channel_impl.block.ir` and the remaining logic to
+`out/mixer.block.ir`. Use `--ir-format=xls-compatible` on `ir-hoist` to
+omit source names and replica metadata from these outputs after path
+resolution. The wiring manifest is independent of the output format.
+
+List order has no effect. Each instance is exposed at the nearest
+enclosing emitted module, or at the top if none is selected. Paths
+sharing an emitted module name must resolve to the same concrete block
+with the same nested hoists and port bindings. Use separate module
+names for different implementations. Separate paths in a hoist without
+`emit_block` may select different block specializations. Unmatched paths
+and conflicting hoists fail the build.
+
+The version 5 manifest in `out/manifest.json` describes how to reconnect
+each entry in `modules`.
+The `model` field names the original wrapper interface in `models`.
+For each instance, `emitted_block` names the generated implementation.
+If absent, supply an implementation of the instance's `model` externally.
+
+The manifest records each dotted source path in `instance_path`,
+relative to the enclosing module. The `path` array identifies the concrete
+replica. In `channel_impl`, all three increments have `instance_path` equal
+to `step.bias`. The second one's `path` is `["step_1", "bias"]`. It inherits
+`replica_shape` of `[3]` and `replica_indices` of `[1]` from `step`, even
+though `bias` itself is outside a loop in `transform`.
+
+Each step computes the value sent to its increment's `x` pin.
+`channel_impl` drives all three values through one `bits[8][3]` output
+named `bias_input`. It receives the three results on the `bias_output`
+input of the same type. The second increment's `connections.out` is
+`{"port": "bias_output", "indices": [1]}`, selecting the middle byte.
+The [driver guide](../xlsynth-driver/README.md#replicated-ports-in-the-manifest)
+shows how indices compose across nested loops and blocks.
+
+Each module has its own set of nets. Reconstruct it as follows.
+
+- Connect each child pin according to its `connections` map. A string
+  names a whole net. An object selects an element of `port` using
+  `indices` in order. Read pin directions and widths from the child's
+  original model. The `clock` map records the shared clock separately.
+- Connect each data port listed in `logic_ports` on the emitted logic
+  module to the net of the same name. A child input computed in the logic
+  uses a logic output. A child result consumed in the logic uses a logic
+  input.
+- Connect original wrapper inputs to their namesake nets. For each
+  original output, use the connection in `output_drivers` if present,
+  otherwise use the net of the same name.
+
+For example, consider `#[instance_name("pipe")] let y = delay(x);` in
+a block that returns `y`. The wrapper connects both data ports directly.
+
+```textproto
+hoists {
+  instance_paths: "pipe"
+  ports { instance_port: "d" external: true }
+  ports { instance_port: "out" external: true }
+}
+```
+
+The manifest records both connections.
+
+```json
+{
+  "logic_ports": [],
+  "output_drivers": {"out": "pipe__out"},
+  "instances": [
+    {
+      "path": ["pipe"],
+      "instance_path": "pipe",
+      "model": "delay",
+      "clock": {"clk": "clk"},
+      "connections": {"d": "x", "out": "pipe__out"}
+    }
+  ],
+  "model": "wrapper"
+}
+```
+
+The wrapper connects `x` straight to `pipe.d` and drives `out` from
+`pipe.out`. The emitted logic module retains only its clock. If other
+logic also consumes `y`, replace the second binding with
+`ports { instance_port: "out" hoisted_port: "pipe_result" }`.
+The emitted logic receives `pipe_result` and drives its original `out`
+port from it. The wrapper connects `out` to that logic output, so
+`output_drivers` is empty. You can request this feedthrough even if
+nothing else in the logic consumes `y`.
+
+For a wire between two hoisted instances, mark both ends `external: true`
+to connect them in the wrapper, or give both ends a `hoisted_port` to
+route the wire through the emitted logic. If the wire also feeds an
+adder in the remaining logic, both ends need a `hoisted_port`.
+
+The pass follows whole wires and identity operations through the
+hierarchy, including wires between two hoisted children. Inputs driven
+by the same IR value share a net. Distinct registers and computations
+remain separate. Reset follows its original driver. Slices and arithmetic
+stay in the logic.
+
+Rust callers can parse `rgb.ir` and pass the package directly to
+[`xlsynth_pir::block_hoist::hoist_paths`](../xlsynth-pir/src/block_hoist/paths.rs).
+
 ### Deferred wire bindings
 
-Declare a wire directly in a block body with `let name: Type;`. You can read
+Declare a wire with `let name: Type;` in a block body. You can read
 it after the declaration, including before its driver and when inferring a
 generic child block's type parameters. Supply exactly one unconditional
 driver with `name = value;`. The driver may be an `if` expression. For
@@ -1890,6 +2811,27 @@ at their participating source connections. When a block returns a struct from
 a pure helper, BX traces each selected field back to the inputs it uses. For
 a ready/valid stage, this lets registered data flow forward while ready flows
 back through the same two instances.
+
+Inside a block, `unroll_map!` and `unroll_for!` can declare and drive
+wires in the same places where they can instantiate children. Each iteration
+gets its own wire. Using `delay` above, the following block keeps a separate
+running total for each lane.
+
+```text
+pub block totals(clk, steps: u8[2]) -> u8[2] {
+    unroll_map! step in steps {
+        let next: u8;
+        let current = delay(next);
+        next = current + step;
+        current
+    }
+}
+```
+
+Declare the wire and supply its driver in the same loop body. A nested
+loop can read the wire, but cannot provide its driver. The wire's name
+goes out of scope at the end of the iteration. Ordinary `for` expressions
+and pure functions cannot declare wires.
 
 ### Generic blocks
 
@@ -2057,7 +2999,7 @@ pub block pipeline(clk, data: u8) -> u8 {
 
 The assertion makes a zero-stage instantiation a compile error. Its predicate
 can read a value parametric, a type property such as `bit_count<T>()`, or a
-preceding compile-time `let`. Input signals and register contents have runtime
+module constant. Input signals and register contents have runtime
 values, including registers with constant reset values.
 
 Value arguments can be literals, constant names, or braced expressions such as
@@ -2189,7 +3131,12 @@ Repeated references to the same wire reuse its layout.
 
 The [pipeline fixture](tests/fixtures/mul_add.bx) exercises two stages, a separately compiled DSLX multiplier, and load enables.
 
-Hierarchy checks use the dependencies in the emitted IR. An `invoke` depends on its arguments, for example, so feedback that relies on a callee ignoring one of its arguments can be rejected. Put the register boundary on the feedback path explicitly.
+Hierarchy checks follow tuple fields and ordinary function results through
+block instances. For example, a child can return its current register value
+and compute its next register value in the same function. Feeding the current
+value back to the child is legal if the selected result is independent of
+that input. `bx2ir` exposes that independence for consumers that schedule
+an entire `invoke` at once. A genuine combinational cycle is an error.
 
 BX limits each scalar to 1,000,000 bits and each array dimension to
 2,147,483,647 elements. DSLX enforces the array limit when unifying separate

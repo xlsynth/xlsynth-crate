@@ -34,6 +34,19 @@ apt-get --no-download install -y --no-install-recommends cmake
 EXPECTED
 grep -Fxq "deb $archive/ focal main" "$apt_dir/sources.list"
 
+# On Jammy keep the same source selection across a timed-out download,
+# the fallback index refresh, and installation from the package cache.
+calls=()
+echo 'deb http://azure.archive.ubuntu.com/ubuntu/ jammy main' >"$apt_dir/sources.list"
+main --ubuntu-only install valgrind
+ubuntu_apt="apt-get -o Dir::Etc::sourcelist=$apt_dir/sources.list -o Dir::Etc::sourceparts=-"
+diff -u <(printf '%s\n' "${calls[@]}") - <<EXPECTED
+timeout 90s $ubuntu_apt --download-only install -y valgrind
+timeout 90s $ubuntu_apt update
+timeout 90s $ubuntu_apt --download-only install -y valgrind
+$ubuntu_apt --no-download install -y valgrind
+EXPECTED
+
 calls=()
 echo 'http://us-east-1.ec2.archive.ubuntu.com/ubuntu' >"$apt_dir/apt-mirrors.txt"
 echo 'http://us-west-2.ec2.archive.ubuntu.com/ubuntu' >"$apt_dir/apt-mirrors-security.txt"
@@ -50,6 +63,14 @@ grep -Fxq "$archive" "$apt_dir/apt-mirrors-security.txt"
 grep -Fxq "URIs: $archive/" "$apt_dir/sources.list.d/ubuntu.sources"
 grep -Fxq 'URIs: https://packages.microsoft.com/ubuntu/24.04/prod' "$apt_dir/sources.list.d/vendor.sources"
 
+# Newer runners put Ubuntu and vendor feeds side by side. Prefer the Ubuntu
+# file even when the legacy sources.list still exists.
+calls=()
+download_timeout=0 main --ubuntu-only update
+diff -u <(printf '%s\n' "${calls[@]}") - <<EXPECTED
+apt-get -o Dir::Etc::sourcelist=$apt_dir/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
+EXPECTED
+
 # A failed final download must never fall through to the installation.
 calls=()
 if CI_APT_ATTEMPTS=1 main install cmake; then
@@ -57,3 +78,13 @@ if CI_APT_ATTEMPTS=1 main install cmake; then
   exit 1
 fi
 [ "${#calls[@]}" -eq 1 ]
+
+# Never silently fall back to every feed if the runner's layout changes.
+calls=()
+: >"$apt_dir/sources.list"
+: >"$apt_dir/sources.list.d/ubuntu.sources"
+if main --ubuntu-only update; then
+  echo 'Expected missing Ubuntu sources to fail' >&2
+  exit 1
+fi
+[ "${#calls[@]}" -eq 0 ]

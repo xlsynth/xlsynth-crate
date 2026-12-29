@@ -5,7 +5,7 @@
 use libfuzzer_sys::fuzz_target;
 use xlsynth_g8r::aig_serdes::gate2ir;
 use xlsynth_g8r_fuzz::{fuzz_solver_limits, generate_full_g8r_fuzz_case};
-use xlsynth_pir::desugar_extensions::emit_package_as_xls_ir_text;
+use xlsynth_pir::ir::IrFormat;
 #[cfg(feature = "has-bitwuzla")]
 use xlsynth_prover::ir_equiv::{IrEquivRequest, IrModule, run_ir_equiv};
 use xlsynth_prover::prover::SolverChoice;
@@ -63,7 +63,9 @@ fuzz_target!(|data: &[u8]| {
         .source_package
         .get_fn(&case.source_top)
         .expect("generated package should retain its top function");
-    let exported_source_ir = emit_package_as_xls_ir_text(&case.source_package)
+    let exported_source_ir = case
+        .source_package
+        .emit_ir(IrFormat::XLS_COMPATIBLE)
         .expect("generated PIR should export to standard XLS IR");
     let gate_pkg =
         gate2ir::gate_fn_to_pir(&case.gate_fn, "fuzz_g8r_formal_gate", &source_fn.get_type())

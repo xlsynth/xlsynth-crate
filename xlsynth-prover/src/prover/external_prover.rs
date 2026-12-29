@@ -16,8 +16,8 @@ use crate::dslx_utils::join_dslx_search_paths;
 use crate::proof_phases::{Phase, PhaseCollector};
 use crate::toolchain_shim::run_prove_quickcheck_main_with_phases;
 use regex::escape;
+use xlsynth_pir::call_graph::package_with_reachable_callees;
 use xlsynth_pir::ir::emit_fn;
-use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::prove_equiv_via_toolchain::{self, ToolchainEquivResult};
 
 const MAX_TOOLCHAIN_MESSAGE: usize = 512;

@@ -7,7 +7,7 @@ use crate::toolchain_config::ToolchainConfig;
 use clap::ArgMatches;
 use xlsynth_pir::ir;
 use xlsynth_pir::ir_parser;
-use xlsynth_pir::ir_query;
+use xlsynth_pir_opt::ir_query;
 
 fn extract_error_byte_offset(msg: &str) -> Option<usize> {
     let (_prefix, suffix) = msg.rsplit_once(" at byte ")?;

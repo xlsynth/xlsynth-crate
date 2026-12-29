@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use tracker_reorder_buffer_ctrl_1r1w::{State, Output, read_request, reset_control, transfer_with_read};
+
+// Local reset immediately blocks new reads and incoming RAM data, while
+// writes, allocation offers and buffered pops remain live. The receiver
+// reports reset one cycle later alongside its registered credit, so the
+// sender also blocks reads and clears its balance on that following cycle.
+// A reset edge clears control but preserves enabled FIFO payload updates.
+pub block tracker_reorder_buffer_ctrl_1r1w_core<N: u32, ID_WIDTH: u32, W: u32, L: u32, REGISTER_POP: bool>
+    (clk, rst, alloc_ready: bool, unordered_resp_push_valid: bool,
+     unordered_resp_push_entry_id: bits[ID_WIDTH], unordered_resp_push_data: bits[W],
+     reordered_resp_pop_ready: bool, ram_rd_data: bits[W], ram_rd_data_valid: bool)
+    -> (State<N, W, L, REGISTER_POP>, bool, Output<N, ID_WIDTH, W>) {
+    reg state: State<N, W, L, REGISTER_POP>;
+    reg previous_reset: bool;
+    previous_reset := rst;
+    let (request, balance) = read_request<N, W, L, REGISTER_POP>(state);
+    let blocked = rst || previous_reset;
+    let (ports, proposed) = transfer_with_read<N, ID_WIDTH, W, L, REGISTER_POP>(
+        state, request && !blocked, if blocked { 0 } else { balance },
+        alloc_ready, unordered_resp_push_valid, unordered_resp_push_entry_id,
+        unordered_resp_push_data, reordered_resp_pop_ready, ram_rd_data, ram_rd_data_valid && !rst);
+    state := if rst { reset_control<N, W, L, REGISTER_POP>(proposed) } else { proposed };
+    (state, previous_reset, ports)
+}
+
+// A read retires an ID and reserves space in the L + 2 entry response FIFO.
+// The external RAM must sample the word at issue and flush its valid pipeline
+// on reset. A stalled consumer can see an older response after ID reuse.
+pub block br_tracker_reorder_buffer_ctrl_1r1w
+    <N: u32 = {2}, ID_WIDTH: u32 = {ceillog2(N)}, W: u32 = {1}, L: u32 = {0},
+     REGISTER_POP: bool = {false}>
+    (clk, alloc_ready: bool, unordered_resp_push_valid: bool,
+     unordered_resp_push_entry_id: bits[ID_WIDTH], unordered_resp_push_data: bits[W],
+     reordered_resp_pop_ready: bool, ram_rd_data: bits[W], ram_rd_data_valid: bool)
+    -> Output<N, ID_WIDTH, W> {
+    let (_, _, ports) = tracker_reorder_buffer_ctrl_1r1w_core<N, ID_WIDTH, W, L, REGISTER_POP>(
+        alloc_ready, unordered_resp_push_valid, unordered_resp_push_entry_id,
+        unordered_resp_push_data, reordered_resp_pop_ready, ram_rd_data, ram_rd_data_valid);
+    ports
+}

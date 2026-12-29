@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_deserializer;
+use flow_deserializer_block::br_flow_deserializer;
+use flow_serializer;
+use flow_serializer_block::br_flow_serializer;
+
+block link(clk, data: u24, last: bool, count: u2, ready: bool)
+    -> (flow_serializer::Output<8, 3>, flow_deserializer::Output<8, 24, 3>) {
+    let link_ready: bool;
+    let tx = br_flow_serializer<24, 8, 3, true>(true, data, last, count, 5, link_ready);
+    let rx = br_flow_deserializer<8, 24, 3, true>(
+        tx.pop_valid, tx.pop_data, tx.pop_last, tx.pop_metadata, ready);
+    link_ready = rx.push_ready;
+    (tx, rx)
+}
+
+#[test]
+block partial_word_stall_and_reset() {
+    reg data: u24;
+    reg last: bool;
+    reg count: u2;
+    reg ready: bool;
+    let (tx, rx) = link(data, last, count, ready);
+    let beat = (tx.pop_data, tx.pop_last, rx.push_ready);
+    let wide = (tx.push_ready, rx.pop_valid);
+    tick!(rst: true);
+
+    // Skip 0x56. The first byte gets through even with the sink blocked.
+    data := 0x123456;
+    last := true;
+    count := 1;
+    ready := false;
+    assert_eq(beat, (0x12, false, true));
+    assert_eq(wide, (false, false));
+    tick!();
+
+    // The second byte completes the word and must wait for the sink.
+    assert_eq(beat, (0x34, true, false));
+    assert_eq(wide, (false, true));
+    assert_eq(rx.pop_data[8+:u16], 0x1234);
+    tick!();
+    ready := true;
+    assert_eq(beat, (0x34, true, true));
+    assert_eq(wide, (true, true));
+    assert_eq(rx.pop_data[8+:u16], 0x1234);
+    assert_eq((rx.pop_last, rx.pop_last_dont_care_count, rx.pop_metadata), (true, 1, 5));
+    tick!();
+
+    // Reset interrupts a full word. The next packet can finish in a single byte.
+    data := 0xabcdef;
+    last := false;
+    assert_eq(beat, (0xab, false, true));
+    tick!();
+    assert_eq(beat, (0xcd, false, true));
+    assert_eq(wide, (false, false));
+    tick!(rst: true);
+    data := 0x765432;
+    last := true;
+    count := 2;
+    assert_eq(beat, (0x76, true, true));
+    assert_eq(wide, (true, true));
+    assert_eq((rx.pop_data[16+:u8], rx.pop_last, rx.pop_last_dont_care_count), (0x76, true, 2));
+}

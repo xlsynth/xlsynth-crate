@@ -131,8 +131,7 @@ pub trait Transform: Debug + Send + Sync {
 
     /// Applies the transform to the GateFn at the given candidate site
     /// in the specified direction.
-    /// The MCMC loop is expected to pass a clone of the GateFn if rejection
-    /// implies reverting to the prior state.
+    /// Callers that may discard the change should apply it to a clone.
     fn apply(
         &self,
         g: &mut GateFn,

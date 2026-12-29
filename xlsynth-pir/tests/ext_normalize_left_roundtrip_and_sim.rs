@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::desugar_extensions::{
-    ExtensionEmitMode, desugar_extensions_in_fn, emit_package_with_extension_mode,
-};
-use xlsynth_pir::ir::{Fn, NodePayload};
+use xlsynth_pir::desugar_extensions::desugar_extensions_in_fn;
+use xlsynth_pir::ir::{Fn, IrFormat, NodePayload};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn};
 use xlsynth_pir::ir_parser::Parser;
 
@@ -94,7 +92,8 @@ fn ext_normalize_left_round_trips_via_text_and_ffi() {
         1
     );
 
-    let wrapped = emit_package_with_extension_mode(&pkg, ExtensionEmitMode::AsFfiFunction)
+    let wrapped = pkg
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
         .expect("emit ffi-wrapped text");
     assert!(
         wrapped.contains("__pir_ext__ext_normalize_left__inw4__normw8__off1__clzw3"),

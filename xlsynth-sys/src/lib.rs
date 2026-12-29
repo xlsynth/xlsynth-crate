@@ -294,6 +294,9 @@ pub const XLS_DSLX_ATTRIBUTE_KIND_SV_TYPE: DslxAttributeKind = 3;
 pub const XLS_DSLX_ATTRIBUTE_KIND_TEST: DslxAttributeKind = 4;
 pub const XLS_DSLX_ATTRIBUTE_KIND_TEST_PROC: DslxAttributeKind = 5;
 pub const XLS_DSLX_ATTRIBUTE_KIND_QUICKCHECK: DslxAttributeKind = 6;
+pub const XLS_DSLX_ATTRIBUTE_KIND_TRIVIAL_NEXT: DslxAttributeKind = 7;
+pub const XLS_DSLX_ATTRIBUTE_KIND_TABULATE: DslxAttributeKind = 8;
+pub const XLS_DSLX_ATTRIBUTE_KIND_TABULATE_ROW_MD_FN: DslxAttributeKind = 9;
 
 pub type DslxAttributeArgumentKind = i32;
 
@@ -725,6 +728,12 @@ unsafe extern "C" {
         function: *const CIrFunction,
         error_out: *mut *mut std::os::raw::c_char,
         name_out: *mut *mut std::os::raw::c_char,
+    ) -> bool;
+    pub fn xls_function_has_foreign_function_data(function: *const CIrFunction) -> bool;
+    pub fn xls_function_get_foreign_function_code_template(
+        function: *const CIrFunction,
+        error_out: *mut *mut std::os::raw::c_char,
+        string_out: *mut *mut std::os::raw::c_char,
     ) -> bool;
     pub fn xls_function_to_z3_smtlib(
         function: *mut CIrFunction,

@@ -6,14 +6,22 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     hash::{Hash, Hasher},
+    num::NonZeroUsize,
     path::PathBuf,
     sync::Arc,
 };
 
 use crate::BxWarningKind;
 
+mod locations;
+pub use locations::{
+    BindingScope, DeclarationSpans, ExpressionSpans, InitializerSpans, LeadingComment, Located,
+    LocationError, NameSpans, NodeLocation, NodeSpans, SourceMap,
+};
+mod runtime;
+pub(crate) use runtime::{RuntimeEvent, runtime_postorder, test_runtime_roots};
 mod source_nodes;
-pub(crate) use source_nodes::{ScopedSourceNodes, SourceNode};
+pub(crate) use source_nodes::{ReceiverTypes, ScopedSourceNodes, SourceNode};
 
 // Generate both directions of the spelling map from the same operator list.
 macro_rules! operator_enum {
@@ -223,6 +231,7 @@ impl Type {
 /// A typed name in a parameter list or struct declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Param {
+    pub location: NodeLocation,
     pub name: String,
     pub ty: Type,
 }
@@ -230,11 +239,14 @@ pub struct Param {
 /// A named aggregate, with fields in declaration order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StructDef {
+    pub location: NodeLocation,
     pub name: String,
     pub public: bool,
     /// The declaration requests a derived DSLX `to_bits` method. Its concrete
     /// receiver and nested field types are validated on use.
     pub derives_to_bits: bool,
+    /// The declaration requests an associated decoder for every bit pattern.
+    pub derives_from_bits: bool,
     /// Type parameters in declaration order.
     pub type_params: Vec<String>,
     /// Compile-time values in declaration order.
@@ -287,6 +299,7 @@ impl StructParametricRef<'_> {
 /// One named value in a numeric enum, before constant evaluation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumMember {
+    pub location: NodeLocation,
     pub name: String,
     pub value: Expr,
 }
@@ -294,6 +307,7 @@ pub struct EnumMember {
 /// A name for a value type in its declaring scope.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct TypeAlias {
+    pub location: NodeLocation,
     pub name: String,
     pub public: bool,
     pub ty: Type,
@@ -302,6 +316,7 @@ pub struct TypeAlias {
 /// A nominal bits-backed type with ordered member initializers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EnumDef {
+    pub location: NodeLocation,
     pub name: String,
     pub public: bool,
     pub underlying: Option<Type>,
@@ -311,6 +326,7 @@ pub struct EnumDef {
 /// A named value evaluated at compile time in its declaring scope.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ConstDef {
+    pub location: NodeLocation,
     pub name: String,
     pub public: bool,
     pub ty: Option<Type>,
@@ -320,6 +336,7 @@ pub struct ConstDef {
 /// The source signature and optional package symbol for an external function.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExternFn {
+    pub location: NodeLocation,
     /// Source name, spelled either `function` or `module::function`.
     pub name: String,
     pub params: Vec<Param>,
@@ -331,6 +348,8 @@ pub struct ExternFn {
 /// names.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct LetBinding {
+    /// Explicit name for a child block instantiation.
+    pub instance_name: Option<String>,
     pub pattern: BindingPattern,
     pub ty: Option<Type>,
     pub value: Expr,
@@ -365,20 +384,82 @@ pub enum ScopeStatement {
     Const(ConstDef),
     TypeAlias(TypeAlias),
     ConstAssert(ConstAssert),
+    /// A runtime check in a function's value scope. An expected operand denotes
+    /// `assert_eq`; otherwise the actual operand is a Boolean predicate.
+    Assert {
+        position: SourcePosition,
+        actual: Expr,
+        expected: Option<Expr>,
+        label: Option<String>,
+    },
     /// A value expression followed by a semicolon. DSLX requires its value
     /// when evaluating the enclosing scope as a constant expression.
     Expression(Expr),
 }
 
-/// A DSLX let pattern. A rest marker consumes any remaining tuple members.
+/// A local name in a let or loop pattern. Each name in a destructuring let
+/// has its own source token, even though the declaration extent is shared.
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub struct BindingName {
+    /// Present for named `let` bindings in a located tree, not wildcards or
+    /// loop parameters.
+    pub location: NodeLocation,
+    pub name: String,
+}
+
+// Symbolic dimensions use Debug for complex expressions. Keep the original
+// spelling without including source offsets or comments in type diagnostics.
+impl fmt::Debug for BindingName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.name, f)
+    }
+}
+
+impl BindingName {
+    /// A wildcard consumes a value without declaring a local.
+    pub fn is_wildcard(&self) -> bool {
+        self.name == "_"
+    }
+}
+
+impl From<String> for BindingName {
+    fn from(name: String) -> Self {
+        Self {
+            location: NodeLocation::default(),
+            name,
+        }
+    }
+}
+
+impl From<&str> for BindingName {
+    fn from(name: &str) -> Self {
+        name.to_owned().into()
+    }
+}
+
+/// An irrefutable binding. Struct fields are selected by name, not position.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum BindingPattern {
-    Name(String),
+    Name(BindingName),
     Tuple(Vec<BindingPattern>),
+    /// Struct patterns may only appear at the top level of a let.
+    Struct {
+        ty: Type,
+        /// Source field and local name (`_` discards the value).
+        fields: Vec<(String, BindingName)>,
+        /// A final `..` opts out of accounting for every field.
+        rest: bool,
+    },
+    /// Skip zero or more members of the immediately enclosing tuple.
     Rest,
 }
 
 impl BindingPattern {
+    /// Whether the initializer is projected into zero or more subpatterns.
+    pub(crate) fn is_destructuring(&self) -> bool {
+        matches!(self, Self::Tuple(_) | Self::Struct { .. })
+    }
+
     /// Visit the names introduced in source order and return the number of
     /// pattern nodes traversed, including wildcards and rest markers.
     pub(crate) fn visit_names<'a>(&'a self, visit: &mut impl FnMut(&'a str)) -> usize {
@@ -388,8 +469,16 @@ impl BindingPattern {
         while let Some(pattern) = next {
             nodes += 1;
             match pattern {
-                Self::Name(name) if name != "_" => visit(name),
+                Self::Name(binding) if !binding.is_wildcard() => visit(&binding.name),
                 Self::Tuple(fields) => pending.extend(fields.iter().rev()),
+                Self::Struct { fields, rest, .. } => {
+                    nodes += fields.len() + usize::from(*rest);
+                    for (_, binding) in fields {
+                        if !binding.is_wildcard() {
+                            visit(&binding.name);
+                        }
+                    }
+                }
                 Self::Name(_) | Self::Rest => { /* Wildcards and rest markers bind no value. */ }
             }
             next = pending.pop();
@@ -502,7 +591,9 @@ impl MatchPattern {
 /// A combinational function defined in this source module.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Function {
-    /// Source snapshot and function-body ranges when source mapping is enabled.
+    pub location: NodeLocation,
+    /// Source snapshot and body ranges for source mapping or runtime
+    /// assertions.
     pub source: Option<(SourceFile, BodySpans)>,
     pub name: String,
     pub public: bool,
@@ -588,6 +679,21 @@ pub enum FunctionParametricRef<'a> {
 }
 
 impl Function {
+    /// A dot cannot occur in a source identifier. Qualifying this symbol
+    /// during import also qualifies its receiver, e.g. `$bx$lib$Pos.next`.
+    pub(crate) fn method_name(record: &str, method: &str) -> String {
+        format!("{record}.{method}")
+    }
+
+    /// Only a method can declare a leading `self` parameter.
+    pub fn receiver_type(&self) -> Option<&str> {
+        self.params
+            .first()
+            .filter(|p| p.name == "self")?
+            .ty
+            .constructor_head()
+    }
+
     /// Whether a call must bind type or value parameters to specialize this
     /// function.
     pub fn has_inferred_parametrics(&self) -> bool {
@@ -663,6 +769,7 @@ pub struct CallbackParam {
 /// The BX signature of a block supplied by the linked IR package.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExternBlock {
+    pub location: NodeLocation,
     /// Exact block name in the linked package.
     pub name: String,
     pub clock: Option<String>,
@@ -692,6 +799,21 @@ impl Hash for StructSplat {
     }
 }
 
+/// Identifies a written call across inference, specialization and import
+/// rewriting. Like other source locations, it does not affect type identity.
+#[derive(Clone, Copy, Debug, Default, Eq)]
+pub struct CallSite(pub Option<SourcePosition>);
+
+impl PartialEq for CallSite {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Hash for CallSite {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
+}
+
 /// A value computed from this cycle's ports and register contents.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Expr {
@@ -712,9 +834,12 @@ pub enum Expr {
         /// annotation defers checking that literal's required width.
         text: String,
     },
-    /// An all-zero value of the specified type, including aggregate types.
-    Zero(Type),
-    /// A DSLX builtin invocation or a derived `to_bits` method call.
+    /// An all-zero value unless a visible function overrides `zero!`.
+    Zero {
+        site: CallSite,
+        ty: Type,
+    },
+    /// A DSLX builtin invocation or a derived `to_bits` or `from_bits` call.
     TypeBuiltin {
         name: String,
         types: Vec<Type>,
@@ -773,9 +898,22 @@ pub enum Expr {
         value: Box<Expr>,
         name: String,
     },
+    /// A call awaiting the nominal type of its first argument (`self`).
+    MethodCall {
+        site: CallSite,
+        name: String,
+        args: Vec<Expr>,
+    },
     Index {
         value: Box<Expr>,
         index: Box<Expr>,
+    },
+    /// A packed slice with optional, compile-time bounds in
+    /// `value[start:limit]`.
+    StaticSlice {
+        value: Box<Expr>,
+        start: Option<Box<Expr>>,
+        limit: Option<Box<Expr>>,
     },
     /// A packed slice with a bit offset and a statically declared result type.
     WidthSlice {
@@ -784,6 +922,7 @@ pub enum Expr {
         width: WidthSliceType,
     },
     Call {
+        site: CallSite,
         /// A function name (including qualified imported or extern functions),
         /// or a block name when the call initializes a let binding.
         name: String,
@@ -794,6 +933,7 @@ pub enum Expr {
     /// operand grammar. Absent builtin arguments mean that grammar rejected
     /// the source.
     MapBeforeUse {
+        site: CallSite,
         name: String,
         args: Vec<Expr>,
         builtin_args: Option<Vec<Expr>>,
@@ -801,6 +941,7 @@ pub enum Expr {
     /// Explicit compile-time arguments to a function or child block. A callback
     /// argument is represented by the name of its function.
     ParametricCall {
+        site: CallSite,
         name: String,
         parametrics: Vec<Expr>,
         args: Vec<Expr>,
@@ -809,6 +950,7 @@ pub enum Expr {
     /// A named callback with an iterable or binding that requires the builtin.
     /// Ordinary array arguments can also be represented as a call.
     NamedMap {
+        site: CallSite,
         target: String,
         iterable: Box<ForIterable>,
         callback: String,
@@ -915,6 +1057,19 @@ pub(crate) struct StructLiteral<'a> {
 }
 
 impl Expr {
+    /// The callee token of a possible BX call, absent on synthesized calls.
+    pub(crate) fn call_site(&self) -> Option<SourcePosition> {
+        match self {
+            Self::Call { site, .. }
+            | Self::MethodCall { site, .. }
+            | Self::ParametricCall { site, .. }
+            | Self::MapBeforeUse { site, .. }
+            | Self::NamedMap { site, .. }
+            | Self::Zero { site, .. } => site.0,
+            _ => None,
+        }
+    }
+
     /// Keep a braced value name distinguishable from a bare type actual.
     pub(crate) fn in_parametric_braces(self) -> Self {
         Self::Scope {
@@ -1089,6 +1244,9 @@ pub struct FoldCallback {
 pub(crate) const FOLD_ACCUMULATOR_NAME: &str = "$fold_carry";
 pub(crate) const FOLD_ELEMENT_NAME: &str = "$fold_element";
 
+/// A generated map argument must not shadow names in the decoder's type.
+pub(crate) const MAP_BITS_ELEMENT_NAME: &str = "$map_bits_element";
+
 /// An integer range or array value visited by a loop or map.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ForIterable {
@@ -1100,7 +1258,28 @@ pub enum ForIterable {
     Array(Expr),
 }
 
-/// A fold expanded once per element. Its local lets and result expression
+/// Diagnostic ranges for an unrolled body. They do not affect expression
+/// identity when a loop appears in a type dimension or other constexpr.
+#[derive(Clone, Debug, Default, Eq)]
+pub struct UnrollSpans(pub(crate) Option<Box<BodySpans>>);
+
+impl UnrollSpans {
+    pub(crate) fn as_deref(&self) -> Option<&BodySpans> {
+        self.0.as_deref()
+    }
+}
+
+impl PartialEq for UnrollSpans {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Hash for UnrollSpans {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
+}
+
+/// A fold expanded once per element. Its statements and result expression
 /// can use the element and accumulator bindings.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct UnrollFor {
@@ -1109,6 +1288,7 @@ pub struct UnrollFor {
     pub annotation: Option<(Type, Type)>,
     pub iterable: ForIterable,
     pub body: Vec<Stmt>,
+    pub body_spans: UnrollSpans,
     pub result: Expr,
     pub seed: Expr,
 }
@@ -1120,6 +1300,7 @@ pub struct UnrollMap {
     pub element: BindingPattern,
     pub iterable: ForIterable,
     pub body: Vec<Stmt>,
+    pub body_spans: UnrollSpans,
     pub result: Expr,
 }
 
@@ -1142,7 +1323,7 @@ pub enum Stmt {
     /// Check a Boolean hardware signal when the enclosing guard is active.
     Assert {
         predicate: Expr,
-        label: Option<String>,
+        label: String,
         position: SourcePosition,
     },
     Reg {
@@ -1151,13 +1332,14 @@ pub enum Stmt {
         reset: Option<Expr>,
     },
     Let {
-        name: String,
+        instance_name: Option<String>,
+        name: BindingName,
         ty: Option<Type>,
         value: Expr,
     },
     /// Declare a typed combinational value before its driver is available.
     Wire {
-        name: String,
+        name: BindingName,
         ty: Type,
     },
     /// Supply the single driver for a previously declared wire.
@@ -1207,20 +1389,56 @@ pub enum TestKind {
     Block,
 }
 
-/// A property block's random inputs and its source-level predicate result type.
+impl fmt::Display for TestKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Function => "function",
+            Self::Block => "block",
+        })
+    }
+}
+
+/// How a property selects concrete cases. Proofs always cover every legal
+/// input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuickCheckCases {
+    Default,
+    Counted(NonZeroUsize),
+    Exhaustive,
+}
+
+/// A property's inputs, source-level predicate result type and trial policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuickCheckSignature {
     pub params: Vec<Param>,
     pub result: Type,
+    pub cases: QuickCheckCases,
 }
 
-/// A source test with its declared name and ordered procedural body.
+impl QuickCheckSignature {
+    /// Reflect the property's function signature without resolving it in a
+    /// second lexical scope.
+    pub(crate) fn for_function(function: &Function, cases: QuickCheckCases) -> Self {
+        Self {
+            params: function.params.clone(),
+            result: function.result.clone(),
+            cases,
+        }
+    }
+}
+
+/// A source test, kept separate from the callable declarations in a design.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TestDecl {
+    pub location: NodeLocation,
     pub name: String,
     pub kind: TestKind,
     pub position: SourcePosition,
     pub quickcheck: Option<QuickCheckSignature>,
+    /// Function tests and properties have ordinary function bodies, but
+    /// aren't callable declarations in the design's namespace.
+    pub function: Option<Box<Function>>,
+    /// Only clocked tests and properties have a procedural stimulus schedule.
     pub statements: Vec<TestStmt>,
     /// Module names referenced in annotations replaced by an outer annotation.
     pub overwritten_literal_types: BTreeSet<String>,
@@ -1257,10 +1475,12 @@ pub struct TestStmt {
     pub kind: TestStmtKind,
 }
 
-/// Procedural operations available inside BX test declarations.
+/// Procedural operations available inside clocked tests and properties.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TestStmtKind {
-    /// The trailing boolean expression of a quickcheck block.
+    /// A helper call evaluated for its checks when the procedure reaches it.
+    Call(Expr),
+    /// The trailing boolean expression of a QuickCheck block.
     Property(Expr),
     Reg {
         name: String,
@@ -1278,7 +1498,7 @@ pub enum TestStmtKind {
     },
     Assert {
         predicate: Expr,
-        label: Option<String>,
+        label: String,
     },
     AssertEq {
         actual: Expr,
@@ -1389,9 +1609,37 @@ pub(crate) struct BlockStages<T> {
     pub output: Option<OutputCycles<T>>,
 }
 
+/// A port or register with optional field projections.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidityPath {
+    pub root: String,
+    pub fields: Vec<String>,
+    pub span: SourceSpan,
+}
+
+impl fmt::Display for ValidityPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.root)?;
+        for field in &self.fields {
+            write!(f, ".{field}")?;
+        }
+        Ok(())
+    }
+}
+
+/// A port contract or an explicit `state` lemma before type checking.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidityRule {
+    pub kind: xlsynth_pir::validity::SignalKind,
+    pub position: SourcePosition,
+    pub data: ValidityPath,
+    pub guard: ValidityPath,
+}
+
 /// A block definition, including its ports, hardware declarations, and output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Block {
+    pub location: NodeLocation,
     pub name: String,
     /// Location of the declared name, when parsed from a source file.
     pub name_position: Option<SourcePosition>,
@@ -1419,6 +1667,8 @@ pub struct Block {
     pub result: Type,
     /// Declared output timing, if the block opts into checking it.
     pub output_cycles: Option<OutputCycles<StageAnnotation>>,
+    /// Rules from this block's module-level `prove_validity!` declaration.
+    pub validity: Vec<ValidityRule>,
     pub statements: Vec<Stmt>,
     pub output: Expr,
 }
@@ -1533,17 +1783,24 @@ impl Block {
     }
 }
 
-/// One leaf of a BX or DSLX module import. Its final component is bound in BX.
+/// One leaf of a BX or DSLX import, with its lookup path separate from its
+/// local binding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UsePath {
+    pub location: NodeLocation,
     /// All path components in order, including the prefixes of enclosing
     /// groups.
     pub components: Vec<String>,
+    /// The local name in a BX module import written with `as`.
+    pub alias: Option<String>,
 }
 
 impl UsePath {
     pub fn binding(&self) -> Option<&str> {
-        self.components.last().map(String::as_str)
+        self.alias
+            .as_ref()
+            .or(self.components.last())
+            .map(String::as_str)
     }
 }
 

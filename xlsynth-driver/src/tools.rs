@@ -3,9 +3,16 @@
 //! Helper functions for running tools from the XLS toolchain directory that can
 //! be provided to the driver.
 
-use crate::common::{CodegenFlags, PipelineSpec, add_codegen_flags};
+use crate::common::{
+    CodegenFlags, PipelineSpec, add_codegen_flags, extract_codegen_flags, parse_ir_format,
+};
+use crate::report_cli_error::report_cli_error_and_exit;
+use crate::toolchain_config::ToolchainConfig;
+use clap::ArgMatches;
 use std::process;
 use std::process::Command;
+use xlsynth_pir::ir::IrFormat;
+use xlsynth_pir::ir_emit::GeneratedIr;
 
 /// Constructs the path to `binary_name` inside `tool_dir` and exits the process
 /// with an error if the binary does not exist.
@@ -16,6 +23,65 @@ pub fn tool_path_or_exit(tool_dir: &str, binary_name: &str, pretty_name: &str) -
         process::exit(1);
     }
     path
+}
+
+/// Format a requested block dump after codegen so the generator sees native IR.
+pub fn emit_codegen(
+    matches: &ArgMatches,
+    config: Option<&ToolchainConfig>,
+    generate: impl FnOnce(&CodegenFlags) -> String,
+) {
+    let flags = extract_codegen_flags(matches, config);
+    if flags.output_block_ir_path.is_some() && config.and_then(|c| c.tool_path.as_ref()).is_none() {
+        report_cli_error_and_exit(
+            "--output_block_ir_path requires a toolchain with tool_path for codegen_main",
+            None,
+            vec![],
+        );
+    }
+    let sv = if let Some(path) = &flags.output_block_ir_path {
+        let dir = tempfile::tempdir().expect("create directory for block IR");
+        let file = dir.path().join("output.block.ir");
+        let sv = generate(&CodegenFlags {
+            output_block_ir_path: Some(file.to_string_lossy().into_owned()),
+            ..flags
+        });
+        let text = std::fs::read_to_string(file);
+        let text = text.unwrap_or_else(|err| {
+            report_cli_error_and_exit(
+                &format!("could not read generated block IR for '{path}': {err}"),
+                None,
+                vec![],
+            )
+        });
+        write_ir_output(
+            path,
+            GeneratedIr::NativeXls(&text),
+            parse_ir_format(matches),
+        );
+        sv
+    } else {
+        generate(&flags)
+    };
+    println!("{sv}");
+}
+
+pub fn write_ir_output(path: &str, input: GeneratedIr<'_>, format: IrFormat) {
+    let formatted =
+        xlsynth_pir::ir_emit::format_generated_ir(input, format).unwrap_or_else(|err| {
+            report_cli_error_and_exit(
+                &format!("could not format IR for '{path}': {err}"),
+                None,
+                vec![],
+            )
+        });
+    std::fs::write(path, formatted.as_bytes()).unwrap_or_else(|err| {
+        report_cli_error_and_exit(
+            &format!("could not write IR to '{path}': {err}"),
+            None,
+            vec![],
+        )
+    });
 }
 
 pub fn run_codegen_pipeline(

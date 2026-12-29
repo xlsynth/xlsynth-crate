@@ -97,14 +97,14 @@ impl BlockEmitter<'_, '_> {
                     (true, false) => Binop::Sdiv,
                     (true, true) => Binop::Smod,
                 };
-                self.emit_division(
+                return self.emit_division(
+                    body,
+                    result,
                     op,
                     Value::signal(lhs).with_width(width),
                     Value::signal(rhs).with_width(width),
                     width,
-                    width,
-                    width,
-                )?
+                );
             }
             ArithmeticKind::Multiply { signed, partial } => {
                 let product = if signed {

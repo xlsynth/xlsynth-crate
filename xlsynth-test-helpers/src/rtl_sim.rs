@@ -20,6 +20,60 @@ use xlsynth_pir::ir::Block;
 pub type Bindings = BTreeMap<String, LogicValue>;
 type WriteRequest = (String, Sender<std::io::Result<()>>);
 
+/// Build port bindings from MSB-first four-state bit strings.
+/// Reject duplicate names so a typo cannot silently drop an expectation.
+#[track_caller]
+pub fn bindings(pairs: &[(&str, &str)]) -> Bindings {
+    let mut values = Bindings::new();
+    for &(name, bits) in pairs {
+        let value = LogicValue::parse_binary(bits, bits.len())
+            .unwrap_or_else(|e| panic!("invalid bits for {name}: {e}"));
+        let previous = values.insert(name.to_owned(), value);
+        assert!(previous.is_none(), "duplicate binding for {name}");
+    }
+    values
+}
+
+/// Check combinational RTL in Icarus against (inputs, expected outputs) pairs.
+/// The first pair supplies the testbench port names and widths independently
+/// of the RTL. All cases must use the same ports and widths and check at
+/// least one output. They share one simulation.
+#[track_caller]
+pub fn check_combinational_rtl_with_icarus(
+    source: &str,
+    top: &str,
+    cases: &[(Bindings, Bindings)],
+) {
+    let ports = |values: &Bindings| {
+        values
+            .iter()
+            .map(|(name, value)| Port {
+                name: name.clone(),
+                width: value.width(),
+            })
+            .collect()
+    };
+    let (inputs, outputs) = cases.first().expect("at least one test vector");
+    assert!(!outputs.is_empty(), "at least one expected output");
+    let interface = Interface {
+        module: top.into(),
+        inputs: ports(inputs),
+        outputs: ports(outputs),
+        clock: None,
+        state: vec![],
+    };
+    let mut sim = Icarus::new(source, interface).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    for (inputs, expected) in cases {
+        let actual = sim
+            .evaluate(inputs)
+            .unwrap_or_else(|e| panic!("{e}\ninputs {inputs:?}\n{source}"));
+        assert_eq!(
+            &actual.outputs, expected,
+            "Icarus, inputs {inputs:?}\n{source}"
+        );
+    }
+}
+
 /// A four-state bit string for transport and comparison, not RTL evaluation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogicValue(String);

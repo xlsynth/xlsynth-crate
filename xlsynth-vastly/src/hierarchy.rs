@@ -254,7 +254,7 @@ impl InstanceScope<'_> {
                 }
                 base
             }
-            Lhs::Slice { base, msb, lsb } => {
+            Lhs::Slice { base, msb, lsb, .. } => {
                 self.qualify_expr(msb);
                 self.qualify_expr(lsb);
                 base

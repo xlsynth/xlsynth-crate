@@ -173,6 +173,13 @@ pub(super) enum GuardMode {
     TypeBindings,
 }
 
+/// Whether converting a later wrapper can revisit a specialized import site.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum InvocationScope {
+    WrapperOnly,
+    NestedSpecializations,
+}
+
 /// Guard the checked batch before conversion, where an unsupported symbol
 /// can abort the native process before any Rust error can be returned.
 pub(super) fn check(
@@ -180,7 +187,8 @@ pub(super) fn check(
     sources: &EffectSources<'_>,
     mode: GuardMode,
     explicit_values: bool,
-) -> Result<(), String> {
+) -> Result<InvocationScope, String> {
+    let mut scope = InvocationScope::WrapperOnly;
     let has_concrete_structs = mode == GuardMode::ConcreteStructs;
     let info = checked.get_type_info();
     let graph = info
@@ -212,6 +220,13 @@ pub(super) fn check(
                 .ok_or("missing DSLX callee")?;
             if callee.get_body().get_owner_module().get_name() == "<builtin_stubs>" {
                 continue;
+            }
+            // XLS conversion visits every binding recorded at an invocation
+            // AST node, not just the current caller environment. A wrapper
+            // has new nodes each time, but a specialized imported body can
+            // leave extra callees (and hence different IR IDs) for next time.
+            if has_concrete_structs && caller.function.is_parametric() && callee.is_parametric() {
+                scope = InvocationScope::NestedSpecializations;
             }
             let indexed = match by_callee.entry(callee.clone()) {
                 Entry::Vacant(entry) => entry.insert(sites(&info, &callee)?),
@@ -283,7 +298,8 @@ pub(super) fn check(
     {
         Err(error)
     } else {
-        check_type_symbols(&seen)
+        check_type_symbols(&seen)?;
+        Ok(scope)
     }
 }
 

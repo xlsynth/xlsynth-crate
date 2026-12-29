@@ -36,18 +36,33 @@ Explicit directed/exhaustive cases and adaptive/autocov inputs remain additional
 coverage, not replacements for this policy. Uniform-only statistical workloads
 and graph-literal generation keep their existing distributions.
 
-### Running the smoke suite
+### Running the Rust tests and the fuzz smoke suite
 
-With Python 3.11+ and cargo-fuzz installed, run the smoke suite with:
+Each `*/fuzz` package has its own Cargo workspace. The Ubuntu 24.04 aux job
+runs their Rust tests alongside the Lean, Icarus, and Yosys suites. They share
+`target/` so Cargo can reuse compatible builds. Both modes of the fuzz runner
+require Python 3.11+.
+
+```shell
+python3 scripts/run_all_fuzz_tests.py --rust-tests-only \
+  --features with-bitwuzla-system,external-yosys --target-dir target
+```
+
+This runs library, integration, and example tests even in packages whose fuzz
+targets are all disabled. Cargo skips ignored tests by default. The
+`external-yosys` feature lets the codegen preflight tests check startup errors
+in the mapping binaries without running a mapping campaign.
+
+The separate Fuzz Smoke Test job uses the runner's default mode. It requires
+cargo-fuzz and keeps its instrumented builds in `target/fuzz-ci`.
 
 ```shell
 python3 scripts/run_all_fuzz_tests.py --target-dir target/fuzz-ci
 ```
 
-The runner builds each existing fuzz package once, sequentially, using a shared
-`target/fuzz-ci` output directory. Cargo reuses compatible dependencies across
-packages. There is no generated package or workspace; each package retains its
-own manifest and lockfile, and individual `cargo fuzz` commands are unchanged.
+The runner builds fuzz packages sequentially so Cargo can reuse compatible
+dependencies across packages. Each package retains its own manifest and
+lockfile, and individual `cargo fuzz` commands are unchanged.
 
 `--features` selects common features (default: `with-bitwuzla-system`), forwarded
 to each fuzz package that declares them. A package's prebuild and subsequent runs
@@ -63,8 +78,8 @@ across packages; the runner checks this before any builds. Corpora and crash
 artifacts stay in each original fuzz package's `corpus/` and `artifacts/`
 directories, separate from the build cache.
 
-Each CI run starts with an empty `target/fuzz-ci`. The smoke job pins its Rust
-nightly and restores the most recent sccache archive available for that
+The smoke job starts with an empty `target/fuzz-ci`. It pins its Rust nightly
+and restores the most recent sccache archive available for that
 toolchain and runner platform. A fresh checkout can reuse compilations whose
 inputs match even when Cargo sees new source timestamps. Successful `main`
 runs save the updated compiler cache for subsequent pushes and pull requests.
@@ -74,6 +89,37 @@ Fuzz runs use four workers by default. CI retains its `-max_total_time=5` overri
 60-second per-input watchdog. These smoke runs do not replace longer fuzz
 campaigns. Optional external-tool targets still require explicit selection and
 their runtime prerequisites.
+
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_map_clif_equiv.rs
+
+Samples direct `map` programs with 64–128 elements and bit widths from
+1 to 512. For each program, a caller template check and a Bitwuzla proof
+of the scalar callee or bit-sliced kernel establish that finalized Cranelift
+IR agrees with PIR for every legal input array. This can expose incorrect
+strides, lane mixing and result padding. The proof trusts the Rust runner, including
+partial final batches. Enable `with-bitwuzla-system` or `with-bitwuzla-built`.
+See [Direct maps](xlsynth-pir-compiler/fuzz/FUZZ.md#direct-maps) for the
+proof boundary and replay with `--maps --require-batched`.
+
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_clif_equiv.rs
+
+Generates scalar PIR functions and synchronous block transition functions.
+In-process Bitwuzla searches for legal inputs or current register values
+for which the finalized, pre-optimization Cranelift IR returns a different
+result, next state or status. This can expose incorrect shift guards,
+width conversions and ABI accesses. See the [proof scope and replay commands](xlsynth-pir-compiler/fuzz/FUZZ.md#symbolic-translation-validation).
+Enable `with-bitwuzla-system` or `with-bitwuzla-built` for this target.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_rust_bindings.rs
+
+Drives the generated Rust bindings and the `IrValue` interface of the same
+Cranelift block for 32 clocks. The first eight bytes seed the register state
+and input values. The next eight control which clocks hold reset or the bus
+steady. Checking both the selected request and the entire previous bus on
+every tick catches stale outputs, incorrect padding or array strides, and
+lost bits around the 64- and 128-bit boundaries.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_rust_bindings -- -max_len=16 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_expr_eval_equiv.rs
 
@@ -108,6 +154,17 @@ BX_DSLX_IR_CONVERTER=/path/to/xls/bazel-bin/xls/dslx/ir_convert/ir_converter_mai
 DSLX_STDLIB_PATH=/path/to/xls/xls/dslx/stdlib \
 cargo test -p xlsynth-bx --test frontend packed_slice
 ```
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_static_slices.rs
+
+Generates static bit slices with omitted, negative, named, computed and
+out-of-range bounds in concrete and parametric functions. Compares BX with
+DSLX on source acceptance, folded constants, and the signedness, width and
+bits of hardware results on shared inputs. Checks that BX rejects the same
+slices without `#[allow(static_slices)]`. Differences can expose incorrect
+clipping, empty slices, bound inference, or lowering.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_static_slices -- -max_len=14 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_function_calls.rs
 
@@ -343,7 +400,7 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_function_type_p
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_function_value_parametrics.rs
 
-Generates direct calls and named maps over value-parametric BX functions and imported DSLX functions. It compares acceptance, BX block IR, native DSLX IR, and concrete DSLX evaluation. Calls vary positional prefixes, inferred widths and signedness, dependent defaults, and scalar or nominal values. Inputs include nested aggregates, inline literals, and let-bound values. For a tuple binding whose fields share a callee dimension, the DSLX reference gives the binding that shape explicitly. Repeated calls with equal runtime signatures exercise specialization reuse, including bindings that differ above bit 63. Rejected cases check conflicting or missing dimensions, nonconstant actuals, and nominal values from the wrong declaration.
+Generates direct calls and named maps over value-parametric BX functions and imported DSLX functions. It compares acceptance, BX block IR, native DSLX IR, and concrete DSLX evaluation. Calls vary positional prefixes, inferred widths and signedness, dependent defaults, and scalar or nominal values. Imported scalar functions vary signed and unsigned widths from 1 through 64. The scalar binding, data parameter, and return type can each use a fixed-width keyword or a private alias. Inputs include nested aggregates, inline literals, and let-bound values. For a tuple binding whose fields share a callee dimension, the DSLX reference gives the binding that shape explicitly. Repeated calls with equal runtime signatures exercise specialization reuse, including bindings that differ above bit 63. Rejected cases check conflicting or missing dimensions, nonconstant actuals, and nominal values from the wrong declaration.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_function_value_parametrics --sanitizer none`.
 
@@ -430,7 +487,10 @@ Runs identical `#[test] fn` source through the BX test runner and the pinned
 DSLX bytecode interpreter. Each suite includes passing checks, a deliberate
 assertion failure, and a subsequent test whose outcome varies with the input.
 Inputs vary signed and unsigned word widths, helper calls, array and range
-folds, tuple destructuring, and branch-local bindings. The target compares the
+folds, tuple destructuring, and branch-local bindings. An ordinary function
+also calls helpers with `assert!` and `assert_eq` inside a counted fold.
+Inputs vary the first failing iteration, `if` versus `match`, and whether
+the caller uses or discards the helper result. The target compares the
 outcome of every named test and the source line of its first failing assertion.
 This catches skipped tests, assertions executed in an untaken branch, and
 runners that stop the suite after its first failure.
@@ -478,7 +538,7 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dsl
 
 Compares expression-form `const match` in BX functions and combinational blocks with pinned DSLX. Repeated specializations select among runtime scalars, arrays, and tuples. Cases vary signed ranges, named alternatives, enum members, constants differing above bit 63, and nested tuple bindings used as values or type widths. Selected arms also exercise signed literals and inferred bit patterns. Negative cases cover missing arms, invalid patterns, runtime inputs read by a destructured or discarded subject-local let, and name, assertion, and type errors in skipped arms.
 
-The target compares lowered BX outputs with DSLX IR and concrete DSLX calls. For tuple binders read as arm values, both frontends check the original source and the DSLX value reference uses an ordinary `match` on the same constant tuple. The pinned v0.65.2 bytecode emitter and IR converter cannot read these binders in a `const match` arm.
+The target compares lowered BX outputs with DSLX IR and concrete DSLX calls. For tuple binders read as arm values, both frontends check the original source and the DSLX value reference uses an ordinary `match` on the same constant tuple. The pinned DSLX bytecode emitter and IR converter cannot read these binders in a `const match` arm.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_const_match -- -max_len=12 -len_control=0`.
 
@@ -496,7 +556,7 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dsl
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_local_declarations.rs
 
-Generates function-local constants and type aliases in nested blocks and conditional branches. Cases vary lexical shadowing, constexpr lets, alias chains, signed and unsigned widths, aggregate types, and successive value and type parameter bindings. For each accepted case the BX block returns results from both the local function and a concrete function with its declarations hoisted to module scope under fresh names. Compiled DSLX IR and concrete DSLX calls evaluate the local function on the same inputs and supply the expected value for both BX results. Rejection cases check runtime-dependent initializers and dimensions, mismatched annotations, forward references, and references outside a declaration's scope.
+Generates function-local constants and type aliases in nested blocks and conditional branches. Cases vary lexical shadowing, dependent constants, alias chains, signed and unsigned widths, aggregate types, and successive value and type parameter bindings. For each accepted case the BX block returns results from both the local function and a concrete function with its declarations hoisted to module scope under fresh names. Compiled DSLX IR and concrete DSLX calls evaluate the local function on the same inputs and supply the expected value for both BX results. Rejection cases check runtime-dependent initializers and dimensions, mismatched annotations, forward references, and references outside a declaration's scope.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_local_declarations -- -max_len=13 -len_control=0`.
 
@@ -549,6 +609,12 @@ value equality.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_module_graph --sanitizer none`.
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_imported_struct_methods.rs
+
+Two BX modules define `Packet` with identical fields and methods that return complementary values. Direct calls and calls through an imported generic function or block must match a DSLX expression in both import orders. The target varies which type the caller sees first, root and library ownership, aliases across modules, declaration order rules, and signed and unsigned widths from 1 to 96 bits. The private helper `mix` must work inside `Packet.step`. Calling it from the generic client must produce a privacy error naming the defining module.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_imported_struct_methods -- -max_len=11 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_imported_struct_parametrics.rs
 
 Generates imported DSLX structs with two value parameters. For two `u32` parameters, one can be phantom or both can contribute to the same field width. For a `bool` and a `u32`, the Boolean can select field signedness with `xN[S][N]` or distinguish records with identical field types. The generator varies parameter order, Boolean and integer literal spellings, omitted trailing defaults, public aliases, and qualified or directly imported struct names. An imported function infers the returned record’s Boolean and width from a scalar argument. BX and pinned DSLX widen the inferred record’s field with its high bit set at widths from 1 through 129, making lost signedness observable. Both frontends also compare inferred parameter values, check the stamp inherited from a struct update in the two-`u32` cases, and reject passing or assigning an incompatible specialization.
@@ -560,6 +626,18 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dsl
 Compares mixed type and value parameters on native BX structs with the same generic structs in pinned DSLX using `#![feature(generics)]`. It varies declaration order, positional constructor prefixes, type and length inference from array fields, and a phantom value with a dependent default. The phantom can have the bound payload type `T`, with signed and unsigned widths from 1 through 129, an explicit bit pattern or the default `zero!<T>()`. Repeated calls and struct updates return both payload data and inferred parameters, exposing lost bindings when specialized layouts coincide. Rejection cases cover swapped argument kinds, excess arguments, conflicting field types and assignments between incompatible specializations. Accepted programs run on the same inputs through BX Block IR, native DSLX IR and DSLX constant evaluation.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_mixed_struct_parametrics -- -max_len=14 -len_control=0`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_struct_let_patterns.rs
+
+Compares BX struct `let` patterns in blocks and functions with the same patterns in DSLX, using both DSLX IR and constant evaluation. Independent named projections and distinct inputs expose equal-width field swaps across reordered declarations, renames, shadowing, discards and rest patterns. Inference cases bind a constructor directly so only the pattern fixes its unsized field's width. Others vary annotations and struct updates on a destructured `const if` selector; the DSLX reference explicitly types the earlier integer whose width BX must infer from the selected arm. Both frontends must reject nested, malformed or non-exhaustive patterns. Each rejection has a valid control.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_struct_let_patterns -- -max_len=14 -len_control=0`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_struct_methods.rs
+
+Compares BX method chains and equivalent free functions with native DSLX methods on the same inputs. Generated structs vary field widths, signedness, nested payloads, and local aliases that shadow the receiver type. The target checks rejection of bad arguments and compares the original receiver, updated fields, and `bit_count<Self>()` through BX block IR, DSLX IR, and DSLX constant evaluation. A method on a zero-initialized receiver selects a `const if` arm. Both BX forms must infer its literal width from the result annotation. The DSLX reference supplies the width explicitly because the pinned converter can emit a narrower value.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_struct_methods -- -max_len=16 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_struct_parametrics.rs
 
@@ -736,7 +814,7 @@ Primarily tests:
 - Optimization preserves semantics
 - Cross-engine equivalence consistency (external tool vs SMT backends)
 
-### xlsynth-aug-opt/fuzz/fuzz_targets/fuzz_aug_opt_equiv.rs
+### xlsynth-pir-opt/fuzz/fuzz_targets/fuzz_aug_opt_equiv.rs
 
 Generates an upstream-standard random XLS IR function, including `gate` and
 arbitrary-width multiply but excluding product-pair operations pending formal
@@ -751,7 +829,7 @@ Primarily tests:
 - PIR aug-opt rewrites preserve semantics when they apply
 - End-to-end compatibility of PIR lowering and in-process equivalence checks
 
-### xlsynth-aug-opt/fuzz/fuzz_targets/fuzz_constant_shift_choices.rs
+### xlsynth-pir-opt/fuzz/fuzz_targets/fuzz_constant_shift_choices.rs
 
 Decodes small typed DAGs directly from fuzz bytes to exercise constant-shift-choice
 fusion, including nested selects, priority/default choices, replicated Boolean
@@ -770,7 +848,7 @@ bit projections, selection semantics, lost shared users/effects, or speculative
 changes that survive rejection. Progress counters distinguish completed proofs
 from inconclusives and report exercised decision paths.
 
-From `xlsynth-aug-opt`, with the normal XLS and system Bitwuzla environment:
+Run this target from `xlsynth-pir-opt` with XLS and system Bitwuzla available.
 
 ```shell
 cargo +nightly fuzz run fuzz_constant_shift_choices \
@@ -778,7 +856,7 @@ cargo +nightly fuzz run fuzz_constant_shift_choices \
   -max_total_time=3600 -timeout=90 -print_final_stats=1
 ```
 
-### xlsynth-aug-opt/fuzz/fuzz_targets/fuzz_priority_result_fusion.rs
+### xlsynth-pir-opt/fuzz/fuzz_targets/fuzz_priority_result_fusion.rs
 
 Generates focused, typed priority encode/index/decode and scalar-predicate graphs
 with bounded affine
@@ -791,13 +869,12 @@ wrong wiring, zero-input/wrapping/overshift errors, incomplete overflow guards,
 unsafe sharing, speculative changes, and composition regressions. Named counters
 and a corpus replay audit require actual proved fusions and checked rejection paths;
 solver inconclusives do not count as proofs. See the
-[aug-opt fuzz guide](xlsynth-aug-opt/fuzz/FUZZ.md) for seed generation, campaign, and
+[aug-opt fuzz guide](xlsynth-pir-opt/fuzz/FUZZ.md) for seed generation, campaign, and
 coverage validation commands.
 Scalar families cover reductions and literal equality/unsigned comparisons. The
 audit requires proved real-cost acceptance in PIR-only mode for each family and
-priority direction, and checks width/wrap/sentinel/sharing controls. CI's Fuzz Smoke
-Test job requires this standalone audit to pass before the short mutation smoke
-test and retains the coverage counts in its log.
+priority direction, and checks width/wrap/sentinel/sharing controls. The Ubuntu
+24.04 job validates the deterministic matrix in the fuzz crate's Rust tests.
 
 The existing target also runs a bounded scalar-bit proof matrix during
 initialization, before random mutation, with no additional binary or CI step.
@@ -807,6 +884,24 @@ unsupported multibit/truncated/variable/arbitrary-encode inputs. Exact forced
 rewrite counts prevent a missed match from passing on equivalence alone.
 Widths, both priorities, zero sentinels and wrapping/widening arithmetic vary in
 the byte grammar; startup requires proved acceptance and rejection coverage.
+
+### xlsynth-pir-opt/fuzz/fuzz_targets/fuzz_low_bit_nonzero.rs
+
+`fuzz_low_bit_nonzero` checks direct and conditional negation, reversed arms,
+contiguous decomposed prefixes, and rejection controls for retained numeric
+consumers, offset/gapped slices, bitwise NOT, and dead predicates. It proves
+both forced eligible rewrites and the ordinary PIR/sandwich output with
+Bitwuzla, checks cost-tie/error rollback, and audits accepted rewrites in all
+three pipeline modes. Retained arithmetic must reject before gate costing.
+
+### xlsynth-pir-opt/fuzz/fuzz_targets/fuzz_predicate_implication.rs
+
+Checks when a sign-bit predicate makes a nonzero test redundant in an AND,
+OR or inverted expression. It exercises nested slices and shared predicates,
+and checks that wrong sources, mixed polarities and retained comparison
+users prevent unsafe rewrites. Bitwuzla proves the direct rewrite and the
+optimizer pipeline equivalent to the original. Inconclusive proofs fail the
+campaign.
 
 ### xlsynth-g8r/fuzz/fuzz_targets/fuzz_dslx_stitch_pipeline_names.rs
 
@@ -937,9 +1032,18 @@ cargo fuzz run --features external-lean --sanitizer none fuzz_dslx_parametric_ca
 
 ### xlsynth-lean/fuzz/fuzz_targets/fuzz_block_lean_eval.rs
 
-PIR generates sequential blocks with synchronous reset, optional load enables,
-and independently selected outputs and register writes. Values can include
-arrays, tuples, and bit vectors from 0 to 129 bits wide.
+PIR generates sequential blocks with synchronous reset and optional load
+enables. Values can include arrays, tuples, and bit vectors from 0 to 129
+bits wide.
+
+The shared PIR block generator first counts the nodes feeding resets and load
+enables as covered. For each register write and then each output, the high
+bit of its wiring word selects between ordinary random sampling and maximizing
+the number of additional nodes covered. Ties use the remaining bits. This
+policy applies to non-pipeline blocks with up to 1024 node slots before wiring.
+It changes which values are observed without consuming extra fuzz bytes or
+changing the body. Replay older samples at their original revision for
+identical wiring.
 
 - An **even** first byte keeps the block call-free and permits PIR extensions.
 - An **odd** first byte allows function calls (`invoke`) at arbitrary positions
@@ -1053,6 +1157,30 @@ Primarily tests:
 - Generated IR text remains parseable and executable across the C++ and PIR interpreters
 - Arbitrary generated ops and value shapes behave identically in both interpreters across mixed random and autocov-selected inputs
 
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_batch_eval_equiv.rs
+
+Compiles two waves of independent calls and runs the generated code against
+the original PIR block interpreter. This checks automatic map formation,
+argument packing and result order, including partial batches. On hosts that
+support bit-slicing, falling back to scalar calls fails the test.
+[Run the batch target](xlsynth-pir-compiler/fuzz/FUZZ.md#fuzz_pir_batch_eval_equiv).
+
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_memo_eval_equiv.rs
+
+Compare memoized scalar calls and bit-sliced maps against the PIR interpreter
+across ticks and settles. Exercise a cold zero key, repeated inputs and changes
+in individual lanes, including the final partial group.
+
+[Run the memoization target](xlsynth-pir-compiler/fuzz/FUZZ.md#fuzz_pir_memo_eval_equiv).
+
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_block_compiler_eval_equiv.rs
+
+Runs random PIR blocks through Cranelift and the PIR block interpreter with
+the same initial state and sequence of inputs. Comparing outputs and committed
+registers on every tick can expose incorrect native lowering, helper calls,
+or state updates under reset and load enables.
+[Run the Cranelift block target](xlsynth-pir-compiler/fuzz/FUZZ.md#fuzz_pir_block_compiler_eval_equiv).
+
 ### xlsynth-codegen/fuzz/fuzz_targets/fuzz_codegen_vastly_sequential_equiv.rs
 
 Generates flat, synchronous blocks, emits SystemVerilog with `xlsynth-codegen`,
@@ -1062,6 +1190,14 @@ emitted output before each edge and every emitted register after it. This
 catches differences in feedback, load enables, reset behavior, and output
 timing, including updates to registers that never reach an output.
 [Run the Vastly differential target](xlsynth-codegen/fuzz/FUZZ.md#fuzz_codegen_vastly_sequential_equiv).
+
+### xlsynth-codegen/fuzz/fuzz_targets/fuzz_codegen_counted_for_array_updates.rs
+
+Compares a bounded `counted_for` that updates an array in PIR with the unrolled
+SystemVerilog simulated by Vastly. Checking the entire array exposes incorrect
+induction values, out-of-bounds writes and miscopied packed ranges. A fully
+constant update path must not generate a loop over the array.
+[Run the loop target](xlsynth-codegen/fuzz/FUZZ.md#fuzz_codegen_counted_for_array_updates).
 
 ### xlsynth-g8r/fuzz/fuzz_targets/fuzz_ext_nary_add_gatify_equiv.rs
 
@@ -1323,7 +1459,7 @@ satisfy the structural mapper's literal-free contract. It generates ordinary
 registers without explicit reset/enable controls because resizing consumes
 already-legalized mapped netlists.
 
-### xlsynth-vastly/fuzz/fuzz_targets/diff_iverilog.rs
+### xlsynth-vastly/fuzz/fuzz_targets/diff_refsim_4value.rs
 
 Builds random expression+environment pairs, normalizes expressions through the
 local parser/renderer, and compares evaluation results against an
@@ -1336,6 +1472,10 @@ Primarily tests:
   `iverilog`/`vvp` semantics on shared accepted inputs
 - Stability of parser+pretty-printer normalization before differential
   evaluation
+
+### xlsynth-vastly/fuzz/fuzz_targets/vast_assignments.rs
+
+Checks that Verilog and SystemVerilog assignments emitted by VAST produce the expected bits in Vastly and Icarus. An independent arbitrary-precision model catches sign extension, sizing and cast errors even if both simulators agree. The target varies operand types, selects, casts, arithmetic and destination widths from 1 to 257 bits. Icarus alone checks `**`, including signed negative exponents. See [fixed-seed coverage and the wide division workaround](xlsynth-vastly/fuzz/FUZZ.md#vast_assignments).
 
 ### xlsynth-vastly/fuzz/fuzz_targets/xls_ir_codegen_semantics.rs
 
@@ -1473,15 +1613,6 @@ mapper. Generates add-only sums and signed/unsigned or constant products, mixed
 negation, delayed inputs, repeated contributions, and shared/sliced/truncated
 product boundaries. Asserts deferred-product hits and resolved negative controls
 using the actual lowering map. Solver timeouts are inconclusive, not proofs.
-
-### Low-prefix nonzero predicates
-
-`fuzz_low_bit_nonzero` checks direct and conditional negation, reversed arms,
-contiguous decomposed prefixes, and rejection controls for retained numeric
-consumers, offset/gapped slices, bitwise NOT, and dead predicates. It proves
-both forced eligible rewrites and the ordinary PIR/sandwich output with
-Bitwuzla, checks cost-tie/error rollback, and audits accepted rewrites in all
-three pipeline modes. Retained arithmetic must reject before gate costing.
 
 ### Projected positive-mask preparation
 

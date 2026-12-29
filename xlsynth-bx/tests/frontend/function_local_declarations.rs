@@ -6,6 +6,8 @@ use std::error::Error;
 use xlsynth_bx::{ImportOptions, check_module, parse_module};
 use xlsynth_pir::IrValue;
 
+const ALLOW_LOCAL_LET: &str = "#[allow(local_let_as_const)]\n";
+
 /// Call the same function body from a lowered BX block and a DSLX function.
 fn compare_function(
     helpers: &str,
@@ -98,10 +100,10 @@ const W = u32:3;
 type Word = u16;
 fn unpack(x: u8, pick: bool) -> (u8, u8, u32) {
     let first = Word:257 as u8;
-    let w = W + u32:1;
-    type Word = uN[w];
+    const WIDTH = W + u32:1;
+    type Word = uN[WIDTH];
     const K: Word = 9;
-    const W = w + u32:1;
+    const W = WIDTH + u32:1;
     type Before = uN[W];
     const W = W + u32:1;
     const_assert!(bit_count<Before>() == u32:5);
@@ -219,16 +221,19 @@ fn read<T,U>(a: T, b: U) -> (u8, u8, u8, u8) {
 }
 
 #[test]
-fn local_const_width_follows_constexpr_let_dependencies() -> Result<(), Box<dyn Error>> {
-    for prefix in [
-        "let n = width(); const C = n;",
-        "const C = { let ignored = x; u32:8 };",
-        "const C = if true { u32:8 } else { x as u32 };",
-        "let n = if true { u32:8 } else { x as u32 }; const C = n;",
+fn local_const_width_follows_constexpr_dependencies() -> Result<(), Box<dyn Error>> {
+    for (attribute, prefix) in [
+        ("", "const C = { let ignored = x; u32:8 };"),
+        ("", "const C = if true { u32:8 } else { x as u32 };"),
+        (ALLOW_LOCAL_LET, "let n = width(); const C = n;"),
+        (
+            ALLOW_LOCAL_LET,
+            "let n = if true { u32:8 } else { x as u32 }; const C = n;",
+        ),
     ] {
-        let helpers = format!(
+        let width = "fn width() -> u32 { u32:8 }";
+        let narrow = format!(
             r#"
-fn width() -> u32 {{ u32:8 }}
 fn narrow(x: u8) -> u8 {{
     {prefix}
     type Word = uN[C];
@@ -236,7 +241,13 @@ fn narrow(x: u8) -> u8 {{
 }}
 "#
         );
-        let evaluator = compare_function(&helpers, "x: u8", "u8", "narrow(x)")?;
+        let bx = bx_source("x: u8", "u8", "narrow(x)");
+        let dslx = dslx_source("x: u8", "u8", "narrow(x)");
+        let evaluator = ExpressionEvaluator::compile_block(
+            &format!("{width}\n{attribute}{narrow}\n{bx}"),
+            &ImportOptions::default(),
+            compile_dslx_module(&format!("{width}\n{narrow}\n{dslx}"), &[]),
+        )?;
         let input = IrValue::make_ubits(8, 253)?;
         assert_eq!(
             evaluator.compare(std::slice::from_ref(&input))?,
@@ -339,33 +350,41 @@ fn decode(x: u8, mode: Mode) -> u8 {
 
 #[test]
 fn invalid_declarations_fail_even_when_unused() {
-    for body in [
-        "const V = x; x",
-        "let y = x + u8:1; const V = y; x",
-        "if true { x } else { const V = x; x }",
-        "const V = [u8:1][u32:3]; x",
-        "const V = { x; u8:1 }; V",
-        "let (a, _) = (u8:4, x); const V = a; V",
-        "let n = x as u32; type Word = uN[n]; x",
-        "type Word = Missing; x",
-        "const FIRST = SECOND; const SECOND = u8:1; x",
-        "let first: Word = u8:1; type Word = u8; x",
-        "let first = { const N = u8:1; N }; N",
-        "let first = { type Word = u8; Word:1 }; Word:1",
-        "type Word = u8; const Word = u8:2; let v: Word = u8:2; v",
-        "const A = u8:2; type A = u8; A",
-    ] {
+    let reject = |attribute: &str, body: &str| {
         let source = dslx_source("x: u8", "u8", body);
         assert!(
             compile_dslx_module(&source, &[]).is_err(),
             "DSLX accepted {body}"
         );
         assert!(
-            parse_module(&source)
+            parse_module(&format!("{attribute}{source}"))
                 .and_then(|m| check_module(&m))
                 .is_err(),
             "BX accepted {body}"
         );
+    };
+    for body in [
+        "const V = x; x",
+        "if true { x } else { const V = x; x }",
+        "const V = [u8:1][u32:3]; x",
+        "const V = { x; u8:1 }; V",
+        "type Word = Missing; x",
+        "const FIRST = SECOND; const SECOND = u8:1; x",
+        "let first: Word = u8:1; type Word = u8; x",
+        "let first = { const N = u8:1; N }; N",
+        "let first = { type Word = u8; Word:1 }; Word:1",
+        "type WORD = u8; const WORD = u8:2; let v: WORD = u8:2; v",
+        "const A = u8:2; type A = u8; A",
+    ] {
+        reject("", body);
+    }
+    // Even in compatibility mode, these lets depend on a runtime input.
+    for body in [
+        "let y = x + u8:1; const V = y; x",
+        "let (a, _) = (u8:4, x); const V = a; V",
+        "let n = x as u32; type Word = uN[n]; x",
+    ] {
+        reject(ALLOW_LOCAL_LET, body);
     }
 }
 
@@ -375,8 +394,7 @@ fn local_declarations_can_depend_on_a_specialized_callback() -> Result<(), Box<d
 fn eight() -> u32 { u32:8 }
 fn four() -> u32 { u32:4 }
 fn apply<F: fn() -> u32>(x: u8) -> (u32, u8) {
-    let n = F();
-    const WIDTH = n;
+    const WIDTH = F();
     type Word = uN[F()];
     (WIDTH, (x as Word) as u8)
 }
@@ -414,6 +432,35 @@ fn unrelated_local_declarations_preserve_callback_template_typechecking() {
 }
 
 #[test]
+fn specialized_helper_supplies_an_array_length_while_checking_its_caller()
+-> Result<(), Box<dyn Error>> {
+    let helpers = r#"
+fn padded_len<N: u32>() -> u32 { N + 1 }
+fn increment(x: u8) -> u8 { x + 1 }
+fn fill<F: fn(u8) -> u8>(x: u8) -> u8[3] {
+    const LEN = padded_len<2>();
+    type Row = u8[LEN];
+    Row:[x, F(x), ...]
+}
+"#;
+    // Even without a call to fill, checking Row must evaluate padded_len
+    // before F has a concrete target.
+    let unused = helpers.replace("padded_len<2>()", "padded_len<3>()");
+    assert_eq!(
+        check_module(&parse_module(&unused)?).unwrap_err(),
+        "fn 'fill': result: expected u8[3], got u8[4]"
+    );
+
+    let source = format!("{helpers}\nconst RESULT = fill<increment>(u8:7);");
+    let checked = check_module(&parse_module(&source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("[bits[8]:7, bits[8]:8, bits[8]:8]")?
+    );
+    Ok(())
+}
+
+#[test]
 fn abstract_callback_declarations_can_evaluate_specializations_from_lets()
 -> Result<(), Box<dyn Error>> {
     let helpers = r#"
@@ -421,6 +468,7 @@ fn id(x:u8)->u8 { x }
 fn inc(x:u8)->u8 { x + u8:1 }
 fn add<N:u32>(x:u8)->u8 { x + (N as u8) }
 fn apply<F:fn(u8)->u8>(x:u8)->u8 { F(x) }
+#[allow(local_let_as_const)]
 fn outer<G:fn(u8)->u8>(x:u8)->(u8,u8,u8) {
     let one = add<u32:1>(u8:0);
     let two = add<u32:2>(u8:0);
@@ -453,9 +501,14 @@ fn unused<F:fn(u8)->u8>(x:u8)->u8 {
     let checked = check_module(&parse_module(unused)?)?;
     assert!(checked.functions().is_empty());
     let needed = unused
+        .replace("fn unused", &format!("{ALLOW_LOCAL_LET}fn unused"))
         .replace("const K = u8:1", "const K = y")
         .replace("only_zero<u32:1>(x)", "only_zero<u32:1>(u8:0)");
-    assert!(check_module(&parse_module(&needed)?).is_err());
+    let error = check_module(&parse_module(&needed)?).unwrap_err();
+    assert!(
+        error.ends_with("const_assert!: predicate is false"),
+        "{error}"
+    );
     Ok(())
 }
 
@@ -473,21 +526,21 @@ fn callback_dependent_initializers_check_eager_operands_in_either_order()
         ("F(u8:0) + if false { x } else { u8:0 }", true),
         ("if true { F(u8:0) } else { x }", true),
         ("if false { F(u8:0) } else { x }", false),
-        ("saved + x", false),
-        ("x + saved", false),
-        ("saved + if false { x } else { u8:1 }", true),
-        ("id(saved, x)", false),
-        ("id(x, saved)", false),
-        ("match u8:1 { u8:0 => saved, _ => x }", false),
-        ("match u8:0 { u8:0 => x, _ => saved }", false),
-        ("map([saved], |v| v + x)", false),
-        ("for (_, z) in [x] { z }(saved)", false),
-        ("match u8:0 { u8:0 => saved, _ => u8:0 }", true),
-        ("map([saved], |v| v + u8:1)", true),
-        ("for (_, z) in [u8:1] { z }(saved)", true),
+        ("SAVED + x", false),
+        ("x + SAVED", false),
+        ("SAVED + if false { x } else { u8:1 }", true),
+        ("id(SAVED, x)", false),
+        ("id(x, SAVED)", false),
+        ("match u8:1 { u8:0 => SAVED, _ => x }", false),
+        ("match u8:0 { u8:0 => x, _ => SAVED }", false),
+        ("map([SAVED], |v| v + x)", false),
+        ("for (_, z) in [x] { z }(SAVED)", false),
+        ("match u8:0 { u8:0 => SAVED, _ => u8:0 }", true),
+        ("map([SAVED], |v| v + u8:1)", true),
+        ("for (_, z) in [u8:1] { z }(SAVED)", true),
     ] {
         let source = format!(
-            "fn id(a:u8, b:u8)->u8 {{ a+b }} fn unused<F:fn(u8)->u8>(x:u8)->u8 {{ let saved=F(u8:0); const K={init}; x }}"
+            "fn id(a:u8, b:u8)->u8 {{ a+b }} fn unused<F:fn(u8)->u8>(x:u8)->u8 {{ const SAVED = F(u8:0); const K = {init}; x }}"
         );
         let result = check_module(&parse_module(&source)?);
         assert_eq!(result.is_ok(), valid, "{source}: {:?}", result.err());

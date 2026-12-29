@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use csr_demux::Output;
+use csr_demux_block::{Timing, br_csr_demux, br_csr_demux_select_onehot};
+
+struct Byte { enabled: bool, data: u8 }
+struct Return { valid: bool, data: u32, decerr: bool, slverr: bool }
+
+struct Observed {
+    valid: u3,
+    abort: u3,
+    requests: u44[3],
+    response: u35,
+}
+
+// Request controls are visible only on the addressed lane. On a write,
+// compare its strobes and only the bytes those strobes enable. Always
+// compare abort, valid and the full response, including idle responses.
+fn observe(p: Output<5, 32, 3>) -> Observed {
+    let requests = for (i, words): (u32, u44[3]) in 0..3 {
+        let write = p.downstream_req_write[i+:u1];
+        let strb = if write { p.downstream_req_wstrb[i] } else { 0 };
+        let data = for (j, word): (u32, u32) in 0..4 {
+            let byte = p.downstream_req_wdata[i][(8 * j)+:u8];
+            if strb[j+:u1] { bit_slice_update(word, 8 * j, byte) } else { word }
+        }(0);
+        let req = write ++ p.downstream_req_addr[i] ++ data ++ strb ++
+                  p.downstream_req_privileged[i+:u1] ++ p.downstream_req_secure[i+:u1];
+        update(words, i, if p.downstream_req_valid[i+:u1] { req } else { 0 })
+    }(zero!<u44[3]>());
+    Observed {
+        valid: p.downstream_req_valid,
+        abort: p.downstream_req_abort,
+        requests,
+        response: p.upstream_resp_valid ++ p.upstream_resp_rdata ++
+                  p.upstream_resp_decerr ++ p.upstream_resp_slverr,
+    }
+}
+
+const TIMING = Timing<3> { stages: [0, 2, 1] };
+
+// Bases are live configuration, not idle request fields: lane 1 can
+// subtract its base on a cycle with no new upstream request.
+pub block paths(clk, valid: bool, select: u3, addr: u5, privileged: bool, secure: bool,
+                write: bool, idle_write: bool, unused: (u32, u4), b0: Byte, b1: Byte, b2: Byte, b3: Byte,
+                abort: bool, bases: u5[3], sizes: u5[3], x: Return, y: Return, z: Return)
+    -> (Observed, Observed) {
+    // With write=false the two copies may differ in the entire write
+    // payload, and while idle they may also differ in the write bit.
+    let wr = if valid { write } else { idle_write };
+    let data = b3.data ++ b2.data ++ b1.data ++ b0.data;
+    let enables = b3.enabled ++ b2.enabled ++ b1.enabled ++ b0.enabled;
+    let (wdata, strb) = if write { (data, enables) } else { unused };
+    let returning = z.valid ++ y.valid ++ x.valid;
+    let rdata = [x.data, y.data, z.data];
+    let decerr = z.decerr ++ y.decerr ++ x.decerr;
+    let slverr = z.slverr ++ y.slverr ++ x.slverr;
+    let direct = br_csr_demux_select_onehot<5, 32, 3, TIMING>(
+        select, valid, wr, addr, wdata, strb, privileged, secure, abort,
+        returning, rdata, decerr, slverr);
+    let decoded = br_csr_demux<5, 32, 3, TIMING, false, 2>(
+        valid, wr, addr, wdata, strb, privileged, secure, abort, bases, sizes,
+        returning, rdata, decerr, slverr);
+    (observe(direct), observe(decoded))
+}
+
+prove_validity!(paths, {
+    select when valid,
+    addr when valid,
+    privileged when valid,
+    secure when valid,
+    sizes when valid,
+    idle_write when valid,
+    unused when write,
+    b0.data when b0.enabled,
+    b1.data when b1.enabled,
+    b2.data when b2.enabled,
+    b3.data when b3.enabled,
+    x.data when x.valid,
+    x.decerr when x.valid,
+    x.slverr when x.valid,
+    y.data when y.valid,
+    y.decerr when y.valid,
+    y.slverr when y.valid,
+    z.data when z.valid,
+    z.decerr when z.valid,
+    z.slverr when z.valid,
+});

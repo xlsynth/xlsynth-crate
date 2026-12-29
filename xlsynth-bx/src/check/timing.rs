@@ -48,9 +48,10 @@ use xlsynth_pir::IrValue;
 
 use super::{CheckFailure, StructTable};
 use crate::ast::{BinaryOp, OutputCycles, Param, Type};
+use crate::constexpr::AvailableFunctions;
 use crate::typed::{
-    AvailableFunctions, CheckedBlock, CheckedStmt, CheckedStmtKind, TypedExpr, TypedExprKind as K,
-    TypedMatchArm, is_constexpr_only_name,
+    CheckedBlock, CheckedStmt, CheckedStmtKind, TypedExpr, TypedExprKind as K, TypedMatchArm,
+    is_constexpr_only_name,
 };
 
 mod cases;
@@ -70,6 +71,7 @@ pub(super) fn check_blocks(
     // by the lemmas. Passing just "out" makes check_outputs visit field 0
     // even if a lemma reads a stage-1 register.
     let predicate_port = [Param {
+        location: Default::default(),
         name: "out".into(),
         ty: Type::Bool,
     }];
@@ -341,7 +343,7 @@ impl<'a> Instance<'a> {
             .collect();
         let mut instances = BTreeMap::new();
         for stmt in &block.statements {
-            if let CheckedStmtKind::Inst { name, block } = &stmt.kind
+            if let CheckedStmtKind::Inst { name, block, .. } = &stmt.kind
                 && let Some(child) = children.get(block.as_str())
                 && child.timing_error.is_none()
                 && matches!(

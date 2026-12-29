@@ -25,15 +25,15 @@ impl<'a> Layouts<'a> {
         Self::lower_with(
             ty,
             &|name| self.definitions.get(name).copied(),
-            &mut self.expanded,
+            Some(&mut self.expanded),
         )
     }
 
-    /// Lower using a caller's existing declaration index and memoized layouts.
+    /// Lower using a caller's declaration index and optional layout cache.
     pub(crate) fn lower_with(
         ty: &Type,
         definition: &impl Fn(&str) -> Option<&'a StructDef>,
-        expanded: &mut BTreeMap<String, ir::Type>,
+        mut expanded: Option<&mut BTreeMap<String, ir::Type>>,
     ) -> Result<ir::Type, BuilderError> {
         Ok(match ty {
             Type::Bits { width, .. } | Type::Enum { width, .. } => ir::Type::Bits(*width),
@@ -57,11 +57,13 @@ impl<'a> Layouts<'a> {
             Type::Tuple(items) => ir::Type::Tuple(
                 items
                     .iter()
-                    .map(|ty| Self::lower_with(ty, definition, expanded).map(Box::new))
+                    .map(|ty| {
+                        Self::lower_with(ty, definition, expanded.as_deref_mut()).map(Box::new)
+                    })
                     .collect::<Result<_, _>>()?,
             ),
             Type::Named(name) => {
-                if let Some(layout) = expanded.get(name) {
+                if let Some(layout) = expanded.as_ref().and_then(|cache| cache.get(name)) {
                     return Ok(layout.clone());
                 }
                 let def = definition(name).ok_or_else(|| {
@@ -70,10 +72,15 @@ impl<'a> Layouts<'a> {
                 let fields = def
                     .fields
                     .iter()
-                    .map(|field| Self::lower_with(&field.ty, definition, expanded).map(Box::new))
+                    .map(|field| {
+                        Self::lower_with(&field.ty, definition, expanded.as_deref_mut())
+                            .map(Box::new)
+                    })
                     .collect::<Result<_, _>>()?;
                 let layout = ir::Type::Tuple(fields);
-                expanded.insert(name.clone(), layout.clone());
+                if let Some(cache) = expanded {
+                    cache.insert(name.clone(), layout.clone());
+                }
                 layout
             }
         })

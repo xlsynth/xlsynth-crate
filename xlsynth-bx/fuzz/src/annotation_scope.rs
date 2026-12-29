@@ -3,15 +3,12 @@
 //! Compare the scope of a type operand across signatures and body annotations.
 
 use crate::eval::expr_eval::bx_source;
-use crate::function_oracle::{DslxExecution, FunctionProgram, compare_bx_program};
+use crate::function_oracle::{
+    DslxExecution, FunctionProgram, OBSERVATION, OBSERVE, compare_bx_program,
+};
 use crate::input_seed;
 use std::fmt::Write;
 use xlsynth_pir::IrValue;
-
-const OBSERVATION: &str = "(bool, u32, uN[256])";
-const OBSERVE: &str = r#"fn observe<S:bool, W:u32>(y:xN[S][W]) -> (bool, u32, uN[256]) {
-    (S, W, y as uN[256])
-}"#;
 
 /// Each position receives the identical type expression. For a BX block port
 /// the DSLX reference is a function with the corresponding value signature.
@@ -122,6 +119,8 @@ fn compare_position(
     let native = format!("{declarations}\nfn {template}\nconst LATER = u32:3;");
     let bx_template = if matches!(position, Position::BlockResult | Position::BlockInput) {
         format!("{declarations}\nblock {template}\nconst LATER = u32:3;")
+    } else if matches!(position, Position::LetInAlias) {
+        format!("{declarations}\n#[allow(local_let_as_const)]\nfn {template}\nconst LATER = u32:3;")
     } else {
         native.clone()
     };

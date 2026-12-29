@@ -24,7 +24,7 @@ pub(crate) const IR: Module = (
     "XlsynthLean/IR.lean",
     include_bytes!("../lean/XlsynthLean/IR.lean"),
 );
-const TOOLCHAIN_PATH: &str = "lean-toolchain";
+const TOOLCHAIN: Module = ("lean-toolchain", include_bytes!("../lean/lean-toolchain"));
 
 /// The modules a consumer needs, in Lean compilation order, plus the common
 /// toolchain pin.
@@ -41,7 +41,12 @@ impl LeanSupport {
     }
 
     pub(crate) fn paths(&self) -> impl Iterator<Item = &'static str> {
-        self.module_paths().chain([TOOLCHAIN_PATH])
+        self.files().map(|(path, _)| path)
+    }
+
+    /// Sources and the toolchain pin that must match in a shared project.
+    pub(crate) fn files(&self) -> impl Iterator<Item = Module> {
+        self.0.iter().copied().chain([TOOLCHAIN])
     }
 
     pub(crate) fn write_to(&self, root: &Path) -> Result<(), LeanError> {
@@ -63,11 +68,7 @@ fn write_support(root: &Path, modules: impl Iterator<Item = Module>) -> Result<(
 }
 
 pub(crate) fn write_toolchain(root: &Path) -> Result<(), LeanError> {
-    write_file(
-        root,
-        Path::new(TOOLCHAIN_PATH),
-        include_bytes!("../lean/lean-toolchain"),
-    )
+    write_file(root, Path::new(TOOLCHAIN.0), TOOLCHAIN.1)
 }
 
 /// Writes one generated artifact, creating its parent directories.

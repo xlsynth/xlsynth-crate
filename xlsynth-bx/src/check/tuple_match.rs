@@ -15,10 +15,11 @@ use super::{
     BodyChecker, MAX_TYPE_SIZE, MatchKind, MatchSelector, StructTable, TuplePatternLayout,
 };
 use crate::ast::{Expr, MatchArm, MatchPattern, Type};
+use crate::constexpr::ConstantUse;
 use crate::infer_literal::{
     BindingWidths, WidthLookup, binding_widths_using, check_inferred_signed_width,
 };
-use crate::typed::{ConstantUse, TypedExpr, TypedExprKind, TypedMatchPattern, bits};
+use crate::typed::{TypedExpr, TypedExprKind, TypedMatchPattern, bits};
 
 type Region = Vec<Range<BigUint>>;
 type EnumOrdinals = HashMap<String, Option<HashMap<IrBits, usize>>>;

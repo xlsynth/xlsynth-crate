@@ -210,8 +210,8 @@ pub fn check_module_constants(data: &[u8]) -> Result<(), String> {
                 "signex",
                 "trace_fmt!",
                 "xor_reduce",
-                "Source",
-                "IOResult",
+                "emit_fmt!",
+                "emit_cells!",
             ];
             let builtin = builtins[usize::from(flags) % builtins.len()];
             writeln!(declarations, "const {builtin} = C0;").unwrap();

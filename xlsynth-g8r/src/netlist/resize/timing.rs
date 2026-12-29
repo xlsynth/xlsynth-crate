@@ -235,20 +235,31 @@ impl ResizeTimingPolicy for IncrementalSta<'_> {
             limits,
         };
         self.trial_edit(&edit, options, |timing, affected| {
-            for &instance in affected {
-                let current = timing.electrical_violations(instance);
-                let previous = timing.cached_electrical_violations(instance);
-                for (index, new) in current.iter().enumerate() {
-                    let old = previous.get(index).copied().unwrap_or_default();
-                    if electrical_worsens(*new, old) {
-                        return Ok(false);
-                    }
-                }
+            if !electrical_ok(timing, affected) {
+                return Ok(false);
             }
             Ok(accept(timing))
         })
         .map(|work| work.outcome)
     }
+}
+
+/// The identical output checks apply to cell and placement-only trials.
+pub(super) fn electrical_ok(
+    timing: &IncrementalSta<'_>,
+    affected: &std::collections::BTreeSet<usize>,
+) -> bool {
+    for &instance in affected {
+        let current = timing.electrical_violations(instance);
+        let previous = timing.cached_electrical_violations(instance);
+        for (index, new) in current.iter().enumerate() {
+            let old = previous.get(index).copied().unwrap_or_default();
+            if electrical_worsens(*new, old) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Electrical constraints cannot be traded for a timing or area improvement.

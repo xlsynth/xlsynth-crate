@@ -48,6 +48,16 @@ pub(crate) fn block_provenance(block: &Block) -> Result<Option<ir::BlockProvenan
     Ok(None)
 }
 
+/// Remove all provenance attributes so an earlier origin cannot take effect.
+pub(crate) fn strip_block_provenance(block: &mut Block) -> Result<(), ParseError> {
+    for source in std::mem::take(&mut block.inner_attrs) {
+        if Parser::new(&source).pop_attribute_name(AttributePosition::Inner)? != "provenance" {
+            block.inner_attrs.push(source);
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_path_to_package(path: &std::path::Path) -> Result<ir::Package, ParseError> {
     let file_content = std::fs::read_to_string(path)
         .map_err(|e| ParseError::new(format!("failed to read file: {}", e)))?;
@@ -252,10 +262,12 @@ enum WrappedExtensionSpec {
     },
 }
 
+pub(crate) const PIR_EXTENSION_MARKER: &str = "xlsynth_pir_ext=";
+
 fn parse_wrapped_extension_spec_from_template(
     template: &str,
 ) -> Result<Option<WrappedExtensionSpec>, ParseError> {
-    let Some(marker_start) = template.find("xlsynth_pir_ext=") else {
+    let Some(marker_start) = template.find(PIR_EXTENSION_MARKER) else {
         return Ok(None);
     };
     let metadata_end = template[marker_start..]
@@ -900,7 +912,10 @@ fn convert_ffi_invokes_to_extension_ops_in_graph(
     Ok(())
 }
 
-fn convert_ffi_invokes_to_extension_ops(pkg: &mut ir::Package) -> Result<(), ParseError> {
+/// Lift generated extension helpers after parsing either PIR or an XLS dump.
+pub(crate) fn convert_ffi_invokes_to_extension_ops(
+    pkg: &mut ir::Package,
+) -> Result<(), ParseError> {
     let mut wrappers: BTreeMap<String, WrappedExtensionSpec> = BTreeMap::new();
     for member in &pkg.members {
         let PackageMember::Function(f) = member else {
@@ -1806,7 +1821,26 @@ impl Parser {
         }
     }
 
+    /// Parse one complete type, limiting nested tuple and array layers.
+    pub fn parse_complete_type(text: &str, max_depth: usize) -> Result<ir::Type, ParseError> {
+        let mut parser = Self::new(text);
+        let (ty, _) = parser.parse_type_with_depth(max_depth)?;
+        if !parser.at_eof() {
+            return Err(ParseError::new(format!(
+                "unexpected trailing text in type: {:?}",
+                parser.rest_of_line()
+            )));
+        }
+        Ok(ty)
+    }
+
     pub fn parse_type(&mut self) -> Result<ir::Type, ParseError> {
+        self.parse_type_with_depth(usize::MAX).map(|(ty, _)| ty)
+    }
+
+    /// Return the subtree depth so that trailing array dimensions share the
+    /// same nesting budget as the tuple fields they enclose.
+    fn parse_type_with_depth(&mut self, max_depth: usize) -> Result<(ir::Type, usize), ParseError> {
         self.drop_whitespace_and_comments();
         // First, parse the *base* type which may be a tuple, bits, or token.
         // Afterwards, we iteratively wrap the base type in `Array` layers for
@@ -1814,10 +1848,15 @@ impl Parser {
         // used by XLS IR where multidimensional array types are expressed as a
         // series of bracket-delimited sizes (e.g. `bits[8][4][2]`).
 
+        let depth_error = || ParseError::new("IR type exceeds the nesting limit".to_owned());
+        let mut depth = 0;
         let mut ty: ir::Type = if self.try_drop("(") {
+            let field_limit = max_depth.checked_sub(1).ok_or_else(depth_error)?;
+            depth = 1;
             let mut members = Vec::new();
             while !self.try_drop(")") {
-                let member = self.parse_type()?;
+                let (member, field_depth) = self.parse_type_with_depth(field_limit)?;
+                depth = depth.max(field_depth + 1);
                 members.push(Box::new(member));
                 if !self.try_drop(",") {
                     self.drop_or_error(")")?;
@@ -1829,16 +1868,7 @@ impl Parser {
             self.drop_or_error("[")?;
             let count = self.pop_number_usize_or_error("bit count")?;
             self.drop_or_error("]")?;
-            let mut bits_ty = ir::Type::Bits(count);
-            // `bits` types can also have array dimensions directly attached –
-            // handle those here before we fall through to the common suffix
-            // parsing loop below.
-            while self.try_drop("[") {
-                let count = self.pop_number_usize_or_error("array type size")?;
-                self.drop_or_error("]")?;
-                bits_ty = ir::Type::new_array(bits_ty, count);
-            }
-            bits_ty
+            ir::Type::Bits(count)
         } else if self.try_drop("token") {
             ir::Type::Token
         } else {
@@ -1848,10 +1878,11 @@ impl Parser {
             )));
         };
 
-        // Handle *additional* array dimensions that may follow the base type –
-        // this is required for cases like `((bits[2])[7][2]` where a tuple (or
-        // any base type) is wrapped in multiple array dimensions.
         while self.try_drop("[") {
+            if depth >= max_depth {
+                return Err(depth_error());
+            }
+            depth += 1;
             let count = self.pop_number_usize_or_error("array type size")?;
             self.drop_or_error("]")?;
             ty = ir::Type::Array(ArrayTypeData {
@@ -1860,7 +1891,7 @@ impl Parser {
             });
         }
 
-        Ok(ty)
+        Ok((ty, depth))
     }
 
     fn parse_param(&mut self, default_id: usize) -> Result<ir::Node, ParseError> {
@@ -2227,6 +2258,8 @@ impl Parser {
         }
         self.drop_or_error("(")?;
         let mut block_ref: Option<String> = None;
+        let mut source_name = None;
+        let mut source_replica_index = None;
         let mut foreign_function: Option<String> = None;
         let mut module_name: Option<String> = None;
         let mut ports = None;
@@ -2245,6 +2278,30 @@ impl Parser {
                     ));
                 }
                 block_ref = Some(self.parse_identifier_attribute("block")?);
+            } else if self.peek_is("source_name=") {
+                if source_name.is_some() {
+                    return Err(ParseError::new(
+                        "duplicate instantiation source_name attribute".to_string(),
+                    ));
+                }
+                source_name = Some(self.parse_identifier_attribute("source_name")?);
+            } else if self.try_drop_keyword("source_replica_index") {
+                if source_replica_index.is_some() {
+                    return Err(ParseError::new(
+                        "duplicate instantiation source_replica_index attribute".to_string(),
+                    ));
+                }
+                self.drop_or_error("=")?;
+                self.drop_or_error("[")?;
+                let mut index = Vec::new();
+                while !self.try_drop("]") {
+                    index.push(self.pop_number_usize_or_error("source_replica_index")?);
+                    if !self.try_drop(",") {
+                        self.drop_or_error("]")?;
+                        break;
+                    }
+                }
+                source_replica_index = Some(index);
             } else if self.peek_is("foreign_function=") {
                 if foreign_function.is_some() {
                     return Err(ParseError::new(
@@ -2389,11 +2446,15 @@ impl Parser {
                 )));
             }
         };
-        Ok(ir::Instantiation {
+        let instance = ir::Instantiation {
             name: inst_name,
+            source_name,
+            source_replica_index,
             block,
             kind,
-        })
+        };
+        instance.validate_source_site().map_err(ParseError::new)?;
+        Ok(instance)
     }
 
     fn parse_node_ref_array_attribute(
@@ -4132,6 +4193,20 @@ impl Parser {
         self.parse_block_with_attributes(attrs)
     }
 
+    /// Parse a standalone block, retaining its optional `top` marker.
+    pub fn parse_block_with_top(&mut self) -> Result<(Block, bool), ParseError> {
+        let attrs = self.parse_outer_attributes()?;
+        let is_top = self.try_drop_keyword("top");
+        self.drop_whitespace_and_comments();
+        let block = self.parse_block_with_attributes(attrs)?;
+        if !self.at_eof() {
+            return Err(ParseError::new(
+                "unexpected text after standalone block".into(),
+            ));
+        }
+        Ok((block, is_top))
+    }
+
     /// Parses a block and attaches attributes preceding its declaration.
     pub fn parse_block_with_outer(
         &mut self,
@@ -4335,6 +4410,12 @@ impl Parser {
         Ok(block)
     }
 
+    /// Distinguish a package from standalone IR after leading comments.
+    pub fn starts_with_package(&mut self) -> bool {
+        self.drop_whitespace_and_comments();
+        self.peek_keyword_is("package")
+    }
+
     /// Parses a package, recovering native PIR extension ops from their FFI
     /// wrappers.
     pub fn parse_package(&mut self) -> Result<ir::Package, ParseError> {
@@ -4464,6 +4545,17 @@ impl Parser {
     }
 }
 
+fn block_instantiation_attributes(inst: &ir::Instantiation) -> Vec<String> {
+    let mut attributes = vec![format!("block={}", inst.block)];
+    if let Some(name) = &inst.source_name {
+        attributes.push(format!("source_name={name}"));
+    }
+    if let Some(index) = &inst.source_replica_index {
+        attributes.push(format!("source_replica_index={index:?}"));
+    }
+    attributes
+}
+
 /// Adds external instantiation maps in canonical attribute order.
 fn append_extern_block_map_attributes(
     attributes: &mut Vec<String>,
@@ -4523,8 +4615,9 @@ pub fn emit_block(block: &Block, is_top: bool) -> String {
     for inst in &block.instantiations {
         lines.push(match &inst.kind {
             ir::InstantiationKind::Block => format!(
-                "  instantiation {}(block={}, kind=block)",
-                inst.name, inst.block
+                "  instantiation {}({}, kind=block)",
+                inst.name,
+                block_instantiation_attributes(inst).join(", ")
             ),
             ir::InstantiationKind::Extern => format!(
                 "  instantiation {}(foreign_function={}, kind=extern)",
@@ -4535,7 +4628,7 @@ pub fn emit_block(block: &Block, is_top: bool) -> String {
                 parameters,
                 input_casts,
             } => {
-                let mut attributes = vec![format!("block={}", inst.block)];
+                let mut attributes = block_instantiation_attributes(inst);
                 if module_name != &inst.block {
                     attributes.push(format!("module_name={module_name}"));
                 }
@@ -6515,6 +6608,99 @@ top block pads(io: bits[129]) {
     }
 
     #[test]
+    fn source_names_roundtrip_independently_of_concrete_names() {
+        let source = r#"package pipeline
+
+block leaf() {
+}
+
+top block wrapper() {
+  instantiation lane_0(block=leaf, source_name=lane, source_replica_index=[0, 1], kind=block)
+  instantiation lane_1(block=leaf, source_name=lane, source_replica_index=[0, 0], kind=block)
+  instantiation other(block=leaf, kind=block)
+}
+"#;
+        let mut package = Parser::new(source).parse_and_verify_package().unwrap();
+        assert!(package.uses_pir_extensions());
+        assert_eq!(package.to_string(), source);
+        for format in [
+            ir::IrFormat::XLS_COMPATIBLE,
+            ir::IrFormat::XLS_COMPATIBLE_WITH_FFI,
+        ] {
+            let exported = package.emit_ir(format).unwrap();
+            let reparsed = Parser::new(&exported).parse_and_verify_package().unwrap();
+            assert!(!reparsed.uses_pir_extensions());
+        }
+        let instances = &mut package.get_top_block_mut().unwrap().instantiations;
+        assert_eq!(
+            instances[0].source_replica_index.as_deref(),
+            Some([0, 1].as_slice())
+        );
+        assert_eq!(instances[0].source_name.as_deref(), Some("lane"));
+        assert_eq!(instances[1].source_name.as_deref(), Some("lane"));
+        assert_eq!(instances[2].source_name, None);
+        instances[0].source_name = Some("bad.name".into());
+        assert!(ir_verify::verify_package(&package).is_err());
+    }
+
+    #[test]
+    fn source_name_requires_a_single_identifier_and_a_block_model() {
+        for attributes in [
+            "block=leaf, source_name=lane, source_name=lane, kind=block",
+            "block=leaf, source_replica_index=[0], kind=block",
+            "block=leaf, source_name=lane, source_replica_index=[], kind=block",
+            "block=leaf, source_name=lane, source_replica_index=[-1], kind=block",
+            "block=leaf, source_name=lane, source_replica_index=[0], source_replica_index=[0], kind=block",
+            "block=leaf, source_name=, kind=block",
+            "block=leaf, source_name=lane.0, kind=block",
+            "block=leaf, source_name=reg, kind=block",
+            "foreign_function=func, source_name=lane, kind=extern",
+            "module_name=rtl, ports={}, source_name=lane, kind=opaque_extern_block",
+        ] {
+            let text = format!("block wrapper() {{ instantiation u({attributes}) }}");
+            assert!(Parser::new(&text).parse_block().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn replica_coordinates_must_cover_one_rectangular_shape_per_site() {
+        let first = "source_replica_index=[0],";
+        let pair = "source_replica_index=[0, 0],";
+        for (a, b, reason) in [
+            (first, first, "duplicate instance"),
+            (first, pair, "inconsistent source_replica_index rank"),
+            (first, "source_replica_index=[2],", "incomplete replicas"),
+            (pair, "source_replica_index=[1, 1],", "incomplete replicas"),
+            ("", first, "inconsistent source_replica_index rank"),
+            ("", "", "duplicate instance"),
+            (
+                first,
+                &format!("source_replica_index=[{}],", usize::MAX),
+                "overflows",
+            ),
+            (
+                pair,
+                &format!("source_replica_index=[{}, 1],", usize::MAX - 1),
+                "overflows",
+            ),
+        ] {
+            let invalid = format!(
+                r#"package p
+block leaf() {{}}
+top block wrapper() {{
+  instantiation a(block=leaf, source_name=lane, {a} kind=block)
+  instantiation b(block=leaf, source_name=lane, {b} kind=block)
+}}
+"#
+            );
+            let error = Parser::new(&invalid)
+                .parse_and_verify_package()
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
+    #[test]
     fn test_external_block_instantiation_attributes() {
         for (attributes, expected_error) in [
             (
@@ -6581,10 +6767,12 @@ top block pads(io: bits[129]) {
         let source = r#"block wrapper() {
   instantiation u(kind=behavioral_extern_block, parameters = {WIDTH:"42", MODE:"\"C:\\\\test,FAST\"", BAR:"0", INIT:"{2{4'hf}}"}, module_name=rtl, block=model)
   instantiation empty(block=model, parameters={}, kind=behavioral_extern_block)
+  instantiation slot_1(source_replica_index=[0], source_name=slot, block=model, kind=behavioral_extern_block)
 }"#;
         let canonical = r#"block wrapper() {
   instantiation u(block=model, module_name=rtl, parameters={BAR:"0", INIT:"{2{4'hf}}", MODE:"\"C:\\\\test,FAST\"", WIDTH:"42"}, kind=behavioral_extern_block)
   instantiation empty(block=model, kind=behavioral_extern_block)
+  instantiation slot_1(block=model, source_name=slot, source_replica_index=[0], kind=behavioral_extern_block)
 }"#;
         for source in [source, canonical] {
             let block = Parser::new(source).parse_block().unwrap();

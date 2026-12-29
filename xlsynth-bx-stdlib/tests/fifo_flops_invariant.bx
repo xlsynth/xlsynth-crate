@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_flops::{Output, ram_depth};
+use fifo_flops_block::fifo_flops_core;
+use fifo_flops_model::represents_queue;
+
+fn observed<D: u32, W: u32>(ports: Output<D, W>) -> Output<D, W> {
+    Output<D, W> { pop_data: if ports.pop_valid { ports.pop_data } else { 0 }, ..ports }
+}
+
+// The two cores share the inputs the protocol requires to be known. They
+// start with independent unreset payloads and receive independent push_data
+// whenever push_valid is low. Both cores must represent the same ordered
+// queue and produce identical observations, including valid data while stalled.
+block fifo_contract<D: u32, W: u32, BYPASS: bool, REGISTER_POP: bool,
+                    R: u32 = {ram_depth(D, BYPASS, REGISTER_POP)}>
+    (clk, push_valid: bool, push_data: bits[W], idle_data: bits[W], pop_ready: bool) -> bool {
+    let first = fifo_flops_core<D, W, BYPASS, REGISTER_POP>(push_valid, push_data, pop_ready);
+    let (a_state, a_out) = first;
+    let other_data = if push_valid { push_data } else { idle_data };
+    let second = fifo_flops_core<D, W, BYPASS, REGISTER_POP>(push_valid, other_data, pop_ready);
+    let (b_state, b_out) = second;
+
+    reg count: u32 = 0;
+    reg words: bits[W][D];
+    let empty = count == 0;
+    let full = count == D;
+    // A new sole word takes one more cycle to reach a registered head
+    // without bypass, including when a push replaces the last word popped.
+    reg hidden: bool = false;
+    let valid = (!empty && !hidden) || (BYPASS && !REGISTER_POP && push_valid);
+    let pushed = !full && push_valid;
+    let popped = valid && pop_ready;
+    let count_next = count + (pushed as u32) - (popped as u32);
+    count := count_next;
+    hidden := REGISTER_POP && !BYPASS && pushed && count_next == 1;
+
+    // A hidden head costs one ready cycle before the first pop, but in
+    // that case there is just one word and D >= 2. Thus D consecutive
+    // ready cycles with no pushes drain the FIFO in all four modes.
+    reg drain_budget: u32 = D;
+    drain_budget := if push_valid || !pop_ready { D }
+                    else if drain_budget != 0 { drain_budget - 1 } else { 0 };
+
+    // Remove the old head, then append an accepted input to the remaining
+    // words. An empty push/pop bypass never enters the reference queue.
+    let remove_head = popped && !empty;
+    let keep_push = pushed && !(popped && empty);
+    let append_at = count - (remove_head as u32);
+    words := map(0..D, |i| {
+        let successor = if i + 1 < D { i + 1 } else { i };
+        let word = if remove_head { words[successor] } else { words[i] };
+        if keep_push && i == append_at { push_data } else { word }
+    });
+
+    let status = a_out.push_ready == !full && a_out.pop_valid == valid &&
+                 a_out.empty == empty && a_out.full == full &&
+                 (a_out.items as u32) == count && (a_out.slots as u32) == D - count &&
+                 a_out.empty_next == (count_next == 0) && a_out.full_next == (count_next == D) &&
+                 (a_out.items_next as u32) == count_next && (a_out.slots_next as u32) == D - count_next;
+    let payload = if empty { push_data } else { words[0] };
+    let staged = REGISTER_POP && valid;
+    a_state.ctrl.rd_addr == b_state.ctrl.rd_addr && a_state.ctrl.wr_addr == b_state.ctrl.wr_addr &&
+    (!hidden || (REGISTER_POP && !BYPASS && count == 1)) &&
+    drain_budget <= D && count + (hidden as u32) <= drain_budget &&
+    represents_queue<D, W, R, REGISTER_POP>(a_state, count, words, staged) &&
+    represents_queue<D, W, R, REGISTER_POP>(b_state, count, words, staged) &&
+    status && (!valid || a_out.pop_data == payload) && observed<D, W>(a_out) == observed<D, W>(b_out)
+}
+
+#[invariant]
+block depth2_width1_bypass(clk, rst, push_valid: bool, push_data: u1, idle_data: u1, pop_ready: bool) -> bool {
+    let matches = fifo_contract<2, 1, true, false>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block depth2_width1_buffered(clk, rst, push_valid: bool, push_data: u1, idle_data: u1, pop_ready: bool) -> bool {
+    let matches = fifo_contract<2, 1, false, false>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block depth2_width5_bypass(clk, rst, push_valid: bool, push_data: u5, idle_data: u5, pop_ready: bool) -> bool {
+    let matches = fifo_contract<2, 5, true, false>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block depth2_width5_buffered(clk, rst, push_valid: bool, push_data: u5, idle_data: u5, pop_ready: bool) -> bool {
+    let matches = fifo_contract<2, 5, false, false>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block depth5_width5_bypass(clk, rst, push_valid: bool, push_data: u5, idle_data: u5, pop_ready: bool) -> bool {
+    let matches = fifo_contract<5, 5, true, false>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block depth5_width5_buffered(clk, rst, push_valid: bool, push_data: u5, idle_data: u5, pop_ready: bool) -> bool {
+    let matches = fifo_contract<5, 5, false, false>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block depth2_width1_bypass_registered(clk, rst, push_valid: bool, push_data: u1, idle_data: u1, pop_ready: bool) -> bool {
+    let matches = fifo_contract<2, 1, true, true>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block depth2_width1_buffered_registered(clk, rst, push_valid: bool, push_data: u1, idle_data: u1, pop_ready: bool) -> bool {
+    let matches = fifo_contract<2, 1, false, true>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block depth2_width5_bypass_registered(clk, rst, push_valid: bool, push_data: u5, idle_data: u5, pop_ready: bool) -> bool {
+    let matches = fifo_contract<2, 5, true, true>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block depth2_width5_buffered_registered(clk, rst, push_valid: bool, push_data: u5, idle_data: u5, pop_ready: bool) -> bool {
+    let matches = fifo_contract<2, 5, false, true>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block depth5_width5_bypass_registered(clk, rst, push_valid: bool, push_data: u5, idle_data: u5, pop_ready: bool) -> bool {
+    let matches = fifo_contract<5, 5, true, true>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block depth5_width5_buffered_registered(clk, rst, push_valid: bool, push_data: u5, idle_data: u5, pop_ready: bool) -> bool {
+    let matches = fifo_contract<5, 5, false, true>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block depth4_width5_bypass_registered(clk, rst, push_valid: bool, push_data: u5, idle_data: u5, pop_ready: bool) -> bool {
+    let matches = fifo_contract<4, 5, true, true>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}

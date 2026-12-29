@@ -286,9 +286,7 @@ impl Transform for RemoveRedundantAndTransform {
 mod tests {
     use super::*;
     use crate::gate_builder::{GateBuilder, GateBuilderOptions};
-    // use rand::rngs::StdRng; // No longer needed if the specific test is
-    // removed use rand::SeedableRng; // No longer needed
-    use crate::transforms::transform_trait::Transform; // For new trait tests
+    use crate::transforms::transform_trait::Transform;
 
     #[test]
     fn test_insert_and_remove_self_inverse_primitive() {
@@ -316,11 +314,6 @@ mod tests {
         remove_redundant_and_primitive(&mut g2, new_ref).unwrap();
         assert_eq!(g1.to_string(), g2.to_string());
     }
-
-    // test_insert_redundant_and_rand_round_trip is removed as its logic is
-    // covered by MCMC testing of the Transform trait implementations, or
-    // should be tested via direct calls to the new Transform trait methods
-    // if specific scenarios are desired.
 
     #[test]
     fn test_remove_redundant_and_primitive_on_non_redundant_fails() {

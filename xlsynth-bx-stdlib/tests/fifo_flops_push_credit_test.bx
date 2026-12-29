@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_flops_push_credit_block::br_fifo_flops_push_credit;
+
+#[test]
+block default_bypass_returns_credit() {
+    reg push: bool;
+    let q = br_fifo_flops_push_credit(false, false, push, 1, true, 1, 0);
+    push := false;
+    tick!(rst: true);
+    assert_eq(q.push_credit, true);
+    tick!();
+    assert_eq((q.credit_count_push, q.push_credit), (0, false));
+
+    // Spend the only credit. The bypassed pop returns it immediately.
+    push := true;
+    assert_eq((q.pop_valid, q.pop_data, q.empty_next, q.push_credit), (true, 1, true, true));
+    tick!();
+    push := false;
+    assert_eq((q.empty, q.credit_count_push), (true, 0));
+}
+
+#[test]
+block one_row_and_sender_reset() {
+    reg peer: bool;
+    reg stall: bool;
+    reg push: bool;
+    reg word: u8;
+    reg ready: bool;
+    reg allocation: u3;
+    reg reserve: u3;
+    let q = br_fifo_flops_push_credit<2, 8, true, 5, true, true>(
+        peer, stall, push, word, ready, allocation, reserve);
+    peer := false;
+    stall := false;
+    push := false;
+    word := 0x12;
+    ready := false;
+    allocation := 2;
+    reserve := 1;
+    tick!(rst: true);
+    assert_eq((q.push_receiver_in_reset, q.push_credit), (true, false));
+    tick!();
+    assert_eq((q.push_credit, q.credit_available_push), (true, 0));
+    tick!();
+
+    // A stall stops further releases but the funded word enters the head.
+    reserve := 0;
+    stall := true;
+    push := true;
+    tick!();
+    assert_eq((q.pop_valid, q.pop_data, q.push_credit), (true, 0x12, false));
+    push := false;
+    stall := false;
+    tick!();
+    assert_eq(q.push_credit, true);
+    tick!();
+    push := true;
+    word := 0x34;
+    tick!();
+    push := false;
+    assert_eq((q.full, q.pop_data), (true, 0x12));
+
+    // Popping the head promotes the sole backing row and returns a credit.
+    ready := true;
+    tick!();
+    ready := false;
+    peer := true;
+    allocation := 1;
+    assert_eq((q.pop_valid, q.pop_data, q.push_credit), (true, 0x34, true));
+    tick!();
+    peer := false;
+    assert_eq((q.empty, q.pop_valid, q.credit_count_push), (true, false, 1));
+    assert_eq((q.push_receiver_in_reset, q.push_credit), (false, false));
+}

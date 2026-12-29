@@ -341,8 +341,8 @@ use records;
 struct Local { valid:bool }
 fn probe() -> u9 {
     let pair = zero!();
-    let n = u32:8;
-    let (w, local): (records::Word<{n+u32:1}>, Local) = pair;
+    const N = u32:8;
+    let (w, local): (records::Word<{N+u32:1}>, Local) = pair;
     if local.valid { w.value } else { !w.value }
 }
 "#;

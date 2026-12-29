@@ -108,6 +108,53 @@ class FuzzRunnerTest(unittest.TestCase):
         )
         self.assertTrue(all(not path.exists() for path in self.logs))
 
+    def test_rust_tests_include_packages_without_enabled_fuzz_targets(self):
+        gated = self.project(
+            "lean",
+            [{"name": "only", "required-features": ["external-lean"]}],
+            ["external-lean"],
+        )
+        codegen = self.project(
+            "codegen", ["native"], ["with-bitwuzla-system", "external-yosys"]
+        )
+        workspace_target = self.root / "target"
+        self.assertEqual(
+            self.run_suite(
+                "--rust-tests-only",
+                "--features",
+                "with-bitwuzla-system,external-yosys",
+                "--target-dir",
+                str(workspace_target),
+            ),
+            0,
+        )
+        self.assertEqual(
+            self.commands,
+            [
+                [
+                    "cargo",
+                    "test",
+                    "--manifest-path",
+                    str(path / "Cargo.toml"),
+                    "--tests",
+                    "--examples",
+                    *features,
+                    "--target-dir",
+                    str(workspace_target),
+                ]
+                for path, features in [
+                    (gated, []),
+                    (codegen, ["--features", "external-yosys,with-bitwuzla-system"]),
+                ]
+            ],
+        )
+
+    def test_rust_test_failure_fails_suite(self):
+        self.project("alpha", [])
+        self.build_failure = True
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_suite("--rust-tests-only")
+
     def test_shared_relative_path_and_flags_match_for_build_and_run(self):
         first = self.project("alpha", ["first", "second"], ["foo", "foobar"])
         second = self.project("beta", ["third"], ["foo", "bar"])

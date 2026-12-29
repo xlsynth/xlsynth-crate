@@ -61,6 +61,17 @@ pub(crate) fn replication_count_to_u32(v: &Value4) -> Result<u32> {
         .ok_or_else(|| Error::Parse("replication count exceeds supported width".to_string()))
 }
 
+/// Unlike a single index, saturating either endpoint changes the slice width.
+pub(crate) fn slice_bounds(msb: &Value4, lsb: &Value4) -> Result<Option<(u32, u32)>> {
+    if msb.has_unknown() || lsb.has_unknown() {
+        return Ok(None);
+    }
+    match (msb.to_u32_if_known(), lsb.to_u32_if_known()) {
+        (Some(hi), Some(lo)) if hi != u32::MAX || lo != 0 => Ok(Some((hi, lo))),
+        _ => Err(Error::Parse("slice bounds exceed supported width".into())),
+    }
+}
+
 fn operand_with_merged_sign_ctx(
     lhs: Value4,
     rhs: Value4,
@@ -438,12 +449,9 @@ fn eval_ast_with_calls_inner(
             } else {
                 eval_ast_with_calls_inner(lsb, env, calls, None, None, None, context_span)?
             };
-            match (
-                msb_v.to_u32_saturating_if_known(),
-                lsb_v.to_u32_saturating_if_known(),
-            ) {
-                (Some(msb_u), Some(lsb_u)) => Ok(v.slice(msb_u, lsb_u)),
-                _ => {
+            match slice_bounds(&msb_v, &lsb_v)? {
+                Some((msb_u, lsb_u)) => Ok(v.slice(msb_u, lsb_u)),
+                None => {
                     let width = expected_width.unwrap_or(1);
                     Ok(Value4::new(
                         width,

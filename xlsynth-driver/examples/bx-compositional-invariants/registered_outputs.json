@@ -1,0 +1,39 @@
+{
+  "_spdx": "SPDX-License-Identifier: Apache-2.0",
+  "tactic": "Induct",
+  "lemmas": [],
+  "transfers": {
+    "registered": {
+      "child": "child_registered",
+      "state": {
+        "output_q": {
+          "call": "masked",
+          "args": [{"ref": "state.output_q"}, {"ref": "history.mask_q"}]
+        },
+        "reference_q": {
+          "call": "masked",
+          "args": [{"ref": "state.reference_q"}, {"ref": "history.mask_q"}]
+        }
+      },
+      "inputs": {
+        "data": {
+          "call": "masked",
+          "args": [{"ref": "input.data"}, {"ref": "input.mask"}]
+        }
+      },
+      "history": {
+        "mask_q": {
+          "initial": {"literal": "bits[1]:0"},
+          "next": {"call": "on_edge", "args": [{"ref": "input.mask"}, {"ref": "reset"}]}
+        }
+      },
+      "fact": {
+        "call": "same_bit",
+        "args": [{"ref": "state.output_q"}, {"ref": "state.reference_q"}]
+      }
+    }
+  },
+  "subgoals": {
+    "property": {"rule": "UseInvariant", "transfer": "registered", "sample": "current"}
+  }
+}

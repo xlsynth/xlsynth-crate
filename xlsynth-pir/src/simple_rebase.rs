@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use crate::ir::{Fn as IrFn, Node, NodeRef, Type};
+use crate::ir::{Fn as IrFn, Node, NodePayload, NodeRef, Type};
 use crate::ir_utils::{get_topological, get_topological_nodes, remap_payload_with};
 use crate::structural_similarity::collect_structural_entries;
 
@@ -19,6 +19,9 @@ struct ResultNodeRef(NodeRef);
 
 /// Rebase `desired` onto `existing`, preserving all original nodes (and their
 /// text ids) from `existing` wherever structurally equivalent nodes exist.
+///
+/// Unmatched event nodes become inert so only the desired events can fire.
+/// Callers must first expose effects hidden behind function calls.
 ///
 /// Precondition: `desired` and `existing` must have identical function types.
 pub fn rebase_onto(
@@ -145,6 +148,21 @@ pub fn rebase_onto(
             DesiredNodeRef(NodeRef { index: d_idx }),
             ResultNodeRef(NodeRef { index: new_index }),
         );
+    }
+
+    // Unmatched old nodes stay in the patch. Unlike unused data, an obsolete
+    // assertion, trace or cover still fires even if no output depends on it.
+    // Preserve its ID and token or unit result without retaining the event.
+    for &index in existing_by_hash.values().flatten() {
+        let node = &mut result_nodes[index];
+        let replacement = match &node.payload {
+            NodePayload::Assert { token, .. } | NodePayload::Trace { token, .. } => {
+                NodePayload::AfterAll(vec![*token])
+            }
+            NodePayload::Cover { .. } => NodePayload::Tuple(Vec::new()),
+            _ => continue,
+        };
+        node.replace_payload(replacement);
     }
 
     // Determine the return node reference in the result space.

@@ -14,14 +14,14 @@ use xlsynth_prover::solver::boolector::{Boolector, BoolectorConfig};
 #[cfg(feature = "has-easy-smt")]
 use xlsynth_prover::solver::easy_smt::{EasySmtConfig, EasySmtSolver};
 
+use xlsynth_pir::ir::{Fn as IrFn, NodeRef, PackageMember};
+use xlsynth_pir::ir_utils::operands;
 #[cfg(feature = "has-bitwuzla")]
 use xlsynth_pir_fuzz::fuzz_bitwuzla_options;
 use xlsynth_pir_fuzz::generate_upstream_formal_random_pir_package;
-use xlsynth_pir::ir::{Fn as IrFn, NodeRef, PackageMember};
-use xlsynth_pir::ir_outline::{
+use xlsynth_pir_opt::passes::ir_outline::{
     OutlineOrdering, can_outline, compute_default_ordering, outline_with_ordering,
 };
-use xlsynth_pir::ir_utils::operands;
 
 fn build_users(f: &IrFn) -> HashMap<usize, Vec<usize>> {
     let mut users: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -151,8 +151,8 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // Derive deterministic seed and target size from the IR text to avoid external
-    // RNG
+    // Derive deterministic seed and target size from the IR text to avoid
+    // external RNG
     let h = stable_hash_u64(&orig_pkg_text);
     let seed = (h as usize) % n;
     // Aim for a small connected region size in [1, min(n-1, 16)]
@@ -169,7 +169,8 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     if !has_boundary_output(&orig_fn, &region) {
-        // Early-return: selected region produces no boundary outputs (uninformative)
+        // Early-return: selected region produces no boundary outputs
+        // (uninformative)
         return;
     }
 
@@ -185,7 +186,8 @@ fuzz_target!(|data: &[u8]| {
     // Perform outlining on a mutable clone of the package using the original
     // function
     let work_fn = work_pkg.get_top_fn().unwrap().clone();
-    // Choose parameter and return ordering modes from hash bits for reproducibility
+    // Choose parameter and return ordering modes from hash bits for
+    // reproducibility
     let param_mode = if (h & 1) == 0 {
         ParamOrderMode::Default
     } else {

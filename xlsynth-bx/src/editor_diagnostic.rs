@@ -46,9 +46,10 @@ impl EditorDiagnostic {
             let start = byte_offset(source, position)?;
             let spelling = match warning.kind {
                 BxWarningKind::UselessStructSplat => "..",
-                BxWarningKind::CombinationalBlock | BxWarningKind::MissingBlockTiming => {
-                    declaration
-                }
+                BxWarningKind::CombinationalBlock
+                | BxWarningKind::MissingBlockTiming
+                | BxWarningKind::StaticSlices
+                | BxWarningKind::LocalLetAsConst => declaration,
             };
             source[start..].starts_with(spelling).then_some(SourceSpan {
                 start,
@@ -92,16 +93,29 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::{ImportOptions, check_editor_source, parse_module, parser};
+    use crate::{ImportOptions, check_editor_source, parse_module};
 
     #[test]
     fn syntax_ranges_cover_the_token_or_end_of_file() {
-        for (source, token) in [("/* λ */ fn f(x u8) {}", "u8"), ("fn f(x: u8", "")] {
-            let failure = parser::parse_module_diagnostic(source)
-                .err()
-                .expect("syntax error");
-            assert_eq!(parse_module(source).unwrap_err(), failure.to_string());
-            let diagnostic = failure.editor(Path::new("root.bx"));
+        for (source, token) in [
+            ("/* λ */ fn f(x u8) {}", "u8"),
+            ("fn f(x: u8", ""),
+            ("fn f() -> u8 { € }", "€"),
+            ("fn f(x u8) {} use unfinished::", ""),
+        ] {
+            let checked = check_editor_source(
+                source,
+                Path::new("root.bx"),
+                &ImportOptions::default(),
+                &BTreeMap::new(),
+            );
+            assert_eq!(
+                parse_module(source).unwrap_err(),
+                checked.parsed.unwrap_err().message
+            );
+            let [diagnostic] = checked.diagnostics.as_slice() else {
+                panic!("expected one syntax error");
+            };
             let start = if token.is_empty() {
                 source.len()
             } else {
@@ -153,6 +167,27 @@ mod tests {
             assert_eq!(error.severity, EditorSeverity::Error);
             let span = error.span.expect("register or wire declaration has a span");
             assert_eq!(&source[span.start..span.end], declaration);
+        }
+    }
+
+    #[test]
+    fn loop_wire_errors_point_to_the_declaration_or_driver() {
+        for (driver, expected) in [("", "let q: u8;"), ("q = true;", "q = true;")] {
+            let source = format!(
+                "block b(clk, xs: u8[2]) -> u8[2] {{ unroll_map! x in xs {{ let q: u8; {driver} q }} }}"
+            );
+            let result = check_editor_source(
+                &source,
+                Path::new("root.bx"),
+                &ImportOptions::default(),
+                &BTreeMap::new(),
+            );
+            let [error] = result.diagnostics.as_slice() else {
+                panic!("{result:?}")
+            };
+            assert_eq!(error.severity, EditorSeverity::Error);
+            let span = error.span.unwrap();
+            assert_eq!(&source[span.start..span.end], expected);
         }
     }
 

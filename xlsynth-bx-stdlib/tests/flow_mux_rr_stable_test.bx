@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_rr_stable_block::br_flow_mux_rr_stable;
+
+#[test]
+block singleton_stall_and_drain() {
+    reg valid: bool;
+    reg data: bool;
+    reg ready: bool;
+    let fwd = br_flow_mux_rr_stable(valid, [data], ready);
+    let both = br_flow_mux_rr_stable<1, 1, true>(valid, [data], ready);
+    tick!(rst: true);
+    valid := true;
+    data := true;
+    ready := false;
+    assert_eq((fwd.push_ready, both.push_ready), (true, true));
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    tick!();
+    valid := false;
+    data := false;
+    assert_eq((fwd.push_ready, both.push_ready), (false, true));
+    assert_eq((fwd.pop_valid, fwd.pop_data), (true, true));
+    assert_eq((both.pop_valid, both.pop_data), (true, true));
+    tick!();
+    ready := true;
+    assert_eq((fwd.push_ready, both.push_ready), (true, true));
+    assert_eq((fwd.pop_valid, fwd.pop_data), (true, true));
+    assert_eq((both.pop_valid, both.pop_data), (true, true));
+    tick!();
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+}
+
+// After admitting lane one, each row gives push_valid, pop_ready, the two
+// expected ready masks (forward, registered ready) and the common live head.
+const CYCLES: (u3, bool, u3, u3, u8)[8] = [
+    // RR picks two after one, even though zero has never been served.
+    (0b111, true,  0b100, 0b100, 0xb0),
+    // Only the skid slot admits zero during the stall. The full stage
+    // cannot accept another word on the edge that pops lane two's word.
+    (0b011, false, 0b000, 0b001, 0xc2),
+    (0b011, false, 0b000, 0b000, 0xc2),
+    (0b011, true,  0b001, 0b000, 0xc2),
+    // Lane one waited exactly two competing admissions (two, then zero).
+    (0b011, true,  0b010, 0b010, 0xa0),
+    // The search skips idle lane two and wraps to zero.
+    (0b011, true,  0b101, 0b101, 0xb1),
+    (0b111, false, 0b000, 0b010, 0xa0),
+    (0b111, false, 0b000, 0b000, 0xa0),
+];
+
+#[test]
+block round_robin_admission_and_stalled_head() {
+    reg valid: u3;
+    reg data: u8[3];
+    reg ready: bool;
+    let fwd = br_flow_mux_rr_stable<3, 8>(valid, data, ready);
+    let both = br_flow_mux_rr_stable<3, 8, true>(valid, data, ready);
+    tick!(rst: true);
+    valid := 0b010;
+    data := [0xa0, 0xb0, 0xc2];
+    ready := false;
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    assert_eq((fwd.push_ready, both.push_ready), (0b011, 0b011));
+    tick!();
+    data := [0xa0, 0xb1, 0xc2];
+    for (requests, pop_ready, fwd_ready, both_ready, head) in CYCLES {
+        valid := requests;
+        ready := pop_ready;
+        assert_eq((fwd.push_ready, both.push_ready), (fwd_ready, both_ready));
+        assert_eq((fwd.pop_valid, fwd.pop_data), (true, head));
+        assert_eq((both.pop_valid, both.pop_data), (true, head));
+        tick!();
+    }
+    // Reset discards the stalled head and skid word and restores lane zero.
+    tick!(rst: true);
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    assert_eq((fwd.push_ready, both.push_ready), (0b001, 0b001));
+}

@@ -15,8 +15,10 @@ use xlsynth_g8r::aig::{
 use xlsynth_g8r::aig_serdes::emit_aiger::emit_aiger;
 use xlsynth_g8r::aig_serdes::emit_aiger_binary::emit_aiger_binary;
 use xlsynth_g8r::aig_serdes::g8r::{emit_g8r, encode_g8r_binary, parse_g8r};
+use xlsynth_g8r::aig_sim::gate_sim::PreparedGateSim;
 use xlsynth_g8r::gate_builder::{GateBuilder, GateBuilderOptions};
 use xlsynth_g8r::test_utils::interesting_ir_roundtrip_cases;
+use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::ir_parser;
 use xlsynth_pir::{IrBits, IrValue};
 use xlsynth_vastly::PipelineCycle;
@@ -131,177 +133,6 @@ fn ir_bits_to_msb_string(bits: &IrBits) -> String {
             }
         })
         .collect::<String>()
-}
-
-/// Writes the postprocessor used to copy the input AIG unchanged.
-fn write_identity_postprocessor(root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-    let path = root.join("identity.sh");
-    let script = "#!/bin/sh\ncp \"$1\" \"$3\"\n";
-    #[cfg(unix)]
-    xlsynth_test_helpers::write_executable_fixture(&path, script)?;
-    #[cfg(not(unix))]
-    std::fs::write(&path, script)?;
-    Ok(path)
-}
-
-fn run_ir_mcmc_opt_verify_origin_alignment(metric: &str, extra_args: &[&str]) -> serde_json::Value {
-    let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
-    let temp_dir = tempfile::tempdir().unwrap();
-    let input_path = temp_dir.path().join("sample.ir");
-    let output_dir = temp_dir.path().join("out");
-    std::fs::write(
-        &input_path,
-        r#"package sample
-
-fn helper(x: bits[2] id=1) -> bits[2] {
-  ret identity.2: bits[2] = identity(x, id=2)
-}
-
-fn main(count: bits[2] id=3) -> bits[2] {
-  one: bits[2] = literal(value=1, id=4)
-  sh: bits[2] = shll(one, count, id=5)
-  ret mask: bits[2] = sub(sh, one, id=6)
-}
-"#,
-    )
-    .unwrap();
-    let postprocess_path = write_identity_postprocessor(temp_dir.path()).unwrap();
-
-    let mut command = Command::new(command_path);
-    command
-        .arg("ir-mcmc-opt")
-        .arg(&input_path)
-        .arg("--top")
-        .arg("main")
-        .arg("--iters")
-        .arg("0")
-        .arg("--metric")
-        .arg(metric)
-        .arg("--g8r-postprocess-program")
-        .arg(&postprocess_path)
-        .arg("--threads")
-        .arg("1")
-        .arg("--checkpoint-iters")
-        .arg("0")
-        .arg("--progress-iters")
-        .arg("0")
-        .arg("--formal-oracle")
-        .arg("false")
-        .arg("--output")
-        .arg(&output_dir)
-        .arg("--verify-origin-alignment");
-    command.args(extra_args);
-    let output = command.output().unwrap();
-    assert!(
-        output.status.success(),
-        "ir-mcmc-opt failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let alignment_dir = output_dir.join("origin-alignment");
-    assert!(alignment_dir.join("scored.ir").exists());
-    assert!(alignment_dir.join("raw.aig").exists());
-    assert!(alignment_dir.join("raw.stats.json").exists());
-    assert!(alignment_dir.join("post.aig").exists());
-    assert!(alignment_dir.join("post.stats.json").exists());
-    assert!(alignment_dir.join("commands.json").exists());
-    let comparison: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(alignment_dir.join("comparison.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(comparison["raw_nodes_match"], true);
-    assert_eq!(comparison["raw_depth_match"], true);
-    assert_eq!(comparison["raw_graph_logical_effort_milli_match"], true);
-    assert_eq!(comparison["post_and_nodes_match"], true);
-    assert_eq!(comparison["post_depth_match"], true);
-    assert_eq!(comparison["post_graph_logical_effort_milli_match"], true);
-    assert_eq!(comparison["objective_score_match"], true);
-    comparison
-}
-
-#[test]
-fn test_ir_mcmc_opt_verify_origin_alignment_matches_canonical_flow() {
-    run_ir_mcmc_opt_verify_origin_alignment("g8r-post-and-nodes-times-depth", &[]);
-}
-
-#[test]
-fn test_ir_mcmc_opt_verify_origin_alignment_populates_non_metric_fields() {
-    run_ir_mcmc_opt_verify_origin_alignment("nodes", &[]);
-}
-
-#[test]
-fn test_ir_mcmc_opt_verify_origin_alignment_respects_graph_le_flag() {
-    let comparison = run_ir_mcmc_opt_verify_origin_alignment(
-        "g8r-post-and-nodes-times-depth",
-        &["--compute-graph-logical-effort", "false"],
-    );
-    assert_eq!(comparison["mcmc_origin_cost"]["g8r_le_graph_milli"], 0);
-    assert_eq!(comparison["external_origin_cost"]["g8r_le_graph_milli"], 0);
-    assert_eq!(comparison["mcmc_origin_cost"]["g8r_post_le_graph_milli"], 0);
-    assert_eq!(
-        comparison["external_origin_cost"]["g8r_post_le_graph_milli"],
-        0
-    );
-}
-
-#[test]
-fn test_ir_mcmc_opt_verify_origin_alignment_keeps_graph_metric_enabled() {
-    let comparison = run_ir_mcmc_opt_verify_origin_alignment(
-        "g8r-post-le-graph",
-        &["--compute-graph-logical-effort", "false"],
-    );
-    assert_ne!(comparison["mcmc_origin_cost"]["g8r_post_le_graph_milli"], 0);
-    assert_eq!(
-        comparison["mcmc_origin_cost"]["g8r_post_le_graph_milli"],
-        comparison["external_origin_cost"]["g8r_post_le_graph_milli"],
-    );
-}
-
-#[test]
-fn test_ir_mcmc_opt_verify_origin_alignment_rejects_toggle_metrics() {
-    let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
-    let temp_dir = tempfile::tempdir().unwrap();
-    let input_path = temp_dir.path().join("sample.ir");
-    let output_dir = temp_dir.path().join("out");
-    std::fs::write(
-        &input_path,
-        r#"package sample
-
-top fn main(x: bits[1] id=1) -> bits[1] {
-  ret identity.2: bits[1] = identity(x, id=2)
-}
-"#,
-    )
-    .unwrap();
-    let postprocess_path = write_identity_postprocessor(temp_dir.path()).unwrap();
-    let output = Command::new(command_path)
-        .arg("ir-mcmc-opt")
-        .arg(&input_path)
-        .arg("--iters")
-        .arg("0")
-        .arg("--metric")
-        .arg("g8r-post-weighted-switching")
-        .arg("--g8r-postprocess-program")
-        .arg(&postprocess_path)
-        .arg("--threads")
-        .arg("1")
-        .arg("--checkpoint-iters")
-        .arg("0")
-        .arg("--progress-iters")
-        .arg("0")
-        .arg("--formal-oracle")
-        .arg("false")
-        .arg("--output")
-        .arg(&output_dir)
-        .arg("--verify-origin-alignment")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("does not support toggle-dependent objective g8r-post-weighted-switching")
-    );
 }
 
 fn assert_value4_matches_ir_bits(actual: &Value4, expected_bits: &IrBits) {
@@ -4925,6 +4756,68 @@ fn test_ir2g8r_emits_all_outputs() {
     // Check .ugv file exists and is non-empty
     let ugv_data = std::fs::read(&ugv_path).expect(".ugv file not found");
     assert!(!ugv_data.is_empty(), ".ugv file is empty");
+}
+
+#[test_case("invoke(flipped, d, to_apply=pair, id=7)"; "through_invoke")]
+#[test_case("tuple(flipped, d, id=7)"; "through_tuple")]
+fn block2fn_and_ir2g8r_resolve_feedback_before_flattening(pair_expr: &str) {
+    // Feed raw hierarchical PIR to each consumer, bypassing bx2ir's repair.
+    // The parent feeds q back to d. Only the second tuple field depends on d.
+    let source = |index: usize| {
+        format!(
+            r#"package feedback
+fn pair(a: bits[1] id=1, b: bits[1] id=2) -> (bits[1], bits[1]) {{
+  ret result: (bits[1], bits[1]) = tuple(a, b, id=3)
+}}
+block child(x: bits[1], d: bits[1], q: bits[1]) {{
+  x: bits[1] = input_port(name=x, id=4)
+  d: bits[1] = input_port(name=d, id=5)
+  flipped: bits[1] = not(x, id=6)
+  p: (bits[1], bits[1]) = {pair_expr}
+  selected: bits[1] = tuple_index(p, index={index}, id=8)
+  q: () = output_port(selected, name=q, id=9)
+}}
+top block parent(x: bits[1], out: bits[1]) {{
+  instantiation c(block=child, kind=block)
+  x: bits[1] = input_port(name=x, id=10)
+  value: bits[1] = instantiation_output(instantiation=c, port_name=q, id=11)
+  data: () = instantiation_input(x, instantiation=c, port_name=x, id=12)
+  loopback: () = instantiation_input(value, instantiation=c, port_name=d, id=13)
+  out: () = output_port(value, name=out, id=14)
+}}
+"#
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ir_path = dir.path().join("feedback.ir");
+    let path = ir_path.to_str().unwrap();
+    let project = ["block2fn", "--block_ir", path];
+    let lower = ["ir2g8r", path];
+
+    std::fs::write(&ir_path, source(0)).unwrap();
+    let ir = String::from_utf8(run_driver_success(&project)).unwrap();
+    let package = ir_parser::Parser::new(&ir)
+        .parse_and_verify_package()
+        .unwrap();
+    let function = package.get_top_fn().unwrap();
+    let gates = parse_g8r(&String::from_utf8(run_driver_success(&lower)).unwrap()).unwrap();
+    let mut sim = PreparedGateSim::new(&gates.transition);
+    for x in [false, true] {
+        let result = eval_fn_in_package_value(&package, function, &[IrValue::bool(x)]);
+        assert_eq!(result, IrValue::bool(!x));
+        assert_eq!(sim.eval_outputs(&[IrBits::bool(x)]), [IrBits::bool(!x)]);
+    }
+
+    std::fs::write(&ir_path, source(1)).unwrap();
+    for args in [&project[..], &lower[..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("combinational cycle"), "{args:?}: {error}");
+    }
 }
 
 #[test]
@@ -14932,4 +14825,26 @@ fn main(x: bits[4] id=1) -> bits[4] {
         status
     );
     assert_eq!(stderr, "", "unexpected stderr: {}", stderr);
+}
+
+#[test]
+fn test_dslx2sv_types_rejects_reserved_field_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("some_state.x");
+    std::fs::write(&path, "pub struct SomeState { reg: u32 }").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
+        .args(["dslx2sv-types", "--dslx_input_file"])
+        .arg(&path)
+        .args(["--sv_enum_case_naming_policy", "unqualified"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr.contains("`reg` is a reserved SystemVerilog keyword"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
 }

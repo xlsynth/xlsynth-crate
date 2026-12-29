@@ -16,7 +16,7 @@ struct Operands {
 
 /// Creates a module containing four identically typed named inputs.
 fn named_operands(file: &mut VastFile) -> Operands {
-    let module = file.add_module("precedence");
+    let module = file.add_module("precedence").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     Operands {
         module,

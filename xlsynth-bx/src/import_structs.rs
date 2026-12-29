@@ -10,6 +10,7 @@ mod outline_graph;
 mod runfiles;
 mod specialization;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(test)]
 use std::path::Path;
@@ -22,13 +23,13 @@ use crate::check::MAX_ELABORATION_DEPTH;
 use crate::dslx_import::TypeWitness;
 use crate::parser::outline::ToBitsDerive;
 use crate::parser::parse_value_type;
-use crate::typed::{BoundParametricValue, CheckedEnum};
+use crate::typed::{BoundParametricArgument, BoundParametricValue, CheckedEnum};
 pub(crate) use binding_types::{
     FunctionAnnotation, FunctionAnnotationCache, FunctionAnnotationPlan,
 };
 pub(crate) use effect_source::{EffectFunctionSource, EffectSources, is_token_builtin};
 use outline_graph::{DeclId, ImportFeatures, NativeSourceFiles, OutlineGraph, ResolvedShape};
-pub(crate) use outline_graph::{DslxSourceLoader, UseBinding};
+pub(crate) use outline_graph::{DslxSourceLoader, SourceCache, UseBinding};
 
 /// The Rust declaration and BX layout associated with a checked native type.
 #[derive(Default)]
@@ -79,28 +80,70 @@ impl ImportNames {
 /// Source identities retained after checking BX against its DSLX imports.
 #[derive(Default)]
 pub(crate) struct CapturedSources {
-    pub(crate) types: LinkedStructs,
+    pub(crate) types: LinkedTypes,
     pub(crate) names: Option<ImportNames>,
     pub(crate) modules: BTreeSet<String>,
 }
 
-/// Checked DSLX annotations grouped by concrete BX struct name and written
-/// type.
-///
-/// One spelling (such as `words::Word<N>`) can have several concrete instances.
-/// Conversely, distinct aliases can name the same concrete struct.
-#[derive(Default)]
-pub struct LinkedStructs {
-    by_instance: BTreeMap<String, BTreeMap<String, crate::LinkedStruct>>,
+/// Which imported annotations to retain when checking BX source.
+#[derive(Clone, Copy)]
+pub(crate) enum TypeCapture {
+    Structs,
+    All,
 }
 
-impl LinkedStructs {
-    /// Look up a written BX annotation alongside the type it resolved to.
-    pub fn get(&self, written: &Type, checked: &Type) -> Option<&crate::LinkedStruct> {
-        let Type::Named(name) = checked else {
+/// Source information for one concrete BX type in a frozen DSLX import graph.
+#[derive(Default)]
+struct LinkedInstance {
+    written: HashMap<Type, crate::LinkedType>,
+    record: Option<(dslx::Type, ImportNames)>,
+}
+
+/// Imported DSLX types indexed by their concrete BX instances.
+///
+/// One spelling (such as `words::Word<N>`) can have several concrete instances.
+/// Conversely, distinct aliases can name the same concrete type.
+#[derive(Default)]
+pub struct LinkedTypes {
+    by_instance: HashMap<Type, LinkedInstance>,
+    pub(crate) specializations: BTreeMap<String, BxSpecialization>,
+    /// A DSLX record or enum can be exposed under an alias from another
+    /// module. Keep the declaring name when the checked key differs.
+    pub(crate) declaring_names: BTreeMap<String, String>,
+}
+
+/// Bindings include defaults and parameters that appear in no field.
+pub(crate) struct BxSpecialization {
+    pub(crate) template: String,
+    pub(crate) arguments: Vec<BoundParametricArgument>,
+}
+
+impl LinkedTypes {
+    fn record_declaration(&mut self, key: &str, subject: &str, identifier: &str) {
+        let declaration = format!("{subject}::{identifier}");
+        if key != declaration {
+            self.declaring_names.insert(key.to_owned(), declaration);
+        }
+    }
+
+    /// Look up a written reference to a DSLX type and its checked BX instance.
+    ///
+    /// Both keys use structural equality, even when two types print alike.
+    pub fn get(&self, written: &Type, checked: &Type) -> Option<&crate::LinkedType> {
+        self.by_instance.get(checked)?.written.get(written)
+    }
+
+    /// Recover an imported struct and its source module names by checked BX
+    /// type.
+    ///
+    /// The struct carries its evaluated arguments even when BX named only an
+    /// enclosing array or tuple. This lookup does not select a written alias.
+    pub fn checked_struct(&self, checked: &Type) -> Option<(&dslx::Type, &ImportNames)> {
+        if !matches!(checked, Type::Named(_)) {
             return None;
-        };
-        self.by_instance.get(name)?.get(&written.to_string())
+        }
+        let (ty, names) = self.by_instance.get(checked)?.record.as_ref()?;
+        Some((ty, names))
     }
 }
 
@@ -113,6 +156,7 @@ pub(crate) struct ImportedStructs {
     bindings: HashMap<dslx::StructDef, StructBinding>,
     declarations: BTreeMap<DeclId, dslx::StructDef>,
     struct_formal_types: BTreeMap<(DeclId, usize), specialization::StructFormalTypes>,
+    data_signature_plans: BTreeMap<(DeclId, usize), Rc<binding_types::DataSignaturePlan>>,
     struct_default_values: BTreeMap<(DeclId, usize), specialization::StructDefaultValues>,
     explicit_types: BTreeMap<String, dslx::Type>,
     /// Concrete non-record exports already resolved in this source snapshot.
@@ -127,7 +171,8 @@ pub(crate) struct ImportedStructs {
     /// The canonical BX type, including declaration identities, selects the
     /// spelling.
     aggregate_candidates: HashMap<String, Vec<DeclId>>,
-    pub(crate) written_types: Option<LinkedStructs>,
+    pub(crate) capture: Option<TypeCapture>,
+    linked_types: LinkedTypes,
     named_layouts: BTreeMap<String, usize>,
     /// Concrete receivers whose trait lists require native validation on first
     /// use.
@@ -137,6 +182,8 @@ pub(crate) struct ImportedStructs {
     /// through fields of another struct.
     instance_layouts: BTreeSet<usize>,
     exports_bound: bool,
+    probes: ProbeCache,
+    inference_scope: Option<usize>,
     #[cfg(test)]
     type_witnesses: usize,
     definitions: Vec<StructDef>,
@@ -159,6 +206,97 @@ pub(crate) struct CheckedImports {
     pub(crate) native: Option<ImportData>,
 }
 
+/// The native frontend and the private search roots it was created with.
+struct NativeContext {
+    files: Rc<NativeSourceFiles>,
+    data: ImportData,
+    probes: ProbeCache,
+}
+
+/// Retain only native artifacts across passes. The BX registry rebuilds
+/// its own bindings, even when replaying a checked declaration witness.
+#[derive(Default)]
+struct ProbeCache {
+    concrete: Option<ConcreteContext>,
+    export_witness: Option<ExportWitness>,
+    idle: Rc<Cell<Option<InferenceContext>>>,
+}
+
+/// A conversion-only context. Never populated by inference or signature probes.
+pub(crate) struct ConcreteContext {
+    pub(crate) data: ImportData,
+    batches: usize,
+    graph: Rc<OutlineGraph>,
+}
+
+impl ConcreteContext {
+    pub(crate) fn is_reused(&self) -> bool {
+        self.batches > 1
+    }
+}
+
+/// A successful declaration probe can be replayed only for the same ordered
+/// exports in the same native context.
+struct ExportWitness {
+    source: String,
+    checked: dslx::TypecheckedModule,
+}
+
+/// A private native context between independent binding-inference passes.
+struct InferenceContext {
+    data: ImportData,
+    export_witness: Option<ExportWitness>,
+    next_scope: usize,
+}
+
+/// Move the context into each native check. Errors drop it automatically,
+/// leaving the immutable source snapshot available for a clean retry.
+#[derive(Default)]
+pub(crate) struct NativeSession {
+    ready: Option<NativeContext>,
+    pub(crate) stats: Rc<Cell<crate::ImportStats>>,
+}
+
+impl NativeSession {
+    pub(crate) fn save(&mut self, structs: &mut ImportedStructs, data: ImportData) {
+        let files = structs.files.as_ref().expect("native import snapshot");
+        self.ready = Some(NativeContext {
+            files: Rc::clone(files),
+            data,
+            probes: std::mem::take(&mut structs.probes),
+        });
+    }
+}
+
+/// Give libxls room to traverse deep parametric calls on the owning thread.
+///
+/// Both typechecking and IR conversion can exhaust a 2 MiB worker stack.
+/// Native recursion cannot request more space from stacker once inside libxls.
+pub(crate) fn with_native_dslx_stack<T>(run: impl FnOnce() -> T) -> T {
+    const NATIVE_STACK: usize = 32 * 1024 * 1024;
+    stacker::maybe_grow(NATIVE_STACK, NATIVE_STACK, run)
+}
+
+impl NativeContext {
+    /// Install only new dependencies when the previous relocation is
+    /// compatible.
+    fn prepare(graph: &OutlineGraph, session: Option<&mut NativeSession>) -> Result<Self, String> {
+        if let Some(mut context) = session.and_then(|s| s.ready.take())
+            && let Some(files) = Rc::get_mut(&mut context.files)
+            && files.extend(graph)?
+        {
+            return Ok(context);
+        }
+        let files = Rc::new(graph.native_source_files()?);
+        let data = files.import_data();
+        Ok(Self {
+            files,
+            data,
+            probes: ProbeCache::default(),
+        })
+    }
+}
+
 impl ImportedStructs {
     /// Capture the reachable sources and validate the requested BX uses with
     /// native dependency-import semantics.
@@ -172,6 +310,7 @@ impl ImportedStructs {
             uses,
             DslxSourceLoader::new(stdlib, paths),
             ImportBackend::Automatic,
+            None,
             |_, error| error,
         )?
         .expect("native fallback allowed");
@@ -184,6 +323,7 @@ impl ImportedStructs {
         uses: &[UsePath],
         loader: DslxSourceLoader<'_>,
         backend: ImportBackend,
+        session: Option<&mut NativeSession>,
         use_failure: impl Fn(usize, String) -> E,
     ) -> Result<Option<CheckedImports>, E> {
         let mut graph = loader
@@ -203,9 +343,16 @@ impl ImportedStructs {
             return Ok(None);
         }
         graph.index_aggregate_aliases();
-        let files = graph.native_source_files()?;
-        let mut data = files.import_data();
-        let registry = Self::for_snapshot(Rc::new(graph), Some(Rc::new(files)));
+        if let Some(session) = &session {
+            graph.stats = Rc::clone(&session.stats);
+        }
+        let NativeContext {
+            files,
+            mut data,
+            probes,
+        } = NativeContext::prepare(&graph, session)?;
+        let mut registry = Self::for_snapshot(Rc::new(graph), Some(files));
+        registry.probes = probes;
         for (index, binding) in registry.root_bindings().iter().enumerate() {
             let source = match binding {
                 UseBinding::Module(subject) => format!("import {subject} as bx_module;"),
@@ -235,9 +382,11 @@ impl ImportedStructs {
             bindings: HashMap::new(),
             declarations: BTreeMap::new(),
             struct_formal_types: BTreeMap::new(),
+            data_signature_plans: BTreeMap::new(),
             struct_default_values: BTreeMap::new(),
             explicit_types: BTreeMap::new(),
-            written_types: None,
+            capture: None,
+            linked_types: LinkedTypes::default(),
             reflected_aliases: BTreeMap::new(),
             aggregate_spellings: HashMap::new(),
             value_spellings: HashMap::new(),
@@ -248,6 +397,8 @@ impl ImportedStructs {
             parametric_instances: BTreeMap::new(),
             instance_layouts: BTreeSet::new(),
             exports_bound: false,
+            probes: ProbeCache::default(),
+            inference_scope: None,
             #[cfg(test)]
             type_witnesses: 0,
             definitions: Vec::new(),
@@ -277,9 +428,38 @@ impl ImportedStructs {
         Self::for_snapshot(Rc::clone(&self.graph), None)
     }
 
-    /// Start an independent native context over the existing frozen files.
-    pub(crate) fn isolated_native_types(&self) -> Self {
-        Self::for_snapshot(Rc::clone(&self.graph), self.files.clone())
+    /// Borrow the idle speculative context exclusively. Nested passes get
+    /// their own context so an error can invalidate only one resolver.
+    pub(crate) fn for_inference_probe(&self) -> CheckedImports {
+        let mut structs = Self::for_snapshot(Rc::clone(&self.graph), self.files.clone());
+        let native = self.files.as_ref().map(|files| {
+            let mut stats = self.graph.stats.get();
+            stats.inference_probes += 1;
+            self.graph.stats.set(stats);
+            structs.probes.idle = Rc::clone(&self.probes.idle);
+            if let Some(context) = self.probes.idle.take() {
+                structs.inference_scope = Some(context.next_scope);
+                structs.probes.export_witness = context.export_witness;
+                context.data
+            } else {
+                structs.inference_scope = Some(0);
+                files.import_data()
+            }
+        });
+        CheckedImports { structs, native }
+    }
+
+    /// Keep at most one healthy speculative context per snapshot. All
+    /// reflected layouts and bindings stay with the outgoing registry.
+    pub(crate) fn recycle_inference(&mut self, data: ImportData) {
+        let scope = self
+            .inference_scope
+            .expect("only inference resolvers are recycled");
+        self.probes.idle.set(Some(InferenceContext {
+            data,
+            export_witness: self.probes.export_witness.take(),
+            next_scope: scope + 1,
+        }));
     }
 
     /// Reuse a record specialization that ordinary checking has already
@@ -293,6 +473,34 @@ impl ImportedStructs {
         let spelling = instance_spelling(member, values).ok()?;
         let index = self.named_layouts.get(&format!("{subject}::{spelling}"))?;
         Some(Type::Named(self.definitions[*index].name.clone()))
+    }
+
+    /// Check the generated signature once per context while the ordered list
+    /// of exports stays the same. A different root can change that list even
+    /// when the underlying dependencies are shared.
+    fn check_exports(
+        &mut self,
+        source: String,
+        data: &mut ImportData,
+    ) -> Result<dslx::TypecheckedModule, String> {
+        if let Some(witness) = &self.probes.export_witness
+            && witness.source == source
+        {
+            return Ok(witness.checked.clone());
+        }
+        #[cfg(test)]
+        {
+            self.type_witnesses += 1;
+        }
+        let mut stats = self.graph.stats.get();
+        stats.declaration_checks += 1;
+        self.graph.stats.set(stats);
+        let checked = self.check_probe(&source, "0bx_declarations", data)?;
+        self.probes.export_witness = Some(ExportWitness {
+            source,
+            checked: checked.clone(),
+        });
+        Ok(checked)
     }
 
     /// Pair public, concrete structs and enums, including aliases, with their
@@ -338,11 +546,7 @@ impl ImportedStructs {
             source.push_str(&format!("import {subject} as bx_module_{index};\n"));
         }
         source.push_str(&format!("fn exported_types({}) {{}}", params.join(", ")));
-        #[cfg(test)]
-        {
-            self.type_witnesses += 1;
-        }
-        let checked = self.check_probe(&source, "0bx_declarations", data)?;
+        let checked = self.check_exports(source, data)?;
         let function = probe_function(&checked)?;
         let info = checked.get_type_info();
         for (index, (export, target)) in exports.into_iter().enumerate() {
@@ -460,14 +664,55 @@ impl ImportedStructs {
         name: &str,
         data: &mut ImportData,
     ) -> Result<dslx::TypecheckedModule, String> {
-        let source = self.source_files().native_source(source);
-        dslx::parse_and_typecheck(&source, &format!("{name}.x"), name, data)
-            .map_err(|e| self.remap_diagnostic(e.to_string()))
+        let files = self.source_files();
+        let source = files.native_source(source);
+        // ImportData keys modules by name. Keep the diagnostic filename stable
+        // since libxls also encodes its length in binary status payloads.
+        let module = match self.inference_scope {
+            Some(scope) => files.probe_name(&format!("0bx_infer_{scope}_{name}")),
+            None => files.probe_name(name),
+        };
+        with_native_dslx_stack(|| {
+            dslx::parse_and_typecheck(&source, &format!("{name}.x"), &module, data)
+        })
+        .map_err(|e| self.remap_diagnostic(e.to_string()))
     }
 
-    /// Start an independent native type context over the same frozen sources.
-    pub(crate) fn fresh_import_data(&self) -> ImportData {
-        self.source_files().import_data()
+    /// Require fixed dispatch at each imported call site. Derived methods,
+    /// type arguments and compile-time control flow can make the native
+    /// call graph or conversion depend on earlier specializations.
+    pub(crate) fn can_reuse_concrete(&self) -> bool {
+        self.graph.can_reuse_concrete()
+    }
+
+    /// Check out the dedicated context, rotating before native probe modules
+    /// accumulate indefinitely. Disjoint graphs have nothing worth retaining.
+    pub(crate) fn concrete_context(&mut self, reuse: bool) -> ConcreteContext {
+        const MAX_BATCHES: usize = 8;
+        if reuse
+            && let Some(mut context) = self.probes.concrete.take()
+            && context.batches < MAX_BATCHES
+            && (Rc::ptr_eq(&context.graph, &self.graph)
+                || self
+                    .graph
+                    .sources()
+                    .any(|m| context.graph.has_module(&m.subject)))
+        {
+            context.batches += 1;
+            context.graph = Rc::clone(&self.graph);
+            return context;
+        }
+        ConcreteContext {
+            data: self.source_files().import_data(),
+            batches: 1,
+            graph: Rc::clone(&self.graph),
+        }
+    }
+
+    /// Retained only if the enclosing check subsequently publishes its
+    /// snapshot.
+    pub(crate) fn recycle_concrete(&mut self, context: ConcreteContext) {
+        self.probes.concrete = Some(context);
     }
 
     pub(crate) fn source_files(&self) -> &NativeSourceFiles {
@@ -770,7 +1015,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
     /// of all imports.
     pub(crate) fn take_sources(&mut self) -> CapturedSources {
         CapturedSources {
-            types: self.written_types.take().unwrap_or_default(),
+            types: std::mem::take(&mut self.linked_types),
             names: self.files.clone().map(ImportNames),
             modules: self.graph.sources().map(|s| s.subject.clone()).collect(),
         }
@@ -781,19 +1026,13 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
     pub(crate) fn record_written_type(
         &mut self,
         written: &Type,
-        instance: &str,
+        instance: &Type,
         subject: &str,
         member: &str,
         values: Option<&[BoundParametricValue]>,
         data: &mut ImportData,
     ) -> Result<(), String> {
-        let key = written.to_string();
-        if self
-            .written_types
-            .as_ref()
-            .and_then(|types| types.by_instance.get(instance))
-            .is_some_and(|types| types.contains_key(&key))
-        {
+        if self.linked_types.get(written, instance).is_some() {
             return Ok(());
         }
         let spelling = match values {
@@ -807,15 +1046,14 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         self.probe_index += 1;
         let module = self.check_probe(&source, &name, data)?;
         let annotation = probe_function(&module)?.get_param(0).get_type_annotation();
-        self.written_types
-            .as_mut()
-            .expect("capture enabled")
+        self.linked_types
             .by_instance
-            .entry(instance.to_owned())
+            .entry(instance.clone())
             .or_default()
+            .written
             .insert(
-                key,
-                crate::LinkedStruct {
+                written.clone(),
+                crate::LinkedType {
                     module,
                     annotation,
                     module_names: ImportNames(
@@ -1266,7 +1504,11 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
                     depth + 1,
                 )
                 .map_err(|e| format!("DSLX struct field '{label}.{name}': {e}"))?;
-            fields.push(Param { name, ty });
+            fields.push(Param {
+                location: Default::default(),
+                name,
+                ty,
+            });
         }
         let index = self.definitions.len();
         let public = path.is_some();
@@ -1284,6 +1526,10 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
                 subject.unwrap_or(&owner)
             )
         });
+        if template.is_none() && self.capture.is_some() {
+            self.linked_types
+                .record_declaration(&name, subject.unwrap_or(&owner), &identifier);
+        }
         let actuals: Rc<[BoundParametricValue]> = actuals.into();
         if let Some(template) = template {
             self.parametric_instances.insert(
@@ -1300,6 +1546,14 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
             .layouts
             .insert(actuals, index);
         self.named_layouts.insert(name.clone(), index);
+        if self.capture.is_some() {
+            let names = ImportNames(self.files.as_ref().expect("DSLX source snapshot").clone());
+            self.linked_types
+                .by_instance
+                .entry(Type::Named(name.clone()))
+                .or_default()
+                .record = Some((ty.clone(), names));
+        }
         if def.is_parametric()
             || fields
                 .iter()
@@ -1310,17 +1564,21 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         // The pinned struct API omits derive attributes from its display.
         // Use the defining module's frozen outline for this exact declaration,
         // including private structs returned through aliases or projections.
-        let derive = subject.and_then(|subject| self.graph.to_bits_derive(subject, &identifier));
-        if derive == Some(ToBitsDerive::CheckNative)
+        let derives = subject
+            .and_then(|subject| self.graph.bit_derives(subject, &identifier))
+            .unwrap_or_default();
+        if derives.to_bits == Some(ToBitsDerive::CheckNative)
             && let Some(witness) = witness
         {
             self.pending_to_bits.insert(name.clone(), witness.clone());
         }
         self.definitions.push(StructDef {
+            location: Default::default(),
             type_params: Vec::new(),
             name: name.clone(),
             public,
-            derives_to_bits: derive.is_some(),
+            derives_to_bits: derives.to_bits.is_some(),
+            derives_from_bits: derives.from_bits,
             value_parametrics: Vec::new(),
             fields,
         });
@@ -1420,9 +1678,14 @@ mod tests {
     fn load(uses: &str, paths: &[&Path]) -> Result<(ImportedStructs, ImportData), String> {
         let module = crate::parse_module(uses)?;
         let loader = DslxSourceLoader::new(xlsynth::default_dslx_stdlib_path(), paths);
-        let checked =
-            ImportedStructs::from_sources(&module.uses, loader, ImportBackend::Native, |_, e| e)?
-                .expect("native backend selected");
+        let checked = ImportedStructs::from_sources(
+            &module.uses,
+            loader,
+            ImportBackend::Native,
+            None,
+            |_, e| e,
+        )?
+        .expect("native backend selected");
         Ok((
             checked.structs,
             checked.native.ok_or("expected imported modules")?,
@@ -1637,6 +1900,9 @@ pub type Nominal = (fmt::u84, u8);"#,
         };
         let bx = "use io_types; block sample(clk, x: io_types::Native) -> u8 { x }";
         let file = root.path().join("io_types.x");
+        fs::write(&file, "type Source = u8; pub type Native = Source;")?;
+        assert!(crate::check_source_with_rust_imports(bx, &options)?.is_some());
+
         fs::write(root.path().join("wire.x"), "pub type Source = u8;")?;
         for binding in ["type Source = u8;", "use wire::Source;"] {
             let features = "#![feature(io_objects)]\n#![feature(use_syntax)]\n";
@@ -1931,10 +2197,12 @@ pub type Header = Outer;"#,
             outer.fields,
             [
                 Param {
+                    location: Default::default(),
                     name: "nested".into(),
                     ty: Type::Named(leaf.name.clone())
                 },
                 Param {
+                    location: Default::default(),
                     name: "empty".into(),
                     ty: Type::Array {
                         element: Box::new(Type::Tuple(vec![

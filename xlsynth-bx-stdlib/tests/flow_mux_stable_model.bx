@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Compare a stable mux with a FIFO of accepted inputs. Return the model's
+// available space so each arbitration proof can check the entire ready mask.
+// Valid, data and downstream readiness are unconstrained, even during a stall.
+pub block check_queue<N: u32, REGISTER_POP_READY: bool>
+    (clk, valid: bits[N], data: u8[N], ready: bool, push_ready: bits[N],
+     pop_valid: bool, pop_data: u8, buffer_ready: bits[REGISTER_POP_READY as u32],
+     skid_data: bits[8 * (REGISTER_POP_READY as u32)]) -> (bool, bool) {
+    reg count: u2 = 0;
+    reg head: u8;
+    reg tail: u8;
+    let pop = count != 0 && ready;
+    let space = if REGISTER_POP_READY { count < 2 } else { count == 0 || pop };
+    let push = space && valid != 0;
+    let accepted = push_ready & valid;
+    let handshake = (accepted != 0) == push && (accepted & (accepted - 1)) == 0;
+    let word = for (i, word): (u32, u8) in 0..N {
+        if accepted[i+:u1] { data[i] } else { word }
+    }(0);
+    let kept = count - (pop as u2);
+    count := kept + (push as u2);
+    head := if pop && count == 2 { tail } else if push && kept == 0 { word } else { head };
+    tail := if push && kept == 1 { word } else { tail };
+
+    // Reset cancels a stalled offer and discards both queued words.
+    reg stalled: bool = false;
+    reg previous: u8;
+    stalled := pop_valid && !ready;
+    previous := pop_data;
+    let stable = !stalled || (pop_valid && pop_data == previous);
+    let occupancy = if REGISTER_POP_READY {
+        count <= 2 && (buffer_ready as bool) == (count < 2) &&
+        (count != 2 || (skid_data as u8) == tail)
+    } else {
+        count <= 1
+    };
+    let matches = pop_valid == (count != 0) && (count == 0 || pop_data == head);
+    (space, handshake && stable && occupancy && matches)
+}

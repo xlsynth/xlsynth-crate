@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Straddle both limb boundaries and leave padding before payload and after last.
+pub struct Request {
+    tag: u3, delta: s5, payload: uN[67],
+    bits63: sN[63], bits64: u64, bits65: uN[65],
+    bits127: sN[127], bits128: uN[128], bits129: sN[129],
+    last: bool,
+}
+pub struct Bus { valid: u2, requests: Request[2] }
+pub struct Reply { selected: Request, previous: Bus }
+
+impl Bus {
+    fn selected(self) -> Request {
+        self.requests[self.valid[1+:u1]]
+    }
+}
+
+pub block exchange(clk, bus: Bus) -> Reply {
+    reg previous: Bus = zero!();
+    previous := bus;
+    Reply { selected: bus.selected(), previous }
+}

@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use csr_mem_interface_block::br_csr_mem_interface;
+
+// Keep the original CSR transaction, not the decoded memory payload. Gate
+// new requests only while one awaits acceptance or abort is asserted.
+// Check outputs on every cycle, even after overlapping transactions or
+// unsolicited read returns. In particular, abort cannot filter late returns.
+block check<REG_MEM: bool, REG_RESP: bool, PARTIAL: bool>
+    (clk, offer: bool, write: bool, addr: u8, data: u32, strb: u4, privileged: bool,
+     secure: bool, abort: bool, ready: bool, returning: bool, read_data: u16, read_err: bool) -> bool {
+    reg pending: bool = false;
+    reg saved: (bool, u8, u32, u4);
+    let valid = offer && !pending && !abort;
+    let ports = br_csr_mem_interface<8, 32, 8, 16, REG_MEM, REG_RESP, PARTIAL>(
+        valid, write, addr, data, strb, privileged, secure, abort, ready, returning, read_data, read_err);
+
+    // Enumerate legal 16-bit writes rather than reusing the decoder.
+    let full = strb == 3 || strb == 12;
+    let byte = strb == 1 || strb == 2 || strb == 4 || strb == 8;
+    let aligned = !addr[0+:u1];
+    let issue = valid && aligned && (!write || full || (PARTIAL && byte));
+    let local = valid && !issue;
+    let noop = aligned && write && strb == 0;
+
+    // An abort removes an unaccepted request at the edge. It cannot undo
+    // an acceptance on that edge, or suppress the resulting write response.
+    let request = (write, addr, data, strb);
+    let head = if pending { saved } else { request };
+    let (wr, address, word, mask) = head;
+    let present = pending || (!REG_MEM && issue);
+    let accept = present && ready;
+    pending := (pending || issue) && !accept && !abort;
+    saved := head;
+    let upper = mask >= 4;
+    let wdata = if upper { word[16+:u16] } else { word as u16 };
+    let wstrb = if upper { mask[2+:u2] } else { mask as u2 };
+    let access = ports.mem_access_valid == present &&
+                 (!present || (ports.mem_access_addr == address[1+:u3] &&
+                               ports.mem_access_wr_en == wr &&
+                               (!wr || (ports.mem_access_wr_data == wdata &&
+                                        ports.mem_access_wr_strb == wstrb))));
+
+    // Locally completed requests always take a cycle. A write needs that
+    // delay after acceptance only if the request path didn't already add it.
+    reg local_due: bool = false;
+    reg failed: bool = false;
+    reg wrote: bool = false;
+    local_due := local;
+    failed := local && !noop;
+    wrote := accept && wr;
+    let ack = if REG_MEM { accept && wr } else { wrote };
+    let due = local_due || ack || returning;
+    let error = if local_due { failed } else { returning && read_err };
+
+    // Registered payloads retain the last read and last valid response
+    // status, respectively, including across unrelated writes and stalls.
+    reg delayed: bool = false;
+    reg last_error: bool = false;
+    reg last_read: u16 = 0;
+    delayed := due;
+    if due { last_error := error; }
+    if returning { last_read := read_data; }
+    let value = if REG_RESP { last_read } else if returning { read_data } else { 0 };
+    access && !ports.resp_decerr && ports.resp_rdata == (value ++ value) &&
+    ports.resp_valid == (if REG_RESP { delayed } else { due }) &&
+    ports.resp_slverr == (if REG_RESP { last_error } else { error })
+}
+
+// Each mode needs its own instance and request history. Privilege and
+// security attributes must not affect routing or response timing.
+#[invariant]
+block all_modes(clk, rst, offer: bool, write: bool, addr: u8, data: u32, strb: u4,
+                privileged: bool, secure: bool, abort: bool, ready: bool, returning: bool,
+                read_data: u16, read_err: bool) -> bool {
+    let checks = unroll_map! mode in 0..8 {
+        let ok = check<{(mode & 4) != 0}, {(mode & 2) != 0}, {(mode & 1) != 0}>(
+            offer, write, addr, data, strb, privileged, secure, abort, ready,
+            returning, read_data, read_err);
+        ok
+    };
+    and_reduce(checks as u8)
+}

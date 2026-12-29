@@ -157,12 +157,12 @@ fn checked_arms_and_patterns_have_distinct_requirements() -> Result<(), String> 
 fn named_comparison_patterns_follow_bx_binding_rules() -> Result<(), String> {
     let src = r#"
         fn compare(x:u8) -> u8 {
-            const key = u2:1;
-            const match u2:2 { key => x, _ => !x }
+            const KEY = u2:1;
+            const match u2:2 { KEY => x, _ => !x }
         }
     "#;
     compile_design(src)?;
-    assert!(compile_design(&src.replace("const key", "let key")).is_err());
+    assert!(compile_design(&src.replace("const KEY", "let KEY")).is_err());
     Ok(())
 }
 
@@ -191,12 +191,16 @@ fn scoped_subject_requires_its_own_runtime_dependencies() -> Result<(), String> 
         compile_design(&format!(
             "{header} {{ const match {{ let _ = u8:4; true }} {arms} }}"
         ))?;
-        compile_design(&format!(
-            "{header} {{ let b = {{ let _ = x; true }}; const match b {arms} }}"
-        ))?;
-        compile_design(&format!(
-            "{header} {{ let (_, b) = (if true {{ u8:3 }} else {{ x }}, true); const match b {arms} }}"
-        ))?;
+        // A captured let can fold even when the same initializer written
+        // directly in the match subject above has a runtime dependency.
+        for binding in [
+            "let b = { let _ = x; true };",
+            "let (_, b) = (if true { u8:3 } else { x }, true);",
+        ] {
+            compile_design(&format!(
+                "#[allow(local_let_as_const)] {header} {{ {binding} const match b {arms} }}"
+            ))?;
+        }
         // A nested const if has already discarded its inactive arm when it
         // supplies the subject. Pinned DSLX loses the inner predicate's value.
         compile_design(&format!(

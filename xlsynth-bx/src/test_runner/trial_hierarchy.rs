@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Schedule concrete property trials while preserving eager sampled calls.
+//! Schedule clocked properties while preserving eager sampled calls.
 
 use std::collections::{HashMap, HashSet};
 
@@ -8,11 +8,11 @@ use xlsynth_pir::block_inline::{
     HierarchySchedule, extract_modeled_block_hierarchy, inline_all_blocks_with_scheduling,
 };
 use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_blocks;
+use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{Node, NodePayload, NodeRef, Package, PackageMember};
-use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::operands;
 
-use super::proof_bounds::{executed_callee, marked};
+use super::proof_bounds::executed_callee;
 
 /// Flatten with the original eager operand dependencies first. A ready/valid
 /// chain may need to expose independently computable helper return fields.
@@ -30,7 +30,7 @@ pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package
     let mut flat = inline_block_invokes_in_blocks(hierarchy, &blocks)?;
     inline_all_blocks_with_scheduling(&mut flat, schedule).map_err(|error| {
         if schedule == HierarchySchedule::WholeValues {
-            format!("{error} while preserving eager evaluation of sampled contracts")
+            format!("{error} while preserving eager evaluation of hardware events")
         } else {
             error
         }
@@ -41,11 +41,7 @@ pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package
 /// Identifies checks and events that may be observable even outside a
 /// function's return cone, including those in callees evaluated eagerly.
 fn eager_effect(node: &Node, effectful: &HashSet<&str>) -> bool {
-    marked(&node.payload)
-        || matches!(
-            node.payload,
-            NodePayload::Assert { .. } | NodePayload::Cover { .. } | NodePayload::Trace { .. }
-        )
+    node.payload.is_side_effecting()
         || executed_callee(node).is_some_and(|name| effectful.contains(name))
 }
 

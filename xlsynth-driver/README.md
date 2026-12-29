@@ -21,6 +21,55 @@ cargo run -p xlsynth-driver -- dslx2sv-types \
 
 For a full list of options, run `xlsynth-driver <subcommand> --help`.
 
+## IR output formats
+
+All commands that write IR to stdout or to files default to PIR. The
+output options apply after the command's transformation. They do not
+change which input dialects a command can read.
+
+| Output options | Result |
+| --- | --- |
+| `--ir-format=pir` (default) | Preserve PIR extension operations and metadata. |
+| `--ir-format=xls-compatible` | Expand supported extensions into ordinary XLS nodes. |
+| `--ir-format=xls-compatible --extension-lowering=as-ffi` | Generate calls to FFI helpers so PIR can recover the operations after XLS optimization. |
+
+`--extension-lowering=desugar` is the default for XLS-compatible output.
+Both strategies require `--ir-format=xls-compatible` and reject external
+block bindings and bidirectional nets. A standalone block that needs FFI
+helpers must be emitted as part of a package.
+
+For example, convert a PIR package for use with XLS and then recover
+the extension operations.
+
+```sh
+xlsynth-driver ir-round-trip design.pir --ir-format=xls-compatible \
+  --extension-lowering=as-ffi > wrapped.ir
+xlsynth-driver ir-round-trip wrapped.ir --ir-format=pir > recovered.pir
+```
+
+When the next step uses upstream XLS, pass `--ir-format=xls-compatible`
+to the producing command. To convert an existing PIR file, run
+`xlsynth-driver ir-round-trip design.pir --ir-format=xls-compatible > design.ir`.
+
+`--extension-lowering` controls how the driver converts PIR operations to
+XLS. Both XLS strategies emit functions before their callers, followed by
+blocks in their original child-before-parent order. PIR preserves declaration
+order.
+
+When libxls or an upstream tool produces native XLS IR, `--ir-format=xls-compatible`
+passes the dump through unchanged, including existing FFI helpers. For example,
+`ir2opt wrapped.ir --top=main --ir-format=xls-compatible` keeps the helpers
+even with `--extension-lowering=desugar`. PIR output recovers the original
+extension operations. To explicitly expand those helpers, run
+`ir-round-trip wrapped.ir --ir-format=xls-compatible`. With `--aug-opt=true`,
+the optimizer returns PIR, so the requested lowering applies.
+
+Conversion uses the PIR parser for functions and blocks. For pipeline
+block dumps, `--output_block_ir_path` requires a toolchain with `codegen_main`.
+
+Only generated IR results are formatted. Input copies, temporary compiler
+files and cost measurements keep their original representation.
+
 ## Subcommands
 
 ### `ir-equiv`
@@ -41,7 +90,7 @@ Key flags:
 
 ### `ir-equiv-blocks`
 
-Proves two IR blocks to be equivalent by selecting block members from package-form IR inputs (both operands must be packages) and checking function-level equivalence on the lifted blocks (as in `ir-equiv`).
+Proves two IR blocks to be equivalent by selecting block members from package-form IR inputs (both operands must be packages) and checking function-level equivalence on the lifted blocks (as in `ir-equiv`). Each side retains its calls and the reachable helper definitions from its own package.
 
 Key flags:
 
@@ -432,14 +481,38 @@ xlsynth-driver gv2block \
   --liberty_proto ~/asap7.proto > ~/my_netlist.block.ir
 ```
 
+### `export-bx-stdlib`
+
+Writes the [BX standard library](../xlsynth-bx-stdlib/README.md#using-the-bx-routines)
+embedded in the driver to disk, including the Bedrock blocks and their DSLX
+dependencies. No repository checkout is needed.
+
+- `--output-dir <DIR>` (required): write the `.bx` and `.x` files directly into
+  `<DIR>`, without a `modules/` subdirectory. The driver creates missing parent
+  directories. The destination must be absent or empty; the driver never
+  overwrites existing files.
+
+```shell
+xlsynth-driver export-bx-stdlib --output-dir third_party/bx-stdlib
+xlsynth-driver bx2ir design.bx --dslx-path third_party/bx-stdlib
+```
+
+Exporting does not change import resolution. Instead of passing `--dslx-path`
+on each invocation, add `"third_party/bx-stdlib"` to the `dslx_path` array
+under `[toolchain.dslx]` in `xlsynth-toolchain.toml`.
+
 ### `bx2ir`: BX to Block IR
 
-Compiles a `.bx` file to an XLS block IR package on stdout. A BX pipeline
+Compiles a `.bx` file to a block IR package on stdout. A BX pipeline
 declares the registers between stages and can use blocks and functions from BX
-libraries or call imported DSLX functions for the combinational work. The emitted
-blocks inline function calls recursively and preserve block instances and registers.
-This `mul_inc.bx` captures
-a product on one clock edge and the incremented product on the next.
+libraries or call imported DSLX functions for the combinational work. `bx2ir`
+preserves block instances, registers and ordinary function calls. When treating
+a call or tuple as a single node creates an apparent combinational cycle across
+instances, `bx2ir` inlines calls and simplifies tuple accesses on the affected
+paths to expose the actual dependencies.
+
+This `mul_inc.bx` captures a product on one clock edge and the incremented
+product on the next.
 
 ```text
 use std;
@@ -458,10 +531,24 @@ xlsynth-driver bx2ir mul_inc.bx > mul_inc.ir
 xlsynth-driver block2sv mul_inc.ir > mul_inc.sv
 ```
 
+- `--ir-format=pir` (default) preserves PIR extensions, including
+  `source_name` on explicitly named block instances and
+  `source_replica_index` on their copies in unrolled loops. For upstream
+  XLS, use `--ir-format=xls-compatible` to lower extensions and omit this
+  metadata.
 - `--source-positions` records standard XLS file numbers and node positions.
 - `--source-map-out <PATH>` writes a JSON array of BX source ranges and adds
   their start positions to the IR nodes. Keep the catalog with the matching
   IR for `block2sv`.
+- `--validity-out <PATH>` writes a JSON map of
+  [payload guards](../xlsynth-bx/README.md#block-validity) keyed by emitted
+  IR block name. Only explicit rules are exported, using physical input,
+  output or register names and any remaining tuple indices. The map omits
+  unannotated blocks and does not record proof results. Keep it with
+  the matching IR. By default no map is written. This option works with
+  either IR format and does not change the emitted IR. Both JSON output
+  paths must be distinct from each other, the BX source, linked IR, and
+  imported BX or DSLX files.
 - `--top <BLOCK>` selects a block in the emitted package. A BX file with one
   block selects it automatically. A file with multiple blocks selects its
   unique `pub block`, or requires `--top` if that choice is ambiguous.
@@ -492,22 +579,78 @@ register or instantiates a child that needs reset. Explicit `clk, rst`
 signatures require `#![allow(block_reset_signal)]` in their defining BX file.
 Both reset flags apply to inferred and explicit ports.
 
-### `bx-test` runs BX unit tests, clocked QuickChecks and invariants
+### `bx-fn-eval` evaluates a BX function over an input file
 
-Runs the `#[test] fn`, `#[test] block`, `#[quickcheck] block`, and
-`#[invariant] block` declarations in the input file.
+Evaluates a function once per `.irvals` record and prints one typed XLS IR
+result per line, in input order. For example, given this `math.bx`:
+
+```text
+fn add(a: u8, b: u8) -> u8 { a + b }
+```
+
+```shell
+cat > inputs.irvals <<EOF
+(bits[8]:1, bits[8]:2)
+(bits[8]:3, bits[8]:4)
+EOF
+xlsynth-driver bx-fn-eval math.bx --top add --input-ir-path inputs.irvals
+# bits[8]:3
+# bits[8]:7
+```
+
+Both backends check `assert!(predicate, "label")` and
+`assert_eq(actual, expected)` in the selected function and its BX helpers.
+On the first failure, evaluation stops and reports the input record number
+and the check's source location. Results for earlier records remain on stdout.
+
+- `--top <FUNCTION>` (required) names an ordinary, non-parametric free
+  function defined in the input file. It can be private or `pub`. Blocks,
+  methods, tests, properties, externs, and imported functions are not entry
+  points. A concrete wrapper can call a parametric helper.
+- `--input-ir-path <PATH>` (required) reads either positional tuples or named
+  argument sets. Use one form throughout the file. Named records must supply
+  each BX parameter exactly once, in any order: `{b: bits[8]:2, a: bits[8]:1}`
+  is equivalent to the first tuple above. A single positional argument still
+  needs parentheses, for example `(bits[8]:42)`.
+- `--eval-mode <interp|pir-interp|jit>` defaults to `interp`, as in
+  `dslx-fn-eval`. In BX, `interp` and `pir-interp` both use the native PIR
+  interpreter. `jit` compiles once with Cranelift for the entire file and
+  fails for unsupported types such as zero-length arrays rather than falling
+  back to the interpreter.
+- `--link-ir <PACKAGE>` supplies IR implementations of BX externs. Only
+  externs reached by the selected function need implementations. The default
+  is an empty package.
+- `--dslx-path 'dir1;dir2'` and `--dslx-stdlib-path <DIR>` override toolchain
+  import paths as in [`bx2ir`](#bx2ir-bx-to-block-ir). The input file's
+  directory is also searched.
+- `--warnings-as-errors[=true|false]` defaults to `true`. Set it to `false`
+  to print BX warnings to stderr and continue.
+
+### `bx-test` runs BX unit tests, QuickChecks and invariants
+
+Runs the `#[test] fn`, `#[test] block`, `#[quickcheck] fn`,
+`#[quickcheck] block`, and `#[invariant] block` declarations in the input file.
 Results are reported in declaration order and each test starts with fresh state.
 Imported modules provide functions, blocks, types, and constants. Run
 `bx-test` on a library's own file to execute its tests.
 
 ```shell
 xlsynth-driver bx-test counter.bx
+xlsynth-driver bx-test counter.bx --block-backend vastly
+xlsynth-driver bx-test counter.bx --cross-check-backend pir
+xlsynth-driver bx-test counter.bx --cross-check-backend vastly
 xlsynth-driver bx-test design.bx --dslx-path='lib;models' --link-ir=externs.ir
 ```
 
 The command writes each test's result and the pass/fail counts to stdout.
 An assertion failure produces a source diagnostic on stderr. The remaining
 tests still run, and the command exits with a nonzero status if any test fails.
+
+Function tests and QuickChecks run as ordinary PIR functions, including
+assertions in the BX helpers they call. BX compiles each function once with
+Cranelift and uses the PIR interpreter for unsupported operations or types.
+Function QuickChecks use the same seed and default trial count as block
+QuickChecks, but ignore simulator selection and have no four-valued run.
 
 - `--dslx-path 'dir1;dir2'` sets the BX and DSLX import directories, overriding
   the toolchain search path. The input file's directory is also searched.
@@ -520,31 +663,103 @@ tests still run, and the command exits with a nonzero status if any test fails.
 - `--reset-active-low[=true|false]` configures reset polarity for the
   block hierarchy. The default is active-high. Tests use synchronous reset
   and `tick!(rst: true)` asserts reset at an edge with either polarity.
-- `--quickcheck-trials <COUNT>` sets the positive number of concrete trials per
-  QuickCheck or invariant block. The default is 100. A concrete failure stops that property.
+- `--block-backend <cranelift|pir|vastly>` selects the primary simulator for
+  clocked unit tests and block QuickChecks. The default is Cranelift. `pir` runs
+  the PIR interpreter. `vastly` runs generated SystemVerilog and checks
+  unknown power-up state. Unit tests start DUT registers at zero with
+  Cranelift or PIR, and at X with Vastly. Sampling an unknown value fails
+  a unit test. QuickCheck always runs seeded concrete trials. Vastly as
+  primary also reports a separate run from X for each trial.
+- `--cross-check-backend <cranelift|pir|vastly>` adds a second simulator,
+  disabled by default. Choose a different backend from the primary. Both
+  start from identical concrete registers (zero for unit tests, seeded for
+  QuickCheck) and compare samples, committed registers and whether an edge
+  assertion fired. Choosing Vastly as the peer does not trigger an X run.
+  As primary, Vastly still runs from X separately. Cranelift falls back
+  to PIR for unsupported types or operations only when running alone.
+  Invariants keep PIR as primary. If the requested peer is PIR, the
+  selected block backend becomes the peer for invariants.
+- `--quickcheck-trials <COUNT>` sets the default number of random trials per
+  QuickCheck or invariant (positive, default 1,000). A concrete failure stops
+  that property. A function or block may override the count with
+  `#[quickcheck(test_count=N)]`. A function may instead request
+  `#[quickcheck(exhaustive)]` for up to 48 input bits.
 - `--invariant-cycles <COUNT>` sets the positive number of sampled cycles per
   invariant trial. The default is 16.
-- `--seed <U64>` seeds parameter and DUT register generation for each property.
-  The default is 0. Rerun with the same seed and trial count to reproduce a failure.
-- `--cross-check-vastly` compares each QuickCheck or invariant sample against generated RTL
-  from identical concrete state and reports an additional four-valued run from
-  unknown DUT register state. By default both run in the PIR interpreter.
+- `--seed <U64>` seeds parameter and DUT register generation for each randomized
+  property. By default the command chooses one fresh seed and prints it with
+  each result. To replay a failure, rerun with the same options and the printed
+  seed, for example `xlsynth-driver bx-test design.bx --seed=42`. Zero is a
+  valid explicit seed. Exhaustive cases do not use a seed.
+- `--cross-check-vastly` is a legacy shorthand for selecting Vastly as the
+  peer and also reporting X runs for block QuickChecks and invariants. It cannot
+  be combined with `--cross-check-backend`.
 - `--max-rtl-expansion-nodes <COUNT>` limits the additional IR nodes used to expand
-  maps, counted loops, and nested calls for each clocked unit test or Vastly
-  cross-check. Repeated hardware instances each count toward the limit. The
+  maps, counted loops, and nested calls in each test or property run with
+  Vastly. Repeated hardware instances each count toward the limit. The
   default is 16,777,216 nodes.
+
+Every BX `assert!` requires a string label matching `[A-Za-z_][A-Za-z0-9_]*`
+and unique within its function, block, test, or QuickCheck. For example:
+`assert!(ready, "ready_after_reset");`
+
+Reset edges suppress hardware assertion failures and commit register updates.
+Unit tests, QuickCheck and invariant trials ignore `assumed_in_bounds`,
+clamping out-of-range reads and skipping out-of-range updates.
 
 See the [BX unit test examples](../xlsynth-bx/README.md#unit-tests) for
 combinational assertions and a clocked test with a table of drive/expect pairs.
-The [clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
+The [function QuickCheck example](../xlsynth-bx/README.md#function-quickcheck-properties)
+checks an arithmetic property. The
+[clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
 checks a counter against a reference using a randomly generated sequence of drives.
 
-### `bx-prove-quickcheck` proves bounded clocked properties
+### `bx-prove-validity` checks a block's validity contract
 
-Proves the `#[quickcheck] block` declarations in a BX file. The command unrolls
-each property's ticks into word-level IR and asks an SMT solver whether any
-legal stimulus and initial DUT register state can fail an assertion, violate
-an `assumed_in_bounds=true` array access, or return `false`. A property can
+```shell
+xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --solver bitwuzla
+xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --mode bmc --max-depth 8
+```
+
+Checks the selected block's [`prove_validity!` declaration](../xlsynth-bx/README.md#block-validity).
+Write port rules as `x when valid_in` or `out.data when out.valid`.
+Only register lemmas use a prefix, as in `state data_q when valid_q`.
+Two copies may differ on invalid inputs but must always agree on observable
+outputs, including the valid bits. They start with independent arbitrary
+register values. If the block has reset, both take an asserted reset edge
+before the first sample. Otherwise checking starts at power-up.
+
+The BX invariant runner checks the port contract directly. If induction
+stays open, raise `--max-depth` or add a `state` rule. Each such rule is a
+lemma that the runner must prove, not an assumption. A counterexample
+replays the initialized trace with inputs and registers for both copies.
+An open induction step is inconclusive. Missing rules, counterexamples,
+inconclusive results and errors return a nonzero exit status.
+
+- `--top <BLOCK>` selects the block. BX defaults to the sole block or the
+  unique `pub block`. If neither is unique, specify `--top` explicitly.
+- `--mode <induction|bmc>` defaults to `induction` for an unbounded proof.
+  `bmc` checks a bounded prefix only.
+- `--max-depth <K>` sets the maximum induction depth or number of sampled
+  cycles for BMC. The default is 16. The initial reset edge does not count.
+- `--solver <SOLVER>` defaults to in-process Bitwuzla. Run with `--help`
+  for the choices in your build.
+- `--time-limit-ms <MS>` sets a positive time limit per Bitwuzla check.
+  The default is unlimited.
+- `--reset-active-low[=true|false]` selects synchronous reset polarity.
+  The default is active-high. Traces print `rst=true` for an asserted reset
+  with either polarity.
+
+### `bx-prove-quickcheck` proves function and block properties
+
+Proves the `#[quickcheck] fn` and `#[quickcheck] block` declarations in a BX file.
+The SMT solver checks whether any legal arguments can make an active assertion
+fail, including in a BX helper, or make the property return `false`.
+For a block, the command unrolls the ticks into word-level IR and checks
+all possible initial DUT register values.
+For `assumed_in_bounds=true`, it also checks whether
+substituting arbitrary results for out-of-range accesses can change a
+sampled value, an active hardware assertion or a committed register. A block can
 tick inside a loop over a fixed-size array. Stimulus
 can control reset, load enables, and the values sampled at each edge.
 
@@ -569,12 +784,16 @@ xlsynth-driver bx-prove-quickcheck design.bx --solver=bitwuzla --time-limit-ms=3
 - `--reset-active-low[=true|false]` configures synchronous reset polarity for
   the block hierarchy. The default is active-high.
 
-A disproof prints a concrete BX replay with the stimulus and initial register
-state. A solver that returns unknown, an unsupported property, or a property
-that exceeds the expansion limit yields an inconclusive result. The command
-checks the remaining properties and exits successfully when it finds at least one and proves
-every property for the number of edges specified in its body. A clocked
-counter example and the current proof limits are in the
+For a failed reference assertion or property, BX replays the counterexample
+and reports the failing check and named inputs. For a block, the report
+also includes initial register values and a stimulus trace. If only the
+bounds observability check fails, BX reports the solver's inputs, any initial
+register values and arbitrary values for marked accesses without replay.
+
+The result is inconclusive if the solver returns unknown, the property is
+unsupported or the proof exceeds the expansion limit. The command checks
+the remaining properties and exits successfully only if it finds at least
+one property and proves them all. See the clocked counter example and proof limits in the
 [BX guide](../xlsynth-bx/README.md#bounded-proofs-for-clocked-properties).
 
 ### `bx-prove-invariant` checks per-cycle properties and their helper lemmas
@@ -585,8 +804,9 @@ defines the predicate for the current cycle. An induction proof establishes
 that it stays true on every legal execution from the specified initialization,
 for arbitrarily many cycles. In BMC mode, a successful result covers the
 sampled prefix. The command checks every named `#[lemma]` by default. An
-`Induct` tactic selects the lemmas for its proof. Both check the bounds of
-marked array accesses in the observations they use and in register updates.
+`Induct` tactic selects the lemmas for its proof. The prover checks that
+arbitrary out-of-range results of marked array operations cannot change
+the selected observations or any committed register.
 Both modes also check inline `assert!` statements in the selected hierarchy.
 Use `--top` for a direct proof without an invariant harness.
 
@@ -600,8 +820,9 @@ xlsynth-driver bx-prove-invariant counter.bx --top counter
   driver with `with-bitwuzla-system` or `with-bitwuzla-built` to enable it.
 - `--mode induction|bmc` selects k-induction (default) or bounded model checking.
 - `--top BLOCK` checks the conjunction of the inline assertions in a concrete
-  root block and its children. It ignores ordinary data outputs and requires
-  at least one assertion. Use a concrete wrapper to specialize a parametric
+  root block and its children. For marked array accesses, it compares
+  ordinary data outputs and committed registers. The block must contain
+  an assertion or a marked access. Use a concrete wrapper to specialize a parametric
   block. This option conflicts with `--invariant`. See the
   [inline assertion example](../xlsynth-bx/README.md#proving-inline-block-assertions).
 - `--assertions LABEL,...` requires `--top` and selects all instances of the
@@ -609,8 +830,9 @@ xlsynth-driver bx-prove-invariant counter.bx --top counter
 - `--invariant NAME` checks the private `#[invariant]` block with that exact
   name. By default the command checks every invariant in the input file.
 - `--tactic-json PATH` (alias `--tactic_json`) reads a proof tactic for the
-  block selected by `--invariant`. The `Induct` tactic uses induction mode and
-  checks a single clock step for every valid `--max-depth` setting.
+  block selected by `--invariant`. In induction mode, `Induct` checks one
+  clock step on the selected block. Each child used by `UseInvariant` is
+  proved independently by k-induction up to `--max-depth`.
 - `--max-depth <K>` sets the maximum induction depth or the number of BMC
   samples. The default is 16. When the block declares reset, its initial reset
   edge precedes the first sample.
@@ -618,8 +840,11 @@ xlsynth-driver bx-prove-invariant counter.bx --top counter
 - `--dslx-path`, `--dslx-stdlib-path`, `--link-ir`, `--warnings-as-errors`, and
   `--reset-active-low` have the same behavior as in `bx-test`.
 
-In direct induction and BMC, an initialized counterexample produces a replayed
-trace. An open induction step at the depth limit, an unsupported operation,
+In direct induction and BMC, BX replays a reachable reference failure on
+the original circuit. For an observability failure alone, BX reports the
+solver's initial register values, input frames and arbitrary values for
+marked accesses without replay. An open induction
+step at the depth limit, an unsupported operation,
 or a solver timeout yields an inconclusive result. Each property is reported
 separately. The command exits successfully when every selected property passes
 and at least one was checked. Three runnable examples compare DSLX state
@@ -650,8 +875,24 @@ block counter(clk, x: u8) -> Outputs {
 xlsynth-driver bx-to-lean counter.bx --output-dir lean
 ```
 
-- `--output-dir <NEW_DIR>` is required. Its parent must exist and the directory
-  itself must be new. The command generates the complete model before creating
+Choose either `--project-dir` or `--output-dir`.
+
+- `--project-dir <DIR>` adds the selected block and its descendants to a new
+  or existing Lean project. Each concrete block gets a physical model and a
+  source-typed model. For instance, export `Reg` by itself and then export
+  `Swap` into the same directory. A proof of `Swap` can import both
+  `XlsTyped.Swap` and an independent proof about `XlsTyped.Reg`.
+  BX uses the checked local block name by default. Use
+  `--block-name SYMBOL=NAME` to map a linked IR symbol to a shared name,
+  for example when BX numbers generic specializations in a different order.
+  If a parent uses `use ip::parts;`, give a standalone export of
+  `ip/parts.bx` the source owner `--bx-module ip.parts`. By default the
+  owner is the file stem. It identifies checked BX declarations and types.
+  Model names must be distinct within the selected hierarchy. See the
+  [shared project rules](#ir-block-to-lean-block-ir-to-lean) below.
+- `--output-dir <NEW_DIR>` writes the five-file interface for a leaf block.
+  Its parent must exist and the directory itself must be new.
+  The command generates the complete model before creating
   the directory. It writes `ReadableTypes.lean`, `Generated.lean`,
   `ReadableGenerated.lean`, `ReadableRepresentation.lean`, and
   `ReadableCorrespondence.lean`. To check the generated correspondence proof,
@@ -662,10 +903,11 @@ xlsynth-driver bx-to-lean counter.bx --output-dir lean
   DSLX imports as in [`bx2ir`](#bx2ir-bx-to-block-ir). The selected block
   and the functions it calls must use operations supported by the Lean emitter.
 - `--link-dslx <MODULE.x>` takes a DSLX source file in place of `--link-ir`.
-  It compiles the module to implement BX extern functions. When a helper's
+  It compiles the module to implement BX extern functions. Project exports
+  use physical helper signatures. With `--output-dir`, when a helper's
   declared signature is supported, readable Lean uses its DSLX parameter
   names and types, including types declared in imports. The function's public
-  definition in `Generated.lean` contains its equations. Callers use that
+  definition in the five-file interface's `Generated.lean` contains its equations. Callers use that
   definition for both clock interfaces. Other helpers use
   their IR types. For example, a block declaring
   `extern fn arithmetic::twice(x: u8) -> u8;` can link the implementation
@@ -682,10 +924,12 @@ contain just the extern declaration. You can write the specification before
 choosing an implementation or its registers.
 
 ```shell
-xlsynth-driver bx-extern-to-lean caller.bx --extern delay > Interface.lean
+xlsynth-driver bx-extern-to-lean caller.bx --module-name tx --extern delay > Interface.lean
 ```
 
 - `--extern <BLOCK>` selects the required clocked extern declaration.
+- `--module-name <NAME>` gives the full dotted BX module name. Use the
+  same logical name when the file moves or is generated in a build directory.
 - `--clock-reset sync_high_v1` is the only supported convention and the
   default. Assert synchronous active-high reset for one edge, ignore that
   cycle's outputs, then hold reset low. The next cycle is time zero.
@@ -700,9 +944,62 @@ gives the input fields `x` and `y` and output field `out`, all of type
 BX calls still bind arguments by position. In `delay(b, a)`, `b` drives
 `x`.
 
+For a local enum `GrantKind`, the generated input uses `XLS.tx.GrantKind`.
+Imported types keep their defining module. The generated conversions and
+derived instances live under `XlsCodec`. For an existing property over
+physical pins, use `Interface.Raw.Input` and `Interface.Raw.Output`, then
+pass `Interface.onRaw run` to that property. This preserves every bit pattern,
+including values without an enum member.
+
 To run the interface tests, set `XLSYNTH_LEAN` to the Lean executable
 specified by [lean-toolchain](../xlsynth-lean/lean/lean-toolchain) and run
 `cargo test -p xlsynth-driver --features lean-tests --test bx_contract`.
+
+### `bx-verify-ir` checks a child independently of its callers
+
+From [the delay example](../xlsynth-lean/examples/block_contract), prove
+the child once, then check each caller as you link it.
+
+```shell
+xlsynth-driver bx-verify-ir contract.bx --module-name tx --extern delay \
+    --link-ir delay.ir --spec-dir spec --proof-dir proof \
+    --lean "$(command -v lean)" --work-dir work > delay.contract
+xlsynth-driver bx2ir caller.bx --top caller --module-name tx \
+    --link-ir delay.ir --verified-contract delay.contract > linked.ir
+```
+
+The first command checks `Proof.satisfies` against the selected implementation
+and its helpers. It reads the clock and reset roles from the child IR and
+requires synchronous active-high reset. The proof observes cycle zero after
+one reset edge and holds reset low from then on.
+
+Use a fresh work directory and trusted Lean sources. On
+success the command writes the checked interface as JSON. The proof covers
+the child. In this example the caller supplies `y` to the child's `x` pin,
+so the caller sees the previous `y`. Proving the child alone says nothing
+about whether the caller intended this wiring.
+
+Use the **same child IR package** for both commands. The JSON describes the
+pins and their source types. It cannot identify the implementation by itself.
+Keep the proof result and the package together in the build graph. Recheck
+the proof if the package, specification, proof or contract changes.
+
+With `--verified-contract`, `bx2ir` follows the selected top's instances
+through BX blocks and requires a use of the verified child. Every retained
+declaration of that child must agree with the checked interface. For
+example, swapping two enum encodings in one imported wrapper fails the
+link even if another wrapper still matches. This mode requires synchronous
+active-high reset and cannot be combined with `--source-positions`,
+`--source-map-out` or `--validity-out`.
+
+To export validity rules as well, run `bx2ir` twice with the same inputs,
+`--top`, `--link-ir` and lowering options. Keep the IR from the verified
+link. On the second run, replace `--verified-contract` and `--module-name`
+with `--validity-out rules.json`. Choose a fresh JSON path and redirect
+stdout to a different file. Ordinary `bx2ir` works without Lean or a proof.
+
+See [the Lean proof contract](../xlsynth-lean/README.md#check-a-bx-extern-block-against-a-lean-specification)
+for the theorem and the limits of the model.
 
 ### `ir-block-to-lean`: Block IR to Lean
 
@@ -713,12 +1010,38 @@ inputs and old register values. Assertions are reported as results.
 
 ```shell
 xlsynth-driver ir-block-to-lean counter.ir --top counter --output Generated.lean
+xlsynth-driver ir-block-to-lean reg.ir --top Reg --project-dir lean
+xlsynth-driver ir-block-to-lean swap.ir --top Swap --project-dir lean --block-name linked_reg=Reg
 ```
 
 - `--top <NAME>` selects a block, overriding the declared package top. Without
   a top, a package containing exactly one block selects it automatically.
-- `--output <FILE>` writes the model to a file after successful generation.
-  The default is stdout.
+- `--output <FILE>` writes a leaf model to a file after successful generation.
+  The default is stdout. A block with instances requires `--project-dir`.
+- `--project-dir <DIR>` adds one physical Lean module per reachable block,
+  including the selected block. It cannot be combined with `--output`.
+- `--block-name <SYMBOL=NAME>` sets a shared name for a block in the selected
+  hierarchy. Repeat this option to rename more blocks. It requires
+  `--project-dir`. By default each block uses its IR symbol. In the example,
+  both packages export the register as `XlsRaw.Reg` in `XlsRaw/Reg.lean`.
+
+Both commands compare all generated sources, including `XlsynthLean/IR.lean`
+and the `lean-toolchain` pin, against any existing files before writing to a
+shared project. A difference is an error, even if the child has the same name
+and ports. Matching files and handwritten proofs are left untouched.
+Model names escape case and punctuation so distinct symbols have distinct
+paths. For example, `Reg` and `reg` generate `XlsRaw.Reg` and
+`XlsRaw.B__reg`.
+
+These commands generate source only. Build the imports before the modules
+that use them, and check the proofs in Lean. For the saved-IR example, from
+the project directory with `LEAN_PATH` including `.`, run
+
+```shell
+lean -o XlsynthLean/IR.olean XlsynthLean/IR.lean
+lean -o XlsRaw/Reg.olean XlsRaw/Reg.lean
+lean -o XlsRaw/Swap.olean XlsRaw/Swap.lean
+```
 
 ### `bx2gv`: BX to mapped gate-level netlist
 
@@ -766,15 +1089,38 @@ steps individually. The standalone `ir2g8r` step requires registered child
 blocks with explicit clock ports to use the top block's clock port name.
 
 ```shell
-xlsynth-driver bx2ir mul_inc.bx > mul_inc.ir
+xlsynth-driver bx2ir mul_inc.bx --ir-format=xls-compatible > mul_inc.ir
 xlsynth-driver ir2opt mul_inc.ir --top mul_inc > mul_inc.opt.ir
 xlsynth-driver ir2g8r mul_inc.opt.ir > mul_inc.g8r
 xlsynth-driver g8r2gv mul_inc.g8r --liberty-proto cells.proto -o mul_inc.gv
 ```
 
+### `block-legalize`
+
+Flatten a selected block hierarchy and write a Block IR package to stdout.
+Use this explicit step before a consumer such as `block2fn` when whole
+values appear cyclic but the individual bit ranges are independent. For
+example, feeding the low half of a bus into its high half through an
+instance can look like feedback on the entire bus. The command exposes
+the independent wiring, preserves registers and rejects combinational
+loops that remain. Flattening requires behavioral models for external
+blocks and does not support bidirectional ports.
+
+- `--top <BLOCK>` overrides the marked block. An unmarked package with
+  one block uses that block. With multiple unmarked blocks, supply `--top`.
+- The shared [IR output options](#ir-output-formats) default to PIR.
+
+```shell
+xlsynth-driver block-legalize input.ir --top design > flat.ir
+xlsynth-driver block2fn --block_ir flat.ir > design.fn.ir
+```
+
 ### `block2fn`: Block IR to PIR function package
 
-Inlines blocks and converts the resulting Block IR into a PIR package that contains a single top function. The following steps are performed:
+Inlines block instances and recursively expands ordinary `invoke` calls before
+collapsing registers. This exposes cases where a selected tuple field is
+independent of the register being collapsed. The output package contains the
+top function and any definitions still needed by `map` or `counted_for`.
 
 - Optionally removes inputs ports and ties their uses to a constant. Specified via `--tie-input-ports`.
 - Optionally removes output ports (`--drop-output-ports`).
@@ -791,6 +1137,167 @@ xlsynth-driver block2fn \
   --tie-input-ports "A=bits[1]:0,B=bits[4]:0b1011" \
   --drop-output-ports "unused_out" > ~/my_netlist.fn.ir
 ```
+
+### `ir-hoist`
+
+Expose named block instances for separate implementation. The input is a
+PIR package with the hierarchy intact. Each step in a dotted path matches
+the `source_name` on a block instantiation, including all replicas of an
+unrolled instantiation. For BX, use `#[instance_name("...")]` at each step
+and keep the default PIR output from `bx2ir`.
+
+- `--top <BLOCK>` overrides the package's marked top block. If no block
+  is marked, the command selects the sole block or requires `--top` to
+  choose among multiple blocks.
+- `--logic-top <NAME>` names the remaining logic.
+- `--hoists <FILE>` reads an
+  [`xlsynth.hoist.HoistConfig`](proto/hoist.proto) protobuf. Use
+  `.textproto` for a hand-written spec. The driver reads `.pb` and
+  `.proto` as binary protobuf and all other suffixes as textproto.
+  Each entry in `hoists` requires `instance_paths` relative to the selected
+  top and a binding for each non-clock port. Set `emit_block` to generate one shared
+  implementation for the listed instances. Omit it to supply their
+  implementations externally.
+- `--output-dir <DIR>` receives a version 5 `manifest.json` and one
+  `<NAME>.block.ir` file for the logic top and each distinct `emit_block`.
+- [IR output options](#ir-output-formats) apply to the emitted blocks
+  after path resolution. The default is PIR. Use
+  `--ir-format=xls-compatible` for upstream XLS tools.
+
+Each `ports` entry identifies one `instance_port` on the original child.
+Specify exactly one of these two alternatives.
+
+- `hoisted_port` creates a named port on the enclosing logic. The
+  compiler routes the signal through that port even for a direct wire.
+  Choose one name per array. These names, `--logic-top` and `emit_block`
+  must be valid identifiers in both PIR and SystemVerilog.
+- `external: true` connects the pin in the wrapper. The signal must
+  come from an original wrapper input or another external pin. The
+  compiler rejects connections that need a new logic port. It also
+  rejects `external: false`.
+
+Bind every non-clock port exactly once, including reset when present.
+Each request applies the same bindings to all its paths and replicas.
+Split paths into separate requests if they need different bindings.
+
+All hoisted pins on one net must agree on whether it is external.
+For example, if `a.out` drives `b.in`, mark both external to wire them
+directly in the wrapper. Give both a `hoisted_port` to route the signal
+through the logic instead. If the signal also feeds an adder in the
+logic, both pins need named ports. An original wrapper input such as
+reset can still drive both external pins and the existing logic input.
+
+Save the [BX pair example](../xlsynth-bx/README.md#naming-a-child-instance)
+as `pair.bx`. The following commands extract `left` and keep the other
+delay instance inside `pair_logic`. Both data pins on `left` connect
+directly to the wrapper.
+
+```shell
+xlsynth-driver bx2ir pair.bx > pair.ir
+cat > hoists.textproto <<'EOF'
+hoists {
+  instance_paths: "left"
+  ports { instance_port: "data" external: true }
+  ports { instance_port: "out" external: true }
+}
+EOF
+xlsynth-driver ir-hoist pair.ir --logic-top pair_logic \
+  --hoists hoists.textproto --output-dir out
+xlsynth-driver block2sv out/pair_logic.block.ir > out/pair_logic.sv
+```
+
+To encode the same configuration as `hoists.pb`, run this command at the
+repository root and pass `--hoists hoists.pb` to `ir-hoist`.
+
+```shell
+protoc -I xlsynth-driver/proto --encode=xlsynth.hoist.HoistConfig hoist.proto \
+  < hoists.textproto > hoists.pb
+```
+
+#### Wiring manifest
+
+Both input encodings produce the same version 5 JSON manifest.
+Use `out/manifest.json` to reconnect the extracted instances.
+
+- `top` names the root entry in `modules`.
+- `models` gives each original block's clock and data ports, including
+  their PIR types, packed widths in bits and directions.
+- `modules` describes each emitted implementation. Its `model` identifies
+  the original interface. Wire each data port in `logic_ports` to the net
+  of the same name. Use `output_drivers` for wrapper outputs driven
+  directly by hoisted children.
+- Each module's `instances` list gives the selected children, their
+  clock and data connections, and their `emitted_block` when present.
+  Supply an external implementation of the child's `model` otherwise.
+
+The original `pair.ir` remains available for simulation or another hoist.
+See the [BX wiring example](../xlsynth-bx/README.md#selecting-named-instances-for-hoisting)
+for nested hoists and shared implementations.
+
+#### Replicated ports in the manifest
+
+Each record in `modules[...].instances` identifies a concrete instance by
+`path` and its source site by `instance_path`, both relative to the emitted
+module. At each replicated step, `ir-hoist` infers the shape from the
+`source_replica_index` values for that source name in the parent block.
+It concatenates the shapes and indices along the path, outermost first,
+to produce `replica_shape` and `replica_indices` in the manifest. It omits
+both fields when the path has no replicated steps.
+
+In the [nested BX example](tests/ir_hoist_cli.rs) in
+`replica_dimensions_follow_the_path_across_blocks`, a loop instantiates
+three copies of `lane` and each lane instantiates two copies of `tap`.
+This request selects all six instances.
+
+```textproto
+hoists {
+  instance_paths: "lane.tap"
+  ports { instance_port: "x" hoisted_port: "tap_input" }
+  ports { instance_port: "out" hoisted_port: "tap_output" }
+}
+```
+
+Each tap receives a distinct computed byte and returns a byte to the
+logic, so the emitted block has one array port per pin.
+
+```systemverilog
+output logic [2:0][1:0][7:0] tap_input,
+input  logic [2:0][1:0][7:0] tap_output
+```
+
+The following fields describe the first tap in the second lane.
+
+```json
+{
+  "instance_path": "lane.tap",
+  "path": ["lane_1", "tap_0"],
+  "replica_shape": [3, 2],
+  "replica_indices": [1, 0],
+  "connections": {
+    "x": {"port": "tap_input", "indices": [1, 0]},
+    "out": {"port": "tap_output", "indices": [1, 0]}
+  }
+}
+```
+
+In version 5, values in `connections` and `output_drivers` are either
+whole-net strings or indexed connections as above. Apply the indices
+left to right. Element `[0][0]` occupies the least significant byte and
+`[1][0]` occupies bits 23 through 16. Use the recorded indices to wire
+the array, independent of declaration order.
+
+For each pin of a source path, `ir-hoist` gathers distinct signals
+into an array with up to 64 replica dimensions. When one computed
+value drives that pin on every replica, one shared port carries the
+value. A named array can mix direct wires and computed values. Each
+feedthrough occupies its normal replica index. Use `external: true`
+only if the wrapper can connect every replica directly. The command
+rejects a driver shared by only a subset of replicas on a named port.
+
+Choose valid XLS IR and SystemVerilog identifiers that avoid existing
+names in the enclosing module. Pins that share a promoted signal must
+use the same name. Two arrays can share a name only if their shapes
+match and every corresponding element has the same driver.
 
 ### `block2sv`: Block IR to SystemVerilog
 
@@ -1737,6 +2244,9 @@ Converts the selected XLS IR member to a native `SequentialGateFn`. If the
 selected member is a function, the result has no clock or registers. If it is
 a block, register boundaries and its clock are preserved and the block's
 combinational transition logic is lowered into the stored transition function.
+Block lowering resolves retained calls, including maps and counted loops,
+before building the transition function. Expansion is limited to 16,777,216 added
+nodes in the flattened block.
 `--top` may name either kind of member.
 
 - By default a text `.g8r` design beginning with `g8r_v4` is sent to **stdout**.
@@ -2421,7 +2931,10 @@ xlsynth-driver g8r-critical-path-table my_module.g8r my_module.ir --group-by-opc
 
 ### `ir-round-trip`
 
-Parses an IR file and writes it back to stdout. Useful for validating round-trip stability and (optionally) removing position metadata.
+Parses a package or standalone block and writes it back to stdout. The
+[IR output formats](#ir-output-formats) control how to emit the parsed IR.
+For packages, parsing recovers generated FFI wrappers before applying the
+selected format.
 
 - Positional arguments: `<ir_input_file>`
 - Option:
@@ -2485,7 +2998,7 @@ DSLX warnings and errors appear on **stderr**.
 Optional optimization:
 
 - `--opt=true` – run the IR optimizer before emitting. When set, `--dslx_top` becomes required.
-- `--aug-opt=true|false` – use the [augmented optimizer](../xlsynth-aug-opt/docs/aug_opt.md) “opt sandwich” when `--opt=true` (default: `false`).
+- `--aug-opt=true|false` – use the [augmented optimizer](../xlsynth-pir-opt/docs/aug_opt.md) “opt sandwich” when `--opt=true` (default: `false`).
 
 Additional flags:
 
@@ -2667,10 +3180,11 @@ Requires `--top <NAME>` to select the entry point.
   - `--aug-opt-recover-split-adders=true|false` – control split-adder recovery
     within aug-opt (default: `true`); useful for comparing mappings in the same build.
 
-With `--aug-opt=true`, `xlsynth-aug-opt` applies local PIR rewrites between XLS
-optimization passes. See the [optimizer guide](../xlsynth-aug-opt/docs/aug_opt.md)
-for the rewrites and the
-[crate README](../xlsynth-aug-opt/README.md) for direct library use.
+With `--aug-opt=true`, `xlsynth-pir-opt` applies local PIR rewrites before and
+between XLS optimization passes. The driver supplies g8r gate cost estimates.
+See the [optimizer guide](../xlsynth-pir-opt/docs/aug_opt.md) for the rewrites
+and the [crate README](../xlsynth-pir-opt/README.md#augmented-optimization)
+for direct library use.
 
 ### `ir-inline`: inline into the selected top function
 
@@ -2700,157 +3214,6 @@ xlsynth-driver --toolchain ~/xlsynth-toolchain.toml ir-inline \
   --unroll=true
 ```
 
-### `ir-mcmc-opt`: optimize PIR IR with MCMC
-
-Runs the PIR MCMC optimizer and emits optimization artifacts to an output
-directory (`best.ir`, `best.opt.ir`, `best.g8r`, `best.stats.json`,
-`orig.ir`, `orig.opt.ir`, `orig.g8r`, `orig.stats.json`,
-`trajectory.cNNN.jsonl`). Supported unconstrained runs also emit
-a minimizable raw winning-provenance artifact under `winning-lineage/`
-(`manifest.json` plus inspectable raw state packages in `states/`).
-
-This subcommand is the user-facing CLI for PIR MCMC optimization.
-
-- Required:
-  - `<input_path>` – input PIR `.ir` file.
-  - `-n, --iters <ITERS>` – MCMC iterations.
-- Common options:
-  - `-o, --output <OUTPUT_DIR>` – artifact directory (temporary directory if omitted).
-  - `--top <TOP>` – optional top override, matching `ir2g8r`.
-  - `--metric <nodes|g8r-nodes|g8r-nodes-times-depth|g8r-nodes-times-depth-times-toggles|g8r-le-graph|g8r-le-graph-times-nodes|g8r-le-graph-times-product|g8r-weighted-switching|g8r-nodes-times-weighted-switching-no-depth-regress|g8r-post-and-nodes|g8r-post-and-nodes-times-depth|g8r-post-and-nodes-times-depth-times-toggles|g8r-post-le-graph|g8r-post-le-graph-times-and-nodes|g8r-post-le-graph-times-product|g8r-post-weighted-switching|g8r-post-and-nodes-times-weighted-switching-no-depth-regress>` – objective (default: `nodes`).
-  - `--extension-costing-mode <preserve|desugar>` – controls how PIR extension ops are projected before XLS optimization and g8r costing (default: `preserve`). Use `desugar` when the run should score and record best artifacts through standard non-extension XLS IR, which is more source-grounded for DSLX follow-up.
-  - `--g8r-postprocess-program <PATH>` – external postprocessor for the `g8r-post-*` metric family. It is invoked as `<PATH> <input.aig> --output-path <output.aig>`, where the input is binary AIGER and the output may be ASCII or binary AIGER. Diagnostics should go to stderr.
-  - Gate-lowering flags are shared with `ir2g8r` / `ir2gates`, with the same defaults: `--fold`, `--hash`, `--track-pir-node-ids`, `--enable-rewrite-carry-out`, `--enable-rewrite-prio-encode`, `--enable-rewrite-nary-add`, `--enable-rewrite-mask-low`, `--enable-formal-array-alias-analysis`, `--unsafe-gatify-gate-operation`, `--adder-mapping`, `--mul-adder-mapping`, `--fraig`, `--reassociation`, `--cut-db-rewrite`, `--cut-db-enable-large-cone-bottom-up-rewrite`, `--max-fraig-sim-samples`, `--gate-formal-backend`, `--cadical-terminate-limit`, `--compute-graph-logical-effort`, `--graph-logical-effort-beta1`, `--graph-logical-effort-beta2`, `--toggle-sample-count`, and `--toggle-seed`.
-  - `--verify-origin-alignment` – rerun the exact scored origin package through the external canonical flow (`ir2g8r`, optional postprocessor, then `aig-stats`) and compare it with the in-process MCMC origin score. It writes that `scored.ir`, the exact commands, plus `raw.*`, `post.*`, and `comparison.json` artifacts under `<output>/origin-alignment/`.
-  - `--max-delay <LEVELS>` – optional hard cap on gate depth for gate-based objectives. It applies to raw `g8r_depth` for `g8r-*` metrics and postprocessed depth for `g8r-post-*` metrics. When the starting design violates the cap, the search runs in feasibility-first mode until it reaches the feasible region.
-  - `--max-area <GATES>` – optional hard cap on gate count for gate-based objectives. It applies to raw `g8r_nodes` for `g8r-*` metrics and postprocessed AND-node count for `g8r-post-*` metrics.
-  - At most one of `--max-delay` and `--max-area` may be specified. `--max-area` is also incompatible with `g8r-nodes-times-weighted-switching-no-depth-regress` and `g8r-post-and-nodes-times-weighted-switching-no-depth-regress`, because those objectives already impose a depth cap.
-  - `--toggle-stimulus <IRVALS_PATH>` – `.irvals` file containing one positional tuple or named argument set per line; named entries must exactly match the selected IR function's parameter names. This is required for toggle/stimulus-based metrics (`g8r-nodes-times-depth-times-toggles`, `g8r-weighted-switching`, `g8r-nodes-times-weighted-switching-no-depth-regress`, `g8r-post-and-nodes-times-depth-times-toggles`, `g8r-post-weighted-switching`, and `g8r-post-and-nodes-times-weighted-switching-no-depth-regress`) and invalid with other metrics.
-  - `--switching-beta1 <BETA1>` – linear load coefficient for weighted-switching objectives (default: `1.0`).
-  - `--switching-beta2 <BETA2>` – quadratic load coefficient for weighted-switching objectives (default: `0.0`).
-  - `--switching-primary-output-load <LOAD>` – additional load per primary-output use for weighted-switching objectives (default: `1.0`).
-  - `--threads <THREADS>` – number of parallel chains (default: host CPU count).
-  - `--chain-strategy <independent|explore-exploit>` – multi-chain policy (default: `independent`).
-  - `--checkpoint-iters <N>` – synchronization/checkpoint interval (default: `5000`).
-  - `--progress-iters <N>` – progress log interval; `0` disables (default: `1000`).
-  - `-S, --seed <SEED>` – RNG seed (default: `1`).
-  - `--initial-temperature <TEMP>` – MCMC initial temperature (default: `5.0`).
-  - `--formal-oracle <true|false>` – enable formal equivalence oracle (default: `true`).
-
-Example:
-
-```shell
-xlsynth-driver ir-mcmc-opt my_design.ir \
-  --iters 20000 \
-  --metric g8r-nodes-times-depth \
-  --extension-costing-mode desugar \
-  --threads 8 \
-  --output /tmp/pir-mcmc-artifacts
-```
-
-Postprocessed-g8r example:
-
-```shell
-xlsynth-driver ir-mcmc-opt my_design.ir \
-  --iters 20000 \
-  --metric g8r-post-and-nodes-times-depth \
-  --g8r-postprocess-program ./g8r-abc \
-  --threads 8 \
-  --output /tmp/pir-mcmc-artifacts
-```
-
-When `--g8r-postprocess-program` is set, the artifact directory also includes
-postprocessed AIGER snapshots and stats such as `orig.post.aig`,
-`orig.post.stats.json`, `best.post.aig`, and `best.post.stats.json`.
-
-Toggle-aware objective example:
-
-```shell
-xlsynth-driver ir-mcmc-opt my_design.ir \
-  --iters 20000 \
-  --metric g8r-nodes-times-depth-times-toggles \
-  --toggle-stimulus my_design.irvals \
-  --threads 8 \
-  --output /tmp/pir-mcmc-artifacts
-```
-
-Weighted switching + node-count objective (without depth regression) example:
-
-```shell
-xlsynth-driver ir-mcmc-opt my_design.ir \
-  --iters 20000 \
-  --metric g8r-nodes-times-weighted-switching-no-depth-regress \
-  --toggle-stimulus my_design.irvals \
-  --switching-beta1 1.0 \
-  --switching-beta2 0.0 \
-  --switching-primary-output-load 1.0 \
-  --threads 8 \
-  --output /tmp/pir-mcmc-artifacts
-```
-
-Area minimization under a delay cap example:
-
-```shell
-xlsynth-driver ir-mcmc-opt my_design.ir \
-  --iters 20000 \
-  --metric g8r-nodes \
-  --max-delay 180 \
-  --threads 8 \
-  --output /tmp/pir-mcmc-artifacts
-```
-
-Only newly recorded unconstrained runs can be minimized. Explicit area/delay
-caps and objectives with implicit feasibility caps still run normally, but do
-not emit `winning-lineage/`.
-
-### `ir-mcmc-minimize`: minimize stored PIR MCMC winning provenance
-
-Loads the `winning-lineage/` provenance artifact from a previous `ir-mcmc-opt` output
-directory and emits minimized witness artifacts to a separate directory.
-Schema 5 records whether bottom-up area rewriting was enabled when the run scored
-its circuits. For schema 4 manifests that omit this setting, the minimizer
-disables the bottom-up pass.
-
-- Required:
-  - `<run_dir>` - prior `ir-mcmc-opt` output directory containing `winning-lineage/`.
-  - `-o, --output <OUTPUT_DIR>` - directory for minimized witness artifacts.
-- Prefix mode:
-  - `--retain-win-fraction <FRACTION>` - select the earliest historical prefix that retains the requested fraction of the discovered objective win, in `[0, 1]`.
-- Guided frontier mode:
-  - `--budget-step <N>` - provenance-action spacing for requested budgets.
-  - `--max-actions <N>` - largest requested provenance-action budget.
-  - `--rollouts-per-budget <N>` - guided short rollouts attempted per requested budget.
-  - `--seed <SEED>` - optional frontier RNG seed override; defaults to the source artifact seed.
-  - `--witness-kind-boost <BOOST>` - extra proposal weight per occurrence of a transform kind in the long witness (default: `4.0`).
-  - `--proposal-attempts-per-rewrite <N>` - proposal-attempt cap per accepted rewrite in each rollout (default: `64`).
-- External-postprocessor artifacts:
-  - `--allow-artifact-postprocess-program` - opt in to executing the external g8r postprocessor path recorded in `winning-lineage/manifest.json`. Required when minimizing a run produced with `--g8r-postprocess-program`.
-
-Prefix example:
-
-```shell
-xlsynth-driver ir-mcmc-minimize /tmp/pir-mcmc-artifacts \
-  --retain-win-fraction 0.8 \
-  --output /tmp/pir-mcmc-minimized
-```
-
-Guided frontier example:
-
-```shell
-xlsynth-driver ir-mcmc-minimize /tmp/pir-mcmc-artifacts \
-  --budget-step 4 \
-  --max-actions 16 \
-  --rollouts-per-budget 256 \
-  --output /tmp/pir-mcmc-frontier
-```
-
-Prefix mode writes `witness.ir`, `witness.opt.ir`, `witness.g8r`,
-`witness.stats.json`, and `summary.json`. Guided frontier mode writes one
-`budget-NNNN/` witness subtree per requested budget plus a top-level
-`summary.json` comparing the guided result against the historical-prefix
-baseline at each budget. Frontier search currently supports only objectives that
-can be recomputed from the durable artifact without external stimulus.
-
 ### `ir2pipeline`: IR to pipelined Verilog
 
 Produces a pipelined SystemVerilog design from an IR file. The generated code
@@ -2860,7 +3223,7 @@ files is reported on **stderr**.
 Optional optimization:
 
 - `--opt=true` – optimize the IR before scheduling/codegen.
-- `--aug-opt=true|false` – use the [augmented optimizer](../xlsynth-aug-opt/docs/aug_opt.md) “opt sandwich” when `--opt=true` (default: `false`).
+- `--aug-opt=true|false` – use the [augmented optimizer](../xlsynth-pir-opt/docs/aug_opt.md) “opt sandwich” when `--opt=true` (default: `false`).
 
 Extern-Verilog policy:
 
@@ -2879,7 +3242,7 @@ All the usual code-gen flags (e.g., `--use_system_verilog`, `--add_invariant_ass
 Optional optimization:
 
 - `--opt=true` – optimize the IR before code generation.
-- `--aug-opt=true|false` – use the [augmented optimizer](../xlsynth-aug-opt/docs/aug_opt.md) “opt sandwich” when `--opt=true` (default: `false`).
+- `--aug-opt=true|false` – use the [augmented optimizer](../xlsynth-pir-opt/docs/aug_opt.md) “opt sandwich” when `--opt=true` (default: `false`).
 
 Extern-Verilog policy:
 
@@ -3384,7 +3747,12 @@ Notes:
 
 ### `ir-localized-eco`
 
-Computes a localized ECO diff (old → new) between two IR functions and emits a JSON edit list plus a brief summary. Optionally writes outputs to a directory and runs quick interpreter sanity checks.
+Computes a localized ECO between two combinational blocks or two IR functions.
+The command expands `invoke`, `map` and `counted_for` on each side before
+comparing graphs, so edits inside same-named helpers affect the patch. The
+patched block stands alone. For function inputs, the patched package contains
+only the selected entry function. Expansion is limited to 16,777,216 additional
+IR nodes per side.
 
 - Positional arguments: `<old.ir> <new.ir>`
 - Entry-point selection (optional): `--old_ir_top <NAME>` and `--new_ir_top <NAME>`; if omitted, the package `top` or first function is used on each side.
@@ -3946,6 +4314,8 @@ invoke Lean.
 ### `g8r-lean-check`
 
 Runs a supplied Lean proof body against a directory from `g8r-lean-prepare`.
+See [Writing Lean proofs](../xlsynth-lean/README.md#writing-lean-proofs)
+for guidance on choosing tactics.
 
 ```shell
 xlsynth-driver g8r-lean-check \

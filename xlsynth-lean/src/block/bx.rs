@@ -9,17 +9,18 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use xlsynth_bx::{
-    CheckedModule, ImportOptions, LinkedStructs, ResetBehavior,
+    CheckedModule, ImportOptions, LinkedStructs, LinkedTypes, ResetBehavior,
     ast::{Module, Stmt, StructArgument, StructDef, Type},
     check::CheckedStmtKind,
 };
 use xlsynth_pir::ir;
 
+use super::helper_types::ImportedType;
 use super::source_types::{
-    SourceType, StatefulInterface, StructField, TypeDecl, resolve_aliases, source_shape,
-    split_dslx_name,
+    EnumMember, SourceType, StatefulInterface, StructField, TypeDecl, TypeUse, resolve_aliases,
+    source_shape, split_dslx_name,
 };
-use super::{BlockContext, LeanBlockBundle, readable, select_block};
+use super::{BlockContext, LeanBlockBundle, project, readable, select_block};
 
 /// A checked BX module and its linked block IR, from the same compilation.
 ///
@@ -100,6 +101,12 @@ pub fn compile_bx_with_dslx(
     })
 }
 
+fn independent_import(owner: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "DSLX module '{owner}' was checked independently by the supplied DSLX module and BX imports; use one source for '{owner}' (remove the redundant BX use and call the supplied helper via extern, or omit the separate DSLX input)"
+    )
+}
+
 /// A written annotation and the struct application that binds its type
 /// parameters.
 #[derive(Clone, Copy)]
@@ -148,14 +155,54 @@ impl<'a> WrittenFields<'a> {
     }
 }
 
-impl CompiledBx {
+/// Pair the written annotation at each use with its concrete checked type.
+/// The same lookup and specialization rules apply before and after lowering.
+pub(super) struct BxTypes<'a> {
+    pub(super) checked: &'a CheckedModule,
+    pub(super) source: &'a Module,
+    pub(super) imports: Option<&'a LinkedTypes>,
+    pub(super) type_use: TypeUse,
+}
+
+impl BxTypes<'_> {
+    pub(super) fn collect(
+        &self,
+        checked: &Type,
+        written: Option<&Type>,
+        declarations: &mut Vec<TypeDecl>,
+    ) -> Result<SourceType> {
+        bx_type(
+            checked,
+            written.map(WrittenType::new),
+            self,
+            declarations,
+            false,
+        )
+    }
+
+    /// Use the written alias when available and the checked struct otherwise.
+    fn imported_type(
+        &self,
+        ty: &Type,
+        written: Option<WrittenType<'_>>,
+    ) -> Option<ImportedType<'_>> {
+        let imports = self.imports?;
+        if let Some(source) = written.and_then(|w| imports.get(w.ty, ty)) {
+            return Some(ImportedType::Written(source));
+        }
+        let (record, names) = imports.checked_struct(ty)?;
+        Some(ImportedType::Struct(record, names))
+    }
+
     /// Follow transparent BX aliases back to the spelling used at their
     /// declaration. Distinct DSLX aliases can share one checked BX layout.
     fn written_type<'a>(&'a self, mut written: WrittenType<'a>) -> WrittenType<'a> {
         while let Type::Named(name) = written.ty {
             if let Some(argument) = written.scope.and_then(|scope| scope.argument(name)) {
                 written = argument;
-            } else if let Some(alias) = self.source.type_aliases.iter().find(|a| a.name == *name) {
+            } else if self.type_use == TypeUse::Readable
+                && let Some(alias) = self.source.type_aliases.iter().find(|a| a.name == *name)
+            {
                 written = WrittenType::new(&alias.ty);
             } else {
                 break;
@@ -163,7 +210,9 @@ impl CompiledBx {
         }
         written
     }
+}
 
+impl CompiledBx {
     /// Borrow the warnings from checking the BX source that produced this
     /// package.
     ///
@@ -186,29 +235,22 @@ impl CompiledBx {
     /// the same Lean path and independently checked copies of a DSLX
     /// module. Multiple BX imports from a shared checked graph may refer to
     /// the same declaration.
+    ///
+    /// This interface emits five files for one leaf. To import individual
+    /// models for connected blocks, use [`Self::emit_readable_project`].
     pub fn emit_readable(&self, block_name: Option<&str>) -> Result<LeanBlockBundle> {
         let graph = select_block(&self.package, block_name)?;
+        ensure!(
+            graph.instantiations.is_empty(),
+            "block instances require a Lean project; use emit_readable_project or --project-dir"
+        );
         let mut block = BlockContext::new(&self.package, graph)?;
-        let (mut declarations, mut interface) = self.readable_interface(&block)?;
-        let independent = |owner: &str| {
-            anyhow::anyhow!(
-                "DSLX module '{owner}' was checked independently by the supplied DSLX module and BX imports; use one source for '{owner}' (remove the redundant BX use and call the supplied helper via extern, or omit the separate DSLX input)"
-            )
-        };
-        let mut external = BTreeSet::new();
+        let (mut declarations, mut interface) = self.readable_interface(&block, false)?;
+        let (bx_imports, mut external) = self.check_imports(&declarations)?;
         if let Some(link) = &self.dslx {
-            let mut bx_imports = self.imported_modules.clone();
-            bx_imports.extend(declarations.iter().filter_map(|decl| {
-                split_dslx_name(decl.name()).map(|(owner, _)| owner.to_owned())
-            }));
-            link.module.collect_import_subjects(&mut external);
-            external.insert(link.module.get_module().get_name());
-            if let Some(owner) = bx_imports.intersection(&external).next() {
-                return Err(independent(owner));
-            }
             link.add_signatures(&block, &mut declarations, &mut interface, |owner| {
                 if bx_imports.contains(owner) {
-                    return Err(independent(owner));
+                    return Err(independent_import(owner));
                 }
                 external.insert(owner.to_owned());
                 Ok(())
@@ -217,12 +259,106 @@ impl CompiledBx {
         for link in &self.imports {
             link.add_signatures(&block, &mut declarations, &mut interface, |owner| {
                 if external.contains(owner) {
-                    return Err(independent(owner));
+                    return Err(independent_import(owner));
                 }
                 Ok(())
             })?;
         }
         super::helper_types::qualify_ambiguous_helpers(&mut interface.helpers);
+        self.check_declarations(&declarations, &interface)?;
+        // Imports can link the same specialization under several IR symbols.
+        // Emit its first body in dependency order; every symbol still has
+        // its checked signature and resolves to that same source definition.
+        let mut definitions = BTreeSet::new();
+        block.helpers.retain(|function| {
+            interface
+                .helpers
+                .get(&function.name)
+                .is_none_or(|signature| definitions.insert(&signature.source_name))
+        });
+        readable::emit(&block, &declarations, &interface)
+    }
+
+    /// Exclude independently checked copies of a DSLX source, including
+    /// imports reached through a named interface field.
+    fn check_imports(
+        &self,
+        declarations: &[TypeDecl],
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let mut external = BTreeSet::new();
+        let mut bx_imports = BTreeSet::new();
+        if let Some(link) = &self.dslx {
+            bx_imports.clone_from(&self.imported_modules);
+            bx_imports.extend(declarations.iter().filter_map(|decl| {
+                split_dslx_name(decl.name()).map(|(owner, _)| owner.to_owned())
+            }));
+            link.module.collect_import_subjects(&mut external);
+            external.insert(link.module.get_module().get_name());
+            if let Some(owner) = bx_imports.intersection(&external).next() {
+                return Err(independent_import(owner));
+            }
+        }
+        Ok((bx_imports, external))
+    }
+
+    /// Restrict a project to checked interface declarations. Internal helper
+    /// calls remain physical and do not introduce source declarations.
+    pub(super) fn project_interface(
+        &self,
+        block: &BlockContext<'_>,
+    ) -> Result<(Vec<TypeDecl>, StatefulInterface)> {
+        let (mut declarations, mut interface) = self.readable_interface(block, true)?;
+        // The concrete symbol's numeric suffix depends on which parent was
+        // compiled first. Retain the owner and template as source identity.
+        let template = self
+            .checked
+            .blocks()
+            .iter()
+            .find(|b| b.name == interface.block_name)
+            .context("missing checked block specialization")?;
+        interface.block_name.clone_from(&template.source_name);
+        self.check_imports(&declarations)?;
+        self.name_shared_types(&mut declarations, &mut interface)?;
+        self.check_declarations(&declarations, &interface)?;
+        Ok((declarations, interface))
+    }
+
+    /// Resolve fields, aliases and physical shapes using the checked keys
+    /// first. Only then switch declarations and references to shared names.
+    fn name_shared_types(
+        &self,
+        declarations: &mut [TypeDecl],
+        interface: &mut StatefulInterface,
+    ) -> Result<()> {
+        let mut names = BTreeMap::new();
+        for decl in declarations.iter_mut() {
+            if let TypeDecl::Struct { name, .. } = decl
+                && let Some(shared) = self
+                    .imported_structs
+                    .bx_specialization_name(name, &self.module_name)
+                    .map_err(anyhow::Error::msg)?
+                && shared != *name
+            {
+                names.insert(std::mem::replace(name, shared.clone()), shared);
+            }
+        }
+        if !names.is_empty() {
+            interface.visit_nominal_types(declarations, |ty| {
+                if let SourceType::Struct { name } = ty
+                    && let Some(shared) = names.get(name)
+                {
+                    name.clone_from(shared);
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn check_declarations(
+        &self,
+        declarations: &[TypeDecl],
+        interface: &StatefulInterface,
+    ) -> Result<()> {
         // Root and library BX keys are distinct from qualified DSLX keys,
         // but both languages can declare the same name in the same Lean
         // namespace.
@@ -255,17 +391,47 @@ impl CompiledBx {
                 "duplicate source declaration '{owner}::{local}' in BX '{owner}.bx' and DSLX '{owner}.x'; rename one declaration"
             );
         }
-        // Imports can link the same specialization under several IR symbols.
-        // Emit its first body in dependency order; every symbol still has
-        // its checked signature and resolves to that same source definition.
-        let mut definitions = BTreeSet::new();
-        block.helpers.retain(|function| {
-            interface
-                .helpers
-                .get(&function.name)
-                .is_none_or(|signature| definitions.insert(&signature.source_name))
-        });
-        readable::emit(&block, &declarations, &interface)
+        Ok(())
+    }
+
+    /// Emit importable physical and typed models for a checked block and all
+    /// its concrete descendants, including when the selected block is a leaf.
+    ///
+    /// The selected name is an IR symbol, as in [`Self::emit_readable`].
+    /// Model names use the local BX specialization so a library block can
+    /// also be compiled on its own. Conflicting names or missing checked
+    /// child declarations are errors. Internal calls use physical helpers.
+    pub fn emit_readable_project(&self, block_name: Option<&str>) -> Result<LeanBlockBundle> {
+        self.emit_readable_project_as(block_name, &BTreeMap::new())
+    }
+
+    /// Override the shared name of selected linked IR symbols. For example,
+    /// two compilations can choose different local suffixes for the same
+    /// generic specialization. Both can be mapped to `Delay8`. Sharing
+    /// still requires equal physical and typed declarations and dependencies.
+    pub fn emit_readable_project_as(
+        &self,
+        block_name: Option<&str>,
+        shared_names: &BTreeMap<String, String>,
+    ) -> Result<LeanBlockBundle> {
+        let graph = select_block(&self.package, block_name)?;
+        let mut names: BTreeMap<_, _> = self
+            .checked
+            .blocks()
+            .iter()
+            .map(|block| {
+                let local = xlsynth_bx::library_item(&block.name)
+                    .map_or(block.name.as_str(), |(_, local)| local);
+                (
+                    self.block_symbols.ir_name(&block.name).to_owned(),
+                    local.to_owned(),
+                )
+            })
+            .collect();
+        names.extend(shared_names.clone());
+        let models = project::emit_raw_models(&self.package, graph, &names)?;
+        models.check_names(shared_names, graph)?;
+        readable::emit_project(self, models)
     }
 
     /// Match written BX types to checked ports and registers in physical
@@ -273,9 +439,10 @@ impl CompiledBx {
     ///
     /// Port names distinguish equal-width fields whose order affects the Lean
     /// result.
-    pub(super) fn readable_interface(
+    fn readable_interface(
         &self,
         block: &BlockContext<'_>,
+        shared: bool,
     ) -> Result<(Vec<TypeDecl>, StatefulInterface)> {
         let graph = &block.graph;
         let checked = self
@@ -288,7 +455,7 @@ impl CompiledBx {
             .source
             .blocks
             .iter()
-            .find(|block| block.name == checked.name)
+            .find(|block| block.name == checked.source_name)
             .with_context(|| format!("block {} has no checked BX declaration", graph.name))?;
         ensure!(
             source.clock.as_deref() == graph.clock_port_name(),
@@ -330,14 +497,21 @@ impl CompiledBx {
                 .collect()
         };
         let ports = |port| (graph.port_name(port), graph.port_type(port));
+        let types = BxTypes {
+            checked: &self.checked,
+            source: &self.source,
+            imports: Some(&self.imported_structs),
+            type_use: TypeUse::Readable,
+        };
         let read_type = |kind: &str,
                          name: &str,
                          ty: &Type,
-                         written: WrittenType<'_>,
+                         written: Option<WrittenType<'_>>,
                          decls: &mut Vec<TypeDecl>| {
             Ok((
                 name.to_owned(),
-                bx_type(ty, written, self, decls).with_context(|| format!("BX {kind} {name}"))?,
+                bx_type(ty, written, &types, decls, shared)
+                    .with_context(|| format!("BX {kind} {name}"))?,
             ))
         };
         let inputs = check(
@@ -357,7 +531,7 @@ impl CompiledBx {
                         "input",
                         name,
                         ty,
-                        WrittenType::new(written),
+                        Some(WrittenType::new(written)),
                         &mut declarations,
                     )
                 })
@@ -375,21 +549,22 @@ impl CompiledBx {
                 _ => None,
             })
             .collect();
+        let checked_registers = checked.statements.iter().filter_map(|s| match &s.kind {
+            CheckedStmtKind::Reg {
+                name, ir_name, ty, ..
+            } => Some((name, ir_name.as_deref().unwrap_or(name), ty)),
+            _ => None,
+        });
         let registers = check(
             "register",
-            checked
-                .statements
-                .iter()
-                .filter_map(|s| match &s.kind {
-                    CheckedStmtKind::Reg { name, ty, .. } => Some((name, ty)),
-                    _ => None,
-                })
-                .map(|(name, ty)| {
+            checked_registers
+                .clone()
+                .map(|(name, ir_name, ty)| {
                     read_type(
                         "register",
-                        name,
+                        ir_name,
                         ty,
-                        WrittenType::new(written_registers.get(name).copied().unwrap_or(ty)),
+                        written_registers.get(name).copied().map(WrittenType::new),
                         &mut declarations,
                     )
                 })
@@ -402,13 +577,21 @@ impl CompiledBx {
             &declarations,
         )?
         .into_iter()
+        .zip(checked_registers)
+        .map(|((ir_name, source_type), (name, _, _))| {
+            (
+                ir_name,
+                StructField {
+                    name: name.clone(),
+                    source_type,
+                },
+            )
+        })
         .collect();
-        let written_result = self.written_type(WrittenType::new(&source.result));
-        let outputs = if let Some(import) = self
-            .imported_structs
-            .get(written_result.ty, &checked.result)
-        {
-            let ty = super::helper_types::imported_struct(import, &mut declarations)?;
+        let written_result = types.written_type(WrittenType::new(&source.result));
+        let imported_result = types.imported_type(&checked.result, Some(written_result));
+        let outputs = if let Some(import) = imported_result {
+            let ty = import.collect(TypeUse::Readable, &mut declarations)?;
             let SourceType::Struct { name } = resolve_aliases(&ty, &declarations)? else {
                 bail!("expected imported BX result struct {}", source.result);
             };
@@ -424,16 +607,19 @@ impl CompiledBx {
                 .map(|f| (f.name.clone(), f.source_type.clone()))
                 .collect()
         } else {
-            let fields = self.written_fields(written_result);
+            let fields = types.written_fields(written_result);
             checked
                 .output_ports
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
                     let written = match (written_result.ty, &fields) {
-                        (Type::Tuple(items), _) => WrittenType::new(&items[i]),
-                        (_, Some(fields)) => fields.field(i),
-                        _ => written_result,
+                        (Type::Tuple(items), _) => Some(WrittenType::new(&items[i])),
+                        (_, Some(fields)) => Some(fields.field(i)),
+                        // An imported tuple alias has no BX annotation for
+                        // each of the output pins into which it was split.
+                        _ if matches!(checked.result, Type::Tuple(_)) => None,
+                        _ => Some(written_result),
                     };
                     read_type("output", &p.name, &p.ty, written, &mut declarations)
                 })
@@ -452,7 +638,7 @@ impl CompiledBx {
             declarations,
             StatefulInterface {
                 bx_module: self.module_name.clone(),
-                block_name: source.name.clone(),
+                block_name: checked.name.clone(),
                 inputs,
                 registers,
                 outputs,
@@ -460,7 +646,9 @@ impl CompiledBx {
             },
         ))
     }
+}
 
+impl BxTypes<'_> {
     /// Find a BX struct's written fields in declaration order, including for
     /// templates.
     fn written_fields<'a>(&'a self, application: WrittenType<'a>) -> Option<WrittenFields<'a>> {
@@ -489,15 +677,61 @@ impl CompiledBx {
 /// at each imported field, tuple member, or array element.
 fn bx_type(
     ty: &Type,
-    written: WrittenType<'_>,
-    module: &CompiledBx,
+    written: Option<WrittenType<'_>>,
+    module: &BxTypes<'_>,
     declarations: &mut Vec<TypeDecl>,
+    shared: bool,
 ) -> Result<SourceType> {
-    let written = module.written_type(written);
-    if let Some(import) = module.imported_structs.get(written.ty, ty) {
-        return super::helper_types::imported_struct(import, declarations);
+    let written = written.map(|w| module.written_type(w));
+    if module.type_use == TypeUse::Contract
+        && let Some(Type::Named(name)) = written.map(|w| w.ty)
+        && let Some(alias) = module.source.type_aliases.iter().find(|a| a.name == *name)
+    {
+        if !declarations.iter().any(|decl| decl.name() == name) {
+            let target = bx_type(
+                ty,
+                Some(WrittenType::new(&alias.ty)),
+                module,
+                declarations,
+                shared,
+            )?;
+            declarations.push(TypeDecl::Alias {
+                name: name.clone(),
+                target,
+            });
+        }
+        return Ok(SourceType::Alias { name: name.clone() });
+    }
+    if let Some(import) = module.imported_type(ty, written) {
+        return import.collect(module.type_use, declarations);
     }
     Ok(match ty {
+        Type::Bits { width, .. } if module.type_use == TypeUse::Contract => {
+            SourceType::Bits { width: *width }
+        }
+        Type::Enum { name, width, .. } if module.type_use == TypeUse::Contract => {
+            if !declarations.iter().any(|decl| decl.name() == name) {
+                let decl = module
+                    .checked
+                    .enums()
+                    .get(name)
+                    .with_context(|| format!("missing checked enum '{name}'"))?;
+                let members = decl
+                    .members
+                    .iter()
+                    .map(|(member, bits)| EnumMember {
+                        name: member.clone(),
+                        value: bits.clone(),
+                    })
+                    .collect();
+                declarations.push(TypeDecl::Enum {
+                    name: name.clone(),
+                    width: *width,
+                    members,
+                });
+            }
+            SourceType::Enum { name: name.clone() }
+        }
         Type::Bool
         | Type::Bits {
             signed: false,
@@ -517,19 +751,11 @@ fn bx_type(
                 .iter()
                 .enumerate()
                 .map(|(i, item)| {
-                    let written_item = match written.ty {
-                        Type::Tuple(items) => &items[i],
-                        _ => item,
-                    };
-                    bx_type(
-                        item,
-                        WrittenType {
-                            ty: written_item,
-                            ..written
-                        },
-                        module,
-                        declarations,
-                    )
+                    let annotation = written.and_then(|w| match w.ty {
+                        Type::Tuple(items) => Some(WrittenType { ty: &items[i], ..w }),
+                        _ => None,
+                    });
+                    bx_type(item, annotation, module, declarations, shared)
                 })
                 .collect::<Result<_>>()?,
         },
@@ -539,26 +765,20 @@ fn bx_type(
         | Type::MixedApplied { .. }
         | Type::TypeApplied { .. } => bail!("BX type {ty} is unsupported by readable Lean"),
         Type::Array { element, size } => {
-            let written_element = match written.ty {
-                Type::Array { element, .. } | Type::ParametricArray { element, .. } => element,
-                _ => element,
-            };
+            let annotation = written.and_then(|w| match w.ty {
+                Type::Array { element, .. } | Type::ParametricArray { element, .. } => {
+                    Some(WrittenType { ty: element, ..w })
+                }
+                _ => None,
+            });
             SourceType::Array {
-                element: Box::new(bx_type(
-                    element,
-                    WrittenType {
-                        ty: written_element,
-                        ..written
-                    },
-                    module,
-                    declarations,
-                )?),
+                element: Box::new(bx_type(element, annotation, module, declarations, shared)?),
                 size: *size,
             }
         }
         Type::Named(key) => {
             let existing = declarations.iter().position(|d| d.name() == key);
-            let written_fields = module.written_fields(written);
+            let written_fields = written.and_then(|w| module.written_fields(w));
             // A shared specialization can be reached with several spellings
             // of its type arguments. Visit each to collect all the DSLX
             // aliases.
@@ -582,16 +802,23 @@ fn bx_type(
                             name: field.name.clone(),
                             source_type: bx_type(
                                 &field.ty,
-                                written_fields
-                                    .as_ref()
-                                    .map_or(WrittenType::new(&field.ty), |fields| fields.field(i)),
+                                written_fields.as_ref().map(|fields| fields.field(i)),
                                 module,
                                 declarations,
+                                shared,
                             )
                             .with_context(|| format!("field {key}.{}", field.name))?,
                         })
                     })
                     .collect::<Result<_>>()?;
+                // Independent callers can supply different transparent aliases
+                // for one specialization. Keep the alias declarations, but
+                // give the common record the checked target field types.
+                if shared && key.contains('<') {
+                    for field in &mut fields {
+                        field.source_type = resolve_aliases(&field.source_type, declarations)?;
+                    }
+                }
                 if let Some(index) = existing {
                     let TypeDecl::Struct {
                         fields: previous, ..
@@ -716,7 +943,7 @@ block demo(clk, p: Envelope) -> Pair { p.items[u32:0] }
         )?;
         let graph = select_block(compiled.package(), Some("demo"))?;
         let (declarations, interface) =
-            compiled.readable_interface(&BlockContext::new(compiled.package(), graph)?)?;
+            compiled.readable_interface(&BlockContext::new(compiled.package(), graph)?, false)?;
         let aliases =
             ["ops::First", "ops::Second"].map(|name| SourceType::Alias { name: name.into() });
         assert_eq!(interface.outputs, aliases);
@@ -766,7 +993,7 @@ block demo(clk, x: Batch<2, ops::Packet<{4 + 4}>>) -> u8 { x.entries[u32:0].item
         )?;
         let graph = select_block(compiled.package(), Some("demo"))?;
         let (declarations, _) =
-            compiled.readable_interface(&BlockContext::new(compiled.package(), graph)?)?;
+            compiled.readable_interface(&BlockContext::new(compiled.package(), graph)?, false)?;
         assert!(declarations.iter().any(|d| d.name() == "ops::Packet<8>"));
         Ok(())
     }

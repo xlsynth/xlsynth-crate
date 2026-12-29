@@ -7,7 +7,7 @@ use xlsynth_vast::{ParameterKind, SvArgument, VastFile, VastFileType};
 #[test]
 fn bit_parameters_ports_and_array_declarations_preserve_the_two_state_keyword() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("TwoState");
+    let module = file.add_module("TwoState").unwrap();
     let logic = file.make_scalar_type();
     let bit = file.make_bit_type();
     let signed = file.make_two_state_bit_vector_type(8, true).unwrap();
@@ -76,7 +76,7 @@ fn bit_vector_casts_convert_unknown_bits_before_returning_the_target_width() {
 #[test]
 fn symbolic_bit_vector_widths_keep_their_expression_and_sign() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Symbolic");
+    let module = file.add_module("Symbolic").unwrap();
     let four = file.make_unsized_decimal_literal(4);
     let width = file.add_parameter_port(module, "WIDTH", &four).unwrap();
     let width_expression = width.to_expr();
@@ -102,7 +102,7 @@ endmodule
 #[test]
 fn bit_wire_nets_are_rejected() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Invalid");
+    let module = file.add_module("Invalid").unwrap();
     let bit = file.make_bit_type();
     let error = file.add_wire(module, "bad", &bit).unwrap_err();
     assert!(error.to_string().contains("cannot be used as a wire net"));
@@ -111,7 +111,7 @@ fn bit_wire_nets_are_rejected() {
 #[test]
 fn bit_inout_ports_are_rejected() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Invalid");
+    let module = file.add_module("Invalid").unwrap();
     let bit = file.make_bit_type();
     let array = file.make_unpacked_array_type(bit, &[2]).unwrap();
     let error = file.add_inout(module, "bad", &array).unwrap_err();
@@ -131,7 +131,7 @@ fn bit_vector_width_from_another_file_is_rejected() {
 #[test]
 fn int_wire_is_rejected() {
     let mut f = VastFile::new(VastFileType::SystemVerilog);
-    let m = f.add_module("m");
+    let m = f.add_module("m").unwrap();
     let t = f.make_int_type(true);
     let error = f.add_wire(m, "n", &t).unwrap_err();
     assert!(error.to_string().contains("cannot be used as a wire net"));
@@ -141,7 +141,7 @@ fn int_wire_is_rejected() {
 #[test]
 fn int_inout_is_rejected() {
     let mut f = VastFile::new(VastFileType::SystemVerilog);
-    let m = f.add_module("m");
+    let m = f.add_module("m").unwrap();
     let t = f.make_int_type(true);
     let error = f.add_inout(m, "n", &t).unwrap_err();
     assert!(error.to_string().contains("cannot be used as an inout net"));
@@ -152,7 +152,7 @@ fn int_inout_is_rejected() {
 #[test]
 fn logic_vector_cast_targets_four_state_logic() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let m = file.add_module("Casts");
+    let m = file.add_module("Casts").unwrap();
     let bit = file.make_two_state_bit_vector_type(4, false).unwrap();
     let logic = file.make_bit_vector_type(4, false).unwrap();
     let b = file.add_input(m, "b", &bit).unwrap();

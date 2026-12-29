@@ -24,6 +24,7 @@ mod ir_proof;
 mod local_expr;
 mod process;
 mod proof;
+mod segments;
 mod support;
 
 pub use error::{InterfaceDirection, LeanError};

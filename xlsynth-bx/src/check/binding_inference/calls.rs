@@ -7,10 +7,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::conditions::ScalarConstant;
+use super::conditions::TypedConstant;
 use super::dimensions::BuiltinWidthConstraint;
 use super::expressions::Local;
-use super::{BindingInference, BodyChecker, ImportResolver, Member, StructTable, Term};
+use super::lattice::Shape;
+use super::{BindingInference, BodyChecker, ImportResolver, Member, StructTable, StructUse, Term};
 use crate::ast::{
     CallParametricRef, CallbackParam, Expr, Param, ParametricBinding, SourceNode,
     StructArgumentRef, StructDef, StructLiteralArgs, StructParametricRef, Type,
@@ -27,7 +28,7 @@ use crate::check::{
     },
 };
 use crate::dslx_import::{NativeParametricFormal, TypeWitness};
-use crate::typed::{BoundParametricArgument, BoundParametricValue, TypedExpr, TypedExprKind};
+use crate::typed::{BoundParametricArgument, BoundParametricValue};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 
@@ -435,9 +436,7 @@ impl ReflectedImport {
             }
             Type::Array { element, size } => {
                 let element = self.child(inference, Member::Element, element)?;
-                let term = inference.array(element);
-                inference.nodes[term.0].array_size = Some(*size);
-                Some(term)
+                Some(inference.array(element, Some(*size)))
             }
             Type::Named(name) | Type::Enum { name, .. } => {
                 if let Some(&term) = self.records.get(name) {
@@ -517,6 +516,18 @@ impl<'m> BindingInference<'_, 'm> {
         if !self.resolver.has_public_type(&subject, &member) {
             return None;
         }
+        // A constructor can still get its arguments from context, but a bare
+        // type witness has no such evidence. Leave diagnostics to checking.
+        if self
+            .resolver
+            .struct_template_arity(&subject, &member)
+            .is_some()
+            && !self
+                .resolver
+                .has_struct_argument_defaults(&subject, &member, 0)
+        {
+            return None;
+        }
         self.reflected_import(ImportedTypeLookup {
             subject,
             member,
@@ -562,7 +573,7 @@ impl<'m> BindingInference<'_, 'm> {
 
     fn require_bits(&mut self, term: Term, sign: Option<bool>, width: Option<usize>) {
         let root = self.root(term);
-        if !self.nodes[root.0].is_bits {
+        if !self.nodes[root.0].shape.is_bits() {
             let scalar = self.fresh_bits();
             self.same(term, scalar);
         }
@@ -833,7 +844,7 @@ impl<'m> BindingInference<'_, 'm> {
                     }
                 }
             }
-            for (Param { name, ty }, &arg) in params.iter().zip(args) {
+            for (Param { name, ty, .. }, &arg) in params.iter().zip(args) {
                 bindings.unavailable.insert(name);
                 let formal = self.formal(ty, &bindings);
                 self.same(arg, formal);
@@ -1035,9 +1046,7 @@ impl<'m> BindingInference<'_, 'm> {
             }
             Type::Array { element, size } => {
                 let element = self.native_signature_term(element, arguments, actuals);
-                let term = self.array(element);
-                self.nodes[term.0].array_size = Some(*size);
-                term
+                self.array(element, Some(*size))
             }
             Type::Named(_) | Type::Enum { .. } => {
                 let lookup = self.type_probe.as_ref().and_then(|probe| {
@@ -1296,6 +1305,26 @@ impl<'m> BindingInference<'_, 'm> {
     ) -> Term {
         match (name, types, args) {
             ("all_ones!", [ty], []) => self.concrete(ty),
+            ("from_bits", [target], [input]) => {
+                let result = self.concrete(target);
+                // A literal bound earlier in the function receives the same
+                // width as a literal written directly in the decoder call.
+                let mut remaining = crate::check::MAX_TYPE_SIZE;
+                let mut private = false;
+                let width = self
+                    .scalar_probe_type(result, &mut remaining, &mut private)
+                    .and_then(|ty| {
+                        let Type::Named(name) = ty else { return None };
+                        let structs = if private {
+                            &self.type_probe.as_ref()?.structs
+                        } else {
+                            &*self.structs
+                        };
+                        Some(structs.named_shape(&name).ok()?.flat_bits)
+                    });
+                self.require_bits(*input, Some(false), width);
+                result
+            }
             ("bit_count" | "element_count", [ty], []) => {
                 self.concrete(ty);
                 self.canonical(&Type::unsigned(32))
@@ -1379,10 +1408,11 @@ impl<'m> BindingInference<'_, 'm> {
                     name.to_owned(),
                     Local {
                         ty,
-                        constant: Some(Box::new(ScalarConstant::Known(TypedExpr {
+                        constant: Some(Box::new(TypedConstant {
                             ty: operand.ty.clone(),
-                            kind: TypedExprKind::Literal(operand.value.clone()),
-                        }))),
+                            value: operand.value.clone(),
+                        })),
+                        probe_literal: None,
                         boolean: dimension.boolean,
                         dimension: dimension.integer,
                     },
@@ -1411,17 +1441,17 @@ impl<'m> BindingInference<'_, 'm> {
         value
     }
 
-    /// Build a constructor or annotated struct in the current lexical scope.
+    /// Build struct constraints in the current lexical scope.
     pub(super) fn lexical_struct(
         &mut self,
         name: &str,
         args: StructLiteralArgs<'_>,
-        is_annotation: bool,
+        usage: StructUse,
     ) -> Option<Term> {
         if self.aliases.contains_key(name) || self.types.is_some_and(|types| types.declares(name)) {
             return None;
         }
-        self.applied_struct(name, args, None, is_annotation)
+        self.applied_struct(name, args, None, usage)
     }
 
     /// Resolve an imported nominal type once its explicit constexpr arguments
@@ -1472,8 +1502,16 @@ impl<'m> BindingInference<'_, 'm> {
                 }
                 StructArgumentRef::Type(_) => return None,
             };
-            let value = self.dimension(Some(expr), formal, outer).operand?;
-            values.push((*value).clone());
+            let operand = self.dimension(Some(expr), formal, outer).operand?;
+            // Use the formal's type for the native witness: a forwarded u1
+            // is compatible with bool but has a different DSLX spelling.
+            if !crate::check::compatible(&ty, &operand.ty) {
+                return None;
+            }
+            values.push(BoundParametricValue {
+                ty,
+                value: operand.value.clone(),
+            });
         }
         if let Some(ty) = self
             .resolver
@@ -1493,10 +1531,10 @@ impl<'m> BindingInference<'_, 'm> {
         name: &str,
         args: StructLiteralArgs<'_>,
         outer: Option<&CallBindings>,
-        is_annotation: bool,
+        usage: StructUse,
     ) -> Option<Term> {
         let Some(declaration) = self.structs.template(name) else {
-            return self.imported_record(name, args, outer, is_annotation);
+            return self.imported_record(name, args, outer, usage == StructUse::Annotation);
         };
         let mut formals = CallBindings {
             zero_binding: self.decls.zero_binding(name),
@@ -1538,6 +1576,9 @@ impl<'m> BindingInference<'_, 'm> {
                                 self.same(actual, formal);
                             }
                             self.dimension(Some(expr), formal, outer)
+                        }
+                        None if usage == StructUse::Pattern => {
+                            self.dimension(None, formal, Some(&formals))
                         }
                         _ => self.dimension(parameter.default.as_ref(), formal, Some(&formals)),
                     };
@@ -1636,7 +1677,7 @@ impl<'m> BindingInference<'_, 'm> {
         {
             self.type_probe = None;
         }
-        self.nodes[root].nominal = Some(ty.clone());
+        self.nodes[root].shape.set_nominal(ty.clone());
         Some(ty)
     }
 
@@ -1714,7 +1755,7 @@ impl<'m> BindingInference<'_, 'm> {
     fn formal(&mut self, ty: &Type, bindings: &CallBindings) -> Term {
         if let Some((name, args)) = ty.struct_application() {
             return self
-                .applied_struct(name, args, Some(bindings), /* is_annotation= */ true)
+                .applied_struct(name, args, Some(bindings), StructUse::Annotation)
                 .unwrap_or_else(|| self.fresh());
         }
         match ty {
@@ -1735,8 +1776,8 @@ impl<'m> BindingInference<'_, 'm> {
             }
             Type::Array { element, .. } | Type::ParametricArray { element, .. } => {
                 let element = self.formal(element, bindings);
-                let array = self.array(element);
-                self.nodes[array.0].array_size = match ty {
+                let array = self.array(element, None);
+                let size = match ty {
                     Type::Array { size, .. } => Some(*size),
                     Type::ParametricArray { size, .. } => {
                         self.link_size(array, size, bindings);
@@ -1744,6 +1785,7 @@ impl<'m> BindingInference<'_, 'm> {
                     }
                     _ => unreachable!(),
                 };
+                self.nodes[array.0].shape.constrain(Shape::Array(size));
                 array
             }
             Type::ParametricBits { signed, width } => {

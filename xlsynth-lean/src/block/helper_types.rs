@@ -8,7 +8,7 @@
 use super::{
     BlockContext,
     source_types::{
-        EnumMember, HelperSignature, SourceType, StatefulInterface, StructField, TypeDecl,
+        EnumMember, HelperSignature, SourceType, StatefulInterface, StructField, TypeDecl, TypeUse,
         resolve_aliases, source_shape,
     },
 };
@@ -22,7 +22,7 @@ use xlsynth::{
     },
 };
 use xlsynth_bx::ImportNames;
-use xlsynth_pir::{ir, ir_parser::Parser};
+use xlsynth_pir::{ir, ir_parser::Parser, libxls_bridge::bits_from_libxls};
 
 /// Pairs a checked DSLX module with the destination names of its IR functions.
 ///
@@ -119,7 +119,7 @@ impl DslxLink {
             .into_iter()
             .map(|(original, sig)| (self.symbols[&original].clone(), sig))
             .collect();
-        merge_declarations(declarations, catalogue.declarations, interface)?;
+        merge_declarations(declarations, catalogue.declarations)?;
         for function in &block.helpers {
             if let Some(sig) = catalogue.helpers.get(&function.name) {
                 ensure!(
@@ -165,108 +165,32 @@ pub(super) fn qualify_ambiguous_helpers(helpers: &mut BTreeMap<String, HelperSig
     }
 }
 
-/// An enum member retains the module that declared the enum.
-fn enum_owner(ty: &dslx::Type) -> Result<(dslx::Module, String)> {
-    let enumeration = ty.get_enum_def()?;
-    ensure!(enumeration.get_member_count() != 0, "empty enum");
-    let module = enumeration.get_member(0).get_value().get_owner_module();
-    Ok((module, enumeration.get_identifier()))
-}
-
 /// Merge the checked DSLX declarations with types already collected for the
 /// block.
 ///
-/// A reflected BX struct may match a DSLX alias to a struct. Their ordered
-/// field names and types must agree after resolving aliases, even when the
-/// raw IR could represent both with the same tuple. Update references inside
-/// existing declarations and interfaces to use the checked alias.
-fn merge_declarations(
-    prior: &mut Vec<TypeDecl>,
-    incoming: Vec<TypeDecl>,
-    interface: &mut StatefulInterface,
-) -> Result<()> {
+/// Ports and helpers use the same DSLX declarations. A struct's fields
+/// can have different alias spellings, but their names, order, and resolved
+/// types must agree.
+fn merge_declarations(prior: &mut Vec<TypeDecl>, incoming: Vec<TypeDecl>) -> Result<()> {
     let mut replaced = Vec::new();
     let mut merged = incoming;
-    let mut aliases = BTreeSet::new();
     for decl in prior.drain(..) {
         if let Some(index) = merged.iter().position(|d| d.name() == decl.name()) {
             if decl != merged[index] {
-                if matches!(decl, TypeDecl::Struct { .. })
-                    && matches!(merged[index], TypeDecl::Alias { .. })
-                {
-                    aliases.insert(decl.name().to_owned());
-                }
                 replaced.push((decl, index));
             }
         } else {
             merged.push(decl);
         }
     }
-    // BX can refer to the imported spelling inside another record or aggregate.
-    // Keep that spelling, but use its checked declaration kind throughout.
-    fn restore_alias(ty: &mut SourceType, aliases: &BTreeSet<String>) {
-        match ty {
-            SourceType::Struct { name } if aliases.contains(name) => {
-                *ty = SourceType::Alias {
-                    name: std::mem::take(name),
-                };
-            }
-            SourceType::Tuple { members } => {
-                for ty in members {
-                    restore_alias(ty, aliases);
-                }
-            }
-            SourceType::Array { element, .. } => restore_alias(element, aliases),
-            _ => {}
-        }
-    }
-    if !aliases.is_empty() {
-        for decl in merged
-            .iter_mut()
-            .chain(replaced.iter_mut().map(|(decl, _)| decl))
-        {
-            match decl {
-                TypeDecl::Struct { fields, .. } => {
-                    for field in fields {
-                        restore_alias(&mut field.source_type, &aliases);
-                    }
-                }
-                TypeDecl::Alias { target, .. } => restore_alias(target, &aliases),
-                TypeDecl::Enum { .. } => {}
-            }
-        }
-        for ty in interface
-            .inputs
-            .values_mut()
-            .chain(interface.registers.values_mut())
-            .chain(&mut interface.outputs)
-        {
-            restore_alias(ty, &aliases);
-        }
-        for sig in interface.helpers.values_mut() {
-            for (_, ty) in &mut sig.params {
-                restore_alias(ty, &aliases);
-            }
-            restore_alias(&mut sig.result, &aliases);
-        }
-    }
     for (old, index) in replaced {
         let new = &merged[index];
-        let mut target = new;
-        if let TypeDecl::Alias { target: ty, .. } = new
-            && let SourceType::Struct { name } = resolve_aliases(ty, &merged)?
-        {
-            target = merged
-                .iter()
-                .find(|d| d.name() == name)
-                .with_context(|| format!("unknown linked struct {name}"))?;
-        }
         let (
             TypeDecl::Struct {
                 fields: old_fields, ..
             },
             TypeDecl::Struct { fields, .. },
-        ) = (&old, target)
+        ) = (&old, new)
         else {
             bail!("conflicting declarations for linked type {}", new.name());
         };
@@ -286,10 +210,11 @@ fn merge_declarations(
     Ok(())
 }
 
-// Negative test: Reordered fields in an alias target must report a conflict.
+// Verifies: Linked declarations must agree on their kind and field order.
+// Catches: Accepting conflicting declarations with identical wire shapes.
 #[cfg(test)]
 #[test]
-fn linked_struct_alias_rejects_reordered_equal_width_fields() {
+fn linked_struct_rejects_alias_and_reordered_equal_width_fields() {
     let record = |name: &str, field_names: [&str; 2]| TypeDecl::Struct {
         name: name.into(),
         fields: field_names
@@ -300,7 +225,7 @@ fn linked_struct_alias_rejects_reordered_equal_width_fields() {
             })
             .collect(),
     };
-    let mut reflected = vec![record("Alias", ["zebra", "apple"])];
+    let mut reflected = vec![record("Alias", ["apple", "zebra"])];
     let checked = vec![
         record("Packet", ["apple", "zebra"]),
         TypeDecl::Alias {
@@ -310,17 +235,21 @@ fn linked_struct_alias_rejects_reordered_equal_width_fields() {
             },
         },
     ];
-    let mut interface = StatefulInterface {
-        bx_module: "machine".into(),
-        block_name: "counter".into(),
-        inputs: Default::default(),
-        outputs: Default::default(),
-        registers: Default::default(),
-        helpers: Default::default(),
-    };
-    let error = merge_declarations(&mut reflected, checked, &mut interface).unwrap_err();
-    assert_eq!(error.to_string(), "conflicting fields in linked type Alias");
+    let error = merge_declarations(&mut reflected, checked).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "conflicting declarations for linked type Alias"
+    );
+
+    let mut reflected = vec![record("Packet", ["zebra", "apple"])];
+    let checked = vec![record("Packet", ["apple", "zebra"])];
+    let error = merge_declarations(&mut reflected, checked).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "conflicting fields in linked type Packet"
+    );
 }
+
 /// Source types and helper signatures recovered while visiting the DSLX call
 /// graph.
 ///
@@ -328,6 +257,7 @@ fn linked_struct_alias_rejects_reordered_equal_width_fields() {
 /// referenced declarations first. Unsupported declarations are remembered by
 /// qualified name.
 struct Catalogue<'a> {
+    type_use: TypeUse,
     module_names: Option<&'a ImportNames>,
     /// The linked compilation's entry module supplies cross-module type lookups
     /// even when `context` holds an imported helper's specialization.
@@ -349,6 +279,42 @@ struct ModuleContext {
 }
 
 impl ModuleContext {
+    /// A member expression identifies the declaring module. For an empty enum
+    /// match the native declaration itself in the entry module's import graph.
+    fn enum_owner(&self, ty: &dslx::Type) -> Result<(dslx::Module, String)> {
+        let enumeration = ty.get_enum_def()?;
+        let name = enumeration.get_identifier();
+        if enumeration.get_member_count() != 0 {
+            let module = enumeration.get_member(0).get_value().get_owner_module();
+            return Ok((module, name));
+        }
+
+        let mut pending = vec![self.clone()];
+        let mut visited = BTreeSet::new();
+        let mut owner = None;
+        while let Some(context) = pending.pop() {
+            for i in 0..context.module.get_member_count() {
+                let member = context.module.get_member(i);
+                if let Some(dslx::MatchableModuleMember::EnumDef(candidate)) = member.to_matchable()
+                    && candidate == enumeration
+                {
+                    ensure!(owner.is_none(), "ambiguous owner for empty enum {name}");
+                    owner = Some(context.module.clone());
+                } else if let Some(import) = member.to_import()
+                    && visited.insert(import.get_subject())
+                {
+                    let module = context
+                        .type_info
+                        .get_imported_module(&import)
+                        .context("missing imported module while resolving an empty enum")?;
+                    pending.push(self.declaration_owner(module)?);
+                }
+            }
+        }
+        let module = owner.with_context(|| format!("missing owner for empty enum {name}"))?;
+        Ok((module, name))
+    }
+
     /// Find the type information for a declaration's module from the entry
     /// module.
     ///
@@ -372,16 +338,32 @@ impl ModuleContext {
     }
 }
 
-/// Collect an interface annotation before transparent aliases are erased.
-pub(super) fn imported_struct(
-    source: &xlsynth_bx::LinkedStruct,
-    declarations: &mut Vec<TypeDecl>,
-) -> Result<SourceType> {
-    let mut catalogue = Catalogue::new(&source.module, Some(&source.module_names), BTreeSet::new());
-    catalogue.declarations = std::mem::take(declarations);
-    let ty = catalogue.annotation_type(&source.annotation)?;
-    *declarations = catalogue.declarations;
-    Ok(ty)
+/// A written annotation or the checked struct of an expanded aggregate.
+pub(super) enum ImportedType<'a> {
+    Written(&'a xlsynth_bx::LinkedType),
+    Struct(&'a dslx::Type, &'a ImportNames),
+}
+
+impl ImportedType<'_> {
+    pub(super) fn collect(
+        self,
+        type_use: TypeUse,
+        declarations: &mut Vec<TypeDecl>,
+    ) -> Result<SourceType> {
+        let (module, names) = match self {
+            Self::Written(source) => (source.module.clone(), &source.module_names),
+            Self::Struct(ty, names) => (ty.get_typechecked_module(), names),
+        };
+        let mut catalogue = Catalogue::new(&module, Some(names), BTreeSet::new());
+        catalogue.type_use = type_use;
+        catalogue.declarations = std::mem::take(declarations);
+        let ty = match self {
+            Self::Written(source) => catalogue.annotation_type(&source.annotation),
+            Self::Struct(ty, _) => catalogue.checked_nominal_type(ty),
+        }?;
+        *declarations = catalogue.declarations;
+        Ok(ty)
+    }
 }
 
 impl<'a> Catalogue<'a> {
@@ -399,6 +381,7 @@ impl<'a> Catalogue<'a> {
         };
         Self {
             context: root.clone(),
+            type_use: TypeUse::Readable,
             module_names,
             reachable,
             declarations: Vec::new(),
@@ -432,17 +415,34 @@ impl<'a> Catalogue<'a> {
 
     /// Collect a referenced declaration on first use and retain its nominal
     /// identity.
-    fn nominal_reference(&mut self, local: &str) -> Result<SourceType> {
+    fn nominal_reference(&mut self, local: &str, ty: &dslx::Type) -> Result<SourceType> {
         let name = self.qualified_name(local);
         if !self.declarations.iter().any(|decl| decl.name() == name)
             && !self.unsupported.contains_key(&name)
         {
-            convert_named_type_definition(
-                &self.context.module.clone(),
-                &self.context.type_info.clone(),
-                local,
-                self,
-            )?;
+            // For an empty enum libxls records its underlying annotation as
+            // bits, so the bridge's metatype lookup would abort. The checked
+            // enum already gives us the width and there are no values to read.
+            if ty.is_enum()
+                && ty.get_enum_def()?.get_member_count() == 0
+                && (0..self.context.module.get_member_count()).any(|i| {
+                    matches!(self.context.module.get_member(i).to_matchable(),
+                        Some(dslx::MatchableModuleMember::EnumDef(decl)) if decl.get_identifier() == local)
+                })
+            {
+                self.add(TypeDecl::Enum {
+                    name: name.clone(),
+                    width: ty.get_total_bit_count()?,
+                    members: Vec::new(),
+                })?;
+            } else {
+                convert_named_type_definition(
+                    &self.context.module.clone(),
+                    &self.context.type_info.clone(),
+                    local,
+                    self,
+                )?;
+            }
         }
         match self.declaration(&name)? {
             TypeDecl::Enum { .. } => Ok(SourceType::Enum { name }),
@@ -539,7 +539,7 @@ impl<'a> Catalogue<'a> {
             }) {
                 self.concrete_record(&record, ty)
             } else {
-                self.nominal_reference(&local)
+                self.nominal_reference(&local, ty)
             };
             self.context = previous;
             result
@@ -548,7 +548,7 @@ impl<'a> Catalogue<'a> {
             .and_then(dslx::TypeDefinition::to_type_alias)
         {
             let name = alias.get_identifier();
-            self.nominal_reference(&name)
+            self.nominal_reference(&name, ty)
         } else if let Some(elements) = annotation.and_then(dslx::TypeAnnotation::tuple_members) {
             let concrete = ty
                 .get_tuple_members()
@@ -575,6 +575,9 @@ impl<'a> Catalogue<'a> {
         } else if ty.is_enum() || ty.is_struct() {
             self.checked_nominal_type(ty)
         } else if let Some((signed, width)) = ty.is_bits_like() {
+            if self.type_use == TypeUse::Contract {
+                return Ok(SourceType::Bits { width });
+            }
             ensure!(
                 !signed,
                 "signed source bits are unsupported by readable Lean"
@@ -679,38 +682,33 @@ impl BridgeBuilder for Catalogue<'_> {
         Ok(())
     }
 
-    /// Collect native-evaluated enum values after checking their two-bit
-    /// encoding.
+    /// Retain the checked bit pattern regardless of the enum's signedness.
     fn add_enum_def(
         &mut self,
         name: &str,
-        signed: bool,
+        _signed: bool,
         width: usize,
         members: &[(String, XlsIrValue)],
     ) -> Result<(), XlsynthError> {
         let result = (|| -> Result<()> {
-            ensure!(
-                !signed && width == 2,
-                "enum {name} must have unsigned two-bit encoding for readable Lean (signed={signed}, width={width})"
-            );
-            let mut encodings = BTreeSet::new();
             let members = members
                 .iter()
                 .map(|(member, value)| {
-                    let value = value
-                        .to_u64()
+                    let bits = value
+                        .to_bits()
                         .with_context(|| format!("evaluated encoding for {name}::{member}"))?;
                     ensure!(
-                        value < 4 && encodings.insert(value),
-                        "enum {name} has a duplicate or out-of-range encoding at {member}: {value}"
+                        bits.get_bit_count() == width,
+                        "expected {width} bits for {name}::{member}, got {}",
+                        bits.get_bit_count()
                     );
                     Ok(EnumMember {
                         name: member.clone(),
-                        value,
+                        value: bits_from_libxls(&bits)
+                            .with_context(|| format!("copying encoding for {name}::{member}"))?,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            ensure!(!members.is_empty(), "enum {name} has no members");
             self.add(TypeDecl::Enum {
                 name: self.qualified_name(name),
                 width,
@@ -728,7 +726,7 @@ impl BridgeBuilder for Catalogue<'_> {
     ) -> Result<(), XlsynthError> {
         let result = (|| -> Result<()> {
             ensure!(
-                !members.is_empty(),
+                self.type_use == TypeUse::Contract || !members.is_empty(),
                 "empty source struct {name} is unsupported"
             );
             let fields = members
@@ -899,7 +897,7 @@ impl Catalogue<'_> {
     fn qualified_type_argument(&self, ty: &dslx::Type, contains_enum: &mut bool) -> Result<String> {
         if ty.is_enum() {
             *contains_enum = true;
-            let (module, local) = enum_owner(ty)?;
+            let (module, local) = self.entry.enum_owner(ty)?;
             let module = module.get_name();
             let qualifier = self
                 .module_names
@@ -1044,8 +1042,6 @@ impl Catalogue<'_> {
     /// Recover a checked struct or enum using its declaring module's qualifier.
     ///
     /// Parametric structs also need their concrete bindings and field types.
-    /// For an enum, the first member's value identifies its module, so an
-    /// empty enum cannot be resolved here.
     fn checked_nominal_type(&mut self, ty: &dslx::Type) -> Result<SourceType> {
         if ty.is_struct() {
             let record = ty.get_struct_def()?;
@@ -1053,12 +1049,12 @@ impl Catalogue<'_> {
                 if record.is_parametric() {
                     catalogue.concrete_record(&record, ty)
                 } else {
-                    catalogue.nominal_reference(&record.get_identifier())
+                    catalogue.nominal_reference(&record.get_identifier(), ty)
                 }
             })
         } else {
-            let (module, name) = enum_owner(ty)?;
-            self.with_declaration_owner(module, |catalogue| catalogue.nominal_reference(&name))
+            let (module, name) = self.entry.enum_owner(ty)?;
+            self.with_declaration_owner(module, |catalogue| catalogue.nominal_reference(&name, ty))
         }
     }
 

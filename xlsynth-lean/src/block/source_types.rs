@@ -7,7 +7,15 @@
 //! themselves so it can turn the same positions back into named fields.
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
-use xlsynth_pir::ir;
+use xlsynth_pir::{IrBits, ir};
+
+/// A readable model treats unsigned one-bit values as booleans. A typed
+/// extern contract keeps checked booleans distinct from numeric bit vectors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TypeUse {
+    Readable,
+    Contract,
+}
 
 /// Split a DSLX declaration at its module boundary. A local BX specialization
 /// such as `Wrap<ops::Packet>` only mentions a module inside its arguments.
@@ -19,7 +27,7 @@ pub(super) fn split_dslx_name(name: &str) -> Option<(&str, &str)> {
 /// A source type declaration used by the executable equations and codecs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum TypeDecl {
-    /// An unsigned two-bit enum with distinct named physical encodings.
+    /// An enum retains its physical width even when it has no named values.
     Enum {
         name: String,
         width: usize,
@@ -49,8 +57,9 @@ impl TypeDecl {
 pub(super) struct EnumMember {
     /// DSLX constructor name.
     pub(super) name: String,
-    /// Physical encoding, validated to be distinct and less than four.
-    pub(super) value: u64,
+    /// The full bit pattern, including the sign bit of a signed encoding.
+    /// Several names may denote the same pattern.
+    pub(super) value: IrBits,
 }
 
 /// A source field in declaration order and its nominal or primitive type.
@@ -65,13 +74,12 @@ pub(super) struct StructField {
 /// A primitive type or nominal reference retained in the source catalogue.
 ///
 /// Nominal references remain distinct even when their hardware widths coincide.
-/// DSLX's unsigned one-bit type, including `bool`, uses the Boolean variant.
+/// A BX contract distinguishes a checked Boolean from a numeric one-bit value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SourceType {
     /// An unsigned one-bit value rendered as Lean `Bool`.
     Bool,
-    /// Unsigned physical bits; collection uses this for widths greater than
-    /// one.
+    /// A numeric value rendered as a Lean bit vector of the given width.
     Bits { width: usize },
     /// Positional source tuple; its members retain their written types.
     Tuple { members: Vec<SourceType> },
@@ -104,8 +112,59 @@ pub(super) struct StatefulInterface {
     /// readable calls.
     pub(super) helpers: BTreeMap<String, HelperSignature>,
     pub(super) inputs: BTreeMap<String, SourceType>,
-    pub(super) registers: BTreeMap<String, SourceType>,
+    /// Physical register name to the BX field exposed in typed state.
+    pub(super) registers: BTreeMap<String, StructField>,
     pub(super) outputs: Vec<SourceType>,
+}
+
+impl StatefulInterface {
+    /// Update nominal references consistently in declarations, ports, state
+    /// and any typed helpers. Declarations themselves are named separately.
+    pub(super) fn visit_nominal_types<'a>(
+        &mut self,
+        declarations: impl IntoIterator<Item = &'a mut TypeDecl>,
+        update: impl Fn(&mut SourceType),
+    ) {
+        fn visit(ty: &mut SourceType, update: &impl Fn(&mut SourceType)) {
+            match ty {
+                SourceType::Tuple { members } => {
+                    for ty in members {
+                        visit(ty, update);
+                    }
+                }
+                SourceType::Array { element, .. } => visit(element, update),
+                SourceType::Struct { .. } | SourceType::Alias { .. } | SourceType::Enum { .. } => {
+                    update(ty)
+                }
+                SourceType::Bits { .. } | SourceType::Bool => { /* No named type. */ }
+            }
+        }
+        for decl in declarations {
+            match decl {
+                TypeDecl::Struct { fields, .. } => {
+                    for field in fields {
+                        visit(&mut field.source_type, &update);
+                    }
+                }
+                TypeDecl::Alias { target, .. } => visit(target, &update),
+                TypeDecl::Enum { .. } => { /* Members have no type references. */ }
+            }
+        }
+        for ty in self
+            .inputs
+            .values_mut()
+            .chain(self.registers.values_mut().map(|r| &mut r.source_type))
+            .chain(&mut self.outputs)
+        {
+            visit(ty, &update);
+        }
+        for sig in self.helpers.values_mut() {
+            for (_, ty) in &mut sig.params {
+                visit(ty, &update);
+            }
+            visit(&mut sig.result, &update);
+        }
+    }
 }
 
 /// Source names and types used to render a linked IR function in readable Lean.

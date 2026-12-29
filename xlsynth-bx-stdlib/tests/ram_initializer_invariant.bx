@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use ram_flops_block::br_ram_flops;
+use ram_initializer_block::br_ram_initializer;
+
+// A countdown specifies the exact busy interval independently of the
+// initializer's address counter. Starts during that interval have no effect.
+// Reset overrides start by clearing both remaining and uniform.
+block fills_ram<D: u32, W: u32>(clk, initial_value: bits[W], start: bool) -> bool {
+    reg remaining: u32 = 0;
+    let active = remaining != 0;
+    let accepted = !active && start;
+    remaining := if accepted { D } else if active { remaining - 1 } else { 0 };
+    let written = D - remaining;
+    let addr = if active { written } else { 0 };
+    let port = br_ram_initializer<D, W>(initial_value, start);
+    let timing = remaining <= D && port.busy == active && port.wr_valid == active &&
+                 (port.wr_addr as u32) == addr && port.wr_data == initial_value;
+
+    // Observe an arbitrary fixed row of the unreset RAM without bypass.
+    // Check each edge, including a write on a reset that aborts the sweep.
+    reg row: bits[ceillog2(D)];
+    row := row;
+    let valid = (row as u32) < D;
+    let ram = br_ram_flops<D, W>(port.wr_valid, port.wr_addr, port.wr_data, valid, row);
+    reg expected: bits[W];
+    expected := if port.wr_valid && port.wr_addr == row { port.wr_data } else { ram.rd_data };
+    let stored = ram.rd_data_valid == valid && (!valid || ram.rd_data == expected);
+
+    // While the start value is held, every row below 'written' contains it.
+    // The final write edge brings 'written' to D. The claim then covers
+    // all rows even if the live value changes or start is high.
+    reg fill: bits[W];
+    reg uniform: bool = false;
+    fill := if accepted { initial_value } else { fill };
+    uniform := accepted || (uniform && (!active || initial_value == fill));
+    let filled = !uniform || (row as u32) >= written || ram.rd_data == fill;
+    timing && stored && filled
+}
+
+#[invariant]
+block depth2_width1(clk, rst, initial_value: u1, start: bool) -> bool {
+    let holds = fills_ram<2, 1>(initial_value, start);
+    holds
+}
+
+#[invariant]
+block depth3_width5(clk, rst, initial_value: u5, start: bool) -> bool {
+    let holds = fills_ram<3, 5>(initial_value, start);
+    holds
+}
+
+#[invariant]
+block depth4_width65(clk, rst, initial_value: bits[65], start: bool) -> bool {
+    let holds = fills_ram<4, 65>(initial_value, start);
+    holds
+}
+
+#[invariant]
+block depth5_width8(clk, rst, initial_value: u8, start: bool) -> bool {
+    let holds = fills_ram<5, 8>(initial_value, start);
+    holds
+}

@@ -12,6 +12,9 @@ use crate::ast::{
     Type,
 };
 use crate::builtin::BuiltinOp;
+use crate::bx_import::library_item;
+use crate::import_structs::LinkedTypes;
+pub(super) use crate::typed::BoundParametricArgument as BoundStructArgument;
 use crate::typed::{BoundParametricValue, TypedExpr, bits};
 
 use super::counted_for::CarryContext;
@@ -30,13 +33,6 @@ use super::{
 pub(super) struct StructInstance<'m> {
     pub(super) template: &'m StructDef,
     pub(super) args: Vec<BoundStructArgument>,
-}
-
-/// One concrete argument at its position in the struct declaration.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum BoundStructArgument {
-    Type(Type),
-    Value(BoundParametricValue),
 }
 
 /// The explicit prefix and field evidence used to bind the remaining formals.
@@ -170,24 +166,25 @@ impl StructName {
     }
 
     fn append_argument(&mut self, argument: &BoundStructArgument) -> Result<(), String> {
-        match argument {
-            BoundStructArgument::Type(ty) => self.append(format_args!("{ty}")),
-            BoundStructArgument::Value(bound) => self.append_binding(bound),
-        }
+        let (ty, value) = argument.type_and_value();
+        self.append_binding(ty, value)
     }
 
     /// Keep legacy u32 names and include the nominal type of other values.
-    fn append_binding(&mut self, bound: &BoundParametricValue) -> Result<(), String> {
-        if bound.ty == Type::Bool {
+    fn append_binding(&mut self, ty: &Type, value: Option<&IrValue>) -> Result<(), String> {
+        let Some(value) = value else {
+            return self.append(format_args!("{ty}"));
+        };
+        if *ty == Type::Bool {
             return self.append(format_args!(
                 "{}",
-                bound.value.to_bool().map_err(|e| e.to_string())?
+                value.to_bool().map_err(|e| e.to_string())?
             ));
         }
-        if bound.ty != dimension_type() {
-            self.append(format_args!("{}:", bound.ty))?;
+        if *ty != dimension_type() {
+            self.append(format_args!("{ty}:"))?;
         }
-        self.append_value(&bound.value)
+        self.append_value(value)
     }
 
     /// Stream aggregate elements so the specialization-name limit applies
@@ -212,6 +209,67 @@ impl StructName {
             self.append_value(element)?;
         }
         self.append(format_args!("{close}"))
+    }
+}
+
+impl LinkedTypes {
+    /// Render a BX specialization for use across independent compilations.
+    ///
+    /// The template retains its linker prefix, if any. Every nominal argument
+    /// uses its declaring module, including types nested in aggregate or value
+    /// arguments. Use the original checked key for lookup. Other declarations
+    /// have no BX specialization and return `None`.
+    pub fn bx_specialization_name(&self, key: &str, root: &str) -> Result<Option<String>, String> {
+        let Some(instance) = self.specializations.get(key) else {
+            return Ok(None);
+        };
+        let mut name = StructName::default();
+        name.append(format_args!("{}<", instance.template))?;
+        for (index, binding) in instance.arguments.iter().enumerate() {
+            if index != 0 {
+                name.append(format_args!(", "))?;
+            }
+            let (ty, value) = binding.type_and_value();
+            let mut ty = ty.clone();
+            self.qualify_argument_type(&mut ty, root)?;
+            name.append_binding(&ty, value)?;
+        }
+        name.append(format_args!(">"))?;
+        Ok(Some(name.0))
+    }
+
+    /// Rewrite only nominal leaves of a checked argument, retaining BX's
+    /// usual spelling for primitives, tuple positions and array sizes.
+    fn qualify_argument_type(&self, ty: &mut Type, root: &str) -> Result<(), String> {
+        match ty {
+            Type::Named(key) | Type::Enum { name: key, .. } => {
+                if let Some(declaration) = self.declaring_names.get(key) {
+                    key.clone_from(declaration);
+                } else {
+                    let specialized = self.bx_specialization_name(key, root)?;
+                    let name = specialized.as_deref().unwrap_or(key);
+                    if let Some((owner, local)) = library_item(name) {
+                        *key = format!("{owner}::{local}");
+                    } else if specialized.is_some() || !name.contains("::") {
+                        *key = format!("{root}::{name}");
+                    }
+                    // Other DSLX names already carry their declaring module.
+                }
+            }
+            Type::Array { element, .. } => self.qualify_argument_type(element, root)?,
+            Type::Tuple(items) => {
+                for item in items {
+                    self.qualify_argument_type(item, root)?;
+                }
+            }
+            Type::Bits { .. } | Type::Bool => { /* Primitive names have no owner. */ }
+            _ => {
+                return Err(format!(
+                    "expected a concrete struct argument type, got {ty}"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -847,12 +905,18 @@ impl<'m> BodyChecker<'_, 'm> {
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let first = self.statements.len();
-                let (ty, inputs) = match self.infer_struct_rows(
-                    source,
-                    template,
-                    rows.iter().rev(),
-                    Bindings::new(&template.type_params),
-                ) {
+                let result = self.with_tentative_bindings(
+                    |checker| {
+                        checker.infer_struct_rows(
+                            source,
+                            template,
+                            rows.iter().rev(),
+                            Bindings::new(&template.type_params),
+                        )
+                    },
+                    Result::is_ok,
+                );
+                let (ty, inputs) = match result {
                     Ok(result) => result,
                     Err(StructLiteralError::Unbound(_)) => {
                         self.discard_temporary_statements(first);
@@ -965,25 +1029,30 @@ impl<'m> BodyChecker<'_, 'm> {
         base: Option<&crate::ast::StructSplat>,
     ) -> Result<StructWitness, String> {
         let first = self.statements.len();
-        let base = if let Some(splat) = base {
-            let Some(base) = self.constructor_type_witness(&splat.value)? else {
-                self.discard_temporary_statements(first);
-                return Ok(StructWitness::Deferred);
-            };
-            Some((splat, base))
-        } else {
-            None
-        };
-        match self.check_struct_literal(source, fields, base, None) {
-            Ok((ty, kind)) => self
-                .finish_expr(expr, None, ty, kind)
-                .map(StructWitness::Checked),
-            Err(StructLiteralError::Unbound(_)) => {
-                self.discard_temporary_statements(first);
-                Ok(StructWitness::Deferred)
-            }
-            Err(error) => Err(error.into_message()),
+        let result = self.with_tentative_bindings(
+            |checker| {
+                let base = if let Some(splat) = base {
+                    let Some(base) = checker.constructor_type_witness(&splat.value)? else {
+                        return Ok(StructWitness::Deferred);
+                    };
+                    Some((splat, base))
+                } else {
+                    None
+                };
+                match checker.check_struct_literal(source, fields, base, None) {
+                    Ok((ty, kind)) => checker
+                        .finish_expr(expr, None, ty, kind)
+                        .map(StructWitness::Checked),
+                    Err(StructLiteralError::Unbound(_)) => Ok(StructWitness::Deferred),
+                    Err(error) => Err(error.into_message()),
+                }
+            },
+            |result| matches!(result, Ok(StructWitness::Checked(_))),
+        );
+        if matches!(result, Ok(StructWitness::Deferred)) {
+            self.discard_temporary_statements(first);
         }
+        result
     }
 
     /// Pass the update's result type or explicit bindings to its base
@@ -1003,7 +1072,7 @@ impl<'m> BodyChecker<'_, 'm> {
                     args.len() < template.value_parametrics.len() + template.type_params.len()
                 }) =>
             {
-                self.splat_base_with_prefix(base, name, args)
+                self.struct_value_with_prefix(base, name, args, /* structural= */ false)
             }
             StructApplication::Named(name)
                 if !self.local_type_aliases.contains_key(name)
@@ -1026,13 +1095,14 @@ impl<'m> BodyChecker<'_, 'm> {
         }
     }
 
-    /// Merge the outer prefix with a base constructor's own arguments. Its
-    /// fields or its splat can still determine the remaining arguments.
-    pub(super) fn splat_base_with_prefix(
+    /// Supply a pattern or update's explicit prefix to a constructor or
+    /// loop seed. Only a directly bound unrolled loop may instantiate children.
+    pub(super) fn struct_value_with_prefix(
         &mut self,
         value: &Expr,
         name: &str,
         prefix: &[BoundStructArgument],
+        structural: bool,
     ) -> Result<TypedExpr, String> {
         let literal = match value {
             Expr::For(fold) => {
@@ -1044,12 +1114,14 @@ impl<'m> BodyChecker<'_, 'm> {
                 return self.unroll(
                     fold,
                     CarryContext::StructPrefix { name, args: prefix },
-                    false,
+                    structural,
                 );
             }
             Expr::Scope { statements, result } => {
                 return self.with_scope_result(statements, |checker| {
-                    checker.splat_base_with_prefix(result, name, prefix)
+                    checker.struct_value_with_prefix(
+                        result, name, prefix, /* structural= */ false,
+                    )
                 });
             }
             Expr::If { .. } | Expr::Match { .. } => {
@@ -1108,7 +1180,12 @@ impl<'m> BodyChecker<'_, 'm> {
         }
         match self.common_hint_with_prefix(items, Some((name, prefix)))? {
             super::CommonTypeHint::FromExpr(index) => {
-                let anchor = self.splat_base_with_prefix(items[index], name, prefix)?;
+                let anchor = self.struct_value_with_prefix(
+                    items[index],
+                    name,
+                    prefix,
+                    /* structural= */ false,
+                )?;
                 self.check_siblings(items, index, anchor)
             }
             super::CommonTypeHint::Inferred(ty) => {
@@ -1143,18 +1220,50 @@ impl<'m> BodyChecker<'_, 'm> {
         let Type::Named(canonical) = base else {
             return Err(format!("struct splat base must be a struct, got {base}"));
         };
-        let (name, prefix) = source.parts();
-        let matched = self.struct_instance_matches(name, prefix, canonical)?;
-        let matches = match matched {
-            Some(matches) => matches,
-            None => self.struct_application_type(source)? == *base,
-        };
-        if !matches {
+        if !self.struct_application_matches(source, canonical)? {
             return Err(format!(
                 "struct splat base type {base} does not match '{source}'"
             ));
         }
         Ok(())
+    }
+
+    /// Only a complete pattern fixes the RHS type. Omitted arguments (even
+    /// defaulted ones) can come from an existing specialization on the RHS.
+    pub(super) fn struct_pattern_context(
+        &mut self,
+        source: StructApplication<'_>,
+    ) -> Result<Option<Type>, String> {
+        let (name, args) = source.parts();
+        if !self.local_type_aliases.contains_key(name)
+            && !self.type_bindings().is_some_and(|b| b.declares(name))
+        {
+            let arity = if let Some(def) = self.structs.template(name) {
+                Some(def.type_params.len() + def.value_parametrics.len())
+            } else {
+                self.resolver.lookup(name)?.and_then(|(module, member)| {
+                    self.resolver.struct_template_arity(&module, &member)
+                })
+            };
+            if arity.is_some_and(|arity| args.len() < arity) {
+                return Ok(None);
+            }
+        }
+        self.struct_application_type(source).map(Some)
+    }
+
+    /// Both update bases and let initializers supply omitted arguments, but
+    /// never permit a different declaration with a compatible layout.
+    pub(super) fn struct_application_matches(
+        &mut self,
+        source: StructApplication<'_>,
+        canonical: &str,
+    ) -> Result<bool, String> {
+        let (name, prefix) = source.parts();
+        if let Some(matches) = self.struct_instance_matches(name, prefix, canonical)? {
+            return Ok(matches);
+        }
+        Ok(matches!(self.struct_application_type(source)?, Type::Named(name) if name == canonical))
     }
 
     /// Check the written argument prefix against an existing native or
@@ -1485,6 +1594,7 @@ impl<'m> BodyChecker<'_, 'm> {
                         &mut Some(TypeArgumentCopies::default()),
                     )?;
                     Ok(Param {
+                        location: field.location.clone(),
                         name: field.name.clone(),
                         ty,
                     })
@@ -1492,9 +1602,11 @@ impl<'m> BodyChecker<'_, 'm> {
                 .collect::<Result<_, String>>()?;
             self.structs.update_imports(self.resolver)?;
             let def = StructDef {
+                location: template.location.clone(),
                 name: name.clone(),
                 public: template.public,
                 derives_to_bits: template.derives_to_bits,
+                derives_from_bits: template.derives_from_bits,
                 fields,
                 value_parametrics: Vec::new(),
                 type_params: Vec::new(),
@@ -1593,10 +1705,10 @@ impl<'m> BodyChecker<'_, 'm> {
 }
 
 /// Index supplied fields for checking in declaration order.
-pub(super) fn struct_field_map<'e>(
+pub(super) fn struct_field_map<'e, T>(
     source: StructApplication<'_>,
-    fields: &'e [(String, Expr)],
-) -> Result<BTreeMap<&'e str, &'e Expr>, String> {
+    fields: &'e [(String, T)],
+) -> Result<BTreeMap<&'e str, &'e T>, String> {
     let mut supplied = BTreeMap::new();
     for (field, value) in fields {
         if supplied.insert(field.as_str(), value).is_some() {
@@ -1604,6 +1716,29 @@ pub(super) fn struct_field_map<'e>(
         }
     }
     Ok(supplied)
+}
+
+/// Check named fields against a declaration, visiting each supplied item
+/// at its physical tuple index. A rest marker or update base permits holes.
+pub(super) fn align_struct_fields<'a, 'd, T>(
+    source: StructApplication<'_>,
+    fields: &'a [(String, T)],
+    allow_missing: bool,
+    declared: impl Iterator<Item = &'d str>,
+    mut visit: impl FnMut(usize, &'a T),
+) -> Result<(), String> {
+    let mut supplied = struct_field_map(source, fields)?;
+    for (index, name) in declared.enumerate() {
+        if let Some(item) = supplied.remove(name) {
+            visit(index, item);
+        } else if !allow_missing {
+            return Err(format!("missing field '{source}.{name}'"));
+        }
+    }
+    if let Some(field) = supplied.keys().next() {
+        return Err(format!("unknown field '{source}.{field}'"));
+    }
+    Ok(())
 }
 
 /// Check whether a type annotation or constexpr expression refers to an
@@ -1651,6 +1786,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Self {
         let mut checker = Self::new(dimensions.decls, resolver, structs, BodyKind::Function);
         checker.signature_parameters = dimensions.data_parameters;
+        if let Some(record) = dimensions.method_receiver {
+            checker.bind_self_type(record);
+        }
         checker.function_position = dimensions.position;
         checker.warning_owner = dimensions.warning_owner;
         checker.zero_binding = dimensions.zero_binding();

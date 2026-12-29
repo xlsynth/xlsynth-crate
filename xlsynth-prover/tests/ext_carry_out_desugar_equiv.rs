@@ -2,7 +2,7 @@
 
 use xlsynth::IrPackage;
 use xlsynth_pir::desugar_extensions::desugar_extensions_in_package;
-use xlsynth_pir::desugar_extensions::emit_package_as_xls_ir_text;
+use xlsynth_pir::ir::IrFormat;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_prover::prover::prove_ir_equiv;
 use xlsynth_prover::prover::types::{AssertionSemantics, EquivParallelism, EquivResult, ProverFn};
@@ -20,7 +20,9 @@ fn ext_carry_out_equivalent_to_desugared_export_form_and_exports_to_upstream() {
 
         // Export smoke: desugaring removes extension spelling and is accepted
         // by upstream XLS.
-        let exported = emit_package_as_xls_ir_text(&pkg).expect("export desugaring");
+        let exported = pkg
+            .emit_ir(IrFormat::XLS_COMPATIBLE)
+            .expect("export desugaring");
         assert!(
             !exported.contains("ext_carry_out"),
             "export should not contain ext_carry_out:\n{}",

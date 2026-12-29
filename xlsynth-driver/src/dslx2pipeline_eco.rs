@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use clap::ArgMatches;
+use xlsynth_pir::ir_emit::GeneratedIr;
 
 use crate::common::{
     CodegenFlags, PipelineSpec, extract_codegen_flags, extract_pipeline_spec, parse_bool_flag,
 };
+use crate::dslx2pipeline::DslxIrOutputs;
 use crate::toolchain_config::ToolchainConfig;
 use crate::tools::{
     run_block_to_verilog, run_codegen_pipeline, run_ir_converter_main, run_opt_main,
+    write_ir_output,
 };
 use regex::Regex;
 use xlsynth_pir::block2fn::{combinational_block_to_fn, replace_combinational_block_logic};
@@ -35,8 +38,7 @@ fn dslx2pipeline_eco(
     codegen_flags: &CodegenFlags,
     delay_model: &str,
     keep_temps: &Option<bool>,
-    output_unopt_ir: &Option<&std::path::Path>,
-    output_opt_ir: &Option<&std::path::Path>,
+    ir_outputs: &DslxIrOutputs,
     config: &Option<ToolchainConfig>,
     baseline_unopt_ir_path: &std::path::Path,
     edits_debug_out: &Option<&std::path::Path>,
@@ -92,7 +94,7 @@ fn dslx2pipeline_eco(
         /* convert_tests= */ false,
     );
     let unopt_ir_path = temp_dir.path().join("unopt.ir");
-    std::fs::write(&unopt_ir_path, unopt_ir).unwrap();
+    std::fs::write(&unopt_ir_path, &unopt_ir).unwrap();
 
     // Run the baseline unopt IR through the optimizer
     let baseline_opt_ir = run_opt_main(&baseline_unopt_ir_path, Some(&ir_top), tool_path);
@@ -127,16 +129,9 @@ fn dslx2pipeline_eco(
     // Run the new unopt IR through the optimizer
     let opt_ir = run_opt_main(&unopt_ir_path, Some(&ir_top), tool_path);
     let opt_ir_path = temp_dir.path().join("opt.ir");
-    std::fs::write(&opt_ir_path, opt_ir.clone()).unwrap();
+    std::fs::write(&opt_ir_path, &opt_ir).unwrap();
 
-    if let Some(path) = output_unopt_ir {
-        std::fs::write(path, &std::fs::read_to_string(&unopt_ir_path).unwrap())
-            .expect("write output_unopt_ir");
-    }
-    if let Some(path) = output_opt_ir {
-        std::fs::write(path, &std::fs::read_to_string(&opt_ir_path).unwrap())
-            .expect("write output_opt_ir");
-    }
+    ir_outputs.write(|| unopt_ir, &opt_ir);
 
     // Run the new opt IR through codegen to get the new block IR.
     let new_block_ir_path = temp_dir.path().join("new.block.ir");
@@ -194,7 +189,8 @@ fn dslx2pipeline_eco(
     baseline_block_ir
         .replace_block(&old_name, patched_block)
         .unwrap();
-    std::fs::write(&patched_block_ir_path, baseline_block_ir.to_string()).unwrap();
+    let patched_ir = baseline_block_ir.to_string();
+    std::fs::write(&patched_block_ir_path, &patched_ir).unwrap();
 
     // Call block_to_verilog to generate the patched SV. Using esidual data only
     // works with combinational generator so check that the options are for a
@@ -207,13 +203,17 @@ fn dslx2pipeline_eco(
             std::process::exit(1);
         }
     }
-    let block_to_verilog_flags = CodegenFlags {
+    let mut block_to_verilog_flags = CodegenFlags {
         reference_residual_data_path: Some(
             baseline_residual_data_path.to_string_lossy().into_owned(),
         ),
 
         ..codegen_flags.clone()
     };
+    // The patched block is the input to the final Verilog generator.
+    if let Some(path) = block_to_verilog_flags.output_block_ir_path.take() {
+        write_ir_output(&path, GeneratedIr::Pir(&patched_ir), ir_outputs.format);
+    }
     let patched_sv =
         run_block_to_verilog(&patched_block_ir_path, &block_to_verilog_flags, tool_path);
     let patched_sv_path = temp_dir.path().join("patched.sv");
@@ -238,12 +238,6 @@ pub fn handle_dslx2pipeline_eco(matches: &ArgMatches, config: &Option<ToolchainC
     );
     let edits_debug_out = matches.get_one::<String>("edits_debug_out");
 
-    let output_unopt_ir: Option<std::path::PathBuf> = matches
-        .get_one::<String>("output_unopt_ir")
-        .map(|s| std::path::PathBuf::from(s));
-    let output_opt_ir: Option<std::path::PathBuf> = matches
-        .get_one::<String>("output_opt_ir")
-        .map(|s| std::path::PathBuf::from(s));
     let output_baseline_verilog_path: Option<std::path::PathBuf> = matches
         .get_one::<String>("output_baseline_verilog_path")
         .map(|s| std::path::PathBuf::from(s));
@@ -255,8 +249,7 @@ pub fn handle_dslx2pipeline_eco(matches: &ArgMatches, config: &Option<ToolchainC
         &codegen_flags,
         delay_model,
         &keep_temps,
-        &output_unopt_ir.as_deref(),
-        &output_opt_ir.as_deref(),
+        &DslxIrOutputs::new(matches),
         config,
         baseline_unopt_ir_path,
         &edits_debug_out.as_deref().map(|s| std::path::Path::new(s)),

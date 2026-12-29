@@ -110,10 +110,10 @@ Inputs, register reads, and instance outputs retain their cycle dependencies.
 
 Expression materialization separates mandatory lowering constraints from
 readability heuristics. Arithmetic width boundaries, packed arrays, and operand
-roles requiring a named reference are mandatory. In particular, each nonzero-width
-array-update index uses an explicitly sized `logic` signal, so comparison against
-a `genvar` cannot widen the index's computation. Ports and register reads already
-provide such signals; zero-width indices use their unique constant-zero value.
+roles requiring a named reference are mandatory. In particular, nonzero-width
+array-update indices compared against a `genvar` use explicitly sized `logic`
+signals so the comparison cannot widen the index's computation. Ports and
+register reads already provide such signals; zero-width indices are always zero.
 Explicit node names, multiple uses, and `max_inline_depth` provide additional
 readability boundaries. `separate_lines` forces assignments throughout; increasing
 the inline-depth limit never disables mandatory materialization.
@@ -126,8 +126,13 @@ out of surrounding expressions where tool-specific width inference could alter
 concatenation positions. Extended-adder terms also use named sources when
 resizing requires part-selects.
 
-Block instances are checked for combinational cycles through ordinary input
-and output ports. Inout reads and drives end the traversal at the resolved net.
+Block construction and SystemVerilog emission both check for combinational
+cycles through ordinary instance ports. If a bus appears to feed back through
+an instance, the checker traces static wiring to distinguish independent bit
+ranges from a loop. This preserves the hierarchy. Consumers that need a
+whole-node schedule can explicitly [legalize the wiring](../xlsynth-driver/README.md#block-legalize).
+
+Inout reads and drives end the traversal at the resolved net.
 Register-delimited feedback remains valid, and independently timed child
 outputs are analyzed separately. Each emitted register must have exactly
 one `register_read` and one `register_write`; multiple write nodes are rejected
@@ -158,8 +163,8 @@ The `block2sv` CLI inlines ordinary calls throughout the selected hierarchy,
 including behavioral models. It unrolls `counted_for` loops and expands `map`
 operations in emitted modules. By default, the `block2sv` CLI has no cap on
 additional IR nodes. Set `--max-rtl-expansion-nodes` to bound expansion across
-emitted modules and their nested calls. Clocked BX tests and the Rust
-preparation APIs default to 16,777,216 additional nodes. Clocked tests include
+emitted modules and their nested calls. Vastly runs in `bx-test` and the Rust
+preparation APIs default to 16,777,216 additional nodes. Vastly runs include
 behavioral models and charge each expanded instance to the budget.
 The same flag overrides the `bx-test` limit. Rust callers can pass a node count to
 `inline_invokes_for_codegen_with_limit` or `flatten_block_for_codegen_with_limit`.
@@ -183,9 +188,14 @@ access. Guards are also omitted when the index bit width cannot represent an
 out-of-bounds value, independently for each indexed dimension. Set
 `array_index_bounds_checking` to `false` to request stock-XLS-compatible
 unchecked indexing. Array slices retain their defined clamping semantics in
-either configuration. Indexed array updates, including multidimensional arrays,
-packed subarrays, and tuple elements, use compact SystemVerilog generate
-loops. Multi-element array slices use the same generated-element structure.
+either configuration.
+
+For constant indices, an array update assigns the replacement directly and
+copies the unchanged ranges on either side. This also applies to constants
+exposed by unrolling `counted_for`. Each indexed dimension adds at most two
+range assignments, even for packed subarrays and tuple elements. An out-of-bounds
+update leaves the entire array unchanged. Dynamic updates and multi-element
+array slices use SystemVerilog generate loops.
 Loop variables use short names such as `__i0` and `__i1`, reused across sibling
 loops; labels use `gen__<signal>_<dimension>`. Collision suffixes prevent
 shadowing module signals.

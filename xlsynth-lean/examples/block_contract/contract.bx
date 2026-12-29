@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// The implementation chooses its own registers.
+extern block delay(clk, rst, x: u8, y: u8) -> u8;

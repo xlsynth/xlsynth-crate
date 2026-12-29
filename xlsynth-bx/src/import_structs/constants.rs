@@ -284,10 +284,10 @@ impl ImportedStructs {
     pub(crate) fn evaluate_constant_call(
         &mut self,
         ty: &Type,
+        layout: &ir::Type,
         witness: &TypeWitness,
         data: &mut ImportData,
     ) -> Result<IrValue, String> {
-        let layout = self.constant_layout(ty)?;
         let probe = format!("0bx_const_call_{}", self.probe_index);
         self.probe_index += 1;
         let source = format!("{}\nconst RESULT = {};", witness.imports, witness.expr);
@@ -303,16 +303,16 @@ impl ImportedStructs {
             .get_type_info()
             .get_const_expr(&result.get_value())
             .map_err(|e| e.to_string())?;
-        self.copy_constant(ty, &layout, &interp, witness, data)
+        self.copy_constant(ty, layout, &interp, witness, data)
     }
 
     /// Check the constant's layout before requesting the value from DSLX.
-    fn constant_layout(&mut self, ty: &Type) -> Result<ir::Type, String> {
+    pub(crate) fn constant_layout(&mut self, ty: &Type) -> Result<ir::Type, String> {
         self.constants.shapes.validate(ty, &self.definitions)?;
         let layout = Layouts::lower_with(
             ty,
             &|name| self.named_layouts.get(name).map(|&i| &self.definitions[i]),
-            &mut self.constants.layouts,
+            Some(&mut self.constants.layouts),
         )
         .map_err(|e| e.to_string())?;
         crate::typed::check_value_materialization(&layout)?;

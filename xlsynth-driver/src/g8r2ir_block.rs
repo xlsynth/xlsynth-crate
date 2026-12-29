@@ -14,6 +14,6 @@ pub fn handle_g8r2ir_block(matches: &clap::ArgMatches) -> Result<(), String> {
             input_file, e
         )
     })?;
-    println!("{}", package);
+    println!("{}", crate::common::emit_ir(matches, package));
     Ok(())
 }

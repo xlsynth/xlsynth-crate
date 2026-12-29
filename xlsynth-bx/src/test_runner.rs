@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Execute test control flow over typed BX expressions and clocked hardware.
+//! Run function tests and properties in PIR and drive clocked testbenches.
 
+mod backends;
+mod interpreted;
 pub(crate) mod invariant;
 mod invariant_trials;
 #[cfg(test)]
 mod mixed_suite_tests;
+mod native;
 mod proof;
 mod proof_bounds;
 mod proof_domain;
@@ -13,50 +16,76 @@ mod prove;
 mod quickcheck;
 mod simulation;
 mod trial_hierarchy;
+mod unit_function;
 
 pub use prove::{BxProofCase, BxProofSuite, BxQuickCheckProof, prepare_quickcheck_proofs};
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::Arc;
 
-use xlsynth_pir::ir::{Fn, NodePayload, NodeRef, Package, PackageMember};
-use xlsynth_pir::ir_eval::{
-    AssumptionFailureKind, FnEvalFailure, FnEvalResult, eval_fn_in_package,
-};
-use xlsynth_pir::ir_fn_cone_extract::{SinkSelector, extract_fn_cone_to_params};
-use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
+use xlsynth_pir::ir::{Fn, Package, PackageMember};
+use xlsynth_pir::ir_eval::FnEvalFailure;
 use xlsynth_pir::{IrBits, IrValue};
 
-use crate::ast::{SourcePosition, TestKind};
+use crate::ast::{QuickCheckSignature, SourcePosition, TestKind};
+use crate::lower::{LoweredModule, lower_with_imports};
 use crate::{
-    BxWarning, CheckedModule, ImportOptions, ResetBehavior, bx_import, check, lower_module,
+    BxWarning, CheckedModule, ImportOptions, ResetBehavior, bx_import, check, set_root_path,
 };
 use simulation::{Observed, Simulation};
 
-/// Concrete trials per clocked property, reproducible from the same seed.
+/// Concrete trials per property, reproducible from the same seed.
 #[derive(Clone, Copy, Debug)]
 pub struct QuickCheckOptions {
+    /// Trials per randomized property unless it declares its own test count.
     pub trials: NonZeroUsize,
+    /// Each property starts its own stream from this suite seed. The default
+    /// draws a fresh seed; any explicit value, including zero, is replayable.
     pub seed: u64,
+    /// Legacy Vastly comparison with an additional X run for properties.
     pub cross_check_vastly: bool,
+}
+
+impl QuickCheckOptions {
+    /// Match the default number of randomized cases in DSLX.
+    pub const DEFAULT_TRIALS: NonZeroUsize = NonZeroUsize::new(1_000).unwrap();
 }
 
 impl Default for QuickCheckOptions {
     fn default() -> Self {
         Self {
-            trials: NonZeroUsize::new(100).unwrap(),
-            seed: 0,
+            trials: Self::DEFAULT_TRIALS,
+            seed: rand::random(),
             cross_check_vastly: false,
         }
     }
+}
+
+/// Execution engine for `#[test] block` and `#[quickcheck] block` programs.
+/// Concrete QuickCheck trials use seeded initial register values with every
+/// backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockBackend {
+    /// Two-state PIR simulation. Unit tests start registers and data drives at
+    /// zero. When running alone, unsupported operations or types use PIR.
+    #[default]
+    Cranelift,
+    /// Two-state PIR interpreter.
+    Pir,
+    /// Four-state RTL simulation. As primary, checks unknown DUT power-up
+    /// state.
+    Vastly,
 }
 
 /// Concrete test settings, including how many cycles to sample in each
 /// invariant trial.
 #[derive(Clone, Copy, Debug)]
 pub struct BxTestOptions {
+    pub block_backend: BlockBackend,
+    /// Optional peer for lockstep concrete execution.
+    pub cross_check_backend: Option<BlockBackend>,
     pub quickcheck: QuickCheckOptions,
     pub invariant_cycles: NonZeroUsize,
     /// Maximum additional IR nodes when expanding maps and counted loops for
@@ -67,6 +96,8 @@ pub struct BxTestOptions {
 impl Default for BxTestOptions {
     fn default() -> Self {
         Self {
+            block_backend: BlockBackend::default(),
+            cross_check_backend: None,
             quickcheck: QuickCheckOptions::default(),
             invariant_cycles: NonZeroUsize::new(16).unwrap(),
             max_rtl_expansion_nodes: xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES,
@@ -111,7 +142,9 @@ impl FourValuedReport {
 /// Trial count and seed for one property, with optional four-valued outcomes.
 #[derive(Clone, Debug)]
 pub struct QuickCheckReport {
+    /// The suite seed, unused when enumerating the entire input domain.
     pub seed: u64,
+    pub exhaustive: bool,
     pub trials: usize,
     pub four_valued: Option<FourValuedReport>,
 }
@@ -211,14 +244,26 @@ impl TestSuite {
     }
 }
 
-/// Expressions are output positions on the compiled function or block.
+/// Boolean checks use the same diagnostic in a unit function or a procedure.
+pub(crate) fn assertion_message(label: &str) -> String {
+    format!("assertion failed: {label}")
+}
+
+/// Only a clocked test needs a stimulus schedule. Function properties
+/// keep the position of their final predicate for false-result diagnostics.
+pub(crate) enum TestBody {
+    Function { result: SourcePosition },
+    Procedure(Vec<TestStep>),
+}
+
+/// The private test harness and the information needed to run it.
 pub(crate) struct TestProgram {
     pub(crate) name: String,
     pub(crate) position: SourcePosition,
     pub(crate) kind: TestKind,
     pub(crate) harness: String,
-    pub(crate) steps: Vec<TestStep>,
-    pub(crate) quickcheck_params: Option<Vec<crate::ast::Param>>,
+    pub(crate) body: TestBody,
+    pub(crate) quickcheck: Option<QuickCheckSignature>,
     pub(crate) stimulus_names: BTreeMap<usize, String>,
 }
 
@@ -226,9 +271,6 @@ pub(crate) struct TestProgram {
 pub(crate) struct TestStep {
     pub(crate) position: SourcePosition,
     pub(crate) action: TestAction,
-    /// When present, this output is a tuple containing the action's operands
-    /// (indexed from this position), followed by its lexical initializers.
-    pub(crate) group: Option<usize>,
 }
 
 /// Runtime control over the inputs and outputs of a test harness.
@@ -241,7 +283,7 @@ pub(crate) enum TestAction {
     Tick(Option<usize>),
     Assert {
         predicate: usize,
-        label: Option<String>,
+        label: String,
     },
     AssertEq {
         actual: usize,
@@ -320,7 +362,7 @@ pub fn run_tests_with_quickcheck(
     })
 }
 
-/// Execute the root file's unit tests, procedural QuickChecks, and invariant
+/// Execute the root file's unit tests, QuickChecks, and invariant
 /// properties.
 pub fn run_tests_with_options(
     source: &str,
@@ -331,6 +373,7 @@ pub fn run_tests_with_options(
     warnings_as_errors: bool,
     test_options: BxTestOptions,
 ) -> Result<BxTestRun, String> {
+    let test_options = test_options.validated()?;
     let CompiledTests {
         suite,
         checked,
@@ -338,35 +381,36 @@ pub fn run_tests_with_options(
         clocked_package,
         warnings,
     } = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
-    let clocked = clocked_package.as_ref().unwrap_or(&package);
+    let assertions = &package.assertions;
+    let clocked = &clocked_package.as_ref().unwrap_or(&package).package;
     let mut tests: Vec<_> = suite
         .programs
         .into_iter()
         .map(|program| {
             let package = match program.kind {
-                TestKind::Function => &package,
+                TestKind::Function => &package.package,
                 TestKind::Block => clocked,
             };
-            if let Some(params) = &program.quickcheck_params {
+            if program.quickcheck.is_some() {
                 return (
                     program.position,
                     quickcheck::run(
                         &program,
-                        params,
                         package,
                         &checked,
+                        assertions,
                         path,
                         reset.active_low,
                         test_options,
                     ),
                 );
             }
-            let result = run_program(
-                &program,
-                package,
-                reset.active_low,
-                test_options.max_rtl_expansion_nodes,
-            )
+            let result = match program.kind {
+                TestKind::Function => unit_function::run(&program, package, assertions),
+                TestKind::Block => {
+                    backends::run_unit(&program, package, reset.active_low, test_options)
+                }
+            }
             .err()
             .map(|f| f.diagnostic(path, &program));
             (
@@ -401,8 +445,8 @@ pub fn run_tests_with_options(
 struct CompiledTests {
     suite: TestSuite,
     checked: CheckedModule,
-    package: Package,
-    clocked_package: Option<Package>,
+    package: LoweredModule,
+    clocked_package: Option<LoweredModule>,
     warnings: Vec<BxWarning>,
 }
 
@@ -436,26 +480,28 @@ fn compile_tests(
         format!("{}:{space}{message}", path.display())
     };
     let (root, imports) = bx_import::read_for_tests(source, options).map_err(at_file)?;
-    let mut checked =
-        check::check_sources_with_tests(&root, imports, options, Some(&mut suite), |_| {}, None)
-            .map_err(bx_import::diagnostic)
-            .map_err(at_file)?;
-    for block in &mut checked.blocks {
-        if let Some(source) = &mut block.source {
-            source.path.get_or_insert_with(|| path.to_owned());
-        }
-    }
+    let mut checked = check::check_sources_with_roots(
+        &root,
+        imports,
+        options,
+        check::CheckRoots::WithTests(&mut suite),
+        |_| {},
+        None,
+    )
+    .map_err(bx_import::diagnostic)
+    .map_err(at_file)?;
+    set_root_path(&mut checked, path);
     let clocked_seed = suite
         .pure_harnesses_for_clocked_lowering(&checked)
         .map(|pure_harnesses| (package.clone(), pure_harnesses));
-    let package = lower_module(&checked, package, reset).map_err(at_file)?;
+    let package = lower_with_imports(&checked, package, reset, |_| {}).map_err(at_file)?;
     let warnings = take_warnings(&mut checked, path, warnings_as_errors)?;
     let clocked_package = if let Some((seed, pure_harnesses)) = clocked_seed {
         checked
             .functions
             .retain(|f| !pure_harnesses.contains(f.name.as_str()));
         checked.functions_with_test_discards.clear();
-        Some(lower_module(&checked, seed, reset).map_err(at_file)?)
+        Some(lower_with_imports(&checked, seed, reset, |_| {}).map_err(at_file)?)
     } else {
         None
     };
@@ -488,14 +534,6 @@ fn take_warnings(
     Ok(warnings)
 }
 
-/// Pure calls check assertions when evaluated. Clocked hardware checks them on
-/// the active edge, including assertions inside linked function calls.
-#[derive(Clone, Copy)]
-enum AssertionTiming {
-    Expression,
-    ClockEdge,
-}
-
 /// Reports the first linked IR assertion triggered in one evaluation.
 fn check_ir_assertions(failure: &FnEvalFailure) -> Result<(), ExecutionError> {
     if let Some(assertion) = failure.assertion_failures.first() {
@@ -515,17 +553,9 @@ fn ir_assertion_diagnostic(label: &str, message: &str) -> String {
     }
 }
 
-/// An expression's IR dependencies and the harness input ports they read.
-struct TestExpression {
-    function: Fn,
-    ports: Vec<usize>,
-    assertions: AssertionTiming,
-    last: Option<(Vec<IrValue>, IrValue)>,
-}
-
 /// Check the values PIR constructs in an evaluation, including intermediates
 /// in invoked functions and bodies of nonempty maps and loops.
-fn check_evaluation_layouts(package: &Package, function: &Fn) -> Result<(), String> {
+pub(crate) fn check_evaluation_layouts(package: &Package, function: &Fn) -> Result<(), String> {
     fn check_nodes<'a>(function: &'a Fn, callees: &mut Vec<&'a str>) -> Result<(), String> {
         for node in &function.nodes {
             crate::typed::check_value_materialization(&node.ty)?;
@@ -553,86 +583,15 @@ fn check_evaluation_layouts(package: &Package, function: &Fn) -> Result<(), Stri
         if checked.insert(name) {
             let callee = functions
                 .get(name)
-                .ok_or_else(|| format!("missing test callee '{name}'"))?;
+                .ok_or_else(|| format!("missing callee '{name}'"))?;
             check_nodes(callee, &mut callees)?;
         }
     }
     Ok(())
 }
 
-impl TestExpression {
-    /// Extract the selected output once. The original package supplies its
-    /// callees.
-    fn extract(harness: &Fn, node: NodeRef, assertions: AssertionTiming) -> Result<Self, String> {
-        let sink = SinkSelector::TextId(harness.get_node(node).text_id);
-        let mut cone = extract_fn_cone_to_params(harness, None, sink, false)?;
-        let ports = cone
-            .used_params
-            .iter()
-            .map(|p| harness.param_index(*p).expect("extracted harness input"))
-            .collect();
-        let Some(PackageMember::Function(function)) = cone.package.members.pop() else {
-            return Err("missing extracted test expression".into());
-        };
-        Ok(Self {
-            function,
-            ports,
-            assertions,
-            last: None,
-        })
-    }
-
-    /// Cache the expression's value only after its contracts pass.
-    fn evaluate(
-        &mut self,
-        package: &Package,
-        inputs: &[IrValue],
-    ) -> Result<IrValue, ExecutionError> {
-        let args = self
-            .ports
-            .iter()
-            .map(|&i| inputs[i].clone())
-            .collect::<Vec<_>>();
-        if let Some((previous, result)) = &self.last
-            && previous == &args
-        {
-            return Ok(result.clone());
-        }
-        let value = match eval_fn_in_package(package, &self.function, &args) {
-            FnEvalResult::Success(success) => success.value,
-            FnEvalResult::Failure(failure) => {
-                if matches!(self.assertions, AssertionTiming::Expression) {
-                    check_ir_assertions(&failure)?;
-                }
-                if let Some(assumption) = failure.assumption_failures.first() {
-                    let operation = match assumption.kind {
-                        AssumptionFailureKind::ArrayIndexOutOfBounds => "array_index",
-                        AssumptionFailureKind::ArrayUpdateOutOfBounds => "array_update",
-                    };
-                    return Err(ExecutionError::Assertion(format!(
-                        "IR {operation} at node {} was out of bounds despite assumed_in_bounds=true",
-                        assumption.node_text_id
-                    )));
-                }
-                failure.value
-            }
-        };
-        self.last = Some((args, value.clone()));
-        Ok(value)
-    }
-}
-
-/// Pure tests evaluate selected expressions. Block tests sample a live circuit.
-enum Harness<'a> {
-    Function {
-        package: &'a Package,
-        function: &'a Fn,
-        inputs: Vec<IrValue>,
-        outputs: &'a [NodeRef],
-        expressions: HashMap<NodeRef, TestExpression>,
-    },
-    Block(&'a mut dyn ClockedHarness),
-}
+/// The live circuit sampled by a clocked test or property.
+struct Harness<'a>(&'a mut dyn ClockedHarness);
 
 /// A clocked circuit driven and sampled by the procedural test interpreter.
 trait ClockedHarness {
@@ -655,43 +614,13 @@ impl ClockedHarness for Simulation {
 
 impl Harness<'_> {
     fn drive(&mut self, port: usize, value: IrValue) -> Result<(), String> {
-        match self {
-            Self::Function { inputs, .. } => {
-                inputs[port] = value;
-                Ok(())
-            }
-            Self::Block(sim) => sim.drive(&input_name(port), &value),
-        }
+        self.0.drive(&input_name(port), &value)
     }
 
     fn output(&mut self, index: usize) -> Result<IrValue, ExecutionError> {
-        match self {
-            Self::Function {
-                package,
-                function,
-                inputs,
-                outputs,
-                expressions,
-            } => {
-                let node = outputs[index];
-                if let NodePayload::Literal(value) = &function.get_node(node).payload {
-                    return Ok(value.clone());
-                }
-                let expression = match expressions.entry(node) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let expression =
-                            TestExpression::extract(function, node, AssertionTiming::Expression)?;
-                        check_evaluation_layouts(package, &expression.function)?;
-                        entry.insert(expression)
-                    }
-                };
-                expression.evaluate(package, inputs)
-            }
-            Self::Block(sim) => match sim.sample(index)? {
-                Observed::Known(value) => Ok(value),
-                Observed::Unknown(message) => Err(ExecutionError::Unknown(message)),
-            },
+        match self.0.sample(index)? {
+            Observed::Known(value) => Ok(value),
+            Observed::Unknown(message) => Err(ExecutionError::Unknown(message)),
         }
     }
 }
@@ -699,6 +628,8 @@ impl Harness<'_> {
 /// Runtime errors retain the innermost statement and edge count.
 #[derive(PartialEq)]
 struct Failure {
+    /// A helper can be declared in a different BX file from the test.
+    source_path: Option<Arc<Path>>,
     position: SourcePosition,
     tick: u64,
     error: ExecutionError,
@@ -719,8 +650,22 @@ impl From<String> for ExecutionError {
 }
 
 impl TestProgram {
+    fn steps(&self) -> &[TestStep] {
+        let TestBody::Procedure(steps) = &self.body else {
+            unreachable!("only clocked tests have test steps")
+        };
+        steps
+    }
+
+    fn function<'a>(&self, package: &'a Package) -> Result<&'a Fn, String> {
+        package
+            .get_fn(&self.harness)
+            .ok_or_else(|| format!("missing test function '{}'", self.harness))
+    }
+
     fn at_declaration(&self, message: String) -> Failure {
         Failure {
+            source_path: None,
             position: self.position,
             tick: 0,
             error: ExecutionError::Runtime(message),
@@ -742,7 +687,7 @@ impl Failure {
         };
         format!(
             "{}:{}:{}: test '{}'{edge}: {message}",
-            path.display(),
+            self.source_path.as_deref().unwrap_or(path).display(),
             self.position.line,
             self.position.column,
             program.name
@@ -758,79 +703,29 @@ struct Execution<'a> {
     trace: Option<(&'a BTreeMap<usize, String>, &'a mut quickcheck::TrialTrace)>,
 }
 
-fn run_program(
-    program: &TestProgram,
-    package: &Package,
-    active_low: bool,
-    max_rtl_expansion_nodes: usize,
-) -> Result<(), Failure> {
-    let at_declaration = |message| program.at_declaration(message);
-    let mut simulation;
-    let harness = match program.kind {
-        TestKind::Function => {
-            let function = package.get_fn(&program.harness).ok_or_else(|| {
-                at_declaration(format!("missing test function '{}'", program.harness))
-            })?;
-            let result = function.ret_node_ref.expect("test harness return value");
-            let NodePayload::Tuple(outputs) = &function.get_node(result).payload else {
-                return Err(at_declaration(
-                    "test harness must return its expression tuple".into(),
-                ));
-            };
-            Harness::Function {
-                package,
-                function,
-                inputs: function
-                    .param_nodes()
-                    .map(|p| {
-                        crate::typed::check_value_materialization(&p.ty)?;
-                        Ok(zero_ir_value_for_type(&p.ty))
-                    })
-                    .collect::<Result<_, String>>()
-                    .map_err(at_declaration)?,
-                outputs,
-                expressions: HashMap::new(),
-            }
+impl<'a> Execution<'a> {
+    /// Parameters occupy the first inputs. Loop variables are driven by their
+    /// enclosing iterations before use, so no values leak between trials.
+    fn execute_trial(&mut self, program: &TestProgram, args: &[IrValue]) -> Result<(), Failure> {
+        for (i, value) in args.iter().enumerate() {
+            self.harness
+                .drive(i, value.clone())
+                .map_err(|e| program.at_declaration(e))?;
         }
-        TestKind::Block => {
-            simulation = Simulation::new(package, &program.harness, max_rtl_expansion_nodes)
-                .map_err(at_declaration)?;
-            Harness::Block(&mut simulation)
-        }
-    };
-    Execution {
-        harness,
-        tick: 0,
-        active_low,
-        trace: None,
+        self.execute(program.steps())
     }
-    .execute(&program.steps)
-}
 
-impl Execution<'_> {
     /// Evaluate only the selected test statements, keeping input drives across
     /// edges.
     fn execute(&mut self, steps: &[TestStep]) -> Result<(), Failure> {
         for step in steps {
             let at_step = |error| Failure {
+                source_path: None,
                 position: step.position,
                 tick: self.tick,
                 error,
             };
-            let group = step
-                .group
-                .map(|index| self.harness.output(index).map(|values| (index, values)))
-                .transpose()
-                .map_err(at_step)?;
-            let mut output = |index: usize| {
-                match &group {
-                    Some((first, values)) => values
-                        .get_element(index - first)
-                        .map_err(|e| ExecutionError::Runtime(e.to_string())),
-                    None => self.harness.output(index),
-                }
-                .map_err(at_step)
-            };
+            let mut output = |index| self.harness.output(index).map_err(at_step);
             match &step.action {
                 TestAction::Evaluate(index) => {
                     output(*index)?;
@@ -851,11 +746,7 @@ impl Execution<'_> {
                         .map(output)
                         .transpose()?
                         .is_some_and(|v| v.bits_equals_u64_value(1));
-                    let Harness::Block(sim) = &mut self.harness else {
-                        return Err(at_step(ExecutionError::Runtime(
-                            "tick! requires a block test".into(),
-                        )));
-                    };
+                    let sim = &mut self.harness.0;
                     sim.drive("rst", &IrValue::bool(asserted ^ self.active_low))
                         .map_err(|e| at_step(e.into()))?;
                     if let Some((_, trace)) = &mut self.trace {
@@ -870,10 +761,7 @@ impl Execution<'_> {
                 }
                 TestAction::Assert { predicate, label } => {
                     if !output(*predicate)?.bits_equals_u64_value(1) {
-                        let message = label.as_ref().map_or_else(
-                            || "assertion failed".to_owned(),
-                            |label| format!("assertion failed: {label}"),
-                        );
+                        let message = assertion_message(label);
                         return Err(at_step(ExecutionError::Assertion(message)));
                     }
                 }
@@ -910,6 +798,7 @@ impl Execution<'_> {
                     };
                     for ordinal in 0..*count {
                         let at_iteration = |message| Failure {
+                            source_path: None,
                             position: step.position,
                             tick: self.tick,
                             error: ExecutionError::Runtime(message),

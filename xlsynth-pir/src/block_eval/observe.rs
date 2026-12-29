@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::prepare::{NodeOrigin, Prepared};
+use super::block_eval_graph_builder::{NodeOrigin, Prepared};
 use crate::IrValue;
 use crate::corners::{CornerEvent, FailureEvent};
 use crate::ir::NodeRef;
@@ -18,7 +18,7 @@ impl BlockObserver<'_> {
     /// Nested function callbacks use local refs and package IDs; only projected
     /// refs match both.
     fn origin(&self, node: NodeRef, text_id: usize) -> Option<&NodeOrigin> {
-        let graph = &self.prepared.function;
+        let graph = &self.prepared.body;
         if graph.nodes.get(node.index)?.text_id != text_id {
             return None;
         }

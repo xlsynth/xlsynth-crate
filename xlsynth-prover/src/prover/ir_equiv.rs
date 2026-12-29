@@ -1170,12 +1170,59 @@ fn expected(a: bits[8] id=201, b: bits[8] id=202) -> bits[8] {
         assert!(matches!(res, super::EquivResult::Proved));
     }
 
+    /// Only the middle iteration can fail, and the return value is always x.
+    pub fn test_counted_for_assertions<S: Solver>(solver_config: &S::Config) {
+        let pkg = ir_parser::Parser::new(
+            r#"package loop_assertions
+
+fn body(i: bits[2] id=1, x: bits[1] id=2) -> bits[1] {
+  one: bits[2] = literal(value=1, id=3)
+  skip: bits[1] = ne(i, one, id=4)
+  ok: bits[1] = or(skip, x, id=5)
+  t: token = after_all(id=6)
+  check: token = assert(t, ok, message="expected one", label="middle", id=7)
+  ret result: bits[1] = identity(x, id=8)
+}
+
+fn looped(x: bits[1] id=9) -> bits[1] {
+  ret result: bits[1] = counted_for(x, trip_count=3, stride=1, body=body, id=10)
+}
+
+fn unchecked(x: bits[1] id=11) -> bits[1] {
+  ret result: bits[1] = identity(x, id=12)
+}
+"#,
+        )
+        .parse_and_verify_package()
+        .unwrap();
+        let lhs = ProverFn::new(pkg.get_fn("looped").unwrap(), Some(&pkg));
+        let rhs = ProverFn::new(pkg.get_fn("unchecked").unwrap(), Some(&pkg));
+        let prove =
+            |semantics| prove_ir_fn_equiv::<S>(solver_config, &lhs, &rhs, semantics, None, false);
+        assert_eq!(prove(AssertionSemantics::Ignore), EquivResult::Proved);
+        let result = prove(AssertionSemantics::Same);
+        let EquivResult::Disproved {
+            lhs_output,
+            rhs_output,
+            ..
+        } = result
+        else {
+            panic!("Expected a loop assertion counterexample, got {result:?}");
+        };
+        assert_eq!(lhs_output.value, rhs_output.value);
+        assert_eq!(lhs_output.assertion_violation.unwrap().label, "middle");
+        assert!(rhs_output.assertion_violation.is_none());
+    }
+
     pub fn test_counted_for_zero_trip<S: Solver>(solver_config: &S::Config) {
-        // Zero trips should produce the init unchanged.
+        // Zero trips should return the initial value without checking the body.
         let ir_pkg_text = r#"
             package p_cf3
 
             fn body(i: bits[8], acc: bits[8]) -> bits[8] {
+              t: token = after_all(id=3)
+              fail: bits[1] = literal(value=0, id=4)
+              check: token = assert(t, fail, message="unreachable", label="zero_trip", id=5)
               ret add.1: bits[8] = add(acc, i, id=1)
             }
 
@@ -3079,6 +3126,10 @@ macro_rules! test_with_solver {
             #[test]
             fn test_counted_for_stride() {
                 test_utils::test_counted_for_stride::<$solver_type>($solver_config);
+            }
+            #[test]
+            fn test_counted_for_assertions() {
+                test_utils::test_counted_for_assertions::<$solver_type>($solver_config);
             }
             #[test]
             fn test_counted_for_zero_trip() {

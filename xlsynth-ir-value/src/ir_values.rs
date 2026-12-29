@@ -158,7 +158,7 @@ impl IrValuesFile {
 
 /// Parses an `.irvals` sequence from text.
 pub fn parse_ir_values(text: &str) -> Result<IrValuesFile, ValueError> {
-    parse_records(text, None, &BTreeMap::new())
+    parse_records(text, None, &BTreeMap::new(), usize::MAX, usize::MAX)
 }
 
 /// Parses records for an ordered interface. Names and tuple positions supply
@@ -167,13 +167,32 @@ pub fn parse_ir_values_with_fields<'a>(
     text: &str,
     fields: impl IntoIterator<Item = (&'a str, &'a Type)>,
 ) -> Result<IrValuesFile, ValueError> {
+    parse_ir_values_with_fields_and_limits(text, fields, usize::MAX, usize::MAX)
+}
+
+/// Like [`parse_ir_values_with_fields`], but limit aggregate nesting and
+/// total bit storage per record. The bit budget applies across all fields
+/// of a named record, just as it does across a positional tuple. Finite
+/// limits also bound hinted arrays to their declared lengths.
+pub fn parse_ir_values_with_fields_and_limits<'a>(
+    text: &str,
+    fields: impl IntoIterator<Item = (&'a str, &'a Type)>,
+    max_depth: usize,
+    max_bits: usize,
+) -> Result<IrValuesFile, ValueError> {
     let mut positional = Vec::new();
     let mut named = BTreeMap::new();
     for (name, ty) in fields {
         positional.push(Box::new(ty.clone()));
         named.insert(name, ty);
     }
-    parse_records(text, Some(&Type::Tuple(positional)), &named)
+    parse_records(
+        text,
+        Some(&Type::Tuple(positional)),
+        &named,
+        max_depth,
+        max_bits,
+    )
 }
 
 /// Parses an IR-values file with optional positional and named type hints.
@@ -181,6 +200,8 @@ fn parse_records(
     text: &str,
     positional: Option<&Type>,
     named: &BTreeMap<&str, &Type>,
+    max_depth: usize,
+    max_bits: usize,
 ) -> Result<IrValuesFile, ValueError> {
     enum FileForm {
         Values,
@@ -227,15 +248,23 @@ fn parse_records(
         }
 
         if line_is_named {
-            named_values.push(parse_named_value_set(line, line_number, named)?);
+            named_values.push(parse_named_value_set(
+                line,
+                line_number,
+                named,
+                max_depth,
+                max_bits,
+            )?);
         } else {
             values.push(
-                IrValue::parse_typed_with_hint(line, positional).map_err(|e| {
-                    ValueError(format!(
-                        "failed to parse typed IR value at line {}: {}",
-                        line_number, e
-                    ))
-                })?,
+                IrValue::parse_typed_with_limits(line, positional, max_depth, max_bits).map_err(
+                    |e| {
+                        ValueError(format!(
+                            "failed to parse typed IR value at line {}: {}",
+                            line_number, e
+                        ))
+                    },
+                )?,
             );
         }
     }
@@ -263,6 +292,8 @@ fn parse_named_value_set(
     line: &str,
     line_number: usize,
     hints: &BTreeMap<&str, &Type>,
+    max_depth: usize,
+    mut remaining_bits: usize,
 ) -> Result<NamedIrValueSet, ValueError> {
     let Some(inner) = line
         .strip_prefix('{')
@@ -275,6 +306,7 @@ fn parse_named_value_set(
     };
     let raw_entries = split_named_entries(inner, line_number)?;
     let mut entries = Vec::with_capacity(raw_entries.len());
+    let mut names = BTreeSet::new();
     for raw_entry in raw_entries {
         let Some(separator) = find_name_separator(raw_entry) else {
             return Err(ValueError(format!(
@@ -292,21 +324,28 @@ fn parse_named_value_set(
             )));
         }
         let name = parse_value_name(raw_name, line_number)?;
-        let value = IrValue::parse_typed_with_hint(raw_value, hints.get(name.as_str()).copied())
-            .map_err(|e| {
-                ValueError(format!(
-                    "failed to parse value for '{}' at line {}: {}",
-                    name, line_number, e
-                ))
-            })?;
+        // Reject repeats before parsing: a field's hint may itself be an
+        // expensive type to materialize, even for an empty array.
+        if !names.insert(name.clone()) {
+            return Err(ValueError(format!(
+                "invalid named IR value record at line {line_number}: duplicate name '{name}' in named IR value set"
+            )));
+        }
+        let value = IrValue::parse_typed_with_budget(
+            raw_value,
+            hints.get(name.as_str()).copied(),
+            max_depth,
+            &mut remaining_bits,
+        )
+        .map_err(|e| {
+            ValueError(format!(
+                "failed to parse value for '{}' at line {}: {}",
+                name, line_number, e
+            ))
+        })?;
         entries.push(NamedIrValue { name, value });
     }
-    NamedIrValueSet::new(entries).map_err(|e| {
-        ValueError(format!(
-            "invalid named IR value record at line {}: {}",
-            line_number, e.0
-        ))
-    })
+    Ok(NamedIrValueSet { entries })
 }
 
 /// Splits entries at commas outside strings, tuples, and arrays.
@@ -540,6 +579,47 @@ mod tests {
                 .unwrap();
             assert_eq!(values[0].type_(), actual);
         }
+    }
+
+    #[test]
+    fn field_limits_apply_to_an_entire_record_and_reset_on_each_line() {
+        let fields = [("a", &Type::Bits(8)), ("b", &Type::Bits(8))];
+        for line in ["(bits[8]:1, bits[8]:2)", "{b: bits[8]:2, a: bits[8]:1}"] {
+            let records = format!("{line}\n{line}\n");
+            let parse =
+                |max_bits| parse_ir_values_with_fields_and_limits(&records, fields, 1, max_bits);
+            assert_eq!(parse(16), parse_ir_values_with_fields(&records, fields));
+            let error = parse(15).unwrap_err();
+            assert!(
+                error
+                    .0
+                    .ends_with("at line 1: typed value exceeds the bit storage limit")
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_records_cannot_reuse_empty_array_hints_past_the_signature() {
+        let empty = Type::new_array(Type::Bits(8), 0);
+        let array = Type::new_array(empty, 1);
+        let fields = [("x", &array)];
+        let parse = |line| parse_ir_values_with_fields_and_limits(line, fields, 3, 0);
+        for line in ["([[]])", "{x: [[]]}"] {
+            assert_eq!(parse(line), parse_ir_values_with_fields(line, fields));
+        }
+        for line in ["([[], []])", "{x: [[], []]}"] {
+            assert!(parse_ir_values_with_fields(line, fields).is_ok());
+            assert!(
+                parse(line)
+                    .unwrap_err()
+                    .0
+                    .ends_with("array exceeds the expected length of 1")
+            );
+        }
+        assert_eq!(
+            parse("{x: [[]], x: [[], []]}").unwrap_err().0,
+            "invalid named IR value record at line 1: duplicate name 'x' in named IR value set"
+        );
     }
 
     #[test]

@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::conditions::ScalarConstant;
-use super::{BindingInference, InferredLiteral, Member, Term};
+//! Collect expression constraints and bind lexical names for constexpr probes.
+
+use super::conditions::TypedConstant;
+use super::{BindingInference, InferredLiteral, Member, StructUse, Term};
 use crate::ast::{
-    BinaryOp, BindingPattern, Expr, ForIterable, ForLoop, ForSyntax, LetBinding, MatchPattern,
-    ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
+    BinaryOp, BindingName, BindingPattern, Expr, ForIterable, ForLoop, ForSyntax, Function,
+    LetBinding, MatchPattern, ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
 };
 use crate::infer_literal::has_common_bit_type;
-use crate::typed::{TypedExpr, TypedExprKind};
+use crate::typed::bits;
+use std::collections::BTreeMap;
 use std::ops::Range;
+use std::rc::Rc;
 use xlsynth_pir::{IrValue, ir_value_utils::ir_bits_to_usize};
 
 /// A fold's unified carry and the literal constraints contributed by its seed.
@@ -17,12 +21,20 @@ pub(super) struct CountedResult {
     pub(super) seed_literals: Range<usize>,
 }
 
+/// The source of an unsized literal, shared by direct aliases. A type term
+/// alone cannot identify the value: `x` and `!x` can share the same term.
+pub(super) struct ProbeLiteral {
+    pub(super) site: *const Expr,
+    pub(super) text: String,
+}
+
 /// One lexical value and the constexpr evidence available at its declaration.
 pub(super) struct Local {
     pub(super) ty: Term,
     pub(super) boolean: Option<bool>,
     pub(super) dimension: Option<usize>,
-    pub(super) constant: Option<Box<ScalarConstant>>,
+    pub(super) constant: Option<Box<TypedConstant>>,
+    pub(super) probe_literal: Option<Rc<ProbeLiteral>>,
 }
 
 impl Local {
@@ -33,10 +45,11 @@ impl Local {
             ty: term,
             boolean: value.to_bool().ok(),
             dimension: value.as_bits().ok().and_then(ir_bits_to_usize),
-            constant: Some(Box::new(ScalarConstant::Known(TypedExpr {
+            constant: Some(Box::new(TypedConstant {
                 ty: ty.clone(),
-                kind: TypedExprKind::Literal(value.clone()),
-            }))),
+                value: value.clone(),
+            })),
+            probe_literal: None,
         }
     }
 }
@@ -71,21 +84,36 @@ impl BindingInference<'_, '_> {
         value
     }
 
+    /// Fold known initializers, but defer interpreting an unsized literal
+    /// until a probe reads the binding at its inferred type.
     fn lexical_local(&mut self, ty: Term, initializer: Option<(&Expr, Option<&Type>)>) -> Local {
-        let constant = if self.uses_scalar_context {
-            initializer
-                .and_then(|(expr, annotation)| self.scalar_initializer(expr, annotation))
-                .map(Box::new)
-        } else {
-            None
-        };
         let source = initializer.map(|(expr, _)| expr);
-        Local {
+        let mut local = Local {
             ty,
-            constant,
+            constant: None,
+            probe_literal: None,
             boolean: source.and_then(|e| self.bool_value(e)),
             dimension: source.and_then(|e| self.usize_value(e)),
+        };
+        if self.uses_scalar_context
+            && let Some((expr, annotation)) = initializer
+            && let Some(expr) = self.selected_const_if(expr)
+        {
+            match (expr, annotation) {
+                (Expr::Literal { ty: None, text }, None) => {
+                    local.probe_literal = Some(Rc::new(ProbeLiteral {
+                        site: expr,
+                        text: text.clone(),
+                    }));
+                }
+                (Expr::Name(name), None) if let Some(alias) = self.names.get(name) => {
+                    local.constant = alias.constant.clone();
+                    local.probe_literal = alias.probe_literal.clone();
+                }
+                _ => local.constant = self.scalar_initializer(ty, expr, annotation).map(Box::new),
+            }
         }
+        local
     }
 
     fn bind(&mut self, name: &str, ty: Term, initializer: Option<(&Expr, Option<&Type>)>) {
@@ -158,7 +186,7 @@ impl BindingInference<'_, '_> {
             ForIterable::Array(value) => {
                 let arr = self.expr(value, None);
                 let root = self.root(arr);
-                let nonempty = self.nodes[root.0].array_size.map(|n| n != 0);
+                let nonempty = self.nodes[root.0].shape.array_size().map(|n| n != 0);
                 (arr, nonempty)
             }
             ForIterable::Range {
@@ -172,8 +200,7 @@ impl BindingInference<'_, '_> {
                 let count = self
                     .range_length(start, limit, *inclusive)
                     .or_else(|| (start == limit).then_some(usize::from(*inclusive)));
-                let array = self.array(lo);
-                self.nodes[array.0].array_size = count;
+                let array = self.array(lo, count);
                 (array, count.map(|n| n != 0))
             }
         }
@@ -182,9 +209,73 @@ impl BindingInference<'_, '_> {
     /// Map produces one output element per input, even when a later use
     /// supplies the array length.
     pub(super) fn mapped_array(&mut self, input: Term, element: Term) -> Term {
-        let output = self.array(element);
+        let output = self.array(element, None);
         self.same_width.push((input, output));
         output
+    }
+
+    /// Resolve selected fields before installing any names. Explicit updates
+    /// take precedence over the folded base, even when an update is runtime.
+    fn struct_pattern(
+        &mut self,
+        fields: &[(String, BindingName)],
+        ty: Term,
+        source: Option<(&Expr, Option<&Type>)>,
+    ) {
+        let mut pending = BTreeMap::new();
+        for (field, binding) in fields {
+            if !binding.is_wildcard() {
+                let term = self.member(ty, Member::Field(field.clone()));
+                pending.insert(field, (&binding.name, term));
+            }
+        }
+        let mut bindings = Vec::with_capacity(pending.len());
+        // When the checker retains constexpr prerequisites, every
+        // projection requires the entire initializer to be constant.
+        let inherited = if let Some((expr, annotation)) = source
+            && !self.decls.needs_constexpr_operands
+            && let Some(literal) = expr.struct_literal()
+        {
+            let mut remaining = crate::check::MAX_TYPE_SIZE;
+            for (field, value) in literal.fields {
+                if let Some((name, term)) = pending.remove(field) {
+                    // A member gives `!0` its width even inside a tuple.
+                    let ty = if self.uses_scalar_context {
+                        self.known_type(term, &mut remaining)
+                    } else {
+                        None
+                    };
+                    bindings.push((name, self.lexical_local(term, Some((value, ty.as_ref())))));
+                }
+            }
+            literal.base.map(|base| (&base.value, annotation))
+        } else {
+            source
+        };
+        if !pending.is_empty()
+            && self.uses_scalar_context
+            && let Some(TypedConstant {
+                ty: Type::Named(name),
+                value: IrValue::Tuple(values),
+            }) = self.lexical_local(ty, inherited).constant.as_deref()
+            && let Some(def) = self
+                .structs
+                .definition(name)
+                .ok()
+                .or_else(|| self.type_probe.as_ref()?.structs.definition(name).ok())
+        {
+            for (member, value) in def.fields.iter().zip(values.iter()) {
+                if let Some((name, term)) = pending.remove(&member.name) {
+                    bindings.push((name, Local::from_constant(term, &member.ty, value)));
+                }
+            }
+        }
+        for (name, term) in pending.into_values() {
+            self.bind(name, term, None);
+        }
+        for (name, local) in bindings {
+            self.install_local(name, local);
+        }
     }
 
     fn pattern(
@@ -193,10 +284,14 @@ impl BindingInference<'_, '_> {
         ty: Term,
         source: Option<(&Expr, Option<&Type>)>,
     ) {
-        if let BindingPattern::Name(name) = pattern {
-            if name != "_" {
-                self.bind(name, ty, source);
+        if let BindingPattern::Name(binding) = pattern {
+            if !binding.is_wildcard() {
+                self.bind(&binding.name, ty, source);
             }
+            return;
+        }
+        if let BindingPattern::Struct { fields, .. } = pattern {
+            self.struct_pattern(fields, ty, source);
             return;
         }
         // Resolve every initializer in the enclosing scope before any name in
@@ -206,18 +301,12 @@ impl BindingInference<'_, '_> {
             if self.uses_scalar_context
                 && (self.decls.needs_constexpr_operands || !matches!(expr, Expr::Tuple(_)))
             {
-                self.scalar_initializer(expr, annotation)
+                self.lexical_local(ty, Some((expr, annotation))).constant
             } else {
                 None
             }
         });
-        let constant = match &constant {
-            Some(ScalarConstant::Known(TypedExpr {
-                ty,
-                kind: TypedExprKind::Literal(value),
-            })) => Some((ty, value)),
-            _ => None,
-        };
+        let constant = constant.as_deref().map(|c| (&c.ty, &c.value));
         // When the ordinary checker retains constexpr prerequisites, each
         // projection must preserve the entire tuple initializer's eligibility.
         let source = source.filter(|_| !self.decls.needs_constexpr_operands);
@@ -225,23 +314,24 @@ impl BindingInference<'_, '_> {
         let mut bindings = Vec::new();
         while let Some((pattern, ty, source, constant)) = pending.pop() {
             match pattern {
-                BindingPattern::Name(name) if name != "_" => {
+                BindingPattern::Name(binding) if !binding.is_wildcard() => {
                     let local = match constant {
                         Some((value_ty, value)) => Local::from_constant(ty, value_ty, value),
                         None => self.lexical_local(ty, source),
                     };
-                    bindings.push((name, local));
+                    bindings.push((&binding.name, local));
                 }
                 BindingPattern::Tuple(fields) => {
                     let root = self.root(ty);
-                    if self.nodes[root.0].arity.is_none() && !fields.contains(&BindingPattern::Rest)
+                    if self.nodes[root.0].shape.arity().is_none()
+                        && !fields.contains(&BindingPattern::Rest)
                     {
                         let members: Vec<_> = fields.iter().map(|_| self.fresh()).collect();
                         let shape = self.tuple(&members);
                         self.same(ty, shape);
                     }
                     let root = self.root(ty);
-                    let arity = self.nodes[root.0].arity;
+                    let arity = self.nodes[root.0].shape.arity();
                     let mut rest = false;
                     for (i, field) in fields.iter().enumerate() {
                         if matches!(field, BindingPattern::Rest) {
@@ -364,12 +454,24 @@ impl BindingInference<'_, '_> {
 
     fn let_binding(&mut self, binding: &LetBinding) {
         let label = match &binding.pattern {
-            BindingPattern::Name(name) => name.as_str(),
+            BindingPattern::Name(local) => local.name.as_str(),
+            BindingPattern::Struct { .. } => "struct pattern",
             _ => "tuple pattern",
         };
         let value = self.initializer(&binding.value, binding.ty.is_none().then_some(label));
         if let Some(ty) = &binding.ty {
             self.require(value, ty);
+        }
+        if let BindingPattern::Struct { ty, .. } = &binding.pattern {
+            // The pattern constrains the whole initializer, including
+            // earlier bindings used to construct fields that it discards.
+            if let Some((name, args)) = ty.struct_application() {
+                if let Some(prefix) = self.lexical_struct(name, args, StructUse::Pattern) {
+                    self.same(value, prefix);
+                }
+            } else {
+                self.require(value, ty);
+            }
         }
         self.pattern(
             &binding.pattern,
@@ -381,7 +483,13 @@ impl BindingInference<'_, '_> {
     pub(super) fn statements(&mut self, statements: &[Stmt]) {
         for stmt in statements {
             match stmt {
-                Stmt::Let { name, ty, value } => {
+                Stmt::Let {
+                    name: binding,
+                    ty,
+                    value,
+                    ..
+                } => {
+                    let name = &binding.name;
                     let term = self.initializer(value, ty.is_none().then_some(name));
                     if let Some(ty) = ty {
                         self.require(term, ty);
@@ -397,9 +505,9 @@ impl BindingInference<'_, '_> {
                     }
                     self.bind(name, term, None);
                 }
-                Stmt::Wire { name, ty } => {
+                Stmt::Wire { name: binding, ty } => {
                     let term = self.concrete(ty);
-                    self.bind(name, term, None);
+                    self.bind(&binding.name, term, None);
                 }
                 Stmt::Write { name, value } | Stmt::DriveWire { name, value } => {
                     let value = self.expr(value, None);
@@ -468,7 +576,7 @@ impl BindingInference<'_, '_> {
     pub(super) fn expr(&mut self, expr: &Expr, binding: Option<&str>) -> Term {
         if let Some(literal) = expr.struct_literal() {
             let result = self
-                .lexical_struct(literal.name, literal.args, /* is_annotation= */ false)
+                .lexical_struct(literal.name, literal.args, StructUse::Constructor)
                 .unwrap_or_else(|| self.concrete(&Type::Named(literal.name.into())));
             if let Some(base) = literal.base {
                 let base = self.expr(&base.value, binding);
@@ -482,7 +590,7 @@ impl BindingInference<'_, '_> {
             return result;
         }
         match expr {
-            Expr::Literal { ty: Some(ty), .. } | Expr::Zero(ty) | Expr::TypeArgument(ty) => {
+            Expr::Literal { ty: Some(ty), .. } | Expr::Zero { ty, .. } | Expr::TypeArgument(ty) => {
                 self.concrete(ty)
             }
             Expr::Literal { ty: None, text } => {
@@ -529,6 +637,22 @@ impl BindingInference<'_, '_> {
                         ScopeStatement::ConstAssert(assertion) => {
                             let term = this.expr(&assertion.predicate, None);
                             this.require(term, &Type::Bool);
+                        }
+                        ScopeStatement::Assert {
+                            actual, expected, ..
+                        } => {
+                            // An assertion can anchor an implicit seed through
+                            // the accumulator. Preserve that result type: the
+                            // loop checks its seed before entering the body.
+                            this.initializer_needs_result |=
+                                binding.is_some() && !this.initializer_literals.is_empty();
+                            let actual = this.expr(actual, None);
+                            if let Some(expected) = expected {
+                                let expected = this.expr(expected, None);
+                                this.same(actual, expected);
+                            } else {
+                                this.require(actual, &Type::Bool);
+                            }
                         }
                         ScopeStatement::Expression(expr) => {
                             this.expr(expr, None);
@@ -590,16 +714,14 @@ impl BindingInference<'_, '_> {
                     let value = self.expr(field, binding);
                     self.same(element, value);
                 }
-                let result = self.array(element);
-                if !matches!(
+                let ellipsis = matches!(
                     expr,
                     Expr::ArrayLiteral {
                         has_ellipsis: true,
                         ..
                     }
-                ) {
-                    self.nodes[result.0].array_size = Some(fields.len());
-                }
+                );
+                let result = self.array(element, (!ellipsis).then_some(fields.len()));
                 if let Expr::ArrayLiteral {
                     annotation: Some(ty),
                     ..
@@ -622,7 +744,23 @@ impl BindingInference<'_, '_> {
                     .unwrap_or_else(|_| Member::Field(name.clone()));
                 self.member(tuple, field)
             }
-            Expr::Call { name, args } | Expr::MapBeforeUse { name, args, .. }
+            Expr::MethodCall { name, args, .. } => {
+                let terms = args
+                    .iter()
+                    .map(|arg| self.expr(arg, None))
+                    .collect::<Vec<_>>();
+                let Some(&receiver) = terms.first() else {
+                    return self.fresh();
+                };
+                let root = self.root(receiver);
+                let result = self.fresh();
+                if let Some(Type::Named(record)) = self.nodes[root.0].shape.nominal() {
+                    let callee = Function::method_name(record, name);
+                    self.call(&callee, &[], &terms, Some((expr, args)), result);
+                }
+                result
+            }
+            Expr::Call { name, args, .. } | Expr::MapBeforeUse { name, args, .. }
                 if self.visible_map(name) =>
             {
                 let args = match expr {
@@ -637,7 +775,7 @@ impl BindingInference<'_, '_> {
                 let array = self.expr(array, None);
                 self.named_map(callback, &[], array)
             }
-            Expr::Call { name, args }
+            Expr::Call { name, args, .. }
             | Expr::ParametricCall { name, args, .. }
             | Expr::MapBeforeUse { name, args, .. } => {
                 self.initializer_needs_result |= binding.is_some()
@@ -671,6 +809,7 @@ impl BindingInference<'_, '_> {
                 iterable,
                 callback,
                 parametrics,
+                ..
             } if self.visible_map(target) => {
                 let (array, _) = self.iterable(iterable);
                 self.named_map(callback, parametrics, array)
@@ -714,13 +853,11 @@ impl BindingInference<'_, '_> {
                 };
                 let arm = &arms[selected];
                 self.scoped(|this| {
-                    if arm.has_bindings()
-                        && let TypedExprKind::Literal(value) = &constant.kind
-                    {
+                    if arm.has_bindings() {
                         this.match_pattern(
                             &arm.patterns[0],
                             subject_type,
-                            Some((&constant.ty, value)),
+                            Some((&constant.ty, &constant.value)),
                         );
                     }
                     this.expr(&arm.value, binding)
@@ -748,9 +885,8 @@ impl BindingInference<'_, '_> {
                 let lo = self.expr(start, binding);
                 let hi = self.expr(limit, binding);
                 self.same(lo, hi);
-                let array = self.array(lo);
-                self.nodes[array.0].array_size = self.range_length(start, limit, *inclusive);
-                array
+                let count = self.range_length(start, limit, *inclusive);
+                self.array(lo, count)
             }
             Expr::Map(map) => {
                 let (array, _) = self.iterable(&map.iterable);
@@ -804,6 +940,32 @@ impl BindingInference<'_, '_> {
                     this.expr(&map.result, binding)
                 });
                 self.mapped_array(array, value)
+            }
+            Expr::StaticSlice {
+                value,
+                start,
+                limit,
+            } => {
+                let source = self.expr(value, None);
+                let bounds = start.iter().chain(limit).map(Box::as_ref);
+                // The scalar checker prepares the bounds, including any
+                // arm-local lets. Unifying them here would resize stored
+                // constants to a sibling arm's type before evaluation.
+                // Negative and omitted endpoints, as well as clamping, depend
+                // on the source width. Retry if a later use supplies it.
+                let Some((false, width)) = self
+                    .probe_type(value.as_ref(), source)
+                    .as_ref()
+                    .and_then(bits)
+                else {
+                    return self.fresh_bits();
+                };
+                match self.with_scalar_checker(bounds, |checker| {
+                    checker.static_slice_bounds(width, start.as_deref(), limit.as_deref())
+                }) {
+                    Some(range) => self.canonical(&Type::unsigned(range.len())),
+                    None => self.fresh_bits(),
+                }
             }
             Expr::WidthSlice {
                 value,
@@ -886,7 +1048,7 @@ impl BindingInference<'_, '_> {
             }
             MatchPattern::Tuple(fields) => {
                 let root = self.root(subject);
-                let arity = self.nodes[root.0].arity;
+                let arity = self.nodes[root.0].shape.arity();
                 let mut rest = false;
                 for (i, field) in fields.iter().enumerate() {
                     if matches!(field, MatchPattern::Rest) {

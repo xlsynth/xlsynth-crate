@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::IrValue;
+use crate::block_cycles::BlockHierarchy;
 use crate::ir::{self, Binop, NaryOp, Node, NodePayload, NodeRef, Type, Unop};
 use crate::ir_deduce::deduce_graph_result_type;
 use crate::ir_rebase_ids::{package_max_emitted_node_id, rebase_fn_ids_in_place};
@@ -16,15 +17,19 @@ use crate::ir_verify::{
 };
 
 mod block;
-pub(crate) mod block_cycles;
 mod ops;
 
 pub use block::{
     BInoutNet, BInstantiation, BRegister, BlockBuilder, BlockState, RegisterWriteOptions,
     ResetBehavior,
 };
-pub use block_cycles::verify_block_combinational_cycles;
 pub use ops::{NaryAddOptions, NaryAddTerm, NormalizeLeftOptions};
+
+// Preserve the cycle APIs previously exported by ir_builder.
+pub use crate::block_cycles::{
+    BlockCycleConnection, BlockCycleStep, OutputDependencies, block_output_dependencies,
+    verify_block_combinational_cycles, verify_block_wiring_cycles,
+};
 
 static NEXT_BUILDER_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -35,23 +40,6 @@ static NEXT_BUILDER_ID: AtomicUsize = AtomicUsize::new(1);
 pub struct BValue {
     builder_id: usize,
     node: NodeRef,
-}
-
-/// An implicit dependency from an instance output to a connected input.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockCycleConnection {
-    pub instance: String,
-    pub input_port: String,
-    pub output_port: String,
-    pub input_node_id: usize,
-}
-
-/// A node in a cycle, identified by its block-local IR text ID before rebasing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockCycleStep {
-    pub node_id: usize,
-    /// The connection to the next node when this step is an instance output.
-    pub connection: Option<BlockCycleConnection>,
 }
 
 /// An invalid construction or finalization request.
@@ -1021,6 +1009,14 @@ impl Builder<FunctionState> {
         if self.graph.nodes.len() != self.state.params.len() + 1 {
             return Err(BuilderError::ParameterAfterBody);
         }
+        self.append_param(name, ty)
+    }
+
+    /// Extends the function signature even after body nodes have been built.
+    /// This lets an unrolled proof introduce fresh symbolic inputs on demand.
+    /// Signature order follows insertion order and existing references stay
+    /// valid.
+    pub fn append_param(&mut self, name: &str, ty: Type) -> Result<BValue, BuilderError> {
         self.check_node_name(name, None)?;
         checked_flat_width(&ty)?;
         let node = NodeRef {
@@ -1172,7 +1168,7 @@ pub struct FunctionBatch<'p> {
     package: &'p mut ir::Package,
     functions: HashMap<String, usize>,
     blocks: HashMap<String, usize>,
-    hierarchy: block_cycles::BlockHierarchy,
+    hierarchy: BlockHierarchy,
     extern_models: crate::ir_verify::ExternModelBindings,
     max_node_id: usize,
 }
@@ -1200,7 +1196,7 @@ impl<'p> FunctionBatch<'p> {
             package,
             functions,
             blocks,
-            hierarchy: Default::default(),
+            hierarchy: BlockHierarchy::wiring(),
             extern_models,
             max_node_id,
         })
@@ -1216,8 +1212,9 @@ impl<'p> FunctionBatch<'p> {
         &mut self.package.file_table
     }
 
-    /// Append a block that uses the batch's functions, preserving the name
-    /// and ID indices for further generated functions and blocks.
+    /// Append a block with the same structural cycle checks as
+    /// [`BlockBuilder::build_into_package`], reusing child dependencies.
+    /// A failed append leaves the name and node IDs available for retry.
     pub fn append_block(&mut self, builder: BlockBuilder) -> Result<(), BuilderError> {
         check_name(&builder.graph.name)?;
         self.check_available_name(&builder.graph.name)?;
@@ -1774,6 +1771,23 @@ mod tests {
         assert_eq!(sum.node.index, 3);
         let function = builder.build(sum).unwrap();
         assert_eq!(evaluate(&function, &[bits(4, 3), bits(5, 0)]), bits(4, 6));
+    }
+
+    #[test]
+    fn parameters_appended_during_construction_roundtrip_in_signature_order() {
+        let mut builder = FnBuilder::new("late_input");
+        let a = builder.param("a", Type::Bits(4)).unwrap();
+        let twice = builder.add(a, a).unwrap();
+        let b = builder.append_param("b", Type::Bits(4)).unwrap();
+        let result = builder.sub(twice, b).unwrap();
+        let b_ref = builder.node(b).unwrap();
+        let function = builder.build(result).unwrap();
+        assert_eq!(function.params[1], b_ref);
+        let parsed = Parser::new(&function.to_string()).parse_fn().unwrap();
+        for f in [&function, &parsed] {
+            verify_function(f).unwrap();
+            assert_eq!(evaluate(f, &[bits(4, 3), bits(4, 1)]), bits(4, 5));
+        }
     }
 
     #[test]

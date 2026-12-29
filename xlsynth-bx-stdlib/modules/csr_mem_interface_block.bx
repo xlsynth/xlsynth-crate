@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use csr_mem_interface::{Output, State, transfer};
+
+// Single-outstanding CSR bridge to a backpressured 1RW memory. Decode the
+// address range and enforce permissions upstream: like Bedrock, this block
+// ignores req_privileged and req_secure. Reset clears all stored fields at
+// the edge without masking the current memory handshake or response.
+pub block br_csr_mem_interface
+    <A: u32 = {1}, C: u32 = {32}, D: u32 = {1}, W: u32 = {8},
+     REGISTER_MEM_OUTPUTS: bool = {false}, REGISTER_RESPONSE_OUTPUTS: bool = {false},
+     ENABLE_PARTIAL_WRITES: bool = {false}>
+    (clk, req_valid: bool, req_write: bool, req_addr: bits[A], req_wdata: bits[C],
+     req_wstrb: bits[C / 8], req_privileged: bool, req_secure: bool, req_abort: bool,
+     mem_access_ready: bool, mem_read_data_valid: bool, mem_read_data: bits[W],
+     mem_read_data_err: bool) -> Output<C, D, W> {
+    reg state: State<C, D, W, REGISTER_MEM_OUTPUTS, REGISTER_RESPONSE_OUTPUTS> =
+        zero!<State<C, D, W, REGISTER_MEM_OUTPUTS, REGISTER_RESPONSE_OUTPUTS>>();
+    let (output, next) = transfer<A, C, D, W, REGISTER_MEM_OUTPUTS, REGISTER_RESPONSE_OUTPUTS,
+                                  ENABLE_PARTIAL_WRITES>(
+        state, req_valid, req_write, req_addr, req_wdata, req_wstrb, req_abort,
+        mem_access_ready, mem_read_data_valid, mem_read_data, mem_read_data_err);
+    state := next;
+    output
+}

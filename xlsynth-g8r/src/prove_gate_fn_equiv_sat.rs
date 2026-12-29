@@ -1041,6 +1041,23 @@ fn prove_gate_fn_equiv_with_solver<S: IncrementalSat>(
     }
 }
 
+/// Checks equivalence with CaDiCaL when no counterexample is needed.
+pub fn oracle_equiv_sat(lhs: &GateFn, rhs: &GateFn) -> Result<bool, ValidationError> {
+    oracle_equiv_sat_with_backend(lhs, rhs, GateFormalBackend::Cadical)
+}
+
+/// Returns false only for a disproved equivalence, propagating backend errors.
+pub fn oracle_equiv_sat_with_backend(
+    lhs: &GateFn,
+    rhs: &GateFn,
+    backend: GateFormalBackend,
+) -> Result<bool, ValidationError> {
+    match prove_gate_fn_equiv_with_backend(lhs, rhs, backend)? {
+        EquivResult::Proved => Ok(true),
+        EquivResult::Disproved(_) => Ok(false),
+    }
+}
+
 /// Checks equivalence of two gate functions using a selected backend.
 pub fn prove_gate_fn_equiv_with_backend(
     a: &GateFn,
@@ -1544,6 +1561,20 @@ mod tests {
         }
         sets.sort_unstable();
         sets
+    }
+
+    #[cfg(not(any(feature = "with-z3-system", feature = "with-z3-built")))]
+    #[test]
+    fn oracle_equiv_sat_propagates_backend_errors() {
+        let g = crate::test_utils::make_ripple_carry_adder(1);
+        let err = super::oracle_equiv_sat_with_backend(&g, &g, GateFormalBackend::Z3).unwrap_err();
+        assert!(matches!(
+            err,
+            ValidationError::UnsupportedBackend {
+                backend: GateFormalBackend::Z3,
+                ..
+            }
+        ));
     }
 
     #[test]

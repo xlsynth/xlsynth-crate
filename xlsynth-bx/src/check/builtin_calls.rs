@@ -118,8 +118,14 @@ impl BodyChecker<'_, '_> {
                 let ty = expected.ok_or("cannot infer the result type of 'zero!()'; provide a type annotation or use zero!<T>()")?;
                 return Ok((ty.clone(), self.intrinsic_zero(ty)?));
             }
-            "ceillog2" => return self.ceillog2(&args[0]),
-            "configured_value_or" => return self.configured_value_or(&args[0], &args[1]),
+            "ceillog2" => {
+                return self.without_runtime_assertions(|checker| checker.ceillog2(&args[0]));
+            }
+            "configured_value_or" => {
+                return self.without_runtime_assertions(|checker| {
+                    checker.configured_value_or(&args[0], &args[1])
+                });
+            }
             "gate!" => {
                 let condition = self.dslx_argument(&args[0], &Type::Bool)?;
                 let value = self.builtin_operand(name, &args[1])?;
