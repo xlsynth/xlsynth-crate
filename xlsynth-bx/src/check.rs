@@ -8526,7 +8526,7 @@ block tap<T>(clk, x: T @INPUT) -> (T, T) @(out_0: INPUT, out_1: SAVED) {
     q := x;
     (x, q)
 }
-block top(clk, x: u8 @4) -> u8 @5 {
+block parent(clk, x: u8 @4) -> u8 @5 {
     let pair = tap(x);
     pair.1
 }
@@ -8534,7 +8534,7 @@ block top(clk, x: u8 @4) -> u8 @5 {
         check_timing(source)?;
         assert_eq!(
             check_timing(&source.replace("-> u8 @5", "-> u8 @SAVED")).unwrap_err(),
-            "block 'top': expected cycle 3, got cycle 5"
+            "block 'parent': expected cycle 3, got cycle 5"
         );
         Ok(())
     }
@@ -8748,20 +8748,20 @@ block tail(clk, data: u8) -> u8 @3 {
     reg a: u8; reg b: u8; reg c: u8;
     a := data; b := a; c := b; c
 }
-block top(clk, x: u8 @4) -> (u8, u8) @(out_0: 7, out_1: 10) {
+block parent(clk, x: u8 @4) -> (u8, u8) @(out_0: 7, out_1: 10) {
     let first = tail(x);
     let second = tail(first);
     (first, second)
 }
 block outer(clk, x: u8) -> u8 @6 {
-    let pair = top(x);
+    let pair = parent(x);
     pair.1
 }
 "#;
         check_timing(source)?;
         assert_eq!(
             check_timing(&source.replace("out_0: 7", "out_0: 6")).unwrap_err(),
-            "block 'top': output 'out_0': expected cycle 6, got cycle 7"
+            "block 'parent': output 'out_0': expected cycle 6, got cycle 7"
         );
         Ok(())
     }
@@ -8772,7 +8772,7 @@ block outer(clk, x: u8) -> u8 @6 {
 block child(clk, x: u8 @0, r: u8 @1) -> u8 @1 {
     reg q: u8; q := x; q + r
 }
-block top(clk, x: u8 @4, r: u8 @5) -> u8 @5 {
+block parent(clk, x: u8 @4, r: u8 @5) -> u8 @5 {
     let joined = child(x, r);
     joined
 }
@@ -8780,12 +8780,12 @@ block top(clk, x: u8 @4, r: u8 @5) -> u8 @5 {
         check_timing(source)?;
         assert_eq!(
             check_timing(&source.replace("r: u8 @5", "r: u8 @4")).unwrap_err(),
-            "block 'top': instance 'joined' input 'r': expected parent cycle 5, got 4"
+            "block 'parent': instance 'joined' input 'r': expected parent cycle 5, got 4"
         );
         check_timing(&source.replace("child(x, r)", "child(u8:7, r)"))?;
         assert_eq!(
             check_timing(&source.replace("child(x, r)", "child(u8:7, u8:7)")).unwrap_err(),
-            "block 'top': cannot infer output cycle for this expression"
+            "block 'parent': cannot infer output cycle for this expression"
         );
         Ok(())
     }
@@ -8797,7 +8797,7 @@ struct Ports { live: u8, saved: u8 }
 block tap(clk, x: u8 @3) -> Ports @(live: 3, saved: 4) {
     reg q: u8; q := x; Ports { live: x, saved: q }
 }
-block top(clk, x: u8) -> Ports @(live: 0, saved: 1) {
+block parent(clk, x: u8) -> Ports @(live: 0, saved: 1) {
     let lane = tap(x);
     // Reading lane.live must leave x on the adder's operand stack.
     Ports { live: x + lane.live, saved: lane.saved }
@@ -8806,7 +8806,7 @@ block top(clk, x: u8) -> Ports @(live: 0, saved: 1) {
         check_timing(source)?;
         assert_eq!(
             check_timing(&source.replace("live: 0, saved: 1", "live: 0, saved: 0")).unwrap_err(),
-            "block 'top': output 'saved': expected cycle 0, got cycle 1"
+            "block 'parent': output 'saved': expected cycle 0, got cycle 1"
         );
         Ok(())
     }
@@ -8822,15 +8822,15 @@ block top(clk, x: u8) -> Ports @(live: 0, saved: 1) {
             ),
         ] {
             let source = format!(
-                "{child}\nblock top(clk, x: u8, arr: u8[2]) -> u8 @0 {{ let y = child({argument}, x); y }}"
+                "{child}\nblock parent(clk, x: u8, arr: u8[2]) -> u8 @0 {{ let y = child({argument}, x); y }}"
             );
             let error = check_timing(&source).unwrap_err();
             if argument == "x" {
-                assert_eq!(error, "block 'top': instance 'y' has no timing contract");
+                assert_eq!(error, "block 'parent': instance 'y' has no timing contract");
             } else {
                 assert_eq!(
                     error,
-                    "block 'top': unsupported timing operation 'array_index'"
+                    "block 'parent': unsupported timing operation 'array_index'"
                 );
             }
         }
@@ -8840,14 +8840,14 @@ block top(clk, x: u8) -> Ports @(live: 0, saved: 1) {
     fn child_translation_rejects_stage_overflow() {
         let source = r#"
 block delay(clk, x: u8) -> u8 @1 { reg q: u8; q := x; q }
-block top(clk, x: u8 @18446744073709551615) -> u8 @0 {
+block parent(clk, x: u8 @18446744073709551615) -> u8 @0 {
     let lane = delay(x);
     lane
 }
 "#;
         assert_eq!(
             check_timing(source).unwrap_err(),
-            "block 'top': instance 'lane.out': translated cycle 18446744073709551616 is out of range"
+            "block 'parent': instance 'lane.out': translated cycle 18446744073709551616 is out of range"
         );
     }
 
@@ -8874,7 +8874,7 @@ block loopback(clk) -> u8 @0 {
         let checked = check_bx(
             r#"
 block child(clk, x: u8) -> u8 @1 { let w: u8; w = x; w }
-block top(clk, x: u8) -> u8 @1 { let y = child(x); y }
+block parent(clk, x: u8) -> u8 @1 { let y = child(x); y }
 "#,
         )?;
         assert_eq!(
