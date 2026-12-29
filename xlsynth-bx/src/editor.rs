@@ -176,12 +176,11 @@ pub fn editor_file_identity(path: &Path) -> PathBuf {
 }
 
 impl<'a> EditorFiles<'a> {
-    fn new(root: &'a Path, source: &'a str, open_bx: &'a BTreeMap<PathBuf, String>) -> Self {
-        let mut open: BTreeMap<_, _> = open_bx
+    fn new(root: &'a Path, open_bx: &'a BTreeMap<PathBuf, String>) -> Self {
+        let open = open_bx
             .iter()
             .map(|(p, text)| (editor_file_identity(p), (p.as_path(), text.as_str())))
             .collect();
-        open.insert(editor_file_identity(root), (root, source));
         Self {
             root,
             open,
@@ -293,7 +292,10 @@ pub struct EditorResolver<'a>(EditorFiles<'a>);
 
 impl<'a> EditorResolver<'a> {
     pub fn new(root: &'a Path, open: &'a BTreeMap<PathBuf, String>) -> Option<Self> {
-        Some(Self(EditorFiles::new(root, open.get(root)?, open)))
+        // A workspace search can start at either of two open aliases.
+        // Its selection must not change which buffer other callers import.
+        open.get(root)?;
+        Some(Self(EditorFiles::new(root, open)))
     }
 
     /// Use the same root and search order throughout a transitive lookup.
@@ -316,7 +318,11 @@ pub fn check_editor_source(
     options: &ImportOptions<'_>,
     open_bx: &BTreeMap<PathBuf, String>,
 ) -> EditorCheck {
-    let files = EditorFiles::new(path, source, open_bx);
+    let mut files = EditorFiles::new(path, open_bx);
+    // Only this check owns the supplied root text.
+    files
+        .open
+        .insert(editor_file_identity(path), (path, source));
     let options = editor_options(path, options);
     let diagnostic = |error: String| {
         files

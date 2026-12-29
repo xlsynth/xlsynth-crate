@@ -1984,6 +1984,38 @@ fn public_aliases_expose_fields_and_variants_to_reference_search() -> TestResult
 
 #[cfg(unix)]
 #[test]
+fn field_references_from_either_open_alias_use_the_callers_check() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    fs::create_dir(dir.path().join("src"))?;
+    std::os::unix::fs::symlink("src", dir.path().join("alias"))?;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    let wire = "pub struct Packet { valid: bool }";
+    let buffers = [folder.join("src/wire.bx")?, folder.join("alias/wire.bx")?];
+    for uri in &buffers {
+        editor.open(uri, 1, wire)?;
+    }
+    let caller = folder.join("caller.bx")?;
+    let source = r#"use src::wire::Packet;
+fn read(p: Packet) -> bool { let (q, _) = (p, false); p.valid && q.valid }"#;
+    editor.open(&caller, 1, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    for uri in &buffers {
+        let mut at = cursor(uri, wire, "valid");
+        at["context"] = json!({"includeDeclaration":false});
+        let refs = editor.query("references", at)?;
+        assert_eq!(refs.as_array().unwrap().len(), 2, "{uri}: {refs:?}");
+        assert_eq!(refs[1]["uri"], json!(caller));
+        assert_eq!(
+            refs[1]["range"]["start"],
+            cursor(&caller, source, "valid }")["position"]
+        );
+    }
+    editor.shutdown()
+}
+
+#[cfg(unix)]
+#[test]
 fn reference_search_prefers_unsaved_symlink_buffers() -> TestResult {
     let dir = tempdir()?;
     let folder = Url::from_directory_path(dir.path()).unwrap();
