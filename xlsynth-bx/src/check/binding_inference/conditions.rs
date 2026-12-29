@@ -29,14 +29,6 @@ pub(super) struct TypedConstant {
     pub(super) value: IrValue,
 }
 
-/// A known constant or an integer awaiting type evidence from its uses.
-/// A hexadecimal literal can have a different sign at each width.
-#[derive(Clone)]
-pub(super) enum ScalarConstant {
-    Known(TypedConstant),
-    Integer { text: String, site: *const Expr },
-}
-
 /// Independent specialization and import registries for a type dimension
 /// that requires checking a new native helper or reflecting an imported type.
 pub(super) struct TypeProbe<'m> {
@@ -401,9 +393,10 @@ impl<'m> BindingInference<'_, 'm> {
         let mut integer_types = BTreeMap::new();
         let mut runtime_types = BTreeMap::new();
         for (name, term) in &names {
-            match self.names[*name].constant.as_deref() {
-                Some(ScalarConstant::Integer { site, .. }) => {
-                    integer_types.insert(*name, self.probe_type(*site, *term));
+            let local = &self.names[*name];
+            match local.constant.as_deref() {
+                None if let Some(literal) = &local.probe_literal => {
+                    integer_types.insert(*name, self.probe_type(literal.site, *term));
                 }
                 None => {
                     // An array's size can be constexpr even when its elements
@@ -413,7 +406,7 @@ impl<'m> BindingInference<'_, 'm> {
                         self.scalar_probe_type(*term, &mut remaining, &mut private)?,
                     );
                 }
-                Some(ScalarConstant::Known(value)) => {
+                Some(value) => {
                     // A folded constructor may have a private specialization.
                     // Never install its nominal type in the live checker.
                     if let Type::Named(name) = &value.ty
@@ -464,14 +457,16 @@ impl<'m> BindingInference<'_, 'm> {
             if checker.values.contains_key(name) {
                 continue;
             }
-            let value = match self.names[name].constant.as_deref()? {
-                ScalarConstant::Known(constant) => TypedExpr {
+            let local = &self.names[name];
+            let value = match local.constant.as_deref() {
+                Some(constant) => TypedExpr {
                     ty: constant.ty.clone(),
                     kind: TypedExprKind::Literal(constant.value.clone()),
                 },
-                ScalarConstant::Integer { text, .. } => {
+                None => {
+                    let literal = local.probe_literal.as_ref()?;
                     let ty = integer_types[name].as_ref()?;
-                    let (ty, kind) = checker.bit_literal(None, text, Some(ty)).ok()?;
+                    let (ty, kind) = checker.bit_literal(None, &literal.text, Some(ty)).ok()?;
                     TypedExpr { ty, kind }
                 }
             };
@@ -509,7 +504,7 @@ impl<'m> BindingInference<'_, 'm> {
     /// Inspect only the active operand of an already decidable compile-time
     /// conditional. A discarded operand may contain a generic or imported
     /// callee.
-    fn selected_const_if<'e>(&mut self, mut expr: &'e Expr) -> Option<&'e Expr> {
+    pub(super) fn selected_const_if<'e>(&mut self, mut expr: &'e Expr) -> Option<&'e Expr> {
         while let Expr::ConstIf {
             condition,
             then_value,
@@ -532,22 +527,7 @@ impl<'m> BindingInference<'_, 'm> {
         ty: Term,
         expr: &Expr,
         annotation: Option<&Type>,
-    ) -> Option<ScalarConstant> {
-        let expr = self.selected_const_if(expr)?;
-        if annotation.is_none() {
-            match expr {
-                Expr::Literal { ty: None, text } => {
-                    return Some(ScalarConstant::Integer {
-                        text: text.clone(),
-                        site: expr,
-                    });
-                }
-                Expr::Name(name) if self.names.contains_key(name) => {
-                    return self.names[name].constant.as_deref().cloned();
-                }
-                _ => { /* Other scalar expressions require constexpr evaluation. */ }
-            }
-        }
+    ) -> Option<TypedConstant> {
         let root = self.root(ty).0;
         let nominal = self.nodes[root]
             .nominal
@@ -617,11 +597,9 @@ impl<'m> BindingInference<'_, 'm> {
             // A runtime field is not a probe error. Keep the layouts of
             // earlier constants available for their later projections.
             let constant = checker.checked_constant_for(&value, ConstantUse::Declaration)?;
-            Ok(constant.map(|constant| {
-                ScalarConstant::Known(TypedConstant {
-                    ty: value.ty,
-                    value: constant,
-                })
+            Ok(constant.map(|constant| TypedConstant {
+                ty: value.ty,
+                value: constant,
             }))
         })?
     }

@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::conditions::{ScalarConstant, TypedConstant};
+use super::conditions::TypedConstant;
 use super::dimensions::BuiltinWidthConstraint;
 use super::expressions::Local;
 use super::{BindingInference, BodyChecker, ImportResolver, Member, StructTable, StructUse, Term};
@@ -1411,10 +1411,11 @@ impl<'m> BindingInference<'_, 'm> {
                     name.to_owned(),
                     Local {
                         ty,
-                        constant: Some(Box::new(ScalarConstant::Known(TypedConstant {
+                        constant: Some(Box::new(TypedConstant {
                             ty: operand.ty.clone(),
                             value: operand.value.clone(),
-                        }))),
+                        })),
+                        probe_literal: None,
                         boolean: dimension.boolean,
                         dimension: dimension.integer,
                     },

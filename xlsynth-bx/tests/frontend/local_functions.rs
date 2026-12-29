@@ -1667,6 +1667,18 @@ fn constexpr_selectors_refine_bindings_through_helpers_tuples_and_later_uses()
         ),
         (
             from_let,
+            "{ let alias = y; const if alias < 0 { use8(x) } else { use16(x) } }",
+            "let _: s8 = y;",
+            254,
+        ),
+        (
+            from_let,
+            "{ let alias = y; const if alias < 0 { use8(x) } else { use16(x) } }",
+            "let _: s16 = y;",
+            65534,
+        ),
+        (
+            from_let,
             "const if pair.0 < 0 { use8(x) } else { use16(x) }",
             "let _: s8 = pair.0;",
             254,

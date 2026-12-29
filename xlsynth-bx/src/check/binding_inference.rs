@@ -652,13 +652,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     constant: literal
                         .filter(|_| uses_scalar_context)
                         .map(|(typed, value)| {
-                            Box::new(conditions::ScalarConstant::Known(
-                                conditions::TypedConstant {
-                                    ty: typed.ty.clone(),
-                                    value: value.clone(),
-                                },
-                            ))
+                            Box::new(conditions::TypedConstant {
+                                ty: typed.ty.clone(),
+                                value: value.clone(),
+                            })
                         }),
+                    probe_literal: None,
                 },
             );
         };

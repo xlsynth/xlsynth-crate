@@ -2,7 +2,7 @@
 
 //! Collect expression constraints and bind lexical names for constexpr probes.
 
-use super::conditions::{ScalarConstant, TypedConstant};
+use super::conditions::TypedConstant;
 use super::{BindingInference, InferredLiteral, Member, StructUse, Term};
 use crate::ast::{
     BinaryOp, BindingPattern, Expr, ForIterable, ForLoop, ForSyntax, Function, LetBinding,
@@ -12,6 +12,7 @@ use crate::infer_literal::has_common_bit_type;
 use crate::typed::bits;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::rc::Rc;
 use xlsynth_pir::{IrValue, ir_value_utils::ir_bits_to_usize};
 
 /// A fold's unified carry and the literal constraints contributed by its seed.
@@ -20,12 +21,20 @@ pub(super) struct CountedResult {
     pub(super) seed_literals: Range<usize>,
 }
 
+/// The source of an unsized literal, shared by direct aliases. A type term
+/// alone cannot identify the value: `x` and `!x` can share the same term.
+pub(super) struct ProbeLiteral {
+    pub(super) site: *const Expr,
+    pub(super) text: String,
+}
+
 /// One lexical value and the constexpr evidence available at its declaration.
 pub(super) struct Local {
     pub(super) ty: Term,
     pub(super) boolean: Option<bool>,
     pub(super) dimension: Option<usize>,
-    pub(super) constant: Option<Box<ScalarConstant>>,
+    pub(super) constant: Option<Box<TypedConstant>>,
+    pub(super) probe_literal: Option<Rc<ProbeLiteral>>,
 }
 
 impl Local {
@@ -36,10 +45,11 @@ impl Local {
             ty: term,
             boolean: value.to_bool().ok(),
             dimension: value.as_bits().ok().and_then(ir_bits_to_usize),
-            constant: Some(Box::new(ScalarConstant::Known(TypedConstant {
+            constant: Some(Box::new(TypedConstant {
                 ty: ty.clone(),
                 value: value.clone(),
-            }))),
+            })),
+            probe_literal: None,
         }
     }
 }
@@ -74,21 +84,36 @@ impl BindingInference<'_, '_> {
         value
     }
 
+    /// Fold known initializers, but defer interpreting an unsized literal
+    /// until a probe reads the binding at its inferred type.
     fn lexical_local(&mut self, ty: Term, initializer: Option<(&Expr, Option<&Type>)>) -> Local {
-        let constant = if self.uses_scalar_context {
-            initializer
-                .and_then(|(expr, annotation)| self.scalar_initializer(ty, expr, annotation))
-                .map(Box::new)
-        } else {
-            None
-        };
         let source = initializer.map(|(expr, _)| expr);
-        Local {
+        let mut local = Local {
             ty,
-            constant,
+            constant: None,
+            probe_literal: None,
             boolean: source.and_then(|e| self.bool_value(e)),
             dimension: source.and_then(|e| self.usize_value(e)),
+        };
+        if self.uses_scalar_context
+            && let Some((expr, annotation)) = initializer
+            && let Some(expr) = self.selected_const_if(expr)
+        {
+            match (expr, annotation) {
+                (Expr::Literal { ty: None, text }, None) => {
+                    local.probe_literal = Some(Rc::new(ProbeLiteral {
+                        site: expr,
+                        text: text.clone(),
+                    }));
+                }
+                (Expr::Name(name), None) if let Some(alias) = self.names.get(name) => {
+                    local.constant = alias.constant.clone();
+                    local.probe_literal = alias.probe_literal.clone();
+                }
+                _ => local.constant = self.scalar_initializer(ty, expr, annotation).map(Box::new),
+            }
         }
+        local
     }
 
     fn bind(&mut self, name: &str, ty: Term, initializer: Option<(&Expr, Option<&Type>)>) {
@@ -230,16 +255,15 @@ impl BindingInference<'_, '_> {
         };
         if !pending.is_empty()
             && self.uses_scalar_context
-            && let Some((expr, annotation)) = inherited
-            && let Some(ScalarConstant::Known(TypedConstant {
+            && let Some(TypedConstant {
                 ty: Type::Named(name),
                 value: IrValue::Tuple(values),
-            })) = self.scalar_initializer(ty, expr, annotation)
+            }) = self.lexical_local(ty, inherited).constant.as_deref()
             && let Some(def) = self
                 .structs
-                .definition(&name)
+                .definition(name)
                 .ok()
-                .or_else(|| self.type_probe.as_ref()?.structs.definition(&name).ok())
+                .or_else(|| self.type_probe.as_ref()?.structs.definition(name).ok())
         {
             for (member, value) in def.fields.iter().zip(values.iter()) {
                 if let Some((name, term)) = pending.remove(&member.name) {
@@ -278,15 +302,12 @@ impl BindingInference<'_, '_> {
             if self.uses_scalar_context
                 && (self.decls.needs_constexpr_operands || !matches!(expr, Expr::Tuple(_)))
             {
-                self.scalar_initializer(ty, expr, annotation)
+                self.lexical_local(ty, Some((expr, annotation))).constant
             } else {
                 None
             }
         });
-        let constant = match &constant {
-            Some(ScalarConstant::Known(TypedConstant { ty, value })) => Some((ty, value)),
-            _ => None,
-        };
+        let constant = constant.as_deref().map(|c| (&c.ty, &c.value));
         // When the ordinary checker retains constexpr prerequisites, each
         // projection must preserve the entire tuple initializer's eligibility.
         let source = source.filter(|_| !self.decls.needs_constexpr_operands);
