@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::conditions::ScalarConstant;
+use super::conditions::{ScalarConstant, TypedConstant};
 use super::dimensions::BuiltinWidthConstraint;
 use super::expressions::Local;
 use super::{BindingInference, BodyChecker, ImportResolver, Member, StructTable, StructUse, Term};
@@ -27,7 +27,7 @@ use crate::check::{
     },
 };
 use crate::dslx_import::{NativeParametricFormal, TypeWitness};
-use crate::typed::{BoundParametricArgument, BoundParametricValue, TypedExpr, TypedExprKind};
+use crate::typed::{BoundParametricArgument, BoundParametricValue};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 
@@ -1411,9 +1411,9 @@ impl<'m> BindingInference<'_, 'm> {
                     name.to_owned(),
                     Local {
                         ty,
-                        constant: Some(Box::new(ScalarConstant::Known(TypedExpr {
+                        constant: Some(Box::new(ScalarConstant::Known(TypedConstant {
                             ty: operand.ty.clone(),
-                            kind: TypedExprKind::Literal(operand.value.clone()),
+                            value: operand.value.clone(),
                         }))),
                         boolean: dimension.boolean,
                         dimension: dimension.integer,

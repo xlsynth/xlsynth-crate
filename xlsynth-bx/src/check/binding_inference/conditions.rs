@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Evaluate constexpr probes using lexical constants and inferred operand
+//! types.
+
 use std::collections::BTreeMap;
 
 use super::super::{
@@ -19,11 +22,18 @@ use crate::typed::{TypedExpr, TypedExprKind};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 
-/// A constexpr scalar with a fixed type or an integer awaiting evidence from
-/// its uses. A hexadecimal literal can have a different sign at each width.
+/// A folded value and the concrete BX type used to interpret it.
+#[derive(Clone)]
+pub(super) struct TypedConstant {
+    pub(super) ty: Type,
+    pub(super) value: IrValue,
+}
+
+/// A known constant or an integer awaiting type evidence from its uses.
+/// A hexadecimal literal can have a different sign at each width.
 #[derive(Clone)]
 pub(super) enum ScalarConstant {
-    Known(TypedExpr),
+    Known(TypedConstant),
     Integer { text: String, site: *const Expr },
 }
 
@@ -455,7 +465,10 @@ impl<'m> BindingInference<'_, 'm> {
                 continue;
             }
             let value = match self.names[name].constant.as_deref()? {
-                ScalarConstant::Known(value) => value.clone(),
+                ScalarConstant::Known(constant) => TypedExpr {
+                    ty: constant.ty.clone(),
+                    kind: TypedExprKind::Literal(constant.value.clone()),
+                },
                 ScalarConstant::Integer { text, .. } => {
                     let ty = integer_types[name].as_ref()?;
                     let (ty, kind) = checker.bit_literal(None, text, Some(ty)).ok()?;
@@ -605,9 +618,9 @@ impl<'m> BindingInference<'_, 'm> {
             // earlier constants available for their later projections.
             let constant = checker.checked_constant_for(&value, ConstantUse::Declaration)?;
             Ok(constant.map(|constant| {
-                ScalarConstant::Known(TypedExpr {
+                ScalarConstant::Known(TypedConstant {
                     ty: value.ty,
-                    kind: TypedExprKind::Literal(constant),
+                    value: constant,
                 })
             }))
         })?
@@ -672,13 +685,21 @@ impl<'m> BindingInference<'_, 'm> {
         &mut self,
         subject: &Expr,
         arms: &[MatchArm],
-    ) -> Option<(usize, TypedExpr)> {
+    ) -> Option<(usize, TypedConstant)> {
         let patterns = arms.iter().flat_map(|arm| &arm.patterns);
         let operands = std::iter::once(subject).chain(patterns.flat_map(MatchPattern::literals));
-        self.with_scalar_checker(operands, |checker| {
-            checker
-                .select_const_match(subject, arms)
-                .map(|(index, init)| (index, init.value))
-        })
+        let (index, init) = self.with_scalar_checker(operands, |checker| {
+            checker.select_const_match(subject, arms)
+        })?;
+        let TypedExprKind::Literal(value) = init.value.kind else {
+            return None;
+        };
+        Some((
+            index,
+            TypedConstant {
+                ty: init.value.ty,
+                value,
+            },
+        ))
     }
 }
