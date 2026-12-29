@@ -20,6 +20,7 @@ use crate::typed::{BoundParametricValue, TypedExpr, bits};
 use super::counted_for::CarryContext;
 use super::generic_blocks::Bindings;
 use super::generic_inputs::Input;
+use super::observations::SignatureCalls;
 use super::value_parametrics::{
     ExplicitScope, InferredBindings, TypeArgumentCopies, dimension_type,
 };
@@ -33,6 +34,27 @@ use super::{
 pub(super) struct StructInstance<'m> {
     pub(super) template: &'m StructDef,
     pub(super) args: Vec<BoundStructArgument>,
+    field_calls: Option<SignatureCalls>,
+    /// Equal layouts can reach a default through different explicit prefixes.
+    /// Index by prefix length, then by the argument supplied by the default.
+    pub(super) default_calls: BTreeMap<usize, BTreeMap<usize, SignatureCalls>>,
+}
+
+/// A missing dimension can be supplied by one or more constructor literals.
+#[derive(Default)]
+pub(super) struct DefaultWitness {
+    /// Each occurrence of a dimension in the same formal may have a
+    /// different actual. Keys refer to that formal during row inference.
+    pub(super) constructors: BTreeSet<*const Expr>,
+    pub(super) calls: BTreeSet<SignatureCalls>,
+}
+
+/// The nominal result and its dimension evidence can be used independently
+/// of the tentative field values.
+pub(super) struct InferredRows<'e> {
+    pub(super) ty: Type,
+    inputs: Vec<Input<'e>>,
+    pub(super) witnesses: BTreeMap<usize, DefaultWitness>,
 }
 
 /// The explicit prefix and field evidence used to bind the remaining formals.
@@ -916,7 +938,7 @@ impl<'m> BodyChecker<'_, 'm> {
                     },
                     Result::is_ok,
                 );
-                let (ty, inputs) = match result {
+                let InferredRows { ty, inputs, .. } = match result {
                     Ok(result) => result,
                     Err(StructLiteralError::Unbound(_)) => {
                         self.discard_temporary_statements(first);
@@ -1348,7 +1370,7 @@ impl<'m> BodyChecker<'_, 'm> {
         if explicit.len() == template.value_parametrics.len() + template.type_params.len() {
             return Ok((self.struct_application_type(source)?, BTreeMap::new()));
         }
-        let (ty, inputs) = self.infer_struct_rows(
+        let InferredRows { ty, inputs, .. } = self.infer_struct_rows(
             source,
             template,
             [supplied],
@@ -1372,13 +1394,16 @@ impl<'m> BodyChecker<'_, 'm> {
         template: &'m StructDef,
         rows: impl IntoIterator<Item = &'r BTreeMap<&'e str, &'e Expr>>,
         mut types: Bindings,
-    ) -> Result<(Type, Vec<Input<'e>>), StructLiteralError>
+    ) -> Result<InferredRows<'e>, StructLiteralError>
     where
         'e: 'r,
     {
         let (name, explicit) = source.parts();
         let mut inferred =
             InferredBindings::for_struct(&template.value_parametrics, explicit.len());
+        if self.observes_bindings() {
+            inferred.witness_calls = Some(BTreeMap::new());
+        }
         let mut inputs = Vec::new();
         for (formal, actual) in template.parametric_bindings().zip(explicit) {
             if let (StructParametricRef::Type(name), BoundStructArgument::Type(ty)) =
@@ -1443,7 +1468,22 @@ impl<'m> BodyChecker<'_, 'm> {
             inferred_values: Some(&inferred),
         };
         let ty = self.specialize_struct(template, args, MAX_ELABORATION_DEPTH)?;
-        Ok((ty, inputs))
+        let mut witnesses = inferred.witness_calls.unwrap_or_default();
+        if self.observes_bindings()
+            && let Type::Named(name) = &ty
+            && let Some(defaults) = self.structs.instances[name]
+                .default_calls
+                .get(&explicit.len())
+        {
+            for (&index, &calls) in defaults {
+                witnesses.entry(index).or_default().calls.insert(calls);
+            }
+        }
+        Ok(InferredRows {
+            ty,
+            inputs,
+            witnesses,
+        })
     }
 
     /// Bind defaults and resolve fields in the template's declaration scope.
@@ -1456,7 +1496,9 @@ impl<'m> BodyChecker<'_, 'm> {
         check_arity(template, args.explicit.len())?;
         let field_budget = child_type_budget(remaining)?;
         self.in_struct_definition(template, |checker| {
-            checker.intern_struct(template, args, field_budget)
+            checker
+                .decls
+                .with_definition_calls(|| checker.intern_struct(template, args, field_budget))
         })
     }
 
@@ -1502,11 +1544,21 @@ impl<'m> BodyChecker<'_, 'm> {
         // A record-valued default can refer to the same specialization in its
         // annotation and its expression. Reuse it before evaluating either.
         let prefix = StructName::default_prefix(template, &args)?;
-        if let Some(index) = prefix
+        if let Some(&index) = prefix
             .as_ref()
             .and_then(|key| self.structs.default_instances.get(key))
         {
-            let ty = Type::Named(self.structs.definitions[*index].name.clone());
+            let name = &self.structs.definitions[index].name;
+            if self.observes_bindings() {
+                let instance = &self.structs.instances[name];
+                self.decls.record_signature_use(instance.field_calls);
+                if let Some(defaults) = instance.default_calls.get(&args.explicit.len()) {
+                    for &calls in defaults.values() {
+                        self.decls.record_signature_use(Some(calls));
+                    }
+                }
+            }
+            let ty = Type::Named(name.clone());
             self.structs.type_shape(&ty, field_budget + 1)?;
             return Ok(ty);
         }
@@ -1515,6 +1567,7 @@ impl<'m> BodyChecker<'_, 'm> {
         let mut result =
             Vec::with_capacity(template.value_parametrics.len() + template.type_params.len());
         let mut value_index = 0;
+        let mut default_calls = BTreeMap::new();
         for (index, formal) in template.parametric_bindings().enumerate() {
             let bound = match formal {
                 StructParametricRef::Type(param) => {
@@ -1558,6 +1611,21 @@ impl<'m> BodyChecker<'_, 'm> {
                                 template.name
                             ));
                         }
+                        None if param.default.is_some() && self.observes_bindings() => {
+                            self.decls.with_definition_calls(|| {
+                                let bound = self.inferred_struct_value(
+                                    template,
+                                    param,
+                                    value_index,
+                                    args.inferred_values,
+                                )?;
+                                if let Some(calls) = self.decls.share_signature_calls() {
+                                    self.default_calls.insert(param.name.clone(), calls);
+                                    default_calls.insert(index, calls);
+                                }
+                                Ok(bound)
+                            })?
+                        }
                         None => self.inferred_struct_value(
                             template,
                             param,
@@ -1576,30 +1644,37 @@ impl<'m> BodyChecker<'_, 'm> {
             name.append_argument(&bound)?;
             result.push(bound);
         }
+        // The layout depends on the values, not on whether they were defaulted.
+        self.default_calls.clear();
         name.append(format_args!(">"))?;
         let name = name.0;
-        if !self.structs.instances.contains_key(&name) {
+        if let Some(instance) = self.structs.instances.get(&name) {
+            self.decls.record_signature_use(instance.field_calls);
+        } else {
             if self.structs.instances.len() >= MAX_SPECIALIZATIONS {
                 return Err(format!(
                     "struct specialization limit of {MAX_SPECIALIZATIONS} exceeded"
                 ));
             }
-            let fields = template
-                .fields
-                .iter()
-                .map(|field| {
-                    let ty = self.resolve_annotation(
-                        &field.ty,
-                        field_budget,
-                        &mut Some(TypeArgumentCopies::default()),
-                    )?;
-                    Ok(Param {
-                        location: field.location.clone(),
-                        name: field.name.clone(),
-                        ty,
+            let (fields, field_calls) = self.decls.with_definition_calls(|| {
+                let fields = template
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        let ty = self.resolve_annotation(
+                            &field.ty,
+                            field_budget,
+                            &mut Some(TypeArgumentCopies::default()),
+                        )?;
+                        Ok(Param {
+                            location: field.location.clone(),
+                            name: field.name.clone(),
+                            ty,
+                        })
                     })
-                })
-                .collect::<Result<_, String>>()?;
+                    .collect::<Result<_, String>>()?;
+                Ok((fields, self.decls.share_signature_calls()))
+            })?;
             self.structs.update_imports(self.resolver)?;
             let def = StructDef {
                 location: template.location.clone(),
@@ -1646,8 +1721,20 @@ impl<'m> BodyChecker<'_, 'm> {
                 StructInstance {
                     template,
                     args: result,
+                    field_calls,
+                    default_calls: BTreeMap::new(),
                 },
             );
+        }
+        // An explicit use may have interned the layout before any defaults
+        // were evaluated.
+        if !default_calls.is_empty() {
+            self.structs
+                .instances
+                .get_mut(&name)
+                .expect("interned layout")
+                .default_calls
+                .insert(args.explicit.len(), default_calls);
         }
         let ty = Type::Named(name.clone());
         self.structs.type_shape(&ty, field_budget + 1)?;

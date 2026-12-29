@@ -560,6 +560,39 @@ fn read(p: b::Packet, local: Packet) -> bool {
 }
 
 #[test]
+fn checked_parameters_and_lets_navigate_to_the_same_specialized_type() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("reader.bx")?;
+    let source = r#"struct Packet { valid: bool }
+fn ready<T>(p: T) -> bool { let q = p; p.valid && q.valid }
+fn read(pkt: Packet) -> bool { ready(pkt) }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    let at = |needle| cursor(&uri, source, needle);
+    let mut declaration = at("valid:");
+    declaration["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", declaration)?;
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    for (i, receiver, binding, field) in [
+        (0, "p.valid", "p: T", "valid &&"),
+        (1, "q.valid", "q =", "valid }"),
+    ] {
+        let def = editor.query("definition", at(receiver))?;
+        assert_eq!(def["range"]["start"], at(binding)["position"]);
+        let ty = editor.query("typeDefinition", at(receiver))?;
+        assert_eq!(ty["range"]["start"], at("Packet {")["position"]);
+        let def = editor.query("definition", at(field))?;
+        assert_eq!(def["range"]["start"], at("valid:")["position"]);
+        let hover = editor.query("hover", at(field))?;
+        assert_eq!(hover["contents"]["value"], "```bx\nvalid: bool\n```");
+        assert_eq!(refs[i]["range"]["start"], at(field)["position"]);
+    }
+    editor.shutdown()
+}
+
+#[test]
 fn checked_binding_navigation_requires_the_same_import_snapshot() -> TestResult {
     let dir = tempdir()?;
     let folder = Url::from_directory_path(dir.path()).unwrap();
@@ -738,7 +771,7 @@ fn field_references_distinguish_specializations_of_the_same_generic_body() -> Te
     let library = folder.join("facade.bx")?;
     let types = r#"pub struct Packet { valid: bool }
 pub struct Other { valid: bool, data: u8 }"#;
-    let facade = "pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); q.valid }";
+    let facade = "pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); p.valid && q.valid }";
     let mut editor = Editor::start(&folder, json!({}), false)?;
     editor.open(&wire, 1, types)?;
     editor.open(&library, 1, facade)?;
@@ -763,14 +796,16 @@ pub struct Other { valid: bool, data: u8 }"#;
         declaration["context"] = at["context"].clone();
         let refs = editor.query("references", declaration)?;
         assert_eq!(editor.query("references", at.clone())?, refs);
-        assert_eq!(refs.as_array().unwrap().len(), 2);
+        assert_eq!(refs.as_array().unwrap().len(), 3);
         assert_eq!(refs[0]["uri"], at["textDocument"]["uri"]);
         assert_eq!(refs[0]["range"]["start"], at["position"]);
-        assert_eq!(refs[1]["uri"], json!(library));
-        assert_eq!(
-            refs[1]["range"]["start"],
-            cursor(&library, facade, "valid")["position"]
-        );
+        for (i, field) in [(1, "valid &&"), (2, "valid }")] {
+            assert_eq!(refs[i]["uri"], json!(library));
+            assert_eq!(
+                refs[i]["range"]["start"],
+                cursor(&library, facade, field)["position"]
+            );
+        }
     }
     editor.shutdown()
 }
@@ -863,24 +898,33 @@ fn field_references_match_unopened_imports_through_directory_symlinks() -> TestR
         cursor(&library, facade, "valid")["position"]
     );
 
-    // The same caller can also reach a declaration through two spellings.
-    // The check retains only the first parse, even when selection follows
-    // the second spelling to a field defined alongside the generic body.
+    // The checked type of p uses the first spelling (src/), but the
+    // constructor label follows the written a::Packet through alias/.
+    // Both selections must find q.valid in the same generic body.
     let facade = format!("pub struct Packet {{ valid: bool }}\n{facade}");
     fs::write(dir.path().join("src/facade.bx"), &facade)?;
+    let alias = folder.join("alias/facade.bx")?;
     let source = r#"use src::facade as f;
 use alias::facade as a;
-fn read(p: a::Packet) -> bool { let t = p; p.valid && t.valid && f::ready(p) }"#;
+fn read(p: a::Packet) -> bool { p.valid && f::ready(p) }
+fn other() -> a::Packet { a::Packet { valid: false } }"#;
     editor.change(&caller, 2, source)?;
     assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
-    for site in ["valid && t", "valid && f"] {
+    for (site, spelling) in [("valid && f", &library), ("valid: false", &alias)] {
         let mut at = cursor(&caller, source, site);
+        let def = editor.query("definition", at.clone())?;
+        assert_eq!(def["uri"], json!(spelling));
+        assert_eq!(
+            def["range"]["start"],
+            cursor(spelling, &facade, "valid: bool")["position"]
+        );
         at["context"] = json!({"includeDeclaration":false});
         let refs = editor.query("references", at)?;
         assert_eq!(refs.as_array().unwrap().len(), 3, "{refs:?}");
+        assert_eq!(refs[2]["uri"], json!(spelling));
         assert_eq!(
             refs[2]["range"]["start"],
-            cursor(&library, &facade, "valid }")["position"]
+            cursor(spelling, &facade, "valid }")["position"]
         );
     }
     editor.shutdown()

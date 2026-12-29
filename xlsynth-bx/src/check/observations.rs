@@ -4,7 +4,7 @@
 //! elaborations used to answer inference questions.
 
 use super::{BodyChecker, Declarations};
-use crate::ast::{BindingName, BodySpans, EnumDef, StructDef, Type};
+use crate::ast::{BindingName, BodySpans, EnumDef, NodeLocation, Param, StructDef, Type};
 use crate::bx_import::{LinkedSources, library_subject};
 use crate::editor::EditorBindingTypes;
 use crate::warnings::WarningCollector;
@@ -31,22 +31,48 @@ pub(super) struct CheckObservations<'m> {
 struct EditorObservations<'m> {
     modules: BTreeMap<Option<&'m str>, BindingTypes>,
     pending: BTreeMap<String, (&'m str, BindingTypes)>,
+    signatures: Vec<BTreeSet<Dependency>>,
+    /// Nested checkers inherit the active attempt, not the caller's locals.
+    active: Option<BTreeSet<Dependency>>,
+}
+
+/// Calls made while resolving a cached function signature or struct layout.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct SignatureCalls(usize);
+
+/// A speculative caller can reuse a signature without evaluating its
+/// defaults, or a function without checking its body again.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum Dependency {
+    Function(String),
+    Signature(SignatureCalls),
 }
 
 impl<'m> EditorObservations<'m> {
-    /// Consume each specialization once, on its first committed use.
-    fn commit(&mut self, owner: &'m str, body: BindingTypes) {
-        let mut work = vec![(owner, body)];
-        while let Some((owner, mut types)) = work.pop() {
-            for name in std::mem::take(&mut types.callees) {
-                if let Some(callee) = self.pending.remove(&name) {
-                    work.push(callee);
+    /// Publish a body's own bindings and return the dependencies to visit.
+    fn merge_body(&mut self, owner: &'m str, mut types: BindingTypes) -> BTreeSet<Dependency> {
+        let calls = std::mem::take(&mut types.callees);
+        self.modules
+            .entry(library_subject(owner))
+            .or_default()
+            .merge(types);
+        calls
+    }
+
+    /// Consume each shared signature and body once, on its first committed use.
+    fn commit_calls(&mut self, calls: impl IntoIterator<Item = Dependency>) {
+        let mut work = Vec::from_iter(calls);
+        while let Some(call) = work.pop() {
+            match call {
+                Dependency::Signature(id) => {
+                    work.extend(std::mem::take(&mut self.signatures[id.0]));
+                }
+                Dependency::Function(name) => {
+                    if let Some((owner, types)) = self.pending.remove(&name) {
+                        work.extend(self.merge_body(owner, types));
+                    }
                 }
             }
-            self.modules
-                .entry(library_subject(owner))
-                .or_default()
-                .merge(types);
         }
     }
 }
@@ -56,13 +82,20 @@ impl<'m> EditorObservations<'m> {
 #[derive(Default)]
 pub(super) struct BindingTypes {
     locals: BTreeMap<usize, Option<Type>>,
-    callees: BTreeSet<String>,
+    callees: BTreeSet<Dependency>,
 }
 
 impl BindingTypes {
-    fn record(&mut self, token: usize, ty: &Type) {
+    pub(super) fn used_signature(&self, id: SignatureCalls) -> bool {
+        self.callees.contains(&Dependency::Signature(id))
+    }
+
+    fn record(&mut self, location: &NodeLocation, ty: &Type) {
+        let Some(site) = location.as_ref() else {
+            return;
+        };
         self.locals
-            .entry(token)
+            .entry(site.name_token)
             .and_modify(|prior| {
                 if prior.as_ref() != Some(ty) {
                     *prior = None;
@@ -71,9 +104,9 @@ impl BindingTypes {
             .or_insert_with(|| Some(ty.clone()));
     }
 
-    /// Merge a completed body without copying its types.
+    /// Merge the file-local bindings after separating out their call edges.
     fn merge(&mut self, other: Self) {
-        self.callees.extend(other.callees);
+        debug_assert!(other.callees.is_empty());
         for (token, ty) in other.locals {
             self.locals
                 .entry(token)
@@ -134,6 +167,65 @@ impl CheckObservations<'_> {
 }
 
 impl Declarations<'_> {
+    /// A single attempt can enter fresh checkers for annotations, struct
+    /// fields and defaults. Collect their calls in the same scope, restoring
+    /// the outer attempt even if this one returns an error.
+    fn capture_calls<T>(&self, check: impl FnOnce() -> T) -> (T, BTreeSet<Dependency>) {
+        let replace_scope = |scope| {
+            let mut observations = self.observations.borrow_mut();
+            std::mem::replace(&mut observations.bindings.as_mut()?.active, scope)
+        };
+        let outer = replace_scope(Some(BTreeSet::new()));
+        let result = check();
+        (result, replace_scope(outer).unwrap_or_default())
+    }
+
+    /// Only calls cross a definition boundary. Its local token numbers
+    /// may refer to an entirely different file.
+    pub(super) fn with_definition_calls<T>(
+        &self,
+        resolve: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (result, calls) = self.capture_calls(resolve);
+        let value = result?;
+        self.record_calls(calls);
+        Ok(value)
+    }
+
+    /// Replace the definition's calls with one shared edge. The first
+    /// caller and cache hits both use it, even if the first call is discarded.
+    pub(super) fn share_signature_calls(&self) -> Option<SignatureCalls> {
+        let mut observations = self.observations.borrow_mut();
+        let bindings = observations.bindings.as_mut()?;
+        let active = bindings.active.as_mut()?;
+        if active.is_empty() {
+            return None;
+        }
+        let id = SignatureCalls(bindings.signatures.len());
+        bindings.signatures.push(std::mem::take(active));
+        active.insert(Dependency::Signature(id));
+        Some(id)
+    }
+
+    /// A cache hit skips the definition scope that recorded these calls.
+    pub(super) fn record_signature_use(&self, calls: Option<SignatureCalls>) {
+        if let Some(id) = calls {
+            self.record_calls([Dependency::Signature(id)]);
+        }
+    }
+
+    /// Outside a tentative scope (e.g. a module constant), calls can
+    /// contribute binding types immediately.
+    fn record_calls(&self, calls: impl IntoIterator<Item = Dependency>) {
+        if let Some(bindings) = &mut self.observations.borrow_mut().bindings {
+            if let Some(active) = &mut bindings.active {
+                active.extend(calls);
+            } else {
+                bindings.commit_calls(calls);
+            }
+        }
+    }
+
     /// Give private inference its own observations, but start its work
     /// counters at the caller's current limits. Nested probes restore the
     /// immediately enclosing pass, including when the probe returns an error.
@@ -152,11 +244,30 @@ impl Declarations<'_> {
 }
 
 impl<'m> BodyChecker<'_, 'm> {
-    /// Only the actual body pass opts in. Fresh checkers created for scalar
-    /// probes, signature resolution and abstract callbacks do not collect.
-    pub(super) fn begin_binding_types(&mut self) {
-        if self.decls.observations.borrow().bindings.is_some() {
-            self.binding_types = Some(BindingTypes::default());
+    /// Track nominal witnesses only when collecting editor observations.
+    pub(super) fn observes_bindings(&self) -> bool {
+        self.decls.observations.borrow().bindings.is_some()
+    }
+
+    /// Keep a function's calls with its bindings. An abstract callback
+    /// body has no concrete bindings, so its calls are discarded as well.
+    pub(super) fn with_body_calls<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> T {
+        let (result, calls) = self.decls.capture_calls(|| check(self));
+        if let Some(types) = &mut self.binding_types {
+            types.callees = calls;
+        }
+        result
+    }
+
+    /// Record resolved data parameters with the body, not during signature
+    /// inference, so they are committed or discarded with the local bindings.
+    pub(super) fn begin_binding_types(&mut self, params: &[Param]) {
+        if self.observes_bindings() {
+            let mut types = BindingTypes::default();
+            for param in params {
+                types.record(&param.location, &param.ty);
+            }
+            self.binding_types = Some(types);
         }
     }
 
@@ -167,26 +278,24 @@ impl<'m> BodyChecker<'_, 'm> {
     ) -> (T, Option<BindingTypes>) {
         // Even a module constant with no tracked locals can tentatively
         // instantiate a function whose body has tracked locals.
-        if self.decls.observations.borrow().bindings.is_none() {
+        if !self.observes_bindings() {
             return (check(self), None);
         }
         let outer = self.binding_types.replace(BindingTypes::default());
-        let result = check(self);
+        let result = self.with_body_calls(check);
         let captured = std::mem::replace(&mut self.binding_types, outer);
         (result, captured)
     }
 
     /// Keep the bindings when the checker consumes their result.
     pub(super) fn commit_binding_types(&mut self, captured: Option<BindingTypes>) {
-        let Some(captured) = captured else {
+        let Some(mut captured) = captured else {
             return;
         };
+        self.decls
+            .record_calls(std::mem::take(&mut captured.callees));
         if let Some(types) = &mut self.binding_types {
             types.merge(captured);
-        } else {
-            for name in captured.callees {
-                self.record_specialization_use(&name);
-            }
         }
     }
 
@@ -206,22 +315,15 @@ impl<'m> BodyChecker<'_, 'm> {
 
     /// Observe the installed value, before lowering can erase or rename it.
     pub(super) fn record_binding(&mut self, binding: &BindingName, ty: &Type) {
-        if let Some(types) = &mut self.binding_types
-            && let Some(site) = binding.location.as_ref()
-        {
-            types.record(site.name_token, ty);
+        if let Some(types) = &mut self.binding_types {
+            types.record(&binding.location, ty);
         }
     }
 
-    /// Record cache hits as well as new specializations. Calls outside a body
-    /// (e.g. a module constant) have no enclosing attempt to wait for.
     pub(super) fn record_specialization_use(&mut self, name: &str) {
-        if let Some(types) = &mut self.binding_types {
-            types.callees.insert(name.to_owned());
-        } else if let Some(bindings) = &mut self.decls.observations.borrow_mut().bindings
-            && let Some((owner, types)) = bindings.pending.remove(name)
-        {
-            bindings.commit(owner, types);
+        if self.observes_bindings() {
+            self.decls
+                .record_calls([Dependency::Function(name.to_owned())]);
         }
     }
 
@@ -233,7 +335,8 @@ impl<'m> BodyChecker<'_, 'm> {
             if let Some(spec) = self.function_spec {
                 bindings.pending.insert(spec.name.clone(), (owner, types));
             } else {
-                bindings.commit(owner, types);
+                let calls = bindings.merge_body(owner, types);
+                bindings.commit_calls(calls);
             }
         }
     }

@@ -19,7 +19,7 @@ pub struct EditorCheck {
     pub parsed: Result<Located<Module>, LocationError>,
     /// Imported BX syntax belongs to this root's import search context.
     pub imports: BTreeMap<PathBuf, EditorSource>,
-    /// Concrete let types in this snapshot. Empty if checking failed.
+    /// Concrete binding types in this snapshot. Empty if checking failed.
     pub binding_types: EditorBindingTypes,
     pub diagnostics: Vec<EditorDiagnostic>,
     /// Paths to watch, including missing import candidates.
@@ -78,8 +78,8 @@ impl EditorDiskInputs {
     }
 }
 
-/// Types of written `let` bindings in checked BX function and block bodies.
-/// Nominal names are the checker's identities, not display strings.
+/// Types of data parameters and `let` bindings in checked BX functions and
+/// blocks. Nominal names are the checker's identities, not display strings.
 #[derive(Debug, Default)]
 pub struct EditorBindingTypes {
     files: BTreeMap<PathBuf, BTreeMap<usize, Option<Type>>>,
@@ -99,6 +99,12 @@ impl EditorBindingTypes {
     /// whose types differ across specializations or iterations return `None`.
     pub fn get(&self, file: &Path, name_token: usize) -> Option<&Type> {
         self.files.get(file)?.get(&name_token)?.as_ref()
+    }
+
+    /// Resolve a parameter or local binding's checked type to its original
+    /// BX declaration, using the binding's name token in this snapshot.
+    pub fn definition_at(&self, file: &Path, name_token: usize) -> Option<&EditorTypeDefinition> {
+        self.definition(self.get(file, name_token)?)
     }
 
     /// Look up a checked type from this snapshot. Specializations point to

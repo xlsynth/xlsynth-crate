@@ -100,6 +100,7 @@ pub(super) struct Shadowed {
     declared: bool,
     /// A nearer binding can hide an eligible constant match pattern.
     outer_constant_pattern: Option<String>,
+    outer_default: Option<observations::SignatureCalls>,
 }
 
 impl BodyChecker<'_, '_> {
@@ -376,12 +377,16 @@ impl BodyChecker<'_, '_> {
             widths: self.inferred_bindings.remove(name),
             declared: self.names.insert(name.to_owned()),
             outer_constant_pattern: self.constant_pattern_names.take(name),
+            outer_default: self.default_calls.remove(name),
         });
     }
 
     pub(super) fn leave_scope(&mut self, saved: Vec<Shadowed>) {
         let in_loop = self.in_loop_scope();
         for old in saved.into_iter().rev() {
+            if let Some(calls) = old.outer_default {
+                self.default_calls.insert(old.name.clone(), calls);
+            }
             self.constant_pattern_names.remove(&old.name);
             if let Some(ty) = old.type_alias {
                 self.local_type_aliases.insert(old.name.clone(), ty);
