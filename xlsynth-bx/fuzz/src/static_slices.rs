@@ -29,12 +29,11 @@ fn bound(mode: u8, raw: u8, width: i32, ty: &str, name: &str, setup: &mut String
         4 => format!("{ty}:{value}"),
         5 => format!("({ty}:{} + 1)", value - 1),
         _ => {
-            let annotation = if mode % 8 == 6 {
-                format!(": {ty}")
+            if mode % 8 == 6 {
+                setup.push_str(&format!("const {name}: {ty} = {value};\n"));
             } else {
-                String::new()
-            };
-            setup.push_str(&format!("const {name}{annotation} = {value};\n"));
+                setup.push_str(&format!("let {name} = {value};\n"));
+            }
             name.into()
         }
     }
@@ -53,7 +52,7 @@ pub fn check_static_slices(data: &[u8]) -> Result<(), String> {
         6 => {
             let mode = hi % 9;
             if mode < 7 {
-                setup = format!("const N = {lo};\n");
+                setup = format!("let N = {lo};\n");
             }
             let bound = match mode {
                 0 => "-N",
@@ -64,7 +63,7 @@ pub fn check_static_slices(data: &[u8]) -> Result<(), String> {
                 5 => "if true { !N } else { s16:0 }",
                 6 => "match true { true => -N, _ => s16:0 }",
                 7 => &format!("if true {{ let n = {lo}; !n }} else {{ s16:0 }}"),
-                _ => &format!("if true {{ const N = {lo}; !N }} else {{ s16:0 }}"),
+                _ => &format!("if true {{ const N: s16 = {lo}; !N }} else {{ s16:0 }}"),
             };
             if start & 1 == 0 {
                 format!("x[{bound}:]")
@@ -72,16 +71,16 @@ pub fn check_static_slices(data: &[u8]) -> Result<(), String> {
                 format!("x[:{bound}]")
             }
         }
-        // A named constant keeps its initialized value, even if the other
+        // An inferred binding keeps its initialized value, even if the other
         // endpoint supplies a narrow signed type at the reference.
         7 => {
-            setup = format!("const START = {lo};\n");
+            setup = format!("let START = {lo};\n");
             format!("x[START:s{}:-1]", 2 + hi % 7)
         }
         8 => {
             let size = 2 + lo % 7;
             let value = (1 << (size - 1)) | (hi >> (8 - size));
-            setup = format!("const OFFSET = 0x{value:x};\n");
+            setup = format!("let OFFSET = 0x{value:x};\n");
             if start & 1 == 0 {
                 format!("x[OFFSET:s{size}:-1]")
             } else {
@@ -132,10 +131,12 @@ pub fn check_static_slices(data: &[u8]) -> Result<(), String> {
     let functions = format!("{OBSERVE}\n{cut}\n{folded}");
     let body = "cut(x)";
     let block = bx_source(&params, OBSERVATION, body);
-    let bx = format!("{OBSERVE}\n#[allow(static_slices)]\n{cut}\n{folded}\n{block}");
-    if valid && check_module(&parse_module(&functions)?).is_ok() {
+    let bx =
+        format!("{OBSERVE}\n#[allow(static_slices, local_let_as_const)]\n{cut}\n{folded}\n{block}");
+    let denied = format!("{OBSERVE}\n#[allow(local_let_as_const)]\n{cut}\n{folded}");
+    if valid && check_module(&parse_module(&denied)?).is_ok() {
         return Err(format!(
-            "BX accepted a static slice without permission:\n{functions}"
+            "BX accepted a static slice without permission:\n{denied}"
         ));
     }
     compare_bx_program(

@@ -342,9 +342,20 @@ pub block counter(clk) -> u8 {
 }
 ```
 
-Give an otherwise unsized integer initializer a type, as in `const STEP = u8:3;`.
-Aggregate elements keep their inferred widths at every use. Write
-`const WORDS: u8[2] = [1, 2];` when a consumer expects an array of bytes.
+Both module and local constants need a concrete type at the declaration.
+BX accepts `const STEP = u8:3;` and `const WORDS = [STEP, 2];` because the
+initializer fixes the type, including every aggregate element. For
+`const WORDS: u8[2] = [1, 2];` the annotation supplies the missing width.
+Unlike a `let`, a `const` cannot take its type from a later use or default
+to the minimum width of an integer literal. If inference cannot establish
+the type on its first pass, write the type explicitly. This includes
+constants nested inside type dimensions, parametric arguments and static
+slice bounds, which BX may check out of source order.
+
+BX accepts `const FLAG = 0 || 1;` because logical OR fixes the result
+to `bool`. The pinned DSLX frontend requires an annotation here. Bitwise
+OR leaves the width open, so `const MASK = 0 | 1;` needs a type in both.
+
 BX evaluates pure value expressions and calls to earlier local functions,
 including value-parametric specializations, within its compile-time work limit.
 Evaluation follows the dependencies of the result. For example, an
@@ -2326,11 +2337,11 @@ An output annotation such as `-> u8 @1` opts a block into stage checking. Data
 inputs default to `@0`. An input annotation such as `r: u8 @1` says the caller
 already supplies that input at stage 1.
 
-The frontend checks annotation names and evaluates stage constants and case
-helpers. Lowering checks the actual stages on verified Block IR before
-optimization. Use `compile` or `lower_module` for that check; `check_module`
-alone does not inspect the datapath. An annotated block is checked even for
-operations that do not reach an output. Unannotated blocks skip this pass.
+The frontend resolves stage constants and checks port names. Lowering checks
+the data paths on verified Block IR before optimization, including operations
+whose results are unused. Use `compile` or `lower_module` for that check.
+`check_module` alone does not inspect the data paths. Blocks without an
+output annotation skip this pass.
 
 A stage can also name an earlier BX module constant. For example, these
 annotations give the input stage 2 and the registered output stage 3.
@@ -2345,7 +2356,6 @@ block delay(clk, x: u8 @INPUT) -> u8 @SAVED {
 }
 ```
 
-The same names work in per-port annotations such as `@(live: INPUT, saved: SAVED)`.
 The constant must be an unsigned integer whose value fits in `u64`. BX treats
 `bool` and `u1` alike here, so `false` gives stage 0 and `true` gives stage 1.
 Put arithmetic or calls to pure BX helpers in the constant initializer.
@@ -2366,7 +2376,7 @@ block add_held(clk, en: bool @0, x: u8 @0, r: u8 @1) -> u8 @1 {
 }
 ```
 
-The checker follows the output back to its inputs. A `let` adds zero stages,
+The checker propagates stages from inputs to outputs. A `let` adds zero stages,
 combinational operands must align, and a register adds one stage. Each write
 guard must align with the data at the write edge, including enclosing guards
 in nested `if` statements. In the example, `q` and `r` are both at stage 1.
@@ -2392,93 +2402,14 @@ does not prove that they belong to the same transaction. A stage-1 output can
 also come from a stage-1 input rather than a register inside the block, and a
 constant can fit any stage.
 
-The checker follows combinational operators, selects, tuples and register
-writes in the lowered circuit. A literal or folded constant fits any stage.
-Unsupported operations such as `array_index` produce an error in an
-annotated block rather than silently skipping the contract.
+The checker supports scalar arithmetic, logic, selects and registers. Other
+operations, including tuple projections and array indexing, report an error.
 
-A uniform result such as `-> Ports @1` checks every output port at stage 1.
-For different stages, use `-> Ports @(live: 0, saved: 1)` and list every
-output port. A tuple's port names are `out_0`, `out_1`, and so on. A field
-read such as `p.saved` follows that field's driver. Each aggregate input
-supplies a single stage shared by its fields.
-
-A whole registered struct or tuple is checked field by field. For example,
-with `x: u8 @0` and `q := Payload { data: x, tag: u8:7 };`, `q.data` is
-`@1`. The literal supplies no stage for `q.tag`, so forwarding all of `q`
-cannot establish `@1`. If an `@0` enable guards that write, it supplies the
-stage for capturing the tag and both fields are `@1`.
-
-Each child instance uses one offset to translate its stages into the parent's
-stages. For a child with `x @0`, `r @1`, and an output at `@1`, connecting
-`x` at parent stage 4 sets the offset to 4. Connecting `r` at stage 5 then
-passes and the output is at stage 5. Connecting `r` at stage 4 fails. A
-second instance of the same child can start at a different stage.
-
-A constant argument fits any stage. At least one argument with a known stage
-must set the offset, and the checker must be able to follow the other
-arguments. A child without an output annotation supplies no stage to its
-caller, even if its inputs are annotated. An extern block also supplies no stage.
-Register feedback such as `q := q + x;` is legal BX in an unannotated block.
-The checker rejects feedback at register granularity. For example, writing
-`p.saved` from `p.live` counts as feedback through `p` even if the individual
-fields form a forward pipeline.
-
-#### Output stages by case
-
-An output can name a pure BX function that returns the expected stage for
-each combination of control inputs. The checker evaluates the function at
-compile time and checks each case separately:
-
-```text
-enum Op : u1 { Fast = 0, Slow = 1 }
-
-fn stage(op: Op) -> u32 {
-    match op {
-        Op::Fast => u32:1,
-        Op::Slow => u32:2,
-    }
-}
-
-block pulse(clk, op: Op) -> bool @stage(op) {
-    reg fast_q: bool;
-    reg slow_q: bool;
-    reg slow_qq: bool;
-    fast_q := op == Op::Fast;
-    slow_q := op == Op::Slow;
-    slow_qq := slow_q;
-    fast_q | slow_qq
-}
-```
-
-For Fast, `fast_q` is true at stage 1, so the OR is true at stage 1.
-For Slow, `slow_qq` is true at stage 2, so it is true at stage 2.
-This example allows pulses from different operations to overlap.
-The OR can also feed a fixed-stage child: a one-cycle tail would move those
-two stages to 2 and 3, respectively.
-
-Case checking does not prove that operations can safely share a resource. If
-Slow reaches a shared tail at stage 6 and Fast reaches it at stage 3, issuing
-Fast three clocks after Slow sends both to the tail on the same clock. Their
-individual stage annotations can still pass. Ruling out that collision needs
-a separate constraint or proof about when operations may issue.
-
-A `match` or `if` selecting data still requires its selector and selected
-data to align. A stage-0 opcode cannot select stage-1 data. A guarded register
-keeps its stage when disabled, but the checker cannot assume what bits it
-holds. Resettable registers likewise have no exact case value when reset
-could override the write. As with fixed stages, the annotation does not promise
-freshness, validity, or exclusive use of an output.
-
-The checker recognizes equality tests on case inputs and controlling
-Boolean values such as a true input to OR. When it cannot determine a
-selector, it requires all data arms to align.
-
-Controls must be block input ports of Boolean, enum, or small unsigned bit
-type. The checker limits their combined domain to 64 hardware encodings,
-including unnamed enum encodings, since a port or runtime cast can supply
-those values. Case-dependent child outputs do not yet expose a timing
-interface to their callers.
+Stage checking is local to one block. Instances of child blocks are not
+supported inside a timed block. Stages must be fixed and feed-forward. An
+annotated block with register feedback such as `q := q + x;` or a
+case-dependent output such as `@stage(op)` is rejected. Unannotated blocks
+can still use feedback.
 
 #### Related work
 

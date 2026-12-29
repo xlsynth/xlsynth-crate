@@ -525,12 +525,14 @@ impl<'m> FunctionSpecializations<'m> {
                     checker.warning_owner = Some(label);
                     checker.zero_binding = decls.zero_binding(label);
                     checker.enable_constant_functions();
-                    checker.check_const_assert(assertion).map_err(|error| {
-                        let mut failure = checker.body_failure(label, error);
-                        failure.import_context = crate::bx_import::library_item(label)
-                            .map(|(subject, _)| format!("BX import '{subject}'"));
-                        failure
-                    })?;
+                    checker
+                        .check_const_assert(assertion, /* module_scope= */ true)
+                        .map_err(|error| {
+                            let mut failure = checker.body_failure(label, error);
+                            failure.import_context = crate::bx_import::library_item(label)
+                                .map(|(subject, _)| format!("BX import '{subject}'"));
+                            failure
+                        })?;
                     continue;
                 }
                 Definition::Enum(e) => {

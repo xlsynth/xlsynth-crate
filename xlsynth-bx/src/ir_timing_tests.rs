@@ -215,3 +215,23 @@ fn checks_a_register_even_when_nobody_uses_its_value() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn rejects_case_dependent_stages() {
+    let source = "fn stage(op: bool) -> u32 { u32:0 } block b(op: bool) -> bool @stage(op) { op }";
+    assert_eq!(
+        check_ir(source).unwrap_err(),
+        "block 'b': case-dependent output stages are unsupported"
+    );
+}
+
+#[test]
+fn fixed_output_stage_also_checks_match_arms() -> Result<(), String> {
+    check_ir(
+        r#"
+block route(op: bool, data: u8) -> u8 @0 {
+    match op { true => data, false => !data }
+}
+"#,
+    )
+}

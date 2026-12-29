@@ -15,9 +15,9 @@ use crate::ImportOptions;
 use crate::ast::{
     BinaryOp, BindingName, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock,
     ExternFn, ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm,
-    MatchPattern, Module, OutputCycles, Param, SourceNode, SourcePosition, SourceSpan,
-    StatementOrigin, Stmt, StructArgument, StructDef, StructLiteralArgs, StructSplat, Type,
-    UnaryOp, WidthSliceType,
+    MatchPattern, Module, NodeLocation, OutputCycles, Param, SourceNode, SourcePosition,
+    SourceSpan, StatementOrigin, Stmt, StructArgument, StructDef, StructLiteralArgs, StructSplat,
+    Type, UnaryOp, WidthSliceType,
 };
 use crate::bx_import::library_subject;
 use crate::constexpr::{
@@ -56,7 +56,6 @@ mod source_patterns;
 mod struct_parametrics;
 mod to_bits;
 use struct_parametrics::{BoundStructArgument, StructApplication, StructArguments};
-mod stage_cases;
 mod test_program;
 mod tuple_match;
 mod unroll;
@@ -74,6 +73,7 @@ pub use crate::typed::{
     CheckedStmt, CheckedStmtKind, CheckedValidityPath, TypedExpr, TypedExprKind, TypedFor,
     TypedIterable, TypedMap, TypedMatchArm, TypedMatchPattern, ValidityRoot,
 };
+use binding_inference::BindingContext;
 use callables::{BlockCallbackBinding, BlockCallbackFormal, BoundCallback};
 use counted_for::CarryContext;
 use function_specializations::{
@@ -3189,25 +3189,6 @@ fn check_sources_impl(
         &invariant_harnesses,
         editor.is_some(),
     )?;
-    // Resolve signature annotations while the pure helper registry is live.
-    // The stage of each hardware operation is checked after lowering.
-    for block in &mut blocks {
-        if let Some(OutputCycles::CaseCall { function, inputs }) = &block.output_cycles {
-            block.stage_cases = stage_cases::enumerate(
-                block,
-                function,
-                inputs,
-                &function_registry.available,
-                &structs.enums,
-            )
-            .map_err(|error| {
-                CheckFailure::declaration(
-                    &block.source_name,
-                    format!("block '{}': {error}", block.source_name),
-                )
-            })?;
-        }
-    }
     // Consult the checked helper summaries before finish releases the registry.
     let mut observations = declarations.observations.take();
     let warnings = std::mem::take(&mut observations.warnings).finish(
@@ -3296,7 +3277,7 @@ fn check_sources_impl(
     }
     checked.imports = resolver.finish_with_calls(used.as_ref(), import_check.on_import, session)?;
     if let Some(editor) = editor {
-        observations.publish(editor, linked);
+        observations.publish(editor, linked, checked.structs(), &module.enums);
     }
     Ok(Some(checked))
 }
@@ -3657,6 +3638,9 @@ struct BodyChecker<'a, 'm> {
     /// Lexical constants and value parametrics eligible as named match
     /// patterns.
     constant_pattern_names: BTreeSet<String>,
+    /// Keep the source sites alive across copying and renaming of loop bodies
+    /// and match arms. Only a live declaration diagnoses an open annotation.
+    open_constant_types: BTreeMap<usize, NodeLocation>,
     /// Concrete alias targets, resolved in the scope of each declaration.
     local_type_aliases: BTreeMap<String, scope::LocalTypeAlias>,
     /// Bare dimension bindings in a struct declaration can have any integer
@@ -4112,6 +4096,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             local_callees: BTreeSet::new(),
             names: BTreeSet::new(),
             constant_pattern_names: BTreeSet::new(),
+            open_constant_types: BTreeMap::new(),
             local_type_aliases: BTreeMap::new(),
             in_struct_definition: false,
             probing_constructor_types: false,
@@ -4262,7 +4247,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         is_test: bool,
     ) -> Result<CheckedFunction, String> {
         self.prepare_assertion_guards(vec![SourceNode::Expression(&function.body)]);
-        let body = self.infer_function_bindings(&function.body, result)?;
+        let body =
+            self.infer_expression_bindings(&function.body, BindingContext::Body(Some(result)))?;
         if function.callback_params.is_empty() || self.function_spec.is_some() {
             self.begin_binding_types();
         }
@@ -4486,7 +4472,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             output_ports: interface.outputs.clone(),
             output_cycles: stages.output,
             validity: validity::check(block, interface, &c.regs, c.structs)?,
-            stage_cases: Vec::new(),
             is_invariant: invariant.is_some(),
             sampled_checks: BTreeMap::new(),
             statements: c.statements,
@@ -4858,7 +4843,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             assertion.position.line, assertion.position.column
                         ));
                     }
-                    self.check_const_assert(assertion)?;
+                    self.check_const_assert(assertion, /* module_scope= */ false)?;
                     continue;
                 }
                 Stmt::Reg { name, ty, reset } => {
@@ -5873,7 +5858,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// DSLX first constrains an unsized start to s32. A later explicit
     /// limit can size an inline literal, but cannot resize a stored name:
-    /// with `const A = 4`, `x[A:s2:-1]` uses +4 rather than truncating it.
+    /// with `#[allow(local_let_as_const)]` and `let A = 4`, `x[A:s2:-1]`
+    /// uses +4 rather than truncating it.
     fn static_slice_operands(&mut self, bounds: &[&Expr]) -> Result<Vec<TypedExpr>, String> {
         let default = Type::Bits {
             signed: true,
@@ -7598,7 +7584,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     }
 
     /// Evaluate slice bounds and width-slice dimensions at their DSLX
-    /// storage widths. In particular, with `const N = 5`, `-N` wraps in u3.
+    /// storage widths. With `#[allow(local_let_as_const)]` and `let N = 5`,
+    /// `-N` wraps in u3.
     fn dimension_expr(
         &mut self,
         expr: &Expr,
@@ -7754,11 +7741,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     fn slice_result_type(&mut self, width: &WidthSliceType) -> Result<Type, String> {
         match width {
             WidthSliceType::Concrete(ty) => self.source_type(ty),
-            WidthSliceType::Bits { signed, bit_count } => Ok(Type::Bits {
-                signed: self.slice_dimension(signed, 1)? != 0,
-                width: self.slice_dimension(bit_count, 32)?,
-            }),
+            WidthSliceType::Bits { signed, bit_count } => self.slice_bits_type(signed, bit_count),
         }
+    }
+
+    fn slice_bits_type(&mut self, signed: &Expr, bit_count: &Expr) -> Result<Type, String> {
+        Ok(Type::Bits {
+            signed: self.slice_dimension(signed, 1)? != 0,
+            width: self.slice_dimension(bit_count, 32)?,
+        })
     }
 
     /// In a self-determined expression, bare numbers take the smallest common
@@ -8306,145 +8297,6 @@ fn fold(seed: (u8, u8)) -> (u8, u8) {
     }
 
     #[test]
-    fn uniform_output_cycle_applies_to_each_field() {
-        check_tap("@1", "Ports { saved: q, live: q }").unwrap();
-        assert_eq!(
-            check_tap("@1", TAP_PORTS).unwrap_err(),
-            "block 'tap': output 'live': expected cycle 1, got cycle 0"
-        );
-    }
-
-    #[test]
-    fn uniform_output_cycle_can_check_an_aggregate_input_as_a_whole() {
-        let source = r#"
-struct Ports { saved: u8, live: u8 }
-block pass(clk, p: Ports @1) -> Ports @1 { p }
-"#;
-        check_timing(source).unwrap();
-    }
-
-    #[test]
-    fn field_projection_inherits_the_aggregate_cycle() {
-        let check_pick = |cycle| {
-            let source = format!(
-                r#"
-struct Ports {{ saved: u8, live: u8 }}
-block pick(clk, p: Ports @1) -> u8 @{cycle} {{ p.saved }}
-"#
-            );
-            check_timing(&source)
-        };
-        check_pick(1).unwrap();
-        assert_eq!(
-            check_pick(0).unwrap_err(),
-            "block 'pick': expected cycle 0, got cycle 1"
-        );
-    }
-
-    #[test]
-    fn field_projection_follows_the_selected_initializer() {
-        let check_pick = |field, cycle| {
-            let source = format!(
-                r#"
-struct Ports {{ saved: u8, live: u8 }}
-struct Envelope {{ tag: u8, ports: Ports }}
-block pick(clk, x: u8) -> u8 @{cycle} {{
-    reg q: u8;
-    q := x;
-    let fields = Ports {{ saved: q, live: x }};
-    let envelope = Envelope {{ tag: x, ports: fields }};
-    let p = envelope;
-    p.ports.{field}
-}}
-"#
-            );
-            check_timing(&source)
-        };
-        check_pick("saved", 1).unwrap();
-        check_pick("live", 0).unwrap();
-        assert_eq!(
-            check_pick("live", 1).unwrap_err(),
-            "block 'pick': expected cycle 1, got cycle 0"
-        );
-    }
-
-    #[test]
-    fn field_projection_adds_the_register_cycle() {
-        let check_pick = |saved| {
-            let source = format!(
-                r#"
-struct Ports {{ saved: u8, live: u8 }}
-block pick(clk, x: u8) -> Ports @(saved: 2, live: 1) {{
-    reg q: u8;
-    reg p: Ports;
-    q := x;
-    p := Ports {{ saved: {saved}, live: x }};
-    Ports {{ saved: p.saved, live: p.live }}
-}}
-"#
-            );
-            check_timing(&source)
-        };
-        check_pick("q").unwrap();
-        // Feedback detection is at register granularity, even when only
-        // one field depends on a different field from the previous cycle.
-        for saved in ["p.saved", "p.live"] {
-            assert_eq!(
-                check_pick(saved).unwrap_err(),
-                "block 'pick': timing feedback through 'p' is unsupported"
-            );
-        }
-    }
-
-    #[test]
-    fn declared_output_cycles_match_fields_by_port_name() {
-        check_tap("@(live: 0, saved: 1)", TAP_PORTS).unwrap();
-        assert_eq!(
-            check_tap("@(live: 0, saved: 0)", TAP_PORTS).unwrap_err(),
-            "block 'tap': output 'saved': expected cycle 0, got cycle 1"
-        );
-    }
-
-    #[test]
-    fn forwarding_a_registered_struct_checks_the_same_fields_as_rebuilding_it() {
-        for result in ["q", "Payload { data: q.data, tag: q.tag }"] {
-            let source = format!(
-                r#"
-struct Payload {{ data: u8, tag: u8 }}
-struct Bus {{ payload: Payload }}
-block b(clk, x: u8) -> Bus @1 {{
-    reg q: Payload;
-    q := Payload {{ data: x, tag: u8:7 }};
-    Bus {{ payload: {result} }}
-}}
-"#
-            );
-            assert_eq!(
-                check_timing(&source).unwrap_err(),
-                "block 'b': output 'payload': cannot infer output cycle for this expression"
-            );
-            check_timing(&source.replace("tag: u8:7", "tag: x")).unwrap();
-        }
-    }
-
-    #[test]
-    fn forwarding_a_registered_tuple_field_uses_its_write_enable() {
-        let source = r#"
-struct Bus { payload: (u8, u8) }
-block b(clk, en: bool @2, x: u8 @2) -> Bus @3 {
-    reg q: (u8, (u8, u8));
-    if en { q := (x, (x, u8:7)); }
-    Bus { payload: q.1 }
-}
-"#;
-        check_timing(source).unwrap();
-        assert_eq!(
-            check_timing(&source.replace("if en", "if true")).unwrap_err(),
-            "block 'b': output 'payload': cannot infer output cycle for this expression"
-        );
-    }
-
-    #[test]
     fn long_timing_dependencies_are_independent_of_operand_order() {
         let mut aliases = String::from("let v0 = x;");
         let mut pipeline = String::from("reg q0: u8; q0 := x;");
@@ -8464,26 +8316,6 @@ block b(clk, en: bool @2, x: u8 @2) -> Bus @3 {
         assert_eq!(
             check_timing(&source.replace("@256", "@255")).unwrap_err(),
             "block 'b': expected cycle 255, got cycle 256"
-        );
-    }
-
-    #[test]
-    fn per_port_timing_follows_aggregate_let_bindings() {
-        let result = "let ports = Ports { saved: q, live: x }; let result = ports; result";
-        check_tap("@(saved: 1, live: 0)", result).unwrap();
-    }
-
-    #[test]
-    fn per_port_timing_projects_a_returned_register() {
-        let result = r#"
-    reg p: Ports;
-    p := Ports { saved: q, live: x };
-    p
-"#;
-        check_tap("@(live: 1, saved: 2)", result).unwrap();
-        assert_eq!(
-            check_tap("@(live: 1, saved: 1)", result).unwrap_err(),
-            "block 'tap': output 'saved': expected cycle 1, got cycle 2"
         );
     }
 
@@ -8513,30 +8345,6 @@ block b(clk, x: u8, y: u8 @1) -> u8 @1 {
 }
 "#;
         check_timing(source).unwrap();
-    }
-
-    #[test]
-    fn stage_constants_resolve_before_child_stages_are_translated() -> Result<(), String> {
-        let source = r#"
-const INPUT = u32:2;
-fn next_stage(x: u32) -> u32 { x + u32:1 }
-const SAVED = next_stage(INPUT);
-block tap<T>(clk, x: T @INPUT) -> (T, T) @(out_0: INPUT, out_1: SAVED) {
-    reg q: T;
-    q := x;
-    (x, q)
-}
-block parent(clk, x: u8 @4) -> u8 @5 {
-    let pair = tap(x);
-    pair.1
-}
-"#;
-        check_timing(source)?;
-        assert_eq!(
-            check_timing(&source.replace("-> u8 @5", "-> u8 @SAVED")).unwrap_err(),
-            "block 'parent': expected cycle 3, got cycle 5"
-        );
-        Ok(())
     }
 
     #[test]
@@ -8701,27 +8509,11 @@ block b(clk, en: bool, x: u8, late_en: bool @1, y: u8 @1)
         check_timing(source).unwrap();
         assert_eq!(
             check_timing(&source.replace("en: bool @1", "en: bool @0")).unwrap_err(),
-            "block 'b': select combines cycle 0 with cycle 1"
+            "block 'b': sel combines cycle 0 with cycle 1"
         );
         assert_eq!(
             check_timing(&source.replace("y: u8 @1", "y: u8 @0")).unwrap_err(),
-            "block 'b': select combines cycle 1 with cycle 0"
-        );
-    }
-
-    #[test]
-    fn field_projection_checks_the_register_write_guard() {
-        let source = r#"
-struct Ports { saved: u8 }
-block capture(clk, en: bool @1, x: u8 @2) -> u8 @3 {
-    reg q: Ports;
-    if en { q := Ports { saved: x }; }
-    q.saved
-}
-"#;
-        assert_eq!(
-            check_timing(source).unwrap_err(),
-            "block 'capture': write to 'q' has guard at cycle 1 and data at cycle 2"
+            "block 'b': sel combines cycle 1 with cycle 0"
         );
     }
 
@@ -8742,149 +8534,6 @@ block capture(clk, en: bool @1, x: u8 @2) -> u8 @3 {
     }
 
     #[test]
-    fn two_instances_of_a_three_stage_tail_translate_independently() -> Result<(), String> {
-        let source = r#"
-block tail(clk, data: u8) -> u8 @3 {
-    reg a: u8; reg b: u8; reg c: u8;
-    a := data; b := a; c := b; c
-}
-block parent(clk, x: u8 @4) -> (u8, u8) @(out_0: 7, out_1: 10) {
-    let first = tail(x);
-    let second = tail(first);
-    (first, second)
-}
-block outer(clk, x: u8) -> u8 @6 {
-    let pair = parent(x);
-    pair.1
-}
-"#;
-        check_timing(source)?;
-        assert_eq!(
-            check_timing(&source.replace("out_0: 7", "out_0: 6")).unwrap_err(),
-            "block 'parent': output 'out_0': expected cycle 6, got cycle 7"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn all_child_inputs_must_agree_on_one_instance_offset() -> Result<(), String> {
-        let source = r#"
-block child(clk, x: u8 @0, r: u8 @1) -> u8 @1 {
-    reg q: u8; q := x; q + r
-}
-block parent(clk, x: u8 @4, r: u8 @5) -> u8 @5 {
-    let joined = child(x, r);
-    joined
-}
-"#;
-        check_timing(source)?;
-        assert_eq!(
-            check_timing(&source.replace("r: u8 @5", "r: u8 @4")).unwrap_err(),
-            "block 'parent': instance 'joined' input 'r': expected parent cycle 5, got 4"
-        );
-        check_timing(&source.replace("child(x, r)", "child(u8:7, r)"))?;
-        assert_eq!(
-            check_timing(&source.replace("child(x, r)", "child(u8:7, u8:7)")).unwrap_err(),
-            "block 'parent': cannot infer output cycle for this expression"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn child_call_translates_each_output_port_with_a_signed_offset() -> Result<(), String> {
-        let source = r#"
-struct Ports { live: u8, saved: u8 }
-block tap(clk, x: u8 @3) -> Ports @(live: 3, saved: 4) {
-    reg q: u8; q := x; Ports { live: x, saved: q }
-}
-block parent(clk, x: u8) -> Ports @(live: 0, saved: 1) {
-    let lane = tap(x);
-    // Reading lane.live must leave x on the adder's operand stack.
-    Ports { live: x + lane.live, saved: lane.saved }
-}
-"#;
-        check_timing(source)?;
-        assert_eq!(
-            check_timing(&source.replace("live: 0, saved: 1", "live: 0, saved: 0")).unwrap_err(),
-            "block 'parent': output 'saved': expected cycle 0, got cycle 1"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn missing_child_timing_or_an_unknown_connection_stays_unknown() {
-        for (child, argument) in [
-            ("block child(clk, x: u8, r: u8) -> u8 { x + r }", "x"),
-            ("block child(clk, x: u8 @0, r: u8 @0) -> u8 { x + r }", "x"),
-            (
-                "block child(clk, x: u8, r: u8) -> u8 @0 { x + r }",
-                "arr[u1:0]",
-            ),
-        ] {
-            let source = format!(
-                "{child}\nblock parent(clk, x: u8, arr: u8[2]) -> u8 @0 {{ let y = child({argument}, x); y }}"
-            );
-            let error = check_timing(&source).unwrap_err();
-            if argument == "x" {
-                assert_eq!(error, "block 'parent': instance 'y' has no timing contract");
-            } else {
-                assert_eq!(
-                    error,
-                    "block 'parent': unsupported timing operation 'array_index'"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn child_translation_rejects_stage_overflow() {
-        let source = r#"
-block delay(clk, x: u8) -> u8 @1 { reg q: u8; q := x; q }
-block parent(clk, x: u8 @18446744073709551615) -> u8 @0 {
-    let lane = delay(x);
-    lane
-}
-"#;
-        assert_eq!(
-            check_timing(source).unwrap_err(),
-            "block 'parent': instance 'lane.out': translated cycle 18446744073709551616 is out of range"
-        );
-    }
-
-    #[test]
-    fn timed_child_call_rejects_feedback() {
-        let source = r#"
-block delay(clk, x: u8) -> (u8, u8) @1 { reg q: u8; q := x; (q, q) }
-block loopback(clk) -> u8 @0 {
-    let feedback: u8;
-    let lane = delay(feedback);
-    feedback = lane.1;
-    lane.0
-}
-"#;
-        // Lowering validates the deferred wire before reporting timing errors.
-        assert_eq!(
-            compile(source, empty_package("feedback"), ResetBehavior::default()).unwrap_err(),
-            "block 'loopback': timing feedback through instance 'lane' is unsupported"
-        );
-    }
-
-    #[test]
-    fn lowering_checks_the_child_before_using_its_contract() -> Result<(), String> {
-        let checked = check_bx(
-            r#"
-block child(clk, x: u8) -> u8 @1 { let w: u8; w = x; w }
-block parent(clk, x: u8) -> u8 @1 { let y = child(x); y }
-"#,
-        )?;
-        assert_eq!(
-            lower_module(&checked, empty_package("timing"), ResetBehavior::default()).unwrap_err(),
-            "block 'child': expected cycle 1, got cycle 0"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn output_cycle_inference_rejects_register_feedback() {
         for rhs in ["q", "q + x"] {
             let source = format!("block b(clk, x: u8) -> u8 {{ reg q: u8; q := {rhs}; q }}");
@@ -8892,7 +8541,7 @@ block parent(clk, x: u8) -> u8 @1 { let y = child(x); y }
             let timed = source.replace("-> u8", "-> u8 @1");
             assert_eq!(
                 check_timing(&timed).unwrap_err(),
-                "block 'b': timing feedback through 'q' is unsupported"
+                "block 'b': register feedback is unsupported in timed blocks"
             );
         }
     }

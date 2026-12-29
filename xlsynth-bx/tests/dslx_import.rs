@@ -815,6 +815,14 @@ block sample(clk, x: u8) -> (u8, other::Mode, u8) {
         run_block(&package, 4)?,
         IrValue::parse_typed("(bits[8]:17,bits[2]:2,bits[8]:45)")?,
     );
+    // Each check starts without a signature or annotation naming Record.
+    for source in [
+        "use device; fn f() -> u8 { const C = device::BOOT; C.offset }",
+        "use device::BOOT; fn f() -> u8 { const C = BOOT.offset; C }",
+        "use device; fn f() -> u8 { const C = device::Record { offset: u8:3, mode: device::Mode::Ready }; C.offset }",
+    ] {
+        check_source_with_options(source, &options)?;
+    }
     for source in [
         "use device; use other; fn bad() -> device::Record { other::BOOT }",
         "use device; use other; fn bad() -> device::Mode { other::MODES[u32:0] }",

@@ -23,7 +23,7 @@ use xlsynth_bx::{EditorImport, EditorResolver, editor_file_identity};
 
 use super::index::{DeclarationKind, EditorBinding};
 use super::symbols::Source;
-use super::{Workspace, file_path};
+use super::{CheckedSources, Workspace, file_path};
 
 /// A module target has no name token in its own file.
 struct Target {
@@ -48,9 +48,26 @@ struct Lookup<'a> {
     resolver: Option<EditorResolver<'a>>,
     imports: BTreeMap<(PathBuf, String), Option<EditorImport>>,
     files: BTreeMap<PathBuf, Arc<Source>>,
+    /// Validate disk imports at most once per checked root in this request.
+    current: BTreeMap<&'a Path, bool>,
 }
 
 impl Workspace {
+    /// Reuse token IDs only with a parse of the same text in the other root.
+    fn reference_source(&self, root: &Path, path: &Path, current: &str) -> Option<Arc<Source>> {
+        let checked = self.sources.get(root)?;
+        let (text, syntax) = if root == path {
+            (self.texts.get(root)?, &checked.root)
+        } else {
+            let (text, syntax) = checked.imports.get(path)?;
+            (text, syntax)
+        };
+        if text != current {
+            return None;
+        }
+        syntax.source(path, text)
+    }
+
     pub(crate) fn navigation(&self, request: Request, cancelled: impl Fn() -> bool) -> Response {
         let mut lookup = Lookup {
             workspace: self,
@@ -58,6 +75,7 @@ impl Workspace {
             resolver: None,
             imports: BTreeMap::new(),
             files: BTreeMap::new(),
+            current: BTreeMap::new(),
         };
         let params = request.params;
         let result = match request.method.as_str() {
@@ -109,7 +127,7 @@ impl Workspace {
 // Bound cyclic aliases and self-referential bindings in partially typed files.
 const MAX_LOOKUP_DEPTH: usize = 48;
 
-impl Lookup<'_> {
+impl<'a> Lookup<'a> {
     fn open(&mut self, uri: &Url) -> Option<Arc<Source>> {
         let path = file_path(uri)?;
         self.workspace.texts.get(&path)?;
@@ -160,18 +178,53 @@ impl Lookup<'_> {
         Some(file)
     }
 
-    /// Follow named types, return types, aliases and simple field projections.
+    /// Both binding types and membership in a caller's import graph depend
+    /// on the same disk inputs. Validate them once per root per request.
+    fn current_check(&mut self) -> Option<&'a CheckedSources> {
+        let (root, checked) = self.workspace.sources.get_key_value(&self.root)?;
+        let resolver = self.resolver.as_ref()?;
+        let current = self
+            .current
+            .entry(root)
+            .or_insert_with(|| checked.disk_inputs.metadata_matches(resolver));
+        current.then_some(checked)
+    }
+
+    /// Both tokens must belong to the check that supplied the binding type.
+    /// In particular, `source` may have fallen back to a newer disk parse.
+    fn checked_type(&mut self, file: &Arc<Source>, id: usize) -> Option<Target> {
+        let checked = self.current_check()?;
+        if !checked.contains(file) {
+            return None;
+        }
+        let ty = checked.binding_types.get(&file.path, id)?;
+        let definition = checked.binding_types.definition(ty)?;
+        let file = self.source(&definition.file, None)?;
+        checked.contains(&file).then_some(Target {
+            file,
+            id: Some(definition.name_token),
+        })
+    }
+
+    /// Prefer the checked type of a let. Written types and initializer names
+    /// still work for incomplete edits, unchecked files and DSLX declarations.
     fn ty(&mut self, target: Target, depth: usize) -> Option<Target> {
         if depth >= MAX_LOOKUP_DEPTH {
             return None;
         }
         let file = &target.file;
-        let kind = file.index.kind(target.id?);
+        let id = target.id?;
+        let kind = file.index.kind(id);
         if matches!(kind, DeclarationKind::Struct | DeclarationKind::Enum) {
             return Some(target);
         }
+        if kind == DeclarationKind::Local
+            && let Some(ty) = self.checked_type(file, id)
+        {
+            return Some(ty);
+        }
         let resolved = file
-            .type_name(target.id?)
+            .type_name(id)
             .and_then(|i| self.resolve(file, i, depth + 1))
             .and_then(|t| self.ty(t, depth + 1));
         if resolved.is_none() && kind == DeclarationKind::TypeAlias {
@@ -229,6 +282,20 @@ impl Lookup<'_> {
         }
     }
 
+    /// Import resolution and parsed sources are specific to a checking root.
+    /// Only unchecked files in the same directory share a disk-only cache.
+    fn select_root(&mut self, root: &PathBuf) {
+        if self.root != *root
+            && (self.root.parent() != root.parent()
+                || self.workspace.sources.contains_key(&self.root)
+                || self.workspace.sources.contains_key(root))
+        {
+            self.imports.clear();
+            self.files.clear();
+        }
+        self.root.clone_from(root);
+    }
+
     /// A public alias may expose fields or variants of a private type.
     /// Filter by spelling first, then require the same source and name token.
     fn references(
@@ -244,18 +311,45 @@ impl Lookup<'_> {
         let target_path = editor_file_identity(&target.file.path);
         let mut paths = BTreeMap::from([(target_path.clone(), target.file.path.clone())]);
         let symbol = &target.file.index.locations.declarations[&id];
-        if symbol.public
-            || matches!(
-                target.file.index.kind(id),
-                DeclarationKind::Field | DeclarationKind::EnumMember
-            )
-        {
-            for path in self.workspace.texts.keys() {
+        let kind = target.file.index.kind(id);
+        let cross_file =
+            symbol.public || matches!(kind, DeclarationKind::Field | DeclarationKind::EnumMember);
+        let mut contexts = BTreeMap::<_, Vec<_>>::new();
+        // Even a private method can have a receiver whose type is known
+        // only in an importing check. Keep those contexts file-local.
+        if cross_file || kind == DeclarationKind::Method {
+            let mut by_spelling = BTreeMap::<_, Vec<_>>::new();
+            for (root, checked) in self.workspace.sources.iter() {
                 if cancelled() {
                     return Vec::new();
                 }
-                paths.insert(editor_file_identity(path), path.clone());
+                by_spelling.entry(root).or_default().push(root);
+                for import in checked.imports.keys() {
+                    by_spelling.entry(import).or_default().push(root);
+                }
             }
+            // Resolve each spelling once. The workspace walk may visit a
+            // symlink's target, but each check uses its own path for tokens.
+            for (path, roots) in by_spelling {
+                if cancelled() {
+                    return Vec::new();
+                }
+                let identity = editor_file_identity(path);
+                if !cross_file && identity != target_path {
+                    continue;
+                }
+                // A second open alias can have different unsaved text.
+                // Keep the URI that supplied the declaration's ranges.
+                if identity != target_path && self.workspace.sources.contains_key(path) {
+                    paths.insert(identity.clone(), path.clone());
+                }
+                contexts
+                    .entry(identity)
+                    .or_default()
+                    .extend(roots.into_iter().map(|root| (root, path)));
+            }
+        }
+        if cross_file {
             for folder in &self.workspace.folders {
                 let entries = WalkDir::new(folder).into_iter().filter_entry(|entry| {
                     let name = entry.file_name().to_string_lossy();
@@ -283,19 +377,12 @@ impl Lookup<'_> {
             if cancelled() {
                 return Vec::new();
             }
-            // Keep the declaration in the context that resolved it. Only
-            // unchecked files in the same directory share a disk-only cache.
+            // Keep the selection in its original context. Every other file
+            // has its own import search path, even when it isn't open.
+            // Importers add interpretations; they must not replace that one.
             let defining_file = identity == target_path;
-            let root = if defining_file { &caller } else { &path };
-            if self.root != *root
-                && (self.root.parent() != root.parent()
-                    || self.workspace.sources.contains_key(&self.root)
-                    || self.workspace.sources.contains_key(root))
-            {
-                self.imports.clear();
-                self.files.clear();
-            }
-            self.root.clone_from(root);
+            let primary = if defining_file { &caller } else { &path };
+            self.select_root(primary);
             let file = if defining_file {
                 Arc::clone(&target.file)
             } else if let Some(file) = self.source(&path, Some(name)) {
@@ -306,15 +393,55 @@ impl Lookup<'_> {
             let Ok(uri) = Url::from_file_path(&path) else {
                 continue;
             };
-            for i in file.occurrences(name) {
-                if !include && identity == target_path && i == id {
+            // Identical text has the same original token IDs across parses.
+            // Resolve each occurrence until one context finds the target.
+            let mut candidates = file
+                .occurrences(name)
+                .filter(|&i| include || !defining_file || i != id)
+                .map(|i| (i, false))
+                .collect::<Vec<_>>();
+            let workspace = self.workspace;
+            // The checker keeps one spelling of a physical import. The
+            // selection can reach it by another spelling in the same root.
+            let primary_context = (primary, &file.path);
+            let others = contexts
+                .remove(&identity)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|&context| context != primary_context)
+                .filter_map(|(root, path)| {
+                    Some((root, workspace.reference_source(root, path, &file.text)?))
+                });
+            for (root, source) in std::iter::once((primary, Arc::clone(&file))).chain(others) {
+                if cancelled() {
+                    return Vec::new();
+                }
+                self.select_root(root);
+                // A new, higher-priority import can detach an unchanged
+                // file from a caller. Its own syntax remains usable.
+                if (root, &source.path) != primary_context
+                    && root != &source.path
+                    && self.current_check().is_none()
+                {
                     continue;
                 }
-                if let Some(found) = self.resolve(&file, i, 0)
-                    && found.id == Some(id)
-                    && (found.file.path == target.file.path
-                        || editor_file_identity(&found.file.path) == target_path)
-                {
+                for (i, matched) in &mut candidates {
+                    if !*matched
+                        && let Some(found) = self.resolve(&source, *i, 0)
+                        && found.id == Some(id)
+                        && (found.file.path == target.file.path
+                            || found.file.text == target.file.text
+                                && editor_file_identity(&found.file.path) == target_path)
+                    {
+                        *matched = true;
+                    }
+                }
+                if candidates.iter().all(|&(_, matched)| matched) {
+                    break;
+                }
+            }
+            for (i, matched) in candidates {
+                if matched {
                     locations.push(Location::new(uri.clone(), file.range(i..i + 1)));
                 }
             }

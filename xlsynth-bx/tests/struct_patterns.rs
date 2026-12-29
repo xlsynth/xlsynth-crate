@@ -220,31 +220,6 @@ struct Frame { pair: Pair, flags: (bool, bool) }
 }
 
 #[test]
-fn one_child_instance_preserves_per_field_timing_across_rebinding() -> Result<(), String> {
-    let source = r#"
-struct Taps { live: u8, saved: u8 }
-block delay(clk, data: u8) -> Taps @(live: 0, saved: 1) {
-    reg q: u8;
-    q := data;
-    Taps { live: data, saved: q }
-}
-pub block pipeline(clk, data: u8 @2) -> (u8, u8) @(out_0: 3, out_1: 2) {
-    let Taps { saved: data, live }: Taps = delay(data);
-    (data, live)
-}
-"#;
-    let package = compile(source, empty_package("taps"), ResetBehavior::default())?;
-    let pipeline = package.get_block("pipeline").ok_or("missing pipeline")?;
-    assert_eq!(pipeline.instantiations.len(), 1);
-    let wrong = source.replace("out_0: 3", "out_0: 2");
-    assert_eq!(
-        compile(&wrong, empty_package("taps"), ResetBehavior::default()).unwrap_err(),
-        "block 'pipeline': output 'out_0': expected cycle 2, got cycle 3"
-    );
-    Ok(())
-}
-
-#[test]
 fn imported_patterns_use_the_defining_module_and_specialization() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let options = search_paths(&[dir.path()]);

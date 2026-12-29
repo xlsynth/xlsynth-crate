@@ -605,34 +605,6 @@ fn run(mut package: Package, x: u8) -> Result<IrValue, Box<dyn Error>> {
 }
 
 #[test]
-fn imported_generic_block_checks_the_stage_of_a_destructured_register() -> Result<(), Box<dyn Error>>
-{
-    let dir = tempdir()?;
-    let options = search_paths(&[dir.path()]);
-    let caller = "use pipe::saved; block parent(clk, x: u8 @4) -> u8 @5 { let q = saved(x); q }";
-    let pipe = r#"
-pub block saved<T>(clk, x: T @2) -> T @3 {
-    reg pair: (T, T);
-    pair := (x, x);
-    let (head, _) = pair;
-    head
-}
-"#;
-    write_module(dir.path(), "pipe.bx", pipe)?;
-    let lower = || {
-        let checked = check_source_with_options(caller, &options)?;
-        lower_module(&checked, empty_package("timing"), ResetBehavior::default())
-    };
-    lower()?;
-    write_module(dir.path(), "pipe.bx", &pipe.replace("@3", "@4"))?;
-    assert_eq!(
-        lower().unwrap_err(),
-        "block 'pipe::saved' (pipe::saved__0): expected cycle 4, got cycle 3"
-    );
-    Ok(())
-}
-
-#[test]
 fn overwritten_literal_dimensions_resolve_in_library_source_order() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     write_module(dir.path(), "sizes.bx", "pub const W = u8:3;")?;
