@@ -18,7 +18,8 @@ use lsp_types::{
 };
 use serde::Deserialize;
 use xlsynth_bx::{
-    EditorDiagnostic, EditorSeverity, ImportOptions, check_editor_source, editor_file_identity,
+    EditorBindingTypes, EditorDiagnostic, EditorDiskInputs, EditorSeverity, ImportOptions,
+    check_editor_source, editor_file_identity,
 };
 
 /// Search paths supplied by the editor at initialization.
@@ -71,6 +72,20 @@ struct Document {
 struct CheckedSources {
     root: symbols::SourceSnapshot,
     imports: BTreeMap<PathBuf, (String, symbols::SourceSnapshot)>,
+    binding_types: EditorBindingTypes,
+    disk_inputs: EditorDiskInputs,
+}
+
+impl CheckedSources {
+    /// A path alone cannot distinguish the importing root's parse from a
+    /// newer disk file or the same library checked in a different context.
+    fn contains(&self, file: &Arc<symbols::Source>) -> bool {
+        self.root.owns(file)
+            || self
+                .imports
+                .get(&file.path)
+                .is_some_and(|(_, snapshot)| snapshot.owns(file))
+    }
 }
 
 /// Current editor-owned BX text and the last reports sent to the client.
@@ -216,6 +231,8 @@ impl Workspace {
             // Imported signatures can change the grammar of an unchanged root.
             let sources = CheckedSources {
                 root: symbols::SourceSnapshot::new(checked.parsed),
+                binding_types: checked.binding_types,
+                disk_inputs: checked.disk_inputs,
                 imports: checked
                     .imports
                     .into_iter()

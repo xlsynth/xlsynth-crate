@@ -84,3 +84,39 @@ keeps their types with those results until a committed check uses them.
 A binding has a single answer only if all its unrolled iterations and
 concrete specializations agree. Unchecked bindings and failed checks
 provide no answer; the source map remains available independently.
+
+### From a checked type to its declaration
+
+For a checked BX struct or enum, `check.binding_types.definition(ty)` returns
+the declaring file and name token. A specialized struct keeps its template's
+source location, and a type alias resolves to its underlying type. Clients
+need not interpret linker names or parse specialization arguments.
+
+The language server uses this link only when the binding and declaration
+belong to the same check. It compares the text of disk files before using
+their token indices. A change to an intermediate alias or a DSLX constant
+can also invalidate a type without changing either endpoint. Between file
+notifications, the server checks import metadata (including missing
+candidates) once per root per request. If it detects a change, navigation
+falls back to the syntax of the current files. An intermediate edit that
+preserves both file size and modification time can go undetected until
+the next notification or recheck.
+
+### Find References across checking roots
+
+Consider `q.valid` in a generic function `ready<T>`. The library's own check
+may not know the type of `q`, but two callers may both instantiate
+`ready<Packet>`. Find References checks the occurrence in each applicable
+snapshot and reports it once if any resolves it to the requested declaration.
+If another root instantiates `ready<Header>`, the same occurrence can also
+be a reference to `Header.valid`. This works even when the field and the
+generic function are in the same file.
+
+An unopened file can resolve an import differently from a caller in
+another directory. Find References keeps the file's standalone lookup
+and adds matches from the callers' checks, so opening a caller cannot
+hide a reference that was visible before.
+
+This combines answers from separate checks, not specializations within one
+check. A single check that observes conflicting types for a binding still
+provides no checked type for it.

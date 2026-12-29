@@ -3286,7 +3286,7 @@ fn check_sources_impl(
     }
     checked.imports = resolver.finish_with_calls(used.as_ref(), import_check.on_import, session)?;
     if let Some(editor) = editor {
-        observations.publish(editor, linked);
+        observations.publish(editor, linked, checked.structs(), &module.enums);
     }
     Ok(Some(checked))
 }
