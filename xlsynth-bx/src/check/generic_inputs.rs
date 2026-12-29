@@ -562,9 +562,21 @@ impl<'m> BodyChecker<'_, 'm> {
         items: &[&Expr],
         infer_literal_widths: bool,
     ) -> Result<Option<Vec<TypedExpr>>, String> {
+        self.with_tentative_bindings(
+            |checker| checker.try_constructors(items, infer_literal_widths),
+            |result| matches!(result, Ok(Some(_))),
+        )
+    }
+
+    /// The whole group succeeds or defers together, including nested rows.
+    fn try_constructors(
+        &mut self,
+        items: &[&Expr],
+        infer_literal_widths: bool,
+    ) -> Result<Option<Vec<TypedExpr>>, String> {
         if items.iter().any(|expr| expr.needs_scope_preparation()) {
             return self.with_scoped_results(items, |checker, prepared| {
-                checker.infer_constructors(prepared, infer_literal_widths)
+                checker.try_constructors(prepared, infer_literal_widths)
             });
         }
         if items
@@ -575,7 +587,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 .any(|expr| self.contains_type_struct_constructor(expr))
         {
             let (selectors, branches) = self.result_branches(items)?;
-            let Some(values) = self.infer_constructors(&branches, infer_literal_widths)? else {
+            let Some(values) = self.try_constructors(&branches, infer_literal_widths)? else {
                 for expr in items {
                     self.assertion_guards.leave(expr);
                 }
@@ -598,7 +610,7 @@ impl<'m> BodyChecker<'_, 'm> {
             let mut ir_nodes = 1usize;
             for index in 0..first.len() {
                 let fields: Vec<_> = tuples.iter().map(|tuple| &tuple[index]).collect();
-                let Some(checked) = self.infer_constructors(&fields, infer_literal_widths)? else {
+                let Some(checked) = self.try_constructors(&fields, infer_literal_widths)? else {
                     return Ok(None);
                 };
                 // Reject an over-budget tuple as it grows, before copying the
@@ -630,7 +642,7 @@ impl<'m> BodyChecker<'_, 'm> {
             // An unresolved element (such as Wrap { value: 9 }) must wait for
             // another port to bind its type before the array can be checked.
             return self.check_array_rows(items, rows, |checker, elements| {
-                checker.infer_constructors(elements, infer_literal_widths)
+                checker.try_constructors(elements, infer_literal_widths)
             });
         }
         let mut deferred = false;

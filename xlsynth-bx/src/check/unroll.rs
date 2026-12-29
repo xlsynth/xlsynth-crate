@@ -49,6 +49,8 @@ pub(super) struct PreparedMapLane {
     input: UnrollInput,
     result: Rc<Expr>,
     concrete: bool,
+    /// A deferred constructor can reuse this lane without rechecking its lets.
+    binding_types: Option<BindingTypes>,
 }
 
 impl PreparedMapLane {
@@ -320,6 +322,18 @@ impl BodyChecker<'_, '_> {
             self.constant_functions = None;
         }
         shared
+    }
+
+    /// Keep the source identity of a written let until its type is known.
+    pub(super) fn bind_scoped_let(
+        &mut self,
+        binding: &BindingName,
+        value: TypedExpr,
+        widths: Option<BindingWidths>,
+        saved: &mut Vec<Shadowed>,
+    ) {
+        self.record_binding(binding, &value.ty);
+        self.bind_scoped_value(&binding.name, value, widths, saved);
     }
 
     /// Install a source binding, preserving shadowed outer values and literal
@@ -819,7 +833,10 @@ impl BodyChecker<'_, '_> {
             _ => None,
         };
         let (mut input, mut first_result) = match prepared {
-            Some(lane) => (lane.input, Some(lane.result)),
+            Some(lane) => {
+                self.commit_binding_types(lane.binding_types);
+                (lane.input, Some(lane.result))
+            }
             None => (
                 self.prepare_unroll(
                     &map.iterable,
@@ -929,24 +946,28 @@ impl BodyChecker<'_, '_> {
             "unroll_map!",
         )?;
         // Preparing an inner map here recurses along result edges.
-        let (result, concrete) = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
-            self.with_unroll_element(&mut input, &map.element, 0, |checker, saved| {
-                checker.check_loop_wires(&[&map.element], &map.body, None, false)?;
-                checker.unroll_bindings(&map.body, None, false, 0, "unroll_map!", saved)?;
-                let mut result = checker.capture_iteration_result(saved, &map.result);
-                if let Cow::Owned(prepared) = checker.prepare_value(&result)? {
-                    result = prepared;
-                }
-                let concrete = checker.map_result_witness(&mut result)?;
-                Ok((result, concrete))
+        let (lane, binding_types) = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
+            self.capture_binding_types(|checker| {
+                checker.with_unroll_element(&mut input, &map.element, 0, |checker, saved| {
+                    checker.check_loop_wires(&[&map.element], &map.body, None, false)?;
+                    checker.unroll_bindings(&map.body, None, false, 0, "unroll_map!", saved)?;
+                    let mut result = checker.capture_iteration_result(saved, &map.result);
+                    if let Cow::Owned(prepared) = checker.prepare_value(&result)? {
+                        result = prepared;
+                    }
+                    let concrete = checker.map_result_witness(&mut result)?;
+                    Ok((result, concrete))
+                })
             })
-        })?;
+        });
+        let (result, concrete) = lane?;
         self.prepared_map_lanes.insert(
             name.clone(),
             PreparedMapLane {
                 input,
                 result: Rc::new(result),
                 concrete,
+                binding_types,
             },
         );
         Ok(concrete)
@@ -1043,8 +1064,8 @@ impl BodyChecker<'_, '_> {
                     name: key.clone(),
                     ty: ty.clone(),
                 });
-                self.bind_scoped_value(
-                    &binding.name,
+                self.bind_scoped_let(
+                    binding,
                     TypedExpr {
                         ty,
                         kind: K::Name(key),
@@ -1113,7 +1134,7 @@ impl BodyChecker<'_, '_> {
                 })
                 .map_err(binding_error)?;
             let value = self.share_loop_value(value, false);
-            self.bind_scoped_value(name, value, widths, saved);
+            self.bind_scoped_let(binding, value, widths, saved);
         }
         if let Some(spans) = spans {
             self.statement_span = Some(spans.output);

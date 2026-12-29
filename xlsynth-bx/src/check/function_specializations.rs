@@ -766,6 +766,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 name
             }
         };
+        self.record_specialization_use(&name);
         if self.source_kind == BodyKind::Function {
             self.local_callees.insert(name.clone());
         }

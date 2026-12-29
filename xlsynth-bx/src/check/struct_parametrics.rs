@@ -905,12 +905,18 @@ impl<'m> BodyChecker<'_, 'm> {
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let first = self.statements.len();
-                let (ty, inputs) = match self.infer_struct_rows(
-                    source,
-                    template,
-                    rows.iter().rev(),
-                    Bindings::new(&template.type_params),
-                ) {
+                let result = self.with_tentative_bindings(
+                    |checker| {
+                        checker.infer_struct_rows(
+                            source,
+                            template,
+                            rows.iter().rev(),
+                            Bindings::new(&template.type_params),
+                        )
+                    },
+                    Result::is_ok,
+                );
+                let (ty, inputs) = match result {
                     Ok(result) => result,
                     Err(StructLiteralError::Unbound(_)) => {
                         self.discard_temporary_statements(first);
@@ -1023,25 +1029,30 @@ impl<'m> BodyChecker<'_, 'm> {
         base: Option<&crate::ast::StructSplat>,
     ) -> Result<StructWitness, String> {
         let first = self.statements.len();
-        let base = if let Some(splat) = base {
-            let Some(base) = self.constructor_type_witness(&splat.value)? else {
-                self.discard_temporary_statements(first);
-                return Ok(StructWitness::Deferred);
-            };
-            Some((splat, base))
-        } else {
-            None
-        };
-        match self.check_struct_literal(source, fields, base, None) {
-            Ok((ty, kind)) => self
-                .finish_expr(expr, None, ty, kind)
-                .map(StructWitness::Checked),
-            Err(StructLiteralError::Unbound(_)) => {
-                self.discard_temporary_statements(first);
-                Ok(StructWitness::Deferred)
-            }
-            Err(error) => Err(error.into_message()),
+        let result = self.with_tentative_bindings(
+            |checker| {
+                let base = if let Some(splat) = base {
+                    let Some(base) = checker.constructor_type_witness(&splat.value)? else {
+                        return Ok(StructWitness::Deferred);
+                    };
+                    Some((splat, base))
+                } else {
+                    None
+                };
+                match checker.check_struct_literal(source, fields, base, None) {
+                    Ok((ty, kind)) => checker
+                        .finish_expr(expr, None, ty, kind)
+                        .map(StructWitness::Checked),
+                    Err(StructLiteralError::Unbound(_)) => Ok(StructWitness::Deferred),
+                    Err(error) => Err(error.into_message()),
+                }
+            },
+            |result| matches!(result, Ok(StructWitness::Checked(_))),
+        );
+        if matches!(result, Ok(StructWitness::Deferred)) {
+            self.discard_temporary_statements(first);
         }
+        result
     }
 
     /// Pass the update's result type or explicit bindings to its base

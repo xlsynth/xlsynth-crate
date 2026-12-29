@@ -60,3 +60,27 @@ text and original byte range of adjacent `///` or `/** ... */` documentation.
 Outer attributes may intervene, but a blank line breaks the association.
 The `leading_comment` field also retains ordinary standalone `//` comments
 with `is_doc` set to false.
+
+## Checked binding types
+
+The checker knows the type of each `let` name when it enters scope. At
+that point it has projected each field of a destructuring pattern, but it
+has not lost the connection to the written name. Walking the lowered
+statements instead would miss bindings that became constants or aliases.
+
+An editor check collects these types for concrete function and block
+bodies. Use `check.binding_types.get(file, name_token)` with the root path
+or a key from `check.imports` and the token from that file's source map.
+The result belongs to this check, not just to the file: different roots
+can instantiate the same library with different types.
+
+Only committed checks contribute. A private inference pass has its own
+observations, including warnings. If the checker tries a constructor and
+then retries it with more type information, it discards the first attempt's
+local types. Two results can outlive that attempt: a prepared first
+iteration of `unroll_map!` and a cached function specialization. The checker
+keeps their types with those results until a committed check uses them.
+
+A binding has a single answer only if all its unrolled iterations and
+concrete specializations agree. Unchecked bindings and failed checks
+provide no answer; the source map remains available independently.

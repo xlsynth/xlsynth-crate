@@ -7,11 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::ast::{BodySpans, Located, LocationError, Module, UsePath};
+use crate::ast::{BodySpans, Located, LocationError, Module, Type, UsePath};
 use crate::{EditorDiagnostic, ImportOptions, bx_import, check};
 
-/// Diagnostics from a single check and paths whose creation or modification
-/// could change that result, including unsuccessful import candidates.
+/// Syntax, checked types and diagnostics from a single editor snapshot.
 #[derive(Debug)]
 pub struct EditorCheck {
     /// The unqualified root used for checking. Syntax errors retain locations
@@ -19,8 +18,31 @@ pub struct EditorCheck {
     pub parsed: Result<Located<Module>, LocationError>,
     /// Imported BX syntax belongs to this root's import search context.
     pub imports: BTreeMap<PathBuf, EditorSource>,
+    /// Concrete let types in this snapshot. Empty if checking failed.
+    pub binding_types: EditorBindingTypes,
     pub diagnostics: Vec<EditorDiagnostic>,
+    /// Paths to watch, including missing import candidates.
     pub dependencies: BTreeSet<PathBuf>,
+}
+
+/// Types of written `let` bindings in checked BX function and block bodies.
+/// Nominal names are the checker's identities, not display strings.
+#[derive(Debug, Default)]
+pub struct EditorBindingTypes {
+    files: BTreeMap<PathBuf, BTreeMap<usize, Option<Type>>>,
+}
+
+impl EditorBindingTypes {
+    /// Use the root path or an `EditorCheck::imports` key and the binding's
+    /// `name_token` from that file's parse. Unchecked bindings and bindings
+    /// whose types differ across specializations or iterations return `None`.
+    pub fn get(&self, file: &Path, name_token: usize) -> Option<&Type> {
+        self.files.get(file)?.get(&name_token)?.as_ref()
+    }
+
+    pub(crate) fn insert(&mut self, file: &Path, bindings: BTreeMap<usize, Option<Type>>) {
+        self.files.insert(file.to_owned(), bindings);
+    }
 }
 
 /// A BX dependency as parsed in the importing document's namespace.
@@ -208,6 +230,7 @@ pub fn check_editor_source(
             .cloned()
             .unwrap_or_else(|| EditorDiagnostic::error(path, bx_import::diagnostic(error)))
     };
+    let mut binding_types = EditorBindingTypes::default();
     let (parsed, result) = match bx_import::read_editor(source, &options, &files) {
         Ok(root) => {
             let result = root.imports.map_err(diagnostic).and_then(|imports| {
@@ -217,6 +240,7 @@ pub fn check_editor_source(
                     &options,
                     path,
                     &files.body_spans.borrow(),
+                    &mut binding_types,
                 )
             });
             (Ok(root.parsed), result)
@@ -245,6 +269,7 @@ pub fn check_editor_source(
     EditorCheck {
         parsed,
         imports: files.imported_sources.into_inner(),
+        binding_types,
         diagnostics,
         dependencies: files.dependencies.into_inner(),
     }

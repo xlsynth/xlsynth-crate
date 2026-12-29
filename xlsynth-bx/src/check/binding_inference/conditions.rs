@@ -95,23 +95,6 @@ impl<'m> TypeProbe<'m> {
     }
 }
 
-impl Declarations<'_> {
-    /// Isolate diagnostics and counters while a probe elaborates a helper or
-    /// record.
-    fn with_private_inference<T>(&self, check: impl FnOnce() -> T) -> T {
-        let warnings = self.warnings.take();
-        let constexpr_callee = self.constexpr_instantiated_callee.get();
-        let test_discards = self.has_test_discards.get();
-        let alias_work = self.alias_copy_work.get();
-        let result = check();
-        self.warnings.replace(warnings);
-        self.constexpr_instantiated_callee.set(constexpr_callee);
-        self.has_test_discards.set(test_discards);
-        self.alias_copy_work.set(alias_work);
-        result
-    }
-}
-
 impl<'m> BindingInference<'_, 'm> {
     pub(super) fn shadows_module(&self, name: &str) -> bool {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
