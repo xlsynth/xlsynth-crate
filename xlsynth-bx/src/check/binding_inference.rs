@@ -10,6 +10,8 @@ use super::{
 use crate::ast::{Block, Expr, ForLoop, SourceNode, Stmt, Type};
 use crate::constexpr::ConstantFunctions;
 use crate::typed::TypedExprKind;
+use lattice::Shape;
+use shape::ShapeEvidence;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -18,8 +20,9 @@ mod calls;
 mod conditions;
 mod dimensions;
 mod expressions;
-mod minima;
+mod lattice;
 mod rewrite;
+mod shape;
 
 /// Patterns leave omitted arguments open even when the declaration has
 /// defaults: the initializer may already have a different specialization.
@@ -209,17 +212,14 @@ enum Member {
     RecordArgument(String, usize),
 }
 
-/// A union-find class together with its observed tuple or array member types.
+/// A union-find class, its outer shape, and the terms for observed members.
 struct Node {
     parent: Term,
     size: usize,
     members: BTreeMap<Member, Term>,
-    arity: Option<usize>,
-    array_size: Option<usize>,
-    is_bits: bool,
+    shape: ShapeEvidence,
     /// First exact bits type in this class, indexed into the anchor list.
     anchor: Option<usize>,
-    nominal: Option<Type>,
 }
 
 /// An integer initializer that can acquire a type from uses of its binding.
@@ -312,26 +312,22 @@ impl BindingInference<'_, '_> {
             parent: id,
             size: 1,
             members: BTreeMap::new(),
-            arity: None,
-            array_size: None,
-            is_bits: false,
+            shape: ShapeEvidence::default(),
             anchor: None,
-            nominal: None,
         });
         id
     }
 
     fn fresh_bits(&mut self) -> Term {
         let term = self.fresh();
-        self.nodes[term.0].is_bits = true;
+        self.nodes[term.0].shape.constrain(Shape::Bits);
         term
     }
 
     /// Link the replacement to the element at the depth selected by its index.
     /// A scalar consumes one dimension and a tuple consumes its arity.
     fn update_edge(&mut self, index: Term, array: Term, value: Term) -> Option<(Term, Term)> {
-        let node = &self.nodes[index.0];
-        let Some(depth) = node.arity.or(node.is_bits.then_some(1)) else {
+        let Some(depth) = self.nodes[index.0].shape.index_depth() else {
             self.indexed_updates
                 .entry(index.0)
                 .or_default()
@@ -365,13 +361,9 @@ impl BindingInference<'_, '_> {
             }
             self.nodes[b.0].parent = a;
             self.nodes[a.0].size += self.nodes[b.0].size;
-            self.nodes[a.0].arity = self.nodes[a.0].arity.or(self.nodes[b.0].arity);
-            self.nodes[a.0].array_size = self.nodes[a.0].array_size.or(self.nodes[b.0].array_size);
+            let shape = std::mem::take(&mut self.nodes[b.0].shape);
+            self.nodes[a.0].shape.merge(shape);
             self.nodes[a.0].anchor = self.nodes[a.0].anchor.or(self.nodes[b.0].anchor);
-            self.nodes[a.0].is_bits |= self.nodes[b.0].is_bits;
-            if self.nodes[a.0].nominal.is_none() {
-                self.nodes[a.0].nominal = self.nodes[b.0].nominal.take();
-            }
             if let Some(ty) = self.deferred_applications.remove(&b.0) {
                 self.deferred_applications.entry(a.0).or_insert(ty);
             }
@@ -417,7 +409,7 @@ impl BindingInference<'_, '_> {
             if let Some(updates) = self.indexed_updates.remove(&b.0) {
                 self.indexed_updates.entry(a.0).or_default().extend(updates);
             }
-            if (self.nodes[a.0].is_bits || self.nodes[a.0].arity.is_some())
+            if self.nodes[a.0].shape.index_depth().is_some()
                 && let Some(updates) = self.indexed_updates.remove(&a.0)
             {
                 for (array, value) in updates {
@@ -437,6 +429,9 @@ impl BindingInference<'_, '_> {
             .record_fields
             .get_mut(&parent.0)
             .and_then(|fields| fields.remove(&member));
+        if member == Member::Element {
+            self.nodes[parent.0].shape.constrain(Shape::Array(None));
+        }
         self.nodes[parent.0].members.insert(member, ty);
         if let Some(declarations) = declarations {
             let mut edges = Vec::new();
@@ -451,7 +446,7 @@ impl BindingInference<'_, '_> {
     fn tuple(&mut self, fields: &[Term]) -> Term {
         let result = self.fresh();
         let node = &mut self.nodes[result.0];
-        node.arity = Some(fields.len());
+        node.shape.constrain(Shape::Tuple(fields.len()));
         node.members.extend(
             fields
                 .iter()
@@ -462,8 +457,9 @@ impl BindingInference<'_, '_> {
         result
     }
 
-    fn array(&mut self, element: Term) -> Term {
+    fn array(&mut self, element: Term, size: Option<usize>) -> Term {
         let result = self.fresh();
+        self.nodes[result.0].shape.constrain(Shape::Array(size));
         self.nodes[result.0]
             .members
             .insert(Member::Element, element);
@@ -497,12 +493,13 @@ impl BindingInference<'_, '_> {
             }
             Type::Array { element, .. } | Type::ParametricArray { element, .. } => {
                 let field = self.annotation(element, lexical);
-                let result = self.array(field);
-                self.nodes[result.0].array_size = match ty {
+                let result = self.array(field, None);
+                let size = match ty {
                     Type::Array { size, .. } => Some(*size),
                     Type::ParametricArray { size, .. } if lexical => self.dimension_value(size),
                     _ => None,
                 };
+                self.nodes[result.0].shape.constrain(Shape::Array(size));
                 result
             }
             Type::Named(name) => {
@@ -525,7 +522,9 @@ impl BindingInference<'_, '_> {
                     let fields = def.fields.clone();
                     let term = self.fresh();
                     self.nominal_types.insert(name.clone(), term);
-                    self.nodes[term.0].nominal = Some(Type::Named(name.clone()));
+                    self.nodes[term.0]
+                        .shape
+                        .set_nominal(Type::Named(name.clone()));
                     for field in fields {
                         let ty = self.canonical(&field.ty);
                         self.nodes[term.0]
@@ -558,7 +557,7 @@ impl BindingInference<'_, '_> {
             }
             Type::Enum { .. } => {
                 let term = self.fresh();
-                self.nodes[term.0].nominal = Some(ty.clone());
+                self.nodes[term.0].shape.set_nominal(ty.clone());
                 term
             }
             _ => self.fresh(), // Other type applications are resolved during specialization.
