@@ -10,7 +10,7 @@ use xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES;
 use xlsynth_pir::block_invoke_inline::BlockInvokeInliner;
 use xlsynth_pir::ir::{NodeGraph, NodePayload, Package, PackageMember, Unop};
 
-use super::{AssertionCatalog, BlockSymbols};
+use super::{BlockSymbols, EmittedBodies};
 
 /// A helper traces the operands of a failed assert_eq for bx-test. Proofs
 /// and RTL need the assertion, not a second event, but must retain its token.
@@ -26,10 +26,11 @@ pub(crate) fn bypass_assertion_traces(graph: &mut NodeGraph) {
 /// can have its own unrelated effects and must not be rewritten.
 pub(super) fn expose(
     package: &mut Package,
-    first_block: usize,
-    assertions: &AssertionCatalog,
+    emitted: &EmittedBodies,
     symbols: &mut BlockSymbols,
 ) -> Result<(), String> {
+    let first_block = emitted.first_block;
+    let assertions = &emitted.assertions;
     let local = &package.members[first_block..];
     if local.is_empty() || assertions.effectful.is_empty() {
         return Ok(());
