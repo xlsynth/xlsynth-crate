@@ -261,8 +261,10 @@ impl<'a> Lookup<'a> {
         // follow written types and initializer names.
         let resolved = file
             .index
-            .type_name(id)
-            .and_then(|i| self.receiver(file, i, depth + 1))
+            .names
+            .name_for_token(id)
+            .and_then(|decl| decl.written_type().or_else(|| decl.initializer_name()))
+            .and_then(|name| self.receiver(file, name.name_token(), depth + 1))
             .filter(|t| t.id.is_some());
         if resolved.is_none() && kind == DeclarationKind::TypeAlias {
             Some(target)
@@ -313,10 +315,19 @@ impl<'a> Lookup<'a> {
             SourceBinding::MemberOf { receiver, method } => {
                 let name = occurrence.text();
                 let owner = self.receiver(file, receiver.name_token(), depth + 1)?;
-                let id = match owner.id {
-                    None => owner.file.index.names.global(name)?.name_token(),
-                    Some(id) => owner.file.index.member(id, name, method)?,
+                let names = &owner.file.index.names;
+                let member = match owner.id {
+                    None => names.global(name)?,
+                    Some(id) => {
+                        let ty = names.name_for_token(id)?;
+                        if method {
+                            ty.declared_method(name)?
+                        } else {
+                            ty.declared_member(name)?
+                        }
+                    }
                 };
+                let id = member.name_token();
                 Some(Target {
                     file: owner.file,
                     id: Some(id),

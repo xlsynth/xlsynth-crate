@@ -8,7 +8,7 @@ use crate::ast::{
 };
 use crate::parser::is_dslx_member_name;
 use crate::{DslxOutline, ImportSpec};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// One written name, tied to the source snapshot that supplied its spelling.
@@ -42,6 +42,14 @@ pub enum SourceBinding<'src> {
     },
 }
 
+/// A field and a method may share a spelling. All impls of a struct
+/// contribute to the same method namespace.
+#[derive(Default)]
+struct DeclaredMembers {
+    fields_and_variants: BTreeMap<String, usize>,
+    methods: BTreeMap<String, usize>,
+}
+
 /// File-local lookup tables shared by all queries on the same syntax.
 /// The parser's scope ranges may include disjoint regions for one name.
 pub struct SourceBindings {
@@ -49,6 +57,10 @@ pub struct SourceBindings {
     locations: Arc<SourceMap>,
     globals: BTreeMap<String, usize>,
     locals: BTreeMap<String, Vec<BindingScope>>,
+    members: BTreeMap<usize, DeclaredMembers>,
+    /// Keyed by declaration, not spelling: even duplicate fields in an
+    /// unfinished edit have a declaring type.
+    member_owners: BTreeMap<usize, usize>,
     imports: BTreeMap<usize, ImportSpec>,
     /// Every DSLX leaf has its own path; only the last of a given name is
     /// visible.
@@ -118,8 +130,8 @@ impl SourceBindings {
         self.imports.insert(id, import);
     }
 
-    /// Index only top-level declarations that introduce names. A method's
-    /// parent is its impl, whose target is already declared at that point.
+    /// Index the same declaration links for a complete module, a DSLX
+    /// outline, or the parsed prefix of an unfinished file.
     fn new<T>(text: String, parsed: &Result<Located<T>, LocationError>) -> Result<Self, String> {
         let map = match parsed {
             Ok(tree) => &tree.locations,
@@ -130,24 +142,55 @@ impl SourceBindings {
         };
         let word = |id| map.word(&text, id);
         let mut globals = BTreeMap::new();
+        let mut members = BTreeMap::<usize, DeclaredMembers>::new();
+        let mut member_owners = BTreeMap::new();
         let mut locals = BTreeMap::<String, Vec<BindingScope>>::new();
+        let mut lexical_bindings = BTreeSet::new();
         for scope in &map.scopes {
+            lexical_bindings.insert(scope.name);
             locals
                 .entry(word(scope.name).to_owned())
                 .or_default()
                 .push(scope.clone());
         }
+        // Impl targets must be previously declared structs. Even in an
+        // invalid edit, a same-named constant cannot own their methods.
+        let mut structs = BTreeMap::new();
         for (&id, decl) in &map.declarations {
+            // A struct's parameters have the same parent as its fields.
+            if lexical_bindings.contains(&id) {
+                continue;
+            }
+            if let Some(parent) = decl.parent {
+                let enclosing = &map.declarations[&parent];
+                let (owner, namespace) = match enclosing.keyword.map(word) {
+                    Some("struct" | "enum") => (
+                        parent,
+                        &mut members.entry(parent).or_default().fields_and_variants,
+                    ),
+                    Some("impl") => {
+                        let Some(&ty) = enclosing
+                            .annotation
+                            .and_then(|target| structs.get(word(target)))
+                        else {
+                            continue;
+                        };
+                        (ty, &mut members.entry(ty).or_default().methods)
+                    }
+                    // Other nested declarations do not introduce members.
+                    _ => continue,
+                };
+                member_owners.insert(id, owner);
+                namespace.insert(word(id).to_owned(), id);
+                continue;
+            }
             let Some(keyword) = decl.keyword else {
                 continue;
             };
-            if decl.parent.is_some() {
-                continue;
-            }
             match word(keyword) {
                 "impl" => {
                     if let Some(target) = decl.annotation
-                        && let Some(&name) = globals.get(word(target))
+                        && let Some(&name) = structs.get(word(target))
                     {
                         locals.entry("Self".into()).or_default().push(BindingScope {
                             name,
@@ -159,6 +202,9 @@ impl SourceBindings {
                     // Test names do not shadow functions or builtins.
                 }
                 _ => {
+                    if word(keyword) == "struct" {
+                        structs.insert(word(id), id);
+                    }
                     let name = match map.names.get(&id) {
                         Some(NameSpans::Qualified { head }) => {
                             format!("{}::{}", word(*head), word(id))
@@ -174,6 +220,8 @@ impl SourceBindings {
             locations: map.clone(),
             globals,
             locals,
+            members,
+            member_owners,
             imports: BTreeMap::new(),
             visible: BTreeMap::new(),
         })
@@ -243,6 +291,56 @@ impl<'src> NameRef<'src> {
     /// For use with the source map and semantic facts of this same parse.
     pub fn name_token(self) -> usize {
         self.token
+    }
+
+    /// The struct or enum declaring this field, variant or method. For a
+    /// method, this is the target type rather than the written impl.
+    pub fn declaring_type(self) -> Option<Self> {
+        Some(
+            self.source
+                .name(*self.source.member_owners.get(&self.token)?),
+        )
+    }
+
+    /// Look up a field or enum variant on its declaring type, without
+    /// following aliases or inferring the type of a value.
+    pub fn declared_member(self, name: &str) -> Option<Self> {
+        let members = self.source.members.get(&self.token)?;
+        Some(self.source.name(*members.fields_and_variants.get(name)?))
+    }
+
+    /// Look up a method across the impls of this struct declaration.
+    pub fn declared_method(self, name: &str) -> Option<Self> {
+        let members = self.source.members.get(&self.token)?;
+        Some(self.source.name(*members.methods.get(name)?))
+    }
+
+    /// The nominal name written in a declaration's type or return type.
+    /// A destructured binding does not have the type of the whole pattern.
+    pub fn written_type(self) -> Option<Self> {
+        let decl = self.source.locations.declarations.get(&self.token)?;
+        if let Some(init) = &decl.initializer
+            && init.pattern != (self.token..self.token + 1)
+        {
+            return None;
+        }
+        self.source.name_for_token(decl.annotation?)
+    }
+
+    /// The outer name of an unannotated single binding's initializer,
+    /// e.g. `copy` in `let q = p.copy();`. This is syntax, not a checked type.
+    pub fn initializer_name(self) -> Option<Self> {
+        let init = self
+            .source
+            .locations
+            .declarations
+            .get(&self.token)?
+            .initializer
+            .as_ref()?;
+        if init.pattern != (self.token..self.token + 1) || init.annotation.is_some() {
+            return None;
+        }
+        self.source.name_for_token(init.value.name?)
     }
 
     /// Resolve this occurrence as far as the syntax of this file allows.
