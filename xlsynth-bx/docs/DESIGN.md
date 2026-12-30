@@ -249,6 +249,21 @@ but an importing check may be the only one that knows the receiver type
 at a call. Public declarations, fields and enum variants can have uses in
 other files: a public type alias can expose members of a private type.
 
+`target.reference_contexts(selection_root)` starts with the defining file
+in the root that resolved the selection. The client supplies two separate
+inputs: `add_check` registers a root and its imported paths, while `add_file`
+chooses another file to search. Checking a caller can therefore help
+resolve a use in a generic body without expanding the search to every
+library the caller imports.
+
+`files()` visits each physical file once. The defining file keeps the
+selected path; for other files the client supplies paths in preference
+order, for example an unsaved buffer before its on-disk alias. Each of
+those files starts with its own import search path. `additional()` gives
+the other checks to consult, preserving the exact path each check used
+even if it reached the file through a symlink. The client verifies that
+an import still belongs to its check before using that interpretation.
+
 Before parsing a file, `DefinitionTarget::may_be_referenced_in` can rule
 out its text. For parsed files, `reference_candidates` visits possible
 references in source order. For example, in
@@ -280,11 +295,6 @@ snapshot and reports it once if any resolves it to the requested declaration.
 If another root instantiates `ready<Header>`, the same occurrence can also
 be a reference to `Header.valid`. This works even when the field and the
 generic function are in the same file.
-
-An unopened file can resolve an import differently from a caller in
-another directory. Find References keeps the file's standalone lookup
-and adds matches from the callers' checks, so opening a caller cannot
-hide a reference that was visible before.
 
 This combines answers from separate checks, not specializations within one
 check. A single check that observes conflicting types for a binding still
