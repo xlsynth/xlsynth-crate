@@ -7,8 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use xlsynth_pir::ir::{Block, NodePayload as Op, NodeRef, Unop};
-use xlsynth_pir::ir_utils::{get_sccs, operands};
+use xlsynth_pir::ir::{Block, NodePayload as Op, NodeRef, RegisterAccesses, Unop};
+use xlsynth_pir::ir_utils::{Scc, get_sccs, operands};
 
 use crate::ast::{OutputCycles, Type};
 use crate::typed::CheckedBlock;
@@ -106,111 +106,57 @@ impl OutputCycles {
     }
 }
 
-/// A child call, reconstructed from the separate port nodes in Block IR.
-struct Instance<'a> {
-    child: Option<&'a CheckedBlock>,
-    inputs: BTreeMap<&'a str, NodeRef>,
-    outputs: Vec<(NodeRef, &'a str)>,
+/// Each call to the same block can start at a different stage in the parent.
+/// All data ports of one call must agree on the same offset.
+struct CallTiming<'a> {
+    name: &'a str,
+    signature: &'a CheckedBlock,
+    offset: Option<i128>,
 }
 
-/// Group the separate IR input and output nodes by physical instance name.
-fn instances<'a>(
-    block: &'a Block,
-    children: &BTreeMap<&str, &'a CheckedBlock>,
-) -> BTreeMap<&'a str, Instance<'a>> {
-    let mut instances = BTreeMap::new();
-    for inst in &block.instantiations {
-        instances.insert(
-            inst.name.as_str(),
-            Instance {
-                child: children.get(inst.block.as_str()).copied(),
-                inputs: BTreeMap::new(),
-                outputs: Vec::new(),
-            },
-        );
-    }
-    for (index, node) in block.nodes.iter().enumerate() {
-        match &node.payload {
-            Op::InstantiationInput {
-                instantiation,
-                port_name,
-                arg,
-            } => {
-                instances
-                    .get_mut(instantiation.as_str())
-                    .expect("verified instance")
-                    .inputs
-                    .insert(port_name, *arg);
-            }
-            Op::InstantiationOutput {
-                instantiation,
-                port_name,
-            } => {
-                instances
-                    .get_mut(instantiation.as_str())
-                    .expect("verified instance")
-                    .outputs
-                    .push((NodeRef { index }, port_name));
-            }
-            _ => continue,
+impl CallTiming<'_> {
+    /// A child input at @1 wired to a parent value at @4 sets the offset to +3.
+    fn check_input(&mut self, port: &str, driver: &Value) -> Result<(), String> {
+        if self.signature.reset.as_deref() == Some(port) {
+            return Ok(());
         }
-    }
-    instances
-}
-
-impl Instance<'_> {
-    /// Treat the first output as the call and the rest as projections.
-    /// This adds one edge per port, not one per input/output pair.
-    fn dependencies(&self, output: NodeRef) -> Vec<NodeRef> {
-        let (first, _) = self.outputs[0];
-        if output == first {
-            self.inputs.values().copied().collect()
-        } else {
-            vec![first]
-        }
-    }
-
-    /// Translate all the child's ports by one offset. Connecting a child
-    /// input at @3 to a parent input at @0 sets the offset to -3.
-    fn assign_outputs(&self, name: &str, values: &mut [Value]) -> Result<(), String> {
-        let Some(child) = self.child else {
-            return Err(format!("instance '{name}' has no timing contract"));
-        };
-        let mut offset = None;
-        for param in &child.params {
-            let driver = self.inputs[param.name.as_str()];
-            let Timing::Cycle(parent) = values[driver.index].stage()? else {
-                // A constant fits any stage and cannot set the offset.
-                continue;
-            };
-            let local = i128::from(child.input_cycles.get(&param.name).copied().unwrap_or(0));
-            let expected = local + *offset.get_or_insert(i128::from(parent) - local);
-            if expected != i128::from(parent) {
-                return Err(format!(
-                    "instance '{name}' input '{}': expected parent cycle {expected}, got {parent}",
-                    param.name
-                ));
-            }
-        }
-        let Some(offset) = offset else {
-            // With only constant inputs, leave the outputs untimed.
+        let Timing::Cycle(parent_stage) = driver.stage()? else {
+            // A constant fits any stage and cannot set the offset.
             return Ok(());
         };
-        let stages = child
-            .output_cycles
-            .as_ref()
-            .expect("verified child contract");
-        for &(output, port) in &self.outputs {
-            let local = stages
-                .stage_for_port(port)
-                .ok_or_else(|| format!("instance '{name}.{port}' has no fixed output stage"))?;
-            let translated = i128::from(local) + offset;
-            let stage = u64::try_from(translated).map_err(|_| {
-                format!("instance '{name}.{port}': translated cycle {translated} is out of range")
-            })?;
-            values[output.index] = Value::Wire(Timing::Cycle(stage));
+        let child_stage = self.signature.input_cycles.get(port).copied().unwrap_or(0);
+        let Some(offset) = self.offset else {
+            self.offset = Some(i128::from(parent_stage) - i128::from(child_stage));
+            return Ok(());
+        };
+        let expected = i128::from(child_stage) + offset;
+        if expected != i128::from(parent_stage) {
+            return Err(format!(
+                "instance '{}' input '{port}': expected parent cycle {expected}, got {parent_stage}",
+                self.name
+            ));
         }
         Ok(())
+    }
+
+    /// With the same +3 offset, an output declared at @2 arrives at @5.
+    fn output_timing(&self, port: &str) -> Result<Value, String> {
+        let Some(offset) = self.offset else {
+            // The call has no non-constant input to establish its stage.
+            return Ok(Value::Untimed);
+        };
+        let name = self.name;
+        let child_stage = self
+            .signature
+            .output_cycles
+            .as_ref()
+            .and_then(|outputs| outputs.stage_for_port(port))
+            .ok_or_else(|| format!("instance '{name}.{port}' has no fixed output stage"))?;
+        let parent_stage = i128::from(child_stage) + offset;
+        let stage = u64::try_from(parent_stage).map_err(|_| {
+            format!("instance '{name}.{port}': translated cycle {parent_stage} is out of range")
+        })?;
+        Ok(Value::Wire(Timing::Cycle(stage)))
     }
 }
 
@@ -218,9 +164,23 @@ impl Instance<'_> {
 pub(crate) fn check_block(
     block: &Block,
     contract: &CheckedBlock,
-    children: &BTreeMap<&str, &CheckedBlock>,
+    stage_contracts: &BTreeMap<&str, &CheckedBlock>,
 ) -> Result<(), String> {
-    let instances = instances(block, children);
+    let mut calls = BTreeMap::new();
+    for call in &block.instantiations {
+        let name = call.name.as_str();
+        let &signature = stage_contracts
+            .get(call.block.as_str())
+            .ok_or_else(|| format!("instance '{name}' has no timing contract"))?;
+        calls.insert(
+            name,
+            CallTiming {
+                name,
+                signature,
+                offset: None,
+            },
+        );
+    }
 
     let mut values = vec![Value::Untimed; block.nodes.len()];
     for input in block.input_ports() {
@@ -247,44 +207,33 @@ pub(crate) fn check_block(
         .filter(|reset| reset.active_low)
         .map(|reset| reset.port);
 
-    // A register read has no operands in Block IR. For timing, it also needs
-    // its write to have been visited: q := x + y must check the addition
-    // before assigning q its cycle. This adds an edge only to our traversal.
-    // Likewise, an instance's output needs its input drivers first.
-    let groups = get_sccs(&block.graph, |node| match &block.get_node(node).payload {
-        Op::RegisterRead { register } => registers
-            .unique_write(register)
-            .into_iter()
-            .collect::<Vec<_>>(),
-        Op::InstantiationOutput { instantiation, .. } => {
-            instances[instantiation.as_str()].dependencies(node)
-        }
-        _ => Vec::new(),
-    })
-    .map_err(|error| error.to_string())?;
-
-    for group in groups {
+    for group in timing_order(block, &registers)? {
         if group.cyclic {
             return Err("feedback is unsupported in timed blocks".into());
         }
         let id = group.nodes[0];
         let op = &block.get_node(id).payload;
-        if let Op::InstantiationOutput { instantiation, .. } = op {
-            let instance = &instances[instantiation.as_str()];
-            let (first, _) = instance.outputs[0];
-            if id == first {
-                instance.assign_outputs(instantiation, &mut values)?;
-            }
-            continue;
-        }
         let value = |arg: &NodeRef| &values[arg.index];
         let stage = |arg: &NodeRef| value(arg).stage();
         values[id.index] = match op {
-            Op::Nil
-            | Op::InputPort { .. }
-            | Op::OutputPort { .. }
-            | Op::RegisterWrite { .. }
-            | Op::InstantiationInput { .. } => continue,
+            Op::Nil | Op::InputPort { .. } | Op::OutputPort { .. } | Op::RegisterWrite { .. } => {
+                continue;
+            }
+            Op::InstantiationInput {
+                instantiation,
+                port_name,
+                arg,
+            } => {
+                let call = calls
+                    .get_mut(instantiation.as_str())
+                    .expect("verified child call");
+                call.check_input(port_name, value(arg))?;
+                continue;
+            }
+            Op::InstantiationOutput {
+                instantiation,
+                port_name,
+            } => calls[instantiation.as_str()].output_timing(port_name)?,
             Op::Literal(_) => Value::Wire(Timing::Constant),
             Op::Tuple(fields) => {
                 Value::Fields(fields.iter().map(|arg| value(arg).clone()).collect())
@@ -385,4 +334,34 @@ pub(crate) fn check_block(
         }
     }
     Ok(())
+}
+
+/// Visit register writes before reads and each call's inputs before its
+/// outputs. These dependencies order the checker, not the hardware.
+fn timing_order(block: &Block, registers: &RegisterAccesses<'_>) -> Result<Vec<Scc>, String> {
+    // Block IR has a node per port but no call node. Chain the input checks
+    // so each output depends on just the last one, even for wide interfaces.
+    let mut last_input = BTreeMap::new();
+    let mut previous_input = BTreeMap::new();
+    if !block.instantiations.is_empty() {
+        for (index, node) in block.nodes.iter().enumerate() {
+            let Op::InstantiationInput { instantiation, .. } = &node.payload else {
+                continue;
+            };
+            if let Some(previous) = last_input.insert(instantiation.as_str(), NodeRef { index }) {
+                previous_input.insert(index, previous);
+            }
+        }
+    }
+
+    get_sccs(&block.graph, |node| match &block.get_node(node).payload {
+        // For q := x + y we need the sum's stage before reading q.
+        Op::RegisterRead { register } => registers.unique_write(register).ok(),
+        Op::InstantiationInput { .. } => previous_input.get(&node.index).copied(),
+        Op::InstantiationOutput { instantiation, .. } => {
+            last_input.get(instantiation.as_str()).copied()
+        }
+        _ => None,
+    })
+    .map_err(|error| error.to_string())
 }

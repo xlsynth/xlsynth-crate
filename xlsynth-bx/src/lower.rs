@@ -360,7 +360,7 @@ fn lower_checked_module(
     destination.evaluate_test_discards = false;
     // Blocks lower child-first. Only verified contracts can supply stages
     // to an instance of a child in a later block.
-    let mut timed_children = BTreeMap::new();
+    let mut stage_contracts = BTreeMap::new();
     let first_block = destination.batch.package().members.len();
     for block in &module.blocks {
         let ir_block = block_symbols.ir_name(&block.name);
@@ -389,7 +389,7 @@ fn lower_checked_module(
             let Some(PackageMember::Block(ir)) = destination.batch.package().members.last() else {
                 unreachable!("just appended a block");
             };
-            crate::ir_timing::check_block(ir, block, &timed_children).map_err(|error| {
+            crate::ir_timing::check_block(ir, block, &stage_contracts).map_err(|error| {
                 if block.is_invariant {
                     format!("invariant '{}': {error}", block.source_name)
                 } else if block.name != block.source_name {
@@ -398,7 +398,7 @@ fn lower_checked_module(
                     format!("block '{}': {error}", block.name)
                 }
             })?;
-            timed_children.insert(ir_block, block);
+            stage_contracts.insert(ir_block, block);
         }
     }
     let assertions = destination.assertions;

@@ -8811,6 +8811,8 @@ block parent(clk, x: u8) -> Ports @(live: 0, saved: 1) {
 }
 "#;
         check_timing(source)?;
+        // The inferred reset is not a data input and must not set the offset.
+        check_timing(&source.replace("reg q: u8;", "reg q: u8 = u8:0;"))?;
         assert_eq!(
             check_timing(&source.replace("live: 0, saved: 1", "live: 0, saved: 0")).unwrap_err(),
             "block 'parent': output 'saved': expected cycle 0, got cycle 1"
