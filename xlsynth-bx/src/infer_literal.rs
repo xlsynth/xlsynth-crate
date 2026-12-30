@@ -16,6 +16,8 @@ use crate::typed::bits;
 /// A literal's minimum bit type before the context supplies a concrete type.
 #[derive(Clone)]
 struct Minimum {
+    /// A direct decimal literal or an alias of one, not a calculation.
+    decimal_literal: bool,
     width: usize,
     signed: bool,
     /// Outermost scope in which a contributing value was materialized. A
@@ -162,6 +164,7 @@ impl BindingWidths {
     /// The inferred scalar type of a range element before use-site constraints.
     pub(crate) fn scalar(signed: bool, width: usize) -> Self {
         let minimum = Minimum {
+            decimal_literal: false,
             signed,
             width,
             bound_scope: None,
@@ -331,6 +334,7 @@ impl Minimum {
     fn from_literal(text: &str) -> Result<Self, String> {
         let literal = LiteralWidth::parse(text)?;
         Ok(Self {
+            decimal_literal: !literal.prefixed,
             width: literal.width,
             signed: literal.negative,
             bound_scope: None,
@@ -366,6 +370,7 @@ impl Minimum {
         // reinterpreted as signed. Hex and binary bit patterns already fit.
         let needs_sign_bit = |m: &Self| !m.signed && !m.has_prefix && m.width == width;
         Self {
+            decimal_literal: false,
             width: width + usize::from(signed && (needs_sign_bit(&self) || needs_sign_bit(&other))),
             signed,
             bound_scope,
@@ -405,6 +410,39 @@ impl LiteralWidth {
             prefixed: radix != 10,
         })
     }
+}
+
+/// A decimal literal has the same value at every type that can hold it.
+pub(crate) fn decimal_literal(text: &str) -> bool {
+    radix_digits(text.strip_prefix('-').unwrap_or(text)).1 == 10
+}
+
+/// Only these forms can pass through a literal or one of its projections.
+/// For example, a loop can forward its seed's width but not its value.
+pub(crate) fn can_forward_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal { .. }
+            | Expr::Name(_)
+            | Expr::Scope { .. }
+            | Expr::Tuple(_)
+            | Expr::Array(_)
+            | Expr::ArrayLiteral { .. }
+            | Expr::Field { .. }
+            | Expr::Index { .. }
+            | Expr::SelectedOperand(_)
+            | Expr::SelectedMatchArm(_)
+            | Expr::ConstIf { .. }
+            | Expr::ConstMatch { .. }
+    )
+}
+
+/// After scope preparation an endpoint may name a temporary literal.
+pub(crate) fn decimal_bound(expr: &Expr, bindings: &InferredBindings) -> Result<bool, String> {
+    let mut minimum = None;
+    let widths = Some(WidthLookup::DslxLiterals(Some(bindings)));
+    Ok(collect_projected(expr, &[], widths, &mut minimum)?
+        && minimum.is_some_and(|m| m.decimal_literal))
 }
 
 /// These bit operators share a single type across their operands and result.
@@ -540,6 +578,7 @@ fn collect_minimum_with_calls(
     minimum: &mut Option<Minimum>,
     calls: MinimumContext<'_>,
 ) -> Result<bool, String> {
+    let expr = expr.width_operand();
     let next = match expr {
         Expr::SelectedMatchArm(value) => {
             return collect_minimum_with_calls(
@@ -850,13 +889,15 @@ fn collect_projected_with_calls(
     minimum: &mut Option<Minimum>,
     calls: MinimumContext<'_>,
 ) -> Result<bool, String> {
-    match (expr, path.split_first()) {
+    let expr = expr.width_operand();
+    let inferred = match (expr, path.split_first()) {
         (Expr::Name(name), _) => {
             let Some(bound) = bindings.and_then(|widths| widths.member(name, path)) else {
                 return Ok(false);
             };
             let dslx = matches!(bindings, Some(WidthLookup::DslxLiterals(_)));
             let next = Minimum {
+                decimal_literal: bound.decimal_literal,
                 signed: bound.signed,
                 width: bound.width,
                 bound_scope: bound.bound_scope,
@@ -949,7 +990,11 @@ fn collect_projected_with_calls(
         ),
         (_, None) => collect_minimum_with_calls(expr, bindings, minimum, calls),
         _ => Ok(false),
+    }?;
+    if let Some(minimum) = minimum {
+        minimum.decimal_literal &= can_forward_literal(expr);
     }
+    Ok(inferred)
 }
 
 /// Visit each scalar type that can have an inferred width, in member order.

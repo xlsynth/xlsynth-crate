@@ -343,7 +343,13 @@ fn delay_taps_follow_the_input_history() -> Result<(), Box<dyn Error>> {
 fn delay_shift_reg_tracks_loads_and_shifts() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "delay_shift_reg_invariant",
-        &["one_stage", "three_bytes"],
+        &[
+            "one_stage",
+            "three_bytes",
+            "const_defaults",
+            "const_three_bytes",
+            "const_wide",
+        ],
         NonZeroUsize::MIN,
     )
 }

@@ -598,7 +598,8 @@ impl BindingInference<'_, '_> {
         {
             let root = self.root(term).0;
             let facts = dims.provisional_bits(root);
-            if needs_exact_type && facts.concrete_type().is_none() {
+            if (needs_exact_type || self.nodes[root].range_bound) && facts.concrete_type().is_none()
+            {
                 continue;
             }
             dims.sign.check(root, &name, "signedness")?;

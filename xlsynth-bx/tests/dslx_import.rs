@@ -1470,7 +1470,7 @@ fn imported_declarations_bind_to_their_linked_specializations() -> Result<(), Bo
 }
 
 #[test]
-fn native_signed_range_arguments_preserve_a_shared_literal_bound() -> Result<(), Box<dyn Error>> {
+fn native_signed_range_arguments_require_an_independent_bound_type() -> Result<(), Box<dyn Error>> {
     let root = tempdir()?;
     write_module(
         root.path(),
@@ -1478,12 +1478,13 @@ fn native_signed_range_arguments_preserve_a_shared_literal_bound() -> Result<(),
         "pub fn pick(a: s1[1]) -> s1 { a[u32:0] }",
     )?;
     let options = search_paths(&[root.path()]);
-    let body = "let h = 0x1; lanes::pick(h..=h)";
-    let source = format!(
-        "use lanes; #[allow(combinational_block)] block run(clk, x: u8) -> s1 {{ {body} }}"
-    );
+    let source = r#"use lanes;
+        const H = s1:0x1;
+        #[allow(combinational_block)]
+        block run(clk, x: u8) -> s1 { lanes::pick(H..=H) }
+    "#;
     let package = compile_with_options(
-        &source,
+        source,
         empty_package("test"),
         ResetBehavior::default(),
         &options,
@@ -1745,10 +1746,37 @@ fn sample(x: u8) -> {ty} {{
         xlsynth_pir::libxls_bridge::value_to_libxls(&actual)?,
         reference.interpret(&[xlsynth::XlsIrValue::make_ubits(8, 9)?])?,
     );
+    // Native DSLX specializes N from the first argument. BX also uses x
+    // to size an unsized range, whether or not it has a name.
+    let native = "import words; fn sample(x:u8) -> u8 { words::from_array(1..3, x) }";
+    assert!(
+        parse_and_typecheck(
+            native,
+            "sample.x",
+            "sample",
+            &mut ImportData::new(None, &options.additional_search_paths)
+        )
+        .is_err()
+    );
+    for body in [
+        "words::from_array(1..3, x)",
+        "let xs = 1..3; words::from_array(xs, x)",
+    ] {
+        let source = format!(
+            "use words; #[allow(combinational_block)] block run(clk, x: u8) -> u8 {{ {body} }}"
+        );
+        let package = compile_with_options(
+            &source,
+            empty_package("test"),
+            ResetBehavior::default(),
+            &options,
+        )?;
+        assert_eq!(run_block(&package, 9)?, IrValue::make_ubits(8, 11)?);
+    }
     for call in [
         "words::fixed(1..4)",
         "words::fixed(u2:1..u2:3)",
-        "words::from_array(1..3, x)",
+        "words::from_array(u2:1..3, x)",
     ] {
         assert_import_rejected("words", call, "u8", &options);
     }

@@ -473,7 +473,7 @@ fn selected_child_ports_infer_range_bounds_before_applying_the_port_type() -> Re
             );
             let error = compile_design(&source).unwrap_err();
             assert!(
-                error.contains("array range limit precedes its start"),
+                error.contains("array range bounds require a concrete bit type"),
                 "child{args}({argument}): {error}"
             );
             check_block_test(&source.replace("2 + 3", "2 + u8:3"))?;

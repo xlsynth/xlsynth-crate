@@ -310,8 +310,7 @@ fn check_named_map(data: &[u8], imported: bool) -> Result<(), String> {
     .map_err(|error| format!("{error}\nCallback:\n{helper}"))
 }
 
-/// Literal operands determine their width before the lambda is called. The
-/// pinned DSLX typechecker accepts a wider annotation but passes narrow values.
+/// Check that a callback can determine the width of an unsized map operand.
 fn check_inferred_literal_map(data: &[u8], range: bool) -> Result<(), String> {
     let mut bytes = data.iter().copied().skip(1).chain(std::iter::repeat(0));
     let flags = bytes.next().unwrap();
@@ -319,13 +318,21 @@ fn check_inferred_literal_map(data: &[u8], range: bool) -> Result<(), String> {
     let named = flags & 8 != 0;
     let width = 2 + usize::from(bytes.next().unwrap() % 7);
     let high = 1usize << (width - 1);
-    let operand = if range {
-        format!("{}..{}", high - 1, high + 1)
+    let (first, second) = if range {
+        (high - 1, high + 1)
     } else {
         let first = usize::from(bytes.next().unwrap()) % high;
         let second = high + usize::from(bytes.next().unwrap()) % high;
-        format!("[{first},{second}]")
+        (first, second)
     };
+    let literals = |prefix: &str| {
+        if range {
+            format!("{prefix}{first}..{prefix}{second}")
+        } else {
+            format!("[{prefix}{first},{prefix}{second}]")
+        }
+    };
+    let operand = literals("");
     let annotated = if mode == 2 {
         width + 1 + usize::from(bytes.next().unwrap() % 64)
     } else {
@@ -380,20 +387,26 @@ fn check_inferred_literal_map(data: &[u8], range: bool) -> Result<(), String> {
         "{functions}\n{}\nconst OBSERVED = sample();",
         dslx_source("", &result, &body)
     );
-    let inferred = Type::Bits {
-        signed: false,
-        width,
-    };
-    let parameter = Type::Bits {
-        signed: false,
-        width: annotated,
-    };
-    let diagnostic = if named {
-        format!("callback 'transform' has parameter types ({parameter}), expected ({inferred})")
-    } else {
-        format!("map lambda parameter expects {parameter}, got {inferred}")
-    };
-    check_narrow_native_result(&bx, &reference, &diagnostic, width)
+    // Pinned DSLX accepts the wider parameter but passes narrow elements.
+    // Explicitly size the operand for the executable reference.
+    check_narrow_native_result(&reference, width)?;
+    let typed_operand = literals(&format!("uN[{annotated}]:"));
+    compare_bx_program(
+        &bx,
+        FunctionProgram {
+            functions,
+            params: String::new(),
+            result,
+            body: body.replace(&operand, &typed_operand),
+            valid: Some(true),
+            dslx_ir: true,
+            dynamic_index: None,
+        },
+        input_seed(data),
+        DslxExecution::ConcreteConstants,
+        Vec::new(),
+        &[],
+    )
 }
 
 /// Compare captures of the counted index, changing carry and loop-local lets.
@@ -438,43 +451,35 @@ fn check_counted_captures(data: &[u8]) -> Result<(), String> {
         return compare_literal_program(data, String::new(), &params, result, body, true);
     }
     let bx = bx_source(&params, &result, &body);
-    if mode == 2 {
-        // The callback's annotated result fixes the loop-local capture's type
-        // in BX. Supply that type before DSLX materializes the capture.
-        return compare_bx_program(
-            &bx,
-            FunctionProgram {
-                functions: String::new(),
-                params,
-                result,
-                body: body.replace("let local =", &format!("let local: {ty} =")),
-                valid: Some(true),
-                dslx_ir: true,
-                dynamic_index: None,
-            },
-            input_seed(data),
-            DslxExecution::ConcreteConstants,
-            Vec::new(),
-            &[],
+    // The callback's annotated result fixes the capture's type in BX.
+    // Supply that type before DSLX materializes the local or range.
+    let native_body = if mode == 2 {
+        body.replace("let local =", &format!("let local: {ty} ="))
+    } else {
+        // Converting the original counted carry can abort: the DSLX
+        // interpreter returns a narrower index than the declared result.
+        let reference = format!(
+            "{}\nconst OBSERVED = sample([{ty}:0, {ty}:1]);",
+            dslx_source(&params, &result, &body)
         );
-    }
-    // Pinned DSLX accepts the wider callback result but its bytecode returns
-    // the capture's materialized width. Converting this counted carry can
-    // abort.
-    let reference = format!(
-        "{}\nconst OBSERVED = sample([{ty}:0, {ty}:1]);",
-        dslx_source(&params, &result, &body)
-    );
-    let width = index_width;
-    let inferred = Type::Bits {
-        signed: false,
-        width,
+        check_narrow_native_result(&reference, index_width)?;
+        body.replace(&range, &format!("{ty}:0..{ty}:{count}"))
     };
-    check_narrow_native_result(
+    compare_bx_program(
         &bx,
-        &reference,
-        &format!("expected {ty}, got {inferred}"),
-        width,
+        FunctionProgram {
+            functions: String::new(),
+            params,
+            result,
+            body: native_body,
+            valid: Some(true),
+            dslx_ir: true,
+            dynamic_index: None,
+        },
+        input_seed(data),
+        DslxExecution::ConcreteConstants,
+        Vec::new(),
+        &[],
     )
 }
 
@@ -517,12 +522,18 @@ fn check_constant_result(data: &[u8]) -> Result<(), String> {
         signed: false,
         width: declared,
     };
-    check_narrow_native_result(
-        &bx,
-        &reference,
-        &format!("expected {expected}[2], got {inferred}[2]"),
-        width,
-    )
+    let diagnostic = format!("expected {expected}[2], got {inferred}[2]");
+    let module = parse_module(&bx).map_err(|error| format!("{error}\n{bx}"))?;
+    match check_module(&module) {
+        Err(error) if error.contains(&diagnostic) => { /* Expected width mismatch. */ }
+        Err(error) => {
+            return Err(format!(
+                "Expected width error containing '{diagnostic}', got {error}\n{bx}"
+            ));
+        }
+        Ok(_) => return Err(format!("BX accepted incompatible map element widths\n{bx}")),
+    }
+    check_narrow_native_result(&reference, width)
 }
 
 /// Compare executable literals, or normal width overflow errors, in both
@@ -552,23 +563,8 @@ fn compare_literal_program(
 }
 
 /// Check the actual DSLX result ABI without sending inconsistent types to
-/// the native IR builder. BX must diagnose the incompatible width.
-fn check_narrow_native_result(
-    bx: &str,
-    reference: &str,
-    diagnostic: &str,
-    width: usize,
-) -> Result<(), String> {
-    let module = parse_module(bx).map_err(|error| format!("{error}\n{bx}"))?;
-    match check_module(&module) {
-        Err(error) if error.contains(diagnostic) => { /* Expected width mismatch. */ }
-        Err(error) => {
-            return Err(format!(
-                "Expected width error containing '{diagnostic}', got {error}\n{bx}"
-            ));
-        }
-        Ok(_) => return Err(format!("BX accepted incompatible map element widths\n{bx}")),
-    }
+/// the native IR builder.
+fn check_narrow_native_result(reference: &str, width: usize) -> Result<(), String> {
     let native = parse_and_typecheck(reference, "oracle.x", "oracle", &mut ImportData::default())
         .map_err(|e| format!("{e}\n{reference}"))?;
     let module = native.get_module();

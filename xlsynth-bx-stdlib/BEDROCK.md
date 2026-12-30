@@ -375,9 +375,11 @@ A synchronous reset edge fills every registered tap of `br_delay` with `INIT_VAL
 
 [`br_delay_shift_reg<N, W>`](modules/delay_shift_reg_block.bx) stores `N` words of `W` bits each. Both dimensions must be positive. `N` defaults to one and BX infers `W` from `shift_in`. The low word of `value` is stage zero. The high word drives `shift_out`. Both outputs show the stored data until the rising edge, including during reset. BX omits [Bedrock’s](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/delay/rtl/br_delay_shift_reg.sv) assertion-only `EnableCoverReinit` parameter.
 
-**Reinit selects what to shift.** The [transition](modules/delay_shift_reg.x) starts with `initial_value` if `reinit` is high and the stored words otherwise. If `shift_en` is high, it shifts those words toward the high end and inserts `shift_in` at stage zero. With one stage, only `shift_in` remains. With three byte stages, asserting both controls with `initial_value = 0xaa_bb_cc` and `shift_in = 0x44` stores `0xbb_cc_44`. Synchronous reset overrides both controls and loads the live `initial_value` **without shifting**.
+[`br_delay_shift_reg_const<N, W, INIT_VALUE>`](modules/delay_shift_reg_block.bx) replaces the live `initial_value` port with a compile-time constant for both reset and reinit. `INIT_VALUE` defaults to zero and packs all `W * N` bits, not a single word repeated across stages.
 
-The [DSLX contract](tests/delay_shift_reg_contract.x) checks the source of each word from arbitrary state. The [BX invariants](tests/delay_shift_reg_invariant.bx) check both outputs across all control combinations and repeated resets. The [clocked test](tests/delay_shift_reg_test.bx) walks through the byte example.
+**Reinit selects what to shift.** The [shared transition](modules/delay_shift_reg.x) starts with the parallel load if `reinit` is high and the stored words otherwise. If `shift_en` is high, it shifts those words toward the high end and inserts `shift_in` at stage zero. With one stage, only `shift_in` remains. With three byte stages, asserting both controls with a load of `0xaa_bb_cc` and `shift_in = 0x44` stores `0xbb_cc_44`. Synchronous reset overrides both controls and loads `initial_value` or `INIT_VALUE` **without shifting**.
+
+The [DSLX contract](tests/delay_shift_reg_contract.x) checks the source of each word from arbitrary state. The [BX invariants](tests/delay_shift_reg_invariant.bx) check both outputs across all control combinations and repeated resets. For the default, three-byte and 195-bit cases, they prove the blocks agree after synchronous reset when `initial_value` is tied to `INIT_VALUE`. The [clocked test](tests/delay_shift_reg_test.bx) walks through the byte example.
 
 ### Delay lines with valid bits
 

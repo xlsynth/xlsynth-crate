@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Check BX map lambda inference and evaluation against native DSLX.
+
 use super::directed_expr_eval::{
     assert_expr_matches_dslx, assert_expr_matches_dslx_reference, assert_expr_rejected_by_both,
     compile_dslx_module,
@@ -202,20 +204,33 @@ fn map_lambda_uses_dslx_identifier_and_operator_tokenization() -> Result<(), Box
 }
 
 #[test]
-fn lambda_annotation_must_match_the_executable_literal_element_width() -> Result<(), Box<dyn Error>>
-{
+fn lambda_annotation_sizes_inline_arrays_and_ranges() -> Result<(), Box<dyn Error>> {
     assert_expr_matches_dslx(
         "",
         "u2[2]",
         "map([1,3], |x:u2| x + 1)",
         [(Vec::new(), IrValue::parse_typed("[bits[2]:2, bits[2]:0]")?)],
     );
-    for body in ["map([1,3], |x:u8| x + 1)", "map(1..3, |x:u8| x)"] {
-        let bx = bx_source("", "u8[2]", body);
-        let error = check_module(&parse_module(&bx)?).unwrap_err();
-        assert!(
-            error.contains("map lambda parameter expects"),
-            "{error}\n{bx}"
+    // Pinned DSLX accepts both inputs but lowers both operands at u2.
+    // BX solves the element type before materializing the input.
+    for (body, reference, expected) in [
+        (
+            "map([1,3], |x:u8| x + 1)",
+            "map([u8:1,3], |x:u8| x + 1)",
+            "[bits[8]:2, bits[8]:4]",
+        ),
+        (
+            "map(1..3, |x:u8| x)",
+            "map(u8:1..u8:3, |x:u8| x)",
+            "[bits[8]:1, bits[8]:2]",
+        ),
+    ] {
+        assert_expr_matches_dslx_reference(
+            "",
+            "u8[2]",
+            body,
+            reference,
+            [(Vec::new(), IrValue::parse_typed(expected)?)],
         );
         let native = dslx_source("", "u8[2]", body);
         parse_and_typecheck(&native, "native.x", "native", &mut ImportData::default())?;
@@ -545,10 +560,28 @@ fn counted_loop_captures_infer_named_literals_and_preserve_fixed_indices()
     );
     for body in [
         source("u8:0..u8:1", "let a = u1:1; map(acc, |_| -> u8 { a })"),
-        source("0..2", "map(acc, |x| x + i)"),
+        source("u2:0..2", "map(acc, |x| x + i)"),
     ] {
         let bx = bx_source(params, "u8[2]", &body);
         assert!(check_module(&parse_module(&bx)?).is_err(), "{bx}");
+    }
+    // A captured range index can acquire the element width of the
+    // accumulator. Pinned DSLX needs that width on the range itself.
+    let step = "map(acc, |x| x + i)";
+    for body in [
+        source("0..2", step),
+        format!("let lanes = 0..2; {}", source("lanes", step)),
+    ] {
+        assert_expr_matches_dslx_reference(
+            params,
+            "u8[2]",
+            &body,
+            &source("u8:0..2", step),
+            [(
+                vec![xs.clone()],
+                IrValue::parse_typed("[bits[8]:2, bits[8]:4]")?,
+            )],
+        );
     }
     for (body, result) in [
         (
