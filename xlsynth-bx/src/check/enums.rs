@@ -194,7 +194,9 @@ impl StructTable<'_> {
                         | Expr::Call { name, .. }
                         | Expr::ParametricCall { name, .. }
                         | Expr::MapBeforeUse { name, .. } => record(name),
-                        Expr::MethodCall { name, args, .. } => {
+                        Expr::MethodCall {
+                            name: method, args, ..
+                        } => {
                             // Keep forward layouts available as soon as their
                             // helpers have been checked. A dependent receiver
                             // needs the struct's full declaration scope.
@@ -204,7 +206,7 @@ impl StructTable<'_> {
                             if let Some(target) =
                                 args.first().and_then(|e| receivers.receiver(e, lookup))
                             {
-                                record(&Function::method_name(target, name));
+                                record(&Function::method_name(target, &method.name));
                             } else {
                                 has_symbolic_application = true;
                             }

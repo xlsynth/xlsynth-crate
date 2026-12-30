@@ -903,10 +903,11 @@ pub enum Expr {
         value: Box<Expr>,
         name: LocatedName,
     },
-    /// A call awaiting the nominal type of its first argument (`self`).
+    /// A call awaiting the nominal type of its first argument (`self`). The
+    /// selector's location spans the receiver through the closing parenthesis.
     MethodCall {
         site: CallSite,
-        name: String,
+        name: LocatedName,
         args: Vec<Expr>,
     },
     Index {

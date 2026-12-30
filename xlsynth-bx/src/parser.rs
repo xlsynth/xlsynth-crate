@@ -3686,6 +3686,10 @@ impl<'s> Parser<'s> {
         let site = self.call_site(id);
         let mut args = vec![receiver];
         args.extend(self.list(")", Self::expr)?);
+        let name = LocatedName {
+            location: self.node_location(start, id),
+            name,
+        };
         self.aggregate(args, |args| Expr::MethodCall { site, name, args })
     }
 

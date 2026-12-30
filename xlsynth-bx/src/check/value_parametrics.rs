@@ -1507,6 +1507,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 .take()
                 .unwrap_or_else(|| Bindings::new(&[])),
             interface: FunctionInterface {
+                location: f.location.clone(),
                 params,
                 result,
                 callback_params: callbacks,

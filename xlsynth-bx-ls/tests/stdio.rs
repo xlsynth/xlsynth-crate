@@ -672,15 +672,17 @@ fn read(w: Wrap<Packet>, xs: Packet[2], p: Packet, o: Other, valid: bool) -> boo
 }
 
 #[test]
-fn ambiguous_field_references_can_still_have_a_known_result_type() -> TestResult {
+fn ambiguous_members_can_still_have_a_known_result_type() -> TestResult {
     let dir = tempdir()?;
     let folder = Url::from_directory_path(dir.path()).unwrap();
     let uri = folder.join("fields.bx")?;
     let source = r#"struct Leaf { flag: bool }
 struct A { item: Leaf }
 struct B { item: Leaf }
+impl A { fn leaf(self) -> Leaf { self.item } }
+impl B { fn leaf(self) -> Leaf { self.item } }
 struct Wrap<T> { data: T }
-fn read<T>(w: Wrap<T>) -> bool { w.data.item.flag }
+fn read<T>(w: Wrap<T>) -> bool { w.data.item.flag && w.data.leaf().flag }
 fn both(a: Wrap<A>, b: Wrap<B>) -> bool { read(a) && read(b) }"#;
     let mut editor = Editor::start(&folder, json!({}), false)?;
     editor.open(&uri, 1, source)?;
@@ -689,14 +691,18 @@ fn both(a: Wrap<A>, b: Wrap<B>) -> bool { read(a) && read(b) }"#;
     for (method, token, expected) in [
         ("definition", "data.", "data:"),
         ("typeDefinition", "item.", "Leaf {"),
+        ("typeDefinition", "leaf()", "Leaf {"),
+        ("definition", "flag &&", "flag:"),
         ("definition", "flag }", "flag:"),
     ] {
         let result = editor.query(method, at(token))?;
         assert_eq!(result["range"]["start"], at(expected)["position"]);
     }
     assert!(editor.query("typeDefinition", at("data."))?.is_null());
-    assert!(editor.query("definition", at("item."))?.is_null());
-    assert!(editor.query("hover", at("item."))?.is_null());
+    for member in ["item.", "leaf()"] {
+        assert!(editor.query("definition", at(member))?.is_null());
+        assert!(editor.query("hover", at(member))?.is_null());
+    }
     editor.shutdown()
 }
 
@@ -927,6 +933,45 @@ pub fn ready<T>(p: T) -> bool {
             assert_eq!(
                 refs[i]["range"]["start"],
                 cursor(&library, facade, field)["position"]
+            );
+        }
+    }
+    editor.shutdown()
+}
+
+#[test]
+fn method_references_distinguish_callers_of_the_same_generic_body() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let library = folder.join("facade.bx")?;
+    let facade = r#"fn id<T>(x: T) -> T { x }
+pub fn dup<T>(p: T) -> T { id(p).copy() }"#;
+    let source = r#"use facade;
+pub struct Packet { valid: bool }
+impl Packet { pub fn copy(self) -> Self { self } }
+fn read(p: Packet) -> (Packet, Packet) { (p.copy(), facade::dup(p)) }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&library, 1, facade)?;
+    let callers = [folder.join("caller_a.bx")?, folder.join("caller_b.bx")?];
+    for caller in &callers {
+        editor.open(caller, 1, source)?;
+        assert_eq!(editor.diagnostics(caller)?.diagnostics, []);
+    }
+
+    // Even the declaration tokens are identical in the two roots. Only
+    // the call in the generic body belongs to both sets of references.
+    for caller in &callers {
+        let at = |needle| cursor(caller, source, needle);
+        for mut query in [at("copy(self)"), at("copy()")] {
+            query["context"] = json!({"includeDeclaration":false});
+            let refs = editor.query("references", query)?;
+            assert_eq!(refs.as_array().unwrap().len(), 2);
+            assert_eq!(refs[0]["uri"], json!(caller));
+            assert_eq!(refs[0]["range"]["start"], at("copy()")["position"]);
+            assert_eq!(refs[1]["uri"], json!(library));
+            assert_eq!(
+                refs[1]["range"]["start"],
+                cursor(&library, facade, "copy()")["position"]
             );
         }
     }
@@ -1271,6 +1316,68 @@ block stage(clk, x: Word) -> Word { reg saved: Word; saved := x; saved }"#;
             ["stage", SymbolKind::FUNCTION, []],
         ])
     );
+    editor.shutdown()
+}
+
+#[test]
+fn checked_methods_follow_computed_receivers_across_imports() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let library = folder.join("bus.bx")?;
+    let caller = folder.join("reader.bx")?;
+    let bus = r#"pub struct Packet { valid: bool }
+impl Packet {
+    /// Copy a packet.
+    pub fn copy(self) -> Self { self }
+}"#;
+    let source = r#"use bus::Packet;
+struct Other { copy: bool }
+impl Other { fn copy(self) -> Self { self } }
+fn id<T>(x: T) -> T { x }
+fn read(p: Packet, xs: Packet[2], o: Other) -> (Packet, Packet, bool) {
+    (id(p).copy(), xs[0].copy(), id(o).copy().copy)
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&library, 1, bus)?;
+    editor.open(&caller, 1, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let at = |needle| cursor(&caller, source, needle);
+    let range = |line, start, end| Range::new(Position::new(line, start), Position::new(line, end));
+    let sites = [
+        ("copy(), xs", range(5, 11, 15)),
+        ("copy(), id", range(5, 25, 29)),
+    ];
+    for (needle, site) in sites {
+        assert_eq!(
+            editor.query("definition", at(needle))?,
+            json!({"uri":library,"range":range(3, 11, 15)})
+        );
+        assert_eq!(
+            editor.query("typeDefinition", at(needle))?,
+            json!({"uri":library,"range":range(0, 11, 17)})
+        );
+        let hover = editor.query("hover", at(needle))?;
+        assert_eq!(hover["range"], json!(site));
+        assert_eq!(
+            hover["contents"]["value"],
+            "```bx\npub fn copy(self) -> Self\n```\n\nCopy a packet."
+        );
+    }
+    // Neither Other's method nor its namesake field belongs to Packet.
+    for (site, decl) in [("copy().", "copy(self)"), ("copy)", "copy:")] {
+        let def = editor.query("definition", at(site))?;
+        assert_eq!(def["uri"], json!(caller));
+        assert_eq!(def["range"]["start"], at(decl)["position"]);
+    }
+    let refs = sites.map(|(_, site)| json!({"uri":caller,"range":site}));
+    for mut query in [
+        cursor(&library, bus, "copy(self)"),
+        at("copy(), xs"),
+        at("copy(), id"),
+    ] {
+        query["context"] = json!({"includeDeclaration":false});
+        assert_eq!(editor.query("references", query)?, json!(refs));
+    }
     editor.shutdown()
 }
 

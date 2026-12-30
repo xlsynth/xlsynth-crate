@@ -979,7 +979,9 @@ impl BindingInference<'_, '_> {
                     .unwrap_or_else(|_| Member::Field(field.name.clone()));
                 self.value_member(tuple, field)
             }
-            Expr::MethodCall { name, args, .. } => {
+            Expr::MethodCall {
+                name: method, args, ..
+            } => {
                 let terms = args
                     .iter()
                     .map(|arg| self.expr(arg, None))
@@ -990,7 +992,7 @@ impl BindingInference<'_, '_> {
                 let root = self.root(receiver);
                 let result = self.fresh();
                 if let Some(Type::Named(record)) = self.nodes[root.0].shape.nominal() {
-                    let callee = Function::method_name(record, name);
+                    let callee = Function::method_name(record, &method.name);
                     self.call(&callee, &[], &terms, Some((expr, args)), result);
                 }
                 result

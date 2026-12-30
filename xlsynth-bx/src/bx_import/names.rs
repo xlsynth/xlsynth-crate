@@ -1363,12 +1363,16 @@ impl<'a> Scope<'a> {
                     .collect::<Result<_, _>>()?,
                 args: self.expressions(args)?,
             },
-            Expr::MethodCall { site, name, args } => {
+            Expr::MethodCall {
+                site,
+                name: selector,
+                args,
+            } => {
                 let qualified_args = self.expressions(args)?;
                 // A skipped arm or unused template may never reach type
                 // checking.
                 if let Some(record) = args.first().and_then(|e| self.receiver(e)) {
-                    let method = Function::method_name(record, name);
+                    let method = Function::method_name(record, &selector.name);
                     if self.names.positions.contains_key(&method) {
                         self.names
                             .record_reference(self.source_owner, &method, &method, None);
@@ -1376,7 +1380,7 @@ impl<'a> Scope<'a> {
                 }
                 Expr::MethodCall {
                     site: *site,
-                    name: name.clone(),
+                    name: selector.clone(),
                     args: qualified_args,
                 }
             }

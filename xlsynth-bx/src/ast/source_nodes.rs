@@ -73,8 +73,11 @@ impl<'m> ReceiverTypes<'m> {
         lookup: impl Fn(&str) -> Option<&'m str>,
     ) -> Option<&'m str> {
         let mut methods = Vec::new();
-        while let Expr::MethodCall { name, args, .. } = expr {
-            methods.push(name);
+        while let Expr::MethodCall {
+            name: method, args, ..
+        } = expr
+        {
+            methods.push(&method.name);
             expr = args.first()?;
         }
         let mut record = match expr {

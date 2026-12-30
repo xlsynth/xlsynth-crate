@@ -284,11 +284,12 @@ fn ordered() {
         )?;
         let events: Vec<_> = runtime_postorder([&module.functions[0].body])
             .filter_map(|event| match event {
-                RuntimeEvent::Expression(
-                    Expr::Name(name)
-                    | Expr::MethodCall { name, .. }
-                    | Expr::ParametricCall { name, .. },
-                ) => Some(name.as_str()),
+                RuntimeEvent::Expression(Expr::Name(name) | Expr::ParametricCall { name, .. }) => {
+                    Some(name.as_str())
+                }
+                RuntimeEvent::Expression(Expr::MethodCall { name: method, .. }) => {
+                    Some(method.name.as_str())
+                }
                 RuntimeEvent::Expression(_) => None,
                 RuntimeEvent::Assert(_) => Some("assert_eq"),
                 RuntimeEvent::EnterUnroll => Some("enter"),

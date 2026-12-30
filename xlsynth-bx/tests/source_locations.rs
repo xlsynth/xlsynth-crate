@@ -391,6 +391,41 @@ fn read(p: Packet) -> u8 {
 }
 
 #[test]
+fn method_selector_locations_do_not_affect_identity() -> Result<(), String> {
+    let source = "fn twice(p: Packet) -> Packet { (p).merge(p).merge(p) }";
+    let plain = parse_module(source)?;
+    let parsed = parse_module_with_locations(source)?;
+    let body = &parsed.value.functions[0].body;
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    assert_eq!(body, &plain.functions[0].body);
+    assert_eq!(
+        hasher.hash_one(body),
+        hasher.hash_one(&plain.functions[0].body)
+    );
+
+    let Expr::MethodCall {
+        name: outer, args, ..
+    } = body
+    else {
+        panic!("expected an outer method call");
+    };
+    let Expr::MethodCall { name: inner, .. } = &args[0] else {
+        panic!("expected a method call as receiver");
+    };
+    for (selector, call) in [(inner, "(p).merge(p)"), (outer, "(p).merge(p).merge(p)")] {
+        let site = selector.location.as_ref().expect("method selector");
+        assert_eq!(site.name, parsed.locations.tokens[site.name_token]);
+        assert_eq!(&source[site.name.start..site.name.end], "merge");
+        assert_eq!(&source[site.extent.start..site.extent.end], call);
+        assert_eq!(
+            site.name.start,
+            site.extent.start + call.rfind("merge").unwrap()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn split_angles_preserve_parameter_and_annotation_boundaries() -> Result<(), String> {
     let source = r#"use packets::Packet;
 block stage<F: fn(u8) -> Packet<2>>(clk) -> Packet<2> {

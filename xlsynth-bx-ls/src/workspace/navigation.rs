@@ -20,7 +20,7 @@ use lsp_types::{
 use serde_json::json;
 use walkdir::WalkDir;
 use xlsynth_bx::{
-    FieldSelection, ResolvedImport, SourceDefinition, SourceResolver, source_file_identity,
+    MemberSelection, ResolvedImport, SourceDefinition, SourceResolver, source_file_identity,
 };
 
 use super::index::{DeclarationKind, EditorBinding};
@@ -218,24 +218,24 @@ impl<'a> Lookup<'a> {
 
     /// Look up the selector itself: a receiver like `xs[0]` has no name.
     /// Avoid validating disk inputs for unrelated identifiers in a search.
-    fn checked_field(
+    fn checked_member(
         &mut self,
         file: &Arc<Source>,
         i: usize,
-    ) -> Option<(&'a CheckedSources, &'a FieldSelection)> {
+    ) -> Option<(&'a CheckedSources, &'a MemberSelection)> {
         let snapshot = self.workspace.sources.get(&self.root)?;
-        let field = snapshot.facts.field_at(&file.path, i)?;
-        Some((self.checked_source(file)?, field))
+        let member = snapshot.facts.member_at(&file.path, i)?;
+        Some((self.checked_source(file)?, member))
     }
 
     /// A member belongs to a module or a value's type. Query the type at
-    /// the use first: a generic field's declaration only gives its template.
+    /// the use first: a generic member's declaration only gives its template.
     fn receiver(&mut self, file: &Arc<Source>, i: usize, depth: usize) -> Option<Target> {
         if depth >= MAX_LOOKUP_DEPTH {
             return None;
         }
-        if let Some((checked, field)) = self.checked_field(file, i)
-            && let Some(definition) = checked.facts.type_definition(field.ty.as_ref()?)
+        if let Some((checked, member)) = self.checked_member(file, i)
+            && let Some(definition) = checked.facts.type_definition(member.ty.as_ref()?)
             && let Some(ty) = self.checked_target(checked, definition)
         {
             return Some(ty);
@@ -274,8 +274,8 @@ impl<'a> Lookup<'a> {
             return None;
         }
         // A known conflict must not fall back to a guess.
-        if let Some((checked, field)) = self.checked_field(file, i)
-            && let Some(target) = self.checked_target(checked, field.definition.as_ref()?)
+        if let Some((checked, member)) = self.checked_member(file, i)
+            && let Some(target) = self.checked_target(checked, member.definition.as_ref()?)
         {
             return Some(target);
         }

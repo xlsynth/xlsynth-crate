@@ -842,6 +842,8 @@ impl<'m> BlockSpecializations<'m> {
 
 /// Resolved signature used to check both local and externally linked calls.
 struct FunctionInterface {
+    /// Original declaration for method calls, including imported methods.
+    location: NodeLocation,
     params: Vec<Param>,
     result: Type,
     callback_params: Vec<CallbackFormal>,
@@ -1921,6 +1923,7 @@ impl<'a> Declarations<'a> {
         self.functions.insert(
             name,
             FunctionInterface {
+                location: local.map(|f| f.location.clone()).unwrap_or_default(),
                 params,
                 result,
                 callback_indices: callback_params
@@ -6142,7 +6145,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             && let Type::Named(owner) = &v.ty
             && let Some(declaration) = declaration
         {
-            types.record_field(&selector.location, owner, declaration, ty);
+            types.record_member(&selector.location, library_subject(owner), declaration, ty);
         }
         Ok((
             ty.clone(),
@@ -7409,7 +7412,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Resolve a method on the concrete receiver, keeping the checked value
     /// so a chained call elaborates each receiver exactly once.
-    fn method_call(&mut self, name: &str, args: &[Expr]) -> Result<(Type, K), String> {
+    fn method_call(&mut self, selector: &LocatedName, args: &[Expr]) -> Result<(Type, K), String> {
+        let name = &selector.name;
         let (receiver, args) = args
             .split_first()
             .ok_or("method call requires a receiver")?;
@@ -7422,7 +7426,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         };
         let callee = Function::method_name(record, name);
         let caller = self.warning_owner.and_then(library_subject);
-        let owner = library_subject(record);
+        let owner = library_subject(&callee);
         // A generic caller can receive a type from another module. Only
         // declarations in the same source file have a meaningful order.
         if owner == caller {
@@ -7447,7 +7451,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 owner.unwrap_or("<root>")
             ));
         }
-        self.direct_function_call(&callee, f, args, Some(receiver))
+        let (ty, call) = self.direct_function_call(&callee, f, args, Some(receiver))?;
+        if let Some(types) = &mut self.binding_types {
+            types.record_member(&selector.location, owner, &f.location, &ty);
+        }
+        Ok((ty, call))
     }
 
     /// Resolve a local or extern signature or infer an imported DSLX
