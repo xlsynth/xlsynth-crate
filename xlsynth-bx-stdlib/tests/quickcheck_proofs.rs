@@ -271,10 +271,10 @@ fn stable_round_robin_flow_mux_queue_and_service_prove() {
 }
 
 #[test]
-fn round_robin_crossbar_conserves_words_and_advances_service() {
+fn crossbars_conserve_words_and_advance_service() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
-        &tests.join("flow_xbar_rr_contract.x"),
+        &tests.join("flow_xbar_contract.x"),
         &[&tests, xlsynth_bx_stdlib::modules_dir()],
     );
 }

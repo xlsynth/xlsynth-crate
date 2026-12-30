@@ -164,6 +164,9 @@ library_sources! {
     "flow_serializer.x" => FLOW_SERIALIZER_DSLX, flow_serializer_path;
     "flow_serializer_block.bx" => FLOW_SERIALIZER_BLOCK_BX, flow_serializer_block_path;
     "flow_valve.x" => FLOW_VALVE_DSLX, flow_valve_path;
+    "flow_xbar_core.x" => FLOW_XBAR_CORE_DSLX, flow_xbar_core_path;
+    "flow_xbar_lru.x" => FLOW_XBAR_LRU_DSLX, flow_xbar_lru_path;
+    "flow_xbar_lru_block.bx" => FLOW_XBAR_LRU_BLOCK_BX, flow_xbar_lru_block_path;
     "flow_xbar_rr.x" => FLOW_XBAR_RR_DSLX, flow_xbar_rr_path;
     "flow_xbar_rr_block.bx" => FLOW_XBAR_RR_BLOCK_BX, flow_xbar_rr_block_path;
     "mul_seq_variants.x" => MUL_SEQ_VARIANTS_DSLX, mul_seq_variants_path;

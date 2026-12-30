@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_lru_model;
+use arb_rr_model;
+use flow_xbar_lru_block::{br_flow_xbar_lru, flow_xbar_lru_core};
+use flow_xbar_rr_block::{br_flow_xbar_rr, flow_xbar_rr_core};
+
+#[invariant]
+block default_passthrough(clk, rst, valid: bool, data: bool, dest: u1, ready: bool) -> bool {
+    let rr = br_flow_xbar_rr(valid, [data], [dest], ready);
+    let lru = br_flow_xbar_lru(valid, [data], [dest], ready);
+    rr.push_ready == ready && rr.pop_valid == valid && rr.pop_data == [data] &&
+    lru.push_ready == ready && lru.pop_valid == valid && lru.pop_data == [data]
+}
+
+// Both models return the winner, the mask of sources that would win if
+// valid, and agreement with the destination's arbitration state.
+block rr_order(clk, cursor: u3, requests: u3, space: bool) -> (u3, u3, bool) {
+    reg previous: u3 = 0b100;
+    let first = arb_rr_model::winner<3>(previous, requests);
+    if space && first != 0 { previous := first; }
+    let agrees = cursor == previous && previous != 0 && (previous & (previous - 1)) == 0;
+    (first, arb_rr_model::eligible<3>(previous, requests), agrees)
+}
+
+block lru_order(clk, priority: u3, requests: u3, space: bool) -> (u3, u3, bool) {
+    reg rank: u2[3] = arb_lru_model::initial<3>();
+    let (first, next) = arb_lru_model::step<3>(rank, space, requests);
+    rank := next;
+    let agrees = arb_lru_model::valid<3>(rank) && priority == arb_lru_model::pairs<3>(rank);
+    (first, arb_lru_model::eligible<3>(rank, requests), agrees)
+}
+
+// Return the ready mask before routing it back to the selected sources.
+block destination<LRU: bool, D: bool, R: bool>
+    (clk, incoming: u3, data: u8[3], ready: bool, order: u3, occupied: u3, slots: u8[3],
+     pop_valid: bool, pop_data: u8) -> (u3, bool) {
+    reg pending: u3 = 0;
+    reg saved: u8[3];
+    reg full: bool = false;
+    reg head: u8;
+
+    let requests = if D { pending } else { incoming };
+    let space = ready || (R && !full);
+    let (first, eligible, agrees) = const if LRU {
+        lru_order(order, requests, space)
+    } else {
+        rr_order(order, requests, space)
+    };
+    let word = for (i, word): (u32, u8) in 0..3 {
+        if first[i+:u1] { if D { saved[i] } else { data[i] } } else { word }
+    }(0);
+    let served = if space { first } else { 0 };
+
+    // Remove the winner before accepting replacements. Without demux
+    // slots, idle sources ahead of the winner also see ready.
+    let kept = pending & !served;
+    let can_push = if D { !kept } else if space { eligible } else { 0 };
+    let pushes = incoming & can_push;
+    pending := kept | pushes;
+    saved := map(0..3, |i| if pushes[i+:u1] { data[i] } else { saved[i] });
+    full := (full && !ready) || served != 0;
+    if served != 0 { head := word; }
+
+    // Check occupied slots even if they are hidden behind another winner.
+    // No agreement is required on uninitialized or flushed payloads.
+    let stored = for (i, ok): (u32, bool) in 0..3 {
+        ok && (!pending[i+:u1] || slots[i] == saved[i])
+    }(occupied == pending);
+    let valid = if R { full } else { first != 0 };
+    let offered = if R { head } else { word };
+    let output = pop_valid == valid && (!valid || pop_data == offered);
+    (can_push, agrees && (!D || stored) && output)
+}
+
+// Inputs may change independently every cycle, even during a stall or a
+// later reset. A spare destination encoding connects to no scoreboard.
+block check<LRU: bool, D: bool, R: bool>
+    (clk, valid: u3, data: u8[3], dest: u2[3], ready: u3) -> bool {
+    let (state, ports) = const if LRU {
+        flow_xbar_lru_core<3, 3, 8, D, R>(valid, data, dest, ready)
+    } else {
+        flow_xbar_rr_core<3, 3, 8, D, R>(valid, data, dest, ready)
+    };
+    let orders = const if LRU { state.priority } else { state.last_grant };
+    let (expected, matches) = unroll_for! (j, (mask, ok)): (u32, (u3, bool)) in 0..3 {
+        let selected = for (i, selected): (u32, u3) in 0..3 {
+            bit_slice_update(selected, i, (u3:1 << dest[i])[j+:u1])
+        }(0);
+        let slots = map(0..3, |i| state.demux_data[j][i] as u8);
+        let (can_push, agrees) = destination<LRU, D, R>(
+            selected & valid, data, ready[j+:u1], orders[j],
+            state.demux_valid[j] as u3, slots, ports.pop_valid[j+:u1], ports.pop_data[j]);
+        (mask | (can_push & selected), ok && agrees)
+    }((0, true));
+    matches && ports.push_ready == expected
+}
+
+#[invariant]
+block direct(clk, rst, valid: u3, data: u8[3], dest: u2[3], ready: u3) -> bool {
+    let rr = check<false, false, false>(valid, data, dest, ready);
+    let lru = check<true, false, false>(valid, data, dest, ready);
+    rr && lru
+}
+
+#[invariant]
+block demux_only(clk, rst, valid: u3, data: u8[3], dest: u2[3], ready: u3) -> bool {
+    let rr = check<false, true, false>(valid, data, dest, ready);
+    let lru = check<true, true, false>(valid, data, dest, ready);
+    rr && lru
+}
+
+#[invariant]
+block pop_only(clk, rst, valid: u3, data: u8[3], dest: u2[3], ready: u3) -> bool {
+    let rr = check<false, false, true>(valid, data, dest, ready);
+    let lru = check<true, false, true>(valid, data, dest, ready);
+    rr && lru
+}
+
+#[invariant]
+block both(clk, rst, valid: u3, data: u8[3], dest: u2[3], ready: u3) -> bool {
+    let rr = check<false, true, true>(valid, data, dest, ready);
+    let lru = check<true, true, true>(valid, data, dest, ready);
+    rr && lru
+}
