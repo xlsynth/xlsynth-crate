@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Follow names to definitions within one checking root. The caller supplies
-//! immutable files and checks input freshness. BX verifies parse identity
-//! before following checked links.
+//! Resolve names in one checking root at a time and collect references across
+//! roots. The caller supplies immutable files and checks input freshness.
+//! BX verifies parse identity before following checked links.
 
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::ast::SourceSpan;
 use crate::{
     DeclarationForm, ImportSpec, MemberSelection, NameRef, ResolvedImport, SemanticFacts,
     SourceBinding, SourceBindings, SourceDefinition, source_file_identity,
@@ -71,6 +72,16 @@ impl<F: SourceFile> DefinitionTarget<F> {
         self.file.bindings().name_for_token(self.token?)
     }
 
+    /// A declaration's byte range is stable across parses of one revision.
+    fn name_span(&self) -> Option<SourceSpan> {
+        self.file
+            .bindings()
+            .locations()
+            .tokens
+            .get(self.token?)
+            .copied()
+    }
+
     /// Bound a search for this declaration. A whole module has no declared
     /// name in the destination file to search for.
     pub fn reference_scope(&self) -> Option<ReferenceScope> {
@@ -110,6 +121,105 @@ impl<F: SourceFile> DefinitionTarget<F> {
             source.matching_names(move |word| word == spelling || include_self && word == "Self")
         })
     }
+
+    /// Start a search in one file. Supply each applicable root's parse to
+    /// [`ReferenceMatches::consider`], including the file's own if available.
+    pub fn references_in<'src>(
+        &'src self,
+        file: &'src Arc<F>,
+        include_declaration: bool,
+    ) -> ReferenceMatches<'src, F> {
+        // The declaration may have been selected in another parse. NameRef
+        // equality alone would not exclude it from this revision.
+        let omitted = self
+            .name_span()
+            .filter(|_| !include_declaration && same_revision(file.as_ref(), self.file.as_ref()));
+        let candidates = self
+            .reference_candidates(file.bindings())
+            .filter(|name| Some(name.span()) != omitted)
+            .map(|name| ReferenceCandidate {
+                name,
+                matched: false,
+            })
+            .collect();
+        ReferenceMatches {
+            target: self,
+            file,
+            candidates,
+        }
+    }
+}
+
+/// One occurrence in the original parse, matched if any root resolves it.
+struct ReferenceCandidate<'src> {
+    name: NameRef<'src>,
+    matched: bool,
+}
+
+/// References to one target in one file revision. Each root resolves its
+/// own names; results always refer to the parse supplied to
+/// [`DefinitionTarget::references_in`].
+pub struct ReferenceMatches<'src, F> {
+    target: &'src DefinitionTarget<F>,
+    file: &'src Arc<F>,
+    candidates: Vec<ReferenceCandidate<'src>>,
+}
+
+impl<'src, F: SourceFile> ReferenceMatches<'src, F> {
+    /// Add matches from one checking root. Ignore other files and edits:
+    /// only the same revision can reuse the original byte ranges.
+    pub fn consider<P: SourceProvider<File = F>>(
+        &mut self,
+        queries: &mut SourceQueries<'_, P>,
+        source: &Arc<F>,
+    ) {
+        if !queries.same_source(source, self.file) {
+            return;
+        }
+        let bindings = source.bindings();
+        for candidate in &mut self.candidates {
+            if !candidate.matched
+                && let Some(name) = corresponding_name(candidate.name, bindings)
+                && queries.refers_to(source, name, self.target)
+            {
+                candidate.matched = true;
+            }
+        }
+    }
+
+    /// If every candidate matched, no further root can add a reference.
+    pub fn is_complete(&self) -> bool {
+        self.candidates.iter().all(|candidate| candidate.matched)
+    }
+
+    /// Matched occurrences exactly once, in source order.
+    pub fn names(&self) -> impl Iterator<Item = NameRef<'src>> {
+        self.candidates.iter().filter(|c| c.matched).map(|c| c.name)
+    }
+}
+
+/// Token numbers usually line up, but a DSLX outline splits `>>` where BX
+/// sees one token. Only carry a name across at the exact same byte range.
+fn corresponding_name<'src>(
+    name: NameRef<'_>,
+    bindings: &'src SourceBindings,
+) -> Option<NameRef<'src>> {
+    let span = name.span();
+    let token = name.name_token();
+    if bindings.locations().tokens.get(token) == Some(&span) {
+        return bindings.name_for_token(token);
+    }
+    bindings
+        .name_at(span.start)
+        .filter(|other| other.span() == span)
+}
+
+/// Symlink aliases may have independently edited buffers, and unrelated
+/// files can have identical contents.
+fn same_revision(a: &impl SourceFile, b: &impl SourceFile) -> bool {
+    a.bindings().text() == b.bindings().text()
+        && (a.path() == b.path()
+            || source_file_identity(a.path()) == source_file_identity(b.path()))
 }
 
 /// Reuse the last comparison of independent parses across repeated uses.
@@ -165,17 +275,16 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
         occurrence: NameRef<'_>,
         target: &DefinitionTarget<P::File>,
     ) -> bool {
-        if target.token.is_none() {
+        let Some(span) = target.name_span() else {
             return false;
-        }
+        };
         let Some(found) = self.definition_at(file, occurrence) else {
             return false;
         };
-        found.token == target.token && self.same_source(&found.file, &target.file)
+        found.name_span() == Some(span) && self.same_source(&found.file, &target.file)
     }
 
-    /// Original tokens line up across parses only for identical source text.
-    /// Symlink aliases can have independently edited buffers.
+    /// Cache the file and text comparison across occurrences in this root.
     fn same_source(&mut self, found: &Arc<P::File>, target: &Arc<P::File>) -> bool {
         if Arc::ptr_eq(found, target) {
             return true;
@@ -186,9 +295,7 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
         {
             return last.same;
         }
-        let same = found.bindings().text() == target.bindings().text()
-            && (found.path() == target.path()
-                || source_file_identity(found.path()) == source_file_identity(target.path()));
+        let same = same_revision(found.as_ref(), target.as_ref());
         self.last_comparison = Some(SourceComparison {
             found: Arc::clone(found),
             target: Arc::clone(target),

@@ -9,7 +9,8 @@ use std::sync::Arc;
 use xlsynth_bx::ReferenceScope::{CrossFile, FileLocal, FileLocalWithCallers};
 use xlsynth_bx::{
     ImportOptions, ImportSpec, NameRef, ResolvedImport, SemanticFacts, SourceBindings, SourceFile,
-    SourceProvider, SourceQueries, SourceResolver, analyze_source, parse_module_with_locations,
+    SourceProvider, SourceQueries, SourceResolver, analyze_source,
+    parse_dslx_outline_with_locations, parse_module_with_locations,
 };
 
 /// One parsed revision of a BX file.
@@ -347,11 +348,99 @@ impl Other { fn copy(self) -> Self { self } }"#;
             .collect::<Vec<_>>(),
         ["Packet", "Packet", "Self"]
     );
+    // Declaration inclusion is independent of which parse supplied the target.
+    for (include, expected) in [(false, &references[1..]), (true, &references[..])] {
+        let mut matches = target.references_in(&file, include);
+        matches.consider(&mut queries, &root);
+        assert!(matches.names().eq(expected.iter().copied()));
+    }
     // Scanning every name must give the same sites in the same order.
     let all = (0..file.bindings.locations().tokens.len())
         .filter_map(|i| file.bindings.name_for_token(i))
         .filter(|&name| queries.refers_to(&file, name, &target));
     assert!(all.eq(references));
+    Ok(())
+}
+
+#[test]
+fn reference_matches_combine_callers_in_source_order() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let wire = dir.path().join("wire.bx");
+    let packet = "pub struct Packet { a: bool, b: u8, c: u16, valid: bool }";
+    std::fs::write(&wire, packet)?;
+    let (mut types, facts) = Sources::checked(&wire, packet)?;
+    let declarations = Arc::clone(&types.root);
+    let field = declarations.bindings.occurrences("valid").next().unwrap();
+    let target = SourceQueries::new(&mut types, Some(&facts))
+        .definition_at(&declarations, field)
+        .unwrap();
+
+    let path = dir.path().join("facade.bx");
+    let facade = r#"pub fn first<T>(packet: T) -> bool { packet.valid }
+pub fn second<T>(packet: T) -> bool { packet.valid }"#;
+    std::fs::write(&path, facade)?;
+    let (mut standalone, facts) = Sources::checked(&path, facade)?;
+    let file = Arc::clone(&standalone.root);
+    // Excluding the declaration must not hide a use at the same token
+    // number and byte range in a different file.
+    let first = file.bindings.occurrences("valid").next().unwrap();
+    assert_eq!(field.name_token(), first.name_token());
+    assert_eq!(field.span(), first.span());
+    let mut matches = target.references_in(&file, false);
+    matches.consider(
+        &mut SourceQueries::new(&mut standalone, Some(&facts)),
+        &file,
+    );
+    assert!(matches.names().next().is_none());
+    assert!(!matches.is_complete());
+
+    // Two different callers resolve the later occurrence before a third
+    // resolves the earlier one. Return each name once from the original parse.
+    for (i, function) in ["second", "second", "first"].into_iter().enumerate() {
+        let caller = dir.path().join(format!("caller_{i}.bx"));
+        let text = format!(
+            "use facade; use wire::Packet; fn read(p: Packet) -> bool {{ facade::{function}(p) }}"
+        );
+        let (mut sources, facts) = Sources::checked(&caller, &text)?;
+        let imported = Arc::clone(&sources.imports[&path]);
+        matches.consider(
+            &mut SourceQueries::new(&mut sources, Some(&facts)),
+            &imported,
+        );
+        let mut expected = file.bindings.occurrences("valid");
+        if function == "second" {
+            assert!(!matches.is_complete());
+            assert!(matches.names().eq(expected.nth(1)));
+        } else {
+            assert!(matches.is_complete());
+            assert!(matches.names().eq(expected));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reference_matches_follow_spans_when_token_numbers_differ() -> Result<(), String> {
+    // A DSLX outline splits `>>` into two tokens. Both parses agree about
+    // the parameter and use following the shift, but not their token IDs.
+    let text = "const N = u8:8 >> u3:1; fn read(x: bool) -> bool { x }";
+    let (mut sources, _) = Sources::checked(Path::new("root.bx"), text)?;
+    let bx = Arc::clone(&sources.root);
+    let outline = Arc::new(File {
+        path: bx.path.clone(),
+        bindings: SourceBindings::from_dslx(text, &parse_dslx_outline_with_locations(text))?,
+    });
+    let parameter = bx.bindings.occurrences("x").next().unwrap();
+    let mut queries = SourceQueries::new(&mut sources, None);
+    let target = queries.definition_at(&bx, parameter).unwrap();
+    let mut names = outline.bindings.occurrences("x");
+    assert_ne!(parameter.name_token(), names.next().unwrap().name_token());
+    let use_site = names.next().unwrap();
+    let mut matches = target.references_in(&outline, false);
+    matches.consider(&mut queries, &bx);
+    assert!(matches.names().eq([use_site]));
+    assert!(matches.is_complete());
+    assert!(queries.refers_to(&outline, use_site, &target));
     Ok(())
 }
 
@@ -378,11 +467,12 @@ fn reference_matches_require_the_same_file_and_revision() -> Result<(), Box<dyn 
     let path = dir.path().join("root.bx");
     let other = dir.path().join("other.bx");
     let text = "fn read(x: bool) -> bool { x }";
-    let edit = "fn read(x: bool) -> bool { !x }";
+    let edit = "fn copy(x: bool) -> bool { x }";
     let (mut sources, facts) = Sources::checked(&path, text)?;
     let root = Arc::clone(&sources.root);
     let mut queries = SourceQueries::new(&mut sources, Some(&facts));
     let name = root.bindings.occurrences("x").next().unwrap();
+    let original_use = root.bindings.occurrences("x").last().unwrap();
     let target = queries.definition_at(&root, name).unwrap();
 
     // Every revision has an x parameter at the same token. Alternate the
@@ -412,6 +502,12 @@ fn reference_matches_require_the_same_file_and_revision() -> Result<(), Box<dyn 
         assert_eq!(queries.refers_to(&file, use_site, &target), expected);
         let reverse = queries.definition_at(&file, use_site).unwrap();
         assert_eq!(queries.refers_to(&root, name, &reverse), expected);
+
+        // The use resolves in its own check in every case. Its token only
+        // describes a use in the original file if both path and text agree.
+        let mut matches = reverse.references_in(&root, false);
+        matches.consider(&mut queries, &file);
+        assert!(matches.names().eq(expected.then_some(original_use)));
     }
     Ok(())
 }

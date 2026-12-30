@@ -91,10 +91,6 @@ impl Source {
         }
     }
 
-    pub fn text(&self) -> &str {
-        self.bindings.text()
-    }
-
     pub fn range(&self, span: Range<usize>) -> LspRange {
         LspRange::new(self.ranges[span.start].start, self.ranges[span.end - 1].end)
     }
