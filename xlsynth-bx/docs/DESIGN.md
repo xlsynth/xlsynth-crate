@@ -9,8 +9,8 @@ structural equality or hashing, so parsing the same program with and
 without location tracking produces equal trees.
 
 With `parse_module_with_locations`, named declarations, parameters, fields,
-variants, `use` leaves, individual `let` bindings and field selectors carry
-a `NodeLocation`.
+variants, `use` leaves, individual `let` bindings and the selectors of field
+accesses and method calls carry a `NodeLocation`.
 For example, `function.location.as_ref()` gives the original UTF-8 byte
 ranges of the name (`name`) and the whole declaration (`extent`). It returns
 `None` when tracking is off or the node has no source declaration.
@@ -82,7 +82,7 @@ owns buffer versions, decides which roots to recheck, and combines answers
 from different roots for workspace queries. It also translates source byte
 ranges to LSP positions.
 
-### Checked binding types and field selections
+### Checked binding types and member selections
 
 The checker records data parameters from the resolved signature when it
 starts checking a concrete function or block body. For example, in
@@ -147,22 +147,25 @@ falls back to the syntax of the current files. An intermediate edit that
 preserves both file size and modification time can go undetected until
 the next notification or recheck.
 
-### Field selections
+### Member selections
 
-For `w.item.valid`, each `Expr::Field` carries the original selector token
-on its `LocatedName`. The checker records the declaration and result type
-when it resolves the field to a tuple slot, under the same commit rules as
-local bindings. Call `analysis.facts.field_at(file, selector)` with
-the token after the dot. The receiver need not have a name: the same query
-works for `xs[0].valid`.
+For `xs[0].copy().valid`, both `Expr::MethodCall` and `Expr::Field` carry
+the original selector token on their `LocatedName`. The checker records
+the selected declaration and result type when it checks the call or
+projects the field, under the same commit rules as local bindings. Query
+`analysis.facts.member_at(file, selector)` with the token for `copy` or
+`valid`. Neither receiver needs a name. The builtin `to_bits()` is not a
+method and has no declaration to record.
 
 Declaration and type agreement are independent. If `w` is a `Wrap<T>`
 checked with two different packet types, `item` can always refer to
 `Wrap.item` but have no single result type. Conversely, `valid` can refer
-to two different fields that both have type `bool`. A missing answer on
-a checked selection denotes disagreement, not permission to guess from
-the syntax. Without a checked selection, the server can still use written
-types for incomplete edits and imported DSLX records.
+to two different fields that both have type `bool`. Similarly, if two
+implementations of `p.leaf()` both return `Leaf`, Go to Type Definition
+can open `Leaf` even though Go to Definition cannot pick a method. A
+missing answer on a checked selection denotes disagreement, not permission
+to guess from the syntax. Without a checked selection, the server can
+still use written types for incomplete edits and imported DSLX records.
 
 ### Find References across checking roots
 

@@ -33,7 +33,8 @@ Leave a blank line to keep a comment separate from the declaration.
 Navigation uses the checked types of data parameters and `let` bindings
 when available. After `let (q, _) = (p, false);`, Go to Type Definition on
 `q` opens `Packet`, and hovering over `valid` in `q.valid` shows the same
-documentation as in `p.valid`.
+documentation as in `p.valid`. Go to Definition also follows checked fields
+and methods on computed receivers such as `xs[0].valid` and `id(p).ready()`.
 
 Changing an imported signature refreshes both navigation and diagnostics,
 even if the caller's text is unchanged. If an edit leaves a body incomplete,

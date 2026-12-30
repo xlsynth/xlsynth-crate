@@ -20,7 +20,7 @@ pub struct SourceAnalysis {
     pub parsed: Result<Located<Module>, LocationError>,
     /// Imported BX syntax belongs to this root's import search context.
     pub imports: BTreeMap<PathBuf, ImportedSource>,
-    /// Binding types and field selections. Empty if checking failed.
+    /// Binding types and member selections. Empty if checking failed.
     pub facts: SemanticFacts,
     pub diagnostics: Vec<SourceDiagnostic>,
     /// Paths consulted during lookup, including missing import candidates.
@@ -79,7 +79,7 @@ impl ImportInputs {
     }
 }
 
-/// Types of data parameters, `let` bindings and field selections in checked
+/// Types of data parameters, `let` bindings and member selections in checked
 /// BX bodies. Nominal names are the checker's identities, not display strings.
 #[derive(Debug, Default)]
 pub struct SemanticFacts {
@@ -91,7 +91,7 @@ pub struct SemanticFacts {
 #[derive(Debug)]
 struct FileFacts {
     locals: BTreeMap<usize, Option<Type>>,
-    fields: BTreeMap<usize, FieldSelection>,
+    members: BTreeMap<usize, MemberSelection>,
 }
 
 /// The original BX declaration in this source snapshot.
@@ -101,11 +101,11 @@ pub struct SourceDefinition {
     pub name_token: usize,
 }
 
-/// A checked selector can name the same field on different specializations
-/// of a struct even when the types of the selected values differ.
+/// The declaration selected by a field access or method call and the type
+/// of the resulting expression. Specializations can agree on either alone.
 #[derive(Debug)]
-pub struct FieldSelection {
-    /// Absent if the checked uses disagree about the field declaration.
+pub struct MemberSelection {
+    /// Absent if the checked uses disagree about the member declaration.
     pub definition: Option<SourceDefinition>,
     /// Absent if the checked uses disagree about the concrete result type.
     pub ty: Option<Type>,
@@ -119,11 +119,11 @@ impl SemanticFacts {
         self.files.get(file)?.locals.get(&name_token)?.as_ref()
     }
 
-    /// Query a named field by the token after the dot, not the receiver or
-    /// declaration. Unchecked selectors, tuple indices and selections on
-    /// imported DSLX structs have no BX field information.
-    pub fn field_at(&self, file: &Path, selector: usize) -> Option<&FieldSelection> {
-        self.files.get(file)?.fields.get(&selector)
+    /// Query a checked BX field or method by its name token after the dot.
+    /// Unchecked selectors, tuple indices, builtins such as `to_bits()` and
+    /// fields of imported DSLX structs have no BX member information.
+    pub fn member_at(&self, file: &Path, selector: usize) -> Option<&MemberSelection> {
+        self.files.get(file)?.members.get(&selector)
     }
 
     /// Resolve a parameter or local binding's checked type to its original
@@ -160,10 +160,10 @@ impl SemanticFacts {
         &mut self,
         file: &Path,
         locals: BTreeMap<usize, Option<Type>>,
-        fields: BTreeMap<usize, FieldSelection>,
+        members: BTreeMap<usize, MemberSelection>,
     ) {
         self.files
-            .insert(file.to_owned(), FileFacts { locals, fields });
+            .insert(file.to_owned(), FileFacts { locals, members });
     }
 }
 

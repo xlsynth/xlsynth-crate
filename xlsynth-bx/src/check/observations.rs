@@ -4,7 +4,7 @@
 //! elaborations used to answer inference questions.
 
 use super::{BodyChecker, Declarations};
-use crate::analysis::{FieldSelection, SemanticFacts, SourceDefinition};
+use crate::analysis::{MemberSelection, SemanticFacts, SourceDefinition};
 use crate::ast::{BindingName, BodySpans, EnumDef, NodeLocation, Param, StructDef, Type};
 use crate::bx_import::{LinkedSources, library_subject};
 use crate::warnings::WarningCollector;
@@ -81,14 +81,14 @@ impl<'m> BodyObservations<'m> {
 #[derive(Default)]
 pub(super) struct BindingTypes {
     locals: BTreeMap<usize, Option<Type>>,
-    fields: BTreeMap<usize, FieldObservation>,
+    members: BTreeMap<usize, MemberObservation>,
     callees: BTreeSet<Dependency>,
 }
 
 /// Compare source declarations, not concrete receiver names. A reflected
 /// DSLX field has no BX location but must still invalidate a competing BX one.
 #[derive(PartialEq)]
-enum FieldOrigin {
+enum MemberOrigin {
     Bx {
         subject: Option<String>,
         name_token: usize,
@@ -97,8 +97,8 @@ enum FieldOrigin {
 }
 
 /// Independent agreement across specializations and unrolled iterations.
-struct FieldObservation {
-    origin: Option<FieldOrigin>,
+struct MemberObservation {
+    origin: Option<MemberOrigin>,
     ty: Option<Type>,
 }
 
@@ -121,12 +121,12 @@ impl BindingTypes {
             .or_insert_with(|| Some(ty.clone()));
     }
 
-    /// The receiver owns the field declaration, while the current body
+    /// The receiver's type owns the member declaration. The current body
     /// owns the selector. They need not be in the same module.
-    pub(super) fn record_field(
+    pub(super) fn record_member(
         &mut self,
         location: &NodeLocation,
-        owner: &str,
+        owner: Option<&str>,
         declaration: &NodeLocation,
         ty: &Type,
     ) {
@@ -134,15 +134,15 @@ impl BindingTypes {
             return;
         };
         let origin = match declaration.as_ref() {
-            Some(field) => FieldOrigin::Bx {
-                subject: library_subject(owner).map(str::to_owned),
-                name_token: field.name_token,
+            Some(member) => MemberOrigin::Bx {
+                subject: owner.map(str::to_owned),
+                name_token: member.name_token,
             },
-            None => FieldOrigin::External,
+            None => MemberOrigin::External,
         };
-        self.merge_field(
+        self.merge_member(
             site.name_token,
-            FieldObservation {
+            MemberObservation {
                 origin: Some(origin),
                 ty: Some(ty.clone()),
             },
@@ -150,18 +150,18 @@ impl BindingTypes {
     }
 
     /// Once two concrete checks disagree, later observations cannot undo it.
-    fn merge_field(&mut self, token: usize, field: FieldObservation) {
-        self.fields
+    fn merge_member(&mut self, token: usize, member: MemberObservation) {
+        self.members
             .entry(token)
             .and_modify(|prior| {
-                if prior.origin != field.origin {
+                if prior.origin != member.origin {
                     prior.origin = None;
                 }
-                if prior.ty != field.ty {
+                if prior.ty != member.ty {
                     prior.ty = None;
                 }
             })
-            .or_insert(field);
+            .or_insert(member);
     }
 
     /// Merge the file-local bindings after separating out their call edges.
@@ -177,8 +177,8 @@ impl BindingTypes {
                 })
                 .or_insert(ty);
         }
-        for (token, field) in other.fields {
-            self.merge_field(token, field);
+        for (token, member) in other.members {
+            self.merge_member(token, member);
         }
     }
 }
@@ -208,31 +208,31 @@ impl CheckObservations<'_> {
             Some(name) => &linked.expect("qualified library").library_modules[name].path,
         };
         for (subject, types) in bindings.modules {
-            let fields = types
-                .fields
+            let members = types
+                .members
                 .into_iter()
-                .filter_map(|(token, field)| {
-                    let definition = match field.origin {
-                        Some(FieldOrigin::Bx {
+                .filter_map(|(token, member)| {
+                    let definition = match member.origin {
+                        Some(MemberOrigin::Bx {
                             subject,
                             name_token,
                         }) => Some(SourceDefinition {
                             file: file(subject.as_deref()).to_owned(),
                             name_token,
                         }),
-                        Some(FieldOrigin::External) => return None,
+                        Some(MemberOrigin::External) => return None,
                         None => None,
                     };
                     Some((
                         token,
-                        FieldSelection {
+                        MemberSelection {
                             definition,
-                            ty: field.ty,
+                            ty: member.ty,
                         },
                     ))
                 })
                 .collect();
-            analysis.facts.insert(file(subject), types.locals, fields);
+            analysis.facts.insert(file(subject), types.locals, members);
         }
         // Concrete structs retain the template's location, even when the
         // checked name includes type or value arguments. Enums use their

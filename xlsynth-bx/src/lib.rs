@@ -30,7 +30,7 @@ mod typed;
 mod warnings;
 
 pub use analysis::{
-    FieldSelection, ImportInputs, ImportSpec, ImportedSource, ResolvedImport, SemanticFacts,
+    ImportInputs, ImportSpec, ImportedSource, MemberSelection, ResolvedImport, SemanticFacts,
     SourceAnalysis, SourceDefinition, SourceResolver, analyze_source, source_file_identity,
 };
 pub use bx_import::library_item;

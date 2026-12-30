@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Query binding declarations and field uses by token in
-//! the source snapshot that supplied the syntax.
+//! Query binding declarations and member uses by token in the source
+//! snapshot that supplied the syntax.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -147,7 +147,8 @@ fn specializations_must_agree_on_each_binding_independently() -> Result<(), Stri
 #[test]
 fn a_failed_check_publishes_no_types_even_for_earlier_bodies() -> Result<(), String> {
     let source = r#"struct Packet { data: u8 }
-fn good(x: Packet) -> u8 { let y = x.data; y }
+impl Packet { fn copy(self) -> Self { self } }
+fn good(x: Packet) -> u8 { let y = x.copy().data; y }
 fn bad() -> u8 { let flag = true; flag }"#;
     let path = Path::new("root.bx");
     let check = analyze_source(source, path, &ImportOptions::default(), &BTreeMap::new());
@@ -155,7 +156,91 @@ fn bad() -> u8 { let flag = true; flag }"#;
     assert_eq!(check.diagnostics[0].severity, DiagnosticSeverity::Error);
     let map = check.parsed?.locations;
     assert!((0..map.tokens.len()).all(|id| check.facts.binding_type(path, id).is_none()));
-    assert!((0..map.tokens.len()).all(|id| check.facts.field_at(path, id).is_none()));
+    assert!((0..map.tokens.len()).all(|id| check.facts.member_at(path, id).is_none()));
+    Ok(())
+}
+
+#[test]
+fn builtin_calls_have_no_member_declaration() -> Result<(), String> {
+    let source = r#"#[derive(ToBits)]
+struct Packet { data: u8 }
+fn pack(p: Packet) -> u8 { p.to_bits() }"#;
+    let path = Path::new("root.bx");
+    let check = analyze_source(source, path, &ImportOptions::default(), &BTreeMap::new());
+    assert_eq!(check.diagnostics, []);
+    let map = check.parsed?.locations;
+    assert!((0..map.tokens.len()).all(|id| check.facts.member_at(path, id).is_none()));
+    Ok(())
+}
+
+#[test]
+fn method_selections_compare_declarations_and_results_across_modules()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root.bx");
+    let reader = dir.path().join("reader.bx");
+    let a = dir.path().join("a.bx");
+    let b = dir.path().join("b.bx");
+    // Same nominal spelling and declaration tokens, different source files.
+    let packet = r#"pub struct Packet { valid: bool }
+impl Packet {
+    pub fn copy(self) -> Self { self }
+    pub fn ready(self) -> bool { self.valid }
+}"#;
+    let overlays = BTreeMap::from([
+        (a.clone(), packet.to_owned()),
+        (b, packet.to_owned()),
+        (
+            reader.clone(),
+            "pub fn read<T>(p: T) -> bool { p.copy().ready() }".to_owned(),
+        ),
+    ]);
+    let first = "use reader; use a; fn one(p: a::Packet) -> bool { reader::read(p) }";
+    let both = format!("{first}\nuse b; fn two(p: b::Packet) -> bool {{ reader::read(p) }}");
+    for (source, shared) in [(first, false), (both.as_str(), true)] {
+        let analysis = analyze_source(source, &root, &ImportOptions::default(), &overlays);
+        assert_eq!(analysis.diagnostics, []);
+        let tree = &analysis.imports[&reader].parsed.as_ref().unwrap().value;
+        let Expr::MethodCall {
+            name: ready, args, ..
+        } = &tree.functions[0].body
+        else {
+            panic!("expected .ready()");
+        };
+        let Expr::MethodCall { name: copy, .. } = &args[0] else {
+            panic!("expected .copy()");
+        };
+        let facts = &analysis.facts;
+        let copy = facts
+            .member_at(&reader, copy.location.as_ref().unwrap().name_token)
+            .unwrap();
+        let ready = facts
+            .member_at(&reader, ready.location.as_ref().unwrap().name_token)
+            .unwrap();
+        assert_eq!(ready.ty, Some(Type::Bool));
+        if shared {
+            assert_eq!(copy.definition, None);
+            assert_eq!(ready.definition, None);
+            assert_eq!(copy.ty, None);
+        } else {
+            let module = &analysis.imports[&a].parsed.as_ref().unwrap().value;
+            for (selection, method) in [(copy, &module.functions[0]), (ready, &module.functions[1])]
+            {
+                let target = selection.definition.as_ref().unwrap();
+                assert_eq!(target.file, a);
+                assert_eq!(
+                    target.name_token,
+                    method.location.as_ref().unwrap().name_token
+                );
+            }
+            let ty = facts.type_definition(copy.ty.as_ref().unwrap()).unwrap();
+            assert_eq!(ty.file, a);
+            assert_eq!(
+                ty.name_token,
+                module.structs[0].location.as_ref().unwrap().name_token
+            );
+        }
+    }
     Ok(())
 }
 
@@ -201,10 +286,10 @@ fn one(w: reader::Wrap<a::Packet>) -> u8 { reader::read(w) }"#;
         };
         let types = &check.facts;
         let item = types
-            .field_at(&library, inner.location.as_ref().unwrap().name_token)
+            .member_at(&library, inner.location.as_ref().unwrap().name_token)
             .unwrap();
         let data = types
-            .field_at(&library, outer.location.as_ref().unwrap().name_token)
+            .member_at(&library, outer.location.as_ref().unwrap().name_token)
             .unwrap();
         let field = tree.value.structs[0].fields[0].location.as_ref().unwrap();
         let definition = item.definition.as_ref().unwrap();
@@ -465,7 +550,7 @@ fn f() -> bool { read(Pair { left: project((1, u8:0)), right: zero!() }, u8:1) }
         let map = check.parsed?.locations;
         let count = (0..map.tokens.len())
             .filter(|&id| {
-                map.word(program, id) == "valid" && check.facts.field_at(path, id).is_some()
+                map.word(program, id) == "valid" && check.facts.member_at(path, id).is_some()
             })
             .count();
         assert_eq!(count, expected);
