@@ -942,20 +942,17 @@ impl<'a> Scope<'a> {
     fn block(&mut self, def: &Block) -> Result<Block, String> {
         // A library's `@LATENCY` belongs to the library even if its caller
         // defines a constant with the same spelling.
-        let stages = def.map_stages(
-            |name| {
-                self.names
-                    .resolve(
-                        name,
-                        self.value_at,
-                        self.source_owner,
-                        ReferenceKind::Value,
-                        self.in_const_arm,
-                    )
-                    .map(StageAnnotation::Constant)
-            },
-            |name| self.callee(name, CallSite::Direct),
-        )?;
+        let stages = def.map_stages(|name| {
+            self.names
+                .resolve(
+                    name,
+                    self.value_at,
+                    self.source_owner,
+                    ReferenceKind::Value,
+                    self.in_const_arm,
+                )
+                .map(StageAnnotation::Constant)
+        })?;
         let mut type_parametric_declarations = Vec::with_capacity(def.type_params.len());
         let mut value_parametrics = Vec::with_capacity(def.value_parametrics.len());
         let mut callback_params = Vec::with_capacity(def.callback_params.len());

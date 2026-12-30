@@ -8397,6 +8397,23 @@ block pick(clk, x: u8) -> Ports @(saved: 2, live: 1) {{
     }
 
     #[test]
+    fn one_timed_field_is_enough_to_read_that_field() {
+        let source = r#"
+struct Pair { data: u8, tag: u8 }
+block pick(clk, x: u8) -> u8 @1 {
+    reg q: Pair;
+    q := Pair { data: x, tag: u8:7 };
+    q.data
+}
+"#;
+        check_timing(source).unwrap();
+        assert_eq!(
+            check_timing(&source.replace("data: x", "data: u8:1")).unwrap_err(),
+            "block 'pick': cannot infer capture cycle for register 'q'"
+        );
+    }
+
+    #[test]
     fn forwarding_a_registered_struct_checks_the_same_fields_as_rebuilding_it() {
         for result in ["q", "Payload { data: q.data, tag: q.tag }"] {
             let source = format!(
@@ -8827,17 +8844,20 @@ block parent(clk, x: u8) -> Ports @(live: 0, saved: 1) {
     }
 
     #[test]
-    fn child_translation_rejects_stage_overflow() {
+    fn child_translation_checks_even_the_unused_second_output() {
         let source = r#"
-block delay(clk, x: u8) -> u8 @1 { reg q: u8; q := x; q }
-block parent(clk, x: u8 @18446744073709551615) -> u8 @0 {
-    let lane = delay(x);
-    lane
+struct Taps { live: u8, saved: u8 }
+block tap(clk, x: u8) -> Taps @(live: 0, saved: 1) {
+    reg q: u8; q := x; Taps { live: x, saved: q }
+}
+block parent(clk, x: u8 @18446744073709551615) -> u8 @18446744073709551615 {
+    let lane = tap(x);
+    lane.live
 }
 "#;
         assert_eq!(
             check_timing(source).unwrap_err(),
-            "block 'parent': instance 'lane.out': translated cycle 18446744073709551616 is out of range"
+            "block 'parent': instance 'lane.saved': translated cycle 18446744073709551616 is out of range"
         );
     }
 

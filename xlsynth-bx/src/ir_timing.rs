@@ -32,7 +32,8 @@ impl Timing {
         }
     }
 
-    /// Data and enable must meet at the same edge.
+    /// Data and enable must meet at the same edge. Two constants give
+    /// us no input stage to count from, so the capture stage is unknown.
     fn capture(self, register: &str, enable: Self) -> Result<Option<Self>, String> {
         let cycle = match (self, enable) {
             (Self::Cycle(data), Self::Cycle(guard)) if data != guard => {
@@ -74,11 +75,19 @@ impl Value {
     /// The same write enable guards every field in a register.
     fn capture(&self, register: &str, enable: Timing) -> Result<Self, String> {
         match self {
-            Self::Fields(fields) => fields
-                .iter()
-                .map(|field| field.capture(register, enable))
-                .collect::<Result<Vec<_>, _>>()
-                .map(|fields| Self::Fields(fields.into())),
+            Self::Fields(fields) => {
+                let captured = fields
+                    .iter()
+                    .map(|field| field.capture(register, enable))
+                    .collect::<Result<Vec<_>, _>>()?;
+                // Keep readable fields like q.data when q.tag has no stage.
+                // Reject the register itself only if no field has a stage.
+                if captured.iter().all(|field| matches!(field, Self::Untimed)) {
+                    Ok(Self::Untimed)
+                } else {
+                    Ok(Self::Fields(captured.into()))
+                }
+            }
             Self::Wire(data) => Ok(data
                 .capture(register, enable)?
                 .map_or(Self::Untimed, Self::Wire)),
@@ -87,10 +96,21 @@ impl Value {
     }
 }
 
-/// An instance's input drivers and the contract of the instantiated block.
+impl OutputCycles {
+    /// Look up the fixed stage promised for one physical output.
+    fn stage_for_port(&self, port: &str) -> Option<u64> {
+        match self {
+            Self::Uniform(stage) => Some(*stage),
+            Self::ByPort(stages) => stages.get(port).copied(),
+        }
+    }
+}
+
+/// A child call, reconstructed from the separate port nodes in Block IR.
 struct Instance<'a> {
     child: Option<&'a CheckedBlock>,
     inputs: BTreeMap<&'a str, NodeRef>,
+    outputs: Vec<(NodeRef, &'a str)>,
 }
 
 /// Group the separate IR input and output nodes by physical instance name.
@@ -105,75 +125,92 @@ fn instances<'a>(
             Instance {
                 child: children.get(inst.block.as_str()).copied(),
                 inputs: BTreeMap::new(),
+                outputs: Vec::new(),
             },
         );
     }
-    for node in &block.nodes {
-        if let Op::InstantiationInput {
-            instantiation,
-            port_name,
-            arg,
-        } = &node.payload
-        {
-            instances
-                .get_mut(instantiation.as_str())
-                .expect("verified instance")
-                .inputs
-                .insert(port_name, *arg);
+    for (index, node) in block.nodes.iter().enumerate() {
+        match &node.payload {
+            Op::InstantiationInput {
+                instantiation,
+                port_name,
+                arg,
+            } => {
+                instances
+                    .get_mut(instantiation.as_str())
+                    .expect("verified instance")
+                    .inputs
+                    .insert(port_name, *arg);
+            }
+            Op::InstantiationOutput {
+                instantiation,
+                port_name,
+            } => {
+                instances
+                    .get_mut(instantiation.as_str())
+                    .expect("verified instance")
+                    .outputs
+                    .push((NodeRef { index }, port_name));
+            }
+            _ => continue,
         }
     }
     instances
 }
 
-/// One signed offset translates the child's entire contract. For example,
-/// connecting a child input at @3 to a parent input at @0 sets offset -3.
-fn child_output(
-    name: &str,
-    instance: &Instance<'_>,
-    port: &str,
-    values: &[Value],
-) -> Result<Value, String> {
-    let Some(child) = instance.child else {
-        return Err(format!("instance '{name}' has no timing contract"));
-    };
-    let mut offset = None;
-    for param in &child.params {
-        let driver = instance.inputs[param.name.as_str()];
-        if let Timing::Cycle(parent) = values[driver.index].stage()? {
+impl Instance<'_> {
+    /// Treat the first output as the call and the rest as projections.
+    /// This adds one edge per port, not one per input/output pair.
+    fn dependencies(&self, output: NodeRef) -> Vec<NodeRef> {
+        let (first, _) = self.outputs[0];
+        if output == first {
+            self.inputs.values().copied().collect()
+        } else {
+            vec![first]
+        }
+    }
+
+    /// Translate all the child's ports by one offset. Connecting a child
+    /// input at @3 to a parent input at @0 sets the offset to -3.
+    fn assign_outputs(&self, name: &str, values: &mut [Value]) -> Result<(), String> {
+        let Some(child) = self.child else {
+            return Err(format!("instance '{name}' has no timing contract"));
+        };
+        let mut offset = None;
+        for param in &child.params {
+            let driver = self.inputs[param.name.as_str()];
+            let Timing::Cycle(parent) = values[driver.index].stage()? else {
+                // A constant fits any stage and cannot set the offset.
+                continue;
+            };
             let local = i128::from(child.input_cycles.get(&param.name).copied().unwrap_or(0));
-            let delta = *offset.get_or_insert(i128::from(parent) - local);
-            if local + delta != i128::from(parent) {
+            let expected = local + *offset.get_or_insert(i128::from(parent) - local);
+            if expected != i128::from(parent) {
                 return Err(format!(
-                    "instance '{name}' input '{}': expected parent cycle {}, got {parent}",
-                    param.name,
-                    local + delta
+                    "instance '{name}' input '{}': expected parent cycle {expected}, got {parent}",
+                    param.name
                 ));
             }
         }
-    }
-    let local = child
-        .output_cycles
-        .as_ref()
-        .and_then(|cycles| cycles.stage_for_port(port))
-        .ok_or_else(|| format!("instance '{name}.{port}' has no fixed output stage"))?;
-    let Some(offset) = offset else {
-        return Ok(Value::Untimed);
-    };
-    let translated = i128::from(local) + offset;
-    let stage = u64::try_from(translated).map_err(|_| {
-        format!("instance '{name}.{port}': translated cycle {translated} is out of range")
-    })?;
-    Ok(Value::Wire(Timing::Cycle(stage)))
-}
-
-impl OutputCycles {
-    /// Look up the fixed stage promised for one physical output.
-    fn stage_for_port(&self, port: &str) -> Option<u64> {
-        match self {
-            Self::Uniform(stage) => Some(*stage),
-            Self::ByPort(stages) => stages.get(port).copied(),
-            Self::CaseCall { .. } => None,
+        let Some(offset) = offset else {
+            // With only constant inputs, leave the outputs untimed.
+            return Ok(());
+        };
+        let stages = child
+            .output_cycles
+            .as_ref()
+            .expect("verified child contract");
+        for &(output, port) in &self.outputs {
+            let local = stages
+                .stage_for_port(port)
+                .ok_or_else(|| format!("instance '{name}.{port}' has no fixed output stage"))?;
+            let translated = i128::from(local) + offset;
+            let stage = u64::try_from(translated).map_err(|_| {
+                format!("instance '{name}.{port}': translated cycle {translated} is out of range")
+            })?;
+            values[output.index] = Value::Wire(Timing::Cycle(stage));
         }
+        Ok(())
     }
 }
 
@@ -219,11 +256,9 @@ pub(crate) fn check_block(
             .unique_write(register)
             .into_iter()
             .collect::<Vec<_>>(),
-        Op::InstantiationOutput { instantiation, .. } => instances[instantiation.as_str()]
-            .inputs
-            .values()
-            .copied()
-            .collect(),
+        Op::InstantiationOutput { instantiation, .. } => {
+            instances[instantiation.as_str()].dependencies(node)
+        }
         _ => Vec::new(),
     })
     .map_err(|error| error.to_string())?;
@@ -234,6 +269,14 @@ pub(crate) fn check_block(
         }
         let id = group.nodes[0];
         let op = &block.get_node(id).payload;
+        if let Op::InstantiationOutput { instantiation, .. } = op {
+            let instance = &instances[instantiation.as_str()];
+            let (first, _) = instance.outputs[0];
+            if id == first {
+                instance.assign_outputs(instantiation, &mut values)?;
+            }
+            continue;
+        }
         let value = |arg: &NodeRef| &values[arg.index];
         let stage = |arg: &NodeRef| value(arg).stage();
         values[id.index] = match op {
@@ -272,17 +315,14 @@ pub(crate) fn check_block(
                     .map(stage)
                     .transpose()?
                     .unwrap_or(Timing::Constant);
-                value(arg).capture(register, guard)?
+                let captured = value(arg).capture(register, guard)?;
+                if matches!(captured, Value::Untimed) {
+                    return Err(format!(
+                        "cannot infer capture cycle for register '{register}'"
+                    ));
+                }
+                captured
             }
-            Op::InstantiationOutput {
-                instantiation,
-                port_name,
-            } => child_output(
-                instantiation,
-                &instances[instantiation.as_str()],
-                port_name,
-                &values,
-            )?,
             Op::Unop(Unop::Identity, arg) => value(arg).clone(),
             Op::Unop(Unop::Not, arg) if Some(*arg) == active_low_reset_port => {
                 // BX normalizes an active-low reset with !rst_n. This is

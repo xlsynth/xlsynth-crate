@@ -128,6 +128,17 @@ fn enabled_register_requires_aligned_data_and_enable() -> Result<(), String> {
 }
 
 #[test]
+fn a_register_needs_a_stage_even_if_unused() {
+    for output in ["x", "q"] {
+        let source = format!("block b(clk, x: u8) -> u8 @0 {{ reg q: u8; q := u8:7; {output} }}");
+        assert_eq!(
+            check_ir(&source).unwrap_err(),
+            "block 'b': cannot infer capture cycle for register 'q'"
+        );
+    }
+}
+
+#[test]
 fn enabled_constant_uses_the_enables_cycle() -> Result<(), String> {
     let source =
         "block capture(clk, en: bool @2) -> u32 @3 { reg q: u32; if en { q := u32:7; } q }";
@@ -214,15 +225,6 @@ fn checks_a_register_even_when_nobody_uses_its_value() -> Result<(), String> {
         "block 'delay': cycle offset overflow at 'q'"
     );
     Ok(())
-}
-
-#[test]
-fn rejects_case_dependent_stages() {
-    let source = "fn stage(op: bool) -> u32 { u32:0 } block b(op: bool) -> bool @stage(op) { op }";
-    assert_eq!(
-        check_ir(source).unwrap_err(),
-        "block 'b': case-dependent output stages are unsupported"
-    );
 }
 
 #[test]

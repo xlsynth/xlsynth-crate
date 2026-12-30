@@ -3267,20 +3267,15 @@ impl<'s> Parser<'s> {
         Ok(StageAnnotation::Literal(cycle))
     }
 
-    /// Parse a fixed stage, per-port stages, or a case-dependent stage helper.
+    /// Parse one fixed stage for all outputs or one per port.
     fn output_cycles(&mut self) -> Result<Option<OutputCycles<StageAnnotation>>, String> {
         if !self.eat("@") {
             return Ok(None);
         }
         if !self.eat("(") {
             let stage = self.stage_annotation("output")?;
-            if let StageAnnotation::Constant(function) = &stage
-                && self.eat("(")
-            {
-                return Ok(Some(OutputCycles::CaseCall {
-                    function: function.clone(),
-                    inputs: self.list(")", Self::ident)?,
-                }));
+            if self.peek(0) == "(" {
+                return Err(self.error("expected a fixed output stage"));
             }
             return Ok(Some(OutputCycles::Uniform(stage)));
         }
@@ -9799,6 +9794,15 @@ block tap(clk, x: u8) -> Ports @(saved: 1, live: 0) {
                 ("saved".to_owned(), StageAnnotation::Literal(1)),
                 ("live".to_owned(), StageAnnotation::Literal(0)),
             ])))
+        );
+    }
+
+    #[test]
+    fn output_stages_must_be_fixed() {
+        let source = "block b(op: bool) -> bool @stage(op) { op }";
+        assert_eq!(
+            parse_module(source).unwrap_err(),
+            "1:33: expected a fixed output stage, found '('"
         );
     }
 
