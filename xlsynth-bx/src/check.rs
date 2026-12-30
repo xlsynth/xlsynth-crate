@@ -8535,6 +8535,30 @@ block b(clk, x: u8, y: u8 @1) -> u8 @1 {
     }
 
     #[test]
+    fn stage_constants_resolve_before_child_stages_are_translated() -> Result<(), String> {
+        let source = r#"
+const INPUT = u32:2;
+fn next_stage(x: u32) -> u32 { x + u32:1 }
+const SAVED = next_stage(INPUT);
+block tap<T>(clk, x: T @INPUT) -> (T, T) @(out_0: INPUT, out_1: SAVED) {
+    reg q: T;
+    q := x;
+    (x, q)
+}
+block parent(clk, x: u8 @4) -> u8 @5 {
+    let pair = tap(x);
+    pair.1
+}
+"#;
+        check_timing(source)?;
+        assert_eq!(
+            check_timing(&source.replace("-> u8 @5", "-> u8 @SAVED")).unwrap_err(),
+            "block 'parent': expected cycle 3, got cycle 5"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn bool_and_u1_constants_name_the_same_stage() -> Result<(), String> {
         for (declaration, expected) in [
             ("const W: u1 = true;", 1),
@@ -8734,6 +8758,153 @@ block capture(clk, en: bool @1, x: u8 @2) -> u8 @3 {
             check_timing(timed).unwrap_err(),
             "block 'b': unsupported timing operation 'array_index'"
         );
+    }
+
+    #[test]
+    fn two_instances_of_a_three_stage_tail_translate_independently() -> Result<(), String> {
+        let source = r#"
+block tail(clk, data: u8) -> u8 @3 {
+    reg a: u8; reg b: u8; reg c: u8;
+    a := data; b := a; c := b; c
+}
+block parent(clk, x: u8 @4) -> (u8, u8) @(out_0: 7, out_1: 10) {
+    let first = tail(x);
+    let second = tail(first);
+    (first, second)
+}
+block outer(clk, x: u8) -> u8 @6 {
+    let pair = parent(x);
+    pair.1
+}
+"#;
+        check_timing(source)?;
+        assert_eq!(
+            check_timing(&source.replace("out_0: 7", "out_0: 6")).unwrap_err(),
+            "block 'parent': output 'out_0': expected cycle 6, got cycle 7"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn all_child_inputs_must_agree_on_one_instance_offset() -> Result<(), String> {
+        let source = r#"
+block child(clk, x: u8 @0, r: u8 @1) -> u8 @1 {
+    reg q: u8; q := x; q + r
+}
+block parent(clk, x: u8 @4, r: u8 @5) -> u8 @5 {
+    let joined = child(x, r);
+    joined
+}
+"#;
+        check_timing(source)?;
+        assert_eq!(
+            check_timing(&source.replace("r: u8 @5", "r: u8 @4")).unwrap_err(),
+            "block 'parent': instance 'joined' input 'r': expected parent cycle 5, got 4"
+        );
+        check_timing(&source.replace("child(x, r)", "child(u8:7, r)"))?;
+        assert_eq!(
+            check_timing(&source.replace("child(x, r)", "child(u8:7, u8:7)")).unwrap_err(),
+            "block 'parent': cannot infer output cycle for this expression"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn child_call_translates_each_output_port_with_a_signed_offset() -> Result<(), String> {
+        let source = r#"
+struct Ports { live: u8, saved: u8 }
+block tap(clk, x: u8 @3) -> Ports @(live: 3, saved: 4) {
+    reg q: u8; q := x; Ports { live: x, saved: q }
+}
+block parent(clk, x: u8) -> Ports @(live: 0, saved: 1) {
+    let lane = tap(x);
+    Ports { live: x + lane.live, saved: lane.saved }
+}
+"#;
+        check_timing(source)?;
+        // The inferred reset is not a data input and must not set the offset.
+        check_timing(&source.replace("reg q: u8;", "reg q: u8 = u8:0;"))?;
+        assert_eq!(
+            check_timing(&source.replace("live: 0, saved: 1", "live: 0, saved: 0")).unwrap_err(),
+            "block 'parent': output 'saved': expected cycle 0, got cycle 1"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_child_timing_or_an_unknown_connection_stays_unknown() {
+        for (child, argument) in [
+            ("block child(clk, x: u8, r: u8) -> u8 { x + r }", "x"),
+            ("block child(clk, x: u8 @0, r: u8 @0) -> u8 { x + r }", "x"),
+            (
+                "block child(clk, x: u8, r: u8) -> u8 @0 { x + r }",
+                "arr[u1:0]",
+            ),
+        ] {
+            let source = format!(
+                "{child}\nblock parent(clk, x: u8, arr: u8[2]) -> u8 @0 {{ let y = child({argument}, x); y }}"
+            );
+            let error = check_timing(&source).unwrap_err();
+            if argument == "x" {
+                assert_eq!(error, "block 'parent': instance 'y' has no timing contract");
+            } else {
+                assert_eq!(
+                    error,
+                    "block 'parent': unsupported timing operation 'array_index'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn child_translation_checks_even_the_unused_second_output() {
+        let source = r#"
+struct Taps { live: u8, saved: u8 }
+block tap(clk, x: u8) -> Taps @(live: 0, saved: 1) {
+    reg q: u8; q := x; Taps { live: x, saved: q }
+}
+block parent(clk, x: u8 @18446744073709551615) -> u8 @18446744073709551615 {
+    let lane = tap(x);
+    lane.live
+}
+"#;
+        assert_eq!(
+            check_timing(source).unwrap_err(),
+            "block 'parent': instance 'lane.saved': translated cycle 18446744073709551616 is out of range"
+        );
+    }
+
+    #[test]
+    fn timed_child_call_rejects_feedback() {
+        let source = r#"
+block delay(clk, x: u8) -> (u8, u8) @1 { reg q: u8; q := x; (q, q) }
+block loopback(clk) -> u8 @0 {
+    let feedback: u8;
+    let lane = delay(feedback);
+    feedback = lane.1;
+    lane.0
+}
+"#;
+        // Lowering validates the deferred wire before reporting timing errors.
+        assert_eq!(
+            compile(source, empty_package("feedback"), ResetBehavior::default()).unwrap_err(),
+            "block 'loopback': feedback is unsupported in timed blocks"
+        );
+    }
+
+    #[test]
+    fn lowering_checks_the_child_before_using_its_contract() -> Result<(), String> {
+        let checked = check_bx(
+            r#"
+block child(clk, x: u8) -> u8 @1 { let w: u8; w = x; w }
+block parent(clk, x: u8) -> u8 @1 { let y = child(x); y }
+"#,
+        )?;
+        assert_eq!(
+            lower_module(&checked, empty_package("timing"), ResetBehavior::default()).unwrap_err(),
+            "block 'child': expected cycle 1, got cycle 0"
+        );
+        Ok(())
     }
 
     #[test]

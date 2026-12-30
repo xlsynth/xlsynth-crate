@@ -448,13 +448,14 @@ pub block delay(clk, x: u8 @START) -> u8 @SAVED { reg q: u8; q := x; q }
 use stages;
 const START = u32:4;
 const SAVED = u32:6;
-block top(clk, x: u8 @START) -> u8 @SAVED {
+block parent(clk, x: u8 @START) -> u8 @SAVED {
     let q = stages::delay(x);
     reg r: u8; r := q; r
 }
 block first(clk, x: u8) -> u8 @stages::SAVED { let q = stages::delay(x); q }
 "#;
-    check_module_with_options(&parse_module(source)?, &search_paths(&[dir.path()]))?;
+    let checked = check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    lower_module(&checked, empty_package("timing"), ResetBehavior::default())?;
     Ok(())
 }
 
@@ -602,6 +603,34 @@ fn run(mut package: Package, x: u8) -> Result<IrValue, Box<dyn Error>> {
     let function = combinational_block_to_fn(top)?;
     let input = IrValue::make_ubits(8, u64::from(x))?;
     Ok(eval_fn_in_package_value(&package, &function, &[input]))
+}
+
+#[test]
+fn imported_generic_block_checks_the_stage_of_a_destructured_register() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    let caller = "use pipe::saved; block parent(clk, x: u8 @4) -> u8 @5 { let q = saved(x); q }";
+    let pipe = r#"
+pub block saved<T>(clk, x: T @2) -> T @3 {
+    reg pair: (T, T);
+    pair := (x, x);
+    let (head, _) = pair;
+    head
+}
+"#;
+    write_module(dir.path(), "pipe.bx", pipe)?;
+    let lower = || {
+        let checked = check_source_with_options(caller, &options)?;
+        lower_module(&checked, empty_package("timing"), ResetBehavior::default())
+    };
+    lower()?;
+    write_module(dir.path(), "pipe.bx", &pipe.replace("@3", "@4"))?;
+    assert_eq!(
+        lower().unwrap_err(),
+        "block 'pipe::saved' (pipe::saved__0): expected cycle 4, got cycle 3"
+    );
+    Ok(())
 }
 
 #[test]
