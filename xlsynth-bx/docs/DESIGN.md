@@ -60,6 +60,19 @@ source map of an existing parse, including a parsed prefix. A byte lookup
 (`name_at`) or spelling search (`occurrences`) returns borrowed `NameRef`s.
 They compare by parse identity and token, not by spelling or byte offset.
 
+To defer indexing a BX root or import, pass its parse to
+`BindingSource::from_bx`. This releases the module's bodies but keeps
+the original source map and the `use` paths with their locations and
+comments. On a syntax error, the map still records completed imports.
+The language server stores this compact input and calls `bindings(text)`
+with the same revision only when a request needs the file.
+
+For a file without an existing parse, `SourceBindings::parse(path, text)`
+uses a DSLX outline for `.x` files and the BX parser otherwise. It does
+not read files or resolve imports. A standalone parse cannot replace an
+analysis's parse: imported signatures can affect the grammar, and checked
+facts belong to the original parse.
+
 For `use packets as bus;`, both `packets` and `bus` refer to the local
 import named `bus`. For `p.ready()`, the file-local query can identify
 `p` as the receiver, but it cannot choose a method. The caller supplies

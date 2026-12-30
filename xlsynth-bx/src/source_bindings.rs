@@ -9,9 +9,12 @@ use crate::ast::{
     SourceMap, SourceSpan, UsePath,
 };
 use crate::parser::is_dslx_member_name;
-use crate::{DslxOutline, ImportSpec};
+use crate::{
+    DslxOutline, ImportSpec, parse_dslx_outline_with_locations, parse_module_with_locations,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 /// One written name, tied to the source snapshot that supplied its spelling.
@@ -176,6 +179,49 @@ struct DeclaredMembers {
     methods: BTreeMap<String, usize>,
 }
 
+/// The part of a BX parse needed to build [`SourceBindings`] later. The
+/// caller retains the original text; no function or block bodies are kept.
+pub struct BindingSource {
+    locations: Arc<SourceMap>,
+    /// Complete paths carry source locations and comments. On a syntax
+    /// error only the completed leaves in the source map are available.
+    uses: Option<Vec<UsePath>>,
+}
+
+impl BindingSource {
+    /// Consume a root or imported BX parse, preserving its identity for
+    /// checked queries. A lexer error has no source map to retain.
+    pub fn from_bx(parsed: Result<Located<Module>, LocationError>) -> Result<Self, String> {
+        match parsed {
+            Ok(tree) => Ok(Self {
+                locations: tree.locations,
+                uses: Some(tree.value.uses),
+            }),
+            Err(error) => Ok(Self {
+                locations: error.locations.ok_or(error.message)?,
+                uses: None,
+            }),
+        }
+    }
+
+    /// Build the index without reparsing. Supply the exact text used for
+    /// this parse: all byte offsets refer to that revision.
+    pub fn bindings(&self, text: impl Into<String>) -> SourceBindings {
+        SourceBindings::index_bx(text.into(), &self.locations, self.uses.as_deref())
+    }
+}
+
+/// Both BX and DSLX can retain a navigable prefix after a syntax error.
+fn source_map<T>(parsed: &Result<Located<T>, LocationError>) -> Result<&Arc<SourceMap>, String> {
+    match parsed {
+        Ok(tree) => Ok(&tree.locations),
+        Err(error) => error
+            .locations
+            .as_ref()
+            .ok_or_else(|| error.message.clone()),
+    }
+}
+
 /// File-local lookup tables shared by all queries on the same syntax.
 /// The parser's scope ranges may include disjoint regions for one name.
 pub struct SourceBindings {
@@ -197,22 +243,43 @@ pub struct SourceBindings {
 }
 
 impl SourceBindings {
+    /// Parse an unchecked file for syntax queries only. Use a DSLX outline
+    /// for `.x` and BX otherwise. Prefer the original [`BindingSource`] when
+    /// available: imported signatures can affect the grammar of a BX parse.
+    pub fn parse(path: &Path, text: impl Into<String>) -> Result<Self, String> {
+        let text = text.into();
+        if path.extension().is_some_and(|ext| ext == "x") {
+            let parsed = parse_dslx_outline_with_locations(&text);
+            Self::from_dslx(text, &parsed)
+        } else {
+            let parsed = parse_module_with_locations(&text);
+            Self::from_bx(text, &parsed)
+        }
+    }
+
     /// Index the exact text used for this BX parse, including a parsed prefix
     /// on syntax errors. A lexer error leaves no source map to query.
     pub fn from_bx(
         text: impl Into<String>,
         parsed: &Result<Located<Module>, LocationError>,
     ) -> Result<Self, String> {
-        let mut index = Self::new(text.into(), parsed)?;
-        if let Ok(tree) = parsed {
-            for path in &tree.value.uses {
+        let map = source_map(parsed)?;
+        let uses = parsed.as_ref().ok().map(|tree| tree.value.uses.as_slice());
+        Ok(Self::index_bx(text.into(), map, uses))
+    }
+
+    /// Index imports identically whether the caller kept the full module
+    /// or just the input for binding queries.
+    fn index_bx(text: String, map: &Arc<SourceMap>, uses: Option<&[UsePath]>) -> Self {
+        let mut index = Self::new(text, map);
+        if let Some(uses) = uses {
+            for path in uses {
                 if let Some(site) = path.location.as_ref() {
                     index.add_use(site.name_token, path.clone());
                 }
             }
         } else {
             // Completed leaves survive even if the rest of the tree did not.
-            let map = Arc::clone(&index.locations);
             for (&id, path) in &map.uses {
                 let components = path.iter().map(|&i| index.word(i).to_owned()).collect();
                 let alias = (path.last() != Some(&id)).then(|| index.word(id).to_owned());
@@ -224,7 +291,7 @@ impl SourceBindings {
                 index.add_use(id, path);
             }
         }
-        Ok(index)
+        index
     }
 
     /// Index the exact text used for a DSLX outline, including partial syntax.
@@ -232,8 +299,8 @@ impl SourceBindings {
         text: impl Into<String>,
         parsed: &Result<Located<DslxOutline>, LocationError>,
     ) -> Result<Self, String> {
-        let mut index = Self::new(text.into(), parsed)?;
-        let map = Arc::clone(&index.locations);
+        let map = source_map(parsed)?;
+        let mut index = Self::new(text.into(), map);
         for (&id, path) in &map.imports {
             let module = path.clone().map(|i| index.word(i)).collect();
             index.add_import(id, ImportSpec::DslxModule(module));
@@ -261,14 +328,7 @@ impl SourceBindings {
 
     /// Index the same declaration links for a complete module, a DSLX
     /// outline, or the parsed prefix of an unfinished file.
-    fn new<T>(text: String, parsed: &Result<Located<T>, LocationError>) -> Result<Self, String> {
-        let map = match parsed {
-            Ok(tree) => &tree.locations,
-            Err(error) => error
-                .locations
-                .as_ref()
-                .ok_or_else(|| error.message.clone())?,
-        };
+    fn new(text: String, map: &Arc<SourceMap>) -> Self {
         let word = |id| map.word(&text, id);
         let mut globals = BTreeMap::new();
         let mut members = BTreeMap::<usize, DeclaredMembers>::new();
@@ -345,9 +405,9 @@ impl SourceBindings {
                 }
             }
         }
-        Ok(Self {
+        Self {
             text,
-            locations: map.clone(),
+            locations: Arc::clone(map),
             globals,
             locals,
             impl_scopes,
@@ -355,7 +415,7 @@ impl SourceBindings {
             member_owners,
             imports: BTreeMap::new(),
             visible: BTreeMap::new(),
-        })
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -364,6 +424,12 @@ impl SourceBindings {
 
     pub fn locations(&self) -> &Arc<SourceMap> {
         &self.locations
+    }
+
+    /// Byte ranges of significant tokens in source order, indexed by
+    /// [`NameRef::name_token`] and [`DeclarationRef::extent`].
+    pub fn token_spans(&self) -> &[SourceSpan] {
+        &self.locations.tokens
     }
 
     /// Module items in source order, including impls, tests, and partial

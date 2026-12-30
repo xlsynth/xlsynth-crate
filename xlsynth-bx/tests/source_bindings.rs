@@ -3,8 +3,9 @@
 //! Query written names in a single source snapshot, without checking the
 //! module or resolving its imports on disk.
 
+use std::path::Path;
 use xlsynth_bx::{
-    DeclarationForm as Form, ImportSpec, SourceBinding, SourceBindings,
+    BindingSource, DeclarationForm as Form, ImportSpec, SourceBinding, SourceBindings,
     parse_dslx_outline_with_locations, parse_module_with_locations,
 };
 
@@ -59,9 +60,15 @@ fn import_leaves_retain_their_paths_and_local_aliases() -> Result<(), String> {
         let bx = format!("use packets as bus; fn read(p: bus::Packet) -> u8 {{ p.data }}{suffix}");
         let parsed = parse_module_with_locations(&bx);
         assert_eq!(parsed.is_ok(), suffix.is_empty());
-        let names = SourceBindings::from_bx(bx, &parsed)?;
-        assert_eq!(imports(&names, "packets", "bus"), ["packets"]);
-        assert_eq!(imports(&names, "bus", "bus"), ["packets"; 2]);
+        for names in [
+            SourceBindings::from_bx(&bx, &parsed)?,
+            BindingSource::from_bx(parsed)?.bindings(&bx),
+            SourceBindings::parse(Path::new("root.bx"), &bx)?,
+            SourceBindings::parse(Path::new("untitled"), bx)?,
+        ] {
+            assert_eq!(imports(&names, "packets", "bus"), ["packets"]);
+            assert_eq!(imports(&names, "bus", "bus"), ["packets"; 2]);
+        }
 
         let dslx = format!(
             r#"const pkg = true; const bus = true; import pkg.bus as wire;
@@ -69,15 +76,58 @@ use pkg::{{a::Item, b::Item}}; pub type T = (wire::Packet, Item);{suffix}"#
         );
         let parsed = parse_dslx_outline_with_locations(&dslx);
         assert_eq!(parsed.is_ok(), suffix.is_empty());
-        let names = SourceBindings::from_dslx(dslx, &parsed)?;
-        let prefix = names.occurrences("pkg").nth(1).unwrap();
-        assert!(prefix.binding().is_none());
-        assert_eq!(imports(&names, "bus", "wire"), ["pkg.bus"]);
-        assert_eq!(imports(&names, "wire", "wire"), ["pkg.bus"; 2]);
-        let paths = imports(&names, "Item", "Item");
-        assert_eq!(paths, ["pkg::a::Item", "pkg::b::Item", "pkg::b::Item"]);
+        for names in [
+            SourceBindings::from_dslx(&dslx, &parsed)?,
+            SourceBindings::parse(Path::new("root.x"), dslx)?,
+        ] {
+            let prefix = names.occurrences("pkg").nth(1).unwrap();
+            assert!(prefix.binding().is_none());
+            assert_eq!(imports(&names, "bus", "wire"), ["pkg.bus"]);
+            assert_eq!(imports(&names, "wire", "wire"), ["pkg.bus"; 2]);
+            let paths = imports(&names, "Item", "Item");
+            assert_eq!(paths, ["pkg::a::Item", "pkg::b::Item", "pkg::b::Item"]);
+        }
     }
     Ok(())
+}
+
+#[test]
+fn deferred_bindings_keep_grouped_import_locations_and_docs() -> Result<(), String> {
+    let text = r#"/// Shared helpers.
+use device::{math::{mac, Header},
+    /// Clock configuration.
+    timing as clock};"#;
+    let source = BindingSource::from_bx(parse_module_with_locations(text))?;
+    let names = source.bindings(text);
+    for (leaf, local, qualified, doc) in [
+        ("mac", "mac", "device::math::mac", "Shared helpers."),
+        ("timing", "clock", "device::timing", "Clock configuration."),
+    ] {
+        let occurrence = names.occurrences(leaf).next().unwrap();
+        let Some(SourceBinding::Imported {
+            name,
+            import: ImportSpec::Bx { path, offset },
+        }) = occurrence.binding()
+        else {
+            panic!("expected a BX import for {leaf}");
+        };
+        assert_eq!(name.text(), local);
+        assert_eq!(path.components.join("::"), qualified);
+        assert_eq!(path.binding(), Some(local));
+        assert_eq!(*offset, name.span().start);
+        assert_eq!(path.location.as_ref().unwrap().name, name.span());
+        assert_eq!(path.location.doc_comment().unwrap().text, doc);
+    }
+    Ok(())
+}
+
+#[test]
+fn lexer_failure_leaves_no_bindings_even_for_an_earlier_declaration() {
+    let text = "const OK = true; €";
+    assert!(BindingSource::from_bx(parse_module_with_locations(text)).is_err());
+    for path in ["root.bx", "root.x"] {
+        assert!(SourceBindings::parse(Path::new(path), text).is_err());
+    }
 }
 
 #[test]

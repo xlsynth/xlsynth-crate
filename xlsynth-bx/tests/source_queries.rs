@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xlsynth_bx::ReferenceScope::{CrossFile, FileLocal, FileLocalWithCallers};
 use xlsynth_bx::{
-    ImportOptions, ImportSpec, NameRef, ResolvedImport, SemanticFacts, SourceBindings, SourceFile,
-    SourceProvider, SourceQueries, SourceResolver, analyze_source,
+    BindingSource, ImportOptions, ImportSpec, NameRef, ResolvedImport, SemanticFacts,
+    SourceBindings, SourceFile, SourceProvider, SourceQueries, SourceResolver, analyze_source,
     parse_dslx_outline_with_locations, parse_module_with_locations,
 };
 
@@ -42,11 +42,11 @@ impl Sources {
         assert_eq!(check.diagnostics, []);
         let root = Arc::new(File {
             path: path.to_owned(),
-            bindings: SourceBindings::from_bx(text, &check.parsed)?,
+            bindings: BindingSource::from_bx(check.parsed)?.bindings(text),
         });
         let mut imports = BTreeMap::new();
         for (path, source) in check.imports {
-            let bindings = SourceBindings::from_bx(source.text, &source.parsed)?;
+            let bindings = BindingSource::from_bx(source.parsed)?.bindings(source.text);
             imports.insert(path.clone(), Arc::new(File { path, bindings }));
         }
         Ok((Self { root, imports }, check.facts))
@@ -257,6 +257,29 @@ fn first(xs: Packet[2]) -> Byte { let value = xs[0].read(); value }"#;
         let name = root.bindings.occurrences(word).last().unwrap();
         let ty = queries.type_definition_at(&root, name).unwrap();
         assert!(ty.name().unwrap() == byte, "{word}");
+    }
+    Ok(())
+}
+
+#[test]
+fn deferred_bindings_reuse_the_analysis_map_even_after_errors() -> Result<(), String> {
+    let path = Path::new("root.bx");
+    for text in [
+        "fn f() -> u8 { u8:1 }",
+        "fn f() -> u8 { true }",
+        "fn f() -> u8 { u8:1 } fn unfinished(",
+    ] {
+        let check = analyze_source(text, path, &ImportOptions::default(), &BTreeMap::new());
+        let original = match &check.parsed {
+            Ok(tree) => Arc::downgrade(&tree.locations),
+            Err(error) => Arc::downgrade(error.locations.as_ref().expect("partial parse")),
+        };
+        let source = BindingSource::from_bx(check.parsed)?;
+        let bindings = source.bindings(text);
+        assert!(Arc::ptr_eq(
+            &original.upgrade().unwrap(),
+            bindings.locations()
+        ));
     }
     Ok(())
 }
