@@ -85,6 +85,31 @@ impl<F: SourceFile> DefinitionTarget<F> {
             _ => ReferenceScope::FileLocal,
         })
     }
+
+    /// Cheaply rule out a source before parsing it. Even a reference spelled
+    /// `Self` requires an `impl` naming the struct in that same file.
+    pub fn may_be_referenced_in(&self, text: &str) -> bool {
+        self.name().is_some_and(|name| text.contains(name.text()))
+    }
+
+    /// Possible references in source order, including the declaration itself.
+    /// Check each with [`SourceQueries::refers_to`] in the applicable roots;
+    /// a spelling alone cannot distinguish shadowing or different impls.
+    pub fn reference_candidates<'src>(
+        &self,
+        source: &'src SourceBindings,
+    ) -> impl Iterator<Item = NameRef<'src>> {
+        self.name().into_iter().flat_map(move |name| {
+            let spelling = name.text();
+            // An impl can only target a struct declared in its own file.
+            // Different roots may have parsed that text independently.
+            let include_self = name
+                .declaration()
+                .is_some_and(|d| d.form() == DeclarationForm::Struct)
+                && source.text() == self.file.bindings().text();
+            source.matching_names(move |word| word == spelling || include_self && word == "Self")
+        })
+    }
 }
 
 /// Reuse the last comparison of independent parses across repeated uses.

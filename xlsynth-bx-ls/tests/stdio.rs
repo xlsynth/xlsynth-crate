@@ -1446,6 +1446,39 @@ fn read(s: State) -> bool {
 }
 
 #[test]
+fn struct_references_include_self_return_types_only_in_its_impls() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("packet.bx")?;
+    let source = r#"struct Packet { valid: bool }
+struct Other { valid: bool }
+impl Packet { fn copy(self) -> Self { self } }
+impl Other { fn copy(self) -> Self { self } }
+impl Packet { fn keep(self) -> Self { self } }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+
+    let range = |line, start, end| Range::new(Position::new(line, start), Position::new(line, end));
+    let refs = [
+        range(0, 7, 13),
+        range(2, 5, 11),
+        range(2, 31, 35),
+        range(4, 5, 11),
+        range(4, 31, 35),
+    ]
+    .map(|site| json!({"uri":uri,"range":site}));
+    for needle in ["Packet", "Self"] {
+        let mut query = cursor(&uri, source, needle);
+        query["context"] = json!({"includeDeclaration":true});
+        assert_eq!(editor.query("references", query.clone())?, json!(refs));
+        query["context"] = json!({"includeDeclaration":false});
+        assert_eq!(editor.query("references", query)?, json!(&refs[1..]));
+    }
+    editor.shutdown()
+}
+
+#[test]
 fn impl_methods_are_scoped_to_their_receiver() -> TestResult {
     let dir = tempdir()?;
     let folder = Url::from_directory_path(dir.path()).unwrap();

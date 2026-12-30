@@ -149,6 +149,24 @@ impl B { fn copy(self) -> Self { self } }"#;
 }
 
 #[test]
+fn self_scope_stops_between_impls_and_survives_an_unfinished_method() -> Result<(), String> {
+    let source = r#"struct A { x: u8 }
+impl A { fn copy(self) -> Self { self } }
+struct B { x: Self }
+impl B { fn copy(self) -> Self {"#;
+    let parsed = parse_module_with_locations(source);
+    assert!(parsed.is_err());
+    let names = SourceBindings::from_bx(source, &parsed)?;
+    let targets = names.occurrences("Self").map(|name| match name.binding() {
+        Some(SourceBinding::DefinedHere(target)) => Some(target.text()),
+        None => None,
+        _ => panic!("unexpected nonlocal Self"),
+    });
+    assert_eq!(targets.collect::<Vec<_>>(), [Some("A"), None, Some("B")]);
+    Ok(())
+}
+
+#[test]
 fn fields_and_methods_are_separate_per_owner_across_impls() -> Result<(), String> {
     let source = r#"struct A { value: u8 }
 struct B { value: u8 }

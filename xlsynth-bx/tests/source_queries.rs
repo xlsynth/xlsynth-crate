@@ -100,6 +100,8 @@ fn first(xs: bus::Packet[2]) -> bus::Leaf { xs[0].item }"#;
     assert!(Arc::ptr_eq(target.file(), &library));
     assert!(target.name().is_none());
     assert_eq!(target.reference_scope(), None);
+    assert!(!target.may_be_referenced_in(text));
+    assert!(target.reference_candidates(&root.bindings).next().is_none());
     assert!(!syntax.refers_to(&root, module, &target));
     assert!(syntax.type_definition_at(&root, module).is_none());
     assert!(syntax.definition_at(&root, item).is_none());
@@ -134,17 +136,17 @@ pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); helper(q.ok()) }"#;
     let mut own_queries = SourceQueries::new(&mut standalone, Some(&own_facts));
     let target = own_queries.definition_at(&own, method).unwrap();
     assert_eq!(target.reference_scope(), Some(FileLocalWithCallers));
-    assert!(!own_queries.refers_to(
-        &own,
-        own.bindings.occurrences("ok").last().unwrap(),
-        &target
-    ));
+    let mut candidates = target.reference_candidates(&own.bindings);
+    assert!(candidates.next() == Some(method));
+    let call = candidates.next().unwrap();
+    assert!(candidates.next().is_none());
+    assert!(!own_queries.refers_to(&own, call, &target));
 
     // The importing check knows the receiver type at the same call.
     let text = "use packets; fn read(p: packets::Packet) -> bool { packets::ready(p.copy()) }";
     let (mut sources, facts) = Sources::checked(&dir.path().join("root.bx"), text)?;
     let library = Arc::clone(&sources.imports[&path]);
-    let call = library.bindings.occurrences("ok").last().unwrap();
+    let call = library.bindings.name_for_token(call.name_token()).unwrap();
     let mut queries = SourceQueries::new(&mut sources, Some(&facts));
     assert!(queries.refers_to(&library, call, &target));
     for (word, scope) in [
@@ -267,6 +269,44 @@ fn copy(p: Packet) -> Packet { let (q, _) = (p, false); q }"#;
 }
 
 #[test]
+fn reference_candidates_cover_self_across_independent_parses() -> Result<(), String> {
+    let text = r#"struct Packet { valid: bool }
+impl Packet { fn copy(self) -> Self { self } }
+struct Other { valid: bool }
+impl Other { fn copy(self) -> Self { self } }"#;
+    let (mut sources, facts) = Sources::checked(Path::new("root.bx"), text)?;
+    let root = Arc::clone(&sources.root);
+    let mut queries = SourceQueries::new(&mut sources, Some(&facts));
+    let packet = root.bindings.global("Packet").unwrap();
+    let target = queries.definition_at(&root, packet).unwrap();
+    assert!(target.may_be_referenced_in("use wire::Packet;"));
+    assert!(!target.may_be_referenced_in("impl Other { fn copy(self) -> Self { self } }"));
+
+    // The search file can be a different parse of the same revision.
+    let file = Arc::new(File {
+        path: root.path.clone(),
+        bindings: SourceBindings::from_bx(text, &parse_module_with_locations(text))?,
+    });
+    let references = target
+        .reference_candidates(&file.bindings)
+        .filter(|&name| queries.refers_to(&file, name, &target))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        references
+            .iter()
+            .map(|name| name.text())
+            .collect::<Vec<_>>(),
+        ["Packet", "Packet", "Self"]
+    );
+    // Scanning every name must give the same sites in the same order.
+    let all = (0..file.bindings.locations().tokens.len())
+        .filter_map(|i| file.bindings.name_for_token(i))
+        .filter(|&name| queries.refers_to(&file, name, &target));
+    assert!(all.eq(references));
+    Ok(())
+}
+
+#[test]
 fn references_distinguish_shadowed_declarations() -> Result<(), String> {
     let text = "fn flip(x: bool) -> bool { let x = !x; x }";
     let (mut sources, facts) = Sources::checked(Path::new("root.bx"), text)?;
@@ -274,9 +314,8 @@ fn references_distinguish_shadowed_declarations() -> Result<(), String> {
     let mut queries = SourceQueries::new(&mut sources, Some(&facts));
     let parameter = root.bindings.occurrences("x").next().unwrap();
     let target = queries.definition_at(&root, parameter).unwrap();
-    let matches = root
-        .bindings
-        .occurrences("x")
+    let matches = target
+        .reference_candidates(&root.bindings)
         .map(|name| queries.refers_to(&root, name, &target))
         .collect::<Vec<_>>();
     assert_eq!(matches, [true, false, true, false]);
