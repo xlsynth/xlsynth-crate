@@ -17,8 +17,8 @@ use lsp_types::{
 };
 use serde::Deserialize;
 use xlsynth_bx::{
-    DiagnosticSeverity as BxSeverity, ImportInputs, ImportOptions, SemanticFacts, SourceDiagnostic,
-    analyze_source, source_file_identity,
+    BindingSource, DiagnosticSeverity as BxSeverity, ImportInputs, ImportOptions, SemanticFacts,
+    SourceDiagnostic, analyze_source, source_file_identity,
 };
 
 /// Search paths supplied by the editor at initialization.
@@ -217,17 +217,15 @@ impl Workspace {
             });
             // Imported signatures can change the grammar of an unchanged root.
             let sources = CheckedSources {
-                root: symbols::SourceSnapshot::new(checked.parsed),
+                root: symbols::SourceSnapshot::new(BindingSource::from_bx(checked.parsed).ok()),
                 facts: checked.facts,
                 import_inputs: checked.import_inputs,
                 imports: checked
                     .imports
                     .into_iter()
                     .map(|(path, source)| {
-                        (
-                            path,
-                            (source.text, symbols::SourceSnapshot::new(source.parsed)),
-                        )
+                        let input = BindingSource::from_bx(source.parsed).ok();
+                        (path, (source.text, symbols::SourceSnapshot::new(input)))
                     })
                     .collect(),
             };

@@ -74,12 +74,7 @@ impl<F: SourceFile> DefinitionTarget<F> {
 
     /// A declaration's byte range is stable across parses of one revision.
     fn name_span(&self) -> Option<SourceSpan> {
-        self.file
-            .bindings()
-            .locations()
-            .tokens
-            .get(self.token?)
-            .copied()
+        self.file.bindings().token_spans().get(self.token?).copied()
     }
 
     /// Bound a search for this declaration. A whole module has no declared
@@ -206,7 +201,7 @@ fn corresponding_name<'src>(
 ) -> Option<NameRef<'src>> {
     let span = name.span();
     let token = name.name_token();
-    if bindings.locations().tokens.get(token) == Some(&span) {
+    if bindings.token_spans().get(token) == Some(&span) {
         return bindings.name_for_token(token);
     }
     bindings

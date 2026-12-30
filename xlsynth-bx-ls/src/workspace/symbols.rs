@@ -9,36 +9,31 @@ use std::sync::{Arc, OnceLock};
 
 use lsp_types::{Position, Range as LspRange, SymbolKind};
 use serde_json::{Value, json};
-use xlsynth_bx::ast::{Located, LocationError, Module};
-use xlsynth_bx::{
-    DeclarationForm, DeclarationRef, SourceBindings, SourceFile, parse_dslx_outline_with_locations,
-    parse_module_with_locations,
-};
+use xlsynth_bx::{BindingSource, DeclarationForm, DeclarationRef, SourceBindings, SourceFile};
 
 use super::position_reader;
 
-/// A BX parse shared with background reference searches. Construct its
-/// navigation index only if a request needs this particular snapshot.
+/// Share a lazy navigation index with background reference searches.
+/// A file with a lexer error has no indexable input.
 pub(super) struct SourceSnapshot {
-    parsed: Result<Located<Module>, LocationError>,
-    source: OnceLock<Option<Arc<Source>>>,
+    input: Option<BindingSource>,
+    source: OnceLock<Arc<Source>>,
 }
 
 impl SourceSnapshot {
-    pub fn new(parsed: Result<Located<Module>, LocationError>) -> Self {
+    pub fn new(input: Option<BindingSource>) -> Self {
         Self {
-            parsed,
+            input,
             source: OnceLock::new(),
         }
     }
 
     pub fn source(&self, path: &Path, text: &str) -> Option<Arc<Source>> {
-        self.source
-            .get_or_init(|| {
-                let bindings = SourceBindings::from_bx(text, &self.parsed).ok()?;
-                Some(Arc::new(Source::new(path.to_owned(), bindings)))
-            })
-            .clone()
+        let input = self.input.as_ref()?;
+        let source = self
+            .source
+            .get_or_init(|| Arc::new(Source::new(path.to_owned(), input.bindings(text))));
+        Some(Arc::clone(source))
     }
 }
 
@@ -62,14 +57,7 @@ impl SourceFile for Source {
 impl Source {
     /// Parse a file not already available in a checked BX snapshot.
     pub fn parse(path: PathBuf, text: String) -> Option<Self> {
-        let bindings = if path.extension().is_some_and(|e| e == "x") {
-            let parsed = parse_dslx_outline_with_locations(&text);
-            SourceBindings::from_dslx(text, &parsed)
-        } else {
-            let parsed = parse_module_with_locations(&text);
-            SourceBindings::from_bx(text, &parsed)
-        }
-        .ok()?;
+        let bindings = SourceBindings::parse(&path, text).ok()?;
         Some(Self::new(path, bindings))
     }
 
@@ -78,8 +66,7 @@ impl Source {
         let ranges = {
             let mut position = position_reader(bindings.text());
             bindings
-                .locations()
-                .tokens
+                .token_spans()
                 .iter()
                 .map(|span| LspRange::new(position(span.start), position(span.end)))
                 .collect()
@@ -184,7 +171,7 @@ mod tests {
     use xlsynth_bx::{ImportOptions, analyze_source};
 
     #[test]
-    fn navigation_reuses_the_checked_source_map_even_after_errors() {
+    fn navigation_builds_the_snapshot_once_even_after_errors() {
         let path = Path::new("root.bx");
         for text in [
             "fn f() -> u8 { u8:1 }",
@@ -192,13 +179,10 @@ mod tests {
             "fn f() -> u8 { u8:1 } fn unfinished(",
         ] {
             let check = analyze_source(text, path, &ImportOptions::default(), &BTreeMap::new());
-            let locations = match &check.parsed {
-                Ok(tree) => Arc::clone(&tree.locations),
-                Err(error) => Arc::clone(error.locations.as_ref().expect("partial parse")),
-            };
-            let snapshot = SourceSnapshot::new(check.parsed);
+            let snapshot = SourceSnapshot::new(BindingSource::from_bx(check.parsed).ok());
+            assert!(snapshot.source.get().is_none());
             let file = snapshot.source(path, text).expect("navigable prefix");
-            assert!(Arc::ptr_eq(&locations, file.bindings.locations()));
+            assert!(file.bindings.global("f").is_some());
             assert!(Arc::ptr_eq(&file, &snapshot.source(path, text).unwrap()));
         }
     }
