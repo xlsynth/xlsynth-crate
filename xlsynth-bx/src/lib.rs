@@ -53,7 +53,7 @@ pub use source_bindings::{
 };
 pub use source_diagnostic::{DiagnosticSeverity, SourceDiagnostic};
 pub use source_queries::{
-    DefinitionTarget, ReferenceScope, SourceFile, SourceProvider, SourceQueries,
+    DefinitionTarget, ReferenceMatches, ReferenceScope, SourceFile, SourceProvider, SourceQueries,
 };
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,

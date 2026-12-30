@@ -116,10 +116,10 @@ queries for different roots. The root need not appear in the overlays.
 Analysis, standalone lookup and the BX CLI all search the root's directory
 after the configured paths unless it is already in the search order.
 
-BX answers questions about one analysis at a time. The language server
-owns buffer versions, decides which roots to recheck, and combines answers
-from different roots for workspace queries. It also translates source byte
-ranges to LSP positions.
+BX resolves names in one analysis at a time and can combine reference
+matches for a file across analyses. The language server owns buffer
+versions, decides which roots to recheck or search, and translates source
+byte ranges to LSP positions.
 
 ### Definition queries in one root
 
@@ -246,9 +246,19 @@ file's standalone check: an importing check may know more.
 
 `SourceQueries::refers_to` checks one occurrence in one root. The occurrence
 must belong to that root's parse of the file, but the target can come from
-another check. The declaration token must match in the same file with the
-same text. This lets equivalent parses agree without conflating two files
-with identical contents or two differently edited buffers for a symlink.
+another check. The declaration must have the same byte range in the same
+file with the same text. Token numbers can differ: a DSLX outline splits
+`>>` into two tokens where BX sees one. Comparing file and text also
+keeps distinct files with identical contents and independently edited
+symlink buffers separate.
+
+For a whole file, `target.references_in(&file, include_declaration)`
+collects the candidates once. The caller passes each applicable root's
+`SourceQueries` and its parse of the file to `ReferenceMatches::consider`.
+BX checks that the file and text match before looking up any candidate
+in that parse. `names()` returns each match once, in source order, from
+the original `file`. The caller can stop early when `is_complete()` is
+true: every candidate has matched.
 
 Consider `q.valid` in a generic function `ready<T>`. The library's own check
 may not know the type of `q`, but two callers may both instantiate

@@ -52,18 +52,13 @@ struct Lookup<'a> {
 }
 
 impl Workspace {
-    /// Reuse token IDs only with a parse of the same text in the other root.
-    fn reference_source(&self, root: &Path, path: &Path, current: &str) -> Option<Arc<Source>> {
+    /// Supply the parse and text captured by this particular checking root.
+    fn reference_source(&self, root: &Path, path: &Path) -> Option<Arc<Source>> {
         let checked = self.sources.get(root)?;
-        let (text, syntax) = if root == path {
-            (self.texts.get(root)?, &checked.root)
-        } else {
-            let (text, syntax) = checked.imports.get(path)?;
-            (text, syntax)
-        };
-        if text != current {
-            return None;
+        if root == path {
+            return checked.root.source(path, self.texts.get(root)?);
         }
+        let (text, syntax) = checked.imports.get(path)?;
         syntax.source(path, text)
     }
 
@@ -263,7 +258,7 @@ impl Lookup<'_> {
         include: bool,
         cancelled: impl Fn() -> bool,
     ) -> Vec<Location> {
-        let (Some(decl), Some(scope)) = (target.name(), target.reference_scope()) else {
+        let Some(scope) = target.reference_scope() else {
             return Vec::new();
         };
         let target_file = target.file();
@@ -347,55 +342,37 @@ impl Lookup<'_> {
             let Ok(uri) = Url::from_file_path(&path) else {
                 continue;
             };
-            // Identical text has the same original token IDs across parses.
-            // Resolve each occurrence until one context finds the target.
-            let mut candidates = target
-                .reference_candidates(file.bindings())
-                .filter(|&occurrence| include || occurrence != decl)
-                .map(|occurrence| (occurrence.name_token(), false))
-                .collect::<Vec<_>>();
-            let workspace = self.workspace;
+            let mut matches = target.references_in(&file, include);
+            if cancelled() {
+                return Vec::new();
+            }
+            matches.consider(&mut self.queries(), &file);
+
             // The checker keeps one spelling of a physical import. The
             // selection can reach it by another spelling in the same root.
-            let primary_context = (primary, &file.path);
-            let others = contexts
-                .remove(&identity)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|&context| context != primary_context)
-                .filter_map(|(root, path)| {
-                    Some((root, workspace.reference_source(root, path, file.text())?))
-                });
-            for (root, source) in std::iter::once((primary, Arc::clone(&file))).chain(others) {
+            for (root, path) in contexts.remove(&identity).unwrap_or_default() {
+                if matches.is_complete() {
+                    break;
+                }
                 if cancelled() {
                     return Vec::new();
+                }
+                if (root, path) == (primary, &file.path) {
+                    continue;
                 }
                 self.select_root(root);
                 // A new, higher-priority import can detach an unchanged
                 // file from a caller. Its own syntax remains usable.
-                if (root, &source.path) != primary_context
-                    && root != &source.path
-                    && !self.inputs_current()
-                {
+                if root != path && !self.inputs_current() {
                     continue;
                 }
-                let mut queries = self.queries();
-                for (i, matched) in &mut candidates {
-                    if !*matched
-                        && let Some(occurrence) = source.bindings().name_for_token(*i)
-                        && queries.refers_to(&source, occurrence, &target)
-                    {
-                        *matched = true;
-                    }
-                }
-                if candidates.iter().all(|&(_, matched)| matched) {
-                    break;
+                if let Some(source) = self.workspace.reference_source(root, path) {
+                    matches.consider(&mut self.queries(), &source);
                 }
             }
-            for (i, matched) in candidates {
-                if matched {
-                    locations.push(Location::new(uri.clone(), file.range(i..i + 1)));
-                }
+            for name in matches.names() {
+                let i = name.name_token();
+                locations.push(Location::new(uri.clone(), file.range(i..i + 1)));
             }
         }
         locations
