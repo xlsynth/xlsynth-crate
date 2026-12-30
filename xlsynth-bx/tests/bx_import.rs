@@ -448,7 +448,7 @@ pub block delay(clk, x: u8 @START) -> u8 @SAVED { reg q: u8; q := x; q }
 use stages;
 const START = u32:4;
 const SAVED = u32:6;
-block top(clk, x: u8 @START) -> u8 @SAVED {
+block parent(clk, x: u8 @START) -> u8 @SAVED {
     let q = stages::delay(x);
     reg r: u8; r := q; r
 }
