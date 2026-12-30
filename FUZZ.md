@@ -245,7 +245,7 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dsl
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_array_ranges.rs
 
-Compares exclusive and inclusive array-valued ranges in BX with pinned DSLX. Endpoints vary from zero to 129 bits and include signed crossings through zero, both extrema and carries across bit 63. Direct returns also exercise contextually typed bounds. Signed calls compare shared and distinct hexadecimal bounds. Programs return, pass, index and nest the arrays, construct them from constants or constexpr calls, and instantiate the same function with different bounds. The target compares complete results against DSLX constexpr execution and compiled IR. Empty ranges use the pinned bytecode interpreter because the converter cannot emit an empty array literal. Rejected cases exercise descending ranges, runtime bounds, and incompatible endpoint or result types.
+Compares exclusive and inclusive array-valued ranges in BX with pinned DSLX. Endpoints vary from zero to 129 bits and include signed crossings through zero, both extrema and carries across bit 63. Direct returns also exercise contextually typed bounds. Signed ranges exercise explicitly typed hexadecimal bounds, a shared constant, and a call that rejects two unsized bit patterns. Programs return, pass, index and nest the arrays, construct them from constants or constexpr calls, and instantiate the same function with different bounds. The target compares complete results against DSLX constexpr execution and compiled IR. Empty ranges use the pinned bytecode interpreter because the converter cannot emit an empty array literal. Rejected cases exercise descending ranges, runtime bounds, and incompatible endpoint or result types.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_array_ranges -- -max_len=14 -len_control=0`.
 
@@ -372,7 +372,7 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dsl
 
 Compares `map` in BX blocks and local functions with pinned DSLX typechecking, concrete calls, and compiled IR. Named callbacks exercise local functions, inferred width-parametric DSLX imports, and BX callback parameters. Both `map(xs, f)` and `map(xs, |x| f(x))` in BX must produce DSLX's named-map result for the same arrays or typed ranges, including aggregate elements and results. Invalid cases vary arity, element widths, shadowing, and non-array inputs. For untyped literal arrays and ranges, the target checks the actual DSLX element width when typechecking permits a wider named parameter.
 
-Anonymous callbacks vary bit widths, signedness, nested maps, helper calls, result shapes, and invalid annotations. Runtime inputs exercise captures of parameters, shadowed lets, outer map elements, and counted-loop indices, carries, and local bindings. Module constants exercise compile-time capture evaluation. The target detects lost or misresolved captures, incorrect types, and element reordering. It checks BX rejection against DSLX's executable element width when a wider annotation would change a literal input, a constant callback result, or a captured loop index. A named loop-local literal can acquire the annotated callback result type in BX. That case compares against a DSLX capture declared at the inferred width. In those cases DSLX can accept the annotation while returning narrower values, including through scalar and tuple-destructured aliases. Captured callbacks returning tuple or array literals use result annotations because the pinned typechecker cannot infer their result. Capture-free callbacks with inferred aggregate literals use concrete execution because the converter emits unparsable helper names.
+Anonymous callbacks vary bit widths, signedness, nested maps, helper calls, result shapes, and invalid annotations. Runtime inputs exercise captures of parameters, shadowed lets, outer map elements, and counted-loop indices, carries, and local bindings. Module constants exercise compile-time capture evaluation. The target detects lost or misresolved captures, incorrect types, and element reordering. When callback annotations determine the width of a literal array, range, captured loop index, or loop-local literal in BX, the target compares against explicitly typed DSLX inputs or captures. It separately checks where pinned DSLX accepts the annotation but returns narrower values, including through scalar and tuple-destructured aliases. BX must still reject an unannotated constant callback whose inferred result is narrower than the declared array element. Captured callbacks returning tuple or array literals use result annotations because the pinned typechecker cannot infer their result. Capture-free callbacks with inferred aggregate literals use concrete execution because the converter emits unparsable helper names.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_map_lambda --sanitizer none`.
 
@@ -515,6 +515,21 @@ Bitwise inversion and widening expose stale minimum-width values in lowered IR.
 Conflicting uses must fail for both widths and signedness.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_binding_inference --sanitizer none`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_let_extraction.rs
+
+Compares a BX expression in place and extracted into a fresh, single-use,
+unannotated `let`. Scalar calls, bit builtins, projections and shifts have an
+independent width witness. For arrays the target independently chooses a
+producer (ranges, array literals or conditionals with unsized or typed elements),
+up to two transforms (projections, `array_rev`, or `map` with a named or
+lambda callback), and a consumer (a signed or unsigned result, indexing,
+`array_size`, or a generic shape query). Extraction can occur before, between
+or after transforms, through an alias, or inside a nested scope in a bound.
+Narrow results and unsized bound arithmetic also exercise rejection. The two
+programs must agree on acceptance and, when accepted, on the lowered PIR result.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_let_extraction -- -max_len=6 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_const_assert.rs
 

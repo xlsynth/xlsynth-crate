@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Check BX loop typing and compare lowered folds with their DSLX results.
+
 use super::directed_expr_eval::{
     assert_expr_matches_dslx, assert_expr_matches_dslx_reference, assert_expr_rejected_by_both,
-    compile_dslx_module,
+    assert_let_dimension_matches_dslx, compile_dslx_module,
 };
 use super::expr_eval::{BlockEvaluator, ExpressionEvaluator, bx_source, dslx_source};
 use std::error::Error;
@@ -89,7 +91,7 @@ fn counted_ranges_capture_inputs_and_preserve_iteration_order() -> Result<(), Bo
         }(x)
     "#;
     // x=2, bias=3 gives accumulator values 1, 253, 240.
-    assert_expr_matches_dslx(
+    assert_let_dimension_matches_dslx(
         "x: u8",
         "u8",
         body,
@@ -98,6 +100,31 @@ fn counted_ranges_capture_inputs_and_preserve_iteration_order() -> Result<(), Bo
             IrValue::make_ubits(8, 240)?,
         )],
     );
+    Ok(())
+}
+
+#[test]
+fn loop_range_bounds_but_not_array_iterables_require_const_bindings() -> Result<(), String> {
+    for keyword in ["for", "unroll_for!"] {
+        for range in ["N..u8:4", "u8:0..=N"] {
+            let source = format!(
+                "fn f(x: u8) -> u8 {{ let N = u8:2; {keyword} (i, a) in {range} {{ a + i }}(x) }}"
+            );
+            assert_eq!(
+                check_module(&parse_module(&source)?).unwrap_err(),
+                "fn 'f': compile-time expression captures let binding 'N'; use a const binding or #[allow(local_let_as_const)]",
+                "{source}"
+            );
+            for allowed in [
+                source.replace("let N", "const N"),
+                format!("#[allow(local_let_as_const)]\n{source}"),
+            ] {
+                check_module(&parse_module(&allowed)?).map_err(|e| format!("{allowed}: {e}"))?;
+            }
+        }
+        let body = format!("let xs = [x]; {keyword} (i, a) in xs {{ a + i }}(x)");
+        check_module(&parse_module(&bx_source("x: u8", "u8", &body))?)?;
+    }
     Ok(())
 }
 

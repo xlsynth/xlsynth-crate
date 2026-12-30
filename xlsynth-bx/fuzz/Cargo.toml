@@ -179,6 +179,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_bx_let_extraction"
+path = "fuzz_targets/fuzz_bx_let_extraction.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_bx_dslx_block_port_dimensions"
 path = "fuzz_targets/fuzz_bx_dslx_block_port_dimensions.rs"
 test = false
