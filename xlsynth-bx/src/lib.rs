@@ -17,8 +17,6 @@ mod import_link;
 mod import_structs;
 mod infer_literal;
 pub mod invariant_prover;
-// Keep the experimental IR checker out of compilation until it is ready.
-#[cfg(test)]
 mod ir_timing;
 #[cfg(test)]
 mod ir_timing_tests;
@@ -99,7 +97,7 @@ pub fn parse_module_with_options(
 
 /// Check BX source and its imports in one snapshot. The returned module
 /// carries warnings alongside its checked declarations. Lowering reports
-/// combinational cycles and timing errors deferred by the wire checker.
+/// combinational cycles and checks pipeline stages on the resulting Block IR.
 pub fn check_source_with_options(
     source: &str,
     options: &ImportOptions<'_>,

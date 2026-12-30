@@ -465,8 +465,8 @@ mod tests {
                 "extern block 'foo': duplicate name 'x'",
             ),
             (
-                "pub block stage(clk, x: u8) -> u8 @1 { x }",
-                "block 'stage': expected cycle 1, got cycle 0",
+                "pub block stage(clk, x: u8) -> u8 @(missing: 1) { x }",
+                "block 'stage': unknown output port 'missing' in cycle annotation",
             ),
             (
                 "pub fn a(x: u8) -> u8 { a(x) }",

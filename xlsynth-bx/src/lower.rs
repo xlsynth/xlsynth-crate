@@ -382,8 +382,17 @@ fn lower_checked_module(
                 LowerError,
             )
         })?;
-        if let Some(error) = &block.timing_error {
-            return Err(format!("block '{}': {error}", block.name).into());
+        if block.output_cycles.is_some() {
+            let Some(PackageMember::Block(ir)) = destination.batch.package().members.last() else {
+                unreachable!("just appended a block");
+            };
+            crate::ir_timing::check_block(ir, block).map_err(|error| {
+                if block.is_invariant {
+                    format!("invariant '{}': {error}", block.source_name)
+                } else {
+                    format!("block '{}': {error}", block.name)
+                }
+            })?;
         }
     }
     let assertions = destination.assertions;

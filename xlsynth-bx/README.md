@@ -2348,6 +2348,12 @@ An output annotation such as `-> u8 @1` opts a block into stage checking. Data
 inputs default to `@0`. An input annotation such as `r: u8 @1` says the caller
 already supplies that input at stage 1.
 
+The frontend resolves stage constants and checks port names. Lowering checks
+the data paths on verified Block IR before optimization, including operations
+whose results are unused. Use `compile` or `lower_module` for that check.
+`check_module` alone does not inspect the data paths. Blocks without an
+output annotation skip this pass.
+
 A stage can also name an earlier BX module constant. For example, these
 annotations give the input stage 2 and the registered output stage 3.
 
@@ -2361,7 +2367,6 @@ block delay(clk, x: u8 @INPUT) -> u8 @SAVED {
 }
 ```
 
-The same names work in per-port annotations such as `@(live: INPUT, saved: SAVED)`.
 The constant must be an unsigned integer whose value fits in `u64`. BX treats
 `bool` and `u1` alike here, so `false` gives stage 0 and `true` gives stage 1.
 Put arithmetic or calls to pure BX helpers in the constant initializer.
@@ -2382,7 +2387,7 @@ block add_held(clk, en: bool @0, x: u8 @0, r: u8 @1) -> u8 @1 {
 }
 ```
 
-The checker follows the output back to its inputs. A `let` adds zero stages,
+The checker propagates stages from inputs to outputs. A `let` adds zero stages,
 combinational operands must align, and a register adds one stage. Each write
 guard must align with the data at the write edge, including enclosing guards
 in nested `if` statements. In the example, `q` and `r` are both at stage 1.
@@ -2408,90 +2413,18 @@ does not prove that they belong to the same transaction. A stage-1 output can
 also come from a stage-1 input rather than a register inside the block, and a
 constant can fit any stage.
 
-The checker follows names, unary and binary operators, casts, `if` and `match`
-expressions, and struct and tuple construction and field reads. A scalar
-literal such as `u8:7` can be used at any stage. With `const A = [u8:7];`,
-`A` can also be used at any stage because BX evaluates the constant before
-checking timing. Returning `[u8:7]` directly leaves an array expression whose
-stage BX cannot infer yet. Array indexing has the same limitation. For
-`x: u8[2]`, returning `x[u1:0]` gives `cannot infer output cycle for this expression` even though the index is constant.
+A register still needs a capture stage, even when its value is unused.
+For example, `q := u8:7;` has no input stage to count from. In
+`if en { q := u8:7; }`, `en @2` makes `q` available at stage 3.
 
-A uniform result such as `-> Ports @1` checks every output port at stage 1.
-For different stages, use `-> Ports @(live: 0, saved: 1)` and list every
-output port. A tuple's port names are `out_0`, `out_1`, and so on. A field
-read such as `p.saved` follows that field's driver. Each aggregate input
-supplies a single stage shared by its fields.
+The checker supports scalar arithmetic, logic, selects and registers. Other
+operations, including tuple projections and array indexing, report an error.
 
-A whole registered struct or tuple is checked field by field. For example,
-with `x: u8 @0` and `q := Payload { data: x, tag: u8:7 };`, `q.data` is
-`@1`. The literal supplies no stage for `q.tag`, so forwarding all of `q`
-cannot establish `@1`. If an `@0` enable guards that write, it supplies the
-stage for capturing the tag and both fields are `@1`.
-
-Each child instance uses one offset to translate its stages into the parent's
-stages. For a child with `x @0`, `r @1`, and an output at `@1`, connecting
-`x` at parent stage 4 sets the offset to 4. Connecting `r` at stage 5 then
-passes and the output is at stage 5. Connecting `r` at stage 4 fails. A
-second instance of the same child can start at a different stage.
-
-A constant argument fits any stage. At least one argument with a known stage
-must set the offset, and the checker must be able to follow the other
-arguments. A child without an output annotation supplies no stage to its
-caller, even if its inputs are annotated. An extern block also supplies no stage.
-Register feedback such as `q := q + x;` is legal BX. Following a timed
-output back through that feedback currently produces a diagnostic.
-
-#### Output stages by case
-
-An output can name a pure BX function that returns the expected stage for
-each combination of control inputs. The checker evaluates the function at
-compile time and checks each case separately:
-
-```text
-enum Op : u1 { Fast = 0, Slow = 1 }
-
-fn stage(op: Op) -> u32 {
-    match op {
-        Op::Fast => u32:1,
-        Op::Slow => u32:2,
-    }
-}
-
-block pulse(clk, op: Op) -> bool @stage(op) {
-    reg fast_q: bool;
-    reg slow_q: bool;
-    reg slow_qq: bool;
-    fast_q := op == Op::Fast;
-    slow_q := op == Op::Slow;
-    slow_qq := slow_q;
-    fast_q | slow_qq
-}
-```
-
-For Fast, `fast_q` is true at stage 1, so the OR is true at stage 1.
-For Slow, `slow_qq` is true at stage 2, so it is true at stage 2.
-This example allows pulses from different operations to overlap.
-The OR can also feed a fixed-stage child: a one-cycle tail would move those
-two stages to 2 and 3, respectively.
-
-Case checking does not prove that operations can safely share a resource. If
-Slow reaches a shared tail at stage 6 and Fast reaches it at stage 3, issuing
-Fast three clocks after Slow sends both to the tail on the same clock. Their
-individual stage annotations can still pass. Ruling out that collision needs
-a separate constraint or proof about when operations may issue.
-
-A `match` or `if` selecting data still requires its selector and selected
-data to align. A stage-0 opcode cannot select stage-1 data. A guarded register
-keeps its stage when disabled, but the checker cannot assume what bits it
-holds. Resettable registers likewise have no exact case value when reset
-could override the write. As with fixed stages, the annotation does not promise
-freshness, validity, or exclusive use of an output.
-
-Controls must be block input ports of Boolean, enum, or small unsigned bit
-type. The checker limits their combined domain to 64 hardware encodings,
-including unnamed enum encodings, since a port or runtime cast can supply
-those values. Case-dependent child outputs do not yet expose a timing
-interface to their callers.
+Stage checking is local to one block. Instances of child blocks are not
+supported inside a timed block. Stages must be fixed and feed-forward. An
+annotated block with register feedback such as `q := q + x;` or a
+case-dependent output such as `@stage(op)` is rejected. Unannotated blocks
+can still use feedback.
 
 #### Related work
 

@@ -352,8 +352,8 @@ pub struct CheckedBlock {
     /// Type-checked observability declarations, in source order. These do not
     /// establish that invalid data is unobservable.
     pub validity: Vec<ValidityRule<CheckedValidityPath>>,
-    /// Timing error to report after verifying a block with deferred wires.
-    pub timing_error: Option<String>,
+    /// Only the first physical output of an invariant is its predicate.
+    pub(crate) is_invariant: bool,
     /// Clocked testbench bindings whose assertions are observed at a
     /// procedural step, indexed by binding name to Boolean output ordinal.
     pub(crate) sampled_checks: BTreeMap<String, usize>,

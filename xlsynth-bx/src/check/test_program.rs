@@ -210,7 +210,7 @@ impl<'m> BodyChecker<'_, 'm> {
             result,
             output_cycles: None,
             validity: Vec::new(),
-            timing_error: None,
+            is_invariant: false,
             sampled_checks: ports.sampled_checks,
             statements,
             output,
