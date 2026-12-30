@@ -577,6 +577,30 @@ fn stable_round_robin_flow_mux_orders_words_and_bounds_waiting() -> Result<(), B
 }
 
 #[test]
+fn round_robin_crossbar_tracks_each_destination_independently() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_xbar_rr_invariant",
+        &[
+            "default_passthrough",
+            "direct",
+            "demux_only",
+            "pop_only",
+            "both",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn round_robin_crossbar_ignores_idle_words_and_destinations() -> Result<(), Box<dyn Error>> {
+    prove_validity(
+        "flow_xbar_rr_validity",
+        &["idle_sources"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn weighted_lru_flow_mux_counts_only_accepted_transfers() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "flow_mux_weighted_lru_invariant",
