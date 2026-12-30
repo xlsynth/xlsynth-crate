@@ -2402,6 +2402,10 @@ does not prove that they belong to the same transaction. A stage-1 output can
 also come from a stage-1 input rather than a register inside the block, and a
 constant can fit any stage.
 
+A register still needs a capture stage, even when its value is unused.
+For example, `q := u8:7;` has no input stage to count from. In
+`if en { q := u8:7; }`, `en @2` makes `q` available at stage 3.
+
 The checker supports scalar arithmetic, logic, selects and registers. Other
 operations, including tuple projections and array indexing, report an error.
 

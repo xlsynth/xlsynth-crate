@@ -8541,7 +8541,7 @@ block b(clk, en: bool, x: u8, late_en: bool @1, y: u8 @1)
             let timed = source.replace("-> u8", "-> u8 @1");
             assert_eq!(
                 check_timing(&timed).unwrap_err(),
-                "block 'b': register feedback is unsupported in timed blocks"
+                "block 'b': feedback is unsupported in timed blocks"
             );
         }
     }
