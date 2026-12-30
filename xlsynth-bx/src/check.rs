@@ -14,8 +14,8 @@ use xlsynth_pir::{IrBits, IrValue};
 use crate::ImportOptions;
 use crate::ast::{
     BinaryOp, BindingName, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock,
-    ExternFn, ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm,
-    MatchPattern, Module, NodeLocation, OutputCycles, Param, SourceNode, SourcePosition,
+    ExternFn, ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, LocatedName,
+    MatchArm, MatchPattern, Module, NodeLocation, OutputCycles, Param, SourceNode, SourcePosition,
     SourceSpan, StatementOrigin, Stmt, StructArgument, StructDef, StructLiteralArgs, StructSplat,
     Type, UnaryOp, WidthSliceType,
 };
@@ -2059,6 +2059,13 @@ impl BlockPortLayout {
     }
 }
 
+/// The lowered tuple slot and the source field it implements, if named.
+struct FieldProjection<'a> {
+    index: usize,
+    ty: &'a Type,
+    declaration: Option<&'a NodeLocation>,
+}
+
 impl StructTable<'_> {
     /// Validate a definition after its dependencies and index it for field
     /// selection.
@@ -2104,7 +2111,7 @@ impl StructTable<'_> {
     }
 
     /// Resolve a source selector to its physical tuple index and member type.
-    fn field<'a>(&'a self, ty: &'a Type, name: &str) -> Result<(usize, &'a Type), String> {
+    fn field<'a>(&'a self, ty: &'a Type, name: &str) -> Result<FieldProjection<'a>, String> {
         match ty {
             Type::Tuple(items) => {
                 let index: usize = name
@@ -2113,7 +2120,11 @@ impl StructTable<'_> {
                 let ty = items
                     .get(index)
                     .ok_or_else(|| format!("tuple field {index} out of bounds"))?;
-                Ok((index, ty))
+                Ok(FieldProjection {
+                    index,
+                    ty,
+                    declaration: None,
+                })
             }
             Type::Named(s) => self
                 .definition(s)?
@@ -2121,7 +2132,11 @@ impl StructTable<'_> {
                 .iter()
                 .enumerate()
                 .find(|(_, p)| p.name == name)
-                .map(|(index, field)| (index, &field.ty))
+                .map(|(index, field)| FieldProjection {
+                    index,
+                    ty: &field.ty,
+                    declaration: Some(&field.location),
+                })
                 .ok_or_else(|| format!("unknown field '{s}.{name}'")),
             other => Err(format!("cannot project field '{name}' from {other}")),
         }
@@ -6116,9 +6131,19 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     }
 
     /// Project a tuple element or named struct field from a value.
-    fn project_field(&mut self, value: &Expr, name: &str) -> Result<(Type, K), String> {
+    fn project_field(&mut self, value: &Expr, selector: &LocatedName) -> Result<(Type, K), String> {
         let v = self.expr(value, None)?;
-        let (index, ty) = self.structs.field(&v.ty, name)?;
+        let FieldProjection {
+            index,
+            ty,
+            declaration,
+        } = self.structs.field(&v.ty, &selector.name)?;
+        if let Some(types) = &mut self.binding_types
+            && let Type::Named(owner) = &v.ty
+            && let Some(declaration) = declaration
+        {
+            types.record_field(&selector.location, owner, declaration, ty);
+        }
         Ok((
             ty.clone(),
             K::TupleIndex {
@@ -6504,11 +6529,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     })?;
                 Some((name, ty))
             }
-            Expr::Field { value, name } => {
+            Expr::Field { value, name: field } => {
                 let (binding, Type::Tuple(fields)) = self.reference_type(value)? else {
                     return None;
                 };
-                Some((binding, fields.get(name.parse::<usize>().ok()?)?))
+                Some((binding, fields.get(field.name.parse::<usize>().ok()?)?))
             }
             Expr::Index { value, .. } => {
                 let (binding, Type::Array { element, .. }) = self.reference_type(value)? else {

@@ -21,7 +21,7 @@ use crate::BxWarningKind;
 use crate::ast::{
     BinaryOp, BindingPattern, Block, BlockSource, BodyOrigins, BodySpans, CallSite, CallbackParam,
     ConstDef, EnumDef, EnumMember, Expr, ExternBlock, ExternFn, FoldCallback, ForIterable, ForLoop,
-    ForSyntax, Function, InvariantDecl, InvariantLemma, LetBinding, MapExpr, MatchArm,
+    ForSyntax, Function, InvariantDecl, InvariantLemma, LetBinding, LocatedName, MapExpr, MatchArm,
     MatchPattern, Module, NodeLocation, OutputCycles, Param, ParametricBinding, QuickCheckCases,
     SourceFile, SourcePosition, SourceSpan, StageAnnotation, StatementOrigin, Stmt, StructArgument,
     StructDef, StructParametricKind, StructSplat, TestKind, Type, TypeAlias,
@@ -3662,7 +3662,10 @@ impl<'s> Parser<'s> {
                 receiver.height,
                 Expr::Field {
                     value: Box::new(receiver.value),
-                    name,
+                    name: LocatedName {
+                        location: self.node_location(start, id),
+                        name,
+                    },
                 },
             );
         }
@@ -8940,8 +8943,8 @@ block sample(clk) -> u8[2] {{ map({zero}.data, |x| x) }}
                 panic!("expected a map lambda for {zero}");
             };
             assert!(
-                matches!(&mapped.iterable, ForIterable::Array(Expr::Field { value, name })
-                if name == "data" && matches!(value.as_ref(), Expr::Zero { ty: Type::Applied { name, args }, .. }
+                matches!(&mapped.iterable, ForIterable::Array(Expr::Field { value, name: field })
+                if field.name == "data" && matches!(value.as_ref(), Expr::Zero { ty: Type::Applied { name, args }, .. }
                     if name == "S" && args == &[2, 3]))
             );
         }
@@ -9233,10 +9236,10 @@ fn f(x: s8) -> s8 {
 block b(clk, x: s8) -> s8 { match (x) { _ => { let y = x; y } } }
 "#;
         let module = parse_module(src).unwrap();
-        let Expr::Field { value, name } = &module.functions[0].body else {
+        let Expr::Field { value, name: field } = &module.functions[0].body else {
             panic!("expected projection after match");
         };
-        assert_eq!(name, "0");
+        assert_eq!(field.name, "0");
         let Expr::Match { subject, arms } = value.as_ref() else {
             panic!("expected match expression");
         };
@@ -9297,10 +9300,10 @@ block b(clk, x: s8) -> s8 { match (x) { _ => { let y = x; y } } }
         };
         assert_eq!(subject, runtime_subject);
         assert_eq!(arms, runtime_arms);
-        let Expr::Field { value, name } = &module.blocks[0].output else {
+        let Expr::Field { value, name: field } = &module.blocks[0].output else {
             panic!("expected a projection");
         };
-        assert_eq!(name, "0");
+        assert_eq!(field.name, "0");
         assert!(
             matches!(value.as_ref(), Expr::ConstMatch { arms, .. } if arms[0].patterns.len() == 2)
         );
@@ -9361,10 +9364,10 @@ fn test(x: S) -> u8 {
         let Expr::Match { subject, .. } = &module.functions[0].body else {
             panic!("expected match");
         };
-        let Expr::Field { name, value } = subject.as_ref() else {
+        let Expr::Field { name: field, value } = subject.as_ref() else {
             panic!("expected field projection");
         };
-        assert_eq!(name, "flag");
+        assert_eq!(field.name, "flag");
         let Expr::Struct {
             name,
             fields,
@@ -10794,7 +10797,9 @@ fn pack(x: Sample) -> (u8, u8) { (x.to_bits(), to_bits(x)) }
         )?;
         assert!(module.structs[0].public && module.structs[0].derives_to_bits);
         assert!(!module.structs[1].derives_to_bits);
-        assert!(matches!(&module.functions[0].body, Expr::Field { name, .. } if name == "to_bits"));
+        assert!(
+            matches!(&module.functions[0].body, Expr::Field { name: field, .. } if field.name == "to_bits")
+        );
         let Expr::Tuple(values) = &module.functions[1].body else {
             panic!("expected a pair");
         };
@@ -10835,10 +10840,10 @@ block ordinary(clk, x: u8) -> u8 { S::from_bits(x) }
         let Expr::Tuple(values) = &module.functions[1].body else {
             panic!("expected three calls");
         };
-        let Expr::Field { value, name } = &values[0] else {
+        let Expr::Field { value, name: field } = &values[0] else {
             panic!("expected a field projection");
         };
-        assert_eq!(name, "from_bits");
+        assert_eq!(field.name, "from_bits");
         for (call, target) in [(value.as_ref(), "S"), (&module.functions[2].body, "T")] {
             assert!(matches!(call, Expr::TypeBuiltin { name, types, args }
                 if name == "from_bits" && types == &[Type::Named(target.into())]
@@ -11022,7 +11027,7 @@ block wrapper(clk, xs: u8[2]) -> u8 {
             matches!(&fold.syntax, ForSyntax::Counted(Some((Type::Tuple(items), Type::Tuple(carry)))) if items.len() == 3 && carry.len() == 2)
         );
         assert!(
-            matches!(&fold.iterable, ForIterable::Array(Expr::Field { name, .. }) if name == "1")
+            matches!(&fold.iterable, ForIterable::Array(Expr::Field { name: field, .. }) if field.name == "1")
         );
         assert!(matches!(fold.body, Expr::Scope { .. }));
         let Expr::For(fold) = &module.blocks[0].output else {
@@ -11119,7 +11124,7 @@ block wrapper(clk, xs: u8[2]) -> u8 {
         assert_eq!(fold.annotation, Some((byte.clone(), array.clone())));
         assert!(matches!(&fold.iterable, ForIterable::Range {
             start: Expr::Field { name: start, .. }, limit: Expr::Field { name: limit, .. }, inclusive: false
-        } if start == "0" && limit == "1"));
+        } if start.name == "0" && limit.name == "1"));
         let [
             Stmt::Let {
                 name: binding,
@@ -11427,7 +11432,7 @@ block delay(clk, x: u8) -> u8 { reg q: u8; q := x; q }
             let source = format!("block b(clk, pair: (u8, u8)) -> u8 {{ pair.{spelling} }}");
             let module = parse_module(&source).unwrap();
             assert!(
-                matches!(&module.blocks[0].output, Expr::Field { name, .. } if name == "1"),
+                matches!(&module.blocks[0].output, Expr::Field { name: field, .. } if field.name == "1"),
                 "{spelling}"
             );
         }

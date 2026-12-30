@@ -19,7 +19,9 @@ use lsp_types::{
 };
 use serde_json::json;
 use walkdir::WalkDir;
-use xlsynth_bx::{EditorImport, EditorResolver, editor_file_identity};
+use xlsynth_bx::{
+    EditorDefinition, EditorFieldSelection, EditorImport, EditorResolver, editor_file_identity,
+};
 
 use super::index::{DeclarationKind, EditorBinding};
 use super::symbols::Source;
@@ -98,8 +100,9 @@ impl Workspace {
                 Some(json!(target.location()?))
             }),
             GotoTypeDefinition::METHOD => serde_json::from_value(params).map(|p| {
-                let (target, _) = lookup.selection(p)?;
-                Some(json!(lookup.ty(target, 0)?.location()?))
+                let (file, i) = lookup.occurrence(p)?;
+                let ty = lookup.receiver(&file, i, 0).filter(|t| t.id.is_some())?;
+                Some(json!(ty.location()?))
             }),
             HoverRequest::METHOD => serde_json::from_value(params).map(|p| {
                 let (target, range) = lookup.selection(p)?;
@@ -135,11 +138,16 @@ impl<'a> Lookup<'a> {
         self.source(&path, None)
     }
 
-    fn selection(&mut self, p: TextDocumentPositionParams) -> Option<(Target, Range)> {
+    fn occurrence(&mut self, p: TextDocumentPositionParams) -> Option<(Arc<Source>, usize)> {
         let file = self.open(&p.text_document.uri)?;
         let i = file.at(p.position)?;
         let (root, _) = self.workspace.texts.get_key_value(&file.path)?;
         self.resolver = EditorResolver::new(root, &self.workspace.texts);
+        Some((file, i))
+    }
+
+    fn selection(&mut self, p: TextDocumentPositionParams) -> Option<(Target, Range)> {
+        let (file, i) = self.occurrence(p)?;
         Some((self.resolve(&file, i, 0)?, file.range(i..i + 1)))
     }
 
@@ -190,14 +198,18 @@ impl<'a> Lookup<'a> {
         current.then_some(checked)
     }
 
-    /// Both tokens must belong to the check that supplied the binding type.
+    /// Both tokens must belong to the check that supplied the answer.
     /// In particular, `source` may have fallen back to a newer disk parse.
-    fn checked_type(&mut self, file: &Arc<Source>, id: usize) -> Option<Target> {
-        let checked = self.current_check()?;
-        if !checked.contains(file) {
-            return None;
-        }
-        let definition = checked.binding_types.definition_at(&file.path, id)?;
+    fn checked_source(&mut self, file: &Arc<Source>) -> Option<&'a CheckedSources> {
+        self.current_check()
+            .filter(|checked| checked.contains(file))
+    }
+
+    fn checked_target(
+        &mut self,
+        checked: &CheckedSources,
+        definition: &EditorDefinition,
+    ) -> Option<Target> {
         let file = self.source(&definition.file, None)?;
         checked.contains(&file).then_some(Target {
             file,
@@ -205,28 +217,52 @@ impl<'a> Lookup<'a> {
         })
     }
 
-    /// Prefer the checked type of a binding. Written types and initializer
-    /// names still work for incomplete edits, unchecked files and DSLX
-    /// declarations.
-    fn ty(&mut self, target: Target, depth: usize) -> Option<Target> {
+    /// Look up the selector itself: a receiver like `xs[0]` has no name.
+    /// Avoid validating disk inputs for unrelated identifiers in a search.
+    fn checked_field(
+        &mut self,
+        file: &Arc<Source>,
+        i: usize,
+    ) -> Option<(&'a CheckedSources, &'a EditorFieldSelection)> {
+        let snapshot = self.workspace.sources.get(&self.root)?;
+        let field = snapshot.binding_types.field_at(&file.path, i)?;
+        Some((self.checked_source(file)?, field))
+    }
+
+    /// A member belongs to a module or a value's type. Query the type at
+    /// the use first: a generic field's declaration only gives its template.
+    fn receiver(&mut self, file: &Arc<Source>, i: usize, depth: usize) -> Option<Target> {
         if depth >= MAX_LOOKUP_DEPTH {
             return None;
         }
+        if let Some((checked, field)) = self.checked_field(file, i)
+            && let Some(definition) = checked.binding_types.definition(field.ty.as_ref()?)
+            && let Some(ty) = self.checked_target(checked, definition)
+        {
+            return Some(ty);
+        }
+        let target = self.resolve(file, i, depth)?;
         let file = &target.file;
-        let id = target.id?;
+        let Some(id) = target.id else {
+            return Some(target);
+        };
         let kind = file.index.kind(id);
         if matches!(kind, DeclarationKind::Struct | DeclarationKind::Enum) {
             return Some(target);
         }
         if kind == DeclarationKind::Local
-            && let Some(ty) = self.checked_type(file, id)
+            && let Some(checked) = self.checked_source(file)
+            && let Some(definition) = checked.binding_types.definition_at(&file.path, id)
+            && let Some(ty) = self.checked_target(checked, definition)
         {
             return Some(ty);
         }
+        // Incomplete edits, unchecked files and DSLX declarations can still
+        // follow written types and initializer names.
         let resolved = file
             .type_name(id)
-            .and_then(|i| self.resolve(file, i, depth + 1))
-            .and_then(|t| self.ty(t, depth + 1));
+            .and_then(|i| self.receiver(file, i, depth + 1))
+            .filter(|t| t.id.is_some());
         if resolved.is_none() && kind == DeclarationKind::TypeAlias {
             Some(target)
         } else {
@@ -237,6 +273,12 @@ impl<'a> Lookup<'a> {
     fn resolve(&mut self, file: &Arc<Source>, i: usize, depth: usize) -> Option<Target> {
         if depth >= MAX_LOOKUP_DEPTH {
             return None;
+        }
+        // A known conflict must not fall back to a guess.
+        if let Some((checked, field)) = self.checked_field(file, i)
+            && let Some(target) = self.checked_target(checked, field.definition.as_ref()?)
+        {
+            return Some(target);
         }
         match file.binding(i)? {
             EditorBinding::DefinedHere(id) => Some(Target {
@@ -268,16 +310,15 @@ impl<'a> Lookup<'a> {
             }
             EditorBinding::MemberOf { receiver, method } => {
                 let name = file.word(i);
-                let owner = self.resolve(file, receiver, depth + 1)?;
-                let (file, id) = if owner.id.is_none() {
-                    let id = *owner.file.index.globals.get(name)?;
-                    (owner.file, id)
-                } else {
-                    let ty = self.ty(owner, depth + 1)?;
-                    let id = ty.file.index.member(ty.id?, name, method)?;
-                    (ty.file, id)
+                let owner = self.receiver(file, receiver, depth + 1)?;
+                let id = match owner.id {
+                    None => *owner.file.index.globals.get(name)?,
+                    Some(id) => owner.file.index.member(id, name, method)?,
                 };
-                Some(Target { file, id: Some(id) })
+                Some(Target {
+                    file: owner.file,
+                    id: Some(id),
+                })
             }
         }
     }

@@ -19,7 +19,7 @@ pub struct EditorCheck {
     pub parsed: Result<Located<Module>, LocationError>,
     /// Imported BX syntax belongs to this root's import search context.
     pub imports: BTreeMap<PathBuf, EditorSource>,
-    /// Concrete binding types in this snapshot. Empty if checking failed.
+    /// Binding types and field selections. Empty if checking failed.
     pub binding_types: EditorBindingTypes,
     pub diagnostics: Vec<EditorDiagnostic>,
     /// Paths to watch, including missing import candidates.
@@ -78,19 +78,36 @@ impl EditorDiskInputs {
     }
 }
 
-/// Types of data parameters and `let` bindings in checked BX functions and
-/// blocks. Nominal names are the checker's identities, not display strings.
+/// Types of data parameters, `let` bindings and field selections in checked
+/// BX bodies. Nominal names are the checker's identities, not display strings.
 #[derive(Debug, Default)]
 pub struct EditorBindingTypes {
-    files: BTreeMap<PathBuf, BTreeMap<usize, Option<Type>>>,
-    definitions: BTreeMap<String, EditorTypeDefinition>,
+    files: BTreeMap<PathBuf, FileBindings>,
+    definitions: BTreeMap<String, EditorDefinition>,
 }
 
-/// The original BX struct or enum declaration in this editor snapshot.
+/// Declaration and use tokens are both local to the same source map.
+#[derive(Debug)]
+struct FileBindings {
+    locals: BTreeMap<usize, Option<Type>>,
+    fields: BTreeMap<usize, EditorFieldSelection>,
+}
+
+/// The original BX declaration in this editor snapshot.
 #[derive(Debug, Eq, PartialEq)]
-pub struct EditorTypeDefinition {
+pub struct EditorDefinition {
     pub file: PathBuf,
     pub name_token: usize,
+}
+
+/// A checked selector can name the same field on different specializations
+/// of a struct even when the types of the selected values differ.
+#[derive(Debug)]
+pub struct EditorFieldSelection {
+    /// Absent if the checked uses disagree about the field declaration.
+    pub definition: Option<EditorDefinition>,
+    /// Absent if the checked uses disagree about the concrete result type.
+    pub ty: Option<Type>,
 }
 
 impl EditorBindingTypes {
@@ -98,19 +115,26 @@ impl EditorBindingTypes {
     /// `name_token` from that file's parse. Unchecked bindings and bindings
     /// whose types differ across specializations or iterations return `None`.
     pub fn get(&self, file: &Path, name_token: usize) -> Option<&Type> {
-        self.files.get(file)?.get(&name_token)?.as_ref()
+        self.files.get(file)?.locals.get(&name_token)?.as_ref()
+    }
+
+    /// Query a named field by the token after the dot, not the receiver or
+    /// declaration. Unchecked selectors, tuple indices and selections on
+    /// imported DSLX structs have no BX field information.
+    pub fn field_at(&self, file: &Path, selector: usize) -> Option<&EditorFieldSelection> {
+        self.files.get(file)?.fields.get(&selector)
     }
 
     /// Resolve a parameter or local binding's checked type to its original
     /// BX declaration, using the binding's name token in this snapshot.
-    pub fn definition_at(&self, file: &Path, name_token: usize) -> Option<&EditorTypeDefinition> {
+    pub fn definition_at(&self, file: &Path, name_token: usize) -> Option<&EditorDefinition> {
         self.definition(self.get(file, name_token)?)
     }
 
     /// Look up a checked type from this snapshot. Specializations point to
     /// their template and aliases to the underlying BX declaration. Primitive,
     /// structural and imported DSLX types have no BX definition.
-    pub fn definition(&self, ty: &Type) -> Option<&EditorTypeDefinition> {
+    pub fn definition(&self, ty: &Type) -> Option<&EditorDefinition> {
         match ty {
             Type::Named(name) | Type::Enum { name, .. } => self.definitions.get(name),
             _ => None,
@@ -120,15 +144,21 @@ impl EditorBindingTypes {
     pub(crate) fn insert_definition(&mut self, name: &str, file: &Path, name_token: usize) {
         self.definitions.insert(
             name.to_owned(),
-            EditorTypeDefinition {
+            EditorDefinition {
                 file: file.to_owned(),
                 name_token,
             },
         );
     }
 
-    pub(crate) fn insert(&mut self, file: &Path, bindings: BTreeMap<usize, Option<Type>>) {
-        self.files.insert(file.to_owned(), bindings);
+    pub(crate) fn insert(
+        &mut self,
+        file: &Path,
+        locals: BTreeMap<usize, Option<Type>>,
+        fields: BTreeMap<usize, EditorFieldSelection>,
+    ) {
+        self.files
+            .insert(file.to_owned(), FileBindings { locals, fields });
     }
 }
 

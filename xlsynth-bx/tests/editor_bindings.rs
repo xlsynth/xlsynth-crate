@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Editor clients look up parameter and local types by declaration token in
+//! Editor clients query binding declarations and field uses by token in
 //! the source snapshot that supplied the syntax.
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use xlsynth_bx::ast::Type;
+use xlsynth_bx::ast::{Expr, Type};
 use xlsynth_bx::{EditorSeverity, ImportOptions, check_editor_source};
 
 const U1: Type = Type::Bits {
@@ -146,7 +146,8 @@ fn specializations_must_agree_on_each_binding_independently() -> Result<(), Stri
 
 #[test]
 fn a_failed_check_publishes_no_types_even_for_earlier_bodies() -> Result<(), String> {
-    let source = r#"fn good(x: u8) -> u8 { let y = x; y }
+    let source = r#"struct Packet { data: u8 }
+fn good(x: Packet) -> u8 { let y = x.data; y }
 fn bad() -> u8 { let flag = true; flag }"#;
     let path = Path::new("root.bx");
     let check = check_editor_source(source, path, &ImportOptions::default(), &BTreeMap::new());
@@ -154,6 +155,81 @@ fn bad() -> u8 { let flag = true; flag }"#;
     assert_eq!(check.diagnostics[0].severity, EditorSeverity::Error);
     let map = check.parsed?.locations;
     assert!((0..map.tokens.len()).all(|id| check.binding_types.get(path, id).is_none()));
+    assert!((0..map.tokens.len()).all(|id| check.binding_types.field_at(path, id).is_none()));
+    Ok(())
+}
+
+#[test]
+fn field_declaration_and_result_type_agree_independently() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root.bx");
+    let library = dir.path().join("reader.bx");
+    let a = dir.path().join("a.bx");
+    let b = dir.path().join("b.bx");
+    // Identical declaration tokens in different files are distinct fields.
+    let packet = "pub struct Packet { data: u8 }";
+    let reader = r#"pub struct Wrap<T> { item: T }
+pub fn read<T>(w: Wrap<T>) -> u8 { w.item.data }"#;
+    let open = BTreeMap::from([
+        (library.clone(), reader.to_owned()),
+        (a.clone(), packet.to_owned()),
+        (b.clone(), packet.to_owned()),
+    ]);
+    let first = r#"use reader;
+use a;
+fn one(w: reader::Wrap<a::Packet>) -> u8 { reader::read(w) }"#;
+    let both =
+        format!("{first}\nuse b; fn two(w: reader::Wrap<b::Packet>) -> u8 {{ reader::read(w) }}");
+    // A reflected DSLX field has no BX source site. It must still count
+    // against agreement with a::Packet.data.
+    std::fs::write(dir.path().join("wire.x"), packet)?;
+    let mixed = both.replace("use b;", "use wire as b;");
+    for (source, shared) in [
+        (first, false),
+        (both.as_str(), true),
+        (mixed.as_str(), true),
+    ] {
+        let check = check_editor_source(source, &root, &ImportOptions::default(), &open);
+        assert_eq!(check.diagnostics, []);
+        let tree = check.imports[&library].parsed.as_ref().unwrap();
+        let Expr::Field { name: outer, value } = &tree.value.functions[0].body else {
+            panic!("expected .data");
+        };
+        let Expr::Field { name: inner, .. } = value.as_ref() else {
+            panic!("expected .item");
+        };
+        let types = &check.binding_types;
+        let item = types
+            .field_at(&library, inner.location.as_ref().unwrap().name_token)
+            .unwrap();
+        let data = types
+            .field_at(&library, outer.location.as_ref().unwrap().name_token)
+            .unwrap();
+        let field = tree.value.structs[0].fields[0].location.as_ref().unwrap();
+        let definition = item.definition.as_ref().unwrap();
+        assert_eq!(definition.file, library);
+        assert_eq!(definition.name_token, field.name_token);
+        assert_eq!(data.ty, Some(U8));
+        if shared {
+            assert_eq!(item.ty, None);
+            assert_eq!(data.definition, None);
+        } else {
+            let packet = &check.imports[&a].parsed.as_ref().unwrap().value.structs[0];
+            let packet_type = types.definition(item.ty.as_ref().unwrap()).unwrap();
+            assert_eq!(packet_type.file, a);
+            assert_eq!(
+                packet_type.name_token,
+                packet.location.as_ref().unwrap().name_token
+            );
+            let definition = data.definition.as_ref().unwrap();
+            assert_eq!(definition.file, a);
+            assert_eq!(
+                definition.name_token,
+                packet.fields[0].location.as_ref().unwrap().name_token
+            );
+        }
+    }
     Ok(())
 }
 
@@ -381,6 +457,19 @@ fn f() -> bool { read(Pair { left: project((1, u8:0)), right: zero!() }, u8:1) }
 
     // Reusing the cached function signature must recover both calls too.
     let reused = format!("{source}\nfn g(bit: u1) -> u1 {{ project((bit, u8:0)) }}");
+    // Only a committed use of leaf can publish x.valid and copy.valid.
+    let path = Path::new("root.bx");
+    for (program, expected) in [(source, 0), (&reused, 2)] {
+        let check = check_editor_source(program, path, &ImportOptions::default(), &BTreeMap::new());
+        assert_eq!(check.diagnostics, []);
+        let map = check.parsed?.locations;
+        let count = (0..map.tokens.len())
+            .filter(|&id| {
+                map.word(program, id) == "valid" && check.binding_types.field_at(path, id).is_some()
+            })
+            .count();
+        assert_eq!(count, expected);
+    }
     assert_eq!(
         observed_types(&reused)?,
         [

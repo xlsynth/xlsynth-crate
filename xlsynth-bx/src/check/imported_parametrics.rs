@@ -400,7 +400,7 @@ impl BodyChecker<'_, '_> {
                     .map(|(i, ty)| {
                         let field = Expr::Field {
                             value: Box::new(expr.clone()),
-                            name: i.to_string(),
+                            name: i.to_string().into(),
                         };
                         self.bound_aggregate_evidence(&field, ty, child, origins)
                     })

@@ -47,9 +47,9 @@ pub(super) fn check(
         };
         let mut indices = Vec::with_capacity(path.fields.len());
         for field in &path.fields {
-            let (index, member) = structs.field(ty, field).map_err(|e| error(path, &e))?;
-            indices.push(index);
-            ty = member;
+            let projection = structs.field(ty, field).map_err(|e| error(path, &e))?;
+            indices.push(projection.index);
+            ty = projection.ty;
         }
         Ok(CheckedValidityPath {
             root,

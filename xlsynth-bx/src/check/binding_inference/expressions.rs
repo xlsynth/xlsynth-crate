@@ -970,12 +970,13 @@ impl BindingInference<'_, '_> {
                 self.expr(index, None);
                 self.value_member(arr, Member::Element)
             }
-            Expr::Field { value, name } => {
+            Expr::Field { value, name: field } => {
                 let tuple = self.expr(value, binding);
-                let field = name
+                let field = field
+                    .name
                     .parse()
                     .map(Member::Tuple)
-                    .unwrap_or_else(|_| Member::Field(name.clone()));
+                    .unwrap_or_else(|_| Member::Field(field.name.clone()));
                 self.value_member(tuple, field)
             }
             Expr::MethodCall { name, args, .. } => {

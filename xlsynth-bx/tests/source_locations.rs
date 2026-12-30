@@ -182,8 +182,10 @@ block parent(clk) -> bool {
 }
 
 #[test]
-fn let_locations_do_not_leak_into_dimension_display() -> Result<(), String> {
+fn source_locations_do_not_leak_into_dimension_display() -> Result<(), String> {
     for dimension in [
+        "p.count",
+        "({ let n = p.count; n })",
         r#"({
     /// Element count.
     let n = u32:2;
@@ -372,6 +374,18 @@ fn read(p: Packet) -> u8 {
             ("q", "copy", true),
             ("(q.copy())", "value", false)
         ]
+    );
+    let Expr::Scope { result, .. } = &parsed.value.functions[1].body else {
+        panic!("expected let scope");
+    };
+    let Expr::Field { name: selector, .. } = result.as_ref() else {
+        panic!("expected a field projection");
+    };
+    let site = selector.location.as_ref().unwrap();
+    assert_eq!(map.word(source, site.name_token), "value");
+    assert_eq!(
+        &source[site.extent.start..site.extent.end],
+        "(q.copy()).value"
     );
     Ok(())
 }
