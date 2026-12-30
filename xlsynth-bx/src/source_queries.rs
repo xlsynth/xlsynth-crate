@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::{
-    ImportSpec, MemberSelection, NameRef, ResolvedImport, SemanticFacts, SourceBinding,
-    SourceBindings, SourceDefinition, source_file_identity,
+    DeclarationForm, ImportSpec, MemberSelection, NameRef, ResolvedImport, SemanticFacts,
+    SourceBinding, SourceBindings, SourceDefinition, source_file_identity,
 };
 
 /// One immutable parse, with the path used to look up its semantic facts.
@@ -74,26 +74,16 @@ impl<F: SourceFile> DefinitionTarget<F> {
     /// Bound a search for this declaration. A whole module has no declared
     /// name in the destination file to search for.
     pub fn reference_scope(&self) -> Option<ReferenceScope> {
-        let name = self.name()?;
-        let decl = self
-            .file
-            .bindings()
-            .locations()
-            .declarations
-            .get(&name.name_token())?;
-        if decl.public {
+        let decl = self.name()?.declaration()?;
+        if decl.is_public() {
             return Some(ReferenceScope::CrossFile);
         }
-        let Some(owner) = name.declaring_type() else {
-            return Some(ReferenceScope::FileLocal);
-        };
-        if decl.parent == Some(owner.name_token()) {
+        Some(match decl.form() {
             // A public alias can expose fields and variants of a private type.
-            Some(ReferenceScope::CrossFile)
-        } else {
-            // A method's written parent is an impl, not the declaring type.
-            Some(ReferenceScope::FileLocalWithCallers)
-        }
+            DeclarationForm::Field | DeclarationForm::Variant => ReferenceScope::CrossFile,
+            DeclarationForm::Method => ReferenceScope::FileLocalWithCallers,
+            _ => ReferenceScope::FileLocal,
+        })
     }
 }
 
@@ -240,8 +230,8 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
         let Some(decl) = target.name() else {
             return Some(target);
         };
-        let keyword = decl.declaration_keyword();
-        if matches!(keyword, Some("struct" | "enum")) {
+        let form = decl.declaration()?.form();
+        if matches!(form, DeclarationForm::Struct | DeclarationForm::Enum) {
             return Some(target);
         }
         if let Some(facts) = self.facts
@@ -259,7 +249,7 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
             .or_else(|| decl.initializer_name())
             .and_then(|name| self.receiver(&target.file, name, depth + 1))
             .filter(|t| t.token.is_some());
-        if resolved.is_none() && keyword == Some("type") {
+        if resolved.is_none() && form == DeclarationForm::TypeAlias {
             Some(target)
         } else {
             resolved

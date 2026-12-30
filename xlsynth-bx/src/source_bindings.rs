@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Resolve names within one parsed source. Imports and member selections
-//! retain the links a caller needs to continue in a particular checking root.
+//! Query written declarations and resolve names within one parsed source.
+//! Imports and member selections retain the links a caller needs to continue
+//! in a particular checking root.
 
 use crate::ast::{
-    BindingScope, Located, LocationError, Module, NameSpans, SourceMap, SourceSpan, UsePath,
+    BindingScope, DeclarationSpans, LeadingComment, Located, LocationError, Module, NameSpans,
+    SourceMap, SourceSpan, UsePath,
 };
 use crate::parser::is_dslx_member_name;
 use crate::{DslxOutline, ImportSpec};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// One written name, tied to the source snapshot that supplied its spelling.
@@ -26,6 +29,129 @@ impl PartialEq for NameRef<'_> {
 }
 
 impl Eq for NameRef<'_> {}
+
+/// The source construct that introduced a declaration, before lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclarationForm {
+    Struct,
+    Enum,
+    TypeAlias,
+    Constant,
+    Function,
+    Block,
+    Extern,
+    Impl,
+    Test,
+    Quickcheck,
+    Invariant,
+    Field,
+    Variant,
+    Method,
+    /// A lexical binding, including a parameter or a destructured local.
+    Binding,
+}
+
+/// One declaration as written, borrowing the same parse as its name.
+#[derive(Clone, Copy)]
+pub struct DeclarationRef<'src> {
+    name: NameRef<'src>,
+    spans: &'src DeclarationSpans,
+}
+
+impl<'src> DeclarationRef<'src> {
+    /// The declared name, or the `impl` keyword for an unnamed impl block.
+    pub fn name(self) -> NameRef<'src> {
+        self.name
+    }
+
+    /// Classify the written declaration, keeping lexical bindings distinct
+    /// from members even when both are nested under a struct.
+    pub fn form(self) -> DeclarationForm {
+        if let Some(owner) = self.name.declaring_type() {
+            if self.spans.parent != Some(owner.token) {
+                return DeclarationForm::Method;
+            }
+            return if owner.declaration().and_then(Self::keyword) == Some("enum") {
+                DeclarationForm::Variant
+            } else {
+                DeclarationForm::Field
+            };
+        }
+        match self.keyword() {
+            Some("struct") => DeclarationForm::Struct,
+            Some("enum") => DeclarationForm::Enum,
+            Some("type") => DeclarationForm::TypeAlias,
+            Some("const") => DeclarationForm::Constant,
+            Some("fn") => DeclarationForm::Function,
+            Some("block") => DeclarationForm::Block,
+            Some("extern") => DeclarationForm::Extern,
+            Some("impl") => DeclarationForm::Impl,
+            Some("test") => DeclarationForm::Test,
+            Some("quickcheck") => DeclarationForm::Quickcheck,
+            Some("invariant") => DeclarationForm::Invariant,
+            _ => DeclarationForm::Binding,
+        }
+    }
+
+    fn keyword(self) -> Option<&'src str> {
+        Some(self.name.source.word(self.spans.keyword?))
+    }
+
+    pub fn is_public(self) -> bool {
+        self.spans.public
+    }
+
+    /// Original significant tokens covering the declaration, including its
+    /// body.
+    pub fn extent(self) -> Range<usize> {
+        self.spans.extent.clone()
+    }
+
+    /// Borrow the exact header, which may end partway through a `>>` token.
+    pub fn signature(self) -> &'src str {
+        let span = self.spans.signature;
+        &self.name.source.text[span.start..span.end]
+    }
+
+    /// Includes ordinary adjacent comments as well as documentation.
+    pub fn leading_comment(self) -> Option<&'src LeadingComment> {
+        self.spans.leading_comment.as_deref()
+    }
+
+    /// The written qualifier of an extern such as `hw` in `hw::load`.
+    pub fn qualifier(self) -> Option<NameRef<'src>> {
+        let source = self.name.source;
+        match source.locations.names.get(&self.name.token)? {
+            NameSpans::Qualified { head } => Some(source.name(*head)),
+            _ => None,
+        }
+    }
+
+    /// The type name written after `impl`, not its resolved declaration.
+    pub fn impl_target(self) -> Option<NameRef<'src>> {
+        if self.keyword() != Some("impl") {
+            return None;
+        }
+        self.name.source.name_for_token(self.spans.annotation?)
+    }
+
+    /// Fields, variants or methods in source order. Each impl has its own
+    /// children even when multiple impls contribute methods to the same type.
+    pub fn children(self) -> impl Iterator<Item = Self> + 'src {
+        let source = self.name.source;
+        source
+            .locations
+            .declarations
+            .range(self.extent())
+            .filter(move |&(token, spans)| {
+                spans.parent == Some(self.name.token) && source.member_owners.contains_key(token)
+            })
+            .map(move |(&token, spans)| Self {
+                name: source.name(token),
+                spans,
+            })
+    }
+}
 
 /// The portion of a name's resolution that does not depend on a checking root.
 pub enum SourceBinding<'src> {
@@ -235,6 +361,19 @@ impl SourceBindings {
         &self.locations
     }
 
+    /// Module items in source order, including impls, tests, and partial
+    /// declarations. Unlike name lookup, iteration preserves duplicates.
+    pub fn items(&self) -> impl Iterator<Item = DeclarationRef<'_>> {
+        self.locations
+            .declarations
+            .iter()
+            .filter(|(_, spans)| spans.parent.is_none() && spans.keyword.is_some())
+            .map(|(&token, spans)| DeclarationRef {
+                name: self.name(token),
+                spans,
+            })
+    }
+
     fn word(&self, i: usize) -> &str {
         self.locations.word(&self.text, i)
     }
@@ -284,10 +423,12 @@ impl<'src> NameRef<'src> {
         Arc::ptr_eq(self.source.locations(), source.locations())
     }
 
-    /// Distinguish a nominal type declaration from an alias or value.
-    pub(crate) fn declaration_keyword(self) -> Option<&'src str> {
-        let decl = self.source.locations.declarations.get(&self.token)?;
-        Some(self.source.word(decl.keyword?))
+    /// The declaration at this name, including locals. Does not resolve uses.
+    pub fn declaration(self) -> Option<DeclarationRef<'src>> {
+        Some(DeclarationRef {
+            name: self,
+            spans: self.source.locations.declarations.get(&self.token)?,
+        })
     }
 
     pub fn text(self) -> &'src str {
@@ -328,7 +469,7 @@ impl<'src> NameRef<'src> {
     /// The nominal name written in a declaration's type or return type.
     /// A destructured binding does not have the type of the whole pattern.
     pub fn written_type(self) -> Option<Self> {
-        let decl = self.source.locations.declarations.get(&self.token)?;
+        let decl = self.declaration()?.spans;
         if let Some(init) = &decl.initializer
             && init.pattern != (self.token..self.token + 1)
         {
@@ -340,13 +481,7 @@ impl<'src> NameRef<'src> {
     /// The outer name of an unannotated single binding's initializer,
     /// e.g. `copy` in `let q = p.copy();`. This is syntax, not a checked type.
     pub fn initializer_name(self) -> Option<Self> {
-        let init = self
-            .source
-            .locations
-            .declarations
-            .get(&self.token)?
-            .initializer
-            .as_ref()?;
+        let init = self.declaration()?.spans.initializer.as_ref()?;
         if init.pattern != (self.token..self.token + 1) || init.annotation.is_some() {
             return None;
         }

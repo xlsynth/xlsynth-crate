@@ -48,7 +48,9 @@ pub use parser::outline::{
 pub use parser::{parse_module, parse_module_with_locations};
 pub use rust_bindings::emit_rust_bindings;
 pub use session::{CompilationSession, ImportStats};
-pub use source_bindings::{NameRef, SourceBinding, SourceBindings};
+pub use source_bindings::{
+    DeclarationForm, DeclarationRef, NameRef, SourceBinding, SourceBindings,
+};
 pub use source_diagnostic::{DiagnosticSeverity, SourceDiagnostic};
 pub use source_queries::{
     DefinitionTarget, ReferenceScope, SourceFile, SourceProvider, SourceQueries,

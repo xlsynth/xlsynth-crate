@@ -3,7 +3,6 @@
 //! Keep checked BX snapshots and their diagnostics current across buffer and
 //! import changes. Reference workers share immutable snapshots, not reports.
 
-mod index;
 mod navigation;
 mod symbols;
 

@@ -79,6 +79,19 @@ pattern's type or initializer to an individual destructured binding.
 These links also work on parsed prefixes; they do not infer types or
 override checked member selections.
 
+### Written declarations
+
+`SourceBindings::items()` visits module declarations in source order.
+Each `DeclarationRef` borrows its name, signature and leading comment from
+the original parse. `NameRef::declaration()` also works for local bindings,
+but does not resolve uses. The same queries work on a parsed prefix.
+
+Iteration and lookup answer different questions. Two `impl Packet` blocks
+are separate items with their own `children()`, even though both contribute
+methods to `Packet`. Duplicate fields remain separate in the written order.
+Parameters and locals are not members. The language server maps these
+source forms to document symbols and formats signatures for hover.
+
 ### Leading comments
 
 The parser shares a declaration's leading comment between its node and
