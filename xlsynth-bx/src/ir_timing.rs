@@ -31,7 +31,8 @@ impl Timing {
         }
     }
 
-    /// Data and enable must meet at the same edge.
+    /// Data and enable must meet at the same edge. Two constants give
+    /// us no input stage to count from, so the capture stage is unknown.
     fn capture(self, register: &str, enable: Self) -> Result<Option<Self>, String> {
         let cycle = match (self, enable) {
             (Self::Cycle(data), Self::Cycle(guard)) if data != guard => {
@@ -73,15 +74,33 @@ impl Value {
     /// The same write enable guards every field in a register.
     fn capture(&self, register: &str, enable: Timing) -> Result<Self, String> {
         match self {
-            Self::Fields(fields) => fields
-                .iter()
-                .map(|field| field.capture(register, enable))
-                .collect::<Result<Vec<_>, _>>()
-                .map(|fields| Self::Fields(fields.into())),
+            Self::Fields(fields) => {
+                let captured = fields
+                    .iter()
+                    .map(|field| field.capture(register, enable))
+                    .collect::<Result<Vec<_>, _>>()?;
+                // Keep readable fields like q.data when q.tag has no stage.
+                // Reject the register itself only if no field has a stage.
+                if captured.iter().all(|field| matches!(field, Self::Untimed)) {
+                    Ok(Self::Untimed)
+                } else {
+                    Ok(Self::Fields(captured.into()))
+                }
+            }
             Self::Wire(data) => Ok(data
                 .capture(register, enable)?
                 .map_or(Self::Untimed, Self::Wire)),
             Self::Untimed => Ok(Self::Untimed),
+        }
+    }
+}
+
+impl OutputCycles {
+    /// Look up the fixed stage promised for one physical output.
+    fn stage_for_port(&self, port: &str) -> Option<u64> {
+        match self {
+            Self::Uniform(stage) => Some(*stage),
+            Self::ByPort(stages) => stages.get(port).copied(),
         }
     }
 }
@@ -124,7 +143,7 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
 
     for group in groups {
         if group.cyclic {
-            return Err("register feedback is unsupported in timed blocks".into());
+            return Err("feedback is unsupported in timed blocks".into());
         }
         let id = group.nodes[0];
         let op = &block.get_node(id).payload;
@@ -164,7 +183,13 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
                     .map(stage)
                     .transpose()?
                     .unwrap_or(Timing::Constant);
-                value(arg).capture(register, guard)?
+                let captured = value(arg).capture(register, guard)?;
+                if matches!(captured, Value::Untimed) {
+                    return Err(format!(
+                        "cannot infer capture cycle for register '{register}'"
+                    ));
+                }
+                captured
             }
             Op::Unop(Unop::Identity, arg) => value(arg).clone(),
             Op::Unop(Unop::Not, arg) if Some(*arg) == active_low_reset_port => {
@@ -207,15 +232,9 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
         } else {
             block.port_name(output)
         };
-        let cycle = match expected {
-            OutputCycles::Uniform(cycle) => *cycle,
-            OutputCycles::ByPort(ports) => *ports
-                .get(name)
-                .ok_or_else(|| format!("missing stage for output '{name}'"))?,
-            OutputCycles::CaseCall { .. } => {
-                return Err("case-dependent output stages are unsupported".into());
-            }
-        };
+        let cycle = expected
+            .stage_for_port(name)
+            .ok_or_else(|| format!("missing stage for output '{name}'"))?;
         let label = if matches!(contract.result, Type::Named(_) | Type::Tuple(_))
             || matches!(expected, OutputCycles::ByPort(_))
         {

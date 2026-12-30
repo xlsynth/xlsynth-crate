@@ -8382,7 +8382,7 @@ block pick(clk, x: u8) -> Ports @(saved: 2, live: 1) {{
         for saved in ["p.saved", "p.live"] {
             assert_eq!(
                 check_pick(saved).unwrap_err(),
-                "block 'pick': register feedback is unsupported in timed blocks"
+                "block 'pick': feedback is unsupported in timed blocks"
             );
         }
     }
@@ -8393,6 +8393,23 @@ block pick(clk, x: u8) -> Ports @(saved: 2, live: 1) {{
         assert_eq!(
             check_tap("@(live: 0, saved: 0)", TAP_PORTS).unwrap_err(),
             "block 'tap': output 'saved': expected cycle 0, got cycle 1"
+        );
+    }
+
+    #[test]
+    fn one_timed_field_is_enough_to_read_that_field() {
+        let source = r#"
+struct Pair { data: u8, tag: u8 }
+block pick(clk, x: u8) -> u8 @1 {
+    reg q: Pair;
+    q := Pair { data: x, tag: u8:7 };
+    q.data
+}
+"#;
+        check_timing(source).unwrap();
+        assert_eq!(
+            check_timing(&source.replace("data: x", "data: u8:1")).unwrap_err(),
+            "block 'pick': cannot infer capture cycle for register 'q'"
         );
     }
 
@@ -8716,7 +8733,7 @@ block capture(clk, en: bool @1, x: u8 @2) -> u8 @3 {
             let timed = source.replace("-> u8", "-> u8 @1");
             assert_eq!(
                 check_timing(&timed).unwrap_err(),
-                "block 'b': register feedback is unsupported in timed blocks"
+                "block 'b': feedback is unsupported in timed blocks"
             );
         }
     }
