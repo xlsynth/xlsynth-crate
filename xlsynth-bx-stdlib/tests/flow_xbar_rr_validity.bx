@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_xbar_rr_block::flow_xbar_rr_core;
+
+struct Source { valid: bool, dest: u2, data: u8 }
+
+// Include each cursor and occupied crosspoint as induction witnesses.
+// The output head, if present, is already visible at the pop interface.
+struct Observed {
+    accepted: u2,
+    pop_valid: u3,
+    pop_data: u8[3],
+    last_grant: u2[3],
+    pending: u2[3],
+    saved: u8[2][3],
+}
+
+pub block idle_sources(clk, a: Source, b: Source, ready: u3) -> Observed[4] {
+    let valid = b.valid ++ a.valid;
+    unroll_map! mode in 0..4 {
+        let (state, ports) = flow_xbar_rr_core<2, 3, 8, {(mode & 2) != 0}, {(mode & 1) != 0}>(
+            valid, [a.data, b.data], [a.dest, b.dest], ready);
+        let pending = map(0..3, |j| state.demux_valid[j] as u2);
+        let saved = map(0..3, |j| map(0..2, |i| {
+            if pending[j][i+:u1] { state.demux_data[j][i] as u8 } else { 0 }
+        }));
+        let pop_data = map(0..3, |j| if ports.pop_valid[j+:u1] { ports.pop_data[j] } else { 0 });
+        Observed {
+            accepted: valid & ports.push_ready, pop_valid: ports.pop_valid, pop_data,
+            last_grant: state.last_grant, pending, saved,
+        }
+    }
+}
+
+// An idle source's destination can change its own ready, but not any
+// handshake, valid offer or occupied slot.
+prove_validity!(idle_sources, {
+    a.dest when a.valid,
+    a.data when a.valid,
+    b.dest when b.valid,
+    b.data when b.valid,
+});

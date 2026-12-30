@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_xbar_rr_block::br_flow_xbar_rr;
+
+#[test]
+block independent_priority_and_stalled_preemption() {
+    reg valid: u3;
+    reg dest: u1[3];
+    reg ready: u2;
+    let data: u8[3] = [0xa0, 0xb1, 0xc2];
+    let live = br_flow_xbar_rr<3, 2, 8>(valid, data, dest, ready);
+    let buffered = br_flow_xbar_rr<3, 2, 8, false, true>(valid, data, dest, ready);
+    let can_push = (live.push_ready, buffered.push_ready);
+    tick!(rst: true);
+
+    // Output 0 serves sources 0 then 1 ahead of source 2. The grant to
+    // source 1 on output 1 does not move output 0's cursor.
+    valid := 0b111;
+    dest := [0, 1, 0];
+    ready := 0b11;
+    assert_eq(can_push, (0b011, 0b011));
+    assert_eq((live.pop_valid, live.pop_data), (0b11, [0xa0, 0xb1]));
+    assert_eq(buffered.pop_valid, 0);
+    tick!();
+    dest := [1, 0, 0];
+    assert_eq(can_push, (0b011, 0b011));
+    assert_eq(live.pop_data, [0xb1, 0xa0]);
+    assert_eq(buffered.pop_data, [0xa0, 0xb1]);
+    tick!();
+
+    // Source 1 preempts source 0 on the stalled live output, but not
+    // the registered head. Output 0 keeps transferring.
+    valid := 0b101;
+    dest := [1, 1, 0];
+    ready := 0b01;
+    assert_eq(can_push, (0b100, 0b100));
+    assert_eq(live.pop_data, [0xc2, 0xa0]);
+    tick!();
+    valid := 0b111;
+    assert_eq(can_push, (0b100, 0b100));
+    assert_eq((live.pop_valid, live.pop_data), (0b11, [0xc2, 0xb1]));
+    assert_eq((buffered.pop_valid, buffered.pop_data), (0b11, [0xc2, 0xa0]));
+    tick!();
+    ready := 0b11;
+    assert_eq(can_push, (0b110, 0b110));
+    assert_eq((live.pop_data[1], buffered.pop_data[1]), (0xb1, 0xa0));
+    tick!();
+    dest := [1, 1, 1];
+    assert_eq(can_push, (0b100, 0b100));
+    assert_eq(buffered.pop_data[1], 0xb1);
+    tick!(rst: true);
+    assert_eq(can_push, (0b001, 0b001));
+    assert_eq(buffered.pop_valid, 0);
+}
+
+#[test]
+block crosspoint_replacement_and_reset() {
+    reg valid: u2;
+    reg data: u8[2];
+    reg dest: u1[2];
+    reg ready: u2;
+    let demux = br_flow_xbar_rr<2, 2, 8, true, false>(valid, data, dest, ready);
+    let both = br_flow_xbar_rr<2, 2, 8, true, true>(valid, data, dest, ready);
+    let space = (demux.push_ready, both.push_ready);
+    let occupied = (demux.pop_valid, both.pop_valid);
+    tick!(rst: true);
+
+    // Both pushes to output 0 fit. While 0xb0 waits behind 0xa0, the same
+    // source can still send 0xb1 to a different destination.
+    valid := 0b11;
+    data := [0xa0, 0xb0];
+    dest := [0, 0];
+    ready := 0;
+    assert_eq(space, (0b11, 0b11));
+    assert_eq(occupied, (0, 0));
+    tick!();
+    valid := 0b10;
+    data := [0xa1, 0xb1];
+    dest := [1, 1];
+    assert_eq(space, (0b11, 0b11));
+    assert_eq(occupied, (0b01, 0));
+    tick!();
+    valid := 0;
+    dest := [0, 0];
+    assert_eq(space, (0b00, 0b01));
+    assert_eq(occupied, (0b11, 0b01));
+    tick!();
+
+    // Replace each winning crosspoint in turn. The two words from
+    // source 1 pop together, leaving 0xa1 ahead of 0xb2.
+    valid := 0b01;
+    ready := 0b01;
+    assert_eq(space, (0b01, 0b11));
+    assert_eq(occupied, (0b11, 0b11));
+    assert_eq((demux.pop_data, both.pop_data), ([0xa0, 0xb1], [0xa0, 0xb1]));
+    tick!();
+    valid := 0b10;
+    data := [0, 0xb2];
+    ready := 0b11;
+    assert_eq(space, (0b10, 0b11));
+    assert_eq(occupied, (0b11, 0b11));
+    assert_eq((demux.pop_data, both.pop_data), ([0xb0, 0xb1], [0xb0, 0xb1]));
+    tick!();
+    valid := 0;
+    ready := 0;
+    assert_eq(occupied, (0b01, 0b01));
+    assert_eq((demux.pop_data[0], both.pop_data[0]), (0xa1, 0xa1));
+    tick!(rst: true);
+    assert_eq(space, (0b11, 0b11));
+    assert_eq(occupied, (0, 0));
+    tick!();
+    assert_eq(occupied, (0, 0));
+}

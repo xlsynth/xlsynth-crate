@@ -43,6 +43,10 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_flow_mux_rr_stable`](modules/flow_mux_rr_stable_block.bx) — Buffers the round-robin winner so a stalled output cannot change.
 - [`br_flow_mux_lru_stable`](modules/flow_mux_lru_stable_block.bx) — Buffers the LRU winner so a stalled output cannot change.
 
+### [Flow crossbars](BEDROCK.md#flow-crossbars)
+
+- [`br_flow_xbar_rr`](modules/flow_xbar_rr_block.bx) — Routes each input to one destination with independent round-robin arbitration and optional buffering before and after each mux.
+
 ### [Credits](BEDROCK.md#credits)
 
 - [`br_credit_counter`](modules/credit_counter_block.bx) — Tracks the balance and reports how many credits remain after withholding.
