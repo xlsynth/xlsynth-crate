@@ -325,6 +325,17 @@ fn stable_round_robin_flow_mux_stalls_and_service() -> Result<(), Box<dyn std::e
 }
 
 #[test]
+fn burst_mux_preemption_and_ownership() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_burst_mux_rr_test",
+        &[
+            "singleton_passthrough",
+            "stalled_preemption_and_burst_ownership",
+        ],
+    )
+}
+
+#[test]
 fn fixed_crossbar_priority_and_replacement() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "flow_xbar_fixed_test",

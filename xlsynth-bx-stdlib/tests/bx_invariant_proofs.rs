@@ -577,6 +577,24 @@ fn stable_round_robin_flow_mux_orders_words_and_bounds_waiting() -> Result<(), B
 }
 
 #[test]
+fn burst_mux_holds_the_owner_and_bounds_competing_bursts() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_burst_mux_rr_invariant",
+        &["single_lane", "three_lanes", "five_lanes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn burst_mux_ignores_idle_last_and_data() -> Result<(), Box<dyn Error>> {
+    prove_validity(
+        "flow_burst_mux_rr_validity",
+        &["idle_lanes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn crossbars_track_each_destination_independently() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "flow_xbar_invariant",
