@@ -20,7 +20,7 @@ use lsp_types::{
 use serde_json::json;
 use walkdir::WalkDir;
 use xlsynth_bx::{
-    EditorDefinition, EditorFieldSelection, EditorImport, EditorResolver, editor_file_identity,
+    FieldSelection, ResolvedImport, SourceDefinition, SourceResolver, source_file_identity,
 };
 
 use super::index::{DeclarationKind, EditorBinding};
@@ -47,8 +47,8 @@ impl Target {
 struct Lookup<'a> {
     workspace: &'a Workspace,
     root: PathBuf,
-    resolver: Option<EditorResolver<'a>>,
-    imports: BTreeMap<(PathBuf, String), Option<EditorImport>>,
+    resolver: Option<SourceResolver<'a>>,
+    imports: BTreeMap<(PathBuf, String), Option<ResolvedImport>>,
     files: BTreeMap<PathBuf, Arc<Source>>,
     /// Validate disk imports at most once per checked root in this request.
     current: BTreeMap<&'a Path, bool>,
@@ -141,8 +141,7 @@ impl<'a> Lookup<'a> {
     fn occurrence(&mut self, p: TextDocumentPositionParams) -> Option<(Arc<Source>, usize)> {
         let file = self.open(&p.text_document.uri)?;
         let i = file.at(p.position)?;
-        let (root, _) = self.workspace.texts.get_key_value(&file.path)?;
-        self.resolver = EditorResolver::new(root, &self.workspace.texts);
+        self.resolver = Some(SourceResolver::from_overlays(&self.workspace.texts));
         Some((file, i))
     }
 
@@ -194,7 +193,7 @@ impl<'a> Lookup<'a> {
         let current = self
             .current
             .entry(root)
-            .or_insert_with(|| checked.disk_inputs.metadata_matches(resolver));
+            .or_insert_with(|| checked.import_inputs.metadata_matches(resolver));
         current.then_some(checked)
     }
 
@@ -208,7 +207,7 @@ impl<'a> Lookup<'a> {
     fn checked_target(
         &mut self,
         checked: &CheckedSources,
-        definition: &EditorDefinition,
+        definition: &SourceDefinition,
     ) -> Option<Target> {
         let file = self.source(&definition.file, None)?;
         checked.contains(&file).then_some(Target {
@@ -223,9 +222,9 @@ impl<'a> Lookup<'a> {
         &mut self,
         file: &Arc<Source>,
         i: usize,
-    ) -> Option<(&'a CheckedSources, &'a EditorFieldSelection)> {
+    ) -> Option<(&'a CheckedSources, &'a FieldSelection)> {
         let snapshot = self.workspace.sources.get(&self.root)?;
-        let field = snapshot.binding_types.field_at(&file.path, i)?;
+        let field = snapshot.facts.field_at(&file.path, i)?;
         Some((self.checked_source(file)?, field))
     }
 
@@ -236,7 +235,7 @@ impl<'a> Lookup<'a> {
             return None;
         }
         if let Some((checked, field)) = self.checked_field(file, i)
-            && let Some(definition) = checked.binding_types.definition(field.ty.as_ref()?)
+            && let Some(definition) = checked.facts.type_definition(field.ty.as_ref()?)
             && let Some(ty) = self.checked_target(checked, definition)
         {
             return Some(ty);
@@ -252,7 +251,7 @@ impl<'a> Lookup<'a> {
         }
         if kind == DeclarationKind::Local
             && let Some(checked) = self.checked_source(file)
-            && let Some(definition) = checked.binding_types.definition_at(&file.path, id)
+            && let Some(definition) = checked.facts.binding_type_definition(&file.path, id)
             && let Some(ty) = self.checked_target(checked, definition)
         {
             return Some(ty);
@@ -349,7 +348,7 @@ impl<'a> Lookup<'a> {
             return Vec::new();
         };
         let name = target.file.word(id);
-        let target_path = editor_file_identity(&target.file.path);
+        let target_path = source_file_identity(&target.file.path);
         let mut paths = BTreeMap::from([(target_path.clone(), target.file.path.clone())]);
         let symbol = &target.file.index.locations.declarations[&id];
         let kind = target.file.index.kind(id);
@@ -375,7 +374,7 @@ impl<'a> Lookup<'a> {
                 if cancelled() {
                     return Vec::new();
                 }
-                let identity = editor_file_identity(path);
+                let identity = source_file_identity(path);
                 if !cross_file && identity != target_path {
                     continue;
                 }
@@ -406,7 +405,7 @@ impl<'a> Lookup<'a> {
                         && entry.path().extension().is_some_and(|e| e == "bx")
                     {
                         paths
-                            .entry(editor_file_identity(entry.path()))
+                            .entry(source_file_identity(entry.path()))
                             .or_insert_with(|| entry.into_path());
                     }
                 }
@@ -472,7 +471,7 @@ impl<'a> Lookup<'a> {
                         && found.id == Some(id)
                         && (found.file.path == target.file.path
                             || found.file.text == target.file.text
-                                && editor_file_identity(&found.file.path) == target_path)
+                                && source_file_identity(&found.file.path) == target_path)
                     {
                         *matched = true;
                     }

@@ -81,12 +81,12 @@ impl SyntaxError {
         }
     }
 
-    pub(crate) fn editor(&self, path: &Path) -> crate::EditorDiagnostic {
-        crate::EditorDiagnostic {
+    pub(crate) fn source_diagnostic(&self, path: &Path) -> crate::SourceDiagnostic {
+        crate::SourceDiagnostic {
             file: path.to_owned(),
             span: self.location.map(|(_, span)| span),
             message: self.message.clone(),
-            severity: crate::EditorSeverity::Error,
+            severity: crate::DiagnosticSeverity::Error,
         }
     }
 }
@@ -600,8 +600,8 @@ pub(crate) fn parse_module_tracking(source: &str, retain_sources: bool) -> Resul
     parser.module_with_imports(|_| None)
 }
 
-/// A parsed file and its optional editor-only locations, in its local
-/// namespace.
+/// A parsed file and the body spans for checker diagnostics, keyed by local
+/// name.
 pub(crate) struct ParsedModule {
     pub(crate) module: Module,
     pub(crate) body_spans: BTreeMap<String, BodySpans>,
@@ -729,7 +729,7 @@ struct Parser<'s> {
     source: &'s str,
     /// Structured companion to an error traveling through legacy String APIs.
     last_error: RefCell<Option<SyntaxError>>,
-    editor_spans: Option<BTreeMap<String, BodySpans>>,
+    diagnostic_body_spans: Option<BTreeMap<String, BodySpans>>,
     locations: Option<Box<locations::LocationBuilder>>,
     retain_sources: bool,
     /// Wires (including in unrolled expressions) and assertions need a source
@@ -991,7 +991,7 @@ struct Body {
     statement_spans: Vec<SourceSpan>,
     /// Narrow let diagnostics to their initializer while preserving the full
     /// statement ranges consumed by deferred-wire and timing diagnostics.
-    editor_initializers: Vec<(usize, SourceSpan)>,
+    initializer_spans: Vec<(usize, SourceSpan)>,
     output: Option<(ParsedExpr, SourceSpan)>,
 }
 
@@ -1271,7 +1271,7 @@ impl<'s> Parser<'s> {
         Self {
             source,
             last_error: RefCell::default(),
-            editor_spans: None,
+            diagnostic_body_spans: None,
             locations: None,
             retain_sources: false,
             needs_body_source: false,
@@ -1427,7 +1427,7 @@ impl<'s> Parser<'s> {
     }
 
     fn error_at_position(&self, position: SourcePosition, message: &str) -> String {
-        let offset = crate::editor_diagnostic::byte_offset(self.source, position)
+        let offset = crate::source_diagnostic::byte_offset(self.source, position)
             .expect("parser position belongs to its input");
         self.error_at(offset, message)
     }
@@ -2292,7 +2292,7 @@ impl<'s> Parser<'s> {
                 );
             }
             let id = self.pos;
-            // During editor recovery an unfinished path or alias must not
+            // During error recovery an unfinished path or alias must not
             // resolve through an earlier import with the same name.
             self.take_identifier(is_use_identifier)
                 .inspect_err(|_| self.record_unparsed_since(path_start))?;
@@ -2802,7 +2802,7 @@ impl<'s> Parser<'s> {
         self.in_function_body = false;
         let body = body?.value;
         let needs_source = std::mem::take(&mut self.needs_body_source) || self.retain_sources;
-        let body_spans = (needs_source || self.editor_spans.is_some()).then(|| {
+        let body_spans = (needs_source || self.diagnostic_body_spans.is_some()).then(|| {
             let output = locations
                 .pop()
                 .expect("a function scope has a trailing value");
@@ -2811,7 +2811,7 @@ impl<'s> Parser<'s> {
                 output,
             }
         });
-        if let (Some(spans), Some(body_spans)) = (&mut self.editor_spans, &body_spans) {
+        if let (Some(spans), Some(body_spans)) = (&mut self.diagnostic_body_spans, &body_spans) {
             spans.insert(name.clone(), body_spans.clone());
         }
         self.type_params.clear();
@@ -3421,9 +3421,9 @@ impl<'s> Parser<'s> {
         let (output, output_span) = body
             .output
             .ok_or_else(|| self.error("block requires an output expression"))?;
-        if let Some(spans) = &mut self.editor_spans {
+        if let Some(spans) = &mut self.diagnostic_body_spans {
             let mut statements = body.statement_spans.clone();
-            for (index, initializer) in body.editor_initializers {
+            for (index, initializer) in body.initializer_spans {
                 statements[index] = initializer;
             }
             spans.insert(
@@ -3982,7 +3982,7 @@ impl<'s> Parser<'s> {
         let mut statements = Vec::new();
         let mut statement_spans = Vec::new();
         let mut origins = Vec::new();
-        let mut editor_initializers = Vec::new();
+        let mut initializer_spans = Vec::new();
         while !self.eat("}") {
             let start_token = self.pos;
             let start = self.tokens[start_token].start;
@@ -4043,7 +4043,7 @@ impl<'s> Parser<'s> {
             } else if let Some(parsed) = self.try_parse_block_let()? {
                 origin = parsed.initializer;
                 if !guarded && let Some(span) = parsed.initializer {
-                    editor_initializers.push((statements.len(), span));
+                    initializer_spans.push((statements.len(), span));
                 }
                 statements.push(parsed.statement);
             } else if self.peek(0) == "const_assert!" {
@@ -4103,7 +4103,7 @@ impl<'s> Parser<'s> {
                         statements,
                         origins,
                         statement_spans,
-                        editor_initializers,
+                        initializer_spans,
                         output: Some((output, span)),
                     });
                 }
@@ -4136,7 +4136,7 @@ impl<'s> Parser<'s> {
                         statements,
                         origins,
                         statement_spans,
-                        editor_initializers,
+                        initializer_spans,
                         output: Some((output, span)),
                     });
                 }
@@ -4156,7 +4156,7 @@ impl<'s> Parser<'s> {
             statements,
             origins,
             statement_spans,
-            editor_initializers,
+            initializer_spans,
             output: None,
         })
     }
@@ -4288,7 +4288,7 @@ impl<'s> Parser<'s> {
     ) -> Result<ParsedBindingStatement, String> {
         let equals = self.pos;
         let (binding, height) = self.let_initializer(head, instance_name)?;
-        let initializer = (self.retain_sources || self.editor_spans.is_some())
+        let initializer = (self.retain_sources || self.diagnostic_body_spans.is_some())
             .then(|| self.span_since(self.tokens[equals + 1].start));
         let statement = match binding {
             LetBinding {

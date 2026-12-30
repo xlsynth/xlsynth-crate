@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Editor clients query binding declarations and field uses by token in
+//! Query binding declarations and field uses by token in
 //! the source snapshot that supplied the syntax.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use xlsynth_bx::ast::{Expr, Type};
-use xlsynth_bx::{EditorSeverity, ImportOptions, check_editor_source};
+use xlsynth_bx::{DiagnosticSeverity, ImportOptions, analyze_source};
 
 const U1: Type = Type::Bits {
     signed: false,
@@ -20,12 +20,12 @@ const U8: Type = Type::Bits {
 /// Query every token so an observation on a use or field label fails the test.
 fn observed_types(source: &str) -> Result<Vec<(&str, Type)>, String> {
     let path = Path::new("root.bx");
-    let check = check_editor_source(source, path, &ImportOptions::default(), &BTreeMap::new());
+    let check = analyze_source(source, path, &ImportOptions::default(), &BTreeMap::new());
     assert_eq!(check.diagnostics, []);
     let map = check.parsed?.locations;
     Ok((0..map.tokens.len())
         .filter_map(|id| {
-            let ty = check.binding_types.get(path, id)?;
+            let ty = check.facts.binding_type(path, id)?;
             assert!(map.declarations.contains_key(&id));
             Some((map.word(source, id), ty.clone()))
         })
@@ -150,12 +150,12 @@ fn a_failed_check_publishes_no_types_even_for_earlier_bodies() -> Result<(), Str
 fn good(x: Packet) -> u8 { let y = x.data; y }
 fn bad() -> u8 { let flag = true; flag }"#;
     let path = Path::new("root.bx");
-    let check = check_editor_source(source, path, &ImportOptions::default(), &BTreeMap::new());
+    let check = analyze_source(source, path, &ImportOptions::default(), &BTreeMap::new());
     assert_eq!(check.diagnostics.len(), 1);
-    assert_eq!(check.diagnostics[0].severity, EditorSeverity::Error);
+    assert_eq!(check.diagnostics[0].severity, DiagnosticSeverity::Error);
     let map = check.parsed?.locations;
-    assert!((0..map.tokens.len()).all(|id| check.binding_types.get(path, id).is_none()));
-    assert!((0..map.tokens.len()).all(|id| check.binding_types.field_at(path, id).is_none()));
+    assert!((0..map.tokens.len()).all(|id| check.facts.binding_type(path, id).is_none()));
+    assert!((0..map.tokens.len()).all(|id| check.facts.field_at(path, id).is_none()));
     Ok(())
 }
 
@@ -190,7 +190,7 @@ fn one(w: reader::Wrap<a::Packet>) -> u8 { reader::read(w) }"#;
         (both.as_str(), true),
         (mixed.as_str(), true),
     ] {
-        let check = check_editor_source(source, &root, &ImportOptions::default(), &open);
+        let check = analyze_source(source, &root, &ImportOptions::default(), &open);
         assert_eq!(check.diagnostics, []);
         let tree = check.imports[&library].parsed.as_ref().unwrap();
         let Expr::Field { name: outer, value } = &tree.value.functions[0].body else {
@@ -199,7 +199,7 @@ fn one(w: reader::Wrap<a::Packet>) -> u8 { reader::read(w) }"#;
         let Expr::Field { name: inner, .. } = value.as_ref() else {
             panic!("expected .item");
         };
-        let types = &check.binding_types;
+        let types = &check.facts;
         let item = types
             .field_at(&library, inner.location.as_ref().unwrap().name_token)
             .unwrap();
@@ -216,7 +216,7 @@ fn one(w: reader::Wrap<a::Packet>) -> u8 { reader::read(w) }"#;
             assert_eq!(data.definition, None);
         } else {
             let packet = &check.imports[&a].parsed.as_ref().unwrap().value.structs[0];
-            let packet_type = types.definition(item.ty.as_ref().unwrap()).unwrap();
+            let packet_type = types.type_definition(item.ty.as_ref().unwrap()).unwrap();
             assert_eq!(packet_type.file, a);
             assert_eq!(
                 packet_type.name_token,
@@ -242,7 +242,7 @@ fn imported_names_use_their_own_source_maps() -> Result<(), Box<dyn std::error::
     let library = |ty: &str| format!("pub fn id(x: {ty}) -> {ty} {{ let y = x; y }}");
     let open = BTreeMap::from([(a.clone(), library("u8")), (b.clone(), library("bool"))]);
     let source = "use a; use b; fn f() -> (u8, bool) { (a::id(u8:1), b::id(true)) }";
-    let check = check_editor_source(source, &root, &ImportOptions::default(), &open);
+    let check = analyze_source(source, &root, &ImportOptions::default(), &open);
     assert_eq!(check.diagnostics, []);
     let mut ids = Vec::new();
     for (file, expected) in [(&a, U8), (&b, Type::Bool)] {
@@ -254,8 +254,8 @@ fn imported_names_use_their_own_source_maps() -> Result<(), Box<dyn std::error::
             .copied()
             .find(|&i| map.word(&import.text, i) == "y")
             .unwrap();
-        assert_eq!(check.binding_types.get(file, id), Some(&expected));
-        assert_eq!(check.binding_types.get(&root, id), None);
+        assert_eq!(check.facts.binding_type(file, id), Some(&expected));
+        assert_eq!(check.facts.binding_type(&root, id), None);
         ids.push(id);
     }
     assert_eq!(ids[0], ids[1]);
@@ -277,7 +277,7 @@ fn read(frame: b::Frame, packet: Packet, state: b::State) -> bool {
     flag
 }"#;
     let open = BTreeMap::from([(bus.clone(), library.to_owned())]);
-    let check = check_editor_source(source, &root, &ImportOptions::default(), &open);
+    let check = analyze_source(source, &root, &ImportOptions::default(), &open);
     assert_eq!(check.diagnostics, []);
     let tree = check.parsed?;
     let imported = &check.imports[&bus].parsed.as_ref().unwrap().value;
@@ -289,9 +289,9 @@ fn read(frame: b::Frame, packet: Packet, state: b::State) -> bool {
         .declarations
         .keys()
         .filter_map(|&id| {
-            let ty = check.binding_types.get(&root, id)?;
-            let definition = check.binding_types.definition_at(&root, id);
-            assert_eq!(definition, check.binding_types.definition(ty));
+            let ty = check.facts.binding_type(&root, id)?;
+            let definition = check.facts.binding_type_definition(&root, id);
+            assert_eq!(definition, check.facts.type_definition(ty));
             Some((
                 tree.locations.word(source, id),
                 definition.map(|d| (&d.file, d.name_token)),
@@ -460,12 +460,12 @@ fn f() -> bool { read(Pair { left: project((1, u8:0)), right: zero!() }, u8:1) }
     // Only a committed use of leaf can publish x.valid and copy.valid.
     let path = Path::new("root.bx");
     for (program, expected) in [(source, 0), (&reused, 2)] {
-        let check = check_editor_source(program, path, &ImportOptions::default(), &BTreeMap::new());
+        let check = analyze_source(program, path, &ImportOptions::default(), &BTreeMap::new());
         assert_eq!(check.diagnostics, []);
         let map = check.parsed?.locations;
         let count = (0..map.tokens.len())
             .filter(|&id| {
-                map.word(program, id) == "valid" && check.binding_types.field_at(path, id).is_some()
+                map.word(program, id) == "valid" && check.facts.field_at(path, id).is_some()
             })
             .count();
         assert_eq!(count, expected);

@@ -62,7 +62,27 @@ Outer attributes may intervene, but a blank line breaks the association.
 The `leading_comment` field also retains ordinary standalone `//` comments
 with `is_doc` set to false.
 
-## Checked binding types and field selections
+## Source analysis
+
+`analyze_source(source, path, options, overlays)` analyzes one root and
+its imports. The caller supplies the root text and any in-memory BX
+files that should override disk contents. The returned `SourceAnalysis`
+owns the parsed syntax, diagnostics, import observations and `SemanticFacts`
+for that check. A failed check keeps the available syntax and diagnostics
+but publishes no semantic facts.
+
+`SourceResolver` can also resolve an import without checking a body.
+It takes the root path at lookup time, so the same resolver can answer
+queries for different roots. The root need not appear in the overlays.
+Analysis, standalone lookup and the BX CLI all search the root's directory
+after the configured paths unless it is already in the search order.
+
+BX answers questions about one analysis at a time. The language server
+owns buffer versions, decides which roots to recheck, and combines answers
+from different roots for workspace queries. It also translates source byte
+ranges to LSP positions.
+
+### Checked binding types and field selections
 
 The checker records data parameters from the resolved signature when it
 starts checking a concrete function or block body. For example, in
@@ -76,8 +96,8 @@ it has projected each field of a destructuring pattern, but it has not
 lost the connection to the written name. Walking the lowered statements
 instead would miss bindings that became constants or aliases.
 
-For either kind of binding, use `check.binding_types.get(file, name_token)`
-with the root path or a key from `check.imports` and the declaration token
+For either kind of binding, use `analysis.facts.binding_type(file, name_token)`
+with the root path or a key from `analysis.imports` and the declaration token
 from that file's source map. The result belongs to this check, not just to
 the file: different roots can instantiate the same library with different
 types.
@@ -110,9 +130,9 @@ provide no answer; the source map remains available independently.
 ### From a checked type to its declaration
 
 For a parameter or local of a checked BX struct or enum type,
-`check.binding_types.definition_at(file, name_token)` returns the type's
+`analysis.facts.binding_type_definition(file, name_token)` returns the type's
 declaring file and name token. Clients that already have the checked type
-can use `check.binding_types.definition(ty)`. A specialized struct keeps
+can use `analysis.facts.type_definition(ty)`. A specialized struct keeps
 its template's source location, and a type alias resolves to its underlying
 type. Clients need not interpret linker names or parse specialization
 arguments.
@@ -132,7 +152,7 @@ the next notification or recheck.
 For `w.item.valid`, each `Expr::Field` carries the original selector token
 on its `LocatedName`. The checker records the declaration and result type
 when it resolves the field to a tuple slot, under the same commit rules as
-local bindings. Call `check.binding_types.field_at(file, selector)` with
+local bindings. Call `analysis.facts.field_at(file, selector)` with
 the token after the dot. The receiver need not have a name: the same query
 works for `xs[0].valid`.
 

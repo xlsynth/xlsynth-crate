@@ -240,7 +240,7 @@ impl Parser<'_> {
         let start = self.pos;
         let position_cursor = self.position_cursor;
         // A failed lookahead must not leave duplicate bindings in the source
-        // map. Reparse a successful tail only when collecting editor locations.
+        // map. Reparse a successful tail only when collecting source locations.
         let locations = self.locations.take();
         let needs_body_source = self.needs_body_source;
         let previous_types = std::mem::take(&mut self.overwritten_literal_types);

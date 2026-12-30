@@ -37,7 +37,7 @@ pub(crate) fn parse_module_diagnostic(
     report: impl Fn(&SyntaxError),
 ) -> Result<Located<ParsedModule>, LocationError> {
     let mut parser = Parser::with_locations(source, Dialect::Bx).inspect_err(&report)?;
-    parser.editor_spans = Some(BTreeMap::new());
+    parser.diagnostic_body_spans = Some(BTreeMap::new());
     let value = parser
         .module_with_imports(resolve)
         .map_err(|message| parser.failure(message))
@@ -45,7 +45,7 @@ pub(crate) fn parse_module_diagnostic(
         .map_err(String::from)
         .map(|module| ParsedModule {
             module,
-            body_spans: parser.editor_spans.take().unwrap_or_default(),
+            body_spans: parser.diagnostic_body_spans.take().unwrap_or_default(),
         });
     parser.finish_locations(value)
 }

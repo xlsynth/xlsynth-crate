@@ -2,6 +2,7 @@
 
 #![doc = include_str!("../README.md")]
 
+mod analysis;
 pub mod ast;
 mod builtin;
 mod bx_import;
@@ -9,8 +10,6 @@ pub mod check;
 mod constexpr;
 mod cycle_diagnostic;
 mod dslx_import;
-mod editor;
-mod editor_diagnostic;
 mod effect_diagnostic;
 mod function_eval;
 mod import_link;
@@ -25,19 +24,18 @@ pub mod lower;
 pub mod parser;
 mod rust_bindings;
 mod session;
+mod source_diagnostic;
 mod test_runner;
 mod typed;
 mod warnings;
 
+pub use analysis::{
+    FieldSelection, ImportInputs, ImportSpec, ImportedSource, ResolvedImport, SemanticFacts,
+    SourceAnalysis, SourceDefinition, SourceResolver, analyze_source, source_file_identity,
+};
 pub use bx_import::library_item;
 pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
-pub use editor::{
-    EditorBindingTypes, EditorCheck, EditorDefinition, EditorDefinition as EditorTypeDefinition,
-    EditorDiskInputs, EditorFieldSelection, EditorImport, EditorResolver, EditorSource, EditorUse,
-    check_editor_source, editor_file_identity,
-};
-pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
 pub use function_eval::{FunctionEvalMode, FunctionEvaluator};
 pub use import_structs::{ImportNames, LinkedTypes, LinkedTypes as LinkedStructs};
 pub use lower::{BlockSymbols, SourceTracking, lower_module};
@@ -48,6 +46,7 @@ pub use parser::outline::{
 pub use parser::{parse_module, parse_module_with_locations};
 pub use rust_bindings::emit_rust_bindings;
 pub use session::{CompilationSession, ImportStats};
+pub use source_diagnostic::{DiagnosticSeverity, SourceDiagnostic};
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
     prepare_block_assertion_proof, prepare_invariant_proofs,
@@ -72,6 +71,25 @@ use xlsynth::dslx;
 use xlsynth_pir::ir::{FileTable, Package};
 use xlsynth_pir::source_map::SourceRange;
 
+// Keep the published editor names at the crate boundary. New clients can
+// analyze sources and resolve imports without an open document.
+#[doc(hidden)]
+pub use {
+    DiagnosticSeverity as EditorSeverity, ImportSpec as EditorUse, ResolvedImport as EditorImport,
+    SourceAnalysis as EditorCheck, SourceDiagnostic as EditorDiagnostic,
+    SourceResolver as EditorResolver, analyze_source as check_editor_source,
+    source_file_identity as editor_file_identity,
+};
+
+impl<'a> SourceResolver<'a> {
+    /// Compatibility constructor for callers that require an open root.
+    #[doc(hidden)]
+    pub fn new(root: &Path, open: &'a BTreeMap<PathBuf, String>) -> Option<Self> {
+        open.get(root)?;
+        Some(Self::from_overlays(open))
+    }
+}
+
 /// Search paths for BX and DSLX imports and their dependencies.
 #[derive(Clone, Debug, Default)]
 pub struct ImportOptions<'a> {
@@ -79,6 +97,18 @@ pub struct ImportOptions<'a> {
     pub dslx_stdlib_path: Option<&'a Path>,
     /// Additional module search directories, in lookup order.
     pub additional_search_paths: Vec<&'a Path>,
+}
+
+impl<'a> ImportOptions<'a> {
+    /// Search the source file's directory last unless it is already configured.
+    pub fn with_source_parent(mut self, path: &'a Path) -> Self {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && !self.additional_search_paths.contains(&parent)
+        {
+            self.additional_search_paths.push(parent);
+        }
+        self
+    }
 }
 
 /// Parses and checks BX source, then links its functions and blocks into the

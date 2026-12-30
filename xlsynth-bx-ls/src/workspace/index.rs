@@ -13,7 +13,7 @@ use xlsynth_bx::ast::{
 };
 use xlsynth_bx::parser::is_dslx_member_name;
 use xlsynth_bx::{
-    DslxOutline, EditorUse, parse_dslx_outline_with_locations, parse_module_with_locations,
+    DslxOutline, ImportSpec, parse_dslx_outline_with_locations, parse_module_with_locations,
 };
 
 /// Navigation and outline roles. Several BX declarations have the same
@@ -38,7 +38,7 @@ pub(super) enum EditorBinding<'a> {
     DefinedHere(usize),
     Imported {
         name: &'a str,
-        import: &'a EditorUse,
+        import: &'a ImportSpec,
     },
     MemberOf {
         receiver: usize,
@@ -58,7 +58,7 @@ pub(super) struct EditorIndex {
     pub locations: Arc<SourceMap>,
     pub globals: BTreeMap<String, usize>,
     kinds: BTreeMap<usize, DeclarationKind>,
-    imports: BTreeMap<String, EditorUse>,
+    imports: BTreeMap<String, ImportSpec>,
     locals: BTreeMap<String, Vec<Local>>,
     members: BTreeMap<(usize, bool), BTreeMap<String, usize>>,
 }
@@ -155,7 +155,7 @@ impl EditorIndex {
             {
                 index.imports.insert(
                     binding.to_owned(),
-                    EditorUse::Bx {
+                    ImportSpec::Bx {
                         path: path.clone(),
                         offset: site.name.start,
                     },
@@ -182,13 +182,13 @@ impl EditorIndex {
         for (alias, path) in &outline.value.imports {
             index
                 .imports
-                .insert(alias.clone(), EditorUse::DslxModule(path.clone()));
+                .insert(alias.clone(), ImportSpec::DslxModule(path.clone()));
         }
         for path in &outline.value.uses {
             if let Some(name) = path.last() {
                 index
                     .imports
-                    .insert(name.clone(), EditorUse::DslxUse(path.clone()));
+                    .insert(name.clone(), ImportSpec::DslxUse(path.clone()));
             }
         }
         index
@@ -201,7 +201,7 @@ impl EditorIndex {
             let module = span.clone().map(|i| self.word(source, i)).collect();
             self.imports.insert(
                 self.word(source, id).to_owned(),
-                EditorUse::DslxModule(module),
+                ImportSpec::DslxModule(module),
             );
         }
         for (&id, path) in &self.locations.uses {
@@ -210,9 +210,9 @@ impl EditorIndex {
                 .map(|&i| self.word(source, i).to_owned())
                 .collect();
             let import = if dslx {
-                EditorUse::DslxUse(components)
+                ImportSpec::DslxUse(components)
             } else {
-                EditorUse::Bx {
+                ImportSpec::Bx {
                     path: UsePath {
                         components,
                         alias: (path.last() != Some(&id)).then(|| self.word(source, id).to_owned()),
