@@ -4,8 +4,8 @@
 //! module or resolving its imports on disk.
 
 use xlsynth_bx::{
-    ImportSpec, SourceBinding, SourceBindings, parse_dslx_outline_with_locations,
-    parse_module_with_locations,
+    DeclarationForm as Form, ImportSpec, SourceBinding, SourceBindings,
+    parse_dslx_outline_with_locations, parse_module_with_locations,
 };
 
 /// Require complete syntax unless the test explicitly exercises recovery.
@@ -273,6 +273,251 @@ fn f(p: Packet, pair: (Packet, Packet)) -> Packet {
         let binding = names.occurrences(spelling).next().unwrap();
         assert!(binding.written_type().is_none(), "{spelling}");
         assert!(binding.initializer_name().is_none(), "{spelling}");
+    }
+    Ok(())
+}
+
+#[test]
+fn written_members_keep_duplicates_but_not_type_parameters() -> Result<(), String> {
+    let source = "struct Pair<T: type> { x: T, x: T } enum Mode: u1 { A = 0, A = 1 }";
+    for suffix in ["", " fn"] {
+        let text = format!("{source}{suffix}");
+        for names in [
+            SourceBindings::from_bx(&text, &parse_module_with_locations(&text))?,
+            SourceBindings::from_dslx(&text, &parse_dslx_outline_with_locations(&text))?,
+        ] {
+            let declarations: Vec<_> = names
+                .items()
+                .flat_map(|item| std::iter::once(item).chain(item.children()))
+                .map(|decl| (decl.name().text(), decl.form()))
+                .collect();
+            assert_eq!(
+                declarations,
+                [
+                    ("Pair", Form::Struct),
+                    ("x", Form::Field),
+                    ("x", Form::Field),
+                    ("Mode", Form::Enum),
+                    ("A", Form::Variant),
+                    ("A", Form::Variant),
+                ]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unfinished_file_preserves_items_and_qualified_names() -> Result<(), String> {
+    let source = r#"pub struct Packet<T> { data: T }
+struct Word { value: u8 }
+impl Word { pub fn get(self) -> u8 { self.value } }
+enum Mode: u1 { Idle = 0, Busy = 1 }
+type Byte = u8;
+pub const STEP = u8:1;
+extern fn hw::load() -> Byte;
+#[test] fn smoke() {}
+#[quickcheck] fn check(x: bool) -> bool { x }
+fn read(x: Word) -> Byte { x.get() }"#;
+    let complete = complete(source)?;
+    let text = format!("{source}\nfn");
+    let parsed = parse_module_with_locations(&text);
+    assert!(parsed.is_err());
+    let prefix = SourceBindings::from_bx(text, &parsed)?;
+    for name in ["Packet", "Word", "Mode", "Byte", "STEP", "hw::load", "read"] {
+        assert_eq!(
+            prefix.global(name).unwrap().span(),
+            complete.global(name).unwrap().span()
+        );
+    }
+    for names in [&complete, &prefix] {
+        let forms: Vec<_> = names.items().map(|item| item.form()).collect();
+        assert_eq!(
+            forms,
+            [
+                Form::Struct,
+                Form::Struct,
+                Form::Impl,
+                Form::Enum,
+                Form::TypeAlias,
+                Form::Constant,
+                Form::Extern,
+                Form::Test,
+                Form::Quickcheck,
+                Form::Function,
+            ]
+        );
+        let external = names.global("hw::load").unwrap().declaration().unwrap();
+        assert_eq!(external.name().text(), "load");
+        assert_eq!(external.qualifier().unwrap().text(), "hw");
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_method_keeps_its_written_impl_and_local_bindings() -> Result<(), String> {
+    let source = r#"struct Word { value: u8 }
+impl Word { fn first(self) -> u8 { self.value } }
+impl Word {
+    /// Read this word.
+    pub fn get(self) -> Self {
+        let copy = (self);
+        copy.get("#;
+    let names = SourceBindings::from_bx(source, &parse_module_with_locations(source))?;
+    let owner = names.global("Word").unwrap();
+    let mut impls = names.items().filter(|d| d.form() == Form::Impl);
+    let first = impls.next().unwrap();
+    let second = impls.next().unwrap();
+    assert_eq!(
+        first
+            .children()
+            .map(|m| m.name().text())
+            .collect::<Vec<_>>(),
+        ["first"]
+    );
+    assert!(second.impl_target() == names.occurrences("Word").nth(2));
+    let mut children = second.children();
+    let method = children.next().unwrap();
+    assert!(children.next().is_none());
+    assert!(owner.declared_method("get") == Some(method.name()));
+    assert!(names.global("get").is_none());
+    assert_eq!(method.form(), Form::Method);
+    assert_eq!(method.extent().end, names.locations().tokens.len());
+    assert_eq!(method.signature(), "pub fn get(self) -> Self");
+    assert_eq!(method.leading_comment().unwrap().text, "Read this word.");
+    let selector = names.name_at(source.rfind("get(").unwrap()).unwrap();
+    assert!(selector.declaration().is_none());
+    let Some(SourceBinding::MemberOf {
+        receiver,
+        method: true,
+    }) = selector.binding()
+    else {
+        panic!("expected an unfinished method call")
+    };
+    let Some(SourceBinding::DefinedHere(local)) = receiver.binding() else {
+        panic!("expected the local copy")
+    };
+    assert_eq!(local.text(), "copy");
+    assert_eq!(local.declaration().unwrap().form(), Form::Binding);
+    assert_eq!(local.initializer_name().unwrap().text(), "self");
+    Ok(())
+}
+
+#[test]
+fn unparsed_selectors_do_not_resolve_to_unrelated_globals() -> Result<(), String> {
+    let source = "const valid = true; fn f(p: P) -> bool { let x = valid; let bad = ; p.valid }";
+    let parsed = parse_module_with_locations(source);
+    assert!(parsed.is_err());
+    let names = SourceBindings::from_bx(source, &parsed)?;
+    let valid = names.global("valid").unwrap();
+    let uses: Vec<_> = names.occurrences("valid").collect();
+    assert!(matches!(uses[1].binding(), Some(SourceBinding::DefinedHere(id)) if id == valid));
+    assert!(uses[2].binding().is_none());
+    Ok(())
+}
+
+#[test]
+fn unsupported_dslx_body_keeps_later_declarations_without_guessing_bindings() -> Result<(), String>
+{
+    let source = r#"const valid = true;
+fn native(p: Packet) -> bool { let s = `a DSLX string`; p.valid }
+pub const DEFAULT = Packet { valid: true };"#;
+    let parsed = parse_dslx_outline_with_locations(source);
+    parsed.as_ref().map_err(ToString::to_string)?;
+    let names = SourceBindings::from_dslx(source, &parsed)?;
+    let selector = names.occurrences("valid").nth(1).unwrap();
+    assert!(selector.binding().is_none());
+    let default = names.global("DEFAULT").unwrap();
+    assert_eq!(default.initializer_name().unwrap().text(), "Packet");
+    Ok(())
+}
+
+#[test]
+fn a_local_named_self_is_not_a_method_receiver() -> Result<(), String> {
+    let source = "struct P { field: u8 } fn read(p: P) -> u8 { let self = p; self.field }";
+    let names = complete(source)?;
+    let local = names.occurrences("self").next().unwrap();
+    assert!(local.written_type().is_none());
+    assert_eq!(local.initializer_name().unwrap().text(), "p");
+    Ok(())
+}
+
+#[test]
+fn scoped_names_do_not_capture_unrelated_occurrences() -> Result<(), String> {
+    for (source, name, expected) in [
+        // A fold parameter is not in scope in its own annotation.
+        (
+            "fn sum(xs: u8[1]) -> u8 { fold(xs, u8:0, |fold: uN[fold([u32:8], u32:0, step)], x| fold + x) }",
+            "fold",
+            vec![None, Some(1), None, Some(1)],
+        ),
+        // Block callbacks use function identifier rules, so the bang
+        // belongs to the local rather than to an inequality operator.
+        (
+            "block b(clk, xs: u8[2]) -> u8[2] { map(xs, |x| { let a!=x; a! }) }",
+            "a!",
+            vec![Some(0), Some(0)],
+        ),
+        // Derived conversions do not name a free function.
+        (
+            "#[derive(FromBits)] struct S { x: u8 } fn from_bits(x: u8) -> u8 { x } fn decode(x: u8) -> S { S::from_bits(x) }",
+            "from_bits",
+            vec![Some(0), None],
+        ),
+        // Neither a validity projection nor a builtin type attribute is
+        // a reference to a constant of the same name.
+        (
+            "const valid = true; struct P { data: u8, valid: bool } block b(clk, p: P) -> P { p } prove_validity!(b, { out.data when out.valid });",
+            "valid",
+            vec![Some(0), Some(1), None],
+        ),
+        (
+            "const MAX = u8:7; fn f<N: u8>() -> u8 { N } fn g() -> u8 { f<u8::MAX>() }",
+            "MAX",
+            vec![Some(0), None],
+        ),
+        // A selector on an unknown receiver is not a parameter reference.
+        (
+            "struct Packet { valid: bool } fn f(xs: Packet[1], valid: bool) -> bool { xs[u32:0].valid && valid }",
+            "valid",
+            vec![Some(0), Some(1), None, Some(1)],
+        ),
+        // A procedural if may first be tried as the trailing property.
+        (
+            "#[quickcheck] block p(flag: bool, x: u8) -> bool { reg a: u8; if flag { let x = u8:1; a := x; } x == u8:0 }",
+            "x",
+            vec![Some(0), Some(1), Some(1), Some(0)],
+        ),
+        // A loop binder is visible in the annotation and body, not the
+        // seed.
+        (
+            "fn f(a: u8) -> u8 { for (i, a): (u32, uN[u32:(uN[a]:8)]) in u32:0..u32:2 { a }(a) }",
+            "a",
+            vec![Some(0), Some(1), Some(1), Some(1), Some(0)],
+        ),
+        // A qualified extern and a bare function occupy distinct names.
+        (
+            "extern fn hw::load() -> u8; fn load() -> u8 { hw::load() } fn f() -> u8 { load() }",
+            "load",
+            vec![Some(0), Some(1), Some(0), Some(1)],
+        ),
+    ] {
+        let names = complete(source)?;
+        let occurrences: Vec<_> = names.occurrences(name).collect();
+        let targets: Vec<_> = occurrences
+            .iter()
+            .map(|occurrence| match occurrence.binding() {
+                Some(SourceBinding::DefinedHere(target)) => Some(
+                    occurrences
+                        .iter()
+                        .position(|&n| n == target)
+                        .expect("same spelling"),
+                ),
+                None | Some(SourceBinding::MemberOf { .. }) => None,
+                _ => panic!("unexpected nonlocal binding for {name} in {source}"),
+            })
+            .collect();
+        assert_eq!(targets, expected, "{source}");
     }
     Ok(())
 }

@@ -20,11 +20,11 @@ use lsp_types::{
 use serde_json::json;
 use walkdir::WalkDir;
 use xlsynth_bx::{
-    DefinitionTarget, ImportSpec, NameRef, ReferenceScope, ResolvedImport, SourceBindings,
-    SourceFile, SourceProvider, SourceQueries, SourceResolver, source_file_identity,
+    DefinitionTarget, ImportSpec, NameRef, ReferenceScope, ResolvedImport, SourceFile,
+    SourceProvider, SourceQueries, SourceResolver, source_file_identity,
 };
 
-use super::symbols::Source;
+use super::symbols::{Source, hover};
 use super::{CheckedSources, Workspace, file_path};
 
 type Target = DefinitionTarget<Source>;
@@ -104,7 +104,7 @@ impl Workspace {
             }),
             HoverRequest::METHOD => serde_json::from_value(params).map(|p| {
                 let (target, range) = lookup.selection(p)?;
-                let content = target.file().hover(target.name()?.name_token())?;
+                let content = hover(target.name()?.declaration()?);
                 Some(json!({
                     "contents": {"kind": "markdown", "value": content},
                     "range": range
@@ -122,16 +122,6 @@ impl Workspace {
             Ok(value) => Response::new_ok(request.id, value),
             Err(e) => Response::new_err(request.id, ErrorCode::InvalidParams as i32, e.to_string()),
         }
-    }
-}
-
-impl SourceFile for Source {
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn bindings(&self) -> &SourceBindings {
-        &self.index.names
     }
 }
 
