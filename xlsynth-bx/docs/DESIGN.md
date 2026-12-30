@@ -66,6 +66,19 @@ import named `bus`. For `p.ready()`, the file-local query can identify
 the checking root for import resolution and checked member selections.
 The language server owns presentation roles such as document symbol kinds.
 
+Once the caller has a type declaration, its `NameRef` can look up a
+field or enum variant with `declared_member`, or a method with
+`declared_method`. A field and method can have the same name. Methods
+from separate impls are indexed on the struct. A method's `declaring_type()`
+returns that struct, while its parent in the source map is the written impl.
+
+For `let q: wire::Packet = make();`, `q.written_type()` points to the
+written `Packet`, not its definition. For `let q = make();`,
+`q.initializer_name()` points to `make`. Neither query assigns a whole
+pattern's type or initializer to an individual destructured binding.
+These links also work on parsed prefixes; they do not infer types or
+override checked member selections.
+
 ### Leading comments
 
 The parser shares a declaration's leading comment between its node and

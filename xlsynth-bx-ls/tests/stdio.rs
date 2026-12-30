@@ -1486,10 +1486,19 @@ fn read(x: Word) -> u8 { (x).value().value }"#;
     editor.open(&uri, 1, source)?;
     assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
     let at = |needle| cursor(&uri, source, needle);
-    for (site, decl) in [("value().", "value(self)"), ("value }", "value: u8")] {
-        let def = editor.query("definition", at(site))?;
-        assert_eq!(def["range"]["start"], at(decl)["position"], "{site}");
-    }
+    let check_definitions = |editor: &mut Editor| -> TestResult {
+        for (site, decl) in [("value().", "value(self)"), ("value }", "value: u8")] {
+            let def = editor.query("definition", at(site))?;
+            assert_eq!(def["range"]["start"], at(decl)["position"], "{site}");
+        }
+        Ok(())
+    };
+    check_definitions(&mut editor)?;
+    // An unfinished edit removes the checked selections. The source
+    // declarations alone should still distinguish both occurrences.
+    editor.change(&uri, 2, &format!("{source}\nfn unfinished("))?;
+    assert!(!editor.diagnostics(&uri)?.diagnostics.is_empty());
+    check_definitions(&mut editor)?;
     editor.shutdown()
 }
 

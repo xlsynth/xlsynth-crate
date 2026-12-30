@@ -147,3 +147,132 @@ impl B { fn copy(self) -> Self { self } }"#;
     }
     Ok(())
 }
+
+#[test]
+fn fields_and_methods_are_separate_per_owner_across_impls() -> Result<(), String> {
+    let source = r#"struct A { value: u8 }
+struct B { value: u8 }
+impl A { fn value(self) -> Self { self } }
+impl B { fn value(self) -> Self { self } }
+impl A { fn copy(self) -> Self { self } }"#;
+    for suffix in ["", " fn unfinished("] {
+        let text = format!("{source}{suffix}");
+        let parsed = parse_module_with_locations(&text);
+        assert_eq!(parsed.is_ok(), suffix.is_empty());
+        let names = SourceBindings::from_bx(text, &parsed)?;
+        let a = names.global("A").unwrap();
+        let b = names.global("B").unwrap();
+        let values: Vec<_> = names.occurrences("value").collect();
+        assert!(a.declared_member("value") == Some(values[0]));
+        assert!(b.declared_member("value") == Some(values[1]));
+        assert!(a.declared_method("value") == Some(values[2]));
+        assert!(b.declared_method("value") == Some(values[3]));
+        assert!(values[0].declaring_type() == Some(a));
+        assert!(values[3].declaring_type() == Some(b));
+        let copy = a.declared_method("copy").unwrap();
+        assert!(copy.declaring_type() == Some(a));
+        assert!(copy.written_type() == names.occurrences("Self").last());
+        assert!(a.declared_member("copy").is_none());
+        assert!(b.declared_method("copy").is_none());
+        let impl_target = names.occurrences("A").nth(1).unwrap();
+        assert!(impl_target.declared_member("value").is_none());
+        assert!(impl_target.declared_method("value").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn impl_methods_belong_to_the_struct_even_with_a_conflicting_constant() -> Result<(), String> {
+    let names = complete("struct P {} const P = true; impl P { fn f(self) -> Self { self } }")?;
+    let mut occurrences = names.occurrences("P");
+    let ty = occurrences.next().unwrap();
+    let constant = occurrences.next().unwrap();
+    assert!(ty.declared_method("f").is_some());
+    assert!(constant.declared_method("f").is_none());
+    let result = names.occurrences("Self").next().unwrap();
+    assert!(matches!(result.binding(), Some(SourceBinding::DefinedHere(name)) if name == ty));
+    Ok(())
+}
+
+#[test]
+fn bx_and_dslx_keep_declared_members_and_written_type_occurrences() -> Result<(), String> {
+    let source = r#"enum Mode: u1 { Idle = 0, Busy = 1 }
+struct Packet<T: type, N: u32> { mode: Mode, data: T[N] }
+fn state(p: Packet<u8, 8>) -> Mode { p.mode }"#;
+    for suffix in ["", " fn unfinished("] {
+        let text = format!("{source}{suffix}");
+        let bx = parse_module_with_locations(&text);
+        let dslx = parse_dslx_outline_with_locations(&text);
+        assert_eq!(bx.is_ok(), suffix.is_empty());
+        assert_eq!(dslx.is_ok(), suffix.is_empty());
+        for names in [
+            SourceBindings::from_bx(text.as_str(), &bx)?,
+            SourceBindings::from_dslx(text.as_str(), &dslx)?,
+        ] {
+            let packet = names.global("Packet").unwrap();
+            let mode = names.global("Mode").unwrap();
+            assert!(packet.declared_member("T").is_none());
+            assert!(packet.declared_member("N").is_none());
+            assert!(packet.declared_member("Busy").is_none());
+            let busy = names.occurrences("Busy").next().unwrap();
+            assert!(mode.declared_member("Busy") == Some(busy));
+            assert!(busy.declaring_type() == Some(mode));
+            assert!(mode.declared_method("Busy").is_none());
+
+            let field = packet.declared_member("mode").unwrap();
+            let state = names.global("state").unwrap();
+            let param = names.occurrences("p").next().unwrap();
+            assert!(field.written_type() == names.occurrences("Mode").nth(1));
+            assert!(state.written_type() == names.occurrences("Mode").nth(2));
+            assert!(param.written_type() == names.occurrences("Packet").nth(1));
+            assert!(param.declared_member("mode").is_none());
+            assert!(param.declaring_type().is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dslx_constants_keep_qualified_types_and_initializers_distinct() -> Result<(), String> {
+    let source = r#"import wire;
+const DEFAULT = wire::make();
+const TYPED: wire::Packet = DEFAULT;"#;
+    let parsed = parse_dslx_outline_with_locations(source);
+    parsed.as_ref().map_err(ToString::to_string)?;
+    let names = SourceBindings::from_dslx(source, &parsed)?;
+    let default = names.global("DEFAULT").unwrap();
+    let typed = names.global("TYPED").unwrap();
+    assert!(default.written_type().is_none());
+    assert_eq!(default.initializer_name().unwrap().text(), "make");
+    assert_eq!(typed.written_type().unwrap().text(), "Packet");
+    assert!(typed.initializer_name().is_none());
+    Ok(())
+}
+
+#[test]
+fn only_an_unannotated_single_binding_exposes_its_initializer_name() -> Result<(), String> {
+    let source = r#"struct Packet { valid: bool }
+impl Packet { fn copy(self) -> Self { self } }
+fn f(p: Packet, pair: (Packet, Packet)) -> Packet {
+    let inferred = (p.copy());
+    let typed: Packet = inferred;
+    let Packet { valid: flag }: Packet = p;
+    let explicit: bool = flag;
+    let projected = pair.0;
+    let (first, _) = pair;
+    typed
+}"#;
+    let names = complete(source)?;
+    let inferred = names.occurrences("inferred").next().unwrap();
+    assert!(inferred.written_type().is_none());
+    assert!(inferred.initializer_name() == names.occurrences("copy").nth(1));
+    let typed = names.occurrences("typed").next().unwrap();
+    assert_eq!(typed.written_type().unwrap().text(), "Packet");
+    assert!(typed.initializer_name().is_none());
+    for spelling in ["flag", "explicit", "first", "projected"] {
+        let binding = names.occurrences(spelling).next().unwrap();
+        assert!(binding.written_type().is_none(), "{spelling}");
+        assert!(binding.initializer_name().is_none(), "{spelling}");
+    }
+    Ok(())
+}
