@@ -210,6 +210,18 @@ still use written types for incomplete edits and imported DSLX records.
 
 ### Find References across checking roots
 
+`DefinitionTarget::reference_scope()` tells a caller where to look. Ordinary
+private declarations are file-local. A private method is also file-local,
+but an importing check may be the only one that knows the receiver type
+at a call. Public declarations, fields and enum variants can have uses in
+other files: a public type alias can expose members of a private type.
+
+`SourceQueries::refers_to` checks one occurrence in one root. The occurrence
+must belong to that root's parse of the file, but the target can come from
+another check. The declaration token must match in the same file with the
+same text. This lets equivalent parses agree without conflating two files
+with identical contents or two differently edited buffers for a symlink.
+
 Consider `q.valid` in a generic function `ready<T>`. The library's own check
 may not know the type of `q`, but two callers may both instantiate
 `ready<Packet>`. Find References checks the occurrence in each applicable

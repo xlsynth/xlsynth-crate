@@ -20,11 +20,10 @@ use lsp_types::{
 use serde_json::json;
 use walkdir::WalkDir;
 use xlsynth_bx::{
-    DefinitionTarget, ImportSpec, NameRef, ResolvedImport, SourceBindings, SourceFile,
-    SourceProvider, SourceQueries, SourceResolver, source_file_identity,
+    DefinitionTarget, ImportSpec, NameRef, ReferenceScope, ResolvedImport, SourceBindings,
+    SourceFile, SourceProvider, SourceQueries, SourceResolver, source_file_identity,
 };
 
-use super::index::DeclarationKind;
 use super::symbols::Source;
 use super::{CheckedSources, Workspace, file_path};
 
@@ -265,15 +264,14 @@ impl<'a> Lookup<'a> {
         self.root.clone_from(root);
     }
 
-    /// A public alias may expose fields or variants of a private type.
-    /// Filter by spelling first, then require the same source and name token.
+    /// Search the files and checking roots in scope, reporting each use once.
     fn references(
         &mut self,
         target: Target,
         include: bool,
         cancelled: impl Fn() -> bool,
     ) -> Vec<Location> {
-        let Some(decl) = target.name() else {
+        let (Some(decl), Some(scope)) = (target.name(), target.reference_scope()) else {
             return Vec::new();
         };
         let id = decl.name_token();
@@ -281,14 +279,9 @@ impl<'a> Lookup<'a> {
         let target_file = target.file();
         let target_path = source_file_identity(&target_file.path);
         let mut paths = BTreeMap::from([(target_path.clone(), target_file.path.clone())]);
-        let symbol = &target_file.index.locations().declarations[&id];
-        let kind = target_file.index.kind(id);
-        let cross_file =
-            symbol.public || matches!(kind, DeclarationKind::Field | DeclarationKind::EnumMember);
+        let cross_file = scope == ReferenceScope::CrossFile;
         let mut contexts = BTreeMap::<_, Vec<_>>::new();
-        // Even a private method can have a receiver whose type is known
-        // only in an importing check. Keep those contexts file-local.
-        if cross_file || kind == DeclarationKind::Method {
+        if scope != ReferenceScope::FileLocal {
             let mut by_spelling = BTreeMap::<_, Vec<_>>::new();
             for (root, checked) in self.workspace.sources.iter() {
                 if cancelled() {
@@ -402,11 +395,7 @@ impl<'a> Lookup<'a> {
                 for (i, matched) in &mut candidates {
                     if !*matched
                         && let Some(occurrence) = source.bindings().name_for_token(*i)
-                        && let Some(found) = queries.definition_at(&source, occurrence)
-                        && found.name().is_some_and(|name| name.name_token() == id)
-                        && (found.file().path == target_file.path
-                            || found.file().text() == target_file.text()
-                                && source_file_identity(&found.file().path) == target_path)
+                        && queries.refers_to(&source, occurrence, &target)
                     {
                         *matched = true;
                     }

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exercise definition queries with the exact source maps of a BX check,
-//! independently of any editor's document cache or position encoding.
+//! Exercise definition and reference queries with the source maps of a BX
+//! check, independently of any editor's document cache or position encoding.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use xlsynth_bx::ReferenceScope::{CrossFile, FileLocal, FileLocalWithCallers};
 use xlsynth_bx::{
     ImportOptions, ImportSpec, NameRef, ResolvedImport, SemanticFacts, SourceBindings, SourceFile,
     SourceProvider, SourceQueries, SourceResolver, analyze_source, parse_module_with_locations,
@@ -98,6 +99,8 @@ fn first(xs: bus::Packet[2]) -> bus::Leaf { xs[0].item }"#;
     let target = syntax.definition_at(&root, module).unwrap();
     assert!(Arc::ptr_eq(target.file(), &library));
     assert!(target.name().is_none());
+    assert_eq!(target.reference_scope(), None);
+    assert!(!syntax.refers_to(&root, module, &target));
     assert!(syntax.type_definition_at(&root, module).is_none());
     assert!(syntax.definition_at(&root, item).is_none());
     assert!(syntax.type_definition_at(&root, item).is_none());
@@ -108,6 +111,77 @@ fn first(xs: bus::Packet[2]) -> bus::Leaf { xs[0].item }"#;
     let packet = library.bindings.global("Packet").unwrap();
     assert!(field.name().unwrap() == packet.declared_member("item").unwrap());
     assert!(ty.name().unwrap() == library.bindings.global("Leaf").unwrap());
+    Ok(())
+}
+
+#[test]
+fn private_method_references_can_need_a_callers_specialization()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("packets.bx");
+    let packets = r#"pub struct Packet { valid: bool }
+impl Packet {
+    fn ok(self) -> bool { self.valid }
+    pub fn copy(self) -> Self { self }
+}
+fn helper(x: bool) -> bool { x }
+pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); helper(q.ok()) }"#;
+    std::fs::write(&path, packets)?;
+    // Select the private declaration in the library's own parse.
+    let (mut standalone, own_facts) = Sources::checked(&path, packets)?;
+    let own = Arc::clone(&standalone.root);
+    let method = own.bindings.occurrences("ok").next().unwrap();
+    let mut own_queries = SourceQueries::new(&mut standalone, Some(&own_facts));
+    let target = own_queries.definition_at(&own, method).unwrap();
+    assert_eq!(target.reference_scope(), Some(FileLocalWithCallers));
+    assert!(!own_queries.refers_to(
+        &own,
+        own.bindings.occurrences("ok").last().unwrap(),
+        &target
+    ));
+
+    // The importing check knows the receiver type at the same call.
+    let text = "use packets; fn read(p: packets::Packet) -> bool { packets::ready(p.copy()) }";
+    let (mut sources, facts) = Sources::checked(&dir.path().join("root.bx"), text)?;
+    let library = Arc::clone(&sources.imports[&path]);
+    let call = library.bindings.occurrences("ok").last().unwrap();
+    let mut queries = SourceQueries::new(&mut sources, Some(&facts));
+    assert!(queries.refers_to(&library, call, &target));
+    for (word, scope) in [
+        ("q", FileLocal),
+        ("helper", FileLocal),
+        ("copy", CrossFile),
+        ("ready", CrossFile),
+        ("Packet", CrossFile),
+    ] {
+        let name = library.bindings.occurrences(word).last().unwrap();
+        let target = queries.definition_at(&library, name).unwrap();
+        assert_eq!(target.reference_scope(), Some(scope), "{word}");
+    }
+    Ok(())
+}
+
+#[test]
+fn aliases_can_expose_members_of_private_types() -> Result<(), String> {
+    let text = r#"enum State: u1 { Idle = 0 }
+struct Frame { state: State }
+pub type Status = State;
+pub type Packet = Frame;"#;
+    let (mut sources, facts) = Sources::checked(Path::new("root.bx"), text)?;
+    let root = Arc::clone(&sources.root);
+    let mut queries = SourceQueries::new(&mut sources, Some(&facts));
+    for (word, scope) in [
+        ("State", FileLocal),
+        ("Frame", FileLocal),
+        ("Idle", CrossFile),
+        ("state", CrossFile),
+        ("Status", CrossFile),
+        ("Packet", CrossFile),
+    ] {
+        let name = root.bindings.occurrences(word).next().unwrap();
+        let target = queries.definition_at(&root, name).unwrap();
+        assert_eq!(target.reference_scope(), Some(scope), "{word}");
+    }
     Ok(())
 }
 
@@ -135,6 +209,10 @@ fn both(a: Outer<A>, b: Outer<B>) -> (Leaf, Leaf) { (get(a), get(b)) }"#;
     assert!(field.name() == root.bindings.occurrences("inner").next());
     assert!(queries.type_definition_at(&root, inner).is_none());
     assert!(queries.definition_at(&root, item).is_none());
+    for decl in root.bindings.occurrences("item").take(2) {
+        let candidate = queries.definition_at(&root, decl).unwrap();
+        assert!(!queries.refers_to(&root, item, &candidate));
+    }
     let ty = queries.type_definition_at(&root, item).unwrap();
     assert!(ty.name().unwrap() == root.bindings.global("Leaf").unwrap());
     Ok(())
@@ -182,5 +260,70 @@ fn copy(p: Packet) -> Packet { let (q, _) = (p, false); q }"#;
     let decl = queries.definition_at(&other, foreign).unwrap();
     assert!(decl.name() == other.bindings.occurrences("q").next());
     assert!(queries.type_definition_at(&other, foreign).is_none());
+    // Unlike a NameRef, a reference target can come from another root.
+    assert!(queries.refers_to(&root, name, &decl));
+    assert!(!queries.refers_to(&root, foreign, &decl));
+    Ok(())
+}
+
+#[test]
+fn references_distinguish_shadowed_declarations() -> Result<(), String> {
+    let text = "fn flip(x: bool) -> bool { let x = !x; x }";
+    let (mut sources, facts) = Sources::checked(Path::new("root.bx"), text)?;
+    let root = Arc::clone(&sources.root);
+    let mut queries = SourceQueries::new(&mut sources, Some(&facts));
+    let parameter = root.bindings.occurrences("x").next().unwrap();
+    let target = queries.definition_at(&root, parameter).unwrap();
+    let matches = root
+        .bindings
+        .occurrences("x")
+        .map(|name| queries.refers_to(&root, name, &target))
+        .collect::<Vec<_>>();
+    assert_eq!(matches, [true, false, true, false]);
+    Ok(())
+}
+
+#[test]
+fn reference_matches_require_the_same_file_and_revision() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("root.bx");
+    let other = dir.path().join("other.bx");
+    let text = "fn read(x: bool) -> bool { x }";
+    let edit = "fn read(x: bool) -> bool { !x }";
+    let (mut sources, facts) = Sources::checked(&path, text)?;
+    let root = Arc::clone(&sources.root);
+    let mut queries = SourceQueries::new(&mut sources, Some(&facts));
+    let name = root.bindings.occurrences("x").next().unwrap();
+    let target = queries.definition_at(&root, name).unwrap();
+
+    // Every revision has an x parameter at the same token. Alternate the
+    // snapshots on both sides of the comparison within a single search.
+    #[cfg(unix)]
+    let alias = {
+        std::fs::write(&path, text)?;
+        let alias = dir.path().join("alias.bx");
+        std::os::unix::fs::symlink(&path, &alias)?;
+        alias
+    };
+    let cases = [
+        (&path, text, true),
+        (&path, edit, false),
+        (&other, text, false),
+        #[cfg(unix)]
+        (&alias, text, true),
+        #[cfg(unix)]
+        (&alias, edit, false),
+    ];
+    for (path, source, expected) in cases {
+        let file = Arc::new(File {
+            path: path.clone(),
+            bindings: SourceBindings::from_bx(source, &parse_module_with_locations(source))?,
+        });
+        let use_site = file.bindings.occurrences("x").last().unwrap();
+        assert_eq!(queries.refers_to(&file, use_site, &target), expected);
+        let reverse = queries.definition_at(&file, use_site).unwrap();
+        assert_eq!(queries.refers_to(&root, name, &reverse), expected);
+    }
     Ok(())
 }
