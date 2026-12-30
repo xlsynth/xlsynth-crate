@@ -271,7 +271,7 @@ fn stable_round_robin_flow_mux_queue_and_service_prove() {
 }
 
 #[test]
-fn crossbars_conserve_words_and_advance_service() {
+fn crossbars_conserve_words_and_follow_each_service_policy() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         &tests.join("flow_xbar_contract.x"),

@@ -2,31 +2,39 @@
 
 import arb_lru_model as lru;
 import arb_rr_model as rr;
+import flow_mux_fixed_contract as fixed;
 import flow_xbar_core as core;
+import flow_xbar_fixed;
 import flow_xbar_lru;
 import flow_xbar_rr;
 
 #[quickcheck(exhaustive)]
 fn qc_default(valid: bool, data: bool, dest: u1, ready: bool) -> bool {
-    let (a, _) = flow_xbar_rr::transfer<1, 1, 1>(
+    let (fixed_out, _) = flow_xbar_fixed::transfer<1, 1, 1>(
+        zero!<core::Buffers<1, 1, 1, false, false>>(), valid, [data], [dest], ready);
+    let (rr_out, _) = flow_xbar_rr::transfer<1, 1, 1>(
         zero!<flow_xbar_rr::State<1, 1, 1, false, false>>(), valid, [data], [dest], ready);
-    let (b, _) = flow_xbar_lru::transfer<1, 1, 1>(
+    let (lru_out, _) = flow_xbar_lru::transfer<1, 1, 1>(
         zero!<flow_xbar_lru::State<1, 1, 1, false, false>>(), valid, [data], [dest], ready);
     let expected = (ready, valid, [data]);
-    (a.push_ready, a.pop_valid, a.pop_data) == expected &&
-    (b.push_ready, b.pop_valid, b.pop_data) == expected
+    (fixed_out.push_ready, fixed_out.pop_valid, fixed_out.pop_data) == expected &&
+    (rr_out.push_ready, rr_out.pop_valid, rr_out.pop_data) == expected &&
+    (lru_out.push_ready, lru_out.pop_valid, lru_out.pop_data) == expected
 }
 
 /// With only one source even idle destinations see the broadcast word.
 #[quickcheck(exhaustive)]
 fn qc_one_source(valid: bool, data: u4, dest: u2, ready: u3) -> bool {
-    let (a, _) = flow_xbar_rr::transfer<1, 3, 4>(
+    let (fixed_out, _) = flow_xbar_fixed::transfer<1, 3, 4>(
+        zero!<core::Buffers<1, 3, 4, false, false>>(), valid, [data], [dest], ready);
+    let (rr_out, _) = flow_xbar_rr::transfer<1, 3, 4>(
         zero!<flow_xbar_rr::State<1, 3, 4, false, false>>(), valid, [data], [dest], ready);
-    let (b, _) = flow_xbar_lru::transfer<1, 3, 4>(
+    let (lru_out, _) = flow_xbar_lru::transfer<1, 3, 4>(
         zero!<flow_xbar_lru::State<1, 3, 4, false, false>>(), valid, [data], [dest], ready);
     let expected = (ready[dest+:u1], (valid as u3) << dest, [data, data, data]);
-    (a.push_ready, a.pop_valid, a.pop_data) == expected &&
-    (b.push_ready, b.pop_valid, b.pop_data) == expected
+    (fixed_out.push_ready, fixed_out.pop_valid, fixed_out.pop_data) == expected &&
+    (rr_out.push_ready, rr_out.pop_valid, rr_out.pop_data) == expected &&
+    (lru_out.push_ready, lru_out.pop_valid, lru_out.pop_data) == expected
 }
 
 /// Count copies of an arbitrary word waiting for destination j, including
@@ -83,7 +91,7 @@ fn balanced<D: bool, R: bool>
     }(spare)
 }
 
-/// Start both crossbars with identical buffer contents but independent
+/// Start all three crossbars with identical buffer contents but independent
 /// arbitration histories. Each destination can have any legal order.
 fn check<D: bool, R: bool>
     (state: core::Buffers<3, 3, 8, D, R>, previous: u2[3], ranks: u2[3][3], x: Inputs, word: u8)
@@ -113,9 +121,11 @@ fn check<D: bool, R: bool>
         pop_valid: state.pop_valid,
         pop_data: state.pop_data,
     };
-    let (a, rr_next) =
+    let (fixed_out, fixed_slots) =
+        flow_xbar_fixed::transfer<3, 3, 8, D, R>(state, x.valid, x.data, x.dest, x.ready);
+    let (rr_out, rr_next) =
         flow_xbar_rr::transfer<3, 3, 8, D, R>(rr_state, x.valid, x.data, x.dest, x.ready);
-    let (b, lru_next) =
+    let (lru_out, lru_next) =
         flow_xbar_lru::transfer<3, 3, 8, D, R>(lru_state, x.valid, x.data, x.dest, x.ready);
     let rr_slots = B {
         demux_valid: rr_next.demux_valid,
@@ -129,15 +139,36 @@ fn check<D: bool, R: bool>
         pop_valid: lru_next.pop_valid,
         pop_data: lru_next.pop_data,
     };
-    let conserved = balanced(state, rr_slots, x, word, a.push_ready, a.pop_valid, a.pop_data) &&
-                    balanced(state, lru_slots, x, word, b.push_ready, b.pop_valid, b.pop_data);
+    let conserved = balanced(
+                        state, fixed_slots, x, word, fixed_out.push_ready, fixed_out.pop_valid,
+                        fixed_out.pop_data) &&
+                    balanced(
+                        state, rr_slots, x, word, rr_out.push_ready, rr_out.pop_valid,
+                        rr_out.pop_data) &&
+                    balanced(
+                        state, lru_slots, x, word, lru_out.push_ready, lru_out.pop_valid,
+                        lru_out.pop_data);
     for (j, ok): (u32, bool) in 0..3 {
         let incoming = for (i, mask): (u32, u3) in 0..3 {
             bit_slice_update(mask, i, x.valid[i+:u1] && (x.dest[i] as u32) == j)
         }(0);
         let requests = if D { state.demux_valid[j] as u3 } else { incoming };
         let space = x.ready[j+:u1] || (R && !(state.pop_valid as u3)[j+:u1]);
-        ok && rr_service(last_grant[j], rr_next.last_grant[j], requests, space) &&
+
+        // A full, stalled pop slot keeps its head. Otherwise the lowest
+        // requester supplies the live offer or the next registered word.
+        let (valid, offered) = if R {
+            ((fixed_slots.pop_valid as u3)[j+:u1], fixed_slots.pop_data[j] as u8)
+        } else {
+            (fixed_out.pop_valid[j+:u1], fixed_out.pop_data[j])
+        };
+        let strict = if R && !space {
+            valid && offered == (state.pop_data[j] as u8)
+        } else {
+            let words = const if D { state.demux_data[j] } else { x.data };
+            valid == (requests != 0) && (!valid || offered == fixed::offered_word(requests, words))
+        };
+        ok && strict && rr_service(last_grant[j], rr_next.last_grant[j], requests, space) &&
         lru_service(ranks[j], lru_next.priority[j], requests, space)
     }(conserved)
 }
