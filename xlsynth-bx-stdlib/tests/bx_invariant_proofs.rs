@@ -832,10 +832,11 @@ fn prove_validity(
     expected: &[&str],
     max_depth: NonZeroUsize,
 ) -> Result<(), Box<dyn Error>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{module}.bx"));
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let path = tests.join(format!("{module}.bx"));
     let source = std::fs::read_to_string(&path)?;
     let imports = ImportOptions {
-        additional_search_paths: vec![xlsynth_bx_stdlib::modules_dir()],
+        additional_search_paths: vec![&tests, xlsynth_bx_stdlib::modules_dir()],
         ..Default::default()
     };
     let prover = prover_for_choice(SolverChoice::Bitwuzla, None);

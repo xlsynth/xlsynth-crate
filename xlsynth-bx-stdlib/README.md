@@ -45,6 +45,7 @@ Component names link to source files. Section headings link to the corresponding
 
 ### [Flow crossbars](BEDROCK.md#flow-crossbars)
 
+- [`br_flow_xbar_fixed`](modules/flow_xbar_fixed_block.bx) — Selects the lowest-index requester independently at each destination.
 - [`br_flow_xbar_rr`](modules/flow_xbar_rr_block.bx) — Routes each input to one destination with independent round-robin arbitration at each output.
 - [`br_flow_xbar_lru`](modules/flow_xbar_lru_block.bx) — Gives each destination its own least-recently-served ordering of the inputs.
 

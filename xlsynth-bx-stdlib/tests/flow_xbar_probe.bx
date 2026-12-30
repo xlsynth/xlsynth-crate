@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_xbar_fixed_block::flow_xbar_fixed_core;
+use flow_xbar_lru_block::flow_xbar_lru_core;
+use flow_xbar_rr_block::flow_xbar_rr_core;
+
+pub enum Policy: u2 { Fixed = 0, RR = 1, LRU = 2 }
+
+// The scoreboards and two-copy proof need the same induction witnesses:
+// arbitration state and occupied slots, including those behind a winner.
+// The output head, if present, is visible at the pop interface.
+pub struct Observed<P: u32> {
+    push_ready: bits[P],
+    pop_valid: u3,
+    pop_data: u8[3],
+    order: bits[P][3],
+    pending: bits[P][3],
+    saved: u8[P][3],
+}
+
+pub block probe<P: u32, POLICY: Policy, D: bool, R: bool>
+    (clk, valid: bits[P], data: u8[P], dest: u2[P], ready: u3) -> Observed<P> {
+    // In both proof sizes, the LRU pairs fit in the same field as the RR cursor.
+    const_assert!(P == 2 || P == 3);
+    let (state, ports) = const match POLICY {
+        Policy::Fixed => flow_xbar_fixed_core<P, 3, 8, D, R>(valid, data, dest, ready),
+        Policy::RR => flow_xbar_rr_core<P, 3, 8, D, R>(valid, data, dest, ready),
+        Policy::LRU => flow_xbar_lru_core<P, 3, 8, D, R>(valid, data, dest, ready),
+    };
+    let order = const match POLICY {
+        Policy::Fixed => zero!<bits[P][3]>(),
+        Policy::RR => state.last_grant,
+        Policy::LRU => map(0..3, |j| state.priority[j] as bits[P]),
+    };
+    let pending = map(0..3, |j| state.demux_valid[j] as bits[P]);
+    let saved = map(0..3, |j| map(0..P, |i| {
+        if pending[j][i+:u1] { state.demux_data[j][i] as u8 } else { 0 }
+    }));
+    let pop_data = map(0..3, |j| if ports.pop_valid[j+:u1] { ports.pop_data[j] } else { 0 });
+    Observed<P> {
+        push_ready: ports.push_ready, pop_valid: ports.pop_valid, pop_data, order, pending, saved,
+    }
+}

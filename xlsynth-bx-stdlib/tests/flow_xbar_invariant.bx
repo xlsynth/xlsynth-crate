@@ -2,18 +2,23 @@
 
 use arb_lru_model;
 use arb_rr_model;
-use flow_xbar_lru_block::{br_flow_xbar_lru, flow_xbar_lru_core};
-use flow_xbar_rr_block::{br_flow_xbar_rr, flow_xbar_rr_core};
+use flow_mux_fixed_contract;
+use flow_xbar_fixed_block::br_flow_xbar_fixed;
+use flow_xbar_lru_block::br_flow_xbar_lru;
+use flow_xbar_probe::{Policy, probe};
+use flow_xbar_rr_block::br_flow_xbar_rr;
 
 #[invariant]
 block default_passthrough(clk, rst, valid: bool, data: bool, dest: u1, ready: bool) -> bool {
+    let fixed = br_flow_xbar_fixed(valid, [data], [dest], ready);
     let rr = br_flow_xbar_rr(valid, [data], [dest], ready);
     let lru = br_flow_xbar_lru(valid, [data], [dest], ready);
+    fixed.push_ready == ready && fixed.pop_valid == valid && fixed.pop_data == [data] &&
     rr.push_ready == ready && rr.pop_valid == valid && rr.pop_data == [data] &&
     lru.push_ready == ready && lru.pop_valid == valid && lru.pop_data == [data]
 }
 
-// Both models return the winner, the mask of sources that would win if
+// The models return the winner, the mask of sources that would win if
 // valid, and agreement with the destination's arbitration state.
 block rr_order(clk, cursor: u3, requests: u3, space: bool) -> (u3, u3, bool) {
     reg previous: u3 = 0b100;
@@ -32,7 +37,7 @@ block lru_order(clk, priority: u3, requests: u3, space: bool) -> (u3, u3, bool) 
 }
 
 // Return the ready mask before routing it back to the selected sources.
-block destination<LRU: bool, D: bool, R: bool>
+block destination<POLICY: Policy, D: bool, R: bool>
     (clk, incoming: u3, data: u8[3], ready: bool, order: u3, occupied: u3, slots: u8[3],
      pop_valid: bool, pop_data: u8) -> (u3, bool) {
     reg pending: u3 = 0;
@@ -42,10 +47,13 @@ block destination<LRU: bool, D: bool, R: bool>
 
     let requests = if D { pending } else { incoming };
     let space = ready || (R && !full);
-    let (first, eligible, agrees) = const if LRU {
-        lru_order(order, requests, space)
-    } else {
-        rr_order(order, requests, space)
+    let (first, eligible, agrees) = const match POLICY {
+        Policy::Fixed => {
+            let mask = flow_mux_fixed_contract::eligible<3>(requests);
+            (requests & mask, mask, true)
+        },
+        Policy::RR => rr_order(order, requests, space),
+        Policy::LRU => lru_order(order, requests, space),
     };
     let word = for (i, word): (u32, u8) in 0..3 {
         if first[i+:u1] { if D { saved[i] } else { data[i] } } else { word }
@@ -75,51 +83,49 @@ block destination<LRU: bool, D: bool, R: bool>
 
 // Inputs may change independently every cycle, even during a stall or a
 // later reset. A spare destination encoding connects to no scoreboard.
-block check<LRU: bool, D: bool, R: bool>
+block check<POLICY: Policy, D: bool, R: bool>
     (clk, valid: u3, data: u8[3], dest: u2[3], ready: u3) -> bool {
-    let (state, ports) = const if LRU {
-        flow_xbar_lru_core<3, 3, 8, D, R>(valid, data, dest, ready)
-    } else {
-        flow_xbar_rr_core<3, 3, 8, D, R>(valid, data, dest, ready)
-    };
-    let orders = const if LRU { state.priority } else { state.last_grant };
+    let observed = probe<3, POLICY, D, R>(valid, data, dest, ready);
     let (expected, matches) = unroll_for! (j, (mask, ok)): (u32, (u3, bool)) in 0..3 {
         let selected = for (i, selected): (u32, u3) in 0..3 {
             bit_slice_update(selected, i, (u3:1 << dest[i])[j+:u1])
         }(0);
-        let slots = map(0..3, |i| state.demux_data[j][i] as u8);
-        let (can_push, agrees) = destination<LRU, D, R>(
-            selected & valid, data, ready[j+:u1], orders[j],
-            state.demux_valid[j] as u3, slots, ports.pop_valid[j+:u1], ports.pop_data[j]);
+        let (can_push, agrees) = destination<POLICY, D, R>(
+            selected & valid, data, ready[j+:u1], observed.order[j], observed.pending[j],
+            observed.saved[j], observed.pop_valid[j+:u1], observed.pop_data[j]);
         (mask | (can_push & selected), ok && agrees)
     }((0, true));
-    matches && ports.push_ready == expected
+    matches && observed.push_ready == expected
+}
+
+block all_policies<D: bool, R: bool>
+    (clk, valid: u3, data: u8[3], dest: u2[3], ready: u3) -> bool {
+    let fixed = check<{Policy::Fixed}, D, R>(valid, data, dest, ready);
+    let rr = check<{Policy::RR}, D, R>(valid, data, dest, ready);
+    let lru = check<{Policy::LRU}, D, R>(valid, data, dest, ready);
+    fixed && rr && lru
 }
 
 #[invariant]
 block direct(clk, rst, valid: u3, data: u8[3], dest: u2[3], ready: u3) -> bool {
-    let rr = check<false, false, false>(valid, data, dest, ready);
-    let lru = check<true, false, false>(valid, data, dest, ready);
-    rr && lru
+    let ok = all_policies<false, false>(valid, data, dest, ready);
+    ok
 }
 
 #[invariant]
 block demux_only(clk, rst, valid: u3, data: u8[3], dest: u2[3], ready: u3) -> bool {
-    let rr = check<false, true, false>(valid, data, dest, ready);
-    let lru = check<true, true, false>(valid, data, dest, ready);
-    rr && lru
+    let ok = all_policies<true, false>(valid, data, dest, ready);
+    ok
 }
 
 #[invariant]
 block pop_only(clk, rst, valid: u3, data: u8[3], dest: u2[3], ready: u3) -> bool {
-    let rr = check<false, false, true>(valid, data, dest, ready);
-    let lru = check<true, false, true>(valid, data, dest, ready);
-    rr && lru
+    let ok = all_policies<false, true>(valid, data, dest, ready);
+    ok
 }
 
 #[invariant]
 block both(clk, rst, valid: u3, data: u8[3], dest: u2[3], ready: u3) -> bool {
-    let rr = check<false, true, true>(valid, data, dest, ready);
-    let lru = check<true, true, true>(valid, data, dest, ready);
-    rr && lru
+    let ok = all_policies<true, true>(valid, data, dest, ready);
+    ok
 }
