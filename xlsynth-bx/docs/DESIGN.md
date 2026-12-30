@@ -125,9 +125,17 @@ ranges to LSP positions.
 
 `SourceQueries` follows a `NameRef` across files using one root's
 `SemanticFacts` and a `SourceProvider`. The provider supplies immutable
-files and resolves imports in that root's search path. It must confirm
-that both ends of a checked link still belong to that check. Passing
-`None` for the facts uses only source syntax.
+files, resolves imports in that root's search path and reports whether
+the inputs are still current. Passing `None` for the facts uses only source
+syntax.
+
+BX verifies the path and original source map at both ends of a checked
+link. Two callers can specialize the same library differently, so matching
+paths, text and token numbers are not enough. Separate bindings built from
+one parse can share its facts. A new parse of the same text can still
+answer syntax queries, but cannot inherit the old parse's checked types.
+Each file's facts hold a weak reference to its source map, including files
+that only declare types.
 
 For `let q = p.copy();`, `definition_at` on a use of `q` finds the local
 binding. `type_definition_at` prefers its checked type. Without that
@@ -191,10 +199,9 @@ its template's source location, and a type alias resolves to its underlying
 type. Clients need not interpret linker names or parse specialization
 arguments.
 
-The language server uses this link only when the binding and declaration
-belong to the same check. It compares the text of disk files before using
-their token indices. A change to an intermediate alias or a DSLX constant
-can also invalidate a type without changing either endpoint. Between file
+The language server compares the text of disk files before reusing a
+parse. A change to an intermediate alias or a DSLX constant can also
+invalidate a type without changing either endpoint. Between file
 notifications, the server checks import metadata (including missing
 candidates) once per root per request. If it detects a change, navigation
 falls back to the syntax of the current files. An intermediate edit that

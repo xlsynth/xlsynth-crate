@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Follow names to definitions within one checking root. The caller supplies
-//! immutable files and validates snapshots; BX decides which source links or
-//! checked facts to follow.
+//! immutable files and checks input freshness. BX verifies parse identity
+//! before following checked links.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -36,8 +36,8 @@ pub trait SourceProvider {
         import: &ImportSpec,
     ) -> Option<ResolvedImport>;
 
-    /// Does this exact snapshot belong to the supplied check, and are its
-    /// inputs still current? Not called for syntax-only queries.
+    /// Are the inputs to this check still current? BX verifies that the file
+    /// belongs to the check before asking. Not called for syntax-only queries.
     fn is_current(&mut self, file: &Arc<Self::File>) -> bool;
 }
 
@@ -132,8 +132,8 @@ pub struct SourceQueries<'a, P: SourceProvider> {
 const MAX_LOOKUP_DEPTH: usize = 48;
 
 impl<'a, P: SourceProvider> SourceQueries<'a, P> {
-    /// Supply facts from the same check that `provider` validates in
-    /// [`SourceProvider::is_current`], or `None` for syntax-only queries.
+    /// Supply one check's facts, or `None` for syntax-only queries. Files
+    /// parsed independently of that check can still supply written syntax.
     pub fn new(provider: &'a mut P, facts: Option<&'a SemanticFacts>) -> Self {
         Self {
             provider,
@@ -212,6 +212,13 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
         self.receiver(file, name, 0).filter(|t| t.token.is_some())
     }
 
+    /// Check the original parse, not the provider's wrapper around it.
+    fn can_use_facts(&mut self, file: &Arc<P::File>) -> bool {
+        self.facts
+            .is_some_and(|facts| facts.matches_parse(file.path(), file.bindings().locations()))
+            && self.provider.is_current(file)
+    }
+
     /// Probe the facts first so unrelated names don't trigger disk validation.
     fn checked_member(
         &mut self,
@@ -219,7 +226,7 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
         name: NameRef<'_>,
     ) -> Option<&'a MemberSelection> {
         let member = self.facts?.member_at(file.path(), name.name_token())?;
-        self.provider.is_current(file).then_some(member)
+        self.can_use_facts(file).then_some(member)
     }
 
     /// The destination must belong to the same check as the use site.
@@ -228,7 +235,10 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
         definition: &SourceDefinition,
     ) -> Option<DefinitionTarget<P::File>> {
         let file = self.provider.load(&definition.file)?;
-        self.provider.is_current(&file).then_some(DefinitionTarget {
+        if file.path() != definition.file || !self.can_use_facts(&file) {
+            return None;
+        }
+        Some(DefinitionTarget {
             file,
             token: Some(definition.name_token),
         })
@@ -262,7 +272,7 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
         if let Some(facts) = self.facts
             && let Some(definition) =
                 facts.binding_type_definition(target.file.path(), decl.name_token())
-            && self.provider.is_current(&target.file)
+            && self.can_use_facts(&target.file)
             && let Some(ty) = self.checked_target(definition)
         {
             return Some(ty);

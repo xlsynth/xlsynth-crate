@@ -75,18 +75,6 @@ struct CheckedSources {
     import_inputs: ImportInputs,
 }
 
-impl CheckedSources {
-    /// A path alone cannot distinguish the importing root's parse from a
-    /// newer disk file or the same library checked in a different context.
-    fn contains(&self, file: &Arc<symbols::Source>) -> bool {
-        self.root.owns(file)
-            || self
-                .imports
-                .get(&file.path)
-                .is_some_and(|(_, snapshot)| snapshot.owns(file))
-    }
-}
-
 /// Current editor-owned BX text and the last reports sent to the client.
 #[derive(Default)]
 pub(crate) struct Workspace {

@@ -32,10 +32,6 @@ impl SourceSnapshot {
         }
     }
 
-    pub fn owns(&self, file: &Arc<Source>) -> bool {
-        matches!(self.source.get(), Some(Some(source)) if Arc::ptr_eq(source, file))
-    }
-
     pub fn source(&self, path: &Path, text: &str) -> Option<Arc<Source>> {
         self.source
             .get_or_init(|| {

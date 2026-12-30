@@ -28,7 +28,7 @@ impl SourceFile for File {
     }
 }
 
-/// The files belonging to one successful check, with no edits or evictions.
+/// Unedited sources, which may have been parsed again since checking.
 struct Sources {
     root: Arc<File>,
     imports: BTreeMap<PathBuf, Arc<File>>,
@@ -73,9 +73,9 @@ impl SourceProvider for Sources {
         SourceResolver::default().resolve(import, self.root.path(), &ImportOptions::default())
     }
 
-    fn is_current(&mut self, file: &Arc<File>) -> bool {
-        self.load(file.path())
-            .is_some_and(|f| Arc::ptr_eq(&f, file))
+    fn is_current(&mut self, _file: &Arc<File>) -> bool {
+        // All inputs are fresh; BX must check parse identity itself.
+        true
     }
 }
 
@@ -84,10 +84,8 @@ fn computed_receiver_needs_facts_but_its_import_does_not() -> Result<(), Box<dyn
 {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("packets.bx");
-    std::fs::write(
-        &path,
-        "pub struct Leaf { tag: u8 } pub struct Packet { item: Leaf }",
-    )?;
+    let packets = "pub struct Leaf { tag: u8 } pub struct Packet { item: Leaf }";
+    std::fs::write(&path, packets)?;
     let text = r#"use packets as bus;
 fn first(xs: bus::Packet[2]) -> bus::Leaf { xs[0].item }"#;
     let (mut sources, facts) = Sources::checked(&dir.path().join("root.bx"), text)?;
@@ -113,6 +111,27 @@ fn first(xs: bus::Packet[2]) -> bus::Leaf { xs[0].item }"#;
     let packet = library.bindings.global("Packet").unwrap();
     assert!(field.name().unwrap() == packet.declared_member("item").unwrap());
     assert!(ty.name().unwrap() == library.bindings.global("Leaf").unwrap());
+
+    // A different file from the same check cannot supply the destination
+    // token, even if the provider returns it for the requested path.
+    sources.imports.insert(path.clone(), Arc::clone(&root));
+    let mut checked = SourceQueries::new(&mut sources, Some(&facts));
+    assert!(checked.definition_at(&root, item).is_none());
+    assert!(checked.type_definition_at(&root, item).is_none());
+
+    // Only the destination changed parses. The type-only library still
+    // supports ordinary qualified names, but not the check's token links.
+    let reparsed = Arc::new(File {
+        path: path.clone(),
+        bindings: SourceBindings::from_bx(packets, &parse_module_with_locations(packets))?,
+    });
+    sources.imports.insert(path, Arc::clone(&reparsed));
+    let mut checked = SourceQueries::new(&mut sources, Some(&facts));
+    assert!(checked.definition_at(&root, item).is_none());
+    assert!(checked.type_definition_at(&root, item).is_none());
+    let written = root.bindings.occurrences("Packet").next().unwrap();
+    let target = checked.definition_at(&root, written).unwrap();
+    assert!(target.name() == reparsed.bindings.global("Packet"));
     Ok(())
 }
 
@@ -146,8 +165,11 @@ pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); helper(q.ok()) }"#;
     let text = "use packets; fn read(p: packets::Packet) -> bool { packets::ready(p.copy()) }";
     let (mut sources, facts) = Sources::checked(&dir.path().join("root.bx"), text)?;
     let library = Arc::clone(&sources.imports[&path]);
-    let call = library.bindings.name_for_token(call.name_token()).unwrap();
     let mut queries = SourceQueries::new(&mut sources, Some(&facts));
+    // The caller's specialization does not apply to the standalone parse,
+    // even though the provider can load the checked destination.
+    assert!(!queries.refers_to(&own, call, &target));
+    let call = library.bindings.name_for_token(call.name_token()).unwrap();
     assert!(queries.refers_to(&library, call, &target));
     for (word, scope) in [
         ("q", FileLocal),
@@ -235,6 +257,33 @@ fn first(xs: Packet[2]) -> Byte { let value = xs[0].read(); value }"#;
         let ty = queries.type_definition_at(&root, name).unwrap();
         assert!(ty.name().unwrap() == byte, "{word}");
     }
+    Ok(())
+}
+
+#[test]
+fn checked_links_accept_separate_bindings_from_the_same_parse() -> Result<(), String> {
+    let path = Path::new("root.bx");
+    let text = r#"struct Packet { valid: bool }
+fn read(xs: Packet[2]) -> bool { xs[0].valid }"#;
+    let check = analyze_source(text, path, &ImportOptions::default(), &BTreeMap::new());
+    assert_eq!(check.diagnostics, []);
+    let file = || -> Result<_, String> {
+        Ok(Arc::new(File {
+            path: path.to_owned(),
+            bindings: SourceBindings::from_bx(text, &check.parsed)?,
+        }))
+    };
+    let mut sources = Sources {
+        root: file()?,
+        imports: BTreeMap::new(),
+    };
+    let view = file()?;
+    drop(check.parsed);
+    let selector = view.bindings.occurrences("valid").last().unwrap();
+    let mut queries = SourceQueries::new(&mut sources, Some(&check.facts));
+    let target = queries.definition_at(&view, selector).unwrap();
+    assert!(Arc::ptr_eq(target.file(), &sources.root));
+    assert!(target.name() == sources.root.bindings.occurrences("valid").next());
     Ok(())
 }
 
