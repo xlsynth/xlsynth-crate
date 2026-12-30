@@ -21,7 +21,7 @@ pub struct NameRef<'src> {
 // The same bytes in a different parse can have a different binding.
 impl PartialEq for NameRef<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.token == other.token && Arc::ptr_eq(self.source.locations(), other.source.locations())
+        self.token == other.token && self.belongs_to(other.source)
     }
 }
 
@@ -280,6 +280,16 @@ impl SourceBindings {
 }
 
 impl<'src> NameRef<'src> {
+    pub(crate) fn belongs_to(self, source: &SourceBindings) -> bool {
+        Arc::ptr_eq(self.source.locations(), source.locations())
+    }
+
+    /// Distinguish a nominal type declaration from an alias or value.
+    pub(crate) fn declaration_keyword(self) -> Option<&'src str> {
+        let decl = self.source.locations.declarations.get(&self.token)?;
+        Some(self.source.word(decl.keyword?))
+    }
+
     pub fn text(self) -> &'src str {
         self.source.word(self.token)
     }
