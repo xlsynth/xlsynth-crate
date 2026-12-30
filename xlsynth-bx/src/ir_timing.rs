@@ -5,6 +5,7 @@
 //! A register's stage describes its normal update path. Holding or resetting
 //! the register does not guarantee fresh data or a particular transaction.
 
+use std::rc::Rc;
 use xlsynth_pir::ir::{Block, NodePayload as Op, NodeRef, Unop};
 use xlsynth_pir::ir_utils::{get_sccs, operands};
 
@@ -49,6 +50,51 @@ impl Timing {
     }
 }
 
+/// Tuple fields can travel through different pipeline stages. Join them
+/// only when an operation consumes the whole value.
+#[derive(Clone)]
+enum Value {
+    Wire(Timing),
+    Fields(Rc<[Value]>),
+    Untimed,
+}
+
+impl Value {
+    /// An operation consuming a tuple uses all of its fields together.
+    fn stage(&self) -> Result<Timing, String> {
+        match self {
+            Self::Wire(stage) => Ok(*stage),
+            Self::Fields(fields) => fields.iter().try_fold(Timing::Constant, |stage, field| {
+                stage.join(field.stage()?, "tuple")
+            }),
+            Self::Untimed => Err("cannot infer output cycle for this expression".into()),
+        }
+    }
+
+    /// The same write enable guards every field in a register.
+    fn capture(&self, register: &str, enable: Timing) -> Result<Self, String> {
+        match self {
+            Self::Fields(fields) => {
+                let captured = fields
+                    .iter()
+                    .map(|field| field.capture(register, enable))
+                    .collect::<Result<Vec<_>, _>>()?;
+                // Keep readable fields like q.data when q.tag has no stage.
+                // Reject the register itself only if no field has a stage.
+                if captured.iter().all(|field| matches!(field, Self::Untimed)) {
+                    Ok(Self::Untimed)
+                } else {
+                    Ok(Self::Fields(captured.into()))
+                }
+            }
+            Self::Wire(data) => Ok(data
+                .capture(register, enable)?
+                .map_or(Self::Untimed, Self::Wire)),
+            Self::Untimed => Ok(Self::Untimed),
+        }
+    }
+}
+
 impl OutputCycles {
     /// Look up the fixed stage promised for one physical output.
     fn stage_for_port(&self, port: &str) -> Option<u64> {
@@ -61,7 +107,7 @@ impl OutputCycles {
 
 /// Check a verified, annotated block before optimization.
 pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), String> {
-    let mut values = vec![None; block.nodes.len()];
+    let mut values = vec![Value::Untimed; block.nodes.len()];
     for input in block.input_ports() {
         if block
             .reset
@@ -75,7 +121,7 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
             .get(block.port_name(input))
             .copied()
             .unwrap_or(0);
-        values[input.index] = Some(Timing::Cycle(cycle));
+        values[input.index] = Value::Wire(Timing::Cycle(cycle));
     }
 
     // Build the read/write lookup once for all registers in this block.
@@ -101,12 +147,21 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
         }
         let id = group.nodes[0];
         let op = &block.get_node(id).payload;
-        let stage = |arg: &NodeRef| values[arg.index].ok_or("cannot infer operand cycle");
+        let value = |arg: &NodeRef| &values[arg.index];
+        let stage = |arg: &NodeRef| value(arg).stage();
         values[id.index] = match op {
             Op::Nil | Op::InputPort { .. } | Op::OutputPort { .. } | Op::RegisterWrite { .. } => {
                 continue;
             }
-            Op::Literal(_) => Some(Timing::Constant),
+            Op::Literal(_) => Value::Wire(Timing::Constant),
+            Op::Tuple(fields) => {
+                Value::Fields(fields.iter().map(|arg| value(arg).clone()).collect())
+            }
+            Op::TupleIndex { tuple, index } => match value(tuple) {
+                Value::Fields(fields) => fields[*index].clone(),
+                // Aggregate input ports have a single stage for all fields.
+                other => other.clone(),
+            },
             Op::RegisterRead { register } => {
                 let write = registers.unique_write(register)?;
                 let Op::RegisterWrite {
@@ -128,14 +183,15 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
                     .map(stage)
                     .transpose()?
                     .unwrap_or(Timing::Constant);
-                let captured = stage(arg)?.capture(register, guard)?;
-                if captured.is_none() {
+                let captured = value(arg).capture(register, guard)?;
+                if matches!(captured, Value::Untimed) {
                     return Err(format!(
                         "cannot infer capture cycle for register '{register}'"
                     ));
                 }
                 captured
             }
+            Op::Unop(Unop::Identity, arg) => value(arg).clone(),
             Op::Unop(Unop::Not, arg) if Some(*arg) == active_low_reset_port => {
                 // BX normalizes an active-low reset with !rst_n. This is
                 // still a reset control, not a value with a pipeline cycle.
@@ -153,7 +209,7 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
                 let result = operands(op).iter().try_fold(Timing::Constant, |acc, arg| {
                     acc.join(stage(arg)?, op.get_operator())
                 })?;
-                Some(result)
+                Value::Wire(result)
             }
             _ => {
                 return Err(format!(
@@ -188,7 +244,8 @@ pub(crate) fn check_block(block: &Block, contract: &CheckedBlock) -> Result<(), 
         };
         let value = block.output_value(output);
         let stage = values[value.index]
-            .ok_or_else(|| format!("{label}cannot infer output cycle for this expression"))?;
+            .stage()
+            .map_err(|error| format!("{label}{error}"))?;
         if let Timing::Cycle(actual) = stage
             && actual != cycle
         {
