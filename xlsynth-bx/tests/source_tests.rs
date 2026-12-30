@@ -864,7 +864,8 @@ fn procedural_tests_and_quickcheck_properties_read_matched_fields() -> Result<()
 
 #[test]
 fn clocked_test_preserves_procedural_constants_as_range_bounds() -> Result<(), String> {
-    let source = r#"#[test] block count() {
+    let source = r#"#[allow(local_let_as_const)]
+#[test] block count() {
     reg edges: u8;
     tick!();
     let base = u8:2;
@@ -886,7 +887,8 @@ fn clocked_test_preserves_procedural_constants_as_range_bounds() -> Result<(), S
 
 #[test]
 fn discarded_runtime_captures_do_not_change_constant_range_bounds() -> Result<(), String> {
-    let source = r#"fn pick(x: u8) -> u8 {
+    let source = r#"#[allow(local_let_as_const)]
+fn pick(x: u8) -> u8 {
     let start = for (i, a) in u8:0..u8:1 {
         let values = map([a], |word| { let (_, kept) = (x + i, word); kept });
         values[u8:0]

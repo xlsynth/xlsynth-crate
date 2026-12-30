@@ -5250,7 +5250,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         // Guard checking can already occupy much of the caller's stack when
         // the expression starts. Check available space on each descent.
         stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
-            self.with_assert_operands(|checker| checker.check_group_member(expr, expected))
+            self.with_assert_operands(|checker| {
+                // A projection may use the widths of lexical aliases in
+                // its subject until the final result-type check.
+                if expected.is_some() && matches!(expr, Expr::Index { .. } | Expr::Field { .. }) {
+                    checker.with_prepared_value(expr, |checker, expr| {
+                        checker.check_group_member(expr, expected)
+                    })
+                } else {
+                    checker.check_group_member(expr, expected)
+                }
+            })
         })
     }
 
@@ -6593,6 +6603,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         expr: &Expr,
         widths: WitnessWidths,
     ) -> Result<bool, String> {
+        let expr = expr.width_operand();
         if let Some(seed) = expr.unannotated_loop_seed() {
             return self.concrete_element_type(seed, WitnessWidths::None);
         }

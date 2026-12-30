@@ -280,7 +280,9 @@ fn sample() { guard<8>(); }
 #[test]
 fn ordinary_bx_bounds_use_the_selected_tuple_field() -> Result<(), String> {
     for assertion in ["", "const_assert!(true);"] {
-        let prefix = format!("fn f(x:u32)->u8 {{ {assertion} let (n,_)=(u32:3,x);");
+        let prefix = format!(
+            "#[allow(local_let_as_const)] fn f(x:u32)->u8 {{ {assertion} let (n,_)=(u32:3,x);"
+        );
         check_module(&parse_module(&format!(
             "{prefix} for (i,a) in u32:0..n {{ a }}(u8:1) }}"
         ))?)?;

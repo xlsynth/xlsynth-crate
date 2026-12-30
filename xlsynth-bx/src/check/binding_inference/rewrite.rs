@@ -61,7 +61,14 @@ pub(super) fn needs_binding_inference(
             SourceNode::Expression(expr) => {
                 depths[1] += 1;
                 let is_initializer = initializers.remove(&std::ptr::from_ref(expr));
-                in_initializer |= is_initializer;
+                // Array and range elements can acquire a type from their
+                // consumer without an intervening let.
+                in_initializer |= is_initializer
+                    || matches!(
+                        expr,
+                        Expr::Range { .. } | Expr::Index { .. } | Expr::Field { .. }
+                    )
+                    || super::array_transform(expr);
                 found |= in_initializer && needs_let_inference(expr);
                 uses_scalar_context |= matches!(
                     expr,
@@ -126,7 +133,10 @@ pub(super) fn needs_binding_inference(
                 in_initializer = false;
             }
             SourceNode::Iterable(iterable) => {
-                uses_scalar_context |= matches!(iterable, ForIterable::Range { .. });
+                if matches!(iterable, ForIterable::Range { .. }) {
+                    uses_scalar_context = true;
+                    in_initializer = true;
+                }
             }
             SourceNode::TestStatement(_) => {
                 unreachable!("ordinary block and function bodies contain no harness statements")

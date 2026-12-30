@@ -3,12 +3,12 @@
 //! Collect expression constraints and bind lexical names for constexpr probes.
 
 use super::conditions::TypedConstant;
-use super::{BindingInference, InferredLiteral, Member, StructUse, Term};
+use super::{BindingInference, InferredLiteral, LiteralSource, Member, StructUse, Term};
 use crate::ast::{
     BinaryOp, BindingName, BindingPattern, ConstDef, Expr, ForIterable, ForLoop, ForSyntax,
     Function, LetBinding, MatchPattern, ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
 };
-use crate::infer_literal::has_common_bit_type;
+use crate::infer_literal::{can_forward_literal, decimal_literal, has_common_bit_type};
 use crate::typed::bits;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -183,6 +183,54 @@ impl BindingInference<'_, '_> {
         self.same(value, annotation);
     }
 
+    /// Mark a group's literal sites for rewriting only when the element
+    /// type is fixed. A minimum alone must not freeze its width.
+    fn commit_array_sites(&mut self, first: usize) {
+        for mut literal in self.initializer_literals.drain(first..) {
+            literal.needs_exact_type = true;
+            if self.uses_scalar_context {
+                self.probe_literals.insert(literal.site, literal.term);
+            }
+            self.literals.push(literal);
+        }
+    }
+
+    /// Count a range before its consumer supplies an element type. Decimal
+    /// literals have the same value at every width that can hold them, so
+    /// their rewrite sites need not block the initial length probe.
+    fn range(&mut self, start: &Expr, limit: &Expr, inclusive: bool) -> (Term, Option<usize>) {
+        let first = self.initializer_literals.len();
+        let mut operand = |expr: &Expr| match expr {
+            Expr::Literal { .. } | Expr::Name(_) => {
+                self.expr(expr, self.infer_lets.then_some("range bound"))
+            }
+            _ => self.initializer(expr, Some("range bound")),
+        };
+        let lo = operand(start);
+        let hi = operand(limit);
+        self.same(lo, hi);
+        let root = self.root(lo);
+        let simple = [lo, hi]
+            .iter()
+            .all(|term| matches!(self.nodes[term.0].source, LiteralSource::Decimal));
+        self.nodes[root.0].range_bound |= !simple;
+        let count = self.range_length(start, limit, inclusive);
+        let element = if simple {
+            self.commit_array_sites(first);
+            lo
+        } else {
+            self.initializer_literals.truncate(first);
+            // Expose an independently fixed element type, but never feed a
+            // conflicting result annotation back into a bound's constexpr
+            // probe.
+            match self.nodes[root.0].anchor {
+                Some(i) => self.canonical(&self.anchors[i].1.clone()),
+                None => self.fresh_bits(),
+            }
+        };
+        (self.array(element, count), count)
+    }
+
     /// Return the whole array type and whether its iteration count is known
     /// to be nonzero when the body is visited.
     fn iterable(&mut self, source: &ForIterable) -> (Term, Option<bool>) {
@@ -198,15 +246,46 @@ impl BindingInference<'_, '_> {
                 limit,
                 inclusive,
             } => {
-                let lo = self.expr(start, None);
-                let hi = self.expr(limit, None);
-                self.same(lo, hi);
-                let count = self
-                    .range_length(start, limit, *inclusive)
-                    .or_else(|| (start == limit).then_some(usize::from(*inclusive)));
-                let array = self.array(lo, count);
+                let (array, count) = self.range(start, limit, *inclusive);
+                let count = count.or_else(|| (start == limit).then_some(usize::from(*inclusive)));
                 (array, count.map(|n| n != 0))
             }
+        }
+    }
+
+    /// Preserve decimal sites across array transforms and projections.
+    /// Inspect the solved shape, not the surface syntax: a block or an if
+    /// can also produce an array. Bit patterns retain their original binding
+    /// boundary because changing signedness can change their values.
+    fn array_operand(&mut self, value: &Expr, binding: Option<&str>) -> Term {
+        if !self.infer_lets {
+            return self.expr(value, binding);
+        }
+        let first = self.initializer_literals.len();
+        let outer = self.initializer_needs_result;
+        let result = self.expr(value, binding.or(Some("array operand")));
+        if binding.is_none() {
+            self.initializer_needs_result = outer;
+        }
+        let root = self.root(result);
+        if self.nodes[root.0].shape.is_array()
+            && self.initializer_literals[first..]
+                .iter()
+                .all(|lit| matches!(self.nodes[lit.term.0].source, LiteralSource::Decimal))
+        {
+            self.commit_array_sites(first);
+        } else if binding.is_none() {
+            self.initializer_literals.truncate(first);
+        }
+        result
+    }
+
+    /// A map operand has its own inference sites, just as if it had been
+    /// extracted into a let. A range already registers its bounds together.
+    fn map_input(&mut self, source: &ForIterable) -> Term {
+        match source {
+            ForIterable::Array(array) => self.array_operand(array, None),
+            ForIterable::Range { .. } => self.iterable(source).0,
         }
     }
 
@@ -349,7 +428,7 @@ impl BindingInference<'_, '_> {
                             Some(i)
                         };
                         if let Some(index) = index {
-                            let field_ty = self.member(ty, Member::Tuple(index));
+                            let field_ty = self.value_member(ty, Member::Tuple(index));
                             let source = source.and_then(|(expr, ty)| {
                                 let Expr::Tuple(values) = expr else {
                                     return None;
@@ -666,10 +745,48 @@ impl BindingInference<'_, '_> {
         }
     }
 
+    /// Do not reuse the provenance of an operand just because an operation
+    /// (e.g. `!x`) returns the same type.
+    fn computed_value(&mut self, value: Term) -> Term {
+        if matches!(self.nodes[value.0].source, LiteralSource::Other) {
+            return value;
+        }
+        let result = self.fresh();
+        self.same(value, result);
+        result
+    }
+
+    /// A unified tuple's canonical member could come from a different
+    /// branch. Only a projection of the original value forwards a literal.
+    fn value_member(&mut self, value: Term, member: Member) -> Term {
+        if let LiteralSource::Members(fields) = &self.nodes[value.0].source {
+            let index = match member {
+                Member::Tuple(index) => Some(index),
+                Member::Element if fields.len() == 1 => Some(0),
+                _ => None,
+            };
+            if let Some(field) = index.and_then(|i| fields.get(i)) {
+                return *field;
+            }
+        }
+        let ty = self.member(value, member);
+        self.computed_value(ty)
+    }
+
+    /// An operation may share an operand's type without forwarding its value.
+    pub(super) fn expr(&mut self, expr: &Expr, binding: Option<&str>) -> Term {
+        let result = self.expr_term(expr, binding);
+        if can_forward_literal(expr) {
+            result
+        } else {
+            self.computed_value(result)
+        }
+    }
+
     /// Visit value operands in source order so a later operand cannot supply
     /// evidence for an earlier declaration. Casts and indexes start fresh
     /// edges.
-    pub(super) fn expr(&mut self, expr: &Expr, binding: Option<&str>) -> Term {
+    fn expr_term(&mut self, expr: &Expr, binding: Option<&str>) -> Term {
         if let Some(literal) = expr.struct_literal() {
             let result = self
                 .lexical_struct(literal.name, literal.args, StructUse::Constructor)
@@ -691,6 +808,9 @@ impl BindingInference<'_, '_> {
             }
             Expr::Literal { ty: None, text } => {
                 let term = self.fresh_bits();
+                if decimal_literal(text) {
+                    self.nodes[term.0].source = LiteralSource::Decimal;
+                }
                 self.bounds.push((term, text.clone(), self.origin));
                 if let Some(name) = binding {
                     self.initializer_literals.push(InferredLiteral {
@@ -801,18 +921,29 @@ impl BindingInference<'_, '_> {
             Expr::Tuple(fields) => {
                 let fields = fields
                     .iter()
-                    .map(|e| self.expr(e, binding))
+                    .map(|e| self.array_operand(e, binding))
                     .collect::<Vec<_>>();
-                self.tuple(&fields)
+                let tuple = self.tuple(&fields);
+                if fields
+                    .iter()
+                    .any(|t| !matches!(self.nodes[t.0].source, LiteralSource::Other))
+                {
+                    self.nodes[tuple.0].source = LiteralSource::Members(fields.into_boxed_slice());
+                }
+                tuple
             }
             Expr::Array(fields)
             | Expr::ArrayLiteral {
                 members: fields, ..
             } => {
                 let element = self.fresh();
+                let mut sole_member = None;
                 for field in fields {
                     let value = self.expr(field, binding);
                     self.same(element, value);
+                    if fields.len() == 1 {
+                        sole_member = Some(value);
+                    }
                 }
                 let ellipsis = matches!(
                     expr,
@@ -822,6 +953,9 @@ impl BindingInference<'_, '_> {
                     }
                 );
                 let result = self.array(element, (!ellipsis).then_some(fields.len()));
+                if let Some(value) = sole_member {
+                    self.nodes[result.0].source = LiteralSource::Members(Box::new([value]));
+                }
                 if let Expr::ArrayLiteral {
                     annotation: Some(ty),
                     ..
@@ -832,9 +966,9 @@ impl BindingInference<'_, '_> {
                 result
             }
             Expr::Index { value, index } => {
-                let arr = self.expr(value, binding);
+                let arr = self.array_operand(value, binding);
                 self.expr(index, None);
-                self.member(arr, Member::Element)
+                self.value_member(arr, Member::Element)
             }
             Expr::Field { value, name } => {
                 let tuple = self.expr(value, binding);
@@ -842,7 +976,7 @@ impl BindingInference<'_, '_> {
                     .parse()
                     .map(Member::Tuple)
                     .unwrap_or_else(|_| Member::Field(name.clone()));
-                self.member(tuple, field)
+                self.value_member(tuple, field)
             }
             Expr::MethodCall { name, args, .. } => {
                 let terms = args
@@ -872,7 +1006,7 @@ impl BindingInference<'_, '_> {
                 let [array, Expr::Name(callback)] = args else {
                     return self.fresh();
                 };
-                let array = self.expr(array, None);
+                let array = self.array_operand(array, None);
                 self.named_map(callback, &[], array)
             }
             Expr::Call { name, args, .. }
@@ -893,10 +1027,17 @@ impl BindingInference<'_, '_> {
                         || self.decls.function_templates.contains_key(name.as_str())
                 });
                 let before = self.initializer_literals.len();
-                let terms = args
-                    .iter()
-                    .map(|e| self.expr(e, generic_binding))
-                    .collect::<Vec<_>>();
+                let terms = if let [array] = args.as_slice()
+                    && super::array_transform(expr)
+                    && !self.shadows_module(name)
+                    && !self.decls.positions.contains_key(name.as_str())
+                {
+                    vec![self.array_operand(array, None)]
+                } else {
+                    args.iter()
+                        .map(|e| self.expr(e, generic_binding))
+                        .collect::<Vec<_>>()
+                };
                 for literal in &mut self.initializer_literals[before..] {
                     literal.needs_exact_type = true;
                 }
@@ -911,7 +1052,7 @@ impl BindingInference<'_, '_> {
                 parametrics,
                 ..
             } if self.visible_map(target) => {
-                let (array, _) = self.iterable(iterable);
+                let array = self.map_input(iterable);
                 self.named_map(callback, parametrics, array)
             }
             Expr::If {
@@ -981,15 +1122,9 @@ impl BindingInference<'_, '_> {
                 start,
                 limit,
                 inclusive,
-            } => {
-                let lo = self.expr(start, binding);
-                let hi = self.expr(limit, binding);
-                self.same(lo, hi);
-                let count = self.range_length(start, limit, *inclusive);
-                self.array(lo, count)
-            }
+            } => self.range(start, limit, *inclusive).0,
             Expr::Map(map) => {
-                let (array, _) = self.iterable(&map.iterable);
+                let array = self.map_input(&map.iterable);
                 let element = self.member(array, Member::Element);
                 let result = self.scoped(|this| {
                     if let Some(ty) = &map.parameter_type {

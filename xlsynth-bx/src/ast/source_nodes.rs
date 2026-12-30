@@ -251,7 +251,8 @@ impl<'a> SourceNode<'a> {
             },
             Iterable(ForIterable::Array(expr)) => pending.push(Expression(expr)),
             Iterable(ForIterable::Range { start, limit, .. }) => {
-                pending.extend([limit, start].map(Expression));
+                pending.push_const_operand(limit);
+                pending.push_const_operand(start);
             }
             Annotation(ty) => match ty {
                 Type::ParametricBits { signed, width } => {
@@ -278,7 +279,8 @@ impl<'a> SourceNode<'a> {
             },
             Expression(expr) => match expr {
                 Expr::Range { start, limit, .. } => {
-                    pending.extend([limit.as_ref(), start.as_ref()].map(Expression));
+                    pending.push_const_operand(limit);
+                    pending.push_const_operand(start);
                 }
                 Expr::Array(args)
                 | Expr::Tuple(args)

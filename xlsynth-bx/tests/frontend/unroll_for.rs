@@ -6,7 +6,8 @@ use xlsynth_bx::{ImportOptions, check_module, parse_module};
 use xlsynth_pir::IrValue;
 
 use super::directed_expr_eval::{
-    assert_expr_matches_dslx, assert_expr_rejected_by_both, compile_dslx_module,
+    assert_expr_matches_dslx, assert_expr_rejected_by_both, assert_let_dimension_matches_dslx,
+    compile_dslx_module,
 };
 use super::expr_eval::{ExpressionEvaluator, bx_source, dslx_source};
 
@@ -25,7 +26,7 @@ fn unroll_for_folds_in_range_order_with_dynamic_seed_and_local_lets() {
             folded
         "#
         );
-        assert_expr_matches_dslx(
+        assert_let_dimension_matches_dslx(
             "seed: u8",
             "u8",
             &body,
