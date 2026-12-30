@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Editor clients look up checked let types by declaration token in the
-//! source snapshot that supplied the syntax.
+//! Editor clients look up parameter and local types by declaration token in
+//! the source snapshot that supplied the syntax.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use xlsynth_bx::ast::Type;
 use xlsynth_bx::{EditorSeverity, ImportOptions, check_editor_source};
 
+const U1: Type = Type::Bits {
+    signed: false,
+    width: 1,
+};
 const U8: Type = Type::Bits {
     signed: false,
     width: 8,
@@ -29,7 +33,7 @@ fn observed_types(source: &str) -> Result<Vec<(&str, Type)>, String> {
 }
 
 #[test]
-fn function_and_block_lets_keep_their_own_types_across_shadowing() -> Result<(), String> {
+fn function_and_block_bindings_keep_their_own_types_across_shadowing() -> Result<(), String> {
     for kind in ["fn", "#[allow(combinational_block)] block"] {
         let source = format!(
             r#"struct Packet {{ payload: u8, valid: bool, tag: u8 }}
@@ -45,6 +49,7 @@ fn function_and_block_lets_keep_their_own_types_across_shadowing() -> Result<(),
         assert_eq!(
             observed_types(&source)?,
             [
+                ("p", Type::Named("Packet".into())),
                 ("copy", Type::Named("Packet".into())),
                 ("valid", Type::Bool),
                 ("data", U8),
@@ -77,7 +82,12 @@ block lanes(xs: u8[2]) -> u8[2] {
     };
     assert_eq!(
         observed_types(source)?,
-        [("inputs", array), ("pending", U8), ("value", U8)]
+        [
+            ("xs", array.clone()),
+            ("inputs", array),
+            ("pending", U8),
+            ("value", U8),
+        ]
     );
     Ok(())
 }
@@ -91,25 +101,46 @@ fn unrolled_bindings_must_agree_across_all_iterations() -> Result<(), String> {
         a + byte
     }(u8:0)
 }"#;
-    assert_eq!(observed_types(source)?, [("byte", U8)]);
+    assert_eq!(observed_types(source)?, [("x", U8), ("byte", U8)]);
     Ok(())
 }
 
 #[test]
 fn specializations_must_agree_on_each_binding_independently() -> Result<(), String> {
-    let template = r#"fn tag<T>(x: T) -> (T, bool) {
+    for kind in ["fn", "#[allow(combinational_block)] block"] {
+        let template = format!(
+            r#"{kind} tag<T>(x: T) -> (T, bool) {{
     let payload = x;
     let valid = true;
     (payload, valid)
-}"#;
-    let first = format!("{template}\nfn first(x: u8) -> (u8, bool) {{ tag(x) }}");
-    let both = format!("{first}\nfn second(x: bool) -> (bool, bool) {{ tag(x) }}");
-    assert_eq!(observed_types(template)?, []);
-    assert_eq!(
-        observed_types(&first)?,
-        [("payload", U8), ("valid", Type::Bool)]
-    );
-    assert_eq!(observed_types(&both)?, [("valid", Type::Bool)]);
+}}"#
+        );
+        let first =
+            format!("{template}\n{kind} first(a: u8) -> u8 {{ let (one, _) = tag(a); one }}");
+        let both = format!("{first}\n{kind} second(b: u1) -> u1 {{ let (two, _) = tag(b); two }}");
+        assert_eq!(observed_types(&template)?, []);
+        assert_eq!(
+            observed_types(&first)?,
+            [
+                ("x", U8),
+                ("payload", U8),
+                ("valid", Type::Bool),
+                ("a", U8),
+                ("one", U8),
+            ]
+        );
+        // Only x and payload conflict across specializations.
+        assert_eq!(
+            observed_types(&both)?,
+            [
+                ("valid", Type::Bool),
+                ("a", U8),
+                ("one", U8),
+                ("b", U1),
+                ("two", U1),
+            ]
+        );
+    }
     Ok(())
 }
 
@@ -183,7 +214,8 @@ fn read(frame: b::Frame, packet: Packet, state: b::State) -> bool {
         .keys()
         .filter_map(|&id| {
             let ty = check.binding_types.get(&root, id)?;
-            let definition = check.binding_types.definition(ty);
+            let definition = check.binding_types.definition_at(&root, id);
+            assert_eq!(definition, check.binding_types.definition(ty));
             Some((
                 tree.locations.word(source, id),
                 definition.map(|d| (&d.file, d.name_token)),
@@ -193,6 +225,9 @@ fn read(frame: b::Frame, packet: Packet, state: b::State) -> bool {
     assert_eq!(
         bindings,
         [
+            ("frame", Some((&bus, remote))),
+            ("packet", Some((&root, local))),
+            ("state", Some((&bus, mode))),
             ("remote", Some((&bus, remote))),
             ("local", Some((&root, local))),
             ("mode", Some((&bus, mode))),
@@ -204,14 +239,14 @@ fn read(frame: b::Frame, packet: Packet, state: b::State) -> bool {
 
 #[test]
 fn abstract_and_unselected_bodies_supply_no_binding_types() -> Result<(), String> {
-    let source = r#"fn apply<F: fn(u8) -> u8>(x: u8) -> u8 {
-    let abstract_result = F(x);
+    let source = r#"fn apply<F: fn(u8) -> u8>(arg: u8) -> u8 {
+    let abstract_result = F(arg);
     abstract_result
 }
 fn f(x: u8) -> u8 {
     const if true { let selected = x; selected } else { let skipped = x; skipped }
 }"#;
-    assert_eq!(observed_types(source)?, [("selected", U8)]);
+    assert_eq!(observed_types(source)?, [("x", U8), ("selected", U8)]);
     Ok(())
 }
 
@@ -223,7 +258,16 @@ fn f(x: u8) -> u8 {
     const_assert!({ let ok = true; ok });
     read(Wrap { value: { let item = 1; item } }, x)
 }"#;
-    assert_eq!(observed_types(source)?, [("ok", Type::Bool), ("item", U8)]);
+    assert_eq!(
+        observed_types(source)?,
+        [
+            ("wrapped", Type::Named("Wrap<u8>".into())),
+            ("witness", U8),
+            ("x", U8),
+            ("ok", Type::Bool),
+            ("item", U8),
+        ]
+    );
     Ok(())
 }
 
@@ -236,7 +280,19 @@ fn read<T>(wrapped: Wrap<T>, witness: T) -> bool { true }
 fn f(xs: u8[1]) -> bool {
     read(Wrap { value: unroll_map! x in xs { let kept = x; zero!() } }, xs)
 }"#;
-    assert_eq!(observed_types(source)?, [("kept", U8)]);
+    let array = Type::Array {
+        element: Box::new(U8),
+        size: 1,
+    };
+    assert_eq!(
+        observed_types(source)?,
+        [
+            ("wrapped", Type::Named("Wrap<u8[1]>".into())),
+            ("witness", array.clone()),
+            ("xs", array),
+            ("kept", U8),
+        ]
+    );
     Ok(())
 }
 
@@ -251,13 +307,250 @@ fn read<T>(pair: Pair<T, u8>, witness: T) -> bool { true }"#;
     let call = "read(Pair { left: project((1, u8:0)), right: zero!() }, u8:1)";
     let function = format!("{source}\nfn f() -> bool {{ {call} }}");
     let constant = format!("{source}\nconst VALUE = {call};");
+    let pair = Type::Named("Pair<u8, u8>".into());
     for program in [&function, &constant] {
-        assert_eq!(observed_types(program)?, [("inner", U8), ("captured", U8)]);
+        assert_eq!(
+            observed_types(program)?,
+            [
+                ("x", U8),
+                ("inner", U8),
+                ("p", Type::Tuple(vec![U8, U8])),
+                ("captured", U8),
+                ("pair", pair.clone()),
+                ("witness", U8),
+            ]
+        );
     }
 
     // A later call can still reuse the cached u1 specialization.
-    let both = format!("{function}\nfn g(x: u1) -> u1 {{ project((x, u8:0)) }}");
-    assert_eq!(observed_types(&both)?, []);
+    let both = format!("{function}\nfn g(bit: u1) -> u1 {{ project((bit, u8:0)) }}");
+    assert_eq!(
+        observed_types(&both)?,
+        [("pair", pair), ("witness", U8), ("bit", U1)]
+    );
+    Ok(())
+}
+
+#[test]
+fn default_callees_wait_for_a_committed_use_of_the_signature() -> Result<(), String> {
+    // Only the discarded project<u1> attempt needs Probe<>. Its default
+    // calls leaf and the resulting field layout calls width.
+    let source = r#"struct Packet { valid: bool }
+struct Pair<A, B> { left: A, right: B }
+fn leaf<U>(x: U) -> bool { let copy = x; x.valid && copy.valid }
+fn width<U>(flag: U) -> u32 { bit_count<U>() }
+struct Probe<V: bool = {leaf(Packet { valid: true })}> { data: uN[width(V as u1)] }
+fn project<T, V: bool = {const if bit_count<T>() == u32:1 {
+    (Probe<> { data: u1:1 }).data == u1:1
+} else { true }}>(p: (T, u8)) -> T { p.0 }
+fn read<T>(pair: Pair<T, u8>, witness: T) -> bool { true }
+fn f() -> bool { read(Pair { left: project((1, u8:0)), right: zero!() }, u8:1) }"#;
+    let pair = Type::Named("Pair<u8, u8>".into());
+    let packet = Type::Named("Packet".into());
+    let project = ("p", Type::Tuple(vec![U8, U8]));
+    assert_eq!(
+        observed_types(source)?,
+        [project.clone(), ("pair", pair.clone()), ("witness", U8)]
+    );
+
+    // The same layout can be reused without ever using the default.
+    let explicit = format!("{source}\nfn h() -> u1 {{ (Probe<true> {{ data: u1:1 }}).data }}");
+    assert_eq!(
+        observed_types(&explicit)?,
+        [
+            ("flag", U1),
+            project.clone(),
+            ("pair", pair.clone()),
+            ("witness", U8),
+        ]
+    );
+
+    // Reuse the cached struct default independently of project<u1>.
+    let defaulted = format!("{source}\nfn h() -> u1 {{ (Probe<> {{ data: u1:1 }}).data }}");
+    assert_eq!(
+        observed_types(&defaulted)?,
+        [
+            ("x", packet.clone()),
+            ("copy", packet.clone()),
+            ("flag", U1),
+            project,
+            ("pair", pair.clone()),
+            ("witness", U8),
+        ]
+    );
+
+    // Reusing the cached function signature must recover both calls too.
+    let reused = format!("{source}\nfn g(bit: u1) -> u1 {{ project((bit, u8:0)) }}");
+    assert_eq!(
+        observed_types(&reused)?,
+        [
+            ("x", packet.clone()),
+            ("copy", packet),
+            ("flag", U1),
+            ("pair", pair),
+            ("witness", U8),
+            ("bit", U1),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn equal_layouts_can_have_different_default_dependencies() -> Result<(), String> {
+    // Only the abstract body defaults D. The two concrete constructors
+    // use an explicit prefix and the type supplied by z, respectively.
+    let source = r#"fn width<U>(flag: U) -> u32 { let copy = flag; bit_count<U>() }
+struct S<T, D: u32 = {width(u8:0)}, N: u32 = {D}> { x: T }
+fn unused<F: fn(u8) -> u8>(arg: u8) -> u8 { let s: S<u8> = S { x: arg }; let t = S { x: arg }; F(s.x + t.x) }
+struct W<T, N: u32, M: u32 = {u32:1}> { inner: S<u8, 8, N>, tag: T }
+struct R<T, N: u32, M: u32 = {u32:1}> { rows: S<u8, 8, N>[2], tag: T }
+fn read<T, N: u32, M: u32>(p: W<T, N, M>, y: T) -> u32 { N + M }
+fn rows<T, N: u32, M: u32>(r: R<T, N, M>, y: T) -> u32 { N + M }
+fn sample(y: u8, z: S<u8, 8, 8>) -> u32 {
+    read(W { inner: S<u8, 8> { x: u8:1 }, tag: 1 }, y)
+        + rows(R { rows: [S { x: zero!() }, z], tag: 1 }, y)
+}"#;
+    assert_eq!(
+        observed_types(source)?,
+        [
+            ("p", Type::Named("W<u8, 8, 1>".into())),
+            ("y", U8),
+            ("r", Type::Named("R<u8, 8, 1>".into())),
+            ("y", U8),
+            ("y", U8),
+            ("z", Type::Named("S<u8, 8, 8>".into())),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_nested_constructor_default_can_supply_the_outer_dimension() -> Result<(), String> {
+    // Whether S needs context itself or not, its default supplies N.
+    // The final field check sees S<u8, 8> and doesn't need that default.
+    let seed = "unroll_for! (i, acc) in u32:0..u32:1 { acc }(S { x: u8:1 })";
+    let rows = "[S { x: zero!() }, S<u8> { x: u8:1 }]";
+    for (params, field, inner, value) in [
+        ("T, ", "T", "S<T, N>", "S { x: 1 }"),
+        ("T, ", "T", "S<u8, N>", "S { x: u8:1 }"),
+        ("", "u8", "S<N>", "S { x: u8:1 }"),
+        ("T, ", "T", "S<u8, N>", seed),
+        ("T, ", "T", "S<u8, N>[2]", rows),
+    ] {
+        let source = format!(
+            r#"fn width<U>(flag: U) -> u32 {{ let copy = flag; bit_count<U>() }}
+struct S<{params}N: u32 = {{width(u8:0)}}> {{ x: {field} }}
+struct W<T, N: u32, M: u32 = {{u32:1}}> {{ inner: {inner}, tag: T }}
+fn read<T, N: u32, M: u32>(p: W<T, N, M>, y: T) -> u32 {{ N + M }}
+fn sample(y: u8) -> u32 {{ read(W {{ inner: {value}, tag: 1 }}, y) }}"#
+        );
+        assert_eq!(
+            observed_types(&source)?,
+            [
+                ("flag", U8),
+                ("copy", U8),
+                ("p", Type::Named("W<u8, 8, 1>".into())),
+                ("y", U8),
+                ("y", U8),
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_dimension_witness_does_not_commit_unrelated_tuple_members() -> Result<(), String> {
+    // Only the second tuple member supplies N. The tentative first member
+    // calls project<u1> and evaluates P's default; neither is used at u8.
+    let source = r#"fn width<U>(flag: U) -> u32 { bit_count<U>() }
+struct P<U, D: u32 = {width(zero!<U>())}> { x: U }
+fn project<T>(p: (T, u8)) -> T { let copy = p.0; copy }
+struct W<T, N: u32, M: u32 = {u32:1}> { rows: (P<u8, 8>, P<u1, N>)[1], tag: T }
+fn read<T, N: u32, M: u32>(w: W<T, N, M>, y: T) -> u32 { N + M }
+fn sample(y: u8, z: P<u1, 1>) -> u32 {
+    read(W { rows: [(P { x: project((1, u8:0)) }, z)], tag: 1 }, y)
+}"#;
+    assert_eq!(
+        observed_types(source)?,
+        [
+            ("p", Type::Tuple(vec![U8, U8])),
+            ("copy", U8),
+            ("w", Type::Named("W<u8, 1, 1>".into())),
+            ("y", U8),
+            ("y", U8),
+            ("z", Type::Named("P<u1, 1>".into())),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_contextual_default_keeps_earlier_dependencies_but_not_overridden_siblings()
+-> Result<(), String> {
+    let source = r#"fn width<U>(flag: U) -> u32 { bit_count<U>() }
+struct S<T, D: u32 = {width(u8:0)}, M: u32 = {width(u1:0)}, N: u32 = {{ let M = D; let n = M; n }}> { x: T }
+fn read<T, N: u32>(p: S<T, 7, 8, N>, y: T) -> u32 { N }
+fn sample(y: u8) -> u32 { read(S { x: 1 }, y) }"#;
+    assert_eq!(
+        observed_types(source)?,
+        [
+            ("flag", U8),
+            ("p", Type::Named("S<u8, 7, 8, 8>".into())),
+            ("y", U8),
+            ("y", U8),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn inferred_layout_calls_belong_to_the_concrete_body() -> Result<(), String> {
+    // Solving the type of zero!() may materialize the layout before the
+    // checker visits the let statements.
+    let source = r#"fn width<T>(flag: T) -> u32 { bit_count<T>() }
+struct Probe<T> { data: uN[width(zero!<T>())] }
+fn apply<F: fn(u8) -> u8>(arg: u8) -> u8 {
+    let p = zero!();
+    let typed: Probe<u8> = p;
+    F(typed.data)
+}"#;
+    assert_eq!(observed_types(source)?, []);
+
+    let concrete =
+        format!("{source}\nfn id(y: u8) -> u8 {{ y }}\nfn f() -> u8 {{ apply<id>(u8:1) }}");
+    let probe = Type::Named("Probe<u8>".into());
+    assert_eq!(
+        observed_types(&concrete)?,
+        [
+            ("flag", U8),
+            ("arg", U8),
+            ("p", probe.clone()),
+            ("typed", probe),
+            ("y", U8)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn abstract_callback_does_not_commit_a_default_callee() -> Result<(), String> {
+    let source = r#"fn leaf<T>(value: T) -> T { let copy = value; copy }
+fn project<T, V: u8 = {leaf(u8:1)}>(p: T) -> T { p }
+fn apply<F: fn(u8) -> u8>(arg: u8) -> u8 { F(project(arg)) }"#;
+    assert_eq!(observed_types(source)?, []);
+
+    let concrete =
+        format!("{source}\nfn id(y: u8) -> u8 {{ y }}\nfn f() -> u8 {{ apply<id>(u8:1) }}");
+    assert_eq!(
+        observed_types(&concrete)?,
+        [
+            ("value", U8),
+            ("copy", U8),
+            ("p", U8),
+            ("arg", U8),
+            ("y", U8)
+        ]
+    );
     Ok(())
 }
 
@@ -275,7 +568,10 @@ fn unused<F: fn(u8) -> u8>(x: u8) -> u8 {
     let one = 1;
     const if true { F(one) } else { x }
 }
-fn main(x: u8) -> Flag { flag(x) }"#;
-    assert_eq!(observed_types(source)?, [("captured", U8)]);
+fn main(input: u8) -> Flag { flag(input) }"#;
+    assert_eq!(
+        observed_types(source)?,
+        [("x", U8), ("captured", U8), ("input", U8)]
+    );
     Ok(())
 }

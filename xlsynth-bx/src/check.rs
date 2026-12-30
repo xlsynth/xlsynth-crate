@@ -3567,8 +3567,10 @@ struct BlockBody {
 
 /// Lexical values, loop elaboration, and any hardware declared in one body.
 struct BodyChecker<'a, 'm> {
-    /// Written lets in this concrete body, pending successful checking.
+    /// Bindings and callee uses pending a committed check.
     binding_types: Option<BindingTypes>,
+    /// Earlier struct defaults available while evaluating later defaults.
+    default_calls: BTreeMap<String, observations::SignatureCalls>,
     decls: &'a Declarations<'m>,
     structs: &'a mut StructTable<'m>,
     resolver: &'a mut ImportResolver,
@@ -4061,6 +4063,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Self {
         Self {
             binding_types: None,
+            default_calls: BTreeMap::new(),
             decls,
             structs,
             resolver,
@@ -4247,36 +4250,40 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         is_test: bool,
     ) -> Result<CheckedFunction, String> {
         self.prepare_assertion_guards(vec![SourceNode::Expression(&function.body)]);
-        let body =
-            self.infer_expression_bindings(&function.body, BindingContext::Body(Some(result)))?;
-        if function.callback_params.is_empty() || self.function_spec.is_some() {
-            self.begin_binding_types();
-        }
-        let spans = self
-            .decls
-            .body_spans
-            .and_then(|all| all.get(&function.name));
-        self.statement_span = spans.map(|s| s.output);
-        // With no outer statements, a scope here belongs to the output
-        // expression and its statements share the enclosing output span.
-        self.function_origins = function
-            .source
-            .as_ref()
-            .map(|(_, s)| s)
-            .filter(|s| !s.statements.is_empty());
-        self.function_body_spans = spans.filter(|s| !s.statements.is_empty());
-        self.origin = function.source.as_ref().map(|(_, s)| s.output);
-        let output = self
-            .scoped_result(&body, Some(result), false)
-            .map_err(|e| {
-                if is_test {
-                    // The test runner reports the position of the failing
-                    // statement.
-                    e
-                } else {
-                    format!("result: {e}")
-                }
-            })?;
+        let output = self.with_body_calls(|checker| {
+            // Binding inference can already instantiate a struct and call
+            // helpers to resolve its field types.
+            let body = checker
+                .infer_expression_bindings(&function.body, BindingContext::Body(Some(result)))?;
+            if function.callback_params.is_empty() || checker.function_spec.is_some() {
+                checker.begin_binding_types(params);
+            }
+            let spans = checker
+                .decls
+                .body_spans
+                .and_then(|all| all.get(&function.name));
+            checker.statement_span = spans.map(|s| s.output);
+            // With no outer statements, a scope here belongs to the output
+            // expression and its statements share the enclosing output span.
+            checker.function_origins = function
+                .source
+                .as_ref()
+                .map(|(_, s)| s)
+                .filter(|s| !s.statements.is_empty());
+            checker.function_body_spans = spans.filter(|s| !s.statements.is_empty());
+            checker.origin = function.source.as_ref().map(|(_, s)| s.output);
+            checker
+                .scoped_result(&body, Some(result), false)
+                .map_err(|e| {
+                    if is_test {
+                        // The test runner reports the position of the failing
+                        // statement.
+                        e
+                    } else {
+                        format!("result: {e}")
+                    }
+                })
+        })?;
         self.finish_binding_types(&function.name);
         let mut bindings = self.take_pure_bindings(0);
         let has_assertions = function_assertions::order_assertions(&function.body, &mut bindings);
@@ -4389,7 +4396,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let body = c
             .infer_block_bindings(block, result)
             .map_err(|e| c.body_failure(&block.name, e))?;
-        c.begin_binding_types();
+        c.begin_binding_types(&interface.params);
         let origins = block
             .source
             .as_ref()
@@ -5453,6 +5460,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             return Err(format!("'{name}' names a local type, expected a value"));
         }
         if let Some(value) = self.lexical_value(name) {
+            if let Some(&calls) = self.default_calls.get(name)
+                && !self.loop_values.contains_key(name)
+            {
+                self.decls.record_signature_use(Some(calls));
+            }
             let literal = match &value.kind {
                 K::Literal(literal) => Some(literal),
                 _ => None,

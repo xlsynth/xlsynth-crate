@@ -197,8 +197,7 @@ impl<'a> Lookup<'a> {
         if !checked.contains(file) {
             return None;
         }
-        let ty = checked.binding_types.get(&file.path, id)?;
-        let definition = checked.binding_types.definition(ty)?;
+        let definition = checked.binding_types.definition_at(&file.path, id)?;
         let file = self.source(&definition.file, None)?;
         checked.contains(&file).then_some(Target {
             file,
@@ -206,8 +205,9 @@ impl<'a> Lookup<'a> {
         })
     }
 
-    /// Prefer the checked type of a let. Written types and initializer names
-    /// still work for incomplete edits, unchecked files and DSLX declarations.
+    /// Prefer the checked type of a binding. Written types and initializer
+    /// names still work for incomplete edits, unchecked files and DSLX
+    /// declarations.
     fn ty(&mut self, target: Target, depth: usize) -> Option<Target> {
         if depth >= MAX_LOOKUP_DEPTH {
             return None;

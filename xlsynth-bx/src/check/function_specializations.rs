@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use super::callables::{CallbackBinding, CallbackSource};
 use super::generic_blocks::{Bindings, TypeArgument};
+use super::observations::SignatureCalls;
 use super::{
     BodyChecker, BodyKind, CheckFailure, CheckedFunction, ConstantBudgets, Declarations,
     ExpansionBudget, ExpansionCost, Function, FunctionInterface, ImportResolver,
@@ -48,6 +49,7 @@ pub(super) struct PendingFunction<'m> {
 /// Concrete signature and parametric environment in the template's definition
 /// scope.
 pub(super) struct BoundValueSignature {
+    pub(super) calls: Option<SignatureCalls>,
     pub(super) type_bindings: Bindings,
     pub(super) values: Vec<BoundParametricValue>,
     pub(super) interface: FunctionInterface,

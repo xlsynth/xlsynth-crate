@@ -17,7 +17,7 @@ use super::function_specializations::{
 use super::generic_blocks::{Bindings, callback_argument_name};
 use super::generic_inputs::{Input, InputPattern};
 use super::struct_parametrics::{
-    BoundStructArgument, StructApplication, StructLiteralError, struct_field_map,
+    BoundStructArgument, DefaultWitness, StructApplication, StructLiteralError, struct_field_map,
 };
 use super::{
     BodyChecker, BodyKind, CallbackFormal, CallbackTarget, Declarations, FunctionInterface,
@@ -428,6 +428,9 @@ pub(super) struct InferredBindings<'f> {
     // Struct bit widths and signedness provide unsized integer witnesses.
     // Array lengths and nested nominal arguments retain their source types.
     struct_bit_dimensions: Option<BTreeSet<usize>>,
+    /// An entry marks a dimension supplied by a constructor default, not
+    /// just a value whose type happens to use the same layout.
+    pub(super) witness_calls: Option<BTreeMap<usize, DefaultWitness>>,
     // Gather all witnesses from one data argument before its bindings become
     // context for later arguments. Tuple fields must agree with one another.
     witnesses: BTreeMap<usize, BoundParametricValue>,
@@ -445,6 +448,7 @@ impl<'f> InferredBindings<'f> {
             values: vec![None; formals.len()],
             explicit_count,
             struct_bit_dimensions: None,
+            witness_calls: None,
             witnesses: BTreeMap::new(),
         }
     }
@@ -661,12 +665,27 @@ impl<'f> InferredBindings<'f> {
                     if instance.template.name != name {
                         return Ok(());
                     }
-                    for (arg, bound) in args.iter().zip(&instance.args) {
+                    for (index, (arg, bound)) in args.iter().zip(&instance.args).enumerate() {
                         match (arg, bound) {
                             (StructArgumentRef::Type(ty), BoundStructArgument::Type(actual)) => {
                                 self.infer(ty, actual, structs, resolver)?;
                             }
                             (StructArgumentRef::Value(expr), BoundStructArgument::Value(bound)) => {
+                                if !instance.default_calls.is_empty()
+                                    && let Some(slot) = self.missing(expr)
+                                    && let Some(witnesses) = &mut self.witness_calls
+                                    && let Some(used) = witnesses.get_mut(&self.formals[slot].index)
+                                    && used.constructors.contains(&std::ptr::from_ref(expr))
+                                {
+                                    // A sibling may have supplied the common
+                                    // type with a different explicit prefix.
+                                    used.calls.extend(
+                                        instance
+                                            .default_calls
+                                            .values()
+                                            .filter_map(|calls| calls.get(&index)),
+                                    );
+                                }
                                 self.bind_witness(
                                     expr,
                                     &bound.ty,
@@ -705,6 +724,33 @@ impl<'f> InferredBindings<'f> {
         checker: &mut BodyChecker<'_, '_>,
         remaining: usize,
     ) -> Result<(), String> {
+        // A constructor can supply a missing argument through a default.
+        // A variable of the same nominal type doesn't evaluate that default.
+        if self.witness_calls.is_some()
+            && let Some((name, args)) = pattern.struct_application()
+            && let Some(literal) = {
+                let mut source = expr;
+                while let Some(seed) = source.unannotated_loop_seed() {
+                    source = seed;
+                }
+                source.struct_literal()
+            }
+            && literal.name == name
+            && literal.base.is_none()
+        {
+            for arg in args.iter().skip(literal.args.len()) {
+                if let StructArgumentRef::Value(expr) = arg
+                    && let Some(slot) = self.missing(expr)
+                    && let Some(witnesses) = &mut self.witness_calls
+                {
+                    witnesses
+                        .entry(self.formals[slot].index)
+                        .or_default()
+                        .constructors
+                        .insert(std::ptr::from_ref(expr));
+                }
+            }
+        }
         match (pattern, expr) {
             (_, Expr::Scope { result, .. }) if !expr.needs_scope_preparation() => {
                 // Discarded operands remain attached for constexpr evaluation.
@@ -1336,7 +1382,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             definition.warning_owner = Some(owner);
             definition.zero_binding = self.decls.zero_binding(owner);
             definition.function_registry = Some(registry);
-            evaluate(&mut definition)
+            self.decls
+                .with_definition_calls(|| evaluate(&mut definition))
         })
     }
 
@@ -1453,6 +1500,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         let result = self.source_type(&f.result)?;
         Ok(BoundValueSignature {
+            calls: self.decls.share_signature_calls(),
             values,
             type_bindings: self
                 .function_type_bindings
@@ -1518,6 +1566,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .as_deref_mut()
             .expect("module function registry");
         if let Some(bound) = registry.cached_value_signature(f, &supplied, self.structs)? {
+            self.decls.record_signature_use(bound.calls);
             return Ok(bound);
         }
         let signature = self.with_value_definition(&f.name, |definition| {
@@ -2053,7 +2102,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         // and assertion operands. Only the nominal type is a witness.
         let start = self.statements.len();
         let operands = self.assert_operands.take();
-        let (result, _) = self.capture_binding_types(|checker| {
+        let (result, captured) = self.capture_binding_types(|checker| {
             let prefix = checker.struct_prefix(name, literal.args)?;
             let source = StructApplication::Applied(name, &prefix);
             let row = struct_field_map(source, literal.fields)?;
@@ -2062,7 +2111,32 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         self.assert_operands = operands;
         self.discard_temporary_statements(start);
         match result {
-            Ok((ty, _)) => inferred.infer(pattern, &ty, self.structs, self.resolver),
+            Ok(rows) => {
+                inferred.infer(pattern, &rows.ty, self.structs, self.resolver)?;
+                // Keep only defaults that supplied a missing dimension. The
+                // final context can override other arguments of this layout.
+                for (index, mut witness) in rows.witnesses {
+                    if let Some(StructArgument::Value(expr)) = args.get(index)
+                        && let Some(slot) = inferred.missing(expr)
+                        && let Some(used) = &captured
+                    {
+                        // A typed sibling may have supplied the layout
+                        // without this attempt using its cached default.
+                        witness.calls.retain(|&id| used.used_signature(id));
+                        for &id in &witness.calls {
+                            self.decls.record_signature_use(Some(id));
+                        }
+                        if let Some(outer) = &mut inferred.witness_calls {
+                            outer
+                                .entry(inferred.formals[slot].index)
+                                .or_default()
+                                .calls
+                                .extend(witness.calls);
+                        }
+                    }
+                }
+                Ok(())
+            }
             Err(StructLiteralError::Unbound(_)) => Ok(()),
             Err(error) => Err(error.into_message()),
         }

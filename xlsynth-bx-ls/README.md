@@ -30,9 +30,10 @@ Use `///` immediately above a declaration for Markdown documentation. A bare
 comments where BX permits them and adjacent `//` comments in existing files.
 Leave a blank line to keep a comment separate from the declaration.
 
-Navigation uses the checked type of a `let` binding when available. After
-`let (q, _) = (p, false);`, Go to Type Definition on `q` opens `Packet`, and
-hovering over `valid` in `q.valid` shows the same documentation as in `p.valid`.
+Navigation uses the checked types of data parameters and `let` bindings
+when available. After `let (q, _) = (p, false);`, Go to Type Definition on
+`q` opens `Packet`, and hovering over `valid` in `q.valid` shows the same
+documentation as in `p.valid`.
 
 Changing an imported signature refreshes both navigation and diagnostics,
 even if the caller's text is unchanged. If an edit leaves a body incomplete,

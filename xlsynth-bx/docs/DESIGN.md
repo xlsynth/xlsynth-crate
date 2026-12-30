@@ -63,23 +63,44 @@ with `is_doc` set to false.
 
 ## Checked binding types
 
-The checker knows the type of each `let` name when it enters scope. At
-that point it has projected each field of a destructuring pattern, but it
-has not lost the connection to the written name. Walking the lowered
-statements instead would miss bindings that became constants or aliases.
+The checker records data parameters from the resolved signature when it
+starts checking a concrete function or block body. For example, in
+`fn ready<T>(p: T) -> bool { let q = p; p.valid && q.valid }`, checking
+`ready<Packet>` gives both `p` and `q` the type `Packet`. Recording the
+parameters with the body, rather than during signature inference, keeps
+them subject to the same rules as local bindings.
 
-An editor check collects these types for concrete function and block
-bodies. Use `check.binding_types.get(file, name_token)` with the root path
-or a key from `check.imports` and the token from that file's source map.
-The result belongs to this check, not just to the file: different roots
-can instantiate the same library with different types.
+The checker records each `let` name when it enters scope. At that point
+it has projected each field of a destructuring pattern, but it has not
+lost the connection to the written name. Walking the lowered statements
+instead would miss bindings that became constants or aliases.
+
+For either kind of binding, use `check.binding_types.get(file, name_token)`
+with the root path or a key from `check.imports` and the declaration token
+from that file's source map. The result belongs to this check, not just to
+the file: different roots can instantiate the same library with different
+types.
 
 Only committed checks contribute. A private inference pass has its own
 observations, including warnings. If the checker tries a constructor and
 then retries it with more type information, it discards the first attempt's
-local types. Two results can outlive that attempt: a prepared first
-iteration of `unroll_map!` and a cached function specialization. The checker
-keeps their types with those results until a committed check uses them.
+local types. A prepared first iteration of `unroll_map!`, a specialized
+function body, or a resolved signature can outlive that attempt. The
+checker keeps calls made by parametric defaults with the cached signature:
+a later caller can reuse it without evaluating those defaults again.
+
+Nested checks share the enclosing attempt's calls, not its file-local
+tokens. For example, if a function default constructs `Probe<>`, the
+checker may both evaluate a struct default and compute a field width.
+An explicit `Probe<true>` can reuse the same layout without using the
+default. The checker therefore tracks calls from the fields separately
+from those made by the omitted arguments.
+
+Sometimes only a constructor's type is kept. For example, a nested
+`S<T, N>` can supply `N` through a default, even though the checker will
+revisit its field expressions with the final types. The checker retains
+calls from the constructors that supplied missing dimensions, not from
+unrelated expressions checked alongside them.
 
 A binding has a single answer only if all its unrolled iterations and
 concrete specializations agree. Unchecked bindings and failed checks
@@ -87,10 +108,13 @@ provide no answer; the source map remains available independently.
 
 ### From a checked type to its declaration
 
-For a checked BX struct or enum, `check.binding_types.definition(ty)` returns
-the declaring file and name token. A specialized struct keeps its template's
-source location, and a type alias resolves to its underlying type. Clients
-need not interpret linker names or parse specialization arguments.
+For a parameter or local of a checked BX struct or enum type,
+`check.binding_types.definition_at(file, name_token)` returns the type's
+declaring file and name token. Clients that already have the checked type
+can use `check.binding_types.definition(ty)`. A specialized struct keeps
+its template's source location, and a type alias resolves to its underlying
+type. Clients need not interpret linker names or parse specialization
+arguments.
 
 The language server uses this link only when the binding and declaration
 belong to the same check. It compares the text of disk files before using
