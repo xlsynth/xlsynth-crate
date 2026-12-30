@@ -7,9 +7,10 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
-use crate::ast::{BodySpans, Located, LocationError, Module, Type, UsePath};
+use crate::ast::{BodySpans, Located, LocationError, Module, SourceMap, Type, UsePath};
 use crate::{ImportOptions, SourceDiagnostic, bx_import, check};
 
 /// Syntax, semantic facts and diagnostics from one call to [`analyze_source`].
@@ -81,6 +82,8 @@ impl ImportInputs {
 
 /// Types of data parameters, `let` bindings and member selections in checked
 /// BX bodies. Nominal names are the checker's identities, not display strings.
+/// Token queries below require the original parse. [`crate::SourceQueries`]
+/// verifies this when navigating between files.
 #[derive(Debug, Default)]
 pub struct SemanticFacts {
     files: BTreeMap<PathBuf, FileFacts>,
@@ -88,8 +91,10 @@ pub struct SemanticFacts {
 }
 
 /// Declaration and use tokens are both local to the same source map.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct FileFacts {
+    /// Identify the parse without keeping its source map alive.
+    locations: Weak<SourceMap>,
     locals: BTreeMap<usize, Option<Type>>,
     members: BTreeMap<usize, MemberSelection>,
 }
@@ -112,6 +117,23 @@ pub struct MemberSelection {
 }
 
 impl SemanticFacts {
+    /// A file with no checked bodies can still supply a type or member
+    /// declaration referenced by another file.
+    fn record_parse(&mut self, path: &Path, parsed: &Result<Located<Module>, LocationError>) {
+        if let Ok(tree) = parsed {
+            self.files.entry(path.to_owned()).or_default().locations =
+                Arc::downgrade(&tree.locations);
+        }
+    }
+
+    /// Equal paths and text do not imply the same import grammar or check.
+    pub(crate) fn matches_parse(&self, path: &Path, locations: &Arc<SourceMap>) -> bool {
+        // The weak handle prevents address reuse even after the map is dropped.
+        self.files
+            .get(path)
+            .is_some_and(|file| file.locations.as_ptr() == Arc::as_ptr(locations))
+    }
+
     /// Use the root path or a [`SourceAnalysis::imports`] key and the binding's
     /// `name_token` from that file's parse. Unchecked bindings and bindings
     /// whose types differ across specializations or iterations return `None`.
@@ -162,8 +184,9 @@ impl SemanticFacts {
         locals: BTreeMap<usize, Option<Type>>,
         members: BTreeMap<usize, MemberSelection>,
     ) {
-        self.files
-            .insert(file.to_owned(), FileFacts { locals, members });
+        let facts = self.files.entry(file.to_owned()).or_default();
+        facts.locals = locals;
+        facts.members = members;
     }
 }
 
@@ -406,6 +429,10 @@ pub fn analyze_source(
         Err(error) => vec![error],
         Ok(checked) => {
             let imported = files.imported_sources.borrow();
+            facts.record_parse(path, &parsed);
+            for (path, source) in imported.iter() {
+                facts.record_parse(path, &source.parsed);
+            }
             checked
                 .warnings()
                 .iter()
@@ -434,6 +461,23 @@ mod tests {
     use crate::DiagnosticSeverity;
     use std::error::Error;
     use tempfile::tempdir;
+
+    #[test]
+    fn keeping_facts_does_not_keep_the_parse_alive() {
+        let path = Path::new("root.bx");
+        let check = analyze_source(
+            "fn id(x: u8) -> u8 { x }",
+            path,
+            &ImportOptions::default(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(check.diagnostics, []);
+        let map = &check.parsed.as_ref().unwrap().locations;
+        assert!(check.facts.matches_parse(path, map));
+        let weak = Arc::downgrade(map);
+        drop(check.parsed);
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn standalone_lookup_observes_new_disk_candidates() -> Result<(), Box<dyn Error>> {

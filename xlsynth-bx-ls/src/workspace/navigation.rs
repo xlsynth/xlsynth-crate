@@ -25,7 +25,7 @@ use xlsynth_bx::{
 };
 
 use super::symbols::{Source, hover};
-use super::{CheckedSources, Workspace, file_path};
+use super::{Workspace, file_path};
 
 type Target = DefinitionTarget<Source>;
 
@@ -155,13 +155,12 @@ impl SourceProvider for Lookup<'_> {
             .clone()
     }
 
-    fn is_current(&mut self, file: &Arc<Source>) -> bool {
-        self.current_check()
-            .is_some_and(|checked| checked.contains(file))
+    fn is_current(&mut self, _file: &Arc<Source>) -> bool {
+        self.inputs_current()
     }
 }
 
-impl<'a> Lookup<'a> {
+impl Lookup<'_> {
     fn open(&mut self, uri: &Url) -> Option<Arc<Source>> {
         let path = file_path(uri)?;
         self.workspace.texts.get(&path)?;
@@ -220,14 +219,17 @@ impl<'a> Lookup<'a> {
 
     /// Both binding types and membership in a caller's import graph depend
     /// on the same disk inputs. Validate them once per root per request.
-    fn current_check(&mut self) -> Option<&'a CheckedSources> {
-        let (root, checked) = self.workspace.sources.get_key_value(&self.root)?;
-        let resolver = self.resolver.as_ref()?;
-        let current = self
+    fn inputs_current(&mut self) -> bool {
+        let Some((root, checked)) = self.workspace.sources.get_key_value(&self.root) else {
+            return false;
+        };
+        let Some(resolver) = self.resolver.as_ref() else {
+            return false;
+        };
+        *self
             .current
             .entry(root)
-            .or_insert_with(|| checked.import_inputs.metadata_matches(resolver));
-        current.then_some(checked)
+            .or_insert_with(|| checked.import_inputs.metadata_matches(resolver))
     }
 
     /// Keep the current checking root fixed for the entire traversal.
@@ -373,7 +375,7 @@ impl<'a> Lookup<'a> {
                 // file from a caller. Its own syntax remains usable.
                 if (root, &source.path) != primary_context
                     && root != &source.path
-                    && self.current_check().is_none()
+                    && !self.inputs_current()
                 {
                     continue;
                 }
