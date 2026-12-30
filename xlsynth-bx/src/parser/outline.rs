@@ -511,18 +511,25 @@ fn parse_outline_with_functions<'s>(
             "import" => {
                 parser.pos += 1;
                 let path_start = parser.pos;
-                let mut parts = vec![parser.outline_identifier()?];
+                // An unfinished path or alias is not a use of a local name.
+                let component = |p: &mut Parser<'_>| {
+                    p.outline_identifier()
+                        .inspect_err(|_| p.record_unparsed_since(path_start))
+                };
+                let mut parts = vec![component(parser)?];
                 while parser.eat(".") {
-                    parts.push(parser.outline_identifier()?);
+                    parts.push(component(parser)?);
                 }
                 let path_end = parser.pos;
                 let binding = if parser.eat("as") {
-                    parser.outline_identifier()?
+                    component(parser)?
                 } else {
                     parts.last().unwrap().clone()
                 };
                 let binding_start = parser.pos - 1;
-                parser.expect(";")?;
+                parser
+                    .expect(";")
+                    .inspect_err(|_| parser.record_unparsed_since(path_start))?;
                 parser.record_import(binding_start, path_start, path_end);
                 let subject = parts.join(".");
                 if let Some(imported) = &mut imported {
@@ -650,8 +657,9 @@ fn parse_outline_with_functions<'s>(
                         parser.record_signature(
                             result.as_ref().and_then(|annotation| annotation.name),
                         );
-                        parser.outline_function_body()?;
+                        let body = parser.outline_function_body();
                         parser.close_scope(scope);
+                        body?;
                         parser.finish_item();
                         if let Some(imported) = &mut imported
                             && capture
@@ -1124,15 +1132,22 @@ impl Parser<'_> {
         if body.is_err() {
             let unparsed = self.pos;
             self.pos = open;
-            self.outline_group("{")?;
-            self.record_unparsed_since(unparsed);
+            return self.skip_outline_body(unparsed);
         }
         Ok(())
+    }
+
+    /// Mark the skipped suffix even if the closing brace is still missing.
+    fn skip_outline_body(&mut self, unparsed: usize) -> Result<(), String> {
+        let result = self.outline_group("{");
+        self.record_unparsed_since(unparsed);
+        result
     }
 
     /// Only a complete expression can supply an initializer's outer name.
     fn outline_constant_value(&mut self, id: usize) -> Result<(), String> {
         let equals = self.pos;
+        let mut unparsed = equals;
         if self.locations.is_some() && self.eat("=") {
             self.value_context = ValueContext::DslxItem;
             let value = self.with_name_scope(Self::expr);
@@ -1144,11 +1159,14 @@ impl Parser<'_> {
                 self.pos += 1;
                 return Ok(());
             }
+            // Rewind to balance delimiters, but keep the parsed prefix
+            // navigable even when only the final semicolon is missing.
+            unparsed = self.pos;
             self.pos = equals;
         }
-        self.skip_outline_item(false)?;
-        self.record_unparsed_since(equals);
-        Ok(())
+        let result = self.skip_outline_item(false);
+        self.record_unparsed_since(unparsed);
+        result
     }
 
     /// Skip a declaration with a brace body, or a semicolon-terminated
@@ -1160,7 +1178,7 @@ impl Parser<'_> {
                     self.pos += 1;
                     return Ok(());
                 }
-                "{" if body => return self.outline_group("{"),
+                "{" if body => return self.skip_outline_body(self.pos),
                 "(" | "[" | "{" => self.outline_group(self.peek(0))?,
                 "<" if body => self.outline_group("<")?,
                 "" => return Err(self.error("expected end of DSLX declaration")),

@@ -11,7 +11,7 @@ use lsp_types::{Position, Range as LspRange, SymbolKind};
 use serde_json::{Value, json};
 use xlsynth_bx::ast::{Located, LocationError, Module};
 
-use super::index::{DeclarationKind, EditorBinding, EditorIndex};
+use super::index::{DeclarationKind, EditorIndex};
 use super::position_reader;
 
 /// A BX parse shared with background reference searches. Construct its
@@ -37,11 +37,7 @@ impl SourceSnapshot {
         self.source
             .get_or_init(|| {
                 let index = EditorIndex::from_bx(text, &self.parsed).ok()?;
-                Some(Arc::new(Source::new(
-                    path.to_owned(),
-                    text.to_owned(),
-                    index,
-                )))
+                Some(Arc::new(Source::new(path.to_owned(), index)))
             })
             .clone()
     }
@@ -51,22 +47,21 @@ impl SourceSnapshot {
 pub(super) struct Source {
     pub path: PathBuf,
     pub index: EditorIndex,
-    pub text: String,
     ranges: Vec<LspRange>,
 }
 
 impl Source {
     pub fn parse(path: PathBuf, text: String) -> Option<Self> {
-        let index = EditorIndex::parse(&text, &path).ok()?;
-        Some(Self::new(path, text, index))
+        let index = EditorIndex::parse(text, &path).ok()?;
+        Some(Self::new(path, index))
     }
 
     /// Translate token offsets in a single pass over the document.
-    fn new(path: PathBuf, text: String, index: EditorIndex) -> Self {
+    fn new(path: PathBuf, index: EditorIndex) -> Self {
         let ranges = {
-            let mut position = position_reader(&text);
+            let mut position = position_reader(index.names.text());
             index
-                .locations
+                .locations()
                 .tokens
                 .iter()
                 .map(|span| LspRange::new(position(span.start), position(span.end)))
@@ -75,21 +70,12 @@ impl Source {
         Self {
             path,
             index,
-            text,
             ranges,
         }
     }
 
-    pub fn word(&self, i: usize) -> &str {
-        self.index.word(&self.text, i)
-    }
-
-    pub fn binding(&self, i: usize) -> Option<EditorBinding<'_>> {
-        self.index.binding(&self.text, i)
-    }
-
-    pub fn type_name(&self, id: usize) -> Option<usize> {
-        self.index.type_name(id)
+    pub fn text(&self) -> &str {
+        self.index.names.text()
     }
 
     pub fn range(&self, span: Range<usize>) -> LspRange {
@@ -102,33 +88,29 @@ impl Source {
             .ranges
             .partition_point(|range| range.start <= position)
             .checked_sub(1)?;
-        (position < self.ranges[i].end && self.index.is_identifier(&self.text, i)).then_some(i)
-    }
-
-    pub fn occurrences<'a>(&'a self, name: &'a str) -> impl Iterator<Item = usize> + 'a {
-        (0..self.ranges.len()).filter(move |&i| self.word(i) == name)
+        (position < self.ranges[i].end && self.index.names.name_for_token(i).is_some()).then_some(i)
     }
 
     /// Declaration ranges include bodies. Selection ranges cover only names.
     pub fn document_symbols(&self) -> Value {
         let entry = |id: usize| {
-            let def = &self.index.locations.declarations[&id];
+            let def = &self.index.locations().declarations[&id];
             json!({
-                "name": self.index.declaration_name(&self.text, id),
+                "name": self.index.declaration_name(id),
                 "kind": lsp_kind(self.index.kind(id)),
                 "range": self.range(def.extent.clone()),
                 "selectionRange": self.range(id..id+1)
             })
         };
         let mut symbols = Vec::new();
-        for (&id, def) in &self.index.locations.declarations {
+        for (&id, def) in &self.index.locations().declarations {
             if def.parent.is_some() || self.index.kind(id) == DeclarationKind::Local {
                 continue;
             }
             let mut symbol = entry(id);
             let children: Vec<_> = self
                 .index
-                .locations
+                .locations()
                 .declarations
                 .range(def.extent.clone())
                 .filter(|&(&child_id, child)| {
@@ -146,9 +128,9 @@ impl Source {
 
     /// Show the declaration as written, followed by any adjacent documentation.
     pub fn hover(&self, id: usize) -> Option<String> {
-        let symbol = self.index.locations.declarations.get(&id)?;
+        let symbol = self.index.locations().declarations.get(&id)?;
         let span = symbol.signature;
-        let signature = &self.text[span.start..span.end];
+        let signature = &self.text()[span.start..span.end];
         let mut lines = signature.lines();
         let mut header = lines.by_ref().take(12).collect::<Vec<_>>().join("\n");
         if lines.next().is_some() {
@@ -203,7 +185,7 @@ mod tests {
             };
             let snapshot = SourceSnapshot::new(check.parsed);
             let file = snapshot.source(path, text).expect("navigable prefix");
-            assert!(Arc::ptr_eq(&locations, &file.index.locations));
+            assert!(Arc::ptr_eq(&locations, file.index.names.locations()));
             assert!(Arc::ptr_eq(&file, &snapshot.source(path, text).unwrap()));
         }
     }

@@ -20,10 +20,11 @@ use lsp_types::{
 use serde_json::json;
 use walkdir::WalkDir;
 use xlsynth_bx::{
-    MemberSelection, ResolvedImport, SourceDefinition, SourceResolver, source_file_identity,
+    MemberSelection, ResolvedImport, SourceBinding, SourceDefinition, SourceResolver,
+    source_file_identity,
 };
 
-use super::index::{DeclarationKind, EditorBinding};
+use super::index::DeclarationKind;
 use super::symbols::Source;
 use super::{CheckedSources, Workspace, file_path};
 
@@ -48,7 +49,7 @@ struct Lookup<'a> {
     workspace: &'a Workspace,
     root: PathBuf,
     resolver: Option<SourceResolver<'a>>,
-    imports: BTreeMap<(PathBuf, String), Option<ResolvedImport>>,
+    imports: BTreeMap<(PathBuf, usize), Option<ResolvedImport>>,
     files: BTreeMap<PathBuf, Arc<Source>>,
     /// Validate disk imports at most once per checked root in this request.
     current: BTreeMap<&'a Path, bool>,
@@ -259,6 +260,7 @@ impl<'a> Lookup<'a> {
         // Incomplete edits, unchecked files and DSLX declarations can still
         // follow written types and initializer names.
         let resolved = file
+            .index
             .type_name(id)
             .and_then(|i| self.receiver(file, i, depth + 1))
             .filter(|t| t.id.is_some());
@@ -279,15 +281,16 @@ impl<'a> Lookup<'a> {
         {
             return Some(target);
         }
-        match file.binding(i)? {
-            EditorBinding::DefinedHere(id) => Some(Target {
+        let occurrence = file.index.names.name_for_token(i)?;
+        match occurrence.binding()? {
+            SourceBinding::DefinedHere(name) => Some(Target {
                 file: file.clone(),
-                id: Some(id),
+                id: Some(name.name_token()),
             }),
-            EditorBinding::Imported { name, import } => {
+            SourceBinding::Imported { name, import } => {
                 let resolver = self.resolver.as_ref()?;
-                // Two aliased imports may have identical final path tokens.
-                let key = (file.path.clone(), name.to_owned());
+                // Distinct import leaves may have the same spelling.
+                let key = (file.path.clone(), name.name_token());
                 let import = self
                     .imports
                     .entry(key)
@@ -302,16 +305,16 @@ impl<'a> Lookup<'a> {
                 let path = std::path::absolute(&import.path).ok()?;
                 let file = self.source(&path, None)?;
                 let id = match &import.member {
-                    Some(member) => Some(*file.index.globals.get(member)?),
+                    Some(member) => Some(file.index.names.global(member)?.name_token()),
                     None => None,
                 };
                 Some(Target { file, id })
             }
-            EditorBinding::MemberOf { receiver, method } => {
-                let name = file.word(i);
-                let owner = self.receiver(file, receiver, depth + 1)?;
+            SourceBinding::MemberOf { receiver, method } => {
+                let name = occurrence.text();
+                let owner = self.receiver(file, receiver.name_token(), depth + 1)?;
                 let id = match owner.id {
-                    None => *owner.file.index.globals.get(name)?,
+                    None => owner.file.index.names.global(name)?.name_token(),
                     Some(id) => owner.file.index.member(id, name, method)?,
                 };
                 Some(Target {
@@ -347,10 +350,10 @@ impl<'a> Lookup<'a> {
         let Some(id) = target.id else {
             return Vec::new();
         };
-        let name = target.file.word(id);
+        let name = target.file.index.word(id);
         let target_path = source_file_identity(&target.file.path);
         let mut paths = BTreeMap::from([(target_path.clone(), target.file.path.clone())]);
-        let symbol = &target.file.index.locations.declarations[&id];
+        let symbol = &target.file.index.locations().declarations[&id];
         let kind = target.file.index.kind(id);
         let cross_file =
             symbol.public || matches!(kind, DeclarationKind::Field | DeclarationKind::EnumMember);
@@ -436,7 +439,10 @@ impl<'a> Lookup<'a> {
             // Identical text has the same original token IDs across parses.
             // Resolve each occurrence until one context finds the target.
             let mut candidates = file
+                .index
+                .names
                 .occurrences(name)
+                .map(|occurrence| occurrence.name_token())
                 .filter(|&i| include || !defining_file || i != id)
                 .map(|i| (i, false))
                 .collect::<Vec<_>>();
@@ -450,7 +456,7 @@ impl<'a> Lookup<'a> {
                 .into_iter()
                 .filter(|&context| context != primary_context)
                 .filter_map(|(root, path)| {
-                    Some((root, workspace.reference_source(root, path, &file.text)?))
+                    Some((root, workspace.reference_source(root, path, file.text())?))
                 });
             for (root, source) in std::iter::once((primary, Arc::clone(&file))).chain(others) {
                 if cancelled() {
@@ -470,7 +476,7 @@ impl<'a> Lookup<'a> {
                         && let Some(found) = self.resolve(&source, *i, 0)
                         && found.id == Some(id)
                         && (found.file.path == target.file.path
-                            || found.file.text == target.file.text
+                            || found.file.text() == target.file.text()
                                 && source_file_identity(&found.file.path) == target_path)
                     {
                         *matched = true;

@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Resolve names within one parsed source. Imports and member selections
+//! retain the links a caller needs to continue in a particular checking root.
+
+use crate::ast::{
+    BindingScope, Located, LocationError, Module, NameSpans, SourceMap, SourceSpan, UsePath,
+};
+use crate::parser::is_dslx_member_name;
+use crate::{DslxOutline, ImportSpec};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// One written name, tied to the source snapshot that supplied its spelling.
+#[derive(Clone, Copy)]
+pub struct NameRef<'src> {
+    source: &'src SourceBindings,
+    token: usize,
+}
+
+// The same bytes in a different parse can have a different binding.
+impl PartialEq for NameRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.token == other.token && Arc::ptr_eq(self.source.locations(), other.source.locations())
+    }
+}
+
+impl Eq for NameRef<'_> {}
+
+/// The portion of a name's resolution that does not depend on a checking root.
+pub enum SourceBinding<'src> {
+    DefinedHere(NameRef<'src>),
+    /// The local name can be an alias, even when querying the original leaf.
+    Imported {
+        name: NameRef<'src>,
+        import: &'src ImportSpec,
+    },
+    /// A named receiver, constructor or module still needs to be resolved.
+    MemberOf {
+        receiver: NameRef<'src>,
+        method: bool,
+    },
+}
+
+/// File-local lookup tables shared by all queries on the same syntax.
+/// The parser's scope ranges may include disjoint regions for one name.
+pub struct SourceBindings {
+    text: String,
+    locations: Arc<SourceMap>,
+    globals: BTreeMap<String, usize>,
+    locals: BTreeMap<String, Vec<BindingScope>>,
+    imports: BTreeMap<usize, ImportSpec>,
+    /// Every DSLX leaf has its own path; only the last of a given name is
+    /// visible.
+    visible: BTreeMap<String, usize>,
+}
+
+impl SourceBindings {
+    /// Index the exact text used for this BX parse, including a parsed prefix
+    /// on syntax errors. A lexer error leaves no source map to query.
+    pub fn from_bx(
+        text: impl Into<String>,
+        parsed: &Result<Located<Module>, LocationError>,
+    ) -> Result<Self, String> {
+        let mut index = Self::new(text.into(), parsed)?;
+        if let Ok(tree) = parsed {
+            for path in &tree.value.uses {
+                if let Some(site) = path.location.as_ref() {
+                    index.add_use(site.name_token, path.clone());
+                }
+            }
+        } else {
+            // Completed leaves survive even if the rest of the tree did not.
+            let map = Arc::clone(&index.locations);
+            for (&id, path) in &map.uses {
+                let components = path.iter().map(|&i| index.word(i).to_owned()).collect();
+                let alias = (path.last() != Some(&id)).then(|| index.word(id).to_owned());
+                let path = UsePath {
+                    components,
+                    alias,
+                    location: Default::default(),
+                };
+                index.add_use(id, path);
+            }
+        }
+        Ok(index)
+    }
+
+    /// Index the exact text used for a DSLX outline, including partial syntax.
+    pub fn from_dslx(
+        text: impl Into<String>,
+        parsed: &Result<Located<DslxOutline>, LocationError>,
+    ) -> Result<Self, String> {
+        let mut index = Self::new(text.into(), parsed)?;
+        let map = Arc::clone(&index.locations);
+        for (&id, path) in &map.imports {
+            let module = path.clone().map(|i| index.word(i)).collect();
+            index.add_import(id, ImportSpec::DslxModule(module));
+        }
+        for (&id, path) in &map.uses {
+            let components = path.iter().map(|&i| index.word(i).to_owned()).collect();
+            index.add_import(id, ImportSpec::DslxUse(components));
+        }
+        Ok(index)
+    }
+
+    fn add_use(&mut self, id: usize, path: UsePath) {
+        let offset = self.locations.tokens[id].start;
+        self.add_import(id, ImportSpec::Bx { path, offset });
+    }
+
+    fn add_import(&mut self, id: usize, import: ImportSpec) {
+        // DSLX records imports and uses separately, not in source order.
+        self.visible
+            .entry(self.word(id).to_owned())
+            .and_modify(|last| *last = (*last).max(id))
+            .or_insert(id);
+        self.imports.insert(id, import);
+    }
+
+    /// Index only top-level declarations that introduce names. A method's
+    /// parent is its impl, whose target is already declared at that point.
+    fn new<T>(text: String, parsed: &Result<Located<T>, LocationError>) -> Result<Self, String> {
+        let map = match parsed {
+            Ok(tree) => &tree.locations,
+            Err(error) => error
+                .locations
+                .as_ref()
+                .ok_or_else(|| error.message.clone())?,
+        };
+        let word = |id| map.word(&text, id);
+        let mut globals = BTreeMap::new();
+        let mut locals = BTreeMap::<String, Vec<BindingScope>>::new();
+        for scope in &map.scopes {
+            locals
+                .entry(word(scope.name).to_owned())
+                .or_default()
+                .push(scope.clone());
+        }
+        for (&id, decl) in &map.declarations {
+            let Some(keyword) = decl.keyword else {
+                continue;
+            };
+            if decl.parent.is_some() {
+                continue;
+            }
+            match word(keyword) {
+                "impl" => {
+                    if let Some(target) = decl.annotation
+                        && let Some(&name) = globals.get(word(target))
+                    {
+                        locals.entry("Self".into()).or_default().push(BindingScope {
+                            name,
+                            extent: target + 1..decl.extent.end,
+                        });
+                    }
+                }
+                "test" | "invariant" | "quickcheck" => {
+                    // Test names do not shadow functions or builtins.
+                }
+                _ => {
+                    let name = match map.names.get(&id) {
+                        Some(NameSpans::Qualified { head }) => {
+                            format!("{}::{}", word(*head), word(id))
+                        }
+                        _ => word(id).to_owned(),
+                    };
+                    globals.insert(name, id);
+                }
+            }
+        }
+        Ok(Self {
+            text,
+            locations: map.clone(),
+            globals,
+            locals,
+            imports: BTreeMap::new(),
+            visible: BTreeMap::new(),
+        })
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn locations(&self) -> &Arc<SourceMap> {
+        &self.locations
+    }
+
+    fn word(&self, i: usize) -> &str {
+        self.locations.word(&self.text, i)
+    }
+
+    fn name(&self, token: usize) -> NameRef<'_> {
+        NameRef {
+            source: self,
+            token,
+        }
+    }
+
+    /// The identifier covering a UTF-8 byte offset, excluding comments and
+    /// gaps.
+    pub fn name_at(&self, offset: usize) -> Option<NameRef<'_>> {
+        let tokens = &self.locations.tokens;
+        let i = tokens.partition_point(|span| span.end <= offset);
+        if tokens.get(i)?.start > offset {
+            return None;
+        }
+        self.name_for_token(i)
+    }
+
+    /// Interoperate with a token from this parse's source map without
+    /// searching for its byte offset a second time.
+    pub fn name_for_token(&self, token: usize) -> Option<NameRef<'_>> {
+        self.locations.tokens.get(token)?;
+        is_dslx_member_name(self.word(token)).then(|| self.name(token))
+    }
+
+    /// All identifier occurrences with this spelling, not just uses of one
+    /// binding.
+    pub fn occurrences(&self, spelling: &str) -> impl Iterator<Item = NameRef<'_>> {
+        let identifier = is_dslx_member_name(spelling);
+        (0..self.locations.tokens.len())
+            .filter(move |&i| identifier && self.word(i) == spelling)
+            .map(|i| self.name(i))
+    }
+
+    /// Look up a module-level definition, including a qualified extern.
+    pub fn global(&self, name: &str) -> Option<NameRef<'_>> {
+        self.globals.get(name).map(|&i| self.name(i))
+    }
+}
+
+impl<'src> NameRef<'src> {
+    pub fn text(self) -> &'src str {
+        self.source.word(self.token)
+    }
+
+    pub fn span(self) -> SourceSpan {
+        self.source.locations.tokens[self.token]
+    }
+
+    /// For use with the source map and semantic facts of this same parse.
+    pub fn name_token(self) -> usize {
+        self.token
+    }
+
+    /// Resolve this occurrence as far as the syntax of this file allows.
+    /// An unknown or skipped selector must not bind to a same-spelled local.
+    pub fn binding(self) -> Option<SourceBinding<'src>> {
+        let source = self.source;
+        let map = &source.locations;
+        let i = self.token;
+        if map.declarations.contains_key(&i) {
+            return Some(SourceBinding::DefinedHere(self));
+        }
+        let imported = |token| {
+            Some(SourceBinding::Imported {
+                name: source.name(token),
+                import: source.imports.get(&token)?,
+            })
+        };
+        if let Some(reference) = map.names.get(&i) {
+            return match reference {
+                NameSpans::Use { leaf: false } => None,
+                NameSpans::Use { leaf: true } => {
+                    // A leaf's binding token is either itself or its alias.
+                    let (&binding, _) = map.uses.range(i..).next()?;
+                    imported(binding)
+                }
+                NameSpans::Selector { receiver, call } => Some(SourceBinding::MemberOf {
+                    receiver: source.name_for_token(receiver.name?)?,
+                    method: *call,
+                }),
+                NameSpans::FieldLabel { constructor } => Some(SourceBinding::MemberOf {
+                    receiver: source.name(*constructor),
+                    method: false,
+                }),
+                NameSpans::Qualified { head } => {
+                    // Qualified externs bind the whole path instead of a module
+                    // member.
+                    let qualified = format!("{}::{}", source.word(*head), self.text());
+                    Some(match source.global(&qualified) {
+                        Some(name) => SourceBinding::DefinedHere(name),
+                        None => SourceBinding::MemberOf {
+                            receiver: source.name(*head),
+                            method: false,
+                        },
+                    })
+                }
+            };
+        }
+        if map.is_unparsed(i) {
+            return None;
+        }
+        // In `import pkg.bus as wire`, only bus and wire name the module.
+        // No component of the path is a use of a local declaration.
+        if let Some((&binding, path)) = map.imports.range(i..).next()
+            && (path.contains(&i) || binding == i)
+        {
+            if i != binding && i + 1 != path.end {
+                return None;
+            }
+            return imported(binding);
+        }
+        let name = self.text();
+        if let Some(local) = source.locals.get(name).and_then(|bindings| {
+            bindings
+                .iter()
+                .filter(|b| b.extent.contains(&i))
+                .max_by_key(|b| b.name)
+        }) {
+            return Some(SourceBinding::DefinedHere(source.name(local.name)));
+        }
+        if let Some(global) = source.global(name) {
+            return Some(SourceBinding::DefinedHere(global));
+        }
+        // A later import can qualify a block call even when a bare call
+        // at the same position still refers to a builtin.
+        let &token = source.visible.get(name)?;
+        let qualified =
+            matches!(map.names.get(&(i + 2)), Some(NameSpans::Qualified { head }) if *head == i);
+        if !qualified && !source.imports.get(&token)?.visible_at(self.span().start) {
+            return None;
+        }
+        imported(token)
+    }
+}

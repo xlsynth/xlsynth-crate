@@ -24,6 +24,7 @@ pub mod lower;
 pub mod parser;
 mod rust_bindings;
 mod session;
+mod source_bindings;
 mod source_diagnostic;
 mod test_runner;
 mod typed;
@@ -46,6 +47,7 @@ pub use parser::outline::{
 pub use parser::{parse_module, parse_module_with_locations};
 pub use rust_bindings::emit_rust_bindings;
 pub use session::{CompilationSession, ImportStats};
+pub use source_bindings::{NameRef, SourceBinding, SourceBindings};
 pub use source_diagnostic::{DiagnosticSeverity, SourceDiagnostic};
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,

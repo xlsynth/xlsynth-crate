@@ -53,6 +53,19 @@ On a syntax error, `LocationError` retains the map for the parsed prefix
 even though there is no complete AST. A lexer error leaves no token
 stream or map.
 
+### File-local name resolution
+
+`SourceBindings::from_bx` and `from_dslx` index the original text and the
+source map of an existing parse, including a parsed prefix. A byte lookup
+(`name_at`) or spelling search (`occurrences`) returns borrowed `NameRef`s.
+They compare by parse identity and token, not by spelling or byte offset.
+
+For `use packets as bus;`, both `packets` and `bus` refer to the local
+import named `bus`. For `p.ready()`, the file-local query can identify
+`p` as the receiver, but it cannot choose a method. The caller supplies
+the checking root for import resolution and checked member selections.
+The language server owns presentation roles such as document symbol kinds.
+
 ### Leading comments
 
 The parser shares a declaration's leading comment between its node and
