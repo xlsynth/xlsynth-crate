@@ -2351,15 +2351,22 @@ fn reference_search_prefers_unsaved_symlink_buffers() -> TestResult {
     assert_eq!(refs.as_array().unwrap().len(), 1);
     assert_eq!(refs[0]["uri"], json!(caller));
     editor.change(&caller, 2, "fn read() -> u8 { u8:0 }")?;
-    assert_eq!(editor.query("references", at)?, json!([]));
+    assert_eq!(editor.query("references", at.clone())?, json!([]));
 
-    // If both spellings are open, ranges belong to the selected buffer,
-    // not to the other alias's independently edited text.
+    // When both aliases are open, a search from the library prefers the
+    // same spelling as import resolution (src/ sorts after alias/).
+    let direct = folder.join("src/caller.bx")?;
+    editor.open(&direct, 1, source)?;
+    let refs = editor.query("references", at)?;
+    assert_eq!(refs.as_array().unwrap().len(), 1);
+    assert_eq!(refs[0]["uri"], json!(direct));
+
+    // A selection inside alias/ still owns its ranges, not the other
+    // spelling's independently edited text.
     let methods = r#"struct P { v: bool }
 impl P { fn ok(self) -> bool { self.v } }
 fn read(p: P) -> bool { p.ok() }"#;
     editor.change(&caller, 3, methods)?;
-    editor.open(&folder.join("src/caller.bx")?, 1, source)?;
     let mut at = cursor(&caller, methods, "ok(self)");
     at["context"] = json!({"includeDeclaration":false});
     let refs = editor.query("references", at)?;

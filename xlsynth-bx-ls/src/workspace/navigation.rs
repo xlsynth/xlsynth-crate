@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Supply current snapshots to BX and combine navigation results across roots.
+//! Supply current snapshots to BX and render navigation results for the editor.
 //! Disk sources are cached for one request, so a subsequent request sees edits.
 
 use std::borrow::Cow;
@@ -20,8 +20,8 @@ use lsp_types::{
 use serde_json::json;
 use walkdir::WalkDir;
 use xlsynth_bx::{
-    DefinitionTarget, ImportSpec, NameRef, ReferenceScope, ResolvedImport, SourceFile,
-    SourceProvider, SourceQueries, SourceResolver, source_file_identity,
+    DefinitionTarget, ImportSpec, NameRef, ReferenceContext, ResolvedImport, SourceFile,
+    SourceProvider, SourceQueries, SourceResolver,
 };
 
 use super::symbols::{Source, hover};
@@ -53,13 +53,15 @@ struct Lookup<'a> {
 
 impl Workspace {
     /// Supply the parse and text captured by this particular checking root.
-    fn reference_source(&self, root: &Path, path: &Path) -> Option<Arc<Source>> {
-        let checked = self.sources.get(root)?;
-        if root == path {
-            return checked.root.source(path, self.texts.get(root)?);
+    fn reference_source(&self, context: ReferenceContext<'_>) -> Option<Arc<Source>> {
+        let checked = self.sources.get(context.root)?;
+        if !context.is_import() {
+            return checked
+                .root
+                .source(context.path, self.texts.get(context.root)?);
         }
-        let (text, syntax) = checked.imports.get(path)?;
-        syntax.source(path, text)
+        let (text, syntax) = checked.imports.get(context.path)?;
+        syntax.source(context.path, text)
     }
 
     pub(crate) fn navigation(&self, request: Request, cancelled: impl Fn() -> bool) -> Response {
@@ -239,8 +241,8 @@ impl Lookup<'_> {
 
     /// Import resolution and parsed sources are specific to a checking root.
     /// Only unchecked files in the same directory share a disk-only cache.
-    fn select_root(&mut self, root: &PathBuf) {
-        if self.root != *root
+    fn select_root(&mut self, root: &Path) {
+        if self.root != root
             && (self.root.parent() != root.parent()
                 || self.workspace.sources.contains_key(&self.root)
                 || self.workspace.sources.contains_key(root))
@@ -248,7 +250,7 @@ impl Lookup<'_> {
             self.imports.clear();
             self.files.clear();
         }
-        self.root.clone_from(root);
+        root.clone_into(&mut self.root);
     }
 
     /// Search the files and checking roots in scope, reporting each use once.
@@ -258,47 +260,23 @@ impl Lookup<'_> {
         include: bool,
         cancelled: impl Fn() -> bool,
     ) -> Vec<Location> {
-        let Some(scope) = target.reference_scope() else {
+        let caller = self.root.clone();
+        let Some(mut contexts) = target.reference_contexts(&caller) else {
             return Vec::new();
         };
-        let target_file = target.file();
-        let target_path = source_file_identity(&target_file.path);
-        let mut paths = BTreeMap::from([(target_path.clone(), target_file.path.clone())]);
-        let cross_file = scope == ReferenceScope::CrossFile;
-        let mut contexts = BTreeMap::<_, Vec<_>>::new();
-        if scope != ReferenceScope::FileLocal {
-            let mut by_spelling = BTreeMap::<_, Vec<_>>::new();
-            for (root, checked) in self.workspace.sources.iter() {
+        if contexts.needs_callers() {
+            // Prefer open buffers to disk paths. As in SourceResolver, the
+            // last open spelling in path order wins among unsaved aliases.
+            for (root, checked) in self.workspace.sources.iter().rev() {
                 if cancelled() {
                     return Vec::new();
                 }
-                by_spelling.entry(root).or_default().push(root);
-                for import in checked.imports.keys() {
-                    by_spelling.entry(import).or_default().push(root);
-                }
-            }
-            // Resolve each spelling once. The workspace walk may visit a
-            // symlink's target, but each check uses its own path for tokens.
-            for (path, roots) in by_spelling {
-                if cancelled() {
-                    return Vec::new();
-                }
-                let identity = source_file_identity(path);
-                if !cross_file && identity != target_path {
-                    continue;
-                }
-                // A second open alias can have different unsaved text.
-                // Keep the URI that supplied the declaration's ranges.
-                if identity != target_path && self.workspace.sources.contains_key(path) {
-                    paths.insert(identity.clone(), path.clone());
-                }
-                contexts
-                    .entry(identity)
-                    .or_default()
-                    .extend(roots.into_iter().map(|root| (root, path)));
+                let imports = checked.imports.keys().take_while(|_| !cancelled());
+                contexts.add_check(root, imports.map(PathBuf::as_path));
+                contexts.add_file(root.clone());
             }
         }
-        if cross_file {
+        if contexts.searches_other_files() {
             for folder in &self.workspace.folders {
                 let entries = WalkDir::new(folder).into_iter().filter_entry(|entry| {
                     let name = entry.file_name().to_string_lossy();
@@ -313,33 +291,26 @@ impl Lookup<'_> {
                     if entry.file_type().is_file()
                         && entry.path().extension().is_some_and(|e| e == "bx")
                     {
-                        paths
-                            .entry(source_file_identity(entry.path()))
-                            .or_insert_with(|| entry.into_path());
+                        contexts.add_file(entry.into_path());
                     }
                 }
             }
         }
         let mut locations = Vec::new();
-        let caller = self.root.clone();
-        for (identity, path) in paths {
+        for search in contexts.files() {
             if cancelled() {
                 return Vec::new();
             }
-            // Keep the selection in its original context. Every other file
-            // has its own import search path, even when it isn't open.
-            // Importers add interpretations; they must not replace that one.
-            let defining_file = identity == target_path;
-            let primary = if defining_file { &caller } else { &path };
-            self.select_root(primary);
-            let file = if defining_file {
-                Arc::clone(target_file)
-            } else if let Some(file) = self.source(&path, Some(&target)) {
+            self.select_root(search.primary.root);
+            let path = search.primary.path;
+            let file = if search.is_definition {
+                Arc::clone(target.file())
+            } else if let Some(file) = self.source(path, Some(&target)) {
                 file
             } else {
                 continue;
             };
-            let Ok(uri) = Url::from_file_path(&path) else {
+            let Ok(uri) = Url::from_file_path(path) else {
                 continue;
             };
             let mut matches = target.references_in(&file, include);
@@ -348,25 +319,20 @@ impl Lookup<'_> {
             }
             matches.consider(&mut self.queries(), &file);
 
-            // The checker keeps one spelling of a physical import. The
-            // selection can reach it by another spelling in the same root.
-            for (root, path) in contexts.remove(&identity).unwrap_or_default() {
+            for context in search.additional() {
                 if matches.is_complete() {
                     break;
                 }
                 if cancelled() {
                     return Vec::new();
                 }
-                if (root, path) == (primary, &file.path) {
-                    continue;
-                }
-                self.select_root(root);
+                self.select_root(context.root);
                 // A new, higher-priority import can detach an unchanged
                 // file from a caller. Its own syntax remains usable.
-                if root != path && !self.inputs_current() {
+                if context.is_import() && !self.inputs_current() {
                     continue;
                 }
-                if let Some(source) = self.workspace.reference_source(root, path) {
+                if let Some(source) = self.workspace.reference_source(context) {
                     matches.consider(&mut self.queries(), &source);
                 }
             }

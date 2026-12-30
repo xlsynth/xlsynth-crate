@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xlsynth_bx::ReferenceScope::{CrossFile, FileLocal, FileLocalWithCallers};
 use xlsynth_bx::{
-    BindingSource, ImportOptions, ImportSpec, NameRef, ResolvedImport, SemanticFacts,
-    SourceBindings, SourceFile, SourceProvider, SourceQueries, SourceResolver, analyze_source,
-    parse_dslx_outline_with_locations, parse_module_with_locations,
+    BindingSource, ImportOptions, ImportSpec, NameRef, ReferenceContext, ResolvedImport,
+    SemanticFacts, SourceBindings, SourceFile, SourceProvider, SourceQueries, SourceResolver,
+    analyze_source, parse_dslx_outline_with_locations, parse_module_with_locations,
 };
 
 /// One parsed revision of a BX file.
@@ -99,6 +99,7 @@ fn first(xs: bus::Packet[2]) -> bus::Leaf { xs[0].item }"#;
     assert!(Arc::ptr_eq(target.file(), &library));
     assert!(target.name().is_none());
     assert_eq!(target.reference_scope(), None);
+    assert!(target.reference_contexts(root.path()).is_none());
     assert!(!target.may_be_referenced_in(text));
     assert!(target.reference_candidates(&root.bindings).next().is_none());
     assert!(!syntax.refers_to(&root, module, &target));
@@ -137,6 +138,89 @@ fn first(xs: bus::Packet[2]) -> bus::Leaf { xs[0].item }"#;
 }
 
 #[test]
+fn reference_contexts_distinguish_search_files_from_checked_imports() -> Result<(), String> {
+    let packets = Path::new("packets.bx");
+    let facade = Path::new("facade.bx");
+    let caller = Path::new("caller.bx");
+    let (mut sources, facts) = Sources::checked(packets, "pub struct Packet { valid: bool }")?;
+    let root = Arc::clone(&sources.root);
+    let packet = root.bindings.global("Packet").unwrap();
+    let target = SourceQueries::new(&mut sources, Some(&facts))
+        .definition_at(&root, packet)
+        .unwrap();
+    let mut contexts = target.reference_contexts(caller).unwrap();
+    assert!(contexts.needs_callers());
+    assert!(contexts.searches_other_files());
+
+    // Neither the checking root nor an external import is a search file
+    // just because it contributed to a check.
+    contexts.add_check(caller, [packets, facade, Path::new("external.bx")]);
+    contexts.add_check(packets, []);
+    contexts.add_check(facade, []);
+    contexts.add_file(facade.to_owned());
+
+    let context = |root, path| ReferenceContext { root, path };
+    let mut files = contexts.files();
+    let other = files.next().unwrap();
+    assert!(!other.is_definition);
+    assert_eq!(other.primary, context(facade, facade));
+    assert!(!other.primary.is_import());
+    assert!(other.additional().eq([context(caller, facade)]));
+    let definition = files.next().unwrap();
+    assert!(definition.is_definition);
+    assert_eq!(definition.primary, context(caller, packets));
+    assert!(definition.primary.is_import());
+    assert!(definition.additional().eq([context(packets, packets)]));
+    assert!(files.next().is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn reference_contexts_keep_the_checkers_spelling_of_an_alias()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("src");
+    let alias = dir.path().join("alias");
+    std::fs::create_dir(&src)?;
+    std::os::unix::fs::symlink(&src, &alias)?;
+    let packets = src.join("packets.bx");
+    let selected = alias.join("packets.bx");
+    let facade = src.join("facade.bx");
+    let open = alias.join("facade.bx");
+    let caller = dir.path().join("caller.bx");
+    let (mut sources, facts) = Sources::checked(&selected, "pub struct Packet { valid: bool }")?;
+    let root = Arc::clone(&sources.root);
+    let packet = root.bindings.global("Packet").unwrap();
+    let target = SourceQueries::new(&mut sources, Some(&facts))
+        .definition_at(&root, packet)
+        .unwrap();
+
+    // Navigation reached the declaration through alias/, but this same
+    // caller's checked facts use src/. Neither spelling can replace the other.
+    let mut contexts = target.reference_contexts(&caller).unwrap();
+    contexts.add_check(&caller, [packets.as_path(), facade.as_path()]);
+    contexts.add_file(open.clone());
+    contexts.add_file(facade.clone());
+    contexts.add_file(packets.clone());
+    let mut files = contexts.files();
+    let other = files.next().unwrap();
+    assert_eq!(other.primary.path, open);
+    assert!(other.additional().eq([ReferenceContext {
+        root: &caller,
+        path: &facade
+    }]));
+    let definition = files.next().unwrap();
+    assert_eq!(definition.primary.path, selected);
+    assert!(definition.additional().eq([ReferenceContext {
+        root: &caller,
+        path: &packets
+    }]));
+    assert!(files.next().is_none());
+    Ok(())
+}
+
+#[test]
 fn private_method_references_can_need_a_callers_specialization()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
@@ -165,7 +249,22 @@ pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); helper(q.ok()) }"#;
     // The importing check knows the receiver type at the same call.
     let text = "use packets; fn read(p: packets::Packet) -> bool { packets::ready(p.copy()) }";
     let (mut sources, facts) = Sources::checked(&dir.path().join("root.bx"), text)?;
+    let caller = Arc::clone(&sources.root);
     let library = Arc::clone(&sources.imports[&path]);
+    let mut contexts = target.reference_contexts(own.path()).unwrap();
+    assert!(contexts.needs_callers());
+    assert!(!contexts.searches_other_files());
+    contexts.add_check(caller.path(), [library.path()]);
+    contexts.add_file(caller.path.clone());
+    let mut files = contexts.files();
+    let definition = files.next().unwrap();
+    assert!(definition.is_definition);
+    assert!(definition.additional().eq([ReferenceContext {
+        root: caller.path(),
+        path: library.path(),
+    }]));
+    assert!(files.next().is_none());
+
     let mut queries = SourceQueries::new(&mut sources, Some(&facts));
     // The caller's specialization does not apply to the standalone parse,
     // even though the provider can load the checked destination.
@@ -182,6 +281,14 @@ pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); helper(q.ok()) }"#;
         let name = library.bindings.occurrences(word).last().unwrap();
         let target = queries.definition_at(&library, name).unwrap();
         assert_eq!(target.reference_scope(), Some(scope), "{word}");
+        if scope == FileLocal {
+            let mut contexts = target.reference_contexts(own.path()).unwrap();
+            assert!(!contexts.needs_callers());
+            assert!(!contexts.searches_other_files());
+            contexts.add_check(caller.path(), [library.path()]);
+            let definition = contexts.files().next().unwrap();
+            assert!(definition.additional().next().is_none());
+        }
     }
     Ok(())
 }
