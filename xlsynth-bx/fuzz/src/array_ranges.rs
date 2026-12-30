@@ -2,7 +2,8 @@
 
 //! Compare array-valued range expressions with the pinned DSLX frontend.
 
-use crate::function_oracle::{DslxExecution, FunctionProgram, compare_program};
+use crate::eval::expr_eval::bx_source;
+use crate::function_oracle::{DslxExecution, FunctionProgram, compare_bx_program, compare_program};
 use crate::input_seed;
 use num_bigint::BigInt;
 
@@ -66,6 +67,7 @@ pub fn check_array_ranges(data: &[u8]) -> Result<(), String> {
     let mut functions = String::new();
     let mut result = array.clone();
     let mut valid = true;
+    let mut bx_body = None;
     let body = match family {
         0 => range,
         1 => format!("let lanes = {range}; lanes"),
@@ -131,33 +133,40 @@ pub fn check_array_ranges(data: &[u8]) -> Result<(), String> {
             // The declared result sizes a direct range's unannotated bounds.
             // Keep other families explicitly typed for independent IR
             // execution.
-            // An unannotated decimal zero needs a sign bit when inferred as
-            // signed. Explicit sN[0]:0 still denotes its sole value.
-            valid = width != 0 || flags & 1 == 0 || variant & 3 == 3;
-            let first = if variant & 1 == 0 {
-                bounds.start.to_string()
+            // BX can size a pair of decimal zeros together at sN[0], just
+            // as for a let-bound range. DSLX needs the sign spelled out.
+            if width == 0 && flags & 1 != 0 && variant & 3 == 0 {
+                bx_body = Some(format!("0{dots}0"));
+                range
             } else {
-                start
-            };
-            let last = if variant & 2 == 0 {
-                bounds.end.to_string()
-            } else {
-                end
-            };
-            format!("{first}{dots}{last}")
+                valid = width != 0 || flags & 1 == 0 || variant & 3 == 3;
+                let first = if variant & 1 == 0 {
+                    bounds.start.to_string()
+                } else {
+                    start
+                };
+                let last = if variant & 2 == 0 {
+                    bounds.end.to_string()
+                } else {
+                    end
+                };
+                format!("{first}{dots}{last}")
+            }
         }
         11 => {
-            // A signed result can type each hex bound directly. At a call
-            // site, distinct bounds unify first and lose their radix. Two
-            // references to the same bound retain its literal constraint.
+            // Give the pattern a signed interpretation independently of
+            // the result. A call with two bare patterns fails in both.
             let width = width.max(1);
             let sign_bit = BigInt::from(1) << (width - 1);
             let literal = format!("{:#x}", &sign_bit + BigInt::from(anchor) % &sign_bit);
             result = format!("sN[{width}][1]");
             functions = format!("fn take(xs: {result}) -> {result} {{ xs }}");
             match variant % 3 {
-                0 => format!("{literal}..={literal}"),
-                1 => format!("let h = {literal}; take(h..=h)"),
+                0 => format!("sN[{width}]:{literal}..=sN[{width}]:{literal}"),
+                1 => {
+                    functions.push_str(&format!("\nconst H = sN[{width}]:{literal};"));
+                    "take(H..=H)".into()
+                }
                 _ => {
                     valid = false;
                     format!("take({literal}..={literal})")
@@ -176,24 +185,26 @@ pub fn check_array_ranges(data: &[u8]) -> Result<(), String> {
     };
     // The pinned converter cannot construct a literal for any empty range.
     let empty = family != 11 && (length == 0 || family == 6 && flags & 2 == 0);
-    compare_program(
-        FunctionProgram {
-            functions,
-            params: "index: u32".into(),
-            result,
-            body,
-            valid: Some(valid),
-            dslx_ir: !empty,
-            dynamic_index: None,
-        },
-        input_seed(data),
-        if empty {
-            DslxExecution::BytecodeTests
-        } else {
-            DslxExecution::ConcreteConstants
-        },
-        Vec::new(),
-    )
+    let program = FunctionProgram {
+        functions,
+        params: "index: u32".into(),
+        result,
+        body,
+        valid: Some(valid),
+        dslx_ir: !empty,
+        dynamic_index: None,
+    };
+    let execution = if empty {
+        DslxExecution::BytecodeTests
+    } else {
+        DslxExecution::ConcreteConstants
+    };
+    if let Some(body) = bx_body {
+        let bx = bx_source(&program.params, &program.result, &body);
+        compare_bx_program(&bx, program, input_seed(data), execution, Vec::new(), &[])
+    } else {
+        compare_program(program, input_seed(data), execution, Vec::new())
+    }
 }
 
 #[cfg(test)]
@@ -220,6 +231,7 @@ mod tests {
             }
         }
         for variant in 0..4 {
+            check_array_ranges(&[10, 1, 0, 0, 0, variant])?;
             check_array_ranges(&[10, 3, 0, 0, 0, variant])?;
         }
         for family in [8, 9] {

@@ -1657,7 +1657,9 @@ block folded(clk, rows: u8[2][2]) -> u8[2][2] {
         "#;
         let source = format!(
             r#"
+#[allow(local_let_as_const)]
 block ordinary(clk) -> u32 {{ {} }}
+#[allow(local_let_as_const)]
 block folded<T>(clk, unused: T) -> u32 {{ {} }}
 block wrapper(clk, x: u8, y: u16) -> (u32, u32) {{
     let a = folded(x);

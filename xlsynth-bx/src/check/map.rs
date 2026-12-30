@@ -96,8 +96,8 @@ impl<'m> BodyChecker<'_, 'm> {
     }
 
     fn map_iterable(&mut self, iterable: &ForIterable) -> Result<TypedExpr, String> {
-        // The pinned DSLX evaluator materializes the operand before applying
-        // the callback. Its parameter type cannot widen those elements.
+        // Range literals already reflect the callback's solved constraints.
+        // As in DSLX, don't resize a materialized array to fit the callback.
         match iterable {
             ForIterable::Array(expr) => self.map_array_operand(expr),
             ForIterable::Range {

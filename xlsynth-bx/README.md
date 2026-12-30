@@ -369,8 +369,8 @@ using its own constexpr rules. Extern calls require runtime evaluation.
 ### Bindings in compile-time expressions
 
 Use `const`, not `let`, to name a value that a type expression, a static
-slice bound, a `const` initializer, a `const_assert!` predicate, a `const if`
-condition, or a `const match` subject will read. BX checks this rule before
+slice or range bound, a `const` initializer, a `const_assert!` predicate, a
+`const if` condition, or a `const match` subject will read. BX checks this rule before
 folding, even when a `let` has a literal initializer. By convention, name
 constants in `SHOUTY_CAPS`. In a block, use value parametrics, module
 constants, or write the expression directly.
@@ -1256,13 +1256,24 @@ be compile-time values of the same bit type. `lo..hi` excludes `hi`, and
 one-element array with `..=`. A limit below the start is an error.
 
 ```text
-fn lane_ids<N: u32>() -> u32[N] { u32:0..N }
+fn lane_ids<N: u32>() -> u32[N] { 0..N }
+fn bytes() -> u8[5] { let xs = 0..5; xs }
 
 const OFFSETS = s8:-1..=s8:1;  // [s8:-1, s8:0, s8:1]
 ```
 
-You can bind a range with `let`, pass it to a function, or index it with a
-runtime value just like another array.
+Two unsized decimal bounds fix the length without fixing the element type.
+For example, `0..5` has five elements and a later use can give them type
+`u8`. This works whether you name the range or use it directly, as in
+`array_rev(0..5)` with result type `u8[5]` or `map(0..5, |i: u8| i)`.
+Both bounds must fit, including the exclusive limit.
+
+Arithmetic can wrap, and the value of a hex or binary literal can depend on
+signedness. In those cases the bounds must establish their own type:
+`(2 + 2)..u8:5` has one element, while `(2 + 2)..5` is rejected even with
+an array annotation. Use `const` to name a bound from an enclosing scope.
+You can still bind the range itself with `let`, pass it to a function, or
+index it with a runtime value just like another array.
 
 ### Map expressions
 
@@ -1298,7 +1309,7 @@ example, in `let bias = 3; map(xs, |x| x + bias)`, a `u8[4]` input fixes
 capturing callback that returns a tuple or array literal, as in
 `map(xs, |x| -> (u8, u8) { (x, bias) })`.
 
-Write `|x: u8| -> u16 { ... }` to give explicit types. Give input literals their intended width before mapping. For example, `[1, 3]` supplies two-bit elements, so `map([1, 3], |x| x + 1)` yields `[2, 0]`. For eight-bit arithmetic, write `map([u8:1, u8:3], |x| x + 1)`. A result annotation is useful for a body that returns an unsized literal, as in `|_| -> u16 { 0 }`. A constant integer range is also a valid input, for example `map(u8:0..=u8:3, |x| x * x)`.
+Write `|x: u8| -> u16 { ... }` to give explicit types. A parameter annotation can size an unsized input: `map([1, 3], |x: u8| x + 1)` yields `[u8:2, u8:4]`. With no other width constraint, `map([1, 3], |x| x + 1)` uses two-bit arithmetic and yields `[2, 0]`. A result annotation is useful for a body that returns an unsized literal, as in `|_| -> u16 { 0 }`. A constant integer range is also a valid input, for example `map(u8:0..=u8:3, |x| x * x)`.
 
 BX emits an XLS IR `map` when the callback needs no enclosing wires and
 has no runtime assertions. A named callback in this case maps directly to

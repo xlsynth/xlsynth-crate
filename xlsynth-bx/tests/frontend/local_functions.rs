@@ -1415,7 +1415,7 @@ fn structural_range_bounds_determine_which_uses_constrain_a_binding() -> Result<
             r#"
             fn use8(x: u8) -> () {{ () }}
             fn probe() -> u16 {{
-                let stop = u32:1 + u32:1;
+                const stop = u32:1 + u32:1;
                 let x = 1;
                 let observed = (!x) as u16;
                 let _ = unroll_for! (_, acc) in {bounds} {{ let _ = use8(x); acc }}(u8:0);

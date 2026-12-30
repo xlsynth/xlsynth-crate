@@ -24,6 +24,19 @@ mod lattice;
 mod rewrite;
 mod shape;
 
+/// Array transforms can pass an element constraint back to their input.
+/// Match syntactic candidates here; ordinary lookup still resolves the callee.
+fn array_transform(expr: &Expr) -> bool {
+    match expr {
+        Expr::Map(_) | Expr::NamedMap { .. } | Expr::MapBeforeUse { .. } => true,
+        Expr::Call { name, .. } => matches!(
+            name.strip_prefix(BUILTIN_PREFIX).unwrap_or(name),
+            "map" | "array_rev"
+        ),
+        _ => false,
+    }
+}
+
 /// Patterns leave omitted arguments open even when the declaration has
 /// defaults: the initializer may already have a different specialization.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,6 +238,14 @@ enum Member {
     RecordArgument(String, usize),
 }
 
+/// Literal evidence belongs to a value, not to its shared type class.
+/// Aggregates retain the original terms only for unambiguous projections.
+enum LiteralSource {
+    Other,
+    Decimal,
+    Members(Box<[Term]>),
+}
+
 /// A union-find class, its outer shape, and the terms for observed members.
 struct Node {
     parent: Term,
@@ -233,6 +254,9 @@ struct Node {
     shape: ShapeEvidence,
     /// First exact bits type in this class, indexed into the anchor list.
     anchor: Option<usize>,
+    /// Rewriting a bound at its minimum would invent a width for arithmetic.
+    range_bound: bool,
+    source: LiteralSource,
 }
 
 /// An integer initializer that can acquire a type from uses of its binding.
@@ -334,6 +358,8 @@ impl BindingInference<'_, '_> {
             members: BTreeMap::new(),
             shape: ShapeEvidence::default(),
             anchor: None,
+            range_bound: false,
+            source: LiteralSource::Other,
         });
         id
     }
@@ -384,6 +410,7 @@ impl BindingInference<'_, '_> {
             let shape = std::mem::take(&mut self.nodes[b.0].shape);
             self.nodes[a.0].shape.merge(shape);
             self.nodes[a.0].anchor = self.nodes[a.0].anchor.or(self.nodes[b.0].anchor);
+            self.nodes[a.0].range_bound |= self.nodes[b.0].range_bound;
             if let Some(ty) = self.deferred_applications.remove(&b.0) {
                 self.deferred_applications.entry(a.0).or_insert(ty);
             }
@@ -764,6 +791,14 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         infer.exact_type(result)
     }
 
+    /// A bound may need a type from its peer even if it appears first
+    /// (e.g. `pass(4)..u8:5`). Never default literal widths in this probe.
+    pub(super) fn range_bound_type(&mut self, bounds: &[&Expr]) -> Result<Option<Type>, String> {
+        self.probe_result_type(
+            bounds, None, /* include_defaults= */ false, /* probe_only= */ true,
+        )
+    }
+
     /// Combine exact result constraints from folds, their seeds and sibling
     /// operands, including complementary fields of a partially typed tuple.
     pub(super) fn fold_result_type(&mut self, items: &[&Expr]) -> Result<Option<Type>, String> {
@@ -772,7 +807,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     pub(super) fn fold_result_has_type(&mut self, expr: &Expr) -> Result<bool, String> {
         Ok(self
-            .probe_fold_result_type(
+            .probe_result_type(
                 &[expr],
                 None,
                 /* include_defaults= */ false,
@@ -788,7 +823,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         items: &[&Expr],
         prefix: Option<(&str, &[super::struct_parametrics::BoundStructArgument])>,
     ) -> Result<Option<Type>, String> {
-        self.probe_fold_result_type(items, prefix, items.len() > 1, /* probe_only= */ false)
+        self.probe_result_type(items, prefix, items.len() > 1, /* probe_only= */ false)
     }
 
     /// Probe after exact sibling evidence is exhausted. Literal iterable
@@ -797,12 +832,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         &mut self,
         items: &[&Expr],
     ) -> Result<Option<Type>, String> {
-        self.probe_fold_result_type(
+        self.probe_result_type(
             items, None, /* include_defaults= */ true, /* probe_only= */ false,
         )
     }
 
-    fn probe_fold_result_type(
+    fn probe_result_type(
         &mut self,
         items: &[&Expr],
         prefix: Option<(&str, &[super::struct_parametrics::BoundStructArgument])>,

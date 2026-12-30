@@ -1232,7 +1232,7 @@ const OFFSET = u32:5;
 pub type Word = uN[array_size(OFFSET..=u32:12)];
 pub fn sequence<N: u32>() -> u32[N] { OFFSET..(OFFSET + N) }
 pub fn captured() -> u32[2] {
-    array_rev({ let OFFSET = u32:1; OFFSET..=u32:2 })
+    array_rev({ const OFFSET = u32:1; OFFSET..=u32:2 })
 }
 #[allow(combinational_block)]
 pub block word<N: u32>(clk, x: uN[array_size(u32:0..N)]) -> uN[N] { x }

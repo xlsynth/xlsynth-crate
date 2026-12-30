@@ -11,7 +11,7 @@ use crate::ast::{
     ScopeStatement, StructArgumentRef, StructParametricRef, UnrollFor, UnrollMap,
     align_call_parametrics,
 };
-use crate::infer_literal::BindingWidths;
+use crate::infer_literal::{BindingWidths, decimal_bound};
 use crate::typed::TypedIterable;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -452,7 +452,28 @@ impl BodyChecker<'_, '_> {
     ) -> Result<StaticRange, String> {
         let (lo, hi, inferred) = self.without_runtime_assertions(|checker| {
             checker.with_prepared_pair(start, limit, |checker, start, limit| {
-                let (lo, hi) = checker.pair(start, limit, hint)?;
+                let bounds = [start, limit].map(Expr::width_operand);
+                let simple = decimal_bound(bounds[0], &checker.inferred_bindings)?
+                    && decimal_bound(bounds[1], &checker.inferred_bindings)?;
+                let (lo, hi) = if simple {
+                    // A scoped literal may already be materialized at its
+                    // minimum. Its exact decimal value can still widen.
+                    checker.with_parametric_context(|checker| checker.pair(start, limit, hint))?
+                } else {
+                    // Inspect inferred bindings even in a block: a stored
+                    // minimum is not an independent width witness.
+                    let anchored = checker.with_dslx_value_context(|checker| {
+                        Ok(checker.has_concrete_element_type(bounds[0])?
+                            || checker.has_concrete_element_type(bounds[1])?)
+                    })?;
+                    if !anchored {
+                        return Err(format!(
+                            "{keyword} range bounds require a concrete bit type"
+                        ));
+                    }
+                    let independent = checker.range_bound_type(&bounds)?;
+                    checker.pair(start, limit, independent.as_ref())?
+                };
                 if usage == ConstantUse::Declaration
                     && bits(&lo.ty).is_some_and(|(signed, _)| signed)
                 {
@@ -465,12 +486,15 @@ impl BodyChecker<'_, '_> {
                         )?;
                     }
                 }
-                let inferred = hint.is_none()
-                    && binding_widths(start, &lo.ty, &checker.inferred_bindings)?.is_some()
-                    && binding_widths(limit, &hi.ty, &checker.inferred_bindings)?.is_some();
+                let inferred = hint.is_none() && simple;
                 Ok((lo, hi, inferred))
             })
         })?;
+        if let Some(expected) = hint
+            && !compatible(expected, &lo.ty)
+        {
+            return Err(format!("expected {expected}, got {}", lo.ty));
+        }
         let (signed, width) =
             bits(&lo.ty).ok_or_else(|| format!("{keyword} range requires integer bounds"))?;
         let mut constant = |bound: &TypedExpr| {

@@ -1106,6 +1106,19 @@ impl Expr {
         }
     }
 
+    /// Once a scope's locals have been renamed to unique aliases, its
+    /// remaining statements only sequence evaluation. No names can shadow
+    /// the result's width evidence.
+    pub(crate) fn width_operand(&self) -> &Self {
+        let mut expr = self;
+        while let Self::Scope { result, .. } = expr
+            && !expr.needs_scope_preparation()
+        {
+            expr = result;
+        }
+        expr
+    }
+
     /// Borrow the common parts of a struct literal, preserving its argument
     /// syntax.
     pub(crate) fn struct_literal(&self) -> Option<StructLiteral<'_>> {
