@@ -331,7 +331,7 @@ impl BodyChecker<'_, '_> {
             {
                 self.iterable_length(field, rest)
             }
-            Expr::Field { value, name } if let Ok(i) = name.parse() => {
+            Expr::Field { value, name: field } if let Ok(i) = field.name.parse() => {
                 let mut source_path = vec![Member::TupleField(i)];
                 source_path.extend_from_slice(path);
                 self.iterable_length(value, &source_path)

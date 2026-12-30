@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Drive the BX language server as an editor would, including unsaved buffers
+//! and changes to the workspace between requests.
+
 use std::error::Error;
 use std::fs;
 use std::io::{self, BufReader};
@@ -593,6 +596,111 @@ fn read(pkt: Packet) -> bool { ready(pkt) }"#;
 }
 
 #[test]
+fn checked_field_selectors_follow_specialized_and_computed_receivers() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let library = folder.join("bus.bx")?;
+    let caller = folder.join("reader.bx")?;
+    let bus = r#"pub struct Packet {
+    /// Ready to transfer.
+    valid: bool,
+}
+pub struct Wrap<T> { item: T }"#;
+    let source = r#"use bus::{Packet, Wrap};
+struct Other { valid: bool }
+fn id<T>(x: T) -> T { x }
+fn read(w: Wrap<Packet>, xs: Packet[2], p: Packet, o: Other, valid: bool) -> bool {
+    w.item.valid && xs[0].valid && id(p).valid && id(o).valid && valid
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&library, 1, bus)?;
+    editor.open(&caller, 1, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let at = |needle| cursor(&caller, source, needle);
+    let range = |line, start, end| Range::new(Position::new(line, start), Position::new(line, end));
+    assert_eq!(
+        editor.query("definition", at("item."))?,
+        json!({"uri":library, "range":range(4, 21, 25)})
+    );
+    assert_eq!(
+        editor.query("typeDefinition", at("item."))?,
+        json!({"uri":library, "range":range(0, 11, 17)})
+    );
+
+    let sites = [
+        ("valid && xs", range(4, 11, 16)),
+        ("valid && id(p)", range(4, 26, 31)),
+        ("valid && id(o)", range(4, 41, 46)),
+    ];
+    for (needle, site) in sites {
+        assert_eq!(
+            editor.query("definition", at(needle))?,
+            json!({"uri":library, "range":range(2, 4, 9)}),
+            "{needle}"
+        );
+        assert_eq!(
+            editor.query("hover", at(needle))?,
+            json!({
+                "contents":{"kind":"markdown","value":"```bx\nvalid: bool\n```\n\nReady to transfer."},
+                "range":site
+            }),
+            "{needle}"
+        );
+    }
+    // Neither Other.valid nor the parameter named valid belongs to Packet.
+    assert_eq!(
+        editor.query("definition", at("valid && valid"))?,
+        json!({"uri":caller, "range":range(1, 15, 20)})
+    );
+    let refs = sites.map(|(_, site)| json!({"uri":caller,"range":site}));
+    for mut query in [cursor(&library, bus, "valid:"), at("valid && id(p)")] {
+        query["context"] = json!({"includeDeclaration":false});
+        assert_eq!(editor.query("references", query)?, json!(refs));
+    }
+
+    // An unfinished edit preserves lexical bindings but not the previous
+    // check's resolution of selectors at identical offsets.
+    editor.change(&caller, 2, &format!("{source}\nfn unfinished("))?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics.len(), 1);
+    assert!(editor.query("definition", at("valid && xs"))?.is_null());
+    assert!(editor.query("typeDefinition", at("item."))?.is_null());
+    assert_eq!(
+        editor.query("definition", at("w.item"))?["range"]["start"],
+        at("w: Wrap")["position"]
+    );
+    editor.shutdown()
+}
+
+#[test]
+fn ambiguous_field_references_can_still_have_a_known_result_type() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("fields.bx")?;
+    let source = r#"struct Leaf { flag: bool }
+struct A { item: Leaf }
+struct B { item: Leaf }
+struct Wrap<T> { data: T }
+fn read<T>(w: Wrap<T>) -> bool { w.data.item.flag }
+fn both(a: Wrap<A>, b: Wrap<B>) -> bool { read(a) && read(b) }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    let at = |needle| cursor(&uri, source, needle);
+    for (method, token, expected) in [
+        ("definition", "data.", "data:"),
+        ("typeDefinition", "item.", "Leaf {"),
+        ("definition", "flag }", "flag:"),
+    ] {
+        let result = editor.query(method, at(token))?;
+        assert_eq!(result["range"]["start"], at(expected)["position"]);
+    }
+    assert!(editor.query("typeDefinition", at("data."))?.is_null());
+    assert!(editor.query("definition", at("item."))?.is_null());
+    assert!(editor.query("hover", at("item."))?.is_null());
+    editor.shutdown()
+}
+
+#[test]
 fn checked_binding_navigation_requires_the_same_import_snapshot() -> TestResult {
     let dir = tempdir()?;
     let folder = Url::from_directory_path(dir.path()).unwrap();
@@ -609,7 +717,7 @@ fn id<T>(x: T) -> T { x }
 fn read(p: Packet<bool>) -> bool {
     let q = id(p);
     let copy = p;
-    q.data && copy.data
+    q.data && copy.data && id(p).data
 }"#;
     let mut editor = Editor::start(&folder, json!({}), false)?;
     editor.open(&caller, 1, source)?;
@@ -617,6 +725,11 @@ fn read(p: Packet<bool>) -> bool {
     let at = |needle| cursor(&caller, source, needle);
     let ty = editor.query("typeDefinition", at("q.data"))?;
     assert_eq!(ty["uri"], json!(library));
+    let selector = at("data\n");
+    assert_eq!(
+        editor.query("definition", selector.clone())?["range"]["start"],
+        cursor(&library, &bus, "data: T")["position"]
+    );
     assert_eq!(
         ty["range"]["start"],
         cursor(&library, &bus, "Packet")["position"]
@@ -631,6 +744,7 @@ fn read(p: Packet<bool>) -> bool {
         .open(&path)?
         .set_modified(modified)?;
     assert!(editor.query("typeDefinition", at("q.data"))?.is_null());
+    assert!(editor.query("definition", selector.clone())?.is_null());
     let syntax = editor.query("typeDefinition", at("copy.data"))?;
     assert_eq!(
         syntax["range"]["start"],
@@ -639,6 +753,10 @@ fn read(p: Packet<bool>) -> bool {
 
     editor.watched_file(&library, FileChangeType::CHANGED)?;
     assert_eq!(editor.query("typeDefinition", at("q.data"))?, syntax);
+    assert_eq!(
+        editor.query("definition", selector)?["range"]["start"],
+        cursor(&library, &changed, "data: T")["position"]
+    );
 
     // A failed check must drop the previous types, not the source index.
     editor.change(&caller, 2, &format!("{source}\nfn bad() -> u8 {{ true }}"))?;
@@ -771,7 +889,11 @@ fn field_references_distinguish_specializations_of_the_same_generic_body() -> Te
     let library = folder.join("facade.bx")?;
     let types = r#"pub struct Packet { valid: bool }
 pub struct Other { valid: bool, data: u8 }"#;
-    let facade = "pub fn ready<T>(p: T) -> bool { let (q, _) = (p, false); p.valid && q.valid }";
+    let facade = r#"fn id<T>(x: T) -> T { x }
+pub fn ready<T>(p: T) -> bool {
+    let (q, _) = (p, false);
+    p.valid && q.valid && id(p).valid
+}"#;
     let mut editor = Editor::start(&folder, json!({}), false)?;
     editor.open(&wire, 1, types)?;
     editor.open(&library, 1, facade)?;
@@ -790,16 +912,17 @@ pub struct Other { valid: bool, data: u8 }"#;
     }
 
     // Both checks see both field declarations, but only one concrete use
-    // belongs to each. The generic body belongs to both.
+    // belongs to each. The generic body belongs to both. Unlike p and q,
+    // id(p) has no binding whose type could resolve the selector.
     for (mut at, mut declaration) in sites {
         at["context"] = json!({"includeDeclaration":false});
         declaration["context"] = at["context"].clone();
         let refs = editor.query("references", declaration)?;
         assert_eq!(editor.query("references", at.clone())?, refs);
-        assert_eq!(refs.as_array().unwrap().len(), 3);
+        assert_eq!(refs.as_array().unwrap().len(), 4);
         assert_eq!(refs[0]["uri"], at["textDocument"]["uri"]);
         assert_eq!(refs[0]["range"]["start"], at["position"]);
-        for (i, field) in [(1, "valid &&"), (2, "valid }")] {
+        for (i, field) in [(1, "valid && q"), (2, "valid && id"), (3, "valid\n")] {
             assert_eq!(refs[i]["uri"], json!(library));
             assert_eq!(
                 refs[i]["range"]["start"],

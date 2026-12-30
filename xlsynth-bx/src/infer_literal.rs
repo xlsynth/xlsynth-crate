@@ -195,8 +195,8 @@ fn reference_path(mut expr: &Expr) -> Option<(&str, Vec<Member>)> {
     let mut path = Vec::new();
     loop {
         match expr {
-            Expr::Field { value, name } => {
-                path.push(Member::TupleField(name.parse().ok()?));
+            Expr::Field { value, name: field } => {
+                path.push(Member::TupleField(field.name.parse().ok()?));
                 expr = value;
             }
             Expr::Index { value, .. } => {
@@ -913,8 +913,8 @@ fn collect_projected_with_calls(
             });
             Ok(true)
         }
-        (Expr::Field { value, name }, _) => {
-            let Ok(field) = name.parse() else {
+        (Expr::Field { value, name: field }, _) => {
+            let Ok(field) = field.name.parse() else {
                 return Ok(false);
             };
             let mut source_path = vec![Member::TupleField(field)];
@@ -1326,8 +1326,8 @@ fn check_projected_argument(
         (Expr::Scope { result, .. }, _) => {
             return check_projected_argument(result, path, ty, width, None, zero_is_call);
         }
-        (Expr::Field { value, name }, _) => {
-            if let Ok(i) = name.parse() {
+        (Expr::Field { value, name: field }, _) => {
+            if let Ok(i) = field.name.parse() {
                 let mut source_path = vec![Member::TupleField(i)];
                 source_path.extend_from_slice(path);
                 return check_projected_argument(value, &source_path, ty, width, bindings, None);

@@ -6,7 +6,7 @@
 use super::{BodyChecker, Declarations};
 use crate::ast::{BindingName, BodySpans, EnumDef, NodeLocation, Param, StructDef, Type};
 use crate::bx_import::{LinkedSources, library_subject};
-use crate::editor::EditorBindingTypes;
+use crate::editor::{EditorBindingTypes, EditorDefinition, EditorFieldSelection};
 use crate::warnings::WarningCollector;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -77,12 +77,29 @@ impl<'m> EditorObservations<'m> {
     }
 }
 
-/// A name can be checked repeatedly in different specializations or lanes.
-/// Once the types disagree, no subsequent observation can disambiguate it.
+/// File-local observations and dependencies of a single check or attempt.
 #[derive(Default)]
 pub(super) struct BindingTypes {
     locals: BTreeMap<usize, Option<Type>>,
+    fields: BTreeMap<usize, FieldObservation>,
     callees: BTreeSet<Dependency>,
+}
+
+/// Compare source declarations, not concrete receiver names. A reflected
+/// DSLX field has no BX location but must still invalidate a competing BX one.
+#[derive(PartialEq)]
+enum FieldOrigin {
+    Bx {
+        subject: Option<String>,
+        name_token: usize,
+    },
+    External,
+}
+
+/// Independent agreement across specializations and unrolled iterations.
+struct FieldObservation {
+    origin: Option<FieldOrigin>,
+    ty: Option<Type>,
 }
 
 impl BindingTypes {
@@ -104,6 +121,49 @@ impl BindingTypes {
             .or_insert_with(|| Some(ty.clone()));
     }
 
+    /// The receiver owns the field declaration, while the current body
+    /// owns the selector. They need not be in the same module.
+    pub(super) fn record_field(
+        &mut self,
+        location: &NodeLocation,
+        owner: &str,
+        declaration: &NodeLocation,
+        ty: &Type,
+    ) {
+        let Some(site) = location.as_ref() else {
+            return;
+        };
+        let origin = match declaration.as_ref() {
+            Some(field) => FieldOrigin::Bx {
+                subject: library_subject(owner).map(str::to_owned),
+                name_token: field.name_token,
+            },
+            None => FieldOrigin::External,
+        };
+        self.merge_field(
+            site.name_token,
+            FieldObservation {
+                origin: Some(origin),
+                ty: Some(ty.clone()),
+            },
+        );
+    }
+
+    /// Once two concrete checks disagree, later observations cannot undo it.
+    fn merge_field(&mut self, token: usize, field: FieldObservation) {
+        self.fields
+            .entry(token)
+            .and_modify(|prior| {
+                if prior.origin != field.origin {
+                    prior.origin = None;
+                }
+                if prior.ty != field.ty {
+                    prior.ty = None;
+                }
+            })
+            .or_insert(field);
+    }
+
     /// Merge the file-local bindings after separating out their call edges.
     fn merge(&mut self, other: Self) {
         debug_assert!(other.callees.is_empty());
@@ -116,6 +176,9 @@ impl BindingTypes {
                     }
                 })
                 .or_insert(ty);
+        }
+        for (token, field) in other.fields {
+            self.merge_field(token, field);
         }
     }
 }
@@ -145,7 +208,33 @@ impl CheckObservations<'_> {
             Some(name) => &linked.expect("qualified library").library_modules[name].path,
         };
         for (subject, types) in bindings.modules {
-            editor.binding_types.insert(file(subject), types.locals);
+            let fields = types
+                .fields
+                .into_iter()
+                .filter_map(|(token, field)| {
+                    let definition = match field.origin {
+                        Some(FieldOrigin::Bx {
+                            subject,
+                            name_token,
+                        }) => Some(EditorDefinition {
+                            file: file(subject.as_deref()).to_owned(),
+                            name_token,
+                        }),
+                        Some(FieldOrigin::External) => return None,
+                        None => None,
+                    };
+                    Some((
+                        token,
+                        EditorFieldSelection {
+                            definition,
+                            ty: field.ty,
+                        },
+                    ))
+                })
+                .collect();
+            editor
+                .binding_types
+                .insert(file(subject), types.locals, fields);
         }
         // Concrete structs retain the template's location, even when the
         // checked name includes type or value arguments. Enums use their

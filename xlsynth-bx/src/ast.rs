@@ -397,32 +397,35 @@ pub enum ScopeStatement {
     Expression(Expr),
 }
 
-/// A local name in a let or loop pattern. Each name in a destructuring let
-/// has its own source token, even though the declaration extent is shared.
+/// A written name with source provenance that is not part of its identity.
 #[derive(Clone, Eq, PartialEq, Hash)]
-pub struct BindingName {
-    /// Present for named `let` bindings in a located tree, not wildcards or
-    /// loop parameters.
+pub struct LocatedName {
+    /// Present for named `let` bindings and selectors in a located tree, not
+    /// wildcards or loop parameters.
     pub location: NodeLocation,
     pub name: String,
 }
 
+/// Each name in a destructuring let has its own token, even though the
+/// declaration extent is shared.
+pub use LocatedName as BindingName;
+
 // Symbolic dimensions use Debug for complex expressions. Keep the original
 // spelling without including source offsets or comments in type diagnostics.
-impl fmt::Debug for BindingName {
+impl fmt::Debug for LocatedName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&self.name, f)
     }
 }
 
-impl BindingName {
+impl LocatedName {
     /// A wildcard consumes a value without declaring a local.
     pub fn is_wildcard(&self) -> bool {
         self.name == "_"
     }
 }
 
-impl From<String> for BindingName {
+impl From<String> for LocatedName {
     fn from(name: String) -> Self {
         Self {
             location: NodeLocation::default(),
@@ -431,7 +434,7 @@ impl From<String> for BindingName {
     }
 }
 
-impl From<&str> for BindingName {
+impl From<&str> for LocatedName {
     fn from(name: &str) -> Self {
         name.to_owned().into()
     }
@@ -894,9 +897,11 @@ pub enum Expr {
         fields: Vec<(String, Expr)>,
         base: Option<Box<StructSplat>>,
     },
+    /// A field or tuple projection. The location names the selector, not
+    /// the receiver, and spans the full projection.
     Field {
         value: Box<Expr>,
-        name: String,
+        name: LocatedName,
     },
     /// A call awaiting the nominal type of its first argument (`self`).
     MethodCall {
