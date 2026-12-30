@@ -185,7 +185,7 @@ impl<'a> Lookup<'a> {
 
     /// Prefer the parse from the requesting root's check. A disk import can
     /// change without a watch notification, so verify its text before reuse.
-    fn source(&mut self, path: &Path, contains: Option<&str>) -> Option<Arc<Source>> {
+    fn source(&mut self, path: &Path, reference_target: Option<&Target>) -> Option<Arc<Source>> {
         if let Some(file) = self.files.get(path) {
             return Some(file.clone());
         }
@@ -193,7 +193,7 @@ impl<'a> Lookup<'a> {
             Some(text) => Cow::Borrowed(text.as_str()),
             None => Cow::Owned(fs::read_to_string(path).ok()?),
         };
-        if contains.is_some_and(|name| !text.contains(name)) {
+        if reference_target.is_some_and(|target| !target.may_be_referenced_in(&text)) {
             return None;
         }
         let imported = self
@@ -210,9 +210,9 @@ impl<'a> Lookup<'a> {
         } else {
             Arc::new(Source::parse(path.to_owned(), text.into_owned())?)
         };
-        // Cache imports, but do not retain every file with a matching word
+        // Cache imports, but do not retain every file with a possible reference
         // for the duration of a workspace-wide reference search.
-        if contains.is_none() {
+        if reference_target.is_none() {
             self.files.insert(path.to_owned(), file.clone());
         }
         Some(file)
@@ -264,8 +264,6 @@ impl<'a> Lookup<'a> {
         let (Some(decl), Some(scope)) = (target.name(), target.reference_scope()) else {
             return Vec::new();
         };
-        let id = decl.name_token();
-        let name = decl.text();
         let target_file = target.file();
         let target_path = source_file_identity(&target_file.path);
         let mut paths = BTreeMap::from([(target_path.clone(), target_file.path.clone())]);
@@ -339,7 +337,7 @@ impl<'a> Lookup<'a> {
             self.select_root(primary);
             let file = if defining_file {
                 Arc::clone(target_file)
-            } else if let Some(file) = self.source(&path, Some(name)) {
+            } else if let Some(file) = self.source(&path, Some(&target)) {
                 file
             } else {
                 continue;
@@ -349,12 +347,10 @@ impl<'a> Lookup<'a> {
             };
             // Identical text has the same original token IDs across parses.
             // Resolve each occurrence until one context finds the target.
-            let mut candidates = file
-                .bindings()
-                .occurrences(name)
-                .map(|occurrence| occurrence.name_token())
-                .filter(|&i| include || !defining_file || i != id)
-                .map(|i| (i, false))
+            let mut candidates = target
+                .reference_candidates(file.bindings())
+                .filter(|&occurrence| include || occurrence != decl)
+                .map(|occurrence| (occurrence.name_token(), false))
                 .collect::<Vec<_>>();
             let workspace = self.workspace;
             // The checker keeps one spelling of a physical import. The

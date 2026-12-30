@@ -183,6 +183,9 @@ pub struct SourceBindings {
     locations: Arc<SourceMap>,
     globals: BTreeMap<String, usize>,
     locals: BTreeMap<String, Vec<BindingScope>>,
+    /// Unlike lexical bindings, impl scopes for `Self` are disjoint and in
+    /// source order, even when the last impl is incomplete.
+    impl_scopes: Vec<BindingScope>,
     members: BTreeMap<usize, DeclaredMembers>,
     /// Keyed by declaration, not spelling: even duplicate fields in an
     /// unfinished edit have a declaring type.
@@ -271,6 +274,7 @@ impl SourceBindings {
         let mut members = BTreeMap::<usize, DeclaredMembers>::new();
         let mut member_owners = BTreeMap::new();
         let mut locals = BTreeMap::<String, Vec<BindingScope>>::new();
+        let mut impl_scopes = Vec::new();
         let mut lexical_bindings = BTreeSet::new();
         for scope in &map.scopes {
             lexical_bindings.insert(scope.name);
@@ -318,7 +322,7 @@ impl SourceBindings {
                     if let Some(target) = decl.annotation
                         && let Some(&name) = structs.get(word(target))
                     {
-                        locals.entry("Self".into()).or_default().push(BindingScope {
+                        impl_scopes.push(BindingScope {
                             name,
                             extent: target + 1..decl.extent.end,
                         });
@@ -346,6 +350,7 @@ impl SourceBindings {
             locations: map.clone(),
             globals,
             locals,
+            impl_scopes,
             members,
             member_owners,
             imports: BTreeMap::new(),
@@ -406,10 +411,17 @@ impl SourceBindings {
     /// All identifier occurrences with this spelling, not just uses of one
     /// binding.
     pub fn occurrences(&self, spelling: &str) -> impl Iterator<Item = NameRef<'_>> {
-        let identifier = is_dslx_member_name(spelling);
+        self.matching_names(move |word| word == spelling)
+    }
+
+    /// Scan once in token order, even when several spellings can match.
+    pub(crate) fn matching_names(
+        &self,
+        matches: impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = NameRef<'_>> {
         (0..self.locations.tokens.len())
-            .filter(move |&i| identifier && self.word(i) == spelling)
-            .map(|i| self.name(i))
+            .filter(move |&i| matches(self.word(i)))
+            .filter_map(|i| self.name_for_token(i))
     }
 
     /// Look up a module-level definition, including a qualified extern.
@@ -554,6 +566,17 @@ impl<'src> NameRef<'src> {
                 .max_by_key(|b| b.name)
         }) {
             return Some(SourceBinding::DefinedHere(source.name(local.name)));
+        }
+        if name == "Self" {
+            // A struct reference search visits every Self in the file. Don't
+            // scan every impl again for each occurrence.
+            let scopes = &source.impl_scopes;
+            let next = scopes.partition_point(|scope| scope.extent.end <= i);
+            if let Some(scope) = scopes.get(next)
+                && scope.extent.contains(&i)
+            {
+                return Some(SourceBinding::DefinedHere(source.name(scope.name)));
+            }
         }
         if let Some(global) = source.global(name) {
             return Some(SourceBinding::DefinedHere(global));

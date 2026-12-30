@@ -229,6 +229,14 @@ but an importing check may be the only one that knows the receiver type
 at a call. Public declarations, fields and enum variants can have uses in
 other files: a public type alias can expose members of a private type.
 
+Before parsing a file, `DefinitionTarget::may_be_referenced_in` can rule
+out its text. For parsed files, `reference_candidates` visits possible
+references in source order. For example, in
+`impl Packet { fn copy(self) -> Self { self } }`, both `Packet` and `Self`
+can name the struct. The text filter still works because the impl must
+name a struct declared in that file. Candidates need not resolve in the
+file's standalone check: an importing check may know more.
+
 `SourceQueries::refers_to` checks one occurrence in one root. The occurrence
 must belong to that root's parse of the file, but the target can come from
 another check. The declaration token must match in the same file with the
