@@ -45,7 +45,8 @@ Component names link to source files. Section headings link to the corresponding
 
 ### [Flow crossbars](BEDROCK.md#flow-crossbars)
 
-- [`br_flow_xbar_rr`](modules/flow_xbar_rr_block.bx) — Routes each input to one destination with independent round-robin arbitration and optional buffering before and after each mux.
+- [`br_flow_xbar_rr`](modules/flow_xbar_rr_block.bx) — Routes each input to one destination with independent round-robin arbitration at each output.
+- [`br_flow_xbar_lru`](modules/flow_xbar_lru_block.bx) — Gives each destination its own least-recently-served ordering of the inputs.
 
 ### [Credits](BEDROCK.md#credits)
 
@@ -142,6 +143,7 @@ These names identify the Bedrock RTL components. The links lead to their DSLX fu
 - [`flow_fork_select_multihot_pending`](modules/flow_fork_select_multihot_pending_block.bx) — Multicasts to selected lanes that can [accept independently](BEDROCK.md#forks-joins-and-valves), using one history bit per lane.
 - [`flow_mux_core_stable`](modules/flow_mux_core_stable.x) — Shares the output register and optional skid slot across stable muxes.
 - [`flow_mux_weighted`](modules/flow_mux_weighted.x) — Routes a weighted grant to the flow interface.
+- [`flow_xbar_core`](modules/flow_xbar_core.x) — Routes requests and ready signals and updates the optional buffers on both sides of each crossbar mux.
 - [`ecc_secded_parity`](modules/ecc_secded_parity.x) — Hsiao parity equations and syndrome matching.
 - [`pipeline_check::matches_after`](modules/pipeline_check.bx) — Checks a fixed-latency BX pipeline against a reference result.
 

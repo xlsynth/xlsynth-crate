@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_xbar_lru_block::br_flow_xbar_lru;
+
+#[test]
+block sparse_service_and_stalled_preemption() {
+    reg valid: u3;
+    reg dest: u1[3];
+    reg ready: u2;
+    let data: u8[3] = [0xa0, 0xb1, 0xc2];
+    let live = br_flow_xbar_lru<3, 2, 8>(valid, data, dest, ready);
+    let buffered = br_flow_xbar_lru<3, 2, 8, false, true>(valid, data, dest, ready);
+    let can_push = (live.push_ready, buffered.push_ready);
+    tick!(rst: true);
+
+    // Serving 1 alone leaves 0 ahead of 2 on output 0, unlike round robin.
+    // Output 1 serves 0, so it now prefers 2 over 0.
+    valid := 0b011;
+    dest := [1, 0, 0];
+    ready := 0b11;
+    assert_eq(can_push, (0b011, 0b011));
+    assert_eq((live.pop_valid, live.pop_data), (0b11, [0xb1, 0xa0]));
+    assert_eq(buffered.pop_valid, 0);
+    tick!();
+    valid := 0b101;
+    dest := [0, 1, 0];
+    assert_eq(can_push, (0b011, 0b011));
+    assert_eq((live.pop_valid, live.pop_data[0]), (0b01, 0xa0));
+    assert_eq((buffered.pop_valid, buffered.pop_data), (0b11, [0xb1, 0xa0]));
+    tick!();
+
+    // Output 0 serves 2 without demoting it on output 1. While stalled,
+    // output 1 can capture 0 in its empty register.
+    dest := [1, 0, 0];
+    ready := 0b01;
+    assert_eq(can_push, (0b100, 0b101));
+    assert_eq((live.pop_valid, live.pop_data), (0b11, [0xc2, 0xa0]));
+    assert_eq((buffered.pop_valid, buffered.pop_data[0]), (0b01, 0xa0));
+    tick!();
+    // Source 2 preempts 0 only on the live port. The stalled offer must
+    // not demote 2 before the actual transfer.
+    valid := 0b111;
+    dest := [1, 0, 1];
+    assert_eq(can_push, (0b010, 0b010));
+    assert_eq((live.pop_valid, live.pop_data), (0b11, [0xb1, 0xc2]));
+    assert_eq((buffered.pop_valid, buffered.pop_data), (0b11, [0xc2, 0xa0]));
+    tick!();
+    ready := 0b11;
+    assert_eq(can_push, (0b110, 0b110));
+    assert_eq((live.pop_valid, live.pop_data), (0b11, [0xb1, 0xc2]));
+    assert_eq((buffered.pop_valid, buffered.pop_data), (0b11, [0xb1, 0xa0]));
+    tick!();
+    dest := [1, 1, 1];
+    assert_eq(can_push, (0b010, 0b010));
+    assert_eq((live.pop_valid, live.pop_data[1]), (0b10, 0xb1));
+    assert_eq((buffered.pop_valid, buffered.pop_data), (0b11, [0xb1, 0xc2]));
+    tick!(rst: true);
+    assert_eq(can_push, (0b001, 0b001));
+    assert_eq((live.pop_valid, live.pop_data[1]), (0b10, 0xa0));
+    assert_eq(buffered.pop_valid, 0);
+}
+
+#[test]
+block crosspoint_replacement_and_mux_admission() {
+    reg demux_valid: u3;
+    reg both_valid: u3;
+    reg data: u8[3];
+    reg ready: bool;
+    let dest: u1[3] = [0, 0, 0];
+    let demux = br_flow_xbar_lru<3, 1, 8, true, false>(demux_valid, data, dest, ready);
+    let both = br_flow_xbar_lru<3, 1, 8, true, true>(both_valid, data, dest, ready);
+    let space = (demux.push_ready, both.push_ready);
+    let occupied = (demux.pop_valid, both.pop_valid);
+    let heads = (demux.pop_data[0], both.pop_data[0]);
+    tick!(rst: true);
+
+    // Both accept 0xc0, but only the buffered mux can admit 0xb0 and
+    // replace it with 0xb1. Hold 0xb1 on the other path until accepted.
+    demux_valid := 0b010;
+    both_valid := 0b010;
+    data := [0, 0xb0, 0];
+    ready := false;
+    assert_eq(space, (0b111, 0b111));
+    assert_eq(occupied, (false, false));
+    tick!();
+    demux_valid := 0b110;
+    both_valid := 0b110;
+    data := [0, 0xb1, 0xc0];
+    assert_eq(space, (0b101, 0b111));
+    assert_eq(occupied, (true, false));
+    assert_eq(demux.pop_data[0], 0xb0);
+    tick!();
+    demux_valid := 0b010;
+    both_valid := 0;
+    assert_eq(space, (0b001, 0b001));
+    assert_eq(occupied, (true, true));
+    assert_eq(heads, (0xb0, 0xb0));
+    tick!();
+
+    // On the first pop the unbuffered mux still favors 1. The buffered
+    // mux already demoted 1 on admission and must refill from 2, not 1.
+    ready := true;
+    assert_eq(space, (0b011, 0b101));
+    assert_eq(occupied, (true, true));
+    assert_eq(heads, (0xb0, 0xb0));
+    tick!();
+    demux_valid := 0b100;
+    both_valid := 0b100;
+    data := [0, 0, 0xc1];
+    assert_eq(space, (0b101, 0b111));
+    assert_eq(occupied, (true, true));
+    assert_eq(heads, (0xc0, 0xc0));
+    tick!();
+    demux_valid := 0;
+    both_valid := 0;
+    ready := false;
+    assert_eq(space, (0b001, 0b011));
+    assert_eq(occupied, (true, true));
+    assert_eq(heads, (0xb1, 0xb1));
+    tick!(rst: true);
+    assert_eq(space, (0b111, 0b111));
+    assert_eq(occupied, (false, false));
+    tick!();
+    assert_eq(occupied, (false, false));
+}

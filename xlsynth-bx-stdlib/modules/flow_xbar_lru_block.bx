@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_lru::pair_count;
+use flow_xbar_lru::{Output, State, initial_priority, transfer};
+use mux_bin::select_width;
+
+// Expose the before-state for induction. Reset empties both sets of slots
+// and restores lower-index priority. Enabled payload flops can still capture.
+pub block flow_xbar_lru_core<P: u32, Q: u32, W: u32, D: bool, R: bool>
+    (clk, push_valid: bits[P], push_data: bits[W][P], push_dest_id: bits[select_width(Q)][P],
+     pop_ready: bits[Q]) -> (State<P, Q, W, D, R>, Output<P, Q, W>) {
+    reg priority: bits[pair_count(P)][Q] = initial_priority<P, Q>();
+    reg demux_valid: bits[P * (D as u32)][Q] = zero!<bits[P * (D as u32)][Q]>();
+    reg demux_data: bits[W * (D as u32)][P][Q];
+    reg pop_valid: bits[Q * (R as u32)] = 0;
+    reg pop_data: bits[W * (R as u32)][Q];
+    let state = State<P, Q, W, D, R> { priority, demux_valid, demux_data, pop_valid, pop_data };
+    let (output, next) = transfer<P, Q, W, D, R>(
+        state, push_valid, push_data, push_dest_id, pop_ready);
+    priority := next.priority;
+    demux_valid := next.demux_valid;
+    demux_data := next.demux_data;
+    pop_valid := next.pop_valid;
+    pop_data := next.pop_data;
+    (state, output)
+}
+
+// Route P push flows to Q pop flows with independent LRU orders. Each
+// optional forward register adds one cycle but does not register ready.
+pub block br_flow_xbar_lru<P: u32 = {1}, Q: u32 = {1}, W: u32 = {1},
+                          REGISTER_DEMUX_OUTPUTS: bool = {false},
+                          REGISTER_POP_OUTPUTS: bool = {false}>
+    (clk, push_valid: bits[P], push_data: bits[W][P], push_dest_id: bits[select_width(Q)][P],
+     pop_ready: bits[Q]) -> Output<P, Q, W> {
+    let (_, output) = flow_xbar_lru_core<P, Q, W, REGISTER_DEMUX_OUTPUTS, REGISTER_POP_OUTPUTS>(
+        push_valid, push_data, push_dest_id, pop_ready);
+    output
+}

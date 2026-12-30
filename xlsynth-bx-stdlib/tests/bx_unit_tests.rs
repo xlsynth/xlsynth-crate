@@ -325,6 +325,17 @@ fn stable_round_robin_flow_mux_stalls_and_service() -> Result<(), Box<dyn std::e
 }
 
 #[test]
+fn lru_crossbar_priority_and_admission() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_xbar_lru_test",
+        &[
+            "sparse_service_and_stalled_preemption",
+            "crosspoint_replacement_and_mux_admission",
+        ],
+    )
+}
+
+#[test]
 fn round_robin_crossbar_contention_and_replacement() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "flow_xbar_rr_test",

@@ -167,11 +167,13 @@ The [`prove_validity!` checks](tests/flow_mux_validity.bx) vary each idle lane's
 
 ## Flow crossbars
 
-[`br_flow_xbar_rr<P, Q, W, REGISTER_DEMUX_OUTPUTS, REGISTER_POP_OUTPUTS>`](modules/flow_xbar_rr_block.bx) routes `P` sources to `Q` destinations. Each word is `W` bits. All three dimensions must be positive and default to one. Both register options default to false. BX omits [Bedrock's](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/flow/rtl/br_flow_xbar_rr.sv) assertion and coverage parameters.
+[`br_flow_xbar_rr`](modules/flow_xbar_rr_block.bx) and [`br_flow_xbar_lru`](modules/flow_xbar_lru_block.bx) take `<P, Q, W, REGISTER_DEMUX_OUTPUTS, REGISTER_POP_OUTPUTS>`. They route `P` sources to `Q` destinations. Each word is `W` bits. All three dimensions must be positive and default to one. Both register options default to false. BX omits the assertion and coverage parameters of Bedrock's [round-robin](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/flow/rtl/br_flow_xbar_rr.sv) and [LRU](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/flow/rtl/br_flow_xbar_lru.sv) crossbars.
 
 Hold `push_valid[i]`, `push_data[i]` and `push_dest_id[i]` stable while stalled. The destination ID is a binary index of width `max(1, ceil(log2(Q)))` and must be below `Q` when valid. It selects the source's ready bit even when idle. A single destination ignores the ID. For larger `Q`, a spare code routes no request and returns ready low where [Bedrock's indexed read](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/flow/rtl/br_flow_demux_select_unstable.sv) is undefined.
 
-Each destination has its own [round-robin mux](modules/flow_mux_rr.x), so distinct destinations can transfer in parallel. Priority advances when the mux hands off a word. Without a pop register this is a pop; with one it is admission to the register. Between resets a continuous requester at that mux can lose at most `P - 1` such handoffs. Stalls and traffic at other destinations do not count.
+Each destination arbitrates independently, so distinct destinations can transfer in parallel. **Priority advances when the mux hands off a word.** Without a pop register this is a pop; with one it is admission to the register. Between resets a continuous requester at that mux can lose at most `P - 1` such handoffs. Stalls and traffic at other destinations do not count.
+
+The [round-robin mux](modules/flow_mux_rr.x) starts just after the last winner and wraps around. The [LRU mux](modules/flow_mux_lru.x) moves the winner to the back and preserves the relative order of the other sources. For example, starting from reset, let source 1 win alone at a three-source mux. When 0 and 2 next compete there, round-robin chooses 2 but [LRU chooses 0](tests/flow_xbar_lru_test.bx).
 
 | Option | Storage added | Effect |
 |---|---|---|
@@ -180,9 +182,16 @@ Each destination has its own [round-robin mux](modules/flow_mux_rr.x), so distin
 
 Each option adds one cycle of minimum latency. Slots can drain and refill on the same edge; ready remains combinational. Order is preserved per source/destination pair, not across destinations. In the [clocked example](tests/flow_xbar_rr_test.bx), two words from one source pop together at different destinations.
 
-Synchronous reset clears all slot valids and gives source zero first priority everywhere. It does not mask current handshakes or prevent enabled payloads from capturing. For the [DSLX transition](modules/flow_xbar_rr.x), initialize `last_grant` with `initial_grants<P, Q>()` and clear `demux_valid` and `pop_valid`. The cursors use `P × Q` flops when `P > 1` and none otherwise. Each slot adds `W + 1` flops.
+Synchronous reset clears all slot valids and gives source zero first priority everywhere. It does not mask current handshakes or prevent enabled payloads from capturing. For the reset-free DSLX transitions, clear `demux_valid` and `pop_valid` and initialize the arbitration state as follows. Each slot adds `W + 1` flops to the counts below.
 
-The [DSLX contracts](tests/flow_xbar_rr_contract.x) count copies of an arbitrary word at each destination and check service progress. The [BX scoreboards](tests/flow_xbar_rr_invariant.bx) check the ready masks, independent cursors and every valid offer in all four modes. The [two-copy proof](tests/flow_xbar_rr_validity.bx) lets each idle source change its word and destination independently. Its own ready may change, but no transfer or valid offer may change.
+| DSLX transition | Initial arbitration state | Arbitration flops |
+|---|---|---|
+| [`flow_xbar_rr::transfer`](modules/flow_xbar_rr.x) | `last_grant: initial_grants<P, Q>()` | `P × Q` if `P > 1`, otherwise zero |
+| [`flow_xbar_lru::transfer`](modules/flow_xbar_lru.x) | `priority: initial_priority<P, Q>()` (all ones) | `Q × P × (P - 1) / 2` |
+
+Both policies use the [same routing and buffering logic](modules/flow_xbar_core.x). If you embed selected DSLX sources, include `FLOW_XBAR_CORE_DSLX`. The round-robin entry points and types are unchanged.
+
+The [DSLX contracts](tests/flow_xbar_contract.x) count copies of an arbitrary word at each destination and check service progress. The [BX scoreboards](tests/flow_xbar_invariant.bx) check the ready masks, independent cursors or LRU orders and every valid offer in all four modes. The [two-copy proof](tests/flow_xbar_validity.bx) lets each idle source change its word and destination independently. Its own ready may change, but no transfer or valid offer may change.
 
 ## Credits
 
