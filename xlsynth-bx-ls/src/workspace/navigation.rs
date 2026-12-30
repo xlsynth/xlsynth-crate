@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Resolve each occurrence to a declaration in the current editor snapshot.
+//! Supply current snapshots to BX and combine navigation results across roots.
 //! Disk sources are cached for one request, so a subsequent request sees edits.
 
 use std::borrow::Cow;
@@ -20,28 +20,25 @@ use lsp_types::{
 use serde_json::json;
 use walkdir::WalkDir;
 use xlsynth_bx::{
-    MemberSelection, ResolvedImport, SourceBinding, SourceDefinition, SourceResolver,
-    source_file_identity,
+    DefinitionTarget, ImportSpec, NameRef, ResolvedImport, SourceBindings, SourceFile,
+    SourceProvider, SourceQueries, SourceResolver, source_file_identity,
 };
 
 use super::index::DeclarationKind;
 use super::symbols::Source;
 use super::{CheckedSources, Workspace, file_path};
 
-/// A module target has no name token in its own file.
-struct Target {
-    file: Arc<Source>,
-    id: Option<usize>,
-}
+type Target = DefinitionTarget<Source>;
 
-impl Target {
-    fn location(&self) -> Option<Location> {
-        let uri = Url::from_file_path(&self.file.path).ok()?;
-        let range = self
-            .id
-            .map_or_else(Range::default, |i| self.file.range(i..i + 1));
-        Some(Location::new(uri, range))
-    }
+/// A module target points to the start of its file.
+fn location(target: &Target) -> Option<Location> {
+    let file = target.file();
+    let uri = Url::from_file_path(&file.path).ok()?;
+    let range = target.name().map_or_else(Range::default, |name| {
+        let i = name.name_token();
+        file.range(i..i + 1)
+    });
+    Some(Location::new(uri, range))
 }
 
 /// The open buffers and all imports visited while answering one request.
@@ -98,16 +95,17 @@ impl Workspace {
             }),
             GotoDefinition::METHOD => serde_json::from_value(params).map(|p| {
                 let (target, _) = lookup.selection(p)?;
-                Some(json!(target.location()?))
+                Some(json!(location(&target)?))
             }),
             GotoTypeDefinition::METHOD => serde_json::from_value(params).map(|p| {
                 let (file, i) = lookup.occurrence(p)?;
-                let ty = lookup.receiver(&file, i, 0).filter(|t| t.id.is_some())?;
-                Some(json!(ty.location()?))
+                let name = file.bindings().name_for_token(i)?;
+                let ty = lookup.queries().type_definition_at(&file, name)?;
+                Some(json!(location(&ty)?))
             }),
             HoverRequest::METHOD => serde_json::from_value(params).map(|p| {
                 let (target, range) = lookup.selection(p)?;
-                let content = target.file.hover(target.id?)?;
+                let content = target.file().hover(target.name()?.name_token())?;
                 Some(json!({
                     "contents": {"kind": "markdown", "value": content},
                     "range": range
@@ -128,8 +126,51 @@ impl Workspace {
     }
 }
 
-// Bound cyclic aliases and self-referential bindings in partially typed files.
-const MAX_LOOKUP_DEPTH: usize = 48;
+impl SourceFile for Source {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn bindings(&self) -> &SourceBindings {
+        &self.index.names
+    }
+}
+
+impl SourceProvider for Lookup<'_> {
+    type File = Source;
+
+    fn load(&mut self, path: &Path) -> Option<Arc<Source>> {
+        self.source(path, None)
+    }
+
+    fn resolve_import(
+        &mut self,
+        file: &Source,
+        binding: NameRef<'_>,
+        import: &ImportSpec,
+    ) -> Option<ResolvedImport> {
+        let resolver = self.resolver.as_ref()?;
+        // Distinct import leaves may have the same spelling.
+        let key = (file.path.clone(), binding.name_token());
+        self.imports
+            .entry(key)
+            .or_insert_with(|| {
+                let mut resolved = self.workspace.settings.with_imports(
+                    &self.workspace.folders,
+                    &self.root,
+                    |options| resolver.resolve(import, &self.root, options),
+                )?;
+                resolved.path = std::path::absolute(&resolved.path).ok()?;
+                Some(resolved)
+            })
+            .clone()
+    }
+
+    fn is_current(&mut self, file: &Arc<Source>) -> bool {
+        self.current_check()
+            .is_some_and(|checked| checked.contains(file))
+    }
+}
 
 impl<'a> Lookup<'a> {
     fn open(&mut self, uri: &Url) -> Option<Arc<Source>> {
@@ -148,7 +189,9 @@ impl<'a> Lookup<'a> {
 
     fn selection(&mut self, p: TextDocumentPositionParams) -> Option<(Target, Range)> {
         let (file, i) = self.occurrence(p)?;
-        Some((self.resolve(&file, i, 0)?, file.range(i..i + 1)))
+        let name = file.bindings().name_for_token(i)?;
+        let target = self.queries().definition_at(&file, name)?;
+        Some((target, file.range(i..i + 1)))
     }
 
     /// Prefer the parse from the requesting root's check. A disk import can
@@ -198,142 +241,14 @@ impl<'a> Lookup<'a> {
         current.then_some(checked)
     }
 
-    /// Both tokens must belong to the check that supplied the answer.
-    /// In particular, `source` may have fallen back to a newer disk parse.
-    fn checked_source(&mut self, file: &Arc<Source>) -> Option<&'a CheckedSources> {
-        self.current_check()
-            .filter(|checked| checked.contains(file))
-    }
-
-    fn checked_target(
-        &mut self,
-        checked: &CheckedSources,
-        definition: &SourceDefinition,
-    ) -> Option<Target> {
-        let file = self.source(&definition.file, None)?;
-        checked.contains(&file).then_some(Target {
-            file,
-            id: Some(definition.name_token),
-        })
-    }
-
-    /// Look up the selector itself: a receiver like `xs[0]` has no name.
-    /// Avoid validating disk inputs for unrelated identifiers in a search.
-    fn checked_member(
-        &mut self,
-        file: &Arc<Source>,
-        i: usize,
-    ) -> Option<(&'a CheckedSources, &'a MemberSelection)> {
-        let snapshot = self.workspace.sources.get(&self.root)?;
-        let member = snapshot.facts.member_at(&file.path, i)?;
-        Some((self.checked_source(file)?, member))
-    }
-
-    /// A member belongs to a module or a value's type. Query the type at
-    /// the use first: a generic member's declaration only gives its template.
-    fn receiver(&mut self, file: &Arc<Source>, i: usize, depth: usize) -> Option<Target> {
-        if depth >= MAX_LOOKUP_DEPTH {
-            return None;
-        }
-        if let Some((checked, member)) = self.checked_member(file, i)
-            && let Some(definition) = checked.facts.type_definition(member.ty.as_ref()?)
-            && let Some(ty) = self.checked_target(checked, definition)
-        {
-            return Some(ty);
-        }
-        let target = self.resolve(file, i, depth)?;
-        let file = &target.file;
-        let Some(id) = target.id else {
-            return Some(target);
-        };
-        let kind = file.index.kind(id);
-        if matches!(kind, DeclarationKind::Struct | DeclarationKind::Enum) {
-            return Some(target);
-        }
-        if kind == DeclarationKind::Local
-            && let Some(checked) = self.checked_source(file)
-            && let Some(definition) = checked.facts.binding_type_definition(&file.path, id)
-            && let Some(ty) = self.checked_target(checked, definition)
-        {
-            return Some(ty);
-        }
-        // Incomplete edits, unchecked files and DSLX declarations can still
-        // follow written types and initializer names.
-        let resolved = file
-            .index
-            .names
-            .name_for_token(id)
-            .and_then(|decl| decl.written_type().or_else(|| decl.initializer_name()))
-            .and_then(|name| self.receiver(file, name.name_token(), depth + 1))
-            .filter(|t| t.id.is_some());
-        if resolved.is_none() && kind == DeclarationKind::TypeAlias {
-            Some(target)
-        } else {
-            resolved
-        }
-    }
-
-    fn resolve(&mut self, file: &Arc<Source>, i: usize, depth: usize) -> Option<Target> {
-        if depth >= MAX_LOOKUP_DEPTH {
-            return None;
-        }
-        // A known conflict must not fall back to a guess.
-        if let Some((checked, member)) = self.checked_member(file, i)
-            && let Some(target) = self.checked_target(checked, member.definition.as_ref()?)
-        {
-            return Some(target);
-        }
-        let occurrence = file.index.names.name_for_token(i)?;
-        match occurrence.binding()? {
-            SourceBinding::DefinedHere(name) => Some(Target {
-                file: file.clone(),
-                id: Some(name.name_token()),
-            }),
-            SourceBinding::Imported { name, import } => {
-                let resolver = self.resolver.as_ref()?;
-                // Distinct import leaves may have the same spelling.
-                let key = (file.path.clone(), name.name_token());
-                let import = self
-                    .imports
-                    .entry(key)
-                    .or_insert_with(|| {
-                        self.workspace.settings.with_imports(
-                            &self.workspace.folders,
-                            &self.root,
-                            |options| resolver.resolve(import, &self.root, options),
-                        )
-                    })
-                    .clone()?;
-                let path = std::path::absolute(&import.path).ok()?;
-                let file = self.source(&path, None)?;
-                let id = match &import.member {
-                    Some(member) => Some(file.index.names.global(member)?.name_token()),
-                    None => None,
-                };
-                Some(Target { file, id })
-            }
-            SourceBinding::MemberOf { receiver, method } => {
-                let name = occurrence.text();
-                let owner = self.receiver(file, receiver.name_token(), depth + 1)?;
-                let names = &owner.file.index.names;
-                let member = match owner.id {
-                    None => names.global(name)?,
-                    Some(id) => {
-                        let ty = names.name_for_token(id)?;
-                        if method {
-                            ty.declared_method(name)?
-                        } else {
-                            ty.declared_member(name)?
-                        }
-                    }
-                };
-                let id = member.name_token();
-                Some(Target {
-                    file: owner.file,
-                    id: Some(id),
-                })
-            }
-        }
+    /// Keep the current checking root fixed for the entire traversal.
+    fn queries(&mut self) -> SourceQueries<'_, Self> {
+        let facts = self
+            .workspace
+            .sources
+            .get(&self.root)
+            .map(|checked| &checked.facts);
+        SourceQueries::new(self, facts)
     }
 
     /// Import resolution and parsed sources are specific to a checking root.
@@ -358,14 +273,16 @@ impl<'a> Lookup<'a> {
         include: bool,
         cancelled: impl Fn() -> bool,
     ) -> Vec<Location> {
-        let Some(id) = target.id else {
+        let Some(decl) = target.name() else {
             return Vec::new();
         };
-        let name = target.file.index.word(id);
-        let target_path = source_file_identity(&target.file.path);
-        let mut paths = BTreeMap::from([(target_path.clone(), target.file.path.clone())]);
-        let symbol = &target.file.index.locations().declarations[&id];
-        let kind = target.file.index.kind(id);
+        let id = decl.name_token();
+        let name = decl.text();
+        let target_file = target.file();
+        let target_path = source_file_identity(&target_file.path);
+        let mut paths = BTreeMap::from([(target_path.clone(), target_file.path.clone())]);
+        let symbol = &target_file.index.locations().declarations[&id];
+        let kind = target_file.index.kind(id);
         let cross_file =
             symbol.public || matches!(kind, DeclarationKind::Field | DeclarationKind::EnumMember);
         let mut contexts = BTreeMap::<_, Vec<_>>::new();
@@ -438,7 +355,7 @@ impl<'a> Lookup<'a> {
             let primary = if defining_file { &caller } else { &path };
             self.select_root(primary);
             let file = if defining_file {
-                Arc::clone(&target.file)
+                Arc::clone(target_file)
             } else if let Some(file) = self.source(&path, Some(name)) {
                 file
             } else {
@@ -450,8 +367,7 @@ impl<'a> Lookup<'a> {
             // Identical text has the same original token IDs across parses.
             // Resolve each occurrence until one context finds the target.
             let mut candidates = file
-                .index
-                .names
+                .bindings()
                 .occurrences(name)
                 .map(|occurrence| occurrence.name_token())
                 .filter(|&i| include || !defining_file || i != id)
@@ -482,13 +398,15 @@ impl<'a> Lookup<'a> {
                 {
                     continue;
                 }
+                let mut queries = self.queries();
                 for (i, matched) in &mut candidates {
                     if !*matched
-                        && let Some(found) = self.resolve(&source, *i, 0)
-                        && found.id == Some(id)
-                        && (found.file.path == target.file.path
-                            || found.file.text() == target.file.text()
-                                && source_file_identity(&found.file.path) == target_path)
+                        && let Some(occurrence) = source.bindings().name_for_token(*i)
+                        && let Some(found) = queries.definition_at(&source, occurrence)
+                        && found.name().is_some_and(|name| name.name_token() == id)
+                        && (found.file().path == target_file.path
+                            || found.file().text() == target_file.text()
+                                && source_file_identity(&found.file().path) == target_path)
                     {
                         *matched = true;
                     }

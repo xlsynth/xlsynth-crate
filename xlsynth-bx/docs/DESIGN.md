@@ -108,6 +108,21 @@ owns buffer versions, decides which roots to recheck, and combines answers
 from different roots for workspace queries. It also translates source byte
 ranges to LSP positions.
 
+### Definition queries in one root
+
+`SourceQueries` follows a `NameRef` across files using one root's
+`SemanticFacts` and a `SourceProvider`. The provider supplies immutable
+files and resolves imports in that root's search path. It must confirm
+that both ends of a checked link still belong to that check. Passing
+`None` for the facts uses only source syntax.
+
+For `let q = p.copy();`, `definition_at` on a use of `q` finds the local
+binding. `type_definition_at` prefers its checked type. Without that
+information it can follow `copy` to the method's return type, including
+through an imported alias. The result retains the destination file; its
+`name()` borrows from that parse. An import of a whole module has a file
+but no declared name or type definition.
+
 ### Checked binding types and member selections
 
 The checker records data parameters from the resolved signature when it

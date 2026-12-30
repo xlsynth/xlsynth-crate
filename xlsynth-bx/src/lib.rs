@@ -26,6 +26,7 @@ mod rust_bindings;
 mod session;
 mod source_bindings;
 mod source_diagnostic;
+mod source_queries;
 mod test_runner;
 mod typed;
 mod warnings;
@@ -49,6 +50,7 @@ pub use rust_bindings::emit_rust_bindings;
 pub use session::{CompilationSession, ImportStats};
 pub use source_bindings::{NameRef, SourceBinding, SourceBindings};
 pub use source_diagnostic::{DiagnosticSeverity, SourceDiagnostic};
+pub use source_queries::{DefinitionTarget, SourceFile, SourceProvider, SourceQueries};
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
     prepare_block_assertion_proof, prepare_invariant_proofs,
