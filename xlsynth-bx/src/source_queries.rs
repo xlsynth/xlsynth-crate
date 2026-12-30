@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::{
     ImportSpec, MemberSelection, NameRef, ResolvedImport, SemanticFacts, SourceBinding,
-    SourceBindings, SourceDefinition,
+    SourceBindings, SourceDefinition, source_file_identity,
 };
 
 /// One immutable parse, with the path used to look up its semantic facts.
@@ -41,6 +41,19 @@ pub trait SourceProvider {
     fn is_current(&mut self, file: &Arc<Self::File>) -> bool;
 }
 
+/// Where a declaration may be referenced and which checks can identify uses.
+/// This is a conservative search bound, not a visibility check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReferenceScope {
+    /// The defining file alone suffices.
+    FileLocal,
+    /// Uses are confined to the defining file, but an importing check can
+    /// supply the receiver type for a call in a generic body.
+    FileLocalWithCallers,
+    /// Other files may refer to this declaration.
+    CrossFile,
+}
+
 /// A declaration or a whole module. Keep the parse alive with the token
 /// so a caller can never interpret it against a different file revision.
 pub struct DefinitionTarget<F> {
@@ -57,13 +70,47 @@ impl<F: SourceFile> DefinitionTarget<F> {
     pub fn name(&self) -> Option<NameRef<'_>> {
         self.file.bindings().name_for_token(self.token?)
     }
+
+    /// Bound a search for this declaration. A whole module has no declared
+    /// name in the destination file to search for.
+    pub fn reference_scope(&self) -> Option<ReferenceScope> {
+        let name = self.name()?;
+        let decl = self
+            .file
+            .bindings()
+            .locations()
+            .declarations
+            .get(&name.name_token())?;
+        if decl.public {
+            return Some(ReferenceScope::CrossFile);
+        }
+        let Some(owner) = name.declaring_type() else {
+            return Some(ReferenceScope::FileLocal);
+        };
+        if decl.parent == Some(owner.name_token()) {
+            // A public alias can expose fields and variants of a private type.
+            Some(ReferenceScope::CrossFile)
+        } else {
+            // A method's written parent is an impl, not the declaring type.
+            Some(ReferenceScope::FileLocalWithCallers)
+        }
+    }
+}
+
+/// Reuse the last comparison of independent parses across repeated uses.
+/// Key by both immutable snapshots, not paths that may have newer contents.
+struct SourceComparison<F> {
+    found: Arc<F>,
+    target: Arc<F>,
+    same: bool,
 }
 
 /// Resolve names using the facts of one analysis, or just the parsed
 /// sources when checking failed or the files have not been checked.
-pub struct SourceQueries<'a, P> {
+pub struct SourceQueries<'a, P: SourceProvider> {
     provider: &'a mut P,
     facts: Option<&'a SemanticFacts>,
+    last_comparison: Option<SourceComparison<P::File>>,
 }
 
 // Bound cyclic aliases and self-referential bindings in unfinished sources.
@@ -73,7 +120,11 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
     /// Supply facts from the same check that `provider` validates in
     /// [`SourceProvider::is_current`], or `None` for syntax-only queries.
     pub fn new(provider: &'a mut P, facts: Option<&'a SemanticFacts>) -> Self {
-        Self { provider, facts }
+        Self {
+            provider,
+            facts,
+            last_comparison: None,
+        }
     }
 
     /// Resolve a name from this file's parse to its declaration or module.
@@ -88,6 +139,47 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
             return None;
         }
         self.resolve(file, name, 0)
+    }
+
+    /// Does this occurrence resolve to the given declaration in this root?
+    /// The target may come from a different root's parse of the same source.
+    /// A declaration counts as its own reference; a module has no declaration.
+    pub fn refers_to(
+        &mut self,
+        file: &Arc<P::File>,
+        occurrence: NameRef<'_>,
+        target: &DefinitionTarget<P::File>,
+    ) -> bool {
+        if target.token.is_none() {
+            return false;
+        }
+        let Some(found) = self.definition_at(file, occurrence) else {
+            return false;
+        };
+        found.token == target.token && self.same_source(&found.file, &target.file)
+    }
+
+    /// Original tokens line up across parses only for identical source text.
+    /// Symlink aliases can have independently edited buffers.
+    fn same_source(&mut self, found: &Arc<P::File>, target: &Arc<P::File>) -> bool {
+        if Arc::ptr_eq(found, target) {
+            return true;
+        }
+        if let Some(last) = &self.last_comparison
+            && Arc::ptr_eq(&last.found, found)
+            && Arc::ptr_eq(&last.target, target)
+        {
+            return last.same;
+        }
+        let same = found.bindings().text() == target.bindings().text()
+            && (found.path() == target.path()
+                || source_file_identity(found.path()) == source_file_identity(target.path()));
+        self.last_comparison = Some(SourceComparison {
+            found: Arc::clone(found),
+            target: Arc::clone(target),
+            same,
+        });
+        same
     }
 
     /// Find the type declaration at this use, following aliases when possible.
