@@ -2,7 +2,7 @@
 
 #![allow(block_reset_signal)]
 
-use delay_shift_reg_block::br_delay_shift_reg;
+use delay_shift_reg_block::{br_delay_shift_reg, br_delay_shift_reg_const};
 
 // Reset samples the live initial value. On all other edges a shift replaces
 // the only word, even when reinit is asserted.
@@ -40,4 +40,32 @@ block three_bytes(clk, rst, reinit: bool, initial_value: u24, shift_en: bool, sh
         expected
     };
     out.value == expected && out.shift_out == expected[16+:u8]
+}
+
+// Compare both outputs with the live load port tied to the same constant.
+// The first reset edge must establish agreement from unrelated states.
+#[invariant]
+block const_defaults(clk, rst, reinit: bool, shift_en: bool, shift_in: u1) -> bool {
+    let live = br_delay_shift_reg(reinit, 0, shift_en, shift_in);
+    let fixed = br_delay_shift_reg_const(reinit, shift_en, shift_in);
+    fixed == live
+}
+
+const BYTE_LOAD: u24 = 0xaa_bb_cc;
+
+#[invariant]
+block const_three_bytes(clk, rst, reinit: bool, shift_en: bool, shift_in: u8) -> bool {
+    let live = br_delay_shift_reg<3>(reinit, BYTE_LOAD, shift_en, shift_in);
+    let fixed = br_delay_shift_reg_const<3, 8, BYTE_LOAD>(reinit, shift_en, shift_in);
+    fixed == live
+}
+
+// Exercise the high bits of both the packed initializer and a single word.
+const WIDE_LOAD = all_ones!<bits[65]>() ++ bits[65]:0 ++ bits[65]:1;
+
+#[invariant]
+block const_wide(clk, rst, reinit: bool, shift_en: bool, shift_in: bits[65]) -> bool {
+    let live = br_delay_shift_reg<3>(reinit, WIDE_LOAD, shift_en, shift_in);
+    let fixed = br_delay_shift_reg_const<3, 65, WIDE_LOAD>(reinit, shift_en, shift_in);
+    fixed == live
 }
