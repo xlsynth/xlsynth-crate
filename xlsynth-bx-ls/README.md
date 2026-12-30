@@ -88,3 +88,15 @@ errors that lack a span in that library.
 Live checks cover parsing, import resolution, and typechecking.
 Use `bx2ir` for checks performed during lowering, including combinational
 cycles, and `bx-test` to run test bodies.
+
+## Adding language server features
+
+Query `xlsynth-bx` for facts about a BX program. If the parser, resolver, or
+type checker knows the answer but no API exposes it, add a query to
+`xlsynth-bx` rather than reimplementing the language rule in the server.
+For example, to find the definition of `ready` in `p.ready()`, ask BX which
+method the type checker selected instead of inferring the type of `p` again.
+
+The server manages workspace files and buffer snapshots, chooses which
+roots to check, and translates BX results into LSP responses. See
+[BX source analysis](../xlsynth-bx/docs/DESIGN.md#source-analysis).

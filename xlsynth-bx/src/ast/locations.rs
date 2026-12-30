@@ -169,7 +169,7 @@ pub enum NameSpans {
 
 /// One region in which a pattern or parameter is in scope. A loop can have
 /// disjoint regions for its annotation and body, excluding its iterable.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BindingScope {
     pub name: usize,
     pub extent: Range<usize>,

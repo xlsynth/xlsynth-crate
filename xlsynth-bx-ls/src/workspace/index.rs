@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Resolve names by querying a parsed tree and its source annotations. Only
-//! imports and member lookups need the workspace that opened the document.
+//! Classify parsed declarations for the editor outline and member lookup.
+//! BX supplies name resolution independently of these presentation roles.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use xlsynth_bx::ast::{
-    Located, LocationError, Module, NameSpans, NodeLocation, SourceMap, UsePath,
-};
-use xlsynth_bx::parser::is_dslx_member_name;
-use xlsynth_bx::{
-    DslxOutline, ImportSpec, parse_dslx_outline_with_locations, parse_module_with_locations,
-};
+use xlsynth_bx::ast::{Located, LocationError, Module, NameSpans, NodeLocation, SourceMap};
+use xlsynth_bx::{SourceBindings, parse_dslx_outline_with_locations, parse_module_with_locations};
 
 /// Navigation and outline roles. Several BX declarations have the same
 /// editor role, while one AST function can be free or a method.
@@ -33,218 +27,124 @@ pub(super) enum DeclarationKind {
     Local,
 }
 
-/// A local definition or a link for the caller to follow across modules.
-pub(super) enum EditorBinding<'a> {
-    DefinedHere(usize),
-    Imported {
-        name: &'a str,
-        import: &'a ImportSpec,
-    },
-    MemberOf {
-        receiver: usize,
-        method: bool,
-    },
-}
-
-/// A lexical definition with one contiguous region of visibility.
-struct Local {
-    id: usize,
-    scope: Range<usize>,
-}
-
-/// Lookup tables derived from one immutable tree. Symbol IDs are original
-/// name tokens, not indices into a second syntax tree.
+/// Editor roles attached to the original name tokens of one file.
 pub(super) struct EditorIndex {
-    pub locations: Arc<SourceMap>,
-    pub globals: BTreeMap<String, usize>,
+    pub names: SourceBindings,
     kinds: BTreeMap<usize, DeclarationKind>,
-    imports: BTreeMap<String, ImportSpec>,
-    locals: BTreeMap<String, Vec<Local>>,
     members: BTreeMap<(usize, bool), BTreeMap<String, usize>>,
 }
 
 impl EditorIndex {
     /// Parse a source not already checked as an open BX buffer.
-    pub fn parse(source: &str, path: &Path) -> Result<Self, String> {
+    pub fn parse(source: impl Into<String>, path: &Path) -> Result<Self, String> {
+        let source = source.into();
         if path.extension().is_some_and(|e| e == "x") {
-            match parse_dslx_outline_with_locations(source) {
-                Ok(tree) => Ok(Self::from_outline(source, &tree)),
-                Err(error) => Self::partial(source, &error, true),
-            }
+            let parsed = parse_dslx_outline_with_locations(&source);
+            let names = SourceBindings::from_dslx(source, &parsed)?;
+            Ok(Self::from_locations(names))
         } else {
-            Self::from_bx(source, &parse_module_with_locations(source))
+            let parsed = parse_module_with_locations(&source);
+            Self::from_bx(source, &parsed)
+        }
+    }
+
+    fn new(names: SourceBindings) -> Self {
+        Self {
+            names,
+            kinds: BTreeMap::new(),
+            members: BTreeMap::new(),
         }
     }
 
     /// Borrow the exact import-aware AST used to check this buffer.
     pub fn from_bx(
-        source: &str,
+        source: impl Into<String>,
         parsed: &Result<Located<Module>, LocationError>,
     ) -> Result<Self, String> {
-        match parsed {
-            Ok(tree) => Ok(Self::from_module(source, tree)),
-            Err(error) => Self::partial(source, error, false),
-        }
-    }
-
-    /// An unfinished buffer can still expose completed declarations and uses.
-    fn partial(source: &str, error: &LocationError, dslx: bool) -> Result<Self, String> {
-        let locations = error
-            .locations
-            .as_ref()
-            .ok_or_else(|| error.message.clone())?;
-        let mut index = Self::from_locations(source, locations);
-        index.partial_imports(source, dslx);
-        Ok(index)
-    }
-
-    /// Build the index from the declarations themselves, independent of the
-    /// order of nodes within each collection.
-    fn from_module(source: &str, parsed: &Located<Module>) -> Self {
-        let mut index = Self::new(source, &parsed.locations);
-        let module = &parsed.value;
+        let names = SourceBindings::from_bx(source, parsed)?;
+        let Ok(tree) = parsed else {
+            return Ok(Self::from_locations(names));
+        };
+        let mut index = Self::new(names);
+        let module = &tree.value;
         for def in &module.structs {
-            index.declare(&def.location, &def.name, DeclarationKind::Struct);
+            index.declare(&def.location, DeclarationKind::Struct);
             for field in &def.fields {
                 if let Some(site) = field.location.as_ref() {
-                    index.add_member(source, site.name_token, DeclarationKind::Field);
+                    index.add_member(site.name_token, DeclarationKind::Field);
                 }
             }
         }
         for def in &module.enums {
-            index.declare(&def.location, &def.name, DeclarationKind::Enum);
+            index.declare(&def.location, DeclarationKind::Enum);
             for member in &def.members {
                 if let Some(site) = member.location.as_ref() {
-                    index.add_member(source, site.name_token, DeclarationKind::EnumMember);
+                    index.add_member(site.name_token, DeclarationKind::EnumMember);
                 }
             }
         }
         for def in &module.type_aliases {
-            index.declare(&def.location, &def.name, DeclarationKind::TypeAlias);
+            index.declare(&def.location, DeclarationKind::TypeAlias);
         }
         for def in &module.constants {
-            index.declare(&def.location, &def.name, DeclarationKind::Constant);
+            index.declare(&def.location, DeclarationKind::Constant);
         }
         for def in &module.blocks {
-            index.declare(&def.location, &def.name, DeclarationKind::Function);
+            index.declare(&def.location, DeclarationKind::Function);
         }
         for def in &module.extern_blocks {
-            index.declare(&def.location, &def.name, DeclarationKind::Function);
+            index.declare(&def.location, DeclarationKind::Function);
         }
         for def in &module.externs {
-            index.declare(&def.location, &def.name, DeclarationKind::Function);
+            index.declare(&def.location, DeclarationKind::Function);
         }
         for def in &module.functions {
             if let Some(owner) = def.receiver_type() {
                 if let Some(site) = def.location.as_ref() {
-                    index.add_method(source, site.name_token, owner);
+                    index.add_method(site.name_token, owner);
                 }
             } else {
-                index.declare(&def.location, &def.name, DeclarationKind::Function);
+                index.declare(&def.location, DeclarationKind::Function);
             }
         }
         for def in &module.tests {
-            index.declare(&def.location, &def.name, DeclarationKind::Test);
+            index.declare(&def.location, DeclarationKind::Test);
         }
         for def in &module.invariants {
-            index.declare(&def.block.location, &def.block.name, DeclarationKind::Test);
+            index.declare(&def.block.location, DeclarationKind::Test);
         }
-        for path in &module.uses {
-            if let Some(site) = path.location.as_ref()
-                && let Some(binding) = path.binding()
-            {
-                index.imports.insert(
-                    binding.to_owned(),
-                    ImportSpec::Bx {
-                        path: path.clone(),
-                        offset: site.name.start,
-                    },
-                );
-            }
-        }
-        index.add_impls(source);
-        index
+        index.add_impls();
+        Ok(index)
     }
 
     /// Synthesized nodes without source coordinates are not navigable.
-    fn declare(&mut self, location: &NodeLocation, name: &str, kind: DeclarationKind) {
+    fn declare(&mut self, location: &NodeLocation, kind: DeclarationKind) {
         if let Some(site) = location.as_ref() {
             self.kinds.insert(site.name_token, kind);
-            if kind != DeclarationKind::Test {
-                self.globals.insert(name.to_owned(), site.name_token);
-            }
-        }
-    }
-
-    /// DSLX imports can be aliased and use dotted module names.
-    fn from_outline(source: &str, outline: &Located<DslxOutline>) -> Self {
-        let mut index = Self::from_locations(source, &outline.locations);
-        for (alias, path) in &outline.value.imports {
-            index
-                .imports
-                .insert(alias.clone(), ImportSpec::DslxModule(path.clone()));
-        }
-        for path in &outline.value.uses {
-            if let Some(name) = path.last() {
-                index
-                    .imports
-                    .insert(name.clone(), ImportSpec::DslxUse(path.clone()));
-            }
-        }
-        index
-    }
-
-    /// Recover already written import paths from their component locations
-    /// when there is no complete module to query.
-    fn partial_imports(&mut self, source: &str, dslx: bool) {
-        for (&id, span) in &self.locations.imports {
-            let module = span.clone().map(|i| self.word(source, i)).collect();
-            self.imports.insert(
-                self.word(source, id).to_owned(),
-                ImportSpec::DslxModule(module),
-            );
-        }
-        for (&id, path) in &self.locations.uses {
-            let components = path
-                .iter()
-                .map(|&i| self.word(source, i).to_owned())
-                .collect();
-            let import = if dslx {
-                ImportSpec::DslxUse(components)
-            } else {
-                ImportSpec::Bx {
-                    path: UsePath {
-                        components,
-                        alias: (path.last() != Some(&id)).then(|| self.word(source, id).to_owned()),
-                        location: Default::default(),
-                    },
-                    offset: self.locations.tokens[id].start,
-                }
-            };
-            self.imports
-                .insert(self.word(source, id).to_owned(), import);
         }
     }
 
     /// Fields and variants occupy the namespace of their enclosing type.
-    fn add_member(&mut self, source: &str, id: usize, kind: DeclarationKind) {
-        if let Some(owner) = self.locations.declarations[&id].parent {
+    fn add_member(&mut self, id: usize, kind: DeclarationKind) {
+        if let Some(owner) = self.locations().declarations[&id].parent {
             self.kinds.insert(id, kind);
+            let name = self.word(id).to_owned();
             self.members
                 .entry((owner, false))
                 .or_default()
-                .insert(self.locations.word(source, id).to_owned(), id);
+                .insert(name, id);
         }
     }
 
     /// A type may have several impls, all sharing one method namespace.
-    fn add_method(&mut self, source: &str, id: usize, owner: &str) {
+    fn add_method(&mut self, id: usize, owner: &str) {
         self.kinds.insert(id, DeclarationKind::Method);
-        if let Some(&target) = self.globals.get(owner) {
+        if let Some(target) = self.names.global(owner) {
+            let name = self.word(id).to_owned();
             self.members
-                .entry((target, true))
+                .entry((target.name_token(), true))
                 .or_default()
-                .insert(self.locations.word(source, id).to_owned(), id);
+                .insert(name, id);
         }
     }
 
@@ -259,8 +159,9 @@ impl EditorIndex {
 
     /// The DSLX outline omits some declarations, and a failed parse has no
     /// tree. In those cases, use the recorded item keywords and parent links.
-    fn from_locations(source: &str, map: &Arc<SourceMap>) -> Self {
-        let mut index = Self::new(source, map);
+    fn from_locations(names: SourceBindings) -> Self {
+        let map = Arc::clone(names.locations());
+        let mut index = Self::new(names);
         let locals: BTreeSet<_> = map.scopes.iter().map(|b| b.name).collect();
         for (&id, decl) in &map.declarations {
             if let Some(parent) = decl.parent {
@@ -268,13 +169,12 @@ impl EditorIndex {
                     continue;
                 }
                 match index.kind(parent) {
-                    DeclarationKind::Struct => index.add_member(source, id, DeclarationKind::Field),
-                    DeclarationKind::Enum => {
-                        index.add_member(source, id, DeclarationKind::EnumMember)
-                    }
+                    DeclarationKind::Struct => index.add_member(id, DeclarationKind::Field),
+                    DeclarationKind::Enum => index.add_member(id, DeclarationKind::EnumMember),
                     DeclarationKind::Impl => {
                         if let Some(owner) = map.declarations[&parent].annotation {
-                            index.add_method(source, id, map.word(source, owner));
+                            let owner = index.word(owner).to_owned();
+                            index.add_method(id, &owner);
                         }
                     }
                     // Parameters and locals are already indexed by scope.
@@ -285,7 +185,7 @@ impl EditorIndex {
             let Some(keyword) = decl.keyword else {
                 continue;
             };
-            let kind = match map.word(source, keyword) {
+            let kind = match index.word(keyword) {
                 "impl" => DeclarationKind::Impl,
                 "struct" => DeclarationKind::Struct,
                 "enum" => DeclarationKind::Enum,
@@ -296,74 +196,37 @@ impl EditorIndex {
                 _ => continue,
             };
             index.kinds.insert(id, kind);
-            if !matches!(kind, DeclarationKind::Test | DeclarationKind::Impl) {
-                index.globals.insert(index.declaration_name(source, id), id);
-            }
-        }
-        index.add_impls(source);
-        index
-    }
-
-    /// The semantic AST flattens impls, including empty ones. Their keyword
-    /// doubles as their name token in the source map.
-    fn add_impls(&mut self, source: &str) {
-        for (&id, decl) in &self.locations.declarations {
-            if decl.keyword != Some(id) {
-                continue;
-            }
-            self.kinds.insert(id, DeclarationKind::Impl);
-            if let Some(target) = decl.annotation
-                && let Some(&owner) = self.globals.get(self.locations.word(source, target))
-            {
-                self.locals.entry("Self".into()).or_default().push(Local {
-                    id: owner,
-                    scope: target + 1..decl.extent.end,
-                });
-            }
-        }
-    }
-
-    /// Lexical extents also survive a parse interrupted by an edit.
-    fn new(source: &str, map: &Arc<SourceMap>) -> Self {
-        let mut index = Self {
-            locations: map.clone(),
-            globals: BTreeMap::new(),
-            kinds: BTreeMap::new(),
-            imports: BTreeMap::new(),
-            locals: BTreeMap::new(),
-            members: BTreeMap::new(),
-        };
-        for binding in &map.scopes {
-            index
-                .locals
-                .entry(map.word(source, binding.name).to_owned())
-                .or_default()
-                .push(Local {
-                    id: binding.name,
-                    scope: binding.extent.clone(),
-                });
         }
         index
     }
 
-    pub fn word<'s>(&self, source: &'s str, i: usize) -> &'s str {
-        self.locations.word(source, i)
+    /// The semantic AST flattens impls, including empty ones.
+    fn add_impls(&mut self) {
+        for (&id, decl) in &self.names.locations().declarations {
+            if decl.keyword == Some(id) {
+                self.kinds.insert(id, DeclarationKind::Impl);
+            }
+        }
     }
 
-    pub fn is_identifier(&self, source: &str, i: usize) -> bool {
-        is_dslx_member_name(self.word(source, i))
+    pub fn locations(&self) -> &SourceMap {
+        self.names.locations()
     }
 
-    pub fn declaration_name(&self, source: &str, id: usize) -> String {
-        let decl = &self.locations.declarations[&id];
+    pub fn word(&self, i: usize) -> &str {
+        self.locations().word(self.names.text(), i)
+    }
+
+    pub fn declaration_name(&self, id: usize) -> String {
+        let decl = &self.locations().declarations[&id];
         if self.kind(id) == DeclarationKind::Impl
             && let Some(target) = decl.annotation
         {
-            format!("impl {}", self.word(source, target))
-        } else if let Some(NameSpans::Qualified { head }) = self.locations.names.get(&id) {
-            format!("{}::{}", self.word(source, *head), self.word(source, id))
+            format!("impl {}", self.word(target))
+        } else if let Some(NameSpans::Qualified { head }) = self.locations().names.get(&id) {
+            format!("{}::{}", self.word(*head), self.word(id))
         } else {
-            self.word(source, id).to_owned()
+            self.word(id).to_owned()
         }
     }
 
@@ -375,7 +238,7 @@ impl EditorIndex {
     /// initializer. A pattern's individual names do not have its aggregate
     /// type.
     pub fn type_name(&self, id: usize) -> Option<usize> {
-        let decl = self.locations.declarations.get(&id)?;
+        let decl = self.locations().declarations.get(&id)?;
         if let Some(init) = &decl.initializer {
             if init.pattern != (id..id + 1) {
                 return None;
@@ -386,82 +249,12 @@ impl EditorIndex {
         }
         decl.annotation
     }
-
-    /// Resolve lexical names locally, deferring only workspace-dependent links.
-    pub fn binding(&self, source: &str, i: usize) -> Option<EditorBinding<'_>> {
-        let token = self.locations.tokens.get(i)?;
-        let name = self.word(source, i);
-        if self.locations.declarations.contains_key(&i) {
-            return Some(EditorBinding::DefinedHere(i));
-        }
-        if let Some(reference) = self.locations.names.get(&i) {
-            return match reference {
-                NameSpans::Use { leaf } => {
-                    if !leaf {
-                        return None;
-                    }
-                    // The binding key is this token or the alias immediately
-                    // following it. No other use can occur between them.
-                    let (&binding, _) = self.locations.uses.range(i..).next()?;
-                    self.imports
-                        .get_key_value(self.word(source, binding))
-                        .map(|(name, import)| EditorBinding::Imported { name, import })
-                }
-                NameSpans::Selector { receiver, call } => Some(EditorBinding::MemberOf {
-                    receiver: receiver.name?,
-                    method: *call,
-                }),
-                NameSpans::FieldLabel { constructor } => Some(EditorBinding::MemberOf {
-                    receiver: *constructor,
-                    method: false,
-                }),
-                NameSpans::Qualified { head } => {
-                    // Qualified externs bind the whole path instead of a module
-                    // member.
-                    let qualified = format!("{}::{name}", self.word(source, *head));
-                    Some(match self.globals.get(&qualified) {
-                        Some(&id) => EditorBinding::DefinedHere(id),
-                        None => EditorBinding::MemberOf {
-                            receiver: *head,
-                            method: false,
-                        },
-                    })
-                }
-            };
-        }
-        // The lexer saw the whole file, but in skipped syntax we don't
-        // know whether an unvisited identifier is bare or a selector.
-        if self.locations.is_unparsed(i) {
-            return None;
-        }
-        if let Some(local) = self.locals.get(name).and_then(|bindings| {
-            bindings
-                .iter()
-                .filter(|b| b.scope.contains(&i))
-                .max_by_key(|b| b.id)
-        }) {
-            return Some(EditorBinding::DefinedHere(local.id));
-        }
-        if let Some(&id) = self.globals.get(name) {
-            return Some(EditorBinding::DefinedHere(id));
-        }
-        self.imports
-            .get_key_value(name)
-            .filter(|(_, import)| {
-                // A later import can qualify a block call even when a bare
-                // call at the same position still refers to a builtin.
-                import.visible_at(token.start)
-                    || matches!(self.locations.names.get(&(i + 2)),
-                        Some(NameSpans::Qualified { head }) if *head == i)
-            })
-            .map(|(name, import)| EditorBinding::Imported { name, import })
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xlsynth_bx::parse_module;
+    use xlsynth_bx::SourceBinding;
 
     #[test]
     fn unfinished_file_preserves_the_roles_of_completed_nodes() -> Result<(), String> {
@@ -474,11 +267,15 @@ pub const STEP = u8:1;
 extern fn hw::load() -> Byte;
 #[test] fn smoke() {}
 fn read(x: Word) -> Byte { x.get() }"#;
-        let parsed = parse_module_with_locations(source)?;
-        let expected = EditorIndex::from_module(source, &parsed);
+        let expected = EditorIndex::from_bx(source, &parse_module_with_locations(source))?;
         let incomplete = format!("{source}\nfn");
-        let actual = EditorIndex::parse(&incomplete, Path::new("word.bx"))?;
-        assert_eq!(actual.globals, expected.globals);
+        let actual = EditorIndex::parse(incomplete, Path::new("word.bx"))?;
+        for name in ["Packet", "Word", "Mode", "Byte", "STEP", "hw::load", "read"] {
+            assert_eq!(
+                actual.names.global(name).unwrap().span(),
+                expected.names.global(name).unwrap().span()
+            );
+        }
         assert_eq!(actual.kinds, expected.kinds);
         assert_eq!(actual.members, expected.members);
         Ok(())
@@ -492,32 +289,32 @@ impl Word {
         let copy = (self);
         copy.get("#;
         let index = EditorIndex::parse(source, Path::new("word.bx"))?;
-        let owner = index.globals["Word"];
+        let owner = index.names.global("Word").unwrap().name_token();
         let method = index
             .member(owner, "get", true)
             .expect("method in progress");
-        assert!(!index.globals.contains_key("get"));
-        let symbol = &index.locations.declarations[&method];
+        assert!(index.names.global("get").is_none());
+        let symbol = &index.locations().declarations[&method];
         assert_eq!(index.kind(method), DeclarationKind::Method);
-        assert_eq!(symbol.extent.end, index.locations.tokens.len());
+        assert_eq!(symbol.extent.end, index.locations().tokens.len());
         assert_eq!(
             &source[symbol.signature.start..symbol.signature.end],
             "pub fn get(self) -> Self"
         );
-        let selector = index.locations.tokens.len() - 2;
-        let Some(EditorBinding::MemberOf {
+        let selector = index.names.name_at(source.rfind("get(").unwrap()).unwrap();
+        let Some(SourceBinding::MemberOf {
             receiver,
             method: true,
-        }) = index.binding(source, selector)
+        }) = selector.binding()
         else {
             panic!("expected an unfinished method call")
         };
-        let Some(EditorBinding::DefinedHere(local)) = index.binding(source, receiver) else {
+        let Some(SourceBinding::DefinedHere(local)) = receiver.binding() else {
             panic!("expected the local copy")
         };
-        assert_eq!(index.word(source, local), "copy");
+        assert_eq!(local.text(), "copy");
         assert_eq!(
-            index.type_name(local).map(|i| index.word(source, i)),
+            index.type_name(local.name_token()).map(|i| index.word(i)),
             Some("self")
         );
         Ok(())
@@ -528,14 +325,10 @@ impl Word {
         let source =
             "const valid = true; fn f(p: P) -> bool { let x = valid; let bad = ; p.valid }";
         let index = EditorIndex::parse(source, Path::new("unfinished.bx"))?;
-        let valid = index.globals["valid"];
-        let uses: Vec<_> = (0..index.locations.tokens.len())
-            .filter(|&i| index.word(source, i) == "valid" && i != valid)
-            .collect();
-        assert!(
-            matches!(index.binding(source, uses[0]), Some(EditorBinding::DefinedHere(id)) if id == valid)
-        );
-        assert!(index.binding(source, uses[1]).is_none());
+        let valid = index.names.global("valid").unwrap();
+        let uses: Vec<_> = index.names.occurrences("valid").collect();
+        assert!(matches!(uses[1].binding(), Some(SourceBinding::DefinedHere(id)) if id == valid));
+        assert!(uses[2].binding().is_none());
         Ok(())
     }
 
@@ -546,17 +339,12 @@ impl Word {
 fn native(p: Packet) -> bool { let s = `a DSLX string`; p.valid }
 pub const DEFAULT = Packet { valid: true };"#;
         let index = EditorIndex::parse(source, Path::new("wire.x"))?;
-        let selector = index
-            .locations
-            .tokens
-            .iter()
-            .position(|span| source[span.start..].starts_with("valid }"))
-            .expect("selector");
-        assert!(index.binding(source, selector).is_none());
+        let selector = index.names.occurrences("valid").nth(1).unwrap();
+        assert!(selector.binding().is_none());
         let name = index
-            .type_name(index.globals["DEFAULT"])
+            .type_name(index.names.global("DEFAULT").unwrap().name_token())
             .expect("constructor");
-        assert_eq!(index.word(source, name), "Packet");
+        assert_eq!(index.word(name), "Packet");
         Ok(())
     }
 
@@ -564,9 +352,9 @@ pub const DEFAULT = Packet { valid: true };"#;
     fn a_local_named_self_is_not_a_method_receiver() -> Result<(), String> {
         let source = "struct P { field: u8 } fn read(p: P) -> u8 { let self = p; self.field }";
         let index = EditorIndex::parse(source, Path::new("local.bx"))?;
-        let local = index.locals["self"][0].id;
+        let local = index.names.occurrences("self").next().unwrap().name_token();
         let name = index.type_name(local).expect("name of initializer");
-        assert_eq!(index.word(source, name), "p");
+        assert_eq!(index.word(name), "p");
         Ok(())
     }
 
@@ -623,19 +411,27 @@ pub const DEFAULT = Packet { valid: true };"#;
                 "a",
                 vec![Some(0), Some(1), Some(1), Some(1), Some(0)],
             ),
+            // A qualified extern and a bare function occupy distinct names.
+            (
+                "extern fn hw::load() -> u8; fn load() -> u8 { hw::load() } fn f() -> u8 { load() }",
+                "load",
+                vec![Some(0), Some(1), Some(0), Some(1)],
+            ),
         ] {
-            parse_module(source)?;
-            let index = EditorIndex::parse(source, Path::new("scopes.bx"))?;
-            let occurrences: Vec<_> = (0..index.locations.tokens.len())
-                .filter(|&i| index.word(source, i) == name)
-                .collect();
+            let parsed = parse_module_with_locations(source);
+            parsed.as_ref().map_err(ToString::to_string)?;
+            let index = EditorIndex::from_bx(source, &parsed)?;
+            let occurrences: Vec<_> = index.names.occurrences(name).collect();
             let targets: Vec<_> = occurrences
                 .iter()
-                .map(|&i| match index.binding(source, i) {
-                    Some(EditorBinding::DefinedHere(id)) => {
-                        Some(occurrences.binary_search(&id).expect("same spelling"))
-                    }
-                    None | Some(EditorBinding::MemberOf { .. }) => None,
+                .map(|occurrence| match occurrence.binding() {
+                    Some(SourceBinding::DefinedHere(target)) => Some(
+                        occurrences
+                            .iter()
+                            .position(|&n| n == target)
+                            .expect("same spelling"),
+                    ),
+                    None | Some(SourceBinding::MemberOf { .. }) => None,
                     _ => panic!("unexpected nonlocal binding for {name} in {source}"),
                 })
                 .collect();
