@@ -666,8 +666,20 @@ impl<'a> Graph<'a> {
                 None => fs::read_to_string(&canonical_path)
                     .map_err(|e| target.context(e.to_string()))?,
             };
-            let uses = parser::module_uses(&text)
-                .map_err(|e| target.context(self.syntax_error(e, Some(&target.path))))?;
+            let uses = match parser::module_uses(&text) {
+                Ok(uses) => uses,
+                Err(error) => {
+                    let message = self.syntax_error(error, Some(&target.path));
+                    if let Some(analysis) = self.analysis {
+                        // The use scan failed before finish_library could
+                        // capture the diagnostic text. Recover the prefix
+                        // without assuming any imported signatures.
+                        let parsed = parser::parse_module_with_locations(&text);
+                        analysis.remember_source(&target.path, ImportedSource { text, parsed });
+                    }
+                    return Err(target.context(message));
+                }
+            };
             pending.push(PendingModule::new(
                 Some(LibrarySource {
                     target,

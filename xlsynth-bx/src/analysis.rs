@@ -11,7 +11,7 @@ use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
 use crate::ast::{BodySpans, Located, LocationError, Module, SourceMap, Type, UsePath};
-use crate::{ImportOptions, SourceDiagnostic, bx_import, check};
+use crate::{BindingSource, ImportOptions, SourceDiagnostic, bx_import, check};
 
 /// Syntax, semantic facts and diagnostics from one call to [`analyze_source`].
 #[derive(Debug)]
@@ -28,6 +28,73 @@ pub struct SourceAnalysis {
     pub dependencies: BTreeSet<PathBuf>,
     /// Observations made while resolving BX and DSLX imports.
     pub import_inputs: ImportInputs,
+}
+
+/// A check after releasing its ASTs. The reports can be consumed separately
+/// from the sources retained for later queries.
+pub struct BindingAnalysis<S = BindingSource> {
+    pub sources: CheckedBindingSources<S>,
+    pub diagnostics: Vec<SourceDiagnostic>,
+    pub dependencies: BTreeSet<PathBuf>,
+}
+
+/// Binding inputs, facts and import observations from one checking root.
+/// Failed checks still provide the available syntax, but no checked facts.
+pub struct CheckedBindingSources<S = BindingSource> {
+    /// The caller retains the original root text passed to [`analyze_source`].
+    pub root: Option<S>,
+    /// Paths use the spellings under which the imports were checked.
+    pub imports: BTreeMap<PathBuf, ImportedBindingSource<S>>,
+    pub facts: SemanticFacts,
+    pub import_inputs: ImportInputs,
+}
+
+/// An imported BX revision. Even a lexer failure needs the original text
+/// to interpret diagnostic byte ranges, though it has no binding source.
+pub struct ImportedBindingSource<S = BindingSource> {
+    pub text: String,
+    pub source: Option<S>,
+}
+
+impl SourceAnalysis {
+    /// Keep the original source maps and import paths without retaining
+    /// module bodies, reparsing, or building any lookup tables.
+    pub fn into_binding_sources(self) -> BindingAnalysis {
+        self.into_binding_sources_with(std::convert::identity)
+    }
+
+    /// Like [`Self::into_binding_sources`], but wrap each available input
+    /// as it is extracted, for example in a client's lazy per-file cache.
+    pub fn into_binding_sources_with<S>(
+        self,
+        mut wrap: impl FnMut(BindingSource) -> S,
+    ) -> BindingAnalysis<S> {
+        // The diagnostics already carry the error. Only a failure without
+        // a source map prevents queries on the parsed prefix.
+        let mut input = |parsed| BindingSource::from_bx(parsed).ok().map(&mut wrap);
+        let root = input(self.parsed);
+        let imports = self
+            .imports
+            .into_iter()
+            .map(|(path, imported)| {
+                let source = ImportedBindingSource {
+                    text: imported.text,
+                    source: input(imported.parsed),
+                };
+                (path, source)
+            })
+            .collect();
+        BindingAnalysis {
+            sources: CheckedBindingSources {
+                root,
+                imports,
+                facts: self.facts,
+                import_inputs: self.import_inputs,
+            },
+            diagnostics: self.diagnostics,
+            dependencies: self.dependencies,
+        }
+    }
 }
 
 /// Evidence for detecting changes to import resolution without rereading
@@ -614,7 +681,18 @@ mod tests {
         assert_eq!(diagnostic.severity, DiagnosticSeverity::Error);
         let span = diagnostic.span.expect("BX syntax error has a source range");
         assert_eq!(&broken[span.start..span.end], "€");
-        assert_eq!(failed.parsed?.value.functions[0].name, "main");
+        let sources = failed.into_binding_sources().sources;
+        assert!(
+            sources
+                .root
+                .unwrap()
+                .bindings(source)
+                .global("main")
+                .is_some()
+        );
+        let import = &sources.imports[&missing];
+        assert_eq!(import.text, broken);
+        assert!(import.source.is_none());
         Ok(())
     }
 

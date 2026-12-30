@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xlsynth_bx::ReferenceScope::{CrossFile, FileLocal, FileLocalWithCallers};
 use xlsynth_bx::{
-    BindingSource, ImportOptions, ImportSpec, NameRef, ReferenceContext, ResolvedImport,
-    SemanticFacts, SourceBindings, SourceFile, SourceProvider, SourceQueries, SourceResolver,
-    analyze_source, parse_dslx_outline_with_locations, parse_module_with_locations,
+    ImportOptions, ImportSpec, NameRef, ReferenceContext, ResolvedImport, SemanticFacts,
+    SourceBindings, SourceFile, SourceProvider, SourceQueries, SourceResolver, analyze_source,
+    parse_dslx_outline_with_locations, parse_module_with_locations,
 };
 
 /// One parsed revision of a BX file.
@@ -38,18 +38,22 @@ struct Sources {
 impl Sources {
     /// Index the checker's parses rather than reparsing the same text.
     fn checked(path: &Path, text: &str) -> Result<(Self, SemanticFacts), String> {
-        let check = analyze_source(text, path, &ImportOptions::default(), &BTreeMap::new());
+        let check = analyze_source(text, path, &ImportOptions::default(), &BTreeMap::new())
+            .into_binding_sources();
         assert_eq!(check.diagnostics, []);
+        let sources = check.sources;
+        let source = sources.root.ok_or("missing root source map")?;
         let root = Arc::new(File {
             path: path.to_owned(),
-            bindings: BindingSource::from_bx(check.parsed)?.bindings(text),
+            bindings: source.bindings(text),
         });
         let mut imports = BTreeMap::new();
-        for (path, source) in check.imports {
-            let bindings = BindingSource::from_bx(source.parsed)?.bindings(source.text);
+        for (path, import) in sources.imports {
+            let source = import.source.ok_or("missing import source map")?;
+            let bindings = source.bindings(import.text);
             imports.insert(path.clone(), Arc::new(File { path, bindings }));
         }
-        Ok((Self { root, imports }, check.facts))
+        Ok((Self { root, imports }, sources.facts))
     }
 }
 
@@ -381,13 +385,53 @@ fn deferred_bindings_reuse_the_analysis_map_even_after_errors() -> Result<(), St
             Ok(tree) => Arc::downgrade(&tree.locations),
             Err(error) => Arc::downgrade(error.locations.as_ref().expect("partial parse")),
         };
-        let source = BindingSource::from_bx(check.parsed)?;
+        let sources = check.into_binding_sources().sources;
+        let source = sources.root.ok_or("missing root source map")?;
         let bindings = source.bindings(text);
         assert!(Arc::ptr_eq(
             &original.upgrade().unwrap(),
             bindings.locations()
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn partial_import_keeps_its_map_and_lookup_inputs() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root.bx");
+    let library = dir.path().join("packets.bx");
+    let shadow = library.with_extension("x");
+    // An unfinished use fails during import discovery, before the usual
+    // dependency-ordered parse. The preceding function is still navigable.
+    let text = "pub fn id(x: bool) -> bool { x } use unfinished::";
+    std::fs::write(&library, text)?;
+    let options = ImportOptions::default();
+    let analysis = analyze_source("use packets;", &root, &options, &BTreeMap::new());
+    let error = analysis.imports[&library].parsed.as_ref().unwrap_err();
+    let original = Arc::downgrade(error.locations.as_ref().expect("partial parse"));
+    let diagnostics = analysis.diagnostics.clone();
+    let check = analysis.into_binding_sources();
+    assert_eq!(check.diagnostics, diagnostics);
+    assert_eq!(check.diagnostics[0].file, library);
+    assert!(check.dependencies.contains(&library));
+    assert!(check.dependencies.contains(&shadow));
+
+    let import = &check.sources.imports[&library];
+    assert_eq!(import.text, text);
+    let bindings = import.source.as_ref().unwrap().bindings(&import.text);
+    assert!(Arc::ptr_eq(
+        &original.upgrade().unwrap(),
+        bindings.locations()
+    ));
+    assert!(bindings.global("id").is_some());
+
+    // A previously missing DSLX file takes precedence over the BX library.
+    let resolver = SourceResolver::default();
+    let inputs = &check.sources.import_inputs;
+    assert!(inputs.metadata_matches(&resolver));
+    std::fs::write(shadow, "pub fn id(x: bool) -> bool { x }")?;
+    assert!(!inputs.metadata_matches(&resolver));
     Ok(())
 }
 
