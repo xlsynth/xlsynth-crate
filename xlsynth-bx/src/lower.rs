@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Links checked BX declarations to IR functions and blocks and builds their
-//! enclosing hardware.
+//! Lower checked BX declarations to XLS IR. Validate blocks while their IR
+//! still corresponds to the source, before rewriting assertion paths.
 
 pub(crate) mod block_assertions;
 mod sampled_checks;
@@ -125,9 +125,11 @@ pub(crate) fn lower_module_with_sources(
     let lowered = lower_checked_module(
         module,
         package,
-        reset,
-        crate::check::MAX_TYPE_SIZE,
-        Some(&mut catalog),
+        LowerOptions {
+            reset,
+            empty_array_limit: crate::check::MAX_TYPE_SIZE,
+            sources: Some(&mut catalog),
+        },
         |_| {},
     )
     .map_err(|e| e.0)?;
@@ -174,23 +176,24 @@ pub(crate) struct LoweredModule {
 }
 
 impl LoweredModule {
+    /// Keep the symbol and assertion metadata needed by downstream consumers.
     fn new(
         module: &CheckedModule,
         package: Package,
-        block_symbols: BlockSymbols,
-        assertions: AssertionCatalog,
-        mut named: BTreeMap<String, usize>,
+        linked: LinkedModule,
+        emitted: EmittedBodies,
     ) -> Self {
-        named.retain(|name, index| {
+        let mut function_aliases = linked.functions.named;
+        function_aliases.retain(|name, index| {
             library_item(name).is_none()
                 && !module.specialized_functions.contains(name)
                 && name != &package.members[*index].graph().name
         });
         Self {
             package,
-            block_symbols,
-            assertions,
-            function_aliases: named,
+            block_symbols: linked.block_symbols,
+            assertions: emitted.assertions,
+            function_aliases,
         }
     }
 
@@ -215,7 +218,8 @@ impl LoweredModule {
 }
 
 /// Lower BX and report each import batch's original-to-destination symbol map
-/// in check order.
+/// in check order. Later signature checks or lowering can still fail, so
+/// callers publish these maps only with the final package.
 pub(crate) fn lower_with_imports(
     module: &CheckedModule,
     package: Package,
@@ -225,32 +229,62 @@ pub(crate) fn lower_with_imports(
     lower_checked_module(
         module,
         package,
-        reset,
-        crate::check::MAX_TYPE_SIZE,
-        None,
+        LowerOptions {
+            reset,
+            empty_array_limit: crate::check::MAX_TYPE_SIZE,
+            sources: None,
+        },
         on_import,
     )
     .map_err(|error| error.0)
 }
 
-/// Link imported calls before emitting local bodies under the empty-array
-/// expansion limit.
-///
-/// A callback reports one successfully linked batch. Later signature checks or
-/// BX lowering can still fail, so callers publish these maps with the final
-/// package.
+/// Lowering policy and optional source tracking for one module.
+struct LowerOptions<'a> {
+    reset: ResetBehavior,
+    empty_array_limit: usize,
+    sources: Option<&'a mut sources::SourceCatalog>,
+}
+
+/// Link dependencies, emit and validate local bodies, then rewrite block IR.
 fn lower_checked_module(
     module: &CheckedModule,
     mut package: Package,
-    reset: ResetBehavior,
-    empty_array_limit: usize,
-    mut catalog: Option<&mut sources::SourceCatalog>,
-    mut on_import: impl FnMut(BTreeMap<String, crate::import_link::Symbol>),
+    options: LowerOptions<'_>,
+    on_import: impl FnMut(BTreeMap<String, crate::import_link::Symbol>),
 ) -> Result<LoweredModule, LowerError> {
     verify_package(&package).map_err(|error| error.to_string())?;
+    let mut linked = link_module(module, &mut package, options.reset, on_import)?;
+    let emitted = emit_local_bodies(module, &mut package, &mut linked, options)?;
+
+    // All source-level checks have seen the original, verified block graphs.
+    block_assertions::expose(&mut package, &emitted, &mut linked.block_symbols)?;
+    connect_sampled_checks(module, &mut package, &linked.block_symbols)?;
+    select_top_block(module, &mut package)?;
+
+    Ok(LoweredModule::new(module, package, linked, emitted))
+}
+
+/// Resolved dependencies and local symbol assignments shared by body emitters.
+struct LinkedModule<'a> {
+    layouts: Layouts<'a>,
+    functions: LinkedFunctions,
+    function_symbols: Vec<String>,
+    block_symbols: BlockSymbols,
+    reserved_names: Vec<String>,
+}
+
+/// Reserve local names before linking imports so generated symbols cannot
+/// displace BX definitions.
+fn link_module<'a>(
+    module: &'a CheckedModule,
+    package: &mut Package,
+    reset: ResetBehavior,
+    on_import: impl FnMut(BTreeMap<String, crate::import_link::Symbol>),
+) -> Result<LinkedModule<'a>, String> {
     let mut layouts = Layouts::new(&module.structs);
-    let named = link_externs(module, &package, &mut layouts)?;
-    check_extern_blocks(module, &package, &mut layouts, reset)?;
+    let named = link_externs(module, package, &mut layouts)?;
+    check_extern_blocks(module, package, &mut layouts, reset)?;
     let block_names = module.blocks.iter().map(|block| block.name.as_str());
     let function_symbols = local_ir_names(
         module
@@ -265,19 +299,44 @@ fn lower_checked_module(
         ),
         &module.specialized_functions,
     );
-    let mut block_symbols = BlockSymbols::new(module, &package, &function_symbols);
+    let block_symbols = BlockSymbols::new(module, package, &function_symbols);
     let reserved_names = block_names
         .map(|name| block_symbols.ir_name(name).to_owned())
         .chain(function_symbols.iter().cloned())
         .collect::<Vec<_>>();
+    let imported = link_imports(module, package, &reserved_names, &mut layouts, on_import)?;
+    let mut signatures = HashMap::new();
+    for &index in named.values().chain(imported.values()) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = signatures.entry(index) {
+            entry.insert(invoke_signature(package, index)?);
+        }
+    }
+    Ok(LinkedModule {
+        layouts,
+        functions: LinkedFunctions {
+            named,
+            imported,
+            signatures,
+            asserting: BTreeMap::new(),
+        },
+        function_symbols,
+        block_symbols,
+        reserved_names,
+    })
+}
+
+/// Report each linked batch before checking its specialized call signatures.
+fn link_imports(
+    module: &CheckedModule,
+    package: &mut Package,
+    reserved_names: &[String],
+    layouts: &mut Layouts,
+    mut on_import: impl FnMut(BTreeMap<String, crate::import_link::Symbol>),
+) -> Result<BTreeMap<usize, usize>, String> {
     let mut imported = BTreeMap::new();
     for batch in &module.imports.batches {
-        let (indices, symbols) = link_imported_functions(
-            &mut package,
-            batch.package.clone(),
-            &batch.roots,
-            &reserved_names,
-        )?;
+        let (indices, symbols) =
+            link_imported_functions(package, batch.package.clone(), &batch.roots, reserved_names)?;
         on_import(symbols);
         for (&id, index) in batch.call_ids.iter().zip(indices) {
             let call = &module.imports.calls[id];
@@ -289,51 +348,76 @@ fn lower_checked_module(
                 call.args.iter(),
                 &call.result,
                 function,
-                &mut layouts,
+                layouts,
             )?;
             imported.insert(id, index);
         }
     }
-    let mut signatures = HashMap::new();
-    for &index in named.values().chain(imported.values()) {
-        if let std::collections::hash_map::Entry::Vacant(entry) = signatures.entry(index) {
-            entry.insert(invoke_signature(&package, index)?);
-        }
-    }
-    let mut functions = LinkedFunctions {
-        named,
-        imported,
-        signatures,
-        asserting: BTreeMap::new(),
-    };
+    Ok(imported)
+}
+
+/// The local block region and function checks needed for assertion inlining.
+struct EmittedBodies {
+    first_block: usize,
+    assertions: AssertionCatalog,
+}
+
+/// Keep the batch's exclusive package borrow and generated names local to
+/// emission. Only the newly emitted blocks may be rewritten afterwards.
+fn emit_local_bodies(
+    module: &CheckedModule,
+    package: &mut Package,
+    linked: &mut LinkedModule,
+    mut options: LowerOptions<'_>,
+) -> Result<EmittedBodies, LowerError> {
     if module.functions.is_empty() && module.blocks.is_empty() {
-        return Ok(LoweredModule::new(
-            module,
-            package,
-            block_symbols,
-            AssertionCatalog::default(),
-            functions.named,
-        ));
+        return Ok(EmittedBodies {
+            first_block: package.members.len(),
+            assertions: AssertionCatalog::default(),
+        });
     }
-    let occupied = reserved_names
-        .into_iter()
+    let occupied = linked
+        .reserved_names
+        .drain(..)
         .chain(package.members.iter().map(|m| m.graph().name.clone()))
         .collect();
-    if let Some(catalog) = &mut catalog {
-        catalog.reserve_linked_files(&package);
+    if let Some(catalog) = &mut options.sources {
+        catalog.reserve_linked_files(package);
     }
     let mut destination = Destination {
-        batch: FunctionBatch::new(&mut package).map_err(|error| error.to_string())?,
+        batch: FunctionBatch::new(package).map_err(|error| error.to_string())?,
         occupied,
         next_body: 0,
         assertions: AssertionCatalog::default(),
         function_sites: Vec::new(),
         evaluate_test_discards: false,
-        sources: catalog,
+        sources: options.sources,
     };
+    emit_functions(module, &mut destination, linked, options.empty_array_limit)?;
+    let first_block = destination.batch.package().members.len();
+    emit_blocks(
+        module,
+        &mut destination,
+        linked,
+        options.reset,
+        options.empty_array_limit,
+    )?;
+    Ok(EmittedBodies {
+        first_block,
+        assertions: destination.assertions,
+    })
+}
+
+/// Publish each function's callable signature before lowering its callers.
+fn emit_functions(
+    module: &CheckedModule,
+    destination: &mut Destination,
+    linked: &mut LinkedModule,
+    empty_array_limit: usize,
+) -> Result<(), String> {
     let mut function_specializations =
         EmptyArrayBudget::new("function specialization", empty_array_limit);
-    for (function, symbol) in module.functions.iter().zip(function_symbols) {
+    for (function, symbol) in module.functions.iter().zip(&linked.function_symbols) {
         destination.evaluate_test_discards =
             module.functions_with_test_discards.contains(&function.name);
         let budget = if module.specialized_functions.contains(&function.name) {
@@ -343,66 +427,117 @@ fn lower_checked_module(
         };
         let index = lower_function(
             function,
-            &symbol,
-            &mut destination,
-            &mut functions,
-            &mut layouts,
+            symbol,
+            destination,
+            &mut linked.functions,
+            &mut linked.layouts,
             budget,
         )
         .map_err(|error| format!("fn '{}': {error}", function.name))?;
-        functions
+        linked
+            .functions
             .signatures
             .insert(index, invoke_signature(destination.batch.package(), index)?);
-        functions.named.insert(function.name.clone(), index);
+        linked.functions.named.insert(function.name.clone(), index);
     }
+    destination.evaluate_test_discards = false;
+    Ok(())
+}
+
+/// Emit blocks child-first. A parent may rely only on contracts already
+/// validated against its children's IR.
+fn emit_blocks(
+    module: &CheckedModule,
+    destination: &mut Destination,
+    linked: &mut LinkedModule,
+    reset: ResetBehavior,
+    empty_array_limit: usize,
+) -> Result<(), LowerError> {
     let mut block_specializations =
         EmptyArrayBudget::new("generic block specialization", empty_array_limit);
-    destination.evaluate_test_discards = false;
-    // Blocks lower child-first. Only verified contracts can supply stages
-    // to an instance of a child in a later block.
     let mut stage_contracts = BTreeMap::new();
-    let first_block = destination.batch.package().members.len();
     for block in &module.blocks {
-        let ir_block = block_symbols.ir_name(&block.name);
+        let ir_name = linked.block_symbols.ir_name(&block.name);
         let budget = if module.specialized_blocks.contains(&block.name) {
             &mut block_specializations
         } else {
             &mut EmptyArrayBudget::new("body", empty_array_limit)
         };
-        let body = LowerBody::new(
-            BlockBuilder::new(ir_block),
-            &mut destination,
-            &functions,
-            &mut layouts,
+        let built = LowerBody::new(
+            BlockBuilder::new(ir_name),
+            destination,
+            &linked.functions,
+            &mut linked.layouts,
             budget,
-        );
-        let (builder, sources) = body
-            .build_block(block, &block_symbols, reset)
-            .map_err(|error| format!("block '{}': {error}", block.name))?;
-        destination.batch.append_block(builder).map_err(|error| {
-            sources.render(&error, block, ir_block).map_or_else(
+        )
+        .build_block(block, &linked.block_symbols, reset)
+        .map_err(|error| format!("block '{}': {error}", block.name))?;
+
+        let ir = append_verified_block(&mut destination.batch, built, block, ir_name)?;
+        validate_lowered_block(block, ir, &stage_contracts)?;
+        if block.output_cycles.is_some() {
+            stage_contracts.insert(ir_name, block);
+        }
+    }
+    Ok(())
+}
+
+/// A wired block and the source correspondence for its builder-local nodes.
+struct BuiltBlock {
+    builder: BlockBuilder,
+    cycle_sources: CycleSources,
+}
+
+/// Verify and append the block, rendering cycles while builder IDs still
+/// identify their BX connections.
+fn append_verified_block<'a>(
+    batch: &'a mut FunctionBatch<'_>,
+    built: BuiltBlock,
+    block: &CheckedBlock,
+    ir_name: &str,
+) -> Result<&'a ir::Block, LowerError> {
+    batch.append_block(built.builder).map_err(|error| {
+        built
+            .cycle_sources
+            .render(&error, block, ir_name)
+            .map_or_else(
                 || format!("block '{}': {error}", block.name).into(),
                 LowerError,
             )
+    })?;
+    let Some(PackageMember::Block(ir)) = batch.package().members.last() else {
+        unreachable!("just appended a block");
+    };
+    Ok(ir)
+}
+
+/// Check source contracts against verified, unoptimized Block IR before
+/// assertion inlining or sampled-check wiring can change the graph.
+fn validate_lowered_block(
+    block: &CheckedBlock,
+    ir: &ir::Block,
+    stage_contracts: &BTreeMap<&str, &CheckedBlock>,
+) -> Result<(), String> {
+    if block.output_cycles.is_some() {
+        crate::ir_timing::check_block(ir, block, stage_contracts).map_err(|error| {
+            if block.is_invariant {
+                format!("invariant '{}': {error}", block.source_name)
+            } else if block.name != block.source_name {
+                format!("block '{}' ({}): {error}", block.source_name, block.name)
+            } else {
+                format!("block '{}': {error}", block.name)
+            }
         })?;
-        if block.output_cycles.is_some() {
-            let Some(PackageMember::Block(ir)) = destination.batch.package().members.last() else {
-                unreachable!("just appended a block");
-            };
-            crate::ir_timing::check_block(ir, block, &stage_contracts).map_err(|error| {
-                if block.is_invariant {
-                    format!("invariant '{}': {error}", block.source_name)
-                } else if block.name != block.source_name {
-                    format!("block '{}' ({}): {error}", block.source_name, block.name)
-                } else {
-                    format!("block '{}': {error}", block.name)
-                }
-            })?;
-            stage_contracts.insert(ir_block, block);
-        }
     }
-    let assertions = destination.assertions;
-    block_assertions::expose(&mut package, first_block, &assertions, &mut block_symbols)?;
+    Ok(())
+}
+
+/// Connect sampled test predicates after their helper assertions are exposed.
+fn connect_sampled_checks(
+    module: &CheckedModule,
+    package: &mut Package,
+    block_symbols: &BlockSymbols,
+) -> Result<(), String> {
     for harness in module
         .blocks
         .iter()
@@ -414,6 +549,12 @@ fn lower_checked_module(
             .ok_or_else(|| format!("missing test block '{name}'"))?;
         sampled_checks::connect(block, harness.sampled_checks.values().copied())?;
     }
+    Ok(())
+}
+
+/// Prefer the sole concrete root block or the sole public one. Without any
+/// concrete root blocks, preserve the linked package's top.
+fn select_top_block(module: &CheckedModule, package: &mut Package) -> Result<(), String> {
     let mut concrete = module.blocks.iter().filter(|block| {
         library_item(&block.name).is_none() && !module.specialized_blocks.contains(&block.name)
     });
@@ -430,13 +571,7 @@ fn lower_checked_module(
             package.set_top_block(&block.name)?;
         }
     }
-    Ok(LoweredModule::new(
-        module,
-        package,
-        block_symbols,
-        assertions,
-        functions.named,
-    ))
+    Ok(())
 }
 
 /// IR symbols for library blocks, their prelinked externs, and generated
@@ -1164,7 +1299,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         block: &'a CheckedBlock,
         symbols: &BlockSymbols,
         reset_behavior: ResetBehavior,
-    ) -> Result<(BlockBuilder, CycleSources), BuilderError> {
+    ) -> Result<BuiltBlock, BuilderError> {
         self.source = block.source.as_ref();
         self.builder.set_validity(validity::lower(block));
         let mut resources = BlockResources::default();
@@ -1217,15 +1352,24 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
             reset,
             &block.sampled_checks,
         )?;
+        self.wire_outputs(block)?;
+        Ok(BuiltBlock {
+            builder: self.builder,
+            cycle_sources: resources.cycle_sources,
+        })
+    }
+
+    /// Drive physical outputs, preserving separate feedback dependencies
+    /// when the source supplies the fields directly.
+    fn wire_outputs(&mut self, block: &CheckedBlock) -> Result<(), BuilderError> {
         self.set_source(block.output_origin)?;
         let ports = &block.output_ports;
         if let TypedExprKind::Tuple(fields) = &block.output.kind {
-            // Drive fields separately to preserve their feedback dependencies.
             for (port, field) in ports.iter().zip(fields) {
                 let value = self.expr(field)?;
                 self.builder.output_port(&port.name, value)?;
             }
-            return Ok((self.builder, resources.cycle_sources));
+            return Ok(());
         }
         let value = self.expr(&block.output)?;
         for (index, port) in ports.iter().enumerate() {
@@ -1246,7 +1390,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
             };
             self.builder.output_port(&port.name, field)?;
         }
-        Ok((self.builder, resources.cycle_sources))
+        Ok(())
     }
 
     /// Wires register updates and assertions under their enclosing guards.
@@ -2343,12 +2487,41 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
 mod tests {
     use std::fmt::Write;
 
-    use super::{EmptyArrayExpansion, lower_checked_module};
+    use super::{EmptyArrayExpansion, LowerOptions, lower_checked_module};
     use crate::{ResetBehavior, check_module, empty_package, lower_module, parse_module};
     use xlsynth_pir::IrValue;
-    use xlsynth_pir::ir::{NodePayload, Type};
+    use xlsynth_pir::ir::{MemberType, NodePayload, Type};
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
     use xlsynth_pir_compiler::{ExecutionOptions, PirFunctionCompiler};
+
+    #[test]
+    fn only_concrete_local_blocks_replace_a_linked_top() -> Result<(), String> {
+        let reset = ResetBehavior::default();
+        let seed = check_module(&parse_module("block seed(x: u8) -> u8 { x }")?)?;
+        let package = lower_module(&seed, empty_package("design"), reset)?;
+        for (source, expected) in [
+            ("extern block seed(x: u8) -> u8;", Some("seed")),
+            ("fn id(x: u8) -> u8 { x }", Some("seed")),
+            ("block a(x: u8) -> u8 { x }", Some("a")),
+            (
+                "block a(x: u8) -> u8 { x } block b(x: u8) -> u8 { x }",
+                None,
+            ),
+            (
+                "block a(x: u8) -> u8 { x } pub block b(x: u8) -> u8 { x }",
+                Some("b"),
+            ),
+        ] {
+            let checked = check_module(&parse_module(source)?)?;
+            let lowered = lower_module(&checked, package.clone(), reset)?;
+            assert_eq!(
+                lowered.top,
+                expected.map(|name| (name.to_owned(), MemberType::Block)),
+                "{source}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn helper_calls_share_one_guarded_assertion_chain() -> Result<(), String> {
@@ -2518,9 +2691,11 @@ block both(clk, x: u1) -> u1 {
             let result = lower_checked_module(
                 &checked,
                 empty_package("design"),
-                ResetBehavior::default(),
-                limit,
-                None,
+                LowerOptions {
+                    reset: ResetBehavior::default(),
+                    empty_array_limit: limit,
+                    sources: None,
+                },
                 |_| {},
             )
             .map_err(|error| error.0);
