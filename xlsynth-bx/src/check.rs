@@ -81,7 +81,7 @@ use function_specializations::{
 };
 use generic_blocks::{Bindings, BlockPortTypes, TypeArgument};
 use module_constants::ModuleDimensions;
-use observations::{BindingTypes, CheckObservations, EditorContext};
+use observations::{AnalysisContext, BindingTypes, CheckObservations};
 
 /// Context for a slice operand. Retain the expression that supplied the
 /// type so that even a nested helper invocation is elaborated only once.
@@ -2524,15 +2524,15 @@ impl From<&str> for CheckFailure {
     }
 }
 
-/// Check the editor snapshot and resolve the failing declaration's source file.
-pub(crate) fn check_sources_for_editor(
+/// Check one source snapshot and resolve the failing declaration's source file.
+pub(crate) fn check_for_analysis(
     root: &Module,
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
     root_path: &Path,
     body_spans: &BTreeMap<String, BodySpans>,
-    binding_types: &mut crate::EditorBindingTypes,
-) -> Result<CheckedModule, crate::EditorDiagnostic> {
+    facts: &mut crate::SemanticFacts,
+) -> Result<CheckedModule, crate::SourceDiagnostic> {
     let paths: BTreeMap<_, _> = imports
         .libraries
         .iter()
@@ -2548,10 +2548,10 @@ pub(crate) fn check_sources_for_editor(
         imports,
         options,
         CheckRoots::Module,
-        Some(EditorContext {
+        Some(AnalysisContext {
             root: root_path,
             body_spans,
-            binding_types,
+            facts,
         }),
         ImportCheck {
             backend: ImportBackend::Automatic,
@@ -2569,11 +2569,11 @@ pub(crate) fn check_sources_for_editor(
         let file = subject
             .and_then(|name| paths.get(name))
             .map_or(root_path, |p| p.as_path());
-        crate::EditorDiagnostic {
+        crate::SourceDiagnostic {
             file: file.to_owned(),
             span: error.span,
             message: crate::bx_import::diagnostic_in_module(error.message, subject),
-            severity: crate::EditorSeverity::Error,
+            severity: crate::DiagnosticSeverity::Error,
         }
     })
 }
@@ -2653,7 +2653,7 @@ fn check_sources_impl(
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
     roots: CheckRoots<'_>,
-    editor: Option<EditorContext<'_>>,
+    analysis: Option<AnalysisContext<'_>>,
     import_check: ImportCheck<'_, impl FnMut(xlsynth::dslx::TypecheckedModule)>,
 ) -> Result<Option<CheckedModule>, CheckFailure> {
     let (mut tests, function_root) = match roots {
@@ -2793,8 +2793,8 @@ fn check_sources_impl(
         .map(|f| f.name.as_str())
         .collect();
     let mut declarations = Declarations {
-        body_spans: editor.as_ref().map(|e| e.body_spans),
-        observations: RefCell::new(CheckObservations::new(editor.is_some())),
+        body_spans: analysis.as_ref().map(|a| a.body_spans),
+        observations: RefCell::new(CheckObservations::new(analysis.is_some())),
         needs_constexpr_operands: source_patterns::needs_constexpr_operands(
             module,
             tests.is_some(),
@@ -3202,7 +3202,7 @@ fn check_sources_impl(
         &mut blocks,
         &extern_blocks,
         &invariant_harnesses,
-        editor.is_some(),
+        analysis.is_some(),
     )?;
     // Consult the checked helper summaries before finish releases the registry.
     let mut observations = declarations.observations.take();
@@ -3291,8 +3291,8 @@ fn check_sources_impl(
             .collect();
     }
     checked.imports = resolver.finish_with_calls(used.as_ref(), import_check.on_import, session)?;
-    if let Some(editor) = editor {
-        observations.publish(editor, linked, checked.structs(), &module.enums);
+    if let Some(analysis) = analysis {
+        observations.publish(analysis, linked, checked.structs(), &module.enums);
     }
     Ok(Some(checked))
 }
@@ -3303,7 +3303,7 @@ fn check_block_names_and_infer_resets(
     blocks: &mut [CheckedBlock],
     externs: &[ExternBlock],
     invariant_harnesses: &BTreeSet<&str>,
-    for_editor: bool,
+    has_source_spans: bool,
 ) -> Result<(), CheckFailure> {
     let mut resetful: BTreeMap<_, _> = externs
         .iter()
@@ -3344,13 +3344,13 @@ fn check_block_names_and_infer_resets(
             && let Some((name, kind, position)) = fixed_hardware_names(block)
                 .find_map(|(name, kind)| labels.get(name).map(|position| (name, kind, position)))
         {
-            let location = if for_editor {
+            let location = if has_source_spans {
                 String::new()
             } else {
                 format!("{}: ", position.location(block.source.as_ref()))
             };
             let span = block.source.as_ref().and_then(|source| {
-                let start = crate::editor_diagnostic::byte_offset(&source.text, *position)?;
+                let start = crate::source_diagnostic::byte_offset(&source.text, *position)?;
                 source.text[start..]
                     .starts_with("assert!")
                     .then_some(SourceSpan {

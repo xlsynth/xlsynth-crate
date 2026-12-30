@@ -4,31 +4,31 @@
 //! elaborations used to answer inference questions.
 
 use super::{BodyChecker, Declarations};
+use crate::analysis::{FieldSelection, SemanticFacts, SourceDefinition};
 use crate::ast::{BindingName, BodySpans, EnumDef, NodeLocation, Param, StructDef, Type};
 use crate::bx_import::{LinkedSources, library_subject};
-use crate::editor::{EditorBindingTypes, EditorDefinition, EditorFieldSelection};
 use crate::warnings::WarningCollector;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Inputs and outputs that belong to a single editor snapshot.
-pub(super) struct EditorContext<'a> {
+/// Inputs and outputs that belong to one source snapshot.
+pub(super) struct AnalysisContext<'a> {
     pub(super) root: &'a Path,
     pub(super) body_spans: &'a BTreeMap<String, BodySpans>,
-    pub(super) binding_types: &'a mut EditorBindingTypes,
+    pub(super) facts: &'a mut SemanticFacts,
 }
 
 /// Source facts shared by the bodies checked in one declaration graph.
 #[derive(Default)]
 pub(super) struct CheckObservations<'m> {
     pub(super) warnings: WarningCollector<'m>,
-    bindings: Option<EditorObservations<'m>>,
+    bindings: Option<BodyObservations<'m>>,
 }
 
 /// Each module numbers its own tokens. A specialization may be cached by
 /// a discarded attempt, then used later without checking its body again.
 #[derive(Default)]
-struct EditorObservations<'m> {
+struct BodyObservations<'m> {
     modules: BTreeMap<Option<&'m str>, BindingTypes>,
     pending: BTreeMap<String, (&'m str, BindingTypes)>,
     signatures: Vec<BTreeSet<Dependency>>,
@@ -48,7 +48,7 @@ enum Dependency {
     Signature(SignatureCalls),
 }
 
-impl<'m> EditorObservations<'m> {
+impl<'m> BodyObservations<'m> {
     /// Publish a body's own bindings and return the dependencies to visit.
     fn merge_body(&mut self, owner: &'m str, mut types: BindingTypes) -> BTreeSet<Dependency> {
         let calls = std::mem::take(&mut types.callees);
@@ -186,7 +186,7 @@ impl BindingTypes {
 impl CheckObservations<'_> {
     pub(super) fn new(collect_bindings: bool) -> Self {
         Self {
-            bindings: collect_bindings.then(EditorObservations::default),
+            bindings: collect_bindings.then(BodyObservations::default),
             ..Self::default()
         }
     }
@@ -195,7 +195,7 @@ impl CheckObservations<'_> {
     /// entire check has succeeded.
     pub(super) fn publish(
         self,
-        editor: EditorContext<'_>,
+        analysis: AnalysisContext<'_>,
         linked: Option<&LinkedSources>,
         structs: &[StructDef],
         enums: &[EnumDef],
@@ -204,7 +204,7 @@ impl CheckObservations<'_> {
             return;
         };
         let file = |subject: Option<&str>| match subject {
-            None => editor.root,
+            None => analysis.root,
             Some(name) => &linked.expect("qualified library").library_modules[name].path,
         };
         for (subject, types) in bindings.modules {
@@ -216,7 +216,7 @@ impl CheckObservations<'_> {
                         Some(FieldOrigin::Bx {
                             subject,
                             name_token,
-                        }) => Some(EditorDefinition {
+                        }) => Some(SourceDefinition {
                             file: file(subject.as_deref()).to_owned(),
                             name_token,
                         }),
@@ -225,16 +225,14 @@ impl CheckObservations<'_> {
                     };
                     Some((
                         token,
-                        EditorFieldSelection {
+                        FieldSelection {
                             definition,
                             ty: field.ty,
                         },
                     ))
                 })
                 .collect();
-            editor
-                .binding_types
-                .insert(file(subject), types.locals, fields);
+            analysis.facts.insert(file(subject), types.locals, fields);
         }
         // Concrete structs retain the template's location, even when the
         // checked name includes type or value arguments. Enums use their
@@ -245,7 +243,7 @@ impl CheckObservations<'_> {
             .chain(enums.iter().map(|d| (&d.name, &d.location)));
         for (name, location) in definitions {
             if let Some(site) = location.as_ref() {
-                editor.binding_types.insert_definition(
+                analysis.facts.insert_definition(
                     name,
                     file(library_subject(name)),
                     site.name_token,
@@ -333,7 +331,7 @@ impl Declarations<'_> {
 }
 
 impl<'m> BodyChecker<'_, 'm> {
-    /// Track nominal witnesses only when collecting editor observations.
+    /// Track nominal witnesses only when collecting source observations.
     pub(super) fn observes_bindings(&self) -> bool {
         self.decls.observations.borrow().bindings.is_some()
     }

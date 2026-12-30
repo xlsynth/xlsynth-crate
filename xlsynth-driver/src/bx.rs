@@ -600,17 +600,13 @@ fn with_bx_source<T>(
             .unwrap_or("design");
         empty_package(name)
     };
-    let mut paths = get_dslx_search_paths(matches, config);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && !paths.iter().any(|p| p == parent)
-    {
-        paths.push(parent.to_path_buf());
-    }
+    let paths = get_dslx_search_paths(matches, config);
     let stdlib = get_dslx_stdlib_path(matches, config);
     let imports = ImportOptions {
         dslx_stdlib_path: stdlib.as_deref().map(Path::new),
         additional_search_paths: paths.iter().map(PathBuf::as_path).collect(),
-    };
+    }
+    .with_source_parent(path);
     let warnings_as_errors = matches
         .get_one::<bool>("warnings-as-errors")
         .copied()

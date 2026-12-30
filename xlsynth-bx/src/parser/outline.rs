@@ -412,7 +412,7 @@ pub(super) fn outline_from_tokens<'s>(source: &'s str, tokens: Vec<Token<'s>>) -
         needs_body_source: false,
         source,
         last_error: Default::default(),
-        editor_spans: None,
+        diagnostic_body_spans: None,
         locations: None,
         diagnostic_source: None,
         dialect: Dialect::Dslx,

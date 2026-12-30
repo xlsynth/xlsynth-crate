@@ -14,9 +14,9 @@ mod native_files;
 mod type_graph;
 
 use super::runfiles::XlsRunfiles;
+use crate::analysis::SourceLookup;
 use crate::ast::{StructDef, StructParametricKind, Type, UsePath};
 use crate::check::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
-use crate::editor::EditorFiles;
 use crate::parser::outline::{
     BitDerives, ImportedTypeDeclarations, WrittenStructTemplate, outline_import,
 };
@@ -160,7 +160,7 @@ struct ModuleSearch<'a> {
     stdlib: &'a Path,
     roots: &'a [&'a Path],
     runfiles: OnceCell<XlsRunfiles>,
-    editor: Option<&'a EditorFiles<'a>>,
+    lookup: Option<&'a dyn SourceLookup>,
 }
 
 /// A session freezes DSLX lookup decisions (including absent use leaves) and
@@ -191,13 +191,13 @@ impl<'a> ModuleSearch<'a> {
             stdlib,
             roots,
             runfiles: OnceCell::new(),
-            editor: None,
+            lookup: None,
         }
     }
 
     fn exists(&self, path: &Path, is_bx: bool) -> bool {
-        self.editor
-            .map_or_else(|| path.exists(), |editor| editor.probe(path, is_bx))
+        self.lookup
+            .map_or_else(|| path.exists(), |lookup| lookup.probe(path, is_bx))
     }
 
     /// Look up a dotted module subject using the native DSLX search order.
@@ -358,9 +358,9 @@ impl<'a> DslxSourceLoader<'a> {
         Some((path, member))
     }
 
-    /// Include unsaved BX files in lookup and record all dependencies probed.
-    pub(crate) fn set_editor_files(&mut self, editor: &'a EditorFiles<'a>) {
-        self.locator.search.editor = Some(editor);
+    /// Include BX overlays and, during analysis, record dependency probes.
+    pub(crate) fn set_source_lookup(&mut self, lookup: &'a dyn SourceLookup) {
+        self.locator.search.lookup = Some(lookup);
     }
 
     pub(crate) fn bx_file(&self, subject: &str) -> Option<PathBuf> {

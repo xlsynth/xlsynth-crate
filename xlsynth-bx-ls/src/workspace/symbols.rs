@@ -186,7 +186,7 @@ fn lsp_kind(kind: DeclarationKind) -> SymbolKind {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
-    use xlsynth_bx::{ImportOptions, check_editor_source};
+    use xlsynth_bx::{ImportOptions, analyze_source};
 
     #[test]
     fn navigation_reuses_the_checked_source_map_even_after_errors() {
@@ -196,8 +196,7 @@ mod tests {
             "fn f() -> u8 { true }",
             "fn f() -> u8 { u8:1 } fn unfinished(",
         ] {
-            let check =
-                check_editor_source(text, path, &ImportOptions::default(), &BTreeMap::new());
+            let check = analyze_source(text, path, &ImportOptions::default(), &BTreeMap::new());
             let locations = match &check.parsed {
                 Ok(tree) => Arc::clone(&tree.locations),
                 Err(error) => Arc::clone(error.locations.as_ref().expect("partial parse")),

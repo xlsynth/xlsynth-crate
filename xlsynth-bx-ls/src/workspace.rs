@@ -18,8 +18,8 @@ use lsp_types::{
 };
 use serde::Deserialize;
 use xlsynth_bx::{
-    EditorBindingTypes, EditorDiagnostic, EditorDiskInputs, EditorSeverity, ImportOptions,
-    check_editor_source, editor_file_identity,
+    DiagnosticSeverity as BxSeverity, ImportInputs, ImportOptions, SemanticFacts, SourceDiagnostic,
+    analyze_source, source_file_identity,
 };
 
 /// Search paths supplied by the editor at initialization.
@@ -72,8 +72,8 @@ struct Document {
 struct CheckedSources {
     root: symbols::SourceSnapshot,
     imports: BTreeMap<PathBuf, (String, symbols::SourceSnapshot)>,
-    binding_types: EditorBindingTypes,
-    disk_inputs: EditorDiskInputs,
+    facts: SemanticFacts,
+    import_inputs: ImportInputs,
 }
 
 impl CheckedSources {
@@ -213,7 +213,7 @@ impl Workspace {
     pub(crate) fn recheck(&mut self, uris: &[Url]) -> Vec<PublishDiagnosticsParams> {
         let mut changed = BTreeSet::new();
         for path in uris.iter().filter_map(file_path) {
-            changed.insert(editor_file_identity(&path));
+            changed.insert(source_file_identity(&path));
             changed.insert(path);
         }
         if changed.is_empty() {
@@ -226,13 +226,13 @@ impl Workspace {
                 continue;
             }
             let checked = self.settings.with_imports(&self.folders, path, |options| {
-                check_editor_source(&self.texts[path], path, options, &self.texts)
+                analyze_source(&self.texts[path], path, options, &self.texts)
             });
             // Imported signatures can change the grammar of an unchanged root.
             let sources = CheckedSources {
                 root: symbols::SourceSnapshot::new(checked.parsed),
-                binding_types: checked.binding_types,
-                disk_inputs: checked.disk_inputs,
+                facts: checked.facts,
+                import_inputs: checked.import_inputs,
                 imports: checked
                     .imports
                     .into_iter()
@@ -319,10 +319,10 @@ impl Workspace {
 /// Convert each checked file's byte spans against the text used for this check.
 /// Open roots retain these LSP diagnostics across edits to unrelated documents.
 fn render_diagnostics(
-    diagnostics: Vec<EditorDiagnostic>,
+    diagnostics: Vec<SourceDiagnostic>,
     texts: &BTreeMap<PathBuf, String>,
 ) -> BTreeMap<PathBuf, Vec<Diagnostic>> {
-    let mut by_file = BTreeMap::<PathBuf, Vec<EditorDiagnostic>>::new();
+    let mut by_file = BTreeMap::<PathBuf, Vec<SourceDiagnostic>>::new();
     for diagnostic in diagnostics {
         by_file
             .entry(diagnostic.file.clone())
@@ -364,8 +364,8 @@ fn render_diagnostics(
                     Diagnostic {
                         range,
                         severity: Some(match d.severity {
-                            EditorSeverity::Error => DiagnosticSeverity::ERROR,
-                            EditorSeverity::Warning => DiagnosticSeverity::WARNING,
+                            BxSeverity::Error => DiagnosticSeverity::ERROR,
+                            BxSeverity::Warning => DiagnosticSeverity::WARNING,
                         }),
                         source: Some("bx".into()),
                         message: d.message,

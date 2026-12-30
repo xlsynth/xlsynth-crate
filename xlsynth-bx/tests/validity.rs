@@ -6,8 +6,8 @@ use xlsynth_bx::invariant_prover::{
     InvariantMode, InvariantQueryResult, InvariantResult, check_invariant,
 };
 use xlsynth_bx::{
-    ImportOptions, ResetBehavior, ast::Type, check::ValidityRoot, check_editor_source,
-    check_module, check_source_with_options, compile, empty_package, lower_module, parse_module,
+    ImportOptions, ResetBehavior, analyze_source, ast::Type, check::ValidityRoot, check_module,
+    check_source_with_options, compile, empty_package, lower_module, parse_module,
 };
 use xlsynth_pir::{
     IrValue,
@@ -358,7 +358,7 @@ fn invalid_paths_report_the_offending_source_range() {
         ),
     ] {
         let source = format!("{DELAY}prove_validity!(delay2, {{ {rules} }});");
-        let checked = check_editor_source(
+        let checked = analyze_source(
             &source,
             Path::new("delay.bx"),
             &ImportOptions::default(),
