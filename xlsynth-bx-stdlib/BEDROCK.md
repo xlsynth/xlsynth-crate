@@ -179,6 +179,19 @@ The [BX invariants](tests/flow_burst_mux_invariant.bx) check ownership and selec
 
 All three transitions use the [same burst core](modules/flow_burst_mux_core.x). If you embed selected DSLX sources, include `FLOW_BURST_MUX_CORE_DSLX`.
 
+### Stable fixed-priority bursts
+
+[`br_flow_burst_mux_fixed_stable<N, W, REGISTER_POP_READY>`](modules/flow_burst_mux_fixed_stable_block.bx) feeds the [fixed burst mux](modules/flow_burst_mux_fixed.x) into the [stable output stage](modules/flow_mux_core_stable.x). A beat pushed into an empty buffer appears one cycle later. While stalled, `pop_valid`, `pop_last` and `pop_data` stay unchanged until the beat pops or reset empties the buffer.
+
+**A burst ends when the buffer accepts the last beat, not when the consumer pops it.** In the [clocked example](tests/flow_burst_mux_fixed_stable_test.bx), lane two pauses while lane zero waits. Only two can use any available space. Once two's last beat enters the buffer, zero can start a new burst even if that last beat is still waiting to pop.
+
+- With `REGISTER_POP_READY = false` (default), a single output slot can accept a replacement on the cycle it pops.
+- With `REGISTER_POP_READY = true`, a skid slot can accept a second beat behind a stalled head. A full buffer cannot accept on the cycle it pops. There is no combinational path from `pop_ready` to `push_ready`.
+
+The lane count `N` and word width `W` must be positive and default to one. The [DSLX state](modules/flow_burst_mux_fixed_stable.x) has `N` hold bits plus `W + 2` bits per slot for data, last and occupancy. Initialize `hold` and `buffer.pop_valid` to zero and, when present, `buffer.buffer_ready` to one. Synchronous reset restores these controls. The payload registers are not reset and can still capture on the reset edge.
+
+The [DSLX contract](tests/flow_burst_mux_fixed_stable_contract.x) and [BX invariants](tests/flow_burst_mux_fixed_stable_invariant.bx) check ownership, the full ready mask and the FIFO order of last and data in both modes. The [two-copy proof](tests/flow_burst_mux_validity.bx) also checks that an idle lane cannot affect an occupied skid slot.
+
 ### Least recently used selection
 
 The [LRU transition](modules/flow_mux_lru.x) moves the accepted lane behind all peers. Since reset or its last transfer, a lane can lose at most `N - 1` pops to rivals while valid. Stalls and gaps in its requests preserve the count. A continuously valid lane therefore transfers by the `N`th cycle with `pop_ready` high, assuming no intervening reset. The [DSLX contracts](tests/flow_mux_lru_contract.x) and [BX invariants](tests/flow_mux_lru_invariant.bx) check the full ready mask, the live word and the service bound. In the [three-lane test](tests/flow_mux_lru_test.bx), a new lane preempts the stalled offer and another arrives just as ready returns. Lane two then wins the third pop after two competing transfers.

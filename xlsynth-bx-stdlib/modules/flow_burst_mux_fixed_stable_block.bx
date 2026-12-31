@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_burst_mux_fixed_stable::{Output, State, transfer};
+use flow_mux_core_stable;
+
+// Expose the before-state for induction. Reset releases the owner and
+// empties both slots, but does not gate enabled writes of last and data.
+pub block flow_burst_mux_fixed_stable_core<N: u32, W: u32, REGISTER_POP_READY: bool>
+    (clk, push_valid: bits[N], push_last: bits[N], push_data: bits[W][N], pop_ready: bool)
+    -> (State<N, W, REGISTER_POP_READY>, Output<N, W>) {
+    reg hold: bits[N] = 0;
+    reg pop_valid: bool = false;
+    reg pop_data: bits[W + 1];
+    reg buffer_ready: bits[REGISTER_POP_READY as u32] = true as bits[REGISTER_POP_READY as u32];
+    reg skid_data: bits[(W + 1) * (REGISTER_POP_READY as u32)];
+    let buffer = flow_mux_core_stable::State<{W + 1}, REGISTER_POP_READY> {
+        pop_valid, pop_data, buffer_ready, skid_data
+    };
+    let state = State<N, W, REGISTER_POP_READY> { hold, buffer };
+    let (output, next) = transfer<N, W, REGISTER_POP_READY>(
+        state, push_valid, push_last, push_data, pop_ready);
+    hold := next.hold;
+    pop_valid := next.buffer.pop_valid;
+    pop_data := next.buffer.pop_data;
+    buffer_ready := next.buffer.buffer_ready;
+    skid_data := next.buffer.skid_data;
+    (state, output)
+}
+
+// REGISTER_POP_READY adds a skid slot and cuts the combinational path
+// from pop_ready to push_ready. Both modes register the output.
+pub block br_flow_burst_mux_fixed_stable
+    <N: u32 = {1}, W: u32 = {1}, REGISTER_POP_READY: bool = {false}>
+    (clk, push_valid: bits[N], push_last: bits[N], push_data: bits[W][N], pop_ready: bool)
+    -> Output<N, W> {
+    let (_, output) = flow_burst_mux_fixed_stable_core<N, W, REGISTER_POP_READY>(
+        push_valid, push_last, push_data, pop_ready);
+    output
+}
