@@ -63,15 +63,32 @@ child(x: i8, current: ptr, context: ptr, next: ptr, event_base: i32) -> i8
 
 - `top` is a stateful top-level block. It writes outputs into
   `result` and register updates into `next`.
-- [`forward`](../src/internal_abi/tests.rs) takes a one-bit input and calls a
+- [`forward`](../src/call_abi/tests.rs) takes a one-bit input and calls a
   function containing a cover. It forwards the context even though it has
   no event sites of its own.
 - `child` is a retained stateful block with a local cover and one eight-bit
   output. Two instances can share this code while receiving different
   state pointers and event bases.
 
-For pointer-table calls, compare `compiled_function_signature` and
-`emit_pointer_table_call` in [lib.rs](../src/lib.rs). For
-direct calls, compare `InternalCallAbi::signature` and `emit_call` in
-[internal_abi.rs](../src/internal_abi.rs). `EntryBuffers::bind` decodes
-the trailing arguments for both conventions.
+## How the compiler represents a call
+
+The [ABI types](../src/call_abi.rs) describe the same signature in two directions.
+
+- `FunctionCallAbi` maps PIR parameters and a single result to native locations.
+- `BlockCallAbi` maps ports in declaration order, registers in elaborated snapshot order, and private write samples. For an ordinary register, the mapping identifies the current bank, the next-state pointer and a common byte offset. Deferred RAM has only a current address because the runtime commits the write.
+- `NativeCallAbi` lists each argument and return in native order, including its role, scalar carrier or buffer size and alignment. A packed bank also lists its registers and their byte offsets.
+
+For example, `child` above reads input port 0 by value from argument 0.
+It reads a register at an offset from argument 1 and writes its next value
+at the same offset from argument 3. Output port 0 uses native return 0.
+The inverse mapping identifies argument 2 as the execution context and
+argument 4 as the event base.
+
+The [entry and internal builders](../src/call_abi/plan.rs) construct both
+directions together. Scratch offsets are relative to the start of a shared
+allocation. Each signature describes the prefix allocated through that body
+in callee-first order. The entry also accounts for any memoization storage.
+
+[Cranelift lowering](../src/call_abi/lowering.rs) declares the native
+signature, assembles calls, and binds parameters and stores using those
+locations. JIT and AOT compilation use the same descriptors.

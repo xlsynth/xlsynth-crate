@@ -8,9 +8,13 @@ use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 
+use super::{
+    ArgumentId, BufferRequirements, CallAbi, InputBuffer, InputLocation, InputSource,
+    NativeArgument, OutputDestination, OutputLocation,
+};
 use crate::{
     Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler,
-    capture_prepared_clif, compile_package_aot,
+    capture_prepared_clif, compile_package_aot, plan_reachable_functions,
 };
 
 /// Skip call-site optimizations while using the normal signature and scratch
@@ -49,6 +53,69 @@ top fn f(seed: bits[5] id=14, data: bits[65] id=15, key: bits[64] id=16) -> bits
     let package = Parser::new(ir)
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
+    let plans = plan_reachable_functions(
+        Some(&package),
+        Body::Function(package.get_top_fn().unwrap()),
+        NodeSchedule::PressureAware,
+    )?;
+    let CallAbi::Function(top) = &plans.plans["f"].abi else {
+        panic!("expected function")
+    };
+    let [
+        NativeArgument::InputTable(inputs),
+        NativeArgument::OutputBuffer {
+            destination: OutputDestination::FunctionResult,
+            requirements,
+        },
+        NativeArgument::Scratch(scratch),
+        NativeArgument::Context,
+    ] = top.native.arguments.as_slice()
+    else {
+        panic!("unexpected entry signature")
+    };
+    assert!(top.native.returns.is_empty());
+    assert_eq!(
+        *requirements,
+        BufferRequirements {
+            byte_count: 2,
+            alignment: 2
+        }
+    );
+    assert_eq!(scratch.byte_count, 0);
+    assert_eq!(top.result, OutputLocation::ByPointer(ArgumentId(1)));
+    assert_eq!(inputs.len(), 3);
+    for (index, input) in inputs.iter().enumerate() {
+        assert_eq!(
+            top.parameters[index],
+            InputLocation::PointerTableEntry {
+                argument: ArgumentId(0),
+                index,
+            }
+        );
+        assert_eq!(
+            *input,
+            InputBuffer::Value {
+                source: InputSource::FunctionArgument(index),
+                requirements: (&plans.plans["f"].param_layouts[index]).into(),
+            }
+        );
+    }
+    let CallAbi::Function(mix) = &plans.plans["mix"].abi else {
+        panic!("expected internal function")
+    };
+    assert_eq!(
+        mix.parameters,
+        [
+            InputLocation::ByValue(ArgumentId(0)),
+            InputLocation::ByPointer(ArgumentId(1)),
+            InputLocation::ByValue(ArgumentId(2)),
+        ]
+    );
+    assert_eq!(mix.result, OutputLocation::NativeReturnValue(0));
+    assert_eq!(
+        mix.native.returns[0].destination,
+        OutputDestination::FunctionResult
+    );
     let compiler = compile_retained(&package)?;
     assert_eq!(compiler.scratch_byte_count(), 0);
     for (seed, data, key) in [

@@ -96,6 +96,7 @@ pub(super) fn plan(
         remaining -= bytes;
         sites += 1;
     }
+    cycle.abi.set_entry_scratch_size(planned.scratch_byte_count);
     sites
 }
 

@@ -62,10 +62,10 @@ pub enum CompiledBlockError {
 pub(super) struct LoweredBlock {
     /// Only the entry owns the set of shared definitions.
     pub(super) children: HashMap<String, LoweredBlock>,
-    pub(super) stateful: bool,
+    pub(super) input_count: usize,
+    pub(super) output_count: usize,
     pub(super) param_layouts: Vec<NativeValueLayout>,
-    /// Argument index and byte offset for each port and register read.
-    pub(super) sources: Vec<(usize, usize)>,
+    pub(super) registers: Vec<PackedRegister>,
     pub(super) next: Vec<NodeRef>,
     pub(super) graph: BlockEvalGraph,
     pub(super) events: BlockEventLayout,
@@ -73,7 +73,13 @@ pub(super) struct LoweredBlock {
     pub(super) stores: HashMap<NodeRef, Vec<Store>>,
 }
 
-/// Byte offset into one of the block's private output allocations.
+/// Offset in the ordinary or deferred register bank, before ABI assignment.
+pub(super) struct PackedRegister {
+    pub offset: usize,
+    pub deferred: bool,
+}
+
+/// Logical result or register index. The ABI determines its physical location.
 #[derive(Clone, Copy)]
 pub(super) enum Store {
     Result(usize),

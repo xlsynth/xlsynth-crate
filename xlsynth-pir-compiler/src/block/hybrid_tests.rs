@@ -10,6 +10,10 @@ use xlsynth_pir::ir_eval::AssertionFailure;
 use xlsynth_pir::ir_parser::Parser;
 
 use super::{BlockCompilation, CompiledBlockError, callees};
+use crate::call_abi::{
+    ArgumentId, CallAbi, InputBuffer, InputLocation, InputSource, NativeArgument,
+    OutputDestination, OutputLocation, RegisterStorage,
+};
 use crate::{Body, NativeValueLayout, NodeSchedule, plan_reachable_functions};
 
 /// Both state pointers travel directly, regardless of register count.
@@ -53,6 +57,70 @@ top block dut(clk: clock, x: bits[1]) {
         assert_eq!(compilation.retained.len(), 1);
         let mut inspect = BlockCompilation::prepare(&package, "dut")?;
         let top = inspect.lower_blocks()?.top;
+        let planned = plan_reachable_functions(
+            Some(&inspect.package),
+            Body::Block(&top),
+            NodeSchedule::Interpreter,
+        )?;
+        let entry = &planned.plans["dut"].abi;
+        let CallAbi::Block(root) = entry else {
+            panic!("expected block entry")
+        };
+        let [
+            NativeArgument::InputTable(inputs),
+            NativeArgument::PackedOutputBuffer { fields, .. },
+            NativeArgument::Scratch(_),
+            NativeArgument::Context,
+            NativeArgument::NextState(next),
+        ] = root.native.arguments.as_slice()
+        else {
+            panic!("unexpected entry signature")
+        };
+        assert!(fields.is_empty());
+        assert_eq!(
+            root.input_ports,
+            [InputLocation::PointerTableEntry {
+                argument: ArgumentId(0),
+                index: 0
+            }]
+        );
+        let [
+            InputBuffer::Value {
+                source: InputSource::InputPort(0),
+                ..
+            },
+            InputBuffer::CurrentState(current),
+        ] = inputs.as_slice()
+        else {
+            panic!("expected one port and the current state")
+        };
+        assert_eq!(current, next);
+        assert_eq!(current.fields.len(), 2 * count + 1);
+        for (i, field) in current.fields.iter().enumerate() {
+            assert_eq!(field.register_index, i);
+            assert_eq!(
+                root.registers[i],
+                RegisterStorage::Separate {
+                    current: InputLocation::PointerTableEntry {
+                        argument: ArgumentId(0),
+                        index: 1
+                    },
+                    next: ArgumentId(4),
+                    offset: field.offset,
+                }
+            );
+        }
+        let CallAbi::Block(leaf) = &planned.plans["leaf"].abi else {
+            panic!("expected retained block")
+        };
+        assert!(matches!(
+            leaf.native.arguments.as_slice(),
+            [
+                NativeArgument::InputBuffer(InputBuffer::CurrentState(_)),
+                NativeArgument::NextState(_)
+            ]
+        ));
+        assert!(leaf.native.returns.is_empty());
         let mut offsets = Vec::new();
         for node in &top.graph.nodes {
             if let NodePayload::Invoke { operands, .. } = &node.payload {
@@ -60,8 +128,14 @@ top block dut(clk: clock, x: bits[1]) {
                     panic!("each leaf should receive only its state pointer");
                 };
                 let index = top.graph.params.iter().position(|n| n == source).unwrap();
-                let (param, offset) = top.sources[index];
-                assert_eq!(param, 1);
+                let (param, offset) = entry.source(index);
+                assert_eq!(
+                    param,
+                    InputLocation::PointerTableEntry {
+                        argument: ArgumentId(0),
+                        index: 1
+                    }
+                );
                 offsets.push(offset);
             }
         }
@@ -274,10 +348,63 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
         Body::Block(&top),
         NodeSchedule::Interpreter,
     )?;
-    for name in ["leaf", "pair"] {
-        assert!(planned.plans[name].internal_abi.is_some());
-        assert!(planned.plans[name].takes_event_base);
+    for (name, output_count) in [("leaf", 2), ("pair", 1)] {
+        let CallAbi::Block(abi) = &planned.plans[name].abi else {
+            panic!("expected retained block")
+        };
+        assert!(matches!(
+            abi.native.arguments.as_slice(),
+            [
+                NativeArgument::Scalar {
+                    source: InputSource::InputPort(0),
+                    ..
+                },
+                NativeArgument::Scalar {
+                    source: InputSource::InputPort(1),
+                    ..
+                },
+                NativeArgument::Scalar {
+                    source: InputSource::InputPort(2),
+                    ..
+                },
+                NativeArgument::InputBuffer(InputBuffer::CurrentState(_)),
+                NativeArgument::Scratch(_),
+                NativeArgument::Context,
+                NativeArgument::NextState(_),
+                NativeArgument::EventBase,
+            ]
+        ));
+        assert_eq!(abi.output_ports.len(), output_count);
+        assert_eq!(abi.native.returns.len(), output_count);
+        for i in 0..output_count {
+            assert_eq!(abi.output_ports[i], OutputLocation::NativeReturnValue(i));
+            assert_eq!(
+                abi.native.returns[i].destination,
+                OutputDestination::OutputPort(i)
+            );
+        }
     }
+    let CallAbi::Block(root) = &planned.plans["dut"].abi else {
+        panic!("expected entry block")
+    };
+    assert_eq!(
+        root.output_ports,
+        [OutputLocation::BufferOffset {
+            argument: ArgumentId(1),
+            offset: 0
+        }]
+    );
+    assert!(!root.write_samples.is_empty());
+    assert!(matches!(
+        root.registers[0],
+        RegisterStorage::DeferredRam {
+            current: InputLocation::PointerTableEntry {
+                argument: ArgumentId(0),
+                index: 4
+            },
+            offset: 0
+        }
+    ));
     let code = compilation.compile()?;
     // Only the leaf needs scratch for its two-element array. The intermediate
     // block must still pass that pointer on, and both outputs return directly.
