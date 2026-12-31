@@ -56,6 +56,29 @@ To see the bound, consider one rival. While the waiting lane has no credit, the 
 
 ## Flow registers and buffers
 
+### Native BX payloads
+
+The [four flow registers](modules/flow_reg.bx) and the [flop-array FIFO](modules/fifo_flops_typed.bx) can store a payload of type `T` directly. Reset empties the stages without resetting the payload. No bit conversions, derives or zero value are required. For example, the [clocked tests](tests/typed_payload_test.bx) use a packet containing a sparse enum with no zero member.
+
+Import the modules and qualify the block names to distinguish them from the similarly named DSLX modules. BX can infer `T` from `push_data` or take it explicitly:
+
+```text
+use flow_reg as flow;
+use fifo_flops_typed as fifo;
+
+struct Packet { tag: u8, samples: s16[2] }
+
+block buffered(clk, valid: bool, packet: Packet, ready: bool) -> (bool, bool, Packet) {
+    let fifo_ready: bool;
+    let stage = flow::flow_reg_fwd(valid, packet, fifo_ready);
+    let q = fifo::fifo_flops<Packet, 8>(stage.pop_valid, stage.pop_data, ready);
+    fifo_ready = q.push_ready;
+    (stage.push_ready, q.pop_valid, q.pop_data)
+}
+```
+
+Choose `flow_reg_none<T>`, `flow_reg_fwd<T>`, `flow_reg_rev<T>` or `flow_reg_both<T>` for the same timing as the respective `br_flow_reg_*` block below. Each returns `push_ready`, `pop_valid` and `pop_data: T`. The [equivalence proof](tests/flow_reg_typed_invariant.bx) compares both handshakes and every valid payload, including stalled words, for one-bit and byte payloads.
+
 ### Single-word transfers
 
 In [`br_flow_reg_fwd`](modules/flow_reg_fwd_block.bx), a stalled word remains observable. While `pop_valid = 1` and `pop_ready = 0`, the consumer can still see `pop_data` and expects it to stay known and stable. The register can accept a replacement on the same cycle it pops. Reset clears validity, but an enabled payload still captures. [Forward transition](modules/flow_reg_fwd.x) · [Clocked handshake invariant](tests/flow_reg_fwd_invariant.bx)
@@ -244,6 +267,8 @@ The [receiver invariant](tests/credit_receiver_invariant.bx) compares every port
 
 The single-clock [`br_fifo_flops<D, W, BYPASS, REGISTER_POP>`](modules/fifo_flops_block.bx) uses one flop array with combinational reads. Capacity is always `D >= 2`. A full FIFO rejects a push even on a pop. The table counts cycles from a push into an empty FIFO to the first assertion of `pop_valid`.
 
+For [native BX payloads](#native-bx-payloads), use `fifo_flops<T, D, BYPASS, REGISTER_POP>`. The defaults are depth two, bypass enabled and an unregistered pop. The ring stores `T` directly. With `REGISTER_POP`, a forward flow register holds the head and the ring stores the remaining words.
+
 | `BYPASS` | `REGISTER_POP` | Flop-array rows | First valid pop |
 |---|---|---|---|
 | true | false (default) | D | Same cycle |
@@ -253,7 +278,7 @@ The single-clock [`br_fifo_flops<D, W, BYPASS, REGISTER_POP>`](modules/fifo_flop
 
 With registered outputs and no bypass, `empty` can be low a cycle before `pop_valid` goes high. This also happens when a push replaces the last word on a pop. With registered outputs and bypass, the registered head replaces one backing row, leaving a single row at depth two.
 
-Reset empties the queue at the edge. Current handshakes and status projections stay live, and enabled writes to the array and head payload still happen. The [two-copy FIFO invariant](tests/fifo_flops_invariant.bx) relates the registered head and every occupied row to an independent queue. It checks all status and handshake outputs, valid data even during a stall, and that `D` consecutive ready cycles with no pushes drain the FIFO. [DSLX contract](tests/fifo_flops_contract.x) · [Clocked timing tests](tests/fifo_flops_test.bx)
+Reset empties the queue at the edge. Current handshakes and status projections stay live, and enabled writes to the array and head payload still happen. The [FIFO invariant](tests/fifo_flops_invariant.bx) relates two width-based copies and the native FIFO to an independent queue. Across all four modes it checks that all status and handshake outputs agree, valid data agrees even during a stall, and `D` consecutive ready cycles with no pushes drain the FIFO. [DSLX contract](tests/fifo_flops_contract.x) · [Clocked timing tests](tests/fifo_flops_test.bx)
 
 ### Flop-array FIFO with push credits
 

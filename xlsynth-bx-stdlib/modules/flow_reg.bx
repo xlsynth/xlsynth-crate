@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// The payload is significant whenever pop_valid is high, even during a stall.
+// Only handshake state resets. No stage needs a zero or bit encoding for T.
+pub struct Output<T> { push_ready: bool, pop_valid: bool, pop_data: T }
+
+// Both fall-through stages bypass an empty slot. With registered ready a
+// full slot cannot accept a replacement until the cycle after the pop.
+// Expose occupancy for induction: pop_valid alone can also mean bypass.
+pub block bypass_core<T, REGISTER_PUSH: bool>
+    (clk, push_valid: bool, push_data: T, pop_ready: bool) -> (bool, Output<T>) {
+    reg empty: bool = true;
+    reg data: T;
+    let push_ready = const if REGISTER_PUSH { empty } else { empty || pop_ready };
+    let capture = push_ready && push_valid && (!empty || !pop_ready);
+    empty := (empty || pop_ready) && !capture;
+    if capture { data := push_data; }
+    let pop_data = if empty { push_data } else { data };
+    (!empty, Output<T> { push_ready, pop_valid: !empty || push_valid, pop_data })
+}
+
+// One entry with combinational paths in both handshake directions.
+pub block flow_reg_none<T>(clk, push_valid: bool, push_data: T, pop_ready: bool) -> Output<T> {
+    let (_, output) = bypass_core<T, false>(push_valid, push_data, pop_ready);
+    output
+}
+
+// One skid slot, with registered push_ready and combinational empty bypass.
+pub block flow_reg_rev<T>(clk, push_valid: bool, push_data: T, pop_ready: bool) -> Output<T> {
+    let (_, output) = bypass_core<T, true>(push_valid, push_data, pop_ready);
+    output
+}
+
+// Register the pop side. A pop can make room for a new word on the same edge.
+pub block flow_reg_fwd<T>(clk, push_valid: bool, push_data: T, pop_ready: bool) -> Output<T> {
+    reg valid: bool = false;
+    reg data: T;
+    let push_ready = !valid || pop_ready;
+    if push_ready { valid := push_valid; }
+    if push_ready && push_valid { data := push_data; }
+    Output<T> { push_ready, pop_valid: valid, pop_data: data }
+}
+
+// When push_ready is low the skid slot holds a second word. Expose it so
+// induction can compare it with the width-based implementation before it pops.
+pub block both_core<T>(clk, push_valid: bool, push_data: T, pop_ready: bool) -> (T, Output<T>) {
+    let ready: bool;
+    let skid = flow_reg_rev(push_valid, push_data, ready);
+    let head = flow_reg_fwd(skid.pop_valid, skid.pop_data, pop_ready);
+    ready = head.push_ready;
+    (skid.pop_data, Output<T> { push_ready: skid.push_ready, ..head })
+}
+
+// Two entries with both directions registered.
+pub block flow_reg_both<T>(clk, push_valid: bool, push_data: T, pop_ready: bool) -> Output<T> {
+    let (_, output) = both_core(push_valid, push_data, pop_ready);
+    output
+}

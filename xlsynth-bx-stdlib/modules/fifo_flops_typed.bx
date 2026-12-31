@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_flops::ram_depth;
+use flow_reg;
+use ram_addr_decoder::addr_width;
+
+// Same handshakes and status projections as br_fifo_flops, with a native payload.
+pub struct Output<T, D: u32> {
+    push_ready: bool,
+    pop_valid: bool,
+    pop_data: T,
+    full: bool,
+    full_next: bool,
+    slots: bits[ceillog2(D + 1)],
+    slots_next: bits[ceillog2(D + 1)],
+    empty: bool,
+    empty_next: bool,
+    items: bits[ceillog2(D + 1)],
+    items_next: bits[ceillog2(D + 1)],
+}
+
+// Expose the backing rows for induction, including words behind a stalled head.
+pub struct Ring<T, R: u32> {
+    rd: bits[addr_width(R)],
+    wr: bits[addr_width(R)],
+    mem: T[R],
+}
+
+// The optional forward stage holds the oldest word. Count the remaining
+// words separately so an empty ring can bypass into a retiring head.
+pub block fifo_flops_core<T, D: u32, BYPASS: bool, REGISTER_POP: bool,
+                          R: u32 = {ram_depth(D, BYPASS, REGISTER_POP)}, C: u32 = {ceillog2(D + 1)}>
+    (clk, push_valid: bool, push_data: T, pop_ready: bool) -> (Ring<T, R>, Output<T, D>) {
+    const_assert!(D >= 2 && R == ram_depth(D, BYPASS, REGISTER_POP));
+    reg buffered: bits[C] = 0;
+    reg rd: bits[addr_width(R)] = 0;
+    reg wr: bits[addr_width(R)] = 0;
+    reg mem: T[R];
+
+    // Without bypass there is no path from push_valid or push_data to pop.
+    let stored = buffered != 0;
+    let front = mem[rd];
+    let (valid, data) = const if BYPASS {
+        (stored || push_valid, if stored { front } else { push_data })
+    } else {
+        (stored, front)
+    };
+    let head = const if REGISTER_POP {
+        flow_reg::flow_reg_fwd(valid, data, pop_ready)
+    } else {
+        flow_reg::Output<T> { push_ready: pop_ready, pop_valid: valid, pop_data: data }
+    };
+
+    // A full FIFO cannot accept a replacement on the pop edge. An empty
+    // ring can always accept a push, even with a stalled head (D >= 2).
+    let capacity = D as bits[C];
+    let items = const if REGISTER_POP { buffered + (head.pop_valid as bits[C]) } else { buffered };
+    let full = items == capacity;
+    let push = push_valid && !full;
+    let pop = head.pop_valid && pop_ready;
+    let items_next = items + (push as bits[C]) - (pop as bits[C]);
+    let read = stored && head.push_ready;
+    let write = push && !(BYPASS && !stored && head.push_ready);
+    let last = (R - 1) as bits[addr_width(R)];
+    buffered := buffered + (write as bits[C]) - (read as bits[C]);
+    if read { rd := if rd == last { 0 } else { rd + 1 }; }
+    if write {
+        wr := if wr == last { 0 } else { wr + 1 };
+        mem := update(mem, wr, push_data);
+    }
+
+    let output = Output<T, D> {
+        push_ready: !full, pop_valid: head.pop_valid, pop_data: head.pop_data,
+        full, full_next: items_next == capacity,
+        slots: capacity - items, slots_next: capacity - items_next,
+        empty: items == 0, empty_next: items_next == 0,
+        items, items_next,
+    };
+    (Ring<T, R> { rd, wr, mem }, output)
+}
+
+// Reset empties the ring and the optional pop stage without resetting T.
+pub block fifo_flops<T, D: u32 = {2}, BYPASS: bool = {true}, REGISTER_POP: bool = {false}>
+    (clk, push_valid: bool, push_data: T, pop_ready: bool) -> Output<T, D> {
+    let (_, output) = fifo_flops_core<T, D, BYPASS, REGISTER_POP>(push_valid, push_data, pop_ready);
+    output
+}

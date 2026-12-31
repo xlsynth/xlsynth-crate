@@ -271,6 +271,15 @@ fn flow_buffers_implement_an_ordered_queue() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn typed_flow_registers_match_width_based_stages() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_reg_typed_invariant",
+        &["one_bit", "byte"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn bypass_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "flow_reg_none_invariant",
