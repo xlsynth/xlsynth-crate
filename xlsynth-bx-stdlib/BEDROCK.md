@@ -130,13 +130,26 @@ The [round-robin transition](modules/flow_mux_rr.x) starts just after the last a
 
 A continuously valid lane can lose at most `N - 1` competing pops before service, absent reset. Stalls preserve its place, but a pop while it is absent can skip past it. The [DSLX contracts](tests/flow_mux_rr_contract.x) and [BX invariants](tests/flow_mux_rr_invariant.bx) check readiness, handshakes, preemption and this bound. In the [clocked example](tests/flow_mux_rr_test.bx), lane two preempts lane zero during a stall, then lane one preempts both as ready returns. Lane zero wins the third pop despite another stall.
 
-### Round-robin bursts
+### Round-robin and LRU bursts
 
-[`br_flow_burst_mux_rr<N, W>`](modules/flow_burst_mux_rr_block.bx) arbitrates once per burst, with no payload buffering. A new arrival can preempt a stalled first offer. **The first accepted beat advances priority.** If that beat is not the last, the [grant holder](modules/arb_grant_hold.x) reserves the lane until its last beat transfers. Bedrock's default checks expect each stalled producer to hold valid, last and data until acceptance. Sample `pop_last_unstable` and `pop_data_unstable` only when `pop_valid_unstable && pop_ready`.
+[`br_flow_burst_mux_rr<N, W>`](modules/flow_burst_mux_rr_block.bx) and [`br_flow_burst_mux_lru<N, W>`](modules/flow_burst_mux_lru_block.bx) arbitrate once per burst, with no payload buffering. The lane count `N` and word width `W` must be positive and default to one. Bedrock's default checks expect each stalled producer to hold valid, last and data until acceptance. Sample `pop_last_unstable` and `pop_data_unstable` only when `pop_valid_unstable && pop_ready`.
+
+**The first accepted beat advances priority.** A new arrival can preempt a stalled first offer. Once a non-final beat transfers, the [grant holder](modules/arb_grant_hold.x) reserves the lane until its last beat transfers.
 
 Only the selected lane sees `push_ready` when `pop_ready` is high. In the [clocked example](tests/flow_burst_mux_rr_test.bx), lane one pauses mid-burst. With `push_valid = 0b101` and `pop_ready = 1`, the mux drives `push_ready = 0b010` and `pop_valid_unstable = 0`. Neither an idle `push_last` nor a stalled last beat releases the lane. Even a singleton needs a hold bit to distinguish that gap from an idle mux. Its data and last bit always pass through.
 
-Initialize the [DSLX state](modules/flow_burst_mux_rr.x) with `hold = 0` and `last_grant` one-hot at bit `N - 1` (zero cursor bits for one lane). Synchronous reset restores this state without gating the current offer. Absent reset, a continuously valid lane can lose at most `N - 1` **competing burst starts** before its next turn. This does not bound beats or cycles: the consumer must accept beats and every owner must finish its burst. [DSLX contracts](tests/flow_burst_mux_rr_contract.x) · [BX invariants](tests/flow_burst_mux_rr_invariant.bx) · [Idle last and data independence](tests/flow_burst_mux_rr_validity.bx)
+In the [LRU example](tests/flow_burst_mux_lru_test.bx), lane one wins the first burst after reset while lane two waits. When all three lanes next compete, round-robin would start after lane one and choose lane two. LRU moves lane one to the back but leaves zero ahead of two, so zero wins. Lane two gets the next burst even if zero immediately requests again.
+
+For both DSLX transitions, initialize the `N` hold bits to zero. Synchronous reset restores this state and the order below without gating the current offer.
+
+| DSLX transition | Initial priority | Priority flops | Contract |
+|---|---|---|---|
+| [Round-robin](modules/flow_burst_mux_rr.x) | `last_grant` one-hot at bit `N - 1` for multiple lanes | `N` if `N > 1`, otherwise zero | [Circular search](tests/flow_burst_mux_rr_contract.x) |
+| [LRU](modules/flow_burst_mux_lru.x) | `priority` all ones (lower indices first) | `N × (N - 1) / 2` | [Rank order](tests/flow_burst_mux_lru_contract.x) |
+
+Between resets, a continuously valid lane can lose at most `N - 1` **competing burst starts** before its next turn. LRU preserves that progress even across gaps in the lane's requests. This does not bound beats or cycles: the consumer must accept beats and every owner must finish its burst. The [BX invariants](tests/flow_burst_mux_invariant.bx) check both policies. The [two-copy proof](tests/flow_burst_mux_validity.bx) checks that an idle lane's last and data cannot affect ownership, priority, handshakes or valid offers.
+
+Both transitions use the [same burst core](modules/flow_burst_mux_core.x). If you embed selected DSLX sources, include `FLOW_BURST_MUX_CORE_DSLX`.
 
 ### Least recently used selection
 

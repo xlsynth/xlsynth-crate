@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_burst_mux_lru_block::br_flow_burst_mux_lru;
+
+#[test]
+block singleton_reset_during_gap() {
+    reg valid: bool;
+    reg last: bool;
+    let mux = br_flow_burst_mux_lru(valid, last, [true], true);
+    let ports = (
+        mux.push_ready, mux.pop_valid_unstable, mux.pop_last_unstable, mux.pop_data_unstable
+    );
+    tick!(rst: true);
+    valid := true;
+    last := false;
+    assert_eq(ports, (true, true, false, true));
+    tick!();
+    // There are no priority bits, but reset must still release the owner.
+    valid := false;
+    last := true;
+    assert_eq(ports, (true, false, true, true));
+    tick!(rst: true);
+    assert_eq(ports, (false, false, true, true));
+}
+
+// Push valid, push last, lane zero's word, pop ready, then the expected
+// (push ready, pop valid, pop last, pop data) before each rising edge.
+const CYCLES: (u3, u3, u8, bool, (u3, bool, bool, u8))[8] = [
+    // One preempts two. The stall must not demote one before it transfers.
+    (0b100, 0b000, 0xa0, false, (0b000, true,  false, 0xc2)),
+    (0b110, 0b010, 0xa0, false, (0b000, true,  true,  0xb1)),
+    (0b110, 0b010, 0xa0, true,  (0b010, true,  true,  0xb1)),
+    // Serving one leaves zero ahead of two, unlike round robin. Zero
+    // owns the mux through its gap and stalled last beat.
+    (0b111, 0b010, 0xa0, true,  (0b001, true,  false, 0xa0)),
+    (0b110, 0b011, 0xa1, true,  (0b001, false, true,  0xa1)),
+    (0b111, 0b011, 0xa2, false, (0b000, true,  true,  0xa2)),
+    (0b111, 0b011, 0xa2, true,  (0b001, true,  true,  0xa2)),
+    // Two waited through both bursts. The tail must not demote it.
+    (0b111, 0b011, 0xa3, true,  (0b100, true,  false, 0xc2)),
+];
+
+#[test]
+block sparse_starts_and_held_tail() {
+    reg valid: u3;
+    reg last: u3;
+    reg lane_zero: u8;
+    reg ready: bool;
+    let data: u8[3] = [lane_zero, 0xb1, 0xc2];
+    let mux = br_flow_burst_mux_lru<3, 8>(valid, last, data, ready);
+    let ports = (
+        mux.push_ready, mux.pop_valid_unstable, mux.pop_last_unstable, mux.pop_data_unstable
+    );
+    tick!(rst: true);
+    for (requests, ends, word, pop_ready, expected) in CYCLES {
+        valid := requests;
+        last := ends;
+        lane_zero := word;
+        ready := pop_ready;
+        assert_eq(ports, expected);
+        tick!();
+    }
+    // Reset releases two's hold and restores zero ahead of one.
+    assert_eq(ports, (0b100, true, false, 0xc2));
+    tick!(rst: true);
+    assert_eq(ports, (0b001, true, true, 0xa3));
+}

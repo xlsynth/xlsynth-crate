@@ -280,6 +280,15 @@ fn burst_mux_handshakes_ownership_and_round_robin_order_prove() {
 }
 
 #[test]
+fn burst_mux_handshakes_ownership_and_lru_order_prove() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("flow_burst_mux_lru_contract.x"),
+        &[&tests, xlsynth_bx_stdlib::modules_dir()],
+    );
+}
+
+#[test]
 fn crossbars_conserve_words_and_follow_each_service_policy() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
