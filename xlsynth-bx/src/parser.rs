@@ -1385,8 +1385,8 @@ impl<'s> Parser<'s> {
         self.peek(1) == "<" && self.eat("::")
     }
 
-    /// An empty list followed by `(` is a call, regardless of the name's
-    /// binding.
+    /// Recognize `f(x)`, `f<>(x)`, and `f::<>(x)` as ordinary calls,
+    /// regardless of the name's binding.
     fn ordinary_call_ahead(&self) -> bool {
         let angle = usize::from(self.peek(0) == "::");
         self.peek(0) == "("
