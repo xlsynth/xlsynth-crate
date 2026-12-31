@@ -436,11 +436,7 @@ impl BlockContinuation<'_> {
         // A settle publishes its samples before the edge. A tick keeps them
         // private until the edge succeeds, preserving outputs on failure.
         let published = mem::take(&mut self.settled);
-        let mut result = self.context.result();
-        if !check_assertions {
-            result.assertion_failures.clear();
-        }
-        let events = self.block.decode_events(result)?;
+        let events = self.block.decode_events(&self.context, check_assertions)?;
         let storage = &self.block.storage;
         let samples = Samples {
             storage: if published {
@@ -450,8 +446,8 @@ impl BlockContinuation<'_> {
             },
             fields: &storage.write_fields,
         };
-        // Preserve declaration order for diagnostics. No RAM is modified if
-        // a later register has multiple enabled writers.
+        // All conflicts were checked in generated code. Only deferred RAMs
+        // still need their source selected in Rust.
         for (&reg, source) in storage.checked.iter().zip(&mut self.sources) {
             *source = self
                 .block

@@ -57,6 +57,57 @@ fn settle_commit_matches_tick_with_reset_hold_and_simultaneous_writes() {
     assert!(split.commit().is_err());
 }
 
+/// All three writes have identical data. The enable bits alone determine
+/// the first conflicting pair, and an active reset suppresses all conflicts.
+#[test]
+fn conflict_reports_first_two_enabled_writers() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package writes
+top block dut(clk: clock, rst_n: bits[1], en: bits[3], out: bits[1]) {
+  #![reset(port="rst_n", asynchronous=false, active_low=true)]
+  reg r(bits[1], reset_value=1)
+  rst_n: bits[1] = input_port(name=rst_n, id=1)
+  en: bits[3] = input_port(name=en, id=2)
+  a: bits[1] = bit_slice(en, start=0, width=1, id=3)
+  b: bits[1] = bit_slice(en, start=1, width=1, id=4)
+  c: bits[1] = bit_slice(en, start=2, width=1, id=5)
+  q: bits[1] = register_read(register=r, id=6)
+  d: bits[1] = not(q, id=7)
+  wa: () = register_write(d, register=r, load_enable=a, reset=rst_n, id=8)
+  wb: () = register_write(d, register=r, load_enable=b, reset=rst_n, id=9)
+  wc: () = register_write(d, register=r, load_enable=c, reset=rst_n, id=10)
+  out: () = output_port(q, name=out, id=11)
+}"#;
+    let package = Parser::new(ir).parse_and_validate_package()?;
+    let block = CompiledBlock::compile(&package, "dut")?;
+    let mut split = block.new_continuation(RegisterInit::AllZeros)?;
+    let mut tick = block.new_continuation(RegisterInit::AllZeros)?;
+    let reset = [IrValue::bool(false), IrValue::make_ubits(3, 7)?];
+    split.settle(&reset)?;
+    split.commit()?;
+    tick.tick(&reset)?;
+    for (mask, pair) in [(0b110, (9, 10)), (0b101, (8, 10)), (0b111, (8, 9))] {
+        let inputs = [IrValue::bool(true), IrValue::make_ubits(3, mask)?];
+        split.settle(&inputs)?;
+        assert_eq!(split.output(0)?, IrValue::bool(true));
+        for result in [split.commit(), tick.tick(&inputs)] {
+            assert!(matches!(
+                result,
+                Err(CompiledBlockError::Evaluation(BlockEvalError::ConflictingWrites {
+                    register, first, second,
+                })) if register == "r" && (first, second) == pair
+            ));
+        }
+    }
+    // A successful edge after conflicts must not inherit a stale diagnostic.
+    let valid = [IrValue::bool(true), IrValue::make_ubits(3, 4)?];
+    split.settle(&valid)?;
+    split.commit()?;
+    tick.tick(&valid)?;
+    assert_eq!(split.snapshot()?.values(), &[IrValue::bool(false)]);
+    assert_eq!(tick.snapshot()?.values(), split.snapshot()?.values());
+    Ok(())
+}
+
 #[test]
 fn only_final_settle_generates_events_and_failed_commit_is_atomic() {
     let ir = r#"package example
@@ -81,6 +132,24 @@ top block dut(clk: clock, d: bits[1], en: bits[1], out: bits[1]) {
     let low = [IrValue::bool(false), IrValue::bool(false)];
     let high = [IrValue::bool(true), IrValue::bool(false)];
     let conflict = [IrValue::bool(true), IrValue::bool(true)];
+    // Assertions take precedence over conflicts unless explicitly masked.
+    let both = [IrValue::bool(false), IrValue::bool(true)];
+    dut.settle(&both).unwrap();
+    assert!(matches!(
+        dut.commit(),
+        Err(CompiledBlockError::Evaluation(BlockEvalError::Runtime(failure)))
+            if failure.assertion_failures.len() == 1
+    ));
+    assert!(matches!(
+        dut.tick_without_assertions(&both),
+        Err(CompiledBlockError::Evaluation(
+            BlockEvalError::ConflictingWrites {
+                first: 6,
+                second: 7,
+                ..
+            }
+        ))
+    ));
     dut.settle(&conflict).unwrap();
     assert!(matches!(
         dut.commit(),

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use xlsynth_pir::block_eval::{BlockEvalGraph, BlockEventLayout, RegisterUpdate};
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Type};
 
-use super::{LoweredBlock, PackedRegister, Store, rows};
+use super::{LoweredBlock, PackedRegister, Store, WriteCheck, rows};
 use crate::{CompilerError, NativeTupleFieldLayout, NativeValueLayout};
 
 /// Register locations in snapshot order and operands needed at commit time.
@@ -20,8 +20,39 @@ pub(super) struct Storage {
     pub write_fields: Vec<Option<NativeTupleFieldLayout>>,
 }
 
-/// Assign result space to ports, RAM operands and controls for conflicting
-/// writes. Ordinary data goes straight to its next-state address.
+/// Capture local conflict operands before removing register samples from
+/// the results. Retained callees check their own registers.
+fn build_write_checks(
+    events: &BlockEventLayout,
+    updates: &[RegisterUpdate],
+    results: &[NodeRef],
+) -> Vec<WriteCheck> {
+    events
+        .write_conflicts
+        .iter()
+        .map(|&index| {
+            let update = &updates[index];
+            let enables = update
+                .writes
+                .iter()
+                .map(|write| {
+                    let slot = write
+                        .enable
+                        .expect("verified multi-writer register requires enables");
+                    (results[slot], write.node_id)
+                })
+                .collect();
+            let reset = update
+                .reset
+                .as_ref()
+                .map(|&(slot, low, _)| (results[slot], low));
+            WriteCheck { enables, reset }
+        })
+        .collect()
+}
+
+/// Assign result space to ports and deferred RAM operands. Ordinary data
+/// goes straight to its next-state address.
 fn plan_result_storage(
     updates: &[RegisterUpdate],
     deferred_ram_writes: &[Option<Box<rows::Write>>],
@@ -35,18 +66,16 @@ fn plan_result_storage(
             .iter()
             .any(|w| deferred_ram_writes.get(w.data).is_some_and(Option::is_some));
         storage.ram.push(ram);
-        let conflict = update.writes.len() > 1;
-        if ram || conflict {
+        if ram {
             storage.checked.push(i);
-        }
-        if !ram {
+        } else {
             if let Some((slot, ..)) = update.reset {
-                keep[slot] = conflict;
+                keep[slot] = false;
             }
             for write in &update.writes {
                 keep[write.data] = false;
                 if let Some(enable) = write.enable {
-                    keep[enable] = conflict;
+                    keep[enable] = false;
                 }
             }
         }
@@ -76,7 +105,7 @@ impl State {
 }
 
 /// Replace the contiguous register arguments of each child with a view
-/// starting at its first field. Only port and conflict samples still need
+/// starting at its first field. Only output ports still need
 /// projections in the parent. Every invoke remains an effect root.
 fn group_registers_by_instance<'a>(
     f: &mut NodeGraph,
@@ -227,6 +256,7 @@ pub(super) fn plan_register_storage(
             storage.fields.push(field);
         }
     }
+    let write_checks = build_write_checks(&events, updates, &graph.results);
     let operands = std::mem::take(&mut graph.results);
     graph.results = kept.iter().map(|&i| operands[i]).collect();
     let types = graph
@@ -273,6 +303,7 @@ pub(super) fn plan_register_storage(
                 })
                 .collect(),
             next,
+            write_checks,
             param_layouts,
             events,
             graph,

@@ -840,6 +840,10 @@ impl AllZeros for Token {
 pub enum EventKind {
     Assert,
     Assumption(AssumptionFailureKind),
+    /// Absolute register index in the top-level block snapshot.
+    WriteConflict {
+        register: usize,
+    },
     Cover,
     Trace,
 }
@@ -989,6 +993,15 @@ pub struct CoverCount {
     pub count: u64,
 }
 
+/// First conflicting register in snapshot order and the original node IDs
+/// of its first two enabled writers, independent of scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteConflict {
+    pub register: usize,
+    pub first: usize,
+    pub second: usize,
+}
+
 /// Rust-owned observable results recorded while executing compiled code.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecutionResult {
@@ -1067,6 +1080,7 @@ struct ContextState {
     options: ExecutionOptions,
     assertion_failures: Vec<AssertionFailure>,
     assumption_failures: Vec<AssumptionFailure>,
+    write_conflict: Option<WriteConflict>,
     trace_messages: Vec<TraceMessage>,
     // None entries distinguish unexecuted sites from encountered false covers.
     event_counts: Option<Vec<Option<u64>>>,
@@ -1104,6 +1118,7 @@ impl<'metadata> ExecutionContext<'metadata> {
                 options,
                 assertion_failures: Vec::new(),
                 assumption_failures: Vec::new(),
+                write_conflict: None,
                 trace_messages: Vec::new(),
                 event_counts,
                 cover_order: None,
@@ -1131,7 +1146,8 @@ impl<'metadata> ExecutionContext<'metadata> {
         }
     }
 
-    /// Resolves all currently recorded events into ordinary Rust values.
+    /// Resolve PIR events. Block write conflicts are reported separately by
+    /// [`Self::write_conflict`].
     pub fn result(&self) -> ExecutionResult {
         let metadata = self.metadata();
         let cover_counts = self
@@ -1172,6 +1188,11 @@ impl<'metadata> ExecutionContext<'metadata> {
         &self.state.assumption_failures
     }
 
+    /// First conflicting block register, independent of assertion masking.
+    pub fn write_conflict(&self) -> Option<WriteConflict> {
+        self.state.write_conflict
+    }
+
     /// Clears all event records and accumulated cover counters.
     pub fn clear(&mut self) {
         self.clear_with_options(self.state.options);
@@ -1182,14 +1203,22 @@ impl<'metadata> ExecutionContext<'metadata> {
     pub fn clear_with_options(&mut self, options: ExecutionOptions) {
         self.state.assertion_failures.clear();
         self.state.assumption_failures.clear();
+        self.state.write_conflict = None;
         self.state.trace_messages.clear();
-        if let Some(order) = &mut self.state.cover_order {
-            order.clear();
-        }
         self.state.options = options;
         if options.collect_covers {
             match &mut self.state.event_counts {
-                Some(event_counts) => event_counts.fill(None),
+                Some(event_counts) => {
+                    // Blocks already track encountered covers. Skip untouched
+                    // slots, including all per-instance write checks.
+                    if let Some(order) = &self.state.cover_order {
+                        for &index in order {
+                            event_counts[index] = None;
+                        }
+                    } else {
+                        event_counts.fill(None);
+                    }
+                }
                 None => {
                     let site_count = self.metadata().event_sites.len();
                     self.state.event_counts = Some(vec![None; site_count]);
@@ -1197,6 +1226,9 @@ impl<'metadata> ExecutionContext<'metadata> {
             }
         } else {
             self.state.event_counts = None;
+        }
+        if let Some(order) = &mut self.state.cover_order {
+            order.clear();
         }
     }
 
@@ -1227,6 +1259,41 @@ fn site(state: &ContextState, site_id: u32, kind: EventKind) -> Option<&EventSit
     let metadata = unsafe { state.metadata.as_ref()? };
     let site = metadata.event_sites.get(site_id as usize)?;
     (site.kind == kind).then_some(site)
+}
+
+/// Record a conflict only on the failing edge. Independent retained calls
+/// can execute in any order, so keep the earliest register in the snapshot.
+///
+/// # Safety
+/// `context` must point to an active [`ExecutionContext::raw_context`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xlsynth_pir_record_write_conflict(
+    context: *mut RawExecutionContext,
+    site_id: u32,
+    first: usize,
+    second: usize,
+) {
+    // SAFETY: the caller supplies the context and its owner keeps metadata
+    // alive.
+    let state = unsafe { state_from_raw(context) };
+    let Some(site) = (unsafe { state.metadata.as_ref() })
+        .and_then(|metadata| metadata.event_sites.get(site_id as usize))
+    else {
+        return;
+    };
+    let EventKind::WriteConflict { register } = site.kind else {
+        return;
+    };
+    if state
+        .write_conflict
+        .is_none_or(|previous| register < previous.register)
+    {
+        state.write_conflict = Some(WriteConflict {
+            register,
+            first,
+            second,
+        });
+    }
 }
 
 /// Records a failed assertion from generated code.
@@ -2526,6 +2593,31 @@ mod tests {
                     operand_layouts: Vec::new(),
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn conflict_order_follows_registers_independently_of_callback_order() {
+        let mut metadata = metadata();
+        metadata.event_sites[0].kind = EventKind::WriteConflict { register: 7 };
+        metadata.event_sites[1].kind = EventKind::WriteConflict { register: 2 };
+        let mut context = ExecutionContext::new(&metadata);
+        for order in [[0, 1], [1, 0]] {
+            let mut raw = context.raw_context();
+            for site in order {
+                // SAFETY: the raw context is live and the two sites are valid.
+                unsafe { xlsynth_pir_record_write_conflict(&mut raw, site, site as usize, 3) };
+            }
+            assert_eq!(
+                context.write_conflict(),
+                Some(WriteConflict {
+                    register: 2,
+                    first: 1,
+                    second: 3
+                })
+            );
+            context.clear();
+            assert_eq!(context.write_conflict(), None);
         }
     }
 

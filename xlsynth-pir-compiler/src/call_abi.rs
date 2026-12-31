@@ -36,7 +36,7 @@ pub(super) struct BlockCallAbi {
     pub input_ports: Vec<InputLocation>,
     pub output_ports: Vec<OutputLocation>,
     pub registers: Vec<RegisterStorage>,
-    /// Private results used to validate writes and commit deferred RAM updates.
+    /// Private results used to commit deferred RAM updates.
     pub write_samples: Vec<OutputLocation>,
 }
 

@@ -118,11 +118,17 @@ pub(super) struct Prepared<G = Fn> {
     pub(super) registers: Vec<BlockEvalField>,
     pub(super) updates: Vec<RegisterUpdate>,
     pub(super) origins: Vec<Option<NodeOrigin>>,
-    pub(super) call_paths: HashMap<usize, String>,
+    pub(super) calls: HashMap<usize, BlockCall>,
     pub(super) event_layouts: HashMap<String, BlockEventLayout>,
     pub(super) retained_covers: HashMap<usize, BlockEvalSite>,
     // Child update indices are relative to the corresponding child graph.
     pub(super) callee_updates: HashMap<String, Vec<RegisterUpdate>>,
+}
+
+/// A retained call's position in the caller's hierarchy and register snapshot.
+pub(super) struct BlockCall {
+    pub(super) path: String,
+    pub(super) registers: std::ops::Range<usize>,
 }
 
 /// Original site of a projected node, including its instance in the block
@@ -456,9 +462,6 @@ pub(super) fn prepare_program(
     let block = package
         .get_block(top)
         .ok_or_else(|| format!("block '{top}' not found"))?;
-    if block.instantiations.is_empty() {
-        return Ok((prepare(package, top)?, Vec::new()));
-    }
     // A child prepared in isolation reports paths relative to its own root.
     // On failure prefer the original top-relative diagnostic, if available.
     let diagnostic = |error| {
@@ -466,21 +469,27 @@ pub(super) fn prepare_program(
             .err()
             .unwrap_or(error)
     };
-    let hierarchy = collect_block_hierarchy(package, top).map_err(diagnostic)?;
-    // Use definition order regardless of the policy's selection order.
-    let names = plan_block_inlining(&hierarchy);
-    let retained: Vec<_> = hierarchy
-        .members
-        .iter()
-        .filter_map(|member| match member {
-            PackageMember::Block(child)
-                if child.name != top && names.contains(child.name.as_str()) =>
-            {
-                Some(child)
-            }
-            _ => None,
-        })
-        .collect();
+    // Even a standalone block needs event slots for multi-writer registers.
+    let hierarchy;
+    let retained: Vec<_> = if block.instantiations.is_empty() {
+        Vec::new()
+    } else {
+        hierarchy = collect_block_hierarchy(package, top).map_err(diagnostic)?;
+        // Use definition order regardless of the policy's selection order.
+        let names = plan_block_inlining(&hierarchy);
+        hierarchy
+            .members
+            .iter()
+            .filter_map(|member| match member {
+                PackageMember::Block(child)
+                    if child.name != top && names.contains(child.name.as_str()) =>
+                {
+                    Some(child)
+                }
+                _ => None,
+            })
+            .collect()
+    };
     let mut definitions = Definitions::new(package);
     let mut fresh_id = fresh_ids(package);
     for child in &retained {
@@ -498,7 +507,9 @@ pub(super) fn prepare_program(
             }
         }
     };
-    record_calls(&root.body, &mut called);
+    if !retained.is_empty() {
+        record_calls(&root.body, &mut called);
+    }
     let mut callees = Vec::new();
     for block in retained.into_iter().rev() {
         let callee = definitions
@@ -511,7 +522,7 @@ pub(super) fn prepare_program(
         }
     }
     callees.reverse();
-    if !callees.is_empty() {
+    if !callees.is_empty() || root.updates.iter().any(|u| u.writes.len() > 1) {
         events::build_hierarchy_event_layouts(&mut root, &mut callees, &mut fresh_id)?;
     }
     let bodies = callees
@@ -606,11 +617,17 @@ fn try_build_block_eval_graph<G: CycleBody>(
     };
     let mut graph = NodeGraph::new(function_name);
     let mut origins = vec![None];
-    let mut call_paths = HashMap::new();
+    let mut calls = HashMap::new();
     for (index, inst) in instances.iter().enumerate() {
         if let Some(callee) = inst.callee {
             builder.emit_call(inst, callee, &mut graph, fresh_id)?;
-            call_paths.insert(graph.nodes[inst.node_base].text_id, inst.path.clone());
+            calls.insert(
+                graph.nodes[inst.node_base].text_id,
+                BlockCall {
+                    path: inst.path.clone(),
+                    registers: inst.register_base..inst.register_base + callee.registers.len(),
+                },
+            );
             origins.resize(graph.nodes.len(), None);
             continue;
         }
@@ -692,7 +709,7 @@ fn try_build_block_eval_graph<G: CycleBody>(
         registers,
         updates: builder.updates,
         origins: sorted,
-        call_paths,
+        calls,
         retained_covers: HashMap::new(),
         event_layouts: HashMap::new(),
         callee_updates: HashMap::new(),
