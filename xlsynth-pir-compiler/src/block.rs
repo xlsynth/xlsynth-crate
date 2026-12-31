@@ -186,6 +186,19 @@ impl BlockCompilation {
     fn lower_blocks(&mut self) -> Result<LoweredBlockProgram, CompilerError> {
         let mut graph = self.plan.graph().clone();
         let writes = terminal_writes::project(&mut graph, self.plan.register_updates());
+        // Project stores in their owning definition before optimization can
+        // obscure indexed writes. Optimization preserves graph and root order.
+        let child_writes = self
+            .retained
+            .iter_mut()
+            .map(|child| {
+                let updates = self
+                    .plan
+                    .callee_register_updates(&child.name)
+                    .expect("retained definition");
+                (updates, terminal_writes::project(child, updates))
+            })
+            .collect::<Vec<_>>();
         optimize_block_graphs_for_jit(&mut self.package, &mut graph, &mut self.retained)?;
         let mut ids = (1..=usize::MAX).filter({
             let used: HashSet<_> = std::iter::once(&graph)
@@ -204,17 +217,13 @@ impl BlockCompilation {
         let mut id = || ids.next().expect("IR node ID overflow");
         let mut children = HashMap::new();
         let mut states = HashMap::new();
-        for child in self.retained.drain(..) {
+        for (child, (updates, projection)) in self.retained.drain(..).zip(child_writes) {
             let name = child.name.clone();
-            let updates = self
-                .plan
-                .callee_register_updates(&name)
-                .expect("retained definition");
             let (lowered, state) = registers::plan_register_storage(
                 child,
                 self.plan.event_layout(&name),
                 updates,
-                terminal_writes::Projection::default(),
+                projection,
                 &mut id,
                 &states,
             )?;

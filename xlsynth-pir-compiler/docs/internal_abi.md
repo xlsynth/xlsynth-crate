@@ -29,9 +29,11 @@ fitting `i8`, `i16`, `i32` or `i64` carrier. A zero-bit input uses an
 
 For a stateful block, the last input is the address of packed current
 state. An optional writable in-place register bank immediately precedes
-current state in the root input table. The caller binds either committed
-storage for tick or a working copy for settle. A child uses the same byte offset in
-the current and next-state buffers.
+current state in both calling conventions. Each retained instance uses
+the same byte offset in the current and next-state buffers and an
+independent offset in the in-place bank. An instance with only in-place
+registers has zero-sized current and next buffers. The root binds committed
+in-place storage for tick or a working copy for settle.
 
 A direct function can return one scalar of 1–64 bits. A direct block can
 return one or two such output ports.

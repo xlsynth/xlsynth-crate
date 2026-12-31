@@ -5,14 +5,15 @@ package. The compiler schedules a PIR operation graph directly for the top
 and each retained definition. Instances share the compiled code and keep
 independent registers. Output ports, next-state writes and observable
 effects are independent scheduling roots. Aggregate results can be built
-directly in their first destination. Ordinary register updates use separate current and next banks.
-The top performs indexed register updates in place after sampling old state. The interpreter keeps its cycle function.
+directly in their first destination. Ordinary register updates use separate
+current and next banks. Each compiled block performs eligible indexed writes
+in place after sampling its old state. The interpreter keeps its cycle function.
 
 The compiler inlines blocks with up to eight operations, or up to 128 at
 a single static call site. This estimate excludes wiring, literals and
 tuple packing. When whole calls would introduce a dependency cycle, the
-compiler expands the calls in the cyclic components and retries. Paths
-needed by indexed array register updates stay inline. Blocks containing
+compiler expands the calls in the cyclic components and retries. Register
+types and output types do not affect the policy. Blocks containing
 assertions, covers or traces follow the same rules. A caller that already
 flattened the package, including the BX test runner, uses one block graph.
 
@@ -129,9 +130,12 @@ same edge, the first in snapshot order is reported. Assertion and
 assumption failures take precedence. Masking assertions leaves conflict
 checks enabled.
 
-Recognized indexed writes use one mutable register bank. The compiler
-schedules these stores after consuming the old registers and captures
-borrowed operands before the first store. A tick updates that bank directly.
+Recognized indexed writes use one mutable register bank. Each retained
+instance receives a pointer to its own region of this bank. The compiler
+captures borrowed operands and samples outputs before the first store in
+each block. An array computed by a separate call and written to a parent
+register can still require a whole-array copy. A tick updates the mutable
+bank directly.
 If the edge fails after executing code with in-place state, the continuation
 requires `restore(&snapshot)` before it can run again. A rejected input
 never invalidates state. Both `BlockContinuation` and `NativeBlock` support

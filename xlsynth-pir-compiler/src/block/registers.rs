@@ -51,7 +51,8 @@ fn build_write_checks(
 
 /// Layout and result numbering needed when binding retained child calls.
 pub(super) struct State {
-    ty: Type,
+    current: Type,
+    in_place: Option<Type>,
     result: Type,
     storage: Storage,
     output_count: usize,
@@ -61,15 +62,60 @@ impl State {
     pub(super) fn into_storage(self) -> Storage {
         self.storage
     }
+
+    /// An all-in-place subtree contributes no fields to the ordinary bank.
+    fn has_current_registers(&self) -> bool {
+        matches!(&self.current, Type::Tuple(fields) if !fields.is_empty())
+    }
+
+    /// Reuse the first register read of each bank as the base pointer for
+    /// this instance. The parent has no other uses of the child's registers.
+    fn bank_operands(
+        &self,
+        graph: &mut NodeGraph,
+        registers: &[NodeRef],
+        empty: &mut Option<NodeRef>,
+        id: &mut impl FnMut() -> usize,
+    ) -> [Option<NodeRef>; 2] {
+        let mut view = |in_place: bool, ty: &Type| {
+            let index = self.storage.in_place.iter().position(|&b| b == in_place)?;
+            debug_assert_eq!(self.storage.fields[index].offset, 0);
+            let source = registers[index];
+            graph.get_node_mut(source).ty = ty.clone();
+            Some(source)
+        };
+        let in_place = self
+            .in_place
+            .as_ref()
+            .map(|ty| view(true, ty).expect("in-place register"));
+        let current = view(false, &self.current).unwrap_or_else(|| {
+            // Every stateful call has a current-state argument. Share one
+            // empty tuple across all calls with exclusively in-place state.
+            *empty.get_or_insert_with(|| {
+                let source = NodeRef {
+                    index: graph.nodes.len(),
+                };
+                graph.nodes.push(Node {
+                    name: None,
+                    pos: None,
+                    text_id: id(),
+                    ty: Type::Tuple(vec![]),
+                    payload: P::Tuple(vec![]),
+                });
+                source
+            })
+        });
+        [in_place, Some(current)]
+    }
 }
 
-/// Replace the contiguous register arguments of each child with a view
-/// starting at its first field. Only output ports still need
-/// projections in the parent. Every invoke remains an effect root.
+/// Replace each child's register arguments with its packed bank pointers.
+/// Only output ports still need projections in the parent.
 fn group_registers_by_instance<'a>(
     f: &mut NodeGraph,
     registers: &[NodeRef],
     states: &'a HashMap<String, State>,
+    id: &mut impl FnMut() -> usize,
 ) -> Result<Vec<Option<&'a State>>, CompilerError> {
     let mut children = vec![None; registers.len()];
     if states.is_empty() {
@@ -77,8 +123,10 @@ fn group_registers_by_instance<'a>(
     }
     let positions: HashMap<_, _> = registers.iter().enumerate().map(|(i, &r)| (r, i)).collect();
     let mut calls = HashMap::new();
-    for (i, node) in f.nodes.iter_mut().enumerate() {
-        let P::Invoke { to_apply, operands } = &mut node.payload else {
+    let mut empty = None;
+    for i in 0..f.nodes.len() {
+        let node = &f.nodes[i];
+        let P::Invoke { to_apply, operands } = &node.payload else {
             continue;
         };
         let Some(child) = states.get(to_apply) else {
@@ -102,7 +150,13 @@ fn group_registers_by_instance<'a>(
             )));
         }
         children[base] = Some(child);
-        operands.truncate(first + 1);
+        let banks = child.bank_operands(f, &registers[base..base + args.len()], &mut empty, id);
+        let node = &mut f.nodes[i];
+        let P::Invoke { operands, .. } = &mut node.payload else {
+            unreachable!()
+        };
+        operands.truncate(first);
+        operands.extend(banks.into_iter().flatten());
         node.ty = child.result.clone();
         calls.insert(i, child.output_count);
     }
@@ -136,7 +190,6 @@ pub(super) fn plan_register_storage(
         has_in_place: false,
     };
     let terminal = projection.bind(&mut graph, &mut storage.in_place);
-    storage.has_in_place = storage.in_place.contains(&true);
     let mut param_layouts = graph.params[..input_count]
         .iter()
         .map(|&n| NativeValueLayout::from_type(graph.get_node_ty(n)))
@@ -156,65 +209,90 @@ pub(super) fn plan_register_storage(
     let mut current = Vec::new();
     let mut in_place = Vec::new();
     let registers = &graph.params[input_count..];
-    let grouped = group_registers_by_instance(&mut graph.graph, registers, children)?;
+    let grouped = group_registers_by_instance(&mut graph.graph, registers, children, id)?;
     let mut groups = Vec::new();
     let mut i = 0;
     while i < registers.len() {
         let child = grouped[i];
-        let fields = if storage.in_place[i] {
-            &mut in_place
-        } else {
-            &mut current
-        };
-        let source = graph.graph.get_node_mut(registers[i]);
-        if let Some(child) = child {
-            source.ty = child.ty.clone();
-        }
-        fields.push(Box::new(source.ty.clone()));
         groups.push((i, child));
-        i += child.map_or(1, |c| c.storage.fields.len());
+        if let Some(child) = child {
+            let end = i + child.storage.fields.len();
+            storage.in_place[i..end].copy_from_slice(&child.storage.in_place);
+            if child.has_current_registers() {
+                current.push(Box::new(child.current.clone()));
+            }
+            if let Some(ty) = &child.in_place {
+                in_place.push(Box::new(ty.clone()));
+            }
+            i = end;
+        } else {
+            let fields = if storage.in_place[i] {
+                &mut in_place
+            } else {
+                &mut current
+            };
+            fields.push(Box::new(graph.get_node_ty(registers[i]).clone()));
+            i += 1;
+        }
     }
-    let ty = Type::Tuple(current.clone());
+    storage.has_in_place = !in_place.is_empty();
+    let current = Type::Tuple(current);
+    let in_place = storage.has_in_place.then_some(Type::Tuple(in_place));
     let mut next = Vec::new();
     let mut destinations = Vec::new();
     if !registers.is_empty() {
-        let fields = |types| -> Result<_, CompilerError> {
-            let layout = NativeValueLayout::from_type(&Type::Tuple(types))?;
+        let mut add_bank = |ty: &Type| -> Result<_, CompilerError> {
+            let layout = NativeValueLayout::from_type(ty)?;
             let NativeValueLayout::Tuple { fields, .. } = &layout else {
                 unreachable!("constructed tuple layout")
             };
-            Ok((fields.clone().into_iter(), layout))
+            let fields = fields.clone().into_iter();
+            param_layouts.push(layout);
+            Ok(fields)
         };
-        let (mut in_place_fields, in_place_layout) = fields(in_place)?;
-        if storage.has_in_place {
-            param_layouts.push(in_place_layout);
-        }
-        let (mut current_fields, current_layout) = fields(current)?;
-        param_layouts.push(current_layout);
+        let mut in_place_fields = in_place
+            .as_ref()
+            .map(&mut add_bank)
+            .transpose()?
+            .unwrap_or_default();
+        let mut current_fields = add_bank(&current)?;
         for (i, child) in groups {
-            let n = registers[i];
+            if let Some(child) = child {
+                // Keep snapshot order while rebasing each class independently.
+                // The child writes its own next state and in-place registers.
+                let current_base = child
+                    .has_current_registers()
+                    .then(|| current_fields.next().expect("child state").offset);
+                let in_place_base = child
+                    .in_place
+                    .as_ref()
+                    .map(|_| in_place_fields.next().expect("child in-place state").offset);
+                for (reg, &mutable) in child.storage.fields.iter().zip(&child.storage.in_place) {
+                    let base = if mutable {
+                        in_place_base.expect("in-place bank")
+                    } else {
+                        current_base.expect("ordinary bank")
+                    };
+                    storage.fields.push(NativeTupleFieldLayout {
+                        layout: reg.layout.clone(),
+                        offset: base + reg.offset,
+                    });
+                }
+                continue;
+            }
             let field = if storage.in_place[i] {
                 in_place_fields.next().expect("RAM field")
             } else {
-                let field = current_fields.next().expect("ordinary field");
-                if let Some(child) = child {
-                    // The first source now denotes the subtuple; its remaining
-                    // reads are unreachable. Preserve public snapshot order.
-                    // The first register begins at the subtuple base.
-                    debug_assert_eq!(child.storage.fields[0].offset, 0);
-                    for reg in &child.storage.fields {
-                        let offset = field.offset + reg.offset;
-                        storage.fields.push(NativeTupleFieldLayout {
-                            layout: reg.layout.clone(),
-                            offset,
-                        });
-                    }
-                    continue;
-                }
-                let value = next_value(&mut graph.graph, n, &updates[i], &graph.results, id);
+                let value = next_value(
+                    &mut graph.graph,
+                    registers[i],
+                    &updates[i],
+                    &graph.results,
+                    id,
+                );
                 next.push(value);
                 destinations.push(i);
-                field
+                current_fields.next().expect("ordinary field")
             };
             storage.fields.push(field);
         }
@@ -258,7 +336,8 @@ pub(super) fn plan_register_storage(
             stores,
         },
         State {
-            ty,
+            current,
+            in_place,
             result,
             storage,
             output_count,

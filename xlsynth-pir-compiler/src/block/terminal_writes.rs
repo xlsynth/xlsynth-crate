@@ -50,7 +50,6 @@ impl Write {
 
 /// A slot for each register, populated only when at least one port writes a
 /// row.
-#[derive(Default)]
 pub(super) struct Projection {
     writes: Vec<Option<Write>>,
     start: usize,

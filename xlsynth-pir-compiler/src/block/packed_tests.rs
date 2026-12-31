@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
+use std::fmt::Write;
+
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit};
+use xlsynth_pir::block_eval::{BlockEvalPlan, BlockEvaluator, RegisterInit};
 use xlsynth_pir::ir_parser::Parser;
 
-use super::CompiledBlock;
-use crate::NativeValueLayout;
+use super::{BlockCompilation, CompiledBlock, callees};
+use crate::{Body, NativeValueLayout, NodeSchedule, plan_reachable_functions};
 
 /// A single packed input holds both registers. Only the port occupies the
 /// result buffer, even when the next state is much wider.
@@ -196,5 +199,97 @@ top block dut(clk: clock, enable: bits[1]) {
     let saved = sim.snapshot()?;
     sim.tick(&[IrValue::bool(false)])?;
     assert_eq!(sim.snapshot()?.values(), saved.values());
+    Ok(())
+}
+
+/// A child with only in-place state still has an empty ordinary state bank.
+/// Exercise both direct calls and the pointer table used above 64 arguments.
+#[test]
+fn retained_memory_only_child() -> Result<(), Box<dyn std::error::Error>> {
+    for count in [2, 64] {
+        let mut ir = String::from("package nested\nblock leaf(clk: clock, addr: bits[1]");
+        let mut connections = String::new();
+        let mut drives = String::new();
+        let mut operands = Vec::new();
+        for i in 1..=count {
+            write!(ir, ", d{i}: bits[8]")?;
+            writeln!(drives, "  d{i}: bits[8] = input_port(name=d{i}, id={i})")?;
+            operands.push(format!("d{i}"));
+            let source = if i == count { "data" } else { "zero" };
+            writeln!(
+                connections,
+                "  c{i}: () = instantiation_input({source}, instantiation=mem, port_name=d{i}, id={})",
+                i + 100
+            )?;
+        }
+        writeln!(
+            ir,
+            r#", out: bits[8], previous: bits[8][2]) {{
+  reg rows(bits[8][2])
+  addr: bits[1] = input_port(name=addr, id=65)
+{drives}  value: bits[8] = xor({}, id=66)
+  old: bits[8][2] = register_read(register=rows, id=67)
+  read: bits[8] = array_index(old, indices=[addr], id=68)
+  next: bits[8][2] = array_update(old, value, indices=[addr], id=69)
+  w: () = register_write(next, register=rows, id=70)
+  out: () = output_port(read, name=out, id=71)
+  previous: () = output_port(old, name=previous, id=78)
+}}
+top block dut(clk: clock, addr: bits[1], data: bits[8], out: bits[8], previous: bits[8][2]) {{
+  instantiation mem(block=leaf, kind=block)
+  addr: bits[1] = input_port(name=addr, id=72)
+  data: bits[8] = input_port(name=data, id=73)
+  zero: bits[8] = literal(value=0, id=74)
+  a: () = instantiation_input(addr, instantiation=mem, port_name=addr, id=75)
+{connections}  read: bits[8] = instantiation_output(instantiation=mem, port_name=out, id=76)
+  out: () = output_port(read, name=out, id=77)
+  old: bits[8][2] = instantiation_output(instantiation=mem, port_name=previous, id=79)
+  previous: () = output_port(old, name=previous, id=80)
+}}"#,
+            operands.join(", ")
+        )?;
+        let package = Parser::new(&ir).parse_and_validate_package()?;
+        let prepare = || -> Result<_, Box<dyn std::error::Error>> {
+            let (plan, retained) =
+                BlockEvalPlan::prepare_program(&package, "dut", |_| HashSet::from(["leaf"]))?;
+            Ok(BlockCompilation {
+                package: callees(&package, plan.graph(), &retained)?,
+                plan,
+                retained,
+            })
+        };
+        let mut inspect = prepare()?;
+        let top = inspect.lower_blocks()?.top;
+        let planned = plan_reachable_functions(
+            Some(&inspect.package),
+            Body::Block(&top),
+            NodeSchedule::Interpreter,
+        )?;
+        let leaf = &planned.plans["leaf"].abi;
+        assert_eq!(leaf.native().uses_pointer_table(), count == 64);
+
+        let code = prepare()?.compile()?;
+        assert_eq!(code.storage.in_place, [true]);
+        let oracle = BlockEvaluator::prepare(&package, "dut")?;
+        let mut state = oracle.initial_state(RegisterInit::AllZeros)?;
+        let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+        for (addr, byte) in [(false, 42), (true, 98), (false, 13), (true, 17)] {
+            let inputs = [IrValue::bool(addr), IrValue::make_ubits(8, byte)?];
+            let expected = oracle.step(&state, &inputs)?;
+            assert_eq!(sim.snapshot()?.values(), state.values());
+            if addr {
+                sim.settle(&inputs)?;
+                assert_eq!(sim.output(1)?, expected.outputs[1]);
+                assert_eq!(sim.snapshot()?.values(), state.values());
+                sim.commit()?;
+            } else {
+                sim.tick(&inputs)?;
+            }
+            assert_eq!(sim.output(0)?, expected.outputs[0]);
+            assert_eq!(sim.output(1)?, expected.outputs[1]);
+            state = expected.next_state;
+            assert_eq!(sim.snapshot()?.values(), state.values());
+        }
+    }
     Ok(())
 }

@@ -705,7 +705,7 @@ impl PirFunctionCompiler {
         let entrypoint_ptr = module.get_finalized_function(function_id);
         // SAFETY: the entry ABI determines both the declaration and the
         // four- or five-pointer C signature for this finalized symbol.
-        let entrypoint = if top_plan.abi.native().takes_next_state() {
+        let entrypoint = if top_plan.abi.native().next_state().is_some() {
             NativeEntrypoint::Cycle(unsafe {
                 std::mem::transmute::<*const u8, CycleEntrypoint>(entrypoint_ptr)
             })
@@ -2944,34 +2944,39 @@ fn lower_function(
             }
             NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
                 let callee = &planned.plans[to_apply];
-                let child_next = if callee.abi.native().takes_next_state() {
-                    if function.block().is_none() {
-                        return Err(CompilerError::InvalidFunction(
-                            "only blocks can call stateful blocks".into(),
-                        ));
+                let child_next = match callee.abi.native().next_state() {
+                    None => None,
+                    // An all-in-place child has no ordinary parent field.
+                    Some(bank) if bank.requirements.byte_count == 0 => {
+                        Some(builder.ins().iconst(pointer_type, 0))
                     }
-                    let NodePayload::Invoke { operands, .. } = &node.payload else {
-                        return Err(CompilerError::InvalidFunction(
-                            "cannot map a stateful block".into(),
-                        ));
-                    };
-                    // The last operand is a direct view into the current
-                    // buffer. Both buffers have exactly the same hierarchy
-                    // layout.
-                    let src = operands
-                        .last()
-                        .and_then(|r| parameter_indices.get(r))
-                        .ok_or_else(|| {
-                            CompilerError::InvalidFunction("missing child state".into())
-                        })?;
-                    let (_, offset) = plan.abi.source(*src);
-                    Some(pointer_at_offset(
-                        builder,
-                        next_state.expect("stateful caller"),
-                        offset,
-                    ))
-                } else {
-                    None
+                    Some(_) => {
+                        if function.block().is_none() {
+                            return Err(CompilerError::InvalidFunction(
+                                "only blocks can call stateful blocks".into(),
+                            ));
+                        }
+                        let NodePayload::Invoke { operands, .. } = &node.payload else {
+                            return Err(CompilerError::InvalidFunction(
+                                "cannot map a stateful block".into(),
+                            ));
+                        };
+                        // The last operand is a direct view into the current
+                        // buffer. Both buffers have exactly the same hierarchy
+                        // layout.
+                        let src = operands
+                            .last()
+                            .and_then(|r| parameter_indices.get(r))
+                            .ok_or_else(|| {
+                                CompilerError::InvalidFunction("missing child state".into())
+                            })?;
+                        let (_, offset) = plan.abi.source(*src);
+                        Some(pointer_at_offset(
+                            builder,
+                            next_state.expect("stateful caller"),
+                            offset,
+                        ))
+                    }
                 };
                 let child_base = if callee.abi.native().takes_event_base() {
                     let Some(caller) = function.block() else {

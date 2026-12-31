@@ -220,10 +220,11 @@ impl NativeCallAbi {
         matches!(self.arguments.first(), Some(NativeArgument::InputTable(_)))
     }
 
-    pub fn takes_next_state(&self) -> bool {
-        self.arguments
-            .iter()
-            .any(|arg| matches!(arg, NativeArgument::NextState(_)))
+    pub fn next_state(&self) -> Option<&RegisterBufferLayout> {
+        self.arguments.iter().find_map(|arg| match arg {
+            NativeArgument::NextState(bank) => Some(bank),
+            _ => None,
+        })
     }
 
     pub fn takes_event_base(&self) -> bool {
