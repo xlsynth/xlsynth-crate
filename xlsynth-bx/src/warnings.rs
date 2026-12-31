@@ -495,7 +495,7 @@ block wrapper<F: fn(u8) -> u8>(clk, x: u8) -> u8 {
     unroll_for! (_, child) in u8:0..u8:0 { let y = child(x); y }(first)
 }
 block port<F: fn(u8) -> u8>(clk, child: u8) -> u8 {
-    unroll_for! (_, a) in u8:0..u8:0 { let y = child(F(a)); y }(child)
+    unroll_for! (_, a) in u8:0..u8:0 { let y = child(F(a)); let z = child<>(y); z }(child)
 }
 "#;
         let instance =
@@ -509,7 +509,7 @@ block port<F: fn(u8) -> u8>(clk, child: u8) -> u8 {
                     .iter()
                     .map(|w| w.declaration.as_str())
                     .collect();
-                assert_eq!(names, ["local", "template"], "{source}");
+                assert_eq!(names, ["local", "template", "port"], "{source}");
             }
         }
         Ok(())

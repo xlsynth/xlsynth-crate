@@ -2514,6 +2514,8 @@ selected wiring.
 
 A block `let` can shadow a data input or an earlier `let`. The initializer reads the bindings visible before the statement. For example, `let previous = x; let x = x + u8:1;` keeps the original input in `previous` and makes the sum available as `x`. A binding inside a guarded update is visible only in that guard's body. Clock, reset, register, and deferred wire names remain reserved.
 
+An unqualified name has the same binding whether or not it is followed by parentheses. For example, `let chip = chip(data);` calls the visible child block or extern and then binds `chip` to its result. A subsequent `chip(data)` is an error because the result is not callable. Likewise, a port named `chip` hides a module-level `chip` throughout the block body.
+
 Block lets accept [struct patterns](#struct-let-patterns) and DSLX tuple patterns. For example, `let (valid, (first, .., last)) = packet;` binds the valid bit and the first and last members of the nested tuple. Use `_` to discard one member and `..` to skip zero or more members at that tuple level. An optional annotation after the pattern gives the type of the entire initializer. Each nested tuple pattern must match a tuple of the corresponding shape. In `let (x, previous) = (x + u8:1, x);`, both uses on the right read the previous `x`.
 
 A pattern can also bind a child's tuple result directly, as in `let (valid_out, data_out) = pipe_reg(valid, payload);`. This instantiates the child once, and both bindings read that instance's outputs. Patterns also work in guarded register updates, value-producing `if` arms, and `unroll_for!` bodies.

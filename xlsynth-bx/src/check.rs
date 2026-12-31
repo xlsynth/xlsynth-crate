@@ -4641,8 +4641,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 .iter()
                 .map(|p| self.is_type_actual(p))
                 .collect::<Vec<_>>(),
-            self.function_values.contains_key(target)
-                || (!parametrics.is_empty() && self.names.contains(target)),
+            /* hidden= */ false,
         )?;
         let instance = self.resolve_instance_name(binding, source_name);
         let mut prepared = None;
@@ -7474,13 +7473,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         if self.loop_values.contains_key(binding) {
             return Err(format!("'{source_name}' names a loop-local value"));
         }
-        if local.is_some() || self.function_values.contains_key(name) {
+        if local.is_some() || self.has_local_name(name) {
             return Err(format!("'{source_name}' names a local value here"));
         }
         if let Some(index) = self.callback_index(name) {
-            if self.has_local_name(name) {
-                return Err(format!("'{name}' names a local value here"));
-            }
             return self.call_formal(index, args);
         }
         if let Some((head, _)) = name.split_once("::")
@@ -7507,7 +7503,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         let visible = self.decls.visible(name, self.function_position);
         if !visible {
-            if is_call_builtin(name) && !self.has_local_name(name) {
+            if is_call_builtin(name) {
                 return self.builtin_call(name, args, expected);
             }
             return Err(format!("function '{name}' is declared later in the module"));
@@ -7577,9 +7573,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             ));
         }
         if is_call_builtin(name) && !self.decls.declares_function(name) {
-            if self.has_local_name(name) {
-                return Err(format!("'{name}' names a local value here"));
-            }
             return self.builtin_call(name, args, expected);
         }
         if self.decls.value_template_callbacks.contains_key(name) {
@@ -7590,9 +7583,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .functions
             .get_key_value(name)
             .ok_or_else(|| format!("unknown function '{name}'"))?;
-        if self.has_local_name(name) && (f.local || self.kind == BodyKind::Function) {
-            return Err(format!("'{name}' names a local value here"));
-        }
         if !f.callback_params.is_empty() {
             return Err(format!(
                 "'{name}' requires {} callable arguments",

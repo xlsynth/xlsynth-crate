@@ -1730,21 +1730,38 @@ pub block pipeline(clk, x: u32) -> u32 {{ let result = {call}; result }}
 }
 
 #[test]
-fn skipped_unroll_checks_required_values_for_a_block_named_like_a_port() -> Result<(), String> {
-    let source = r#"
-block configured<N: u32>(clk, x: u32) -> u32 { x + N }
-pub block pipeline(clk, configured: u32) -> u32 {
-    unroll_for! (_, x): (u32, u32) in u32:0..u32:0 {
-        let value = configured(x);
+fn skipped_unroll_checks_only_visible_child_signatures() -> Result<(), String> {
+    let source = |port: &str, callee: &str, trips: u32| {
+        format!(
+            r#"
+block configured<N: u32>(clk, x: u32) -> u32 {{ x + N }}
+pub block pipeline(clk, {port}: u32) -> u32 {{
+    unroll_for! (_, x): (u32, u32) in u32:0..u32:{trips} {{
+        let value = {callee}(x);
         value
-    }(configured)
-}
-"#;
-    let error = check_module(&parse_module(source)?).unwrap_err();
-    assert!(
-        error.contains("expects 1 explicit parametric arguments, got 0"),
-        "{error}"
-    );
+    }}({port})
+}}
+"#
+        )
+    };
+    for callee in ["configured", "configured<>"] {
+        // A skipped iteration resolves the port but does not call it.
+        check_module(&parse_module(&source("configured", callee, 0))?)?;
+        let executed = source("configured", callee, 1);
+        let error = check_module(&parse_module(&executed)?).unwrap_err();
+        assert!(
+            error.contains("'configured' names a local value here"),
+            "{error}"
+        );
+
+        // Without the shadowing port, even a skipped loop checks the child.
+        let unshadowed = source("data", callee, 0);
+        let error = check_module(&parse_module(&unshadowed)?).unwrap_err();
+        assert!(
+            error.contains("expects 1 explicit parametric arguments, got 0"),
+            "{error}"
+        );
+    }
     Ok(())
 }
 

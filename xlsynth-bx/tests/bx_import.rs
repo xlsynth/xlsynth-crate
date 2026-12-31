@@ -2454,22 +2454,94 @@ pub block circuit(clk, data: u8) -> u8 { let y = device::stage(data); y }
 }
 
 #[test]
-fn block_let_rebindings_shadow_externs_in_roots_and_libraries() -> Result<(), Box<dyn Error>> {
+fn block_values_shadow_callees_in_roots_and_libraries() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let options = search_paths(&[dir.path()]);
-    for (input, bindings) in [
-        ("chip", "let chip = chip(chip);"),
-        ("x", "let chip = x; let chip = chip(chip);"),
-        ("x", "let (chip, _) = (x, x); let chip = x;"),
+    for declaration in [
+        "extern fn chip(x: u8) -> u8;",
+        "extern block chip(clk, x: u8) -> u8;",
+        "block chip(clk, x: u8) -> u8 { x }",
+    ] {
+        for (input, body, failure) in [
+            // The new name becomes visible only after its initializer.
+            ("data", "let chip = chip(data); chip", None),
+            // Leaving the guard restores the module binding.
+            (
+                "data",
+                "reg r: u8; if true { let chip = data; r := chip; } let y = chip(r); y",
+                None,
+            ),
+            (
+                "data",
+                "let chip = chip(data); let y = chip(data); y",
+                Some("y"),
+            ),
+            ("chip", "let y = chip(chip); y", Some("y")),
+            ("chip", "let y = chip<>(chip); y", Some("y")),
+            (
+                "data",
+                "let chip = data; let chip = chip(chip); chip",
+                Some("chip"),
+            ),
+            (
+                "data",
+                "let (chip, _) = (data, data); let y = chip(data); y",
+                Some("y"),
+            ),
+            (
+                "data",
+                "reg chip: u8; chip := data; let y = chip(data); y",
+                Some("y"),
+            ),
+            (
+                "data",
+                "let chip: u8; chip = data; let y = chip(data); y",
+                Some("y"),
+            ),
+        ] {
+            let library =
+                format!("{declaration}\npub block stage(clk, {input}: u8) -> u8 {{ {body} }}");
+            write_module(dir.path(), "device.bx", &library)?;
+            for (source, stage) in [
+                (library.as_str(), "stage"),
+                ("use device;", "device::stage"),
+            ] {
+                let result = check_source_with_options(source, &options);
+                if let Some(binding) = failure {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        format!(
+                            "block '{stage}': let '{binding}': 'chip' names a local value here"
+                        ),
+                        "{library}"
+                    );
+                } else {
+                    result?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shadowed_externs_do_not_constrain_inferred_widths() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    // Borrowing chip's signature would report conflicting widths for n
+    // before the checker can diagnose the invalid call.
+    for (input, statement, context) in [
+        ("chip", "let y = chip(n);", "let 'y'"),
+        (
+            "data",
+            "reg chip: u8 = chip(n); chip := data;",
+            "reset of register 'chip'",
+        ),
     ] {
         let library = format!(
-            r#"
-extern fn chip(x: u8) -> u8;
-pub block stage(clk, {input}: u8) -> u8 {{
-    {bindings}
-    chip(chip)
-}}
-"#
+            r#"extern fn chip(x: u8) -> u8;
+fn word(x: u16) -> u16 {{ x }}
+pub block stage(clk, {input}: u8) -> u16 {{ let n = 1; {statement} word(n) }}"#
         );
         write_module(dir.path(), "device.bx", &library)?;
         for (source, stage) in [
@@ -2479,7 +2551,7 @@ pub block stage(clk, {input}: u8) -> u8 {{
             let error = check_source_with_options(source, &options).unwrap_err();
             assert_eq!(
                 error,
-                format!("block '{stage}': result: 'chip' names a local value here")
+                format!("block '{stage}': {context}: 'chip' names a local value here")
             );
         }
     }
@@ -2490,24 +2562,30 @@ pub block stage(clk, {input}: u8) -> u8 {{
 fn rebinding_a_block_formal_keeps_module_callees_hidden() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let options = search_paths(&[dir.path()]);
-    for (formal, ty, call, type_formal) in [
-        ("child: fn(u8) -> u8", "u8", "stage<id>(x)", false),
-        ("child", "child", "stage(x)", true),
+    for (formal, ty, call, qualified_error) in [
+        (
+            "child: fn(u8) -> u8",
+            "u8",
+            "stage<id>(x)",
+            "callable parameter 'child' may only be used as a callee",
+        ),
+        (
+            "child",
+            "child",
+            "stage(x)",
+            "'child' names a type parameter here",
+        ),
     ] {
         let caller = format!(
             "fn id(x: u8) -> u8 {{ x }} block circuit(clk, x: u8) -> u8 {{ let y = {call}; y }}"
         );
-        for (body, context, callback_error) in [
+        for (body, context, reason) in [
             (
                 "let y = child(x); y",
                 "let 'y': ",
                 "'child' names a local value here",
             ),
-            (
-                "child::op(x)",
-                "result: ",
-                "callable parameter 'child' may only be used as a callee",
-            ),
+            ("child::op(x)", "result: ", qualified_error),
         ] {
             let declarations = format!(
                 r#"
@@ -2517,11 +2595,6 @@ pub block stage<{formal}>(clk, x: {ty}) -> {ty} {{ let child = x; {body} }}
 "#
             );
             write_module(dir.path(), "device.bx", &declarations)?;
-            let reason = if type_formal {
-                "'child' names a type parameter here"
-            } else {
-                callback_error
-            };
             for (source, name) in [
                 (declarations.as_str(), "stage"),
                 ("use device::stage;", "device::stage"),

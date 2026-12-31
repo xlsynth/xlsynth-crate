@@ -3999,13 +3999,16 @@ impl<'s> Parser<'s> {
                 self.pos += 1;
                 let id = self.pos;
                 let param = self.param()?;
+                // Unlike a let initializer, the reset is checked with the
+                // register name already in scope.
+                let visible = self.pos;
+                self.shadow_callable(&param.name);
                 let reset = if self.eat("=") {
                     Some(self.expr()?.value)
                 } else {
                     None
                 };
-                self.record_value_binding(id, param.ty.name_token);
-                self.shadow_callable(&param.name);
+                self.record_local(id, start_token..self.pos, visible, param.ty.name_token);
                 statements.push(Stmt::Reg {
                     name: param.name,
                     ty: param.ty.value,
