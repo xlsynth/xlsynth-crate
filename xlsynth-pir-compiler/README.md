@@ -119,9 +119,16 @@ converting the ports to `IrValue`.
 Ordinary registers occupy two aligned buffers with identical layouts.
 Each retained stateful child receives one pointer into the current buffer
 and one into the next buffer, both at the same fixed byte offset. The JIT
-evaluates synchronous resets, enables and holds in the child. Its parent
-only needs space for output ports and controls needed to check conflicting
-writes. Even a child with no connected outputs runs to update its state.
+evaluates synchronous resets, enables and holds in the child. The parent
+only needs space for the output ports. Even a child with no connected
+outputs runs to update its state.
+
+Generated code checks for simultaneously enabled register writes outside
+reset. On conflict, it records the register and the first two enabled
+writers in the execution context. If several registers conflict on the
+same edge, the first in snapshot order is reported. Assertion and
+assumption failures take precedence. Masking assertions leaves conflict
+checks enabled.
 
 Arrays with recognized indexed writes use a single allocation at the
 root. The JIT returns the indices, data and controls for these updates.
@@ -133,9 +140,9 @@ of storage in register preorder.
 Internal PIR functions and retained blocks eligible for direct calls take
 scalar inputs through 64 bits by value and wider or aggregate inputs by
 address. An internal function returns a nonempty scalar through 64 bits
-directly. A retained block returns up to two nonempty scalars directly,
-including any controls needed to detect conflicting writes. A block without
-results needs no result buffer. Other result shapes use a per-call buffer.
+directly. A retained block returns up to two nonempty scalar ports
+directly. A block without results needs no result buffer. Other result
+shapes use a per-call buffer.
 Direct calls pass scratch and execution context pointers when the body
 or a descendant needs them.
 

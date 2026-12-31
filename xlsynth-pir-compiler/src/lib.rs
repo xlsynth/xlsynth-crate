@@ -46,6 +46,7 @@ use literals::LiteralPool;
 use optimize::optimize_package_for_jit;
 use target_lexicon::{OperatingSystem, Triple, Vendor};
 use thiserror::Error;
+use xlsynth_pir::block_eval::BlockEvent;
 use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
 #[cfg(test)]
 use xlsynth_pir::ir_utils::operands;
@@ -54,11 +55,12 @@ pub use xlsynth_pir_compiler_runtime::{
     AssertionFailure, AssumptionFailure, AssumptionFailureKind, CompiledEntrypoint,
     CompiledFunctionMetadata, CoverCount, EventKind, EventSiteMetadata, ExecutionContext,
     ExecutionOptions, ExecutionResult, RawExecutionContext, TraceMessage, TraceTupleFieldLayout,
-    TraceValueLayout, WideBinaryOp, WideUnaryOp,
+    TraceValueLayout, WideBinaryOp, WideUnaryOp, WriteConflict,
 };
 use xlsynth_pir_compiler_runtime::{
     native_ranges_overlap, xlsynth_pir_record_assert, xlsynth_pir_record_cover_predicate,
-    xlsynth_pir_record_trace, xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
+    xlsynth_pir_record_trace, xlsynth_pir_record_write_conflict, xlsynth_pir_runtime_wide_binop,
+    xlsynth_pir_runtime_wide_mulp,
 };
 
 /// Internal cycle functions receive an additional writable state pointer.
@@ -424,6 +426,17 @@ impl<'a> Body<'a> {
         self.return_node()
             .into_iter()
             .chain(fields.iter().chain(next).copied())
+            .chain(self.write_controls())
+    }
+
+    /// Write controls are evaluated for diagnostics even if no result uses
+    /// them.
+    fn write_controls(self) -> impl Iterator<Item = NodeRef> + 'a {
+        let checks: &[block::WriteCheck] = match self {
+            Self::Function(_) => &[],
+            Self::Block(c) => &c.write_checks,
+        };
+        checks.iter().flat_map(block::WriteCheck::operands)
     }
 
     fn params(self) -> &'a [NodeRef] {
@@ -587,6 +600,10 @@ impl PirFunctionCompiler {
         builder.symbol(
             "xlsynth_pir_record_assert",
             xlsynth_pir_record_assert as *const u8,
+        );
+        builder.symbol(
+            "xlsynth_pir_record_write_conflict",
+            xlsynth_pir_record_write_conflict as *const u8,
         );
         builder.symbol(
             "xlsynth_pir_record_cover_predicate",
@@ -1212,7 +1229,8 @@ fn plan_reachable_functions<'a>(
                 &plans,
                 pointer_table_targets.contains(function_name),
                 scratch_plan.byte_count != 0,
-                !event_sites.is_empty(),
+                !event_sites.is_empty()
+                    || matches!(function, Body::Block(b) if !b.write_checks.is_empty()),
             )
         };
         abi.verify().map_err(|reason| {
@@ -1239,19 +1257,42 @@ fn plan_reachable_functions<'a>(
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| CompilerError::UnsupportedType("too many event sites".into()))?;
         for event in root.events.sites.iter() {
-            let mut site = block_sites
-                .get(&event.node_id)
-                .ok_or_else(|| {
-                    CompilerError::InvalidFunction(format!("missing block event {}", event.node_id))
-                })?
-                .clone();
-            site.node_text_id = event.result_id;
-            if site.kind == EventKind::Assert
-                && !event.prefix.is_empty()
-                && let Some(label) = site.label.as_mut()
-            {
-                *label = format!("{}.{}", event.prefix, label);
-            }
+            let site = match event {
+                BlockEvent::Node {
+                    node_id,
+                    result_id,
+                    prefix,
+                } => {
+                    let mut site = block_sites
+                        .get(node_id)
+                        .ok_or_else(|| {
+                            CompilerError::InvalidFunction(format!("missing block event {node_id}"))
+                        })?
+                        .clone();
+                    site.node_text_id = *result_id;
+                    if site.kind == EventKind::Assert
+                        && !prefix.is_empty()
+                        && let Some(label) = site.label.as_mut()
+                    {
+                        *label = format!("{prefix}.{label}");
+                    }
+                    site
+                }
+                BlockEvent::WriteConflict {
+                    register,
+                    first_write,
+                } => EventSiteMetadata {
+                    node_text_id: *first_write,
+                    kind: EventKind::WriteConflict {
+                        register: *register,
+                    },
+                    label: None,
+                    message: None,
+                    format: None,
+                    verbosity: 0,
+                    operand_layouts: Vec::new(),
+                },
+            };
             metadata.event_sites.push(site);
         }
     }
@@ -2428,6 +2469,7 @@ struct DeferredArrayIndexDimension {
 #[derive(Clone, Copy)]
 struct RuntimeCallbacks {
     record_assert: FuncRef,
+    record_write_conflict: FuncRef,
     record_cover: FuncRef,
     record_trace: FuncRef,
     wide_binop: FuncRef,
@@ -2560,7 +2602,7 @@ fn append_event_metadata(
         };
         if let Some(site) = site {
             if let Some(block) = function.block()
-                && !block.events.offsets.is_empty()
+                && block.events.needs_event_base()
             {
                 site_ids.insert(*node_ref, block.events.offsets[&node.text_id]);
                 block_sites.insert(node.text_id, site);
@@ -2614,6 +2656,17 @@ fn declare_runtime_callbacks<M: Module>(
             "xlsynth_pir_record_assert",
             Linkage::Import,
             &site_signature,
+        )
+        .map_err(|error| CompilerError::Backend(error.to_string()))?;
+    let mut conflict_signature = site_signature.clone();
+    conflict_signature
+        .params
+        .extend([AbiParam::new(pointer_type); 2]);
+    let conflict_id = module
+        .declare_function(
+            "xlsynth_pir_record_write_conflict",
+            Linkage::Import,
+            &conflict_signature,
         )
         .map_err(|error| CompilerError::Backend(error.to_string()))?;
     let mut cover_signature = site_signature.clone();
@@ -2674,6 +2727,7 @@ fn declare_runtime_callbacks<M: Module>(
         .map_err(|error| CompilerError::Backend(error.to_string()))?;
     Ok(RuntimeCallbacks {
         record_assert: module.declare_func_in_func(assert_id, function),
+        record_write_conflict: module.declare_func_in_func(conflict_id, function),
         record_cover: module.declare_func_in_func(cover_id, function),
         record_trace: module.declare_func_in_func(trace_id, function),
         wide_binop: module.declare_func_in_func(wide_binop_id, function),
@@ -2732,6 +2786,7 @@ fn lower_function(
         .map(|(index, parameter)| (parameter, index))
         .collect::<HashMap<_, _>>();
     let mut values = vec![None; function.len()];
+    let write_controls: HashSet<_> = function.write_controls().collect();
 
     for node_ref in order {
         // Both write forms use the ordinary array or bit-slice emitter.
@@ -3890,6 +3945,11 @@ fn lower_function(
             }
             _ => return Err(unsupported_node(node)),
         };
+        // Conflict checks run after the body. Capture deferred scalar reads
+        // now, while their underlying aggregate storage is still live.
+        if write_controls.contains(node_ref) {
+            value = ComputedValue::Scalar(materialize_scalar(builder, value)?);
+        }
         // Store before releasing the producer or its backing storage. For
         // direct aggregate producers the first field is already populated.
         for (i, &store) in stores.iter().enumerate() {
@@ -3910,6 +3970,34 @@ fn lower_function(
         values[node_ref.index] = Some(value);
     }
 
+    if let Some(block) = function.block() {
+        for (offset, check) in block.write_checks.iter().enumerate() {
+            let enables = check
+                .enables
+                .iter()
+                .map(|&(node, id)| {
+                    scalar_value_for(builder, &mut values, node).map(|value| (value, id))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let reset = if let Some((node, low)) = check.reset {
+                Some((scalar_value_for(builder, &mut values, node)?, low))
+            } else {
+                None
+            };
+            let site = builder.ins().iadd_imm(
+                event_base.expect("write conflict event base"),
+                offset as i64,
+            );
+            emit_write_conflict_check(
+                builder,
+                &enables,
+                reset,
+                runtime_callbacks.record_write_conflict,
+                execution_context,
+                site,
+            );
+        }
+    }
     if let Some(ret) = function.return_node()
         && !direct_results
         && plan.result_layout.byte_count() != 0
@@ -4315,6 +4403,56 @@ fn event_site_id(
         Some(base) => builder.ins().iadd_imm(base, i64::from(offset)),
         None => builder.ins().iconst(types::I32, i64::from(offset)),
     })
+}
+
+/// A conflict occurs when a second writer is enabled outside reset. Only the
+/// cold path needs to identify the first two enabled writes in source order.
+fn emit_write_conflict_check(
+    builder: &mut FunctionBuilder<'_>,
+    enables: &[(Value, usize)],
+    reset: Option<(Value, bool)>,
+    callback: FuncRef,
+    context: Value,
+    site: Value,
+) {
+    debug_assert!(enables.len() >= 2);
+    let mut seen = enables[0].0;
+    let mut conflict = builder.ins().iconst(types::I8, 0);
+    for &(enable, _) in &enables[1..] {
+        let overlap = builder.ins().band(seen, enable);
+        conflict = builder.ins().bor(conflict, overlap);
+        seen = builder.ins().bor(seen, enable);
+    }
+    if let Some((signal, active_low)) = reset {
+        let inactive = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, signal, i64::from(active_low));
+        conflict = builder.ins().band(conflict, inactive);
+    }
+
+    let report = builder.create_block();
+    let after = builder.create_block();
+    builder.set_cold_block(report);
+    builder.ins().brif(conflict, report, &[], after, &[]);
+    builder.switch_to_block(report);
+    builder.seal_block(report);
+    let index_type = builder.func.dfg.value_type(context);
+    let mut first = builder.ins().iconst(index_type, enables[0].1 as i64);
+    let mut second = builder.ins().iconst(index_type, enables[1].1 as i64);
+    if enables.len() > 2 {
+        // Scanning backwards puts the earliest enabled pair at the front.
+        for &(enable, id) in enables.iter().rev() {
+            let writer = builder.ins().iconst(index_type, id as i64);
+            second = builder.ins().select(enable, first, second);
+            first = builder.ins().select(enable, writer, first);
+        }
+    }
+    builder
+        .ins()
+        .call(callback, &[context, site, first, second]);
+    builder.ins().jump(after, &[]);
+    builder.switch_to_block(after);
+    builder.seal_block(after);
 }
 
 fn emit_conditional_site_call(

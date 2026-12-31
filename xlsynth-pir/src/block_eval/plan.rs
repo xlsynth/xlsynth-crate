@@ -362,8 +362,7 @@ impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
         Ok(())
     }
 
-    /// Resolve one register's reset and enables. A compiler can evaluate
-    /// unambiguous writes natively and check only the remaining registers.
+    /// Resolve one register's reset and enables from its sampled operands.
     ///
     /// The index must come from this plan's register list.
     pub fn resolve_write(

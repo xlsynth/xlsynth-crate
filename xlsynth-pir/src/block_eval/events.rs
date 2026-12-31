@@ -7,29 +7,43 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::BlockEvalSite;
-use super::block_eval_graph_builder::{BlockEvalGraph, Prepared};
+use super::block_eval_graph_builder::{BlockCall, BlockEvalGraph, Prepared};
 use crate::ir::NodePayload;
 
 /// Relative slots for one block definition. The keys are projected text
 /// IDs, which survive node compaction even when node indices change.
 #[derive(Clone, Debug, Default)]
 pub struct BlockEventLayout {
+    /// Local multi-writer registers in snapshot order occupy the first slots.
+    pub write_conflicts: Vec<usize>,
     /// A local event's slot or the first slot reserved for a child invoke.
     pub offsets: HashMap<usize, u32>,
     /// Only the entry graph needs the full list of instantiated events.
     pub sites: Arc<[BlockEvent]>,
 }
 
+impl BlockEventLayout {
+    /// Whether a retained block needs its caller to pass an event base.
+    pub fn needs_event_base(&self) -> bool {
+        !self.offsets.is_empty() || !self.write_conflicts.is_empty()
+    }
+}
+
 /// One occurrence of a projected event in the elaborated hierarchy.
 #[derive(Clone, Debug)]
-pub struct BlockEvent {
-    /// Projected node in the shared definition, used to find its metadata.
-    pub node_id: usize,
-    /// Unique ID for the result decoder, disjoint from ordinary function IDs.
-    pub result_id: usize,
-    /// Path to the retained definition. Any inlined path is already in the
-    /// label.
-    pub prefix: Arc<str>,
+pub enum BlockEvent {
+    /// An ordinary event in a shared block definition.
+    Node {
+        /// Projected node in the shared definition, used to find its metadata.
+        node_id: usize,
+        /// Unique ID for the result decoder, disjoint from function IDs.
+        result_id: usize,
+        /// Path to the retained definition. Inlined paths are in the label.
+        prefix: Arc<str>,
+    },
+    /// The register index is absolute in the elaborated snapshot. The first
+    /// write identifies the group. Actual conflicting writers vary per edge.
+    WriteConflict { register: usize, first_write: usize },
 }
 
 /// Relative event slots and child calls for one block definition.
@@ -37,7 +51,7 @@ pub struct BlockEvent {
 struct BlockEventPlan {
     layout: BlockEventLayout,
     local: Vec<usize>,
-    children: Vec<(String, String)>,
+    children: Vec<(String, BlockCall)>,
     count: u32,
 }
 
@@ -48,9 +62,25 @@ fn build_block_event_plan(
     plans: &HashMap<String, BlockEventPlan>,
 ) -> Result<BlockEventPlan, String> {
     let mut plan = BlockEventPlan::default();
-    let mut call_paths = std::mem::take(&mut prepared.call_paths);
+    let mut calls = std::mem::take(&mut prepared.calls);
     let graph = &prepared.body;
     const OVERFLOW: &str = "too many block event sites";
+    // A retained child checks its own writes. Allocate slots here only for
+    // this definition and the instances inlined into it.
+    let mut conflicts: Vec<_> = prepared
+        .updates
+        .iter()
+        .map(|u| u.writes.len() > 1)
+        .collect();
+    for call in calls.values() {
+        conflicts[call.registers.clone()].fill(false);
+    }
+    plan.layout.write_conflicts = conflicts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &conflict)| conflict.then_some(i))
+        .collect();
+    plan.count = u32::try_from(plan.layout.write_conflicts.len()).map_err(|_| OVERFLOW)?;
     for (index, node) in graph.nodes.iter().enumerate() {
         if node.payload.is_side_effecting() {
             plan.layout.offsets.insert(node.text_id, plan.count);
@@ -58,7 +88,7 @@ fn build_block_event_plan(
             plan.count = plan.count.checked_add(1).ok_or(OVERFLOW)?;
         }
     }
-    if call_paths.is_empty() {
+    if calls.is_empty() {
         return Ok(plan);
     }
     for node in &graph.nodes {
@@ -67,10 +97,10 @@ fn build_block_event_plan(
         {
             plan.layout.offsets.insert(node.text_id, plan.count);
             plan.count = plan.count.checked_add(child.count).ok_or(OVERFLOW)?;
-            let path = call_paths
+            let call = calls
                 .remove(&node.text_id)
                 .ok_or("missing block call path")?;
-            plan.children.push((to_apply.clone(), path));
+            plan.children.push((to_apply.clone(), call));
         }
     }
     Ok(plan)
@@ -106,9 +136,15 @@ pub(super) fn build_hierarchy_event_layouts(
     let graphs: HashMap<_, _> = retained.iter().map(|p| (p.body.name.as_str(), p)).collect();
     let mut sites = Vec::new();
     let mut covers = HashMap::new();
-    let mut pending = vec![(&*root, Arc::<str>::from(""))];
-    while let Some((prepared, prefix)) = pending.pop() {
+    let mut pending = vec![(&*root, Arc::<str>::from(""), 0)];
+    while let Some((prepared, prefix, register_base)) = pending.pop() {
         let plan = &plans[&prepared.body.name];
+        for &i in &plan.layout.write_conflicts {
+            sites.push(BlockEvent::WriteConflict {
+                register: register_base + i,
+                first_write: prepared.updates[i].writes[0].node_id,
+            });
+        }
         for &i in &plan.local {
             let node = &prepared.body.nodes[i];
             let result_id = if prefix.is_empty() {
@@ -126,16 +162,17 @@ pub(super) fn build_hierarchy_event_layouts(
                     },
                 );
             }
-            sites.push(BlockEvent {
+            sites.push(BlockEvent::Node {
                 node_id: node.text_id,
                 result_id,
                 prefix: prefix.clone(),
             });
         }
-        for (callee, path) in plan.children.iter().rev() {
+        for (callee, call) in plan.children.iter().rev() {
             pending.push((
                 graphs[callee.as_str()],
-                Arc::from(join_instance_paths(&prefix, path)),
+                Arc::from(join_instance_paths(&prefix, &call.path)),
+                register_base + call.registers.start,
             ));
         }
     }

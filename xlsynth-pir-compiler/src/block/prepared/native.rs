@@ -49,8 +49,7 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
         let initial = block.plan.initial_state(init)?;
         let state = block.native_continuation(&initial, ExecutionOptions::collect_all())?;
 
-        // Public outputs are the prefix of the sample tuple. Register
-        // updates and event controls following them are not exposed.
+        // Public outputs precede any private deferred RAM operands.
         check_names::<O>(block.outputs(), "output")?;
         if size_of::<O>() > size_of_val(&state.last_samples.words[..])
             || align_of::<O>() > align_of::<u64>()

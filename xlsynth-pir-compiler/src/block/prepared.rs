@@ -467,11 +467,7 @@ impl BlockContinuation<'_> {
         {
             BlockCycleEvents::default()
         } else {
-            let mut result = self.context.result();
-            if !check_assertions {
-                result.assertion_failures.clear();
-            }
-            self.block.decode_events(result)?
+            self.block.decode_events(&self.context, check_assertions)?
         };
         let storage = &self.block.storage;
         let samples = Samples {
@@ -482,8 +478,8 @@ impl BlockContinuation<'_> {
             },
             fields: &storage.write_fields,
         };
-        // Preserve declaration order for diagnostics. No RAM is modified if
-        // a later register has multiple enabled writers.
+        // All conflicts were checked in generated code. Only deferred RAMs
+        // still need their source selected in Rust.
         for (&reg, source) in storage.checked.iter().zip(&mut self.sources) {
             *source = self
                 .block

@@ -43,7 +43,7 @@ use xlsynth_pir::ir_utils::direct_function_references;
 
 use crate::optimize::optimize_block_graphs_for_jit;
 use crate::{
-    AssumptionFailureKind, Body, CompilerError, ExecutionOptions, ExecutionResult,
+    AssumptionFailureKind, Body, CompilerError, ExecutionContext, ExecutionOptions,
     NativeValueLayout, PirFunctionCompiler,
 };
 
@@ -67,10 +67,28 @@ pub(super) struct LoweredBlock {
     pub(super) param_layouts: Vec<NativeValueLayout>,
     pub(super) registers: Vec<PackedRegister>,
     pub(super) next: Vec<NodeRef>,
+    pub(super) write_checks: Vec<WriteCheck>,
     pub(super) graph: BlockEvalGraph,
     pub(super) events: BlockEventLayout,
     pub(super) result_layout: NativeValueLayout,
     pub(super) stores: HashMap<NodeRef, Vec<Store>>,
+}
+
+/// Local conflict operands in event order. Each enable carries the writer's
+/// original text ID so generated code can report the conflicting pair.
+pub(super) struct WriteCheck {
+    pub(super) enables: Vec<(NodeRef, usize)>,
+    pub(super) reset: Option<(NodeRef, bool)>,
+}
+
+impl WriteCheck {
+    /// Keep the check live even if its associated data or register is constant.
+    pub(super) fn operands(&self) -> impl Iterator<Item = NodeRef> + '_ {
+        self.enables
+            .iter()
+            .map(|&(node, _)| node)
+            .chain(self.reset.map(|(node, _)| node))
+    }
 }
 
 /// Offset in the ordinary or deferred register bank, before ABI assignment.
@@ -301,8 +319,13 @@ impl CompiledBlock {
     /// Translates native diagnostics into the shared PIR block result.
     fn decode_events(
         &self,
-        events: ExecutionResult,
+        context: &ExecutionContext<'_>,
+        check_assertions: bool,
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
+        let mut events = context.result();
+        if !check_assertions {
+            events.assertion_failures.clear();
+        }
         let assertions = events
             .assertion_failures
             .into_iter()
@@ -343,9 +366,20 @@ impl CompiledBlock {
                 count: c.count,
             })
             .collect();
-        Ok(self
+        // Assertion and assumption failures precede conflicting writes, even
+        // if the generated code observed the conflict first.
+        let result = self
             .plan
-            .check_events(assertions, assumptions, traces, covers)?)
+            .check_events(assertions, assumptions, traces, covers)?;
+        if let Some(conflict) = context.write_conflict() {
+            return Err(BlockEvalError::ConflictingWrites {
+                register: self.registers()[conflict.register].name.clone(),
+                first: conflict.first,
+                second: conflict.second,
+            }
+            .into());
+        }
+        Ok(result)
     }
 }
 

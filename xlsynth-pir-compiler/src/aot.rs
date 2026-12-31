@@ -2030,6 +2030,9 @@ fn render_event_site(site: &EventSiteMetadata) -> String {
 fn render_event_kind(kind: EventKind) -> String {
     match kind {
         EventKind::Assert => "EventKind::Assert".into(),
+        EventKind::WriteConflict { register } => {
+            format!("EventKind::WriteConflict {{ register: {register} }}")
+        }
         EventKind::Cover => "EventKind::Cover".into(),
         EventKind::Trace => "EventKind::Trace".into(),
         EventKind::Assumption(kind) => format!(
