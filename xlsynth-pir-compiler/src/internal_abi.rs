@@ -27,14 +27,13 @@ pub(super) struct InternalCallAbi {
     /// means a state-only block with no return values.
     pub returns: Option<Vec<ScalarLayout>>,
     pub scratch: bool,
-    /// A local event or an event in a transitive callee needs the collector.
+    /// Pass the collector for local events and calls that need it.
     context: bool,
 }
 
 impl InternalCallAbi {
-    /// Plan in callee-first order. Only unchecked calls can occur in a body
-    /// with no status return. Scratch, when needed by a descendant, is still
-    /// relative to the root's allocation.
+    /// Plan in callee-first order so each body can forward the buffers
+    /// its callees require. Scratch is relative to the root's allocation.
     pub fn plan(
         plan: &PlannedFunction<'_>,
         callees: &HashMap<String, PlannedFunction<'_>>,
@@ -53,13 +52,18 @@ impl InternalCallAbi {
         let mut context = !plan.event_sites.is_empty();
         for &node in &plan.order {
             match &plan.function.get_node(node).payload {
-                NodePayload::Invoke { to_apply, .. } => {
-                    let callee = callees[to_apply].internal_abi.as_ref()?;
-                    scratch |= callee.scratch;
-                    context |= callee.context;
+                NodePayload::Invoke { to_apply, .. }
+                | NodePayload::Map { to_apply, .. }
+                | NodePayload::CountedFor { body: to_apply, .. } => {
+                    if let Some(callee) = &callees[to_apply].internal_abi {
+                        scratch |= callee.scratch;
+                        context |= callee.context;
+                    } else {
+                        // Pointer-table callees always take both pointers.
+                        scratch = true;
+                        context = true;
+                    }
                 }
-                // These use ordinary function calls with a checked status.
-                NodePayload::Map { .. } | NodePayload::CountedFor { .. } => return None,
                 _ => {} // Local operations are covered by this body's scratch and event plans.
             }
         }
