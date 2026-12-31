@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_burst_mux_lru_stable_block::br_flow_burst_mux_lru_stable;
+
+#[test]
+block singleton_gap_and_drain() {
+    reg valid: bool;
+    reg last: bool;
+    let fwd = br_flow_burst_mux_lru_stable(valid, last, [!last], true);
+    let both = br_flow_burst_mux_lru_stable<1, 1, true>(valid, last, [!last], true);
+    let masks = (fwd.push_ready, both.push_ready);
+    tick!(rst: true);
+    valid := true;
+    last := false;
+    assert_eq(masks, (true, true));
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    tick!();
+    // The head can drain during a gap without releasing the owner.
+    valid := false;
+    last := true;
+    assert_eq(masks, (true, true));
+    assert_eq((fwd.pop_valid, fwd.pop_last, fwd.pop_data), (true, false, true));
+    assert_eq((both.pop_valid, both.pop_last, both.pop_data), (true, false, true));
+    tick!();
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    assert_eq(masks, (true, true));
+    valid := true;
+    tick!();
+    valid := false;
+    assert_eq(masks, (false, false));
+    assert_eq((fwd.pop_valid, fwd.pop_last, fwd.pop_data), (true, true, false));
+    assert_eq((both.pop_valid, both.pop_last, both.pop_data), (true, true, false));
+    tick!();
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+}
+
+// After admitting lane zero, each row gives the valid masks (forward,
+// registered ready), last, lane one's word, pop_ready, ready masks and head.
+const CYCLES: (u3, u3, u3, u8, bool, (u3, u3), (bool, u8))[11] = [
+    // Serving zero then two leaves one ahead of zero, unlike both fixed
+    // and round robin. Only the skid slot can admit one while two stalls.
+    (0b100, 0b100, 0b100, 0xb0, true,  (0b100, 0b100), (true,  0xa0)),
+    (0b011, 0b011, 0b001, 0xb0, false, (0b000, 0b010), (true,  0xc2)),
+    (0b011, 0b001, 0b001, 0xb0, true,  (0b010, 0b000), (true,  0xc2)),
+    // Last in the gap cannot release one. Keep its tail valid on each
+    // interface until that buffer has admitted it.
+    (0b101, 0b101, 0b011, 0xbf, false, (0b000, 0b010), (false, 0xb0)),
+    (0b111, 0b111, 0b011, 0xb1, false, (0b000, 0b010), (false, 0xb0)),
+    (0b111, 0b101, 0b011, 0xb1, true,  (0b010, 0b000), (false, 0xb0)),
+    // Zero can skid behind one's tail. Two then starts another burst.
+    (0b111, 0b111, 0b011, 0xb2, false, (0b000, 0b001), (true,  0xb1)),
+    (0b111, 0b110, 0b011, 0xb2, true,  (0b001, 0b000), (true,  0xb1)),
+    (0b111, 0b111, 0b011, 0xb2, true,  (0b100, 0b100), (true,  0xa0)),
+    (0b111, 0b111, 0b011, 0xb2, false, (0b000, 0b100), (false, 0xc2)),
+    (0b111, 0b011, 0b011, 0xb2, false, (0b000, 0b000), (false, 0xc2)),
+];
+
+#[test]
+block sparse_lru_burst_admission() {
+    reg fwd_valid: u3;
+    reg both_valid: u3;
+    reg last: u3;
+    reg lane_one: u8;
+    reg ready: bool;
+    let data: u8[3] = [0xa0, lane_one, 0xc2];
+    let fwd = br_flow_burst_mux_lru_stable<3, 8>(fwd_valid, last, data, ready);
+    let both = br_flow_burst_mux_lru_stable<3, 8, true>(both_valid, last, data, ready);
+    let masks = (fwd.push_ready, both.push_ready);
+    tick!(rst: true);
+    fwd_valid := 0b001;
+    both_valid := 0b001;
+    last := 0b001;
+    lane_one := 0xb0;
+    ready := false;
+    assert_eq(masks, (0b001, 0b001));
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    tick!();
+    for (fwd_requests, both_requests, ends, word, pop_ready, expected, head) in CYCLES {
+        fwd_valid := fwd_requests;
+        both_valid := both_requests;
+        last := ends;
+        lane_one := word;
+        ready := pop_ready;
+        assert_eq(masks, expected);
+        assert_eq((fwd.pop_valid, both.pop_valid), (true, true));
+        assert_eq((fwd.pop_last, fwd.pop_data), head);
+        assert_eq((both.pop_last, both.pop_data), head);
+        tick!();
+    }
+    // Reset drops the buffered beats, releases two and restores zero ahead of one.
+    tick!(rst: true);
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    assert_eq(masks, (0b001, 0b001));
+}

@@ -43,6 +43,7 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_flow_burst_mux_lru`](modules/flow_burst_mux_lru_block.bx) — Starts each burst on the least recently served valid lane and holds it until the burst finishes.
 - [`br_flow_burst_mux_fixed_stable`](modules/flow_burst_mux_fixed_stable_block.bx) — Buffers each beat of a fixed-priority burst so last and data stay stable during stalls.
 - [`br_flow_burst_mux_rr_stable`](modules/flow_burst_mux_rr_stable_block.bx) — Rotates priority when the buffer accepts a burst's first beat and holds last and data stable during stalls.
+- [`br_flow_burst_mux_lru_stable`](modules/flow_burst_mux_lru_stable_block.bx) — Buffers each beat and moves the winning lane behind its peers when the first beat enters the buffer.
 - [`br_flow_mux_weighted_rr`](modules/flow_mux_weighted_rr_block.bx) — Shares bandwidth by weight with round-robin tie-breaking.
 - [`br_flow_mux_weighted_lru`](modules/flow_mux_weighted_lru_block.bx) — Shares bandwidth by weight and breaks ties by least recent service.
 - [`br_flow_mux_fixed_stable`](modules/flow_mux_fixed_stable_block.bx) — Buffers the fixed-priority winner so a stalled output cannot change.

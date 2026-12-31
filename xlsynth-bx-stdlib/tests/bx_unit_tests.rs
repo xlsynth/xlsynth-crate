@@ -378,6 +378,14 @@ fn stable_round_robin_burst_mux_advances_on_admission() -> Result<(), Box<dyn st
 }
 
 #[test]
+fn stable_lru_burst_mux_orders_sparse_starts() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_burst_mux_lru_stable_test",
+        &["singleton_gap_and_drain", "sparse_lru_burst_admission"],
+    )
+}
+
+#[test]
 fn lru_burst_mux_sparse_starts_and_ownership() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "flow_burst_mux_lru_test",

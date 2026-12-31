@@ -10,11 +10,11 @@ use flow_mux_fixed_contract;
 use flow_mux_rr_invariant::check_order;
 use flow_mux_rr_stable::cursor_width;
 
-enum Policy: u2 { Fixed = 0, RR = 1, LRU = 2 }
+pub enum Policy: u2 { Fixed = 0, RR = 1, LRU = 2 }
 
 // Return the most recent winner, the current candidate and agreement with
 // the independent service model. Only competing burst starts count as losses.
-block lru_order<N: u32>
+pub block lru_order<N: u32>
     (clk, priority: bits[pair_count(N)], valid: bits[N], open: bool, starts: bits[N])
     -> (bits[N], bits[N], bool) {
     let requests = if open { valid } else { bits[N]:0 };

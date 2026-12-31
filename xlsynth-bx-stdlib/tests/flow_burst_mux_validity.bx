@@ -7,6 +7,7 @@ use flow_burst_mux_fixed_stable;
 use flow_burst_mux_fixed_stable_block::flow_burst_mux_fixed_stable_core;
 use flow_burst_mux_lru;
 use flow_burst_mux_lru_block::flow_burst_mux_lru_core;
+use flow_burst_mux_lru_stable_block::flow_burst_mux_lru_stable_core;
 use flow_burst_mux_rr;
 use flow_burst_mux_rr_block::flow_burst_mux_rr_core;
 use flow_burst_mux_rr_stable_block::flow_burst_mux_rr_stable_core;
@@ -30,6 +31,12 @@ struct Observed {
     rr_skid: u9,
     lru_state: flow_burst_mux_lru::State<3>,
     lru: flow_burst_mux_core::Output<3, 8>,
+    lru_holds: (u3, u3),
+    lru_priorities: (u3, u3),
+    lru_fwd: flow_burst_mux_core_stable::Output<3, 8>,
+    lru_both: flow_burst_mux_core_stable::Output<3, 8>,
+    lru_skid_valid: bool,
+    lru_skid: u9,
 }
 
 pub block idle_lanes(clk, a: Lane, b: Lane, c: Lane, ready: bool) -> Observed {
@@ -43,6 +50,8 @@ pub block idle_lanes(clk, a: Lane, b: Lane, c: Lane, ready: bool) -> Observed {
     let (rr_f, rr_fwd) = flow_burst_mux_rr_stable_core<3, 8, false>(valid, last, data, ready);
     let (rr_b, rr_both) = flow_burst_mux_rr_stable_core<3, 8, true>(valid, last, data, ready);
     let (lru_state, lru) = flow_burst_mux_lru_core<3, 8>(valid, last, data, ready);
+    let (lru_f, lru_fwd) = flow_burst_mux_lru_stable_core<3, 8, false>(valid, last, data, ready);
+    let (lru_b, lru_both) = flow_burst_mux_lru_stable_core<3, 8, true>(valid, last, data, ready);
     // Prove this on each copy: a multi-hot hold could mix an idle lane's
     // data into a valid word, but no such hold is reachable from reset.
     assert!((fixed_hold & (fixed_hold - 1)) == 0, "one_fixed_owner_at_most");
@@ -52,6 +61,8 @@ pub block idle_lanes(clk, a: Lane, b: Lane, c: Lane, ready: bool) -> Observed {
     assert!((rr_f.hold & (rr_f.hold - 1)) == 0, "one_rr_fwd_owner_at_most");
     assert!((rr_b.hold & (rr_b.hold - 1)) == 0, "one_rr_both_owner_at_most");
     assert!((lru_state.hold & (lru_state.hold - 1)) == 0, "one_lru_owner_at_most");
+    assert!((lru_f.hold & (lru_f.hold - 1)) == 0, "one_lru_fwd_owner_at_most");
+    assert!((lru_b.hold & (lru_b.hold - 1)) == 0, "one_lru_both_owner_at_most");
     // The word behind a stalled head must agree before it becomes visible.
     Observed {
         fixed_hold, fixed, buffered_holds: (fwd_state.hold, both_state.hold), fwd, both,
@@ -59,7 +70,9 @@ pub block idle_lanes(clk, a: Lane, b: Lane, c: Lane, ready: bool) -> Observed {
         rr_state, rr, rr_holds: (rr_f.hold, rr_b.hold),
         rr_cursors: (rr_f.last_grant, rr_b.last_grant), rr_fwd, rr_both,
         rr_skid_valid: !rr_b.buffer.buffer_ready, rr_skid: rr_b.buffer.skid_data,
-        lru_state, lru,
+        lru_state, lru, lru_holds: (lru_f.hold, lru_b.hold),
+        lru_priorities: (lru_f.priority, lru_b.priority), lru_fwd, lru_both,
+        lru_skid_valid: !lru_b.buffer.buffer_ready, lru_skid: lru_b.buffer.skid_data,
     }
 }
 
@@ -88,4 +101,9 @@ prove_validity!(idle_lanes, {
     out.rr_skid when out.rr_skid_valid,
     out.lru.pop_last_unstable when out.lru.pop_valid_unstable,
     out.lru.pop_data_unstable when out.lru.pop_valid_unstable,
+    out.lru_fwd.pop_last when out.lru_fwd.pop_valid,
+    out.lru_fwd.pop_data when out.lru_fwd.pop_valid,
+    out.lru_both.pop_last when out.lru_both.pop_valid,
+    out.lru_both.pop_data when out.lru_both.pop_valid,
+    out.lru_skid when out.lru_skid_valid,
 });
