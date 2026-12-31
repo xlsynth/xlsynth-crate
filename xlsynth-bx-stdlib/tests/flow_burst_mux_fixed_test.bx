@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_burst_mux_fixed_block::br_flow_burst_mux_fixed;
+
+#[test]
+block singleton_reset_during_gap() {
+    reg valid: bool;
+    reg last: bool;
+    let mux = br_flow_burst_mux_fixed(valid, last, [true], true);
+    let ports = (
+        mux.push_ready, mux.pop_valid_unstable, mux.pop_last_unstable, mux.pop_data_unstable
+    );
+    tick!(rst: true);
+    valid := true;
+    last := false;
+    assert_eq(ports, (true, true, false, true));
+    tick!();
+    // Reset releases the hold. Last and data still pass through when idle.
+    valid := false;
+    last := true;
+    assert_eq(ports, (true, false, true, true));
+    tick!(rst: true);
+    assert_eq(ports, (false, false, true, true));
+}
+
+// Push valid, push last, lane two's word, pop ready, then the expected
+// (push ready, pop valid, pop last, pop data) before each rising edge.
+const CYCLES: (u3, u3, u8, bool, (u3, bool, bool, u8))[10] = [
+    (0b000, 0b111, 0xc0, true,  (0b000, false, false, 0)),
+    // One preempts two's stalled first beat and wins three bursts in a row.
+    // Unlike the non-burst mux, only the winner sees ready at each start.
+    (0b100, 0b011, 0xc0, false, (0b000, true,  false, 0xc0)),
+    (0b110, 0b011, 0xc0, true,  (0b010, true,  true,  0xb1)),
+    (0b110, 0b011, 0xc0, true,  (0b010, true,  true,  0xb1)),
+    (0b110, 0b011, 0xc0, true,  (0b010, true,  true,  0xb1)),
+    // Two starts a burst. Zero must wait through the gap and stalled tail.
+    (0b100, 0b011, 0xc0, true,  (0b100, true,  false, 0xc0)),
+    (0b001, 0b111, 0xc1, true,  (0b100, false, true,  0xc1)),
+    (0b101, 0b111, 0xc2, false, (0b000, true,  true,  0xc2)),
+    (0b101, 0b111, 0xc2, true,  (0b100, true,  true,  0xc2)),
+    (0b101, 0b011, 0xc3, true,  (0b001, true,  true,  0xa0)),
+];
+
+#[test]
+block fixed_priority_and_burst_ownership() {
+    reg valid: u3;
+    reg last: u3;
+    reg lane_two: u8;
+    reg ready: bool;
+    let data: u8[3] = [0xa0, 0xb1, lane_two];
+    let mux = br_flow_burst_mux_fixed<3, 8>(valid, last, data, ready);
+    let ports = (
+        mux.push_ready, mux.pop_valid_unstable, mux.pop_last_unstable, mux.pop_data_unstable
+    );
+    tick!(rst: true);
+    for (requests, ends, word, pop_ready, expected) in CYCLES {
+        valid := requests;
+        last := ends;
+        lane_two := word;
+        ready := pop_ready;
+        assert_eq(ports, expected);
+        tick!();
+    }
+}

@@ -586,7 +586,7 @@ fn stable_round_robin_flow_mux_orders_words_and_bounds_waiting() -> Result<(), B
 }
 
 #[test]
-fn burst_mux_holds_the_owner_and_bounds_competing_bursts() -> Result<(), Box<dyn Error>> {
+fn burst_muxes_hold_the_owner_and_follow_each_policy() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "flow_burst_mux_invariant",
         &["single_lane", "three_lanes", "five_lanes"],

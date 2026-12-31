@@ -3,10 +3,14 @@
 use arb_lru::pair_count;
 use arb_lru_invariant::check_service;
 use arb_lru_model::eligible;
+use flow_burst_mux_fixed_block::flow_burst_mux_fixed_core;
 use flow_burst_mux_lru_block::flow_burst_mux_lru_core;
 use flow_burst_mux_rr_block::flow_burst_mux_rr_core;
+use flow_mux_fixed_contract;
 use flow_mux_rr_invariant::check_order;
 use flow_mux_rr_stable::cursor_width;
+
+enum Policy: u2 { Fixed = 0, RR = 1, LRU = 2 }
 
 // Return the most recent winner, the current candidate and agreement with
 // the independent service model. Only competing burst starts count as losses.
@@ -31,25 +35,27 @@ block rr_order<N: u32>
 
 // Track burst boundaries from accepted inputs. Continuing beats, stalls
 // and gaps must not advance priority or count against waiting lanes.
-block check_bursts<N: u32, LRU: bool>
+block check_bursts<N: u32, POLICY: Policy>
     (clk, valid: bits[N], last: bits[N], data: u8[N], ready: bool) -> bool {
-    let (state, ports) = const if LRU {
-        flow_burst_mux_lru_core<N, 8>(valid, last, data, ready)
-    } else {
-        flow_burst_mux_rr_core<N, 8>(valid, last, data, ready)
+    let (state, ports) = const match POLICY {
+        Policy::Fixed => flow_burst_mux_fixed_core<N, 8>(valid, last, data, ready),
+        Policy::RR => flow_burst_mux_rr_core<N, 8>(valid, last, data, ready),
+        Policy::LRU => flow_burst_mux_lru_core<N, 8>(valid, last, data, ready),
     };
-    let accepted = valid & ports.push_ready;
-    reg in_burst: bool = false;
-    if accepted != 0 { in_burst := (accepted & last) == 0; }
-    let starts = if in_burst { bits[N]:0 } else { accepted };
+    let hold = const if POLICY == Policy::Fixed { state } else { state.hold };
+    reg held: bits[N] = 0;
+    let in_burst = held != 0;
+    let starts = if in_burst { bits[N]:0 } else { valid & ports.push_ready };
     let open = ready && !in_burst;
-    let (previous, winner, service) = const if LRU {
-        lru_order<N>(state.priority, valid, open, starts)
-    } else {
-        rr_order<N>(state.last_grant, valid, open, starts)
+    let (previous, winner, service) = const match POLICY {
+        // Fixed priority has no service bound or history beyond the hold.
+        Policy::Fixed => (held, valid & flow_mux_fixed_contract::eligible<N>(valid), true),
+        Policy::RR => rr_order<N>(state.last_grant, valid, open, starts),
+        Policy::LRU => lru_order<N>(state.priority, valid, open, starts),
     };
-    let owner = if in_burst { previous } else { winner };
+    let owner = if in_burst { held } else { winner };
     let mask = if ready { owner } else { bits[N]:0 };
+    if (mask & valid) != 0 { held := owner & !last; }
 
     // The singleton always passes last and data through. A held owner
     // drives both even in a gap, but no other lane can make the offer valid.
@@ -57,31 +63,32 @@ block check_bursts<N: u32, LRU: bool>
     let word = for (i, word): (u32, u8) in 0..N {
         if select[i+:u1] { data[i] } else { word }
     }(0);
-    service && state.hold == (if in_burst { previous } else { bits[N]:0 }) &&
+    service && (!in_burst || previous == held) && hold == held && (held & (held - 1)) == 0 &&
     ports.push_ready == mask && ports.pop_valid_unstable == ((owner & valid) != 0) &&
     ports.pop_last_unstable == ((select & last) != 0) && ports.pop_data_unstable == word
 }
 
-block both_policies<N: u32>(clk, valid: bits[N], last: bits[N], data: u8[N], ready: bool) -> bool {
-    let rr = check_bursts<N, false>(valid, last, data, ready);
-    let lru = check_bursts<N, true>(valid, last, data, ready);
-    rr && lru
+block all_policies<N: u32>(clk, valid: bits[N], last: bits[N], data: u8[N], ready: bool) -> bool {
+    let fixed = check_bursts<N, Policy::Fixed>(valid, last, data, ready);
+    let rr = check_bursts<N, Policy::RR>(valid, last, data, ready);
+    let lru = check_bursts<N, Policy::LRU>(valid, last, data, ready);
+    fixed && rr && lru
 }
 
 #[invariant]
 block single_lane(clk, rst, valid: bool, last: bool, data: u8, ready: bool) -> bool {
-    let ok = both_policies<1>(valid, last, [data], ready);
+    let ok = all_policies<1>(valid, last, [data], ready);
     ok
 }
 
 #[invariant]
 block three_lanes(clk, rst, valid: u3, last: u3, data: u8[3], ready: bool) -> bool {
-    let ok = both_policies<3>(valid, last, data, ready);
+    let ok = all_policies<3>(valid, last, data, ready);
     ok
 }
 
 #[invariant]
 block five_lanes(clk, rst, valid: u5, last: u5, data: u8[5], ready: bool) -> bool {
-    let ok = both_policies<5>(valid, last, data, ready);
+    let ok = all_policies<5>(valid, last, data, ready);
     ok
 }

@@ -38,6 +38,7 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_flow_mux_fixed`](modules/flow_mux_fixed_block.bx) — Offers the lowest-index valid input with no buffering.
 - [`br_flow_mux_rr`](modules/flow_mux_rr_block.bx) — Selects a live input in round-robin order.
 - [`br_flow_mux_lru`](modules/flow_mux_lru_block.bx) — Selects the least recently served valid input.
+- [`br_flow_burst_mux_fixed`](modules/flow_burst_mux_fixed_block.bx) — Starts each burst on the lowest-index valid lane and holds it through the last accepted beat.
 - [`br_flow_burst_mux_rr`](modules/flow_burst_mux_rr_block.bx) — Selects a lane round-robin and holds it through the last accepted beat.
 - [`br_flow_burst_mux_lru`](modules/flow_burst_mux_lru_block.bx) — Starts each burst on the least recently served valid lane and holds it until the burst finishes.
 - [`br_flow_mux_weighted_rr`](modules/flow_mux_weighted_rr_block.bx) — Shares bandwidth by weight with round-robin tie-breaking.
