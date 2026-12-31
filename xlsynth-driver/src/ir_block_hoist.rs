@@ -6,49 +6,33 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Arg, ArgMatches, Command, value_parser};
-use prost::Message;
-use prost_reflect::{DescriptorPool, DynamicMessage};
 use xlsynth_pir::block_hoist::{HoistSpec, PortBinding, hoist_paths};
-use xlsynth_pir::ir_parser::Parser;
 
-use crate::common::{ir_output_args, parse_ir_format, select_block_top};
-
-mod proto {
-    include!(concat!(env!("OUT_DIR"), "/xlsynth.hoist.rs"));
-}
+use crate::common::{parse_ir_format, select_block_top};
+use crate::ir_block_spec;
+use crate::ir_block_spec::proto::{HoistConfig, port_binding::Connection};
 
 /// Define the package-to-package hoisting command.
 pub fn command() -> Command {
-    Command::new("ir-hoist")
+    ir_block_spec::command("ir-block-hoist")
         .about("Hoist named instances from a block IR package")
         .after_help(
-            r#"Paths start at the input top. Each step matches all replicas of that source_name.
+            r#"Paths match contiguous named instances anywhere under the selected top.
+A scope anchors the first step at each use of the exact PIR block name.
+Each hoist takes one target, including all replicas of that source path.
+Use separate hoists for distinct paths within the same emitted module.
 Bind each non-clock instance_port once. Set hoisted_port to create a named
 logic port, even for a feedthrough. Set external: true to wire in the wrapper
 without adding a logic port. All hoisted pins on a net must agree on this choice.
-Set emit_block to share one generated implementation across the listed paths.
+Set the same emit_block on multiple hoists to share an implementation.
 Omit it to supply the implementation externally.
 
 Example hoists.textproto
 hoists {
-  instance_paths: "red"
+  target { path: ["red"] }
   ports { instance_port: "x" external: true }
   ports { instance_port: "out" hoisted_port: "red_result" }
 }"#,
-        )
-        .args(ir_output_args())
-        .arg(
-            Arg::new("input")
-                .value_name("BLOCK_IR")
-                .value_parser(value_parser!(PathBuf))
-                .required(true)
-                .help("PIR package with named block instantiations"),
-        )
-        .arg(
-            Arg::new("top")
-                .long("top")
-                .value_name("BLOCK")
-                .help("Override the package top or select a block in an unmarked package"),
         )
         .arg(
             Arg::new("logic-top")
@@ -62,7 +46,7 @@ hoists {
                 .required(true)
                 .value_name("FILE")
                 .value_parser(value_parser!(PathBuf))
-                .help("xlsynth.hoist.HoistConfig in textproto or binary protobuf (.pb or .proto) format"),
+                .help("xlsynth.block_transforms.HoistConfig in textproto or binary protobuf (.pb or .proto) format"),
         )
         .arg(
             Arg::new("output-dir")
@@ -80,14 +64,9 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
     let spec = matches.get_one::<PathBuf>("hoists").unwrap();
     let logic_top = matches.get_one::<String>("logic-top").unwrap();
     let directory = matches.get_one::<PathBuf>("output-dir").unwrap();
-    let contents =
-        fs::read(spec).with_context(|| format!("reading hoists from '{}'", spec.display()))?;
-    let hoists = parse_hoists(spec, &contents)
-        .with_context(|| format!("parsing hoists from '{}'", spec.display()))?;
-    let ir = fs::read_to_string(input).with_context(|| format!("reading '{}'", input.display()))?;
-    let package = Parser::new(&ir)
-        .parse_and_verify_package()
-        .with_context(|| format!("parsing block IR from '{}'", input.display()))?;
+    let hoists =
+        parse_hoists(spec).with_context(|| format!("parsing hoists from '{}'", spec.display()))?;
+    let package = ir_block_spec::read_package(input)?;
     let top = select_block_top(&package, matches.get_one::<String>("top"))?;
     let (modules, manifest) = hoist_paths(&package, top, logic_top, &hoists)
         .with_context(|| format!("applying hoists from '{}'", spec.display()))?;
@@ -124,25 +103,13 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
     )
 }
 
-/// Decode both formats using the same schema and reject ambiguous bindings.
-fn parse_hoists(path: &Path, contents: &[u8]) -> Result<Vec<HoistSpec>> {
-    use proto::port_binding::Connection;
-
-    let config = match path.extension().and_then(|ext| ext.to_str()) {
-        Some("pb" | "proto") => proto::HoistConfig::decode(contents)?,
-        _ => {
-            let pool = DescriptorPool::decode(
-                include_bytes!(concat!(env!("OUT_DIR"), "/hoist.bin")).as_slice(),
-            )?;
-            let descriptor = pool
-                .get_message_by_name("xlsynth.hoist.HoistConfig")
-                .context("missing HoistConfig descriptor")?;
-            DynamicMessage::parse_text_format(descriptor, std::str::from_utf8(contents)?)?
-                .transcode_to()?
-        }
-    };
+fn parse_hoists(path: &Path) -> Result<Vec<HoistSpec>> {
+    let config: HoistConfig = ir_block_spec::read_config(path)?;
     let mut specs = Vec::with_capacity(config.hoists.len());
     for (i, hoist) in config.hoists.into_iter().enumerate() {
+        let target = hoist
+            .target
+            .with_context(|| format!("hoists[{i}] missing target"))?;
         let mut ports = BTreeMap::new();
         for port in hoist.ports {
             let pin = port.instance_port;
@@ -170,7 +137,7 @@ fn parse_hoists(path: &Path, contents: &[u8]) -> Result<Vec<HoistSpec>> {
             ports.insert(pin, binding);
         }
         specs.push(HoistSpec {
-            instance_paths: hoist.instance_paths,
+            target: ir_block_spec::target(target),
             emit_block: hoist.emit_block,
             ports,
         });

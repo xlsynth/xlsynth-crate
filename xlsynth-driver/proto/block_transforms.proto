@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package xlsynth.block_transforms;
+
+message ScopedInstancePath {
+  // Start at every use of this exact PIR block name. If omitted, match
+  // anywhere in the hierarchy reachable from the selected top.
+  optional string scope = 1;
+
+  // One explicit instance name per step. Each step selects all replicas.
+  repeated string path = 2;
+}
+
+// Requests are resolved together against the original block hierarchy.
+message HoistConfig {
+  repeated HoistSpec hoists = 1;
+}
+
+message HoistSpec {
+  reserved 1, 3, 5;
+  reserved "instance_paths", "port_names", "targets";
+
+  // One source path per enclosing emitted module, including all replicas.
+  // Use separate hoists for distinct paths within the same module.
+  ScopedInstancePath target = 6;
+
+  // Omit this field when the caller supplies the implementation.
+  optional string emit_block = 2;
+
+  // Bind each non-clock port once. All replicas share these bindings.
+  repeated PortBinding ports = 4;
+}
+
+message PortBinding {
+  string instance_port = 1;
+
+  // All selected endpoints of a net must agree on whether it is external.
+  oneof connection {
+    // Create this port on the enclosing logic, even for a feedthrough.
+    string hoisted_port = 2;
+    // Set to true to wire in the wrapper without adding a logic port.
+    bool external = 3;
+  }
+}
+
+message ReplaceConfig {
+  // Resolve every target in the original package before rewriting any instance.
+  repeated Replacement replacements = 1;
+}
+
+message Replacement {
+  repeated ScopedInstancePath targets = 1;
+  oneof implementation {
+    // Concrete block in the same package, used for evaluation and RTL.
+    string replacement_block = 2;
+    // Supplied RTL module. Evaluation keeps the original behavioral model.
+    string external_module = 3;
+  }
+}

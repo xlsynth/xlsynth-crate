@@ -24,7 +24,7 @@ use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
 use xlsynth_lean::block;
 use xlsynth_pir::block_cycles::eliminate_false_block_cycles;
 use xlsynth_pir::ir::{MemberType, Package, PackageMember};
-use xlsynth_pir::ir_parser::parse_xls_ir_package;
+use xlsynth_pir::ir_parser::{Parser, parse_xls_ir_package};
 use xlsynth_pir::ir_utils::is_valid_package_name;
 use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 use xlsynth_prover::prover::{SolverChoice, SolverLimits, prover_for_choice_with_limits};
@@ -586,12 +586,21 @@ fn with_bx_source<T>(
     let package = if let Some(link) = link {
         let ir = fs::read_to_string(link)
             .with_context(|| format!("failed to read linked IR file '{}'", link.display()))?;
-        parse_xls_ir_package(&ir).map_err(|error| {
-            anyhow!(
-                "failed to parse linked IR file '{}': {error}",
-                link.display()
+        // Named child instances in linked PIR must survive for subsequent
+        // transformations. Native XLS parsing also handles implicit node IDs.
+        parse_xls_ir_package(&ir)
+            .or_else(
+                |native_error| match Parser::new(&ir).parse_and_verify_package() {
+                    Ok(package) if package.uses_pir_extensions() => Ok(package),
+                    _ => Err(native_error),
+                },
             )
-        })?
+            .map_err(|error| {
+                anyhow!(
+                    "failed to parse linked IR file '{}': {error}",
+                    link.display()
+                )
+            })?
     } else {
         let name = path
             .file_stem()
