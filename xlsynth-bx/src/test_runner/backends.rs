@@ -5,12 +5,12 @@
 use std::collections::BTreeMap;
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::ir::Package;
+use xlsynth_pir::ir::{Package, Register};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir_compiler::block::CompiledBlock;
 
 use super::interpreted::PirCircuit;
-use super::trial_hierarchy::flatten_for_trials;
+use super::trial_hierarchy::TrialHierarchy;
 use super::{
     BlockBackend, BxTestOptions, ClockedHarness, Execution, ExecutionError, Failure, Harness,
     Observed, Simulation, TestProgram, native,
@@ -52,7 +52,7 @@ impl BxTestOptions {
     /// for a requested Cranelift comparison.
     pub(super) fn compile(
         self,
-        flat: &Package,
+        package: &Package,
         top: &str,
     ) -> Result<Option<CompiledBlock>, String> {
         if self.block_backend != BlockBackend::Cranelift
@@ -60,7 +60,7 @@ impl BxTestOptions {
         {
             return Ok(None);
         }
-        native::compile(flat, top, self.cross_check_backend.is_none())
+        native::compile(package, top, self.cross_check_backend.is_none())
     }
 }
 
@@ -71,11 +71,12 @@ pub(super) trait ConcreteCircuit: ClockedHarness {
 
     /// Start a trial by loading `state` without advancing the clock. Clear
     /// cached samples, zero the data inputs, and deassert hardware reset.
-    /// `state` must contain exactly the flattened block's registers, keyed by
-    /// PIR name, with each value matching its register's declared type.
+    /// `state` must contain exactly the hierarchy's registers, keyed by
+    /// their BX witness names, with each value matching its register's declared
+    /// type.
     fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String>;
 
-    /// Snapshot committed register values by flattened PIR name for comparison
+    /// Snapshot committed register values by BX witness name for comparison
     /// after a successful tick. Return an error if any value is unknown.
     fn registers(&self) -> Result<BTreeMap<String, IrValue>, String>;
 
@@ -95,23 +96,27 @@ pub(super) struct Concrete<'a> {
 
 impl<'a> Concrete<'a> {
     pub(super) fn new(
-        flat: &'a Package,
+        package: &'a Package,
+        registers: &'a [Register],
         compiled: Option<&'a CompiledBlock>,
         options: BxTestOptions,
     ) -> Result<Self, String> {
-        let block = flat.get_top_block().ok_or("missing clocked test block")?;
+        let block = package
+            .get_top_block()
+            .ok_or("missing clocked test block")?;
         let make = |backend| -> Result<Box<dyn ConcreteCircuit + 'a>, String> {
             match (backend, compiled) {
-                (BlockBackend::Cranelift, Some(code)) => {
-                    Ok(Box::new(native::NativeSimulation::new(code, block)?))
-                }
+                (BlockBackend::Cranelift, Some(code)) => Ok(Box::new(
+                    native::NativeSimulation::new(code, block, registers)?,
+                )),
                 (BlockBackend::Pir, _) | (BlockBackend::Cranelift, None) => {
-                    Ok(Box::new(PirCircuit::new(flat, &block.name)?))
+                    Ok(Box::new(PirCircuit::new(package, block, registers)?))
                 }
-                (BlockBackend::Vastly, _) => Ok(Box::new(Simulation::from_flattened(
-                    flat,
+                (BlockBackend::Vastly, _) => Ok(Box::new(Simulation::for_trials(
+                    package,
                     &block.name,
                     options.max_rtl_expansion_nodes,
+                    registers,
                 )?)),
             }
         };
@@ -240,13 +245,10 @@ pub(super) fn run_unit(
         sim.reset_trial(None).map_err(error)?;
         return execute(&mut sim);
     }
-    let flat = flatten_for_trials(package, top).map_err(error)?;
-    let compiled = options.compile(&flat, top).map_err(error)?;
-    let mut circuit = Concrete::new(&flat, compiled.as_ref(), options).map_err(error)?;
+    let hierarchy = TrialHierarchy::prepare(package, top, options).map_err(error)?;
+    let mut circuit = hierarchy.circuit().map_err(error)?;
     if options.cross_check_backend.is_some() {
-        let registers = flat
-            .get_top_block()
-            .expect("prepared test block")
+        let registers = hierarchy
             .registers
             .iter()
             .map(|r| (r.name.clone(), zero_ir_value_for_type(&r.ty)))
@@ -272,7 +274,6 @@ mod tests {
     use super::*;
     use crate::{ResetBehavior, compile, empty_package};
     use xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES;
-    use xlsynth_pir::block_inline::flatten_block_hierarchy;
 
     #[test]
     fn concrete_cross_check_detects_a_different_pre_edge_sample() -> Result<(), ExecutionError> {
@@ -281,9 +282,9 @@ mod tests {
             empty_package("sample"),
             ResetBehavior::default(),
         )?;
-        let flat = flatten_block_hierarchy(&package, "sample")?;
-        let mut pir = PirCircuit::new(&flat, "sample")?;
-        let mut rtl = Simulation::from_flattened(&flat, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+        let block = package.get_block("sample").unwrap();
+        let mut pir = PirCircuit::new(&package, block, &block.registers)?;
+        let mut rtl = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         let zero = IrValue::make_ubits(8, 0).map_err(|e| e.to_string())?;
         let one = IrValue::make_ubits(8, 1).map_err(|e| e.to_string())?;
         pir.reset_trial(&BTreeMap::from([("q".to_owned(), zero)]))?;

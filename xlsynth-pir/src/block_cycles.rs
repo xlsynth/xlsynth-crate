@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod bit_ranges;
+pub(crate) mod cycle_invokes;
 mod false_cycle_analysis;
 mod false_cycle_elimination;
 pub mod field_dependencies;

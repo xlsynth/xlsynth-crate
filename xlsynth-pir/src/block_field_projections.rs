@@ -2,11 +2,14 @@
 
 //! Make tuple-field dependencies explicit when scheduling hierarchy wiring.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::DerefMut;
 
-use crate::ir::{Node, NodeGraph, NodePayload, NodeRef, Type, Unop};
-use crate::ir_utils::{CYCLE_ERROR_PREFIX, remap_payload_with};
+use crate::block_cycles::cycle_invokes::{CycleInvokes, inline_call_sites};
+use crate::block_cycles::field_dependencies::{FunctionDependencies, has_call_cycle};
+use crate::block_invoke_inline::append_callee_body_with_ids;
+use crate::ir::{self, Node, NodeGraph, NodePayload, NodeRef, Type, Unop};
+use crate::ir_utils::{CYCLE_ERROR_PREFIX, get_sccs, remap_payload_with};
 
 /// Allocates one graph node per demanded (producer, field path). A reference is
 /// available before following its operands, including on real feedback paths.
@@ -48,6 +51,131 @@ pub(crate) fn schedule_with_tuple_fields<G: DerefMut<Target = NodeGraph>, T>(
             Err(error)
         }
     })
+}
+
+/// Bound the tree of copies a small DAG of helpers can produce on feedback
+/// paths. A flat transition can reuse the same expanded definition many
+/// times, so account for each instance that the interpreter will elaborate.
+pub(crate) struct FeedbackBudget {
+    remaining: usize,
+    pub(crate) copies: usize,
+}
+
+impl FeedbackBudget {
+    const LIMIT: usize = 100_000;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: Self::LIMIT,
+            copies: 1,
+        }
+    }
+
+    fn charge_node(&mut self) -> Result<(), String> {
+        self.remaining = self.remaining.checked_sub(self.copies).ok_or_else(|| {
+            format!(
+                "feedback helper expansion exceeds {} additional nodes",
+                Self::LIMIT
+            )
+        })?;
+        Ok(())
+    }
+}
+
+/// Schedule the connected graph used by evaluation and proof transitions.
+/// Retained block calls on feedback paths need re-elaboration by the caller
+/// (`None`). Expose ordinary helper bodies only on remaining cycles.
+pub(crate) fn schedule_with_helpers<'p, G: DerefMut<Target = NodeGraph>, T>(
+    graph: &mut G,
+    schedule: impl Fn(&mut G) -> Result<T, String>,
+    mut fresh_id: impl FnMut() -> usize,
+    get_fn: &dyn Fn(&str) -> Option<&'p ir::Fn>,
+    budget: &mut FeedbackBudget,
+    expand_blocks: impl FnOnce(&BTreeSet<usize>) -> bool,
+) -> Result<Option<T>, String> {
+    let mut expand_blocks = Some(expand_blocks);
+    let mut project_fields = true;
+    // Only the caller changes across rounds. Reuse callee summaries and
+    // eligibility checks even when a nested call exposes many more sites.
+    let mut functions = FunctionDependencies::new(get_fn);
+    let mut eligible = HashMap::new();
+    loop {
+        let error = match schedule(graph) {
+            Ok(mapping) => return Ok(Some(mapping)),
+            Err(error) if error.starts_with(CYCLE_ERROR_PREFIX) => error,
+            Err(error) => return Err(error),
+        };
+        let components: BTreeMap<_, _> = get_sccs(graph, |_| [])
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|scc| scc.cyclic)
+            .enumerate()
+            .flat_map(|(id, scc)| scc.nodes.into_iter().map(move |node| (node.index, id)))
+            .collect();
+        // Only reads on feedback paths can unblock scheduling. Project
+        // them once per helper expansion, then recompute the components
+        // before deciding which calls still participate in a cycle.
+        if project_fields
+            && materialize_selected_tuple_fields(
+                graph,
+                |node| components.contains_key(&node.index),
+                &mut fresh_id,
+            )?
+        {
+            project_fields = false;
+            continue;
+        }
+        let calls: BTreeSet<_> = components
+            .keys()
+            .copied()
+            .filter(|&i| matches!(graph.nodes[i].payload, NodePayload::Invoke { .. }))
+            .collect();
+        if calls.is_empty() {
+            return Err(error);
+        }
+        if let Some(expand) = expand_blocks.take() {
+            if expand(&calls) {
+                return Ok(None);
+            }
+            // Reject actual feedback before expanding a potentially large
+            // call tree. Replacing invokes can only remove dependencies
+            // between existing nodes, so one check suffices.
+            if has_call_cycle(graph, &calls, &mut functions).map_err(|e| e.to_string())? {
+                return Err(error);
+            }
+        }
+        let mut invokes = CycleInvokes::default();
+        for index in calls {
+            let component = components[&index];
+            invokes
+                .consider(
+                    graph,
+                    index,
+                    |arg| components.get(&arg) == Some(&component),
+                    &mut functions,
+                    |callee| {
+                        // Keep hardware events at their original function
+                        // sites.
+                        *eligible.entry(callee.name.as_str()).or_insert_with(|| {
+                            !callee.nodes.iter().any(|n| n.payload.is_side_effecting())
+                        })
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let sites = invokes.selected();
+        if sites.is_empty() {
+            return Err(error);
+        }
+        inline_call_sites(graph, sites, get_fn, |callee, operands, _, nodes| {
+            // Copy the whole body so eager nested calls still run even if
+            // their results are discarded.
+            append_callee_body_with_ids(callee, operands, nodes, &mut fresh_id, |_, _| {
+                budget.charge_node()
+            })
+        })?;
+        project_fields = true;
+    }
 }
 
 /// Project only the requested reads, sharing producers across those paths.

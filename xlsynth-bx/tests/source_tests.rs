@@ -12,8 +12,10 @@ use tempfile::tempdir;
 use xlsynth::dslx::{ImportData, parse_and_typecheck};
 use xlsynth_bx::{
     BlockBackend, BxTestOptions, BxTestReport, ImportOptions, QuickCheckOptions, ResetBehavior,
-    compile, empty_package, parse_module, run_test_file, run_tests, run_tests_with_options,
+    compile, empty_package, parse_module, prepare_quickcheck_proofs, run_test_file, run_tests,
+    run_tests_with_options,
 };
+use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
 /// Run a self-contained source file with the default synchronous clock domain.
@@ -1544,5 +1546,87 @@ fn clocked_backends_replay_the_same_seeded_quickcheck_trial() -> Result<(), Stri
             "{block_backend:?}"
         );
     }
+    Ok(())
+}
+
+/// Register draws follow declaration preorder, even when the parent register
+/// sorts after a child and occupies the usual replay name of the other child.
+/// Inlining the left child's assertion also occupies the first suffixed name.
+#[test]
+fn seeded_quickcheck_replays_distinct_child_state_across_backends() -> Result<(), String> {
+    let source = r#"block delay(clk, x: u8) -> u8 {
+    reg q: u8;
+    assert!(true, "right__q__1");
+    q := x;
+    q
+}
+block pipeline(clk, x: u8) -> (u8, u8, u8) {
+    reg right__q: u8;
+    let left = delay(x);
+    let right = delay(left);
+    right__q := right;
+    (left, right, right__q)
+}
+#[quickcheck] block shift(x: u8) -> bool {
+    reg data: u8;
+    let stages = pipeline(data);
+    data := x;
+    let before = stages;
+    tick!();
+    assert_eq(stages, (x, before.0, before.1));
+    if x == 0 { assert_eq(before, (u8:0, u8:0, u8:0)); }
+    true
+}"#;
+    let expected = r#"shift.bx:21:17: test 'shift' at tick 1: assert_eq failed: actual (bits[8]:122, bits[8]:92, bits[8]:83), expected (bits[8]:0, bits[8]:0, bits[8]:0)
+  seed 0, trial 2
+  inputs: [x=bits[8]:0]
+  concrete initial registers: [bx_inst_0__left__q=bits[8]:122, bx_inst_0__right__q=bits[8]:83, bx_inst_0__right__q__1=bits[8]:92]
+  stimulus trace: [data := bits[8]:0, data := bits[8]:0, tick!()]"#;
+    let backends = [
+        BlockBackend::Cranelift,
+        BlockBackend::Pir,
+        BlockBackend::Vastly,
+    ];
+    for block_backend in backends {
+        for peer in backends.into_iter().filter(|peer| *peer != block_backend) {
+            let report = run_tests_with_options(
+                source,
+                Path::new("shift.bx"),
+                empty_package("shift"),
+                ResetBehavior::default(),
+                &ImportOptions::default(),
+                true,
+                BxTestOptions {
+                    block_backend,
+                    cross_check_backend: Some(peer),
+                    quickcheck: QuickCheckOptions {
+                        seed: 0,
+                        trials: NonZeroUsize::new(2).unwrap(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(
+                report.tests[0].failure.as_deref(),
+                Some(expected),
+                "{block_backend:?} vs {peer:?}"
+            );
+        }
+    }
+    let suite = prepare_quickcheck_proofs(
+        source,
+        Path::new("shift.bx"),
+        empty_package("shift"),
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+    )?;
+    let proof = suite.properties.into_iter().next().unwrap().proof?;
+    let model = [0, 83, 122, 92].map(|n| IrValue::make_ubits(8, n).unwrap());
+    assert_eq!(
+        proof.replay(&model)?,
+        expected.replace("  seed 0, trial 2\n", "")
+    );
     Ok(())
 }

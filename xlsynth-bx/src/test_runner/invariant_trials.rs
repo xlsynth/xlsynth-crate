@@ -9,15 +9,18 @@ use std::path::Path;
 use rand::{Rng, SeedableRng};
 use rand_pcg::Pcg64Mcg;
 use xlsynth_pir::IrValue;
-use xlsynth_pir::ir::{Package, Type};
+use xlsynth_pir::block_transition::TransitionReset;
+use xlsynth_pir::ir::{Package, Register, Type};
 use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 
 use super::InvariantProgram;
-use super::backends::{Concrete, ConcreteCircuit};
+use super::backends::ConcreteCircuit;
 use super::interpreted::PirCircuit;
-use super::invariant::{BxInvariantProof, InputDomain, InvariantHarness, prepare_block_transition};
-use super::proof::describe_choices;
+use super::invariant::BxInvariantProof;
+use super::proof::{check_block_expansion, describe_choices};
+use super::quickcheck::Stimulus;
 use super::simulation::Observed;
+use super::trial_hierarchy::TrialHierarchy;
 use super::{
     BxTestOptions, BxTestResult, ClockedHarness, ExecutionError, FourValuedReport, QuickCheckReport,
 };
@@ -41,14 +44,26 @@ struct TrialFailure {
     error: ExecutionError,
 }
 
-impl InvariantHarness {
+/// Information shared by random traces and proof replay. Random trials need
+/// the top-level ports and state layout, but no symbolic transition function.
+struct TraceLayout<'a> {
+    program: &'a InvariantProgram,
+    path: &'a Path,
+    registers: &'a [Register],
+    reset: Option<TransitionReset>,
+    domains: &'a [Stimulus],
+    input_types: Vec<&'a Type>,
+    predicate_count: usize,
+}
+
+impl TraceLayout<'_> {
     fn model_size(&self, cycles: usize) -> Result<usize, String> {
         let data = self.domains.len();
-        let reset = usize::from(self.transition.reset.is_some());
+        let reset = usize::from(self.reset.is_some());
         let total = cycles
             .checked_mul(data + reset)
             .and_then(|v| v.checked_add(data * reset))
-            .and_then(|v| v.checked_add(self.transition.registers.len()));
+            .and_then(|v| v.checked_add(self.registers.len()));
         total.ok_or_else(|| "invariant trace length overflow".into())
     }
 
@@ -60,19 +75,18 @@ impl InvariantHarness {
             .try_reserve_exact(self.model_size(cycles)?)
             .map_err(|e| e.to_string())?;
         model.extend(
-            self.transition
-                .registers
+            self.registers
                 .iter()
                 .map(|r| generate_uniform_value_with_rng(rng, &r.ty)),
         );
-        let reset = &self.transition.reset;
+        let reset = &self.reset;
         if reset.is_some() {
-            for domain in &self.domains {
+            for domain in self.domains {
                 model.push(domain.draw(rng)?);
             }
         }
         for _ in 0..cycles {
-            for domain in &self.domains {
+            for domain in self.domains {
                 model.push(domain.draw(rng)?);
             }
             if let Some(reset) = reset {
@@ -89,10 +103,28 @@ impl BxInvariantProof {
     /// Report the solver model directly for bounds-only failures. Replay
     /// ordinary failures on the original circuit for source diagnostics.
     pub(crate) fn replay(&self, depth: usize, model: &[IrValue]) -> Result<String, String> {
-        let harness = &self.harness;
+        let transition = &self.harness.transition;
+        let harness = &TraceLayout {
+            program: &self.harness.program,
+            path: &self.harness.path,
+            registers: &transition.registers,
+            reset: transition.reset.clone(),
+            domains: &self.harness.domains,
+            input_types: self
+                .harness
+                .input_indices
+                .iter()
+                .map(|&i| &transition.inputs[i].ty)
+                .collect(),
+            predicate_count: if self.harness.output_predicates {
+                transition.outputs.len()
+            } else {
+                0
+            },
+        };
         let input_count = harness.model_size(depth)?;
         let frames = depth
-            .checked_add(usize::from(harness.reset_index.is_some()))
+            .checked_add(usize::from(harness.reset.is_some()))
             .ok_or("invariant trace length overflow")?;
         let sites = &self.checks.choices;
         let expected = frames
@@ -131,8 +163,7 @@ impl BxInvariantProof {
                 ));
             }
         }
-        let mut pir =
-            PirCircuit::from_transition(&self.replay_hardware.package, harness.transition.clone())?;
+        let mut pir = PirCircuit::from_transition(&self.replay_hardware.package, transition)?;
         pir.reset_trial(&trace.registers)?;
         match trace.execute(harness, &mut pir) {
             Err(failure) if matches!(failure.error, ExecutionError::Assertion(_)) => {
@@ -146,7 +177,7 @@ impl BxInvariantProof {
 
 impl<'a> Trace<'a> {
     fn from_model(
-        harness: &InvariantHarness,
+        harness: &TraceLayout<'_>,
         cycles: usize,
         model: &'a [IrValue],
     ) -> Result<Self, String> {
@@ -157,16 +188,16 @@ impl<'a> Trace<'a> {
                 model.len()
             ));
         }
-        let (initial, mut samples) = model.split_at(harness.transition.registers.len());
+        let (initial, mut samples) = model.split_at(harness.registers.len());
         let mut registers = BTreeMap::new();
-        for (reg, value) in harness.transition.registers.iter().zip(initial) {
+        for (reg, value) in harness.registers.iter().zip(initial) {
             if reg.ty != value.type_() {
                 return Err(format!("invalid initial value for register '{}'", reg.name));
             }
             registers.insert(reg.name.clone(), value.clone());
         }
         let data = harness.domains.len();
-        let reset_inputs = if harness.transition.reset.is_some() {
+        let reset_inputs = if harness.reset.is_some() {
             let (init, rest) = samples.split_at(data);
             samples = rest;
             Some(init)
@@ -181,10 +212,8 @@ impl<'a> Trace<'a> {
             frame_width: data + usize::from(reset_inputs.is_some()),
         };
         for frame in trace.drives() {
-            for (j, (value, domain)) in frame.iter().zip(&harness.domains).enumerate() {
-                if value.type_() != harness.transition.inputs[harness.input_indices[j]].ty
-                    || !domain.admits(value)
-                {
+            for (j, (value, domain)) in frame.iter().zip(harness.domains).enumerate() {
+                if &value.type_() != harness.input_types[j] || !domain.admits(value) {
                     return Err(format!(
                         "invalid invariant input '{}': {value}",
                         harness.program.params[j].name
@@ -212,14 +241,14 @@ impl<'a> Trace<'a> {
     }
 
     fn drive(
-        harness: &InvariantHarness,
+        harness: &TraceLayout<'_>,
         circuit: &mut dyn ClockedHarness,
         frame: &[IrValue],
     ) -> Result<(), String> {
         for (param, value) in harness.program.params.iter().zip(frame) {
             circuit.drive(&param.name, value)?;
         }
-        if let Some(reset) = &harness.transition.reset {
+        if let Some(reset) = &harness.reset {
             let level = frame
                 .get(harness.domains.len())
                 .cloned()
@@ -233,10 +262,10 @@ impl<'a> Trace<'a> {
     /// is remembered while the trace continues looking for a definite failure.
     fn execute(
         &self,
-        harness: &InvariantHarness,
+        harness: &TraceLayout<'_>,
         circuit: &mut dyn ClockedHarness,
     ) -> Result<(), TrialFailure> {
-        let program = &harness.program;
+        let program = harness.program;
         let failure = |cycle, error| TrialFailure {
             position: program.position,
             cycle,
@@ -254,11 +283,7 @@ impl<'a> Trace<'a> {
             Self::drive(harness, circuit, self.frame(i)).map_err(|e| failure(cycle, e.into()))?;
             // Only invariant outputs are Boolean obligations. Direct block
             // output values are compared separately in the miter.
-            let count = if harness.output_predicates {
-                harness.transition.outputs.len()
-            } else {
-                0
-            };
+            let count = harness.predicate_count;
             for index in (1..count).chain((count != 0).then_some(0)) {
                 let (label, position) = if index == 0 {
                     ("property", program.position)
@@ -305,8 +330,8 @@ impl<'a> Trace<'a> {
         unknown.map_or(Ok(()), Err)
     }
 
-    fn describe(&self, harness: &InvariantHarness, failure: &TrialFailure, from_x: bool) -> String {
-        let program = &harness.program;
+    fn describe(&self, harness: &TraceLayout<'_>, failure: &TrialFailure, from_x: bool) -> String {
+        let program = harness.program;
         let where_at = failure
             .cycle
             .map_or_else(|| "initial reset edge".to_owned(), |i| format!("cycle {i}"));
@@ -315,7 +340,7 @@ impl<'a> Trace<'a> {
             | ExecutionError::Assertion(s)
             | ExecutionError::Unknown(s) => s,
         };
-        let kind = if !harness.output_predicates {
+        let kind = if harness.predicate_count == 0 {
             "block"
         } else {
             "invariant"
@@ -330,8 +355,8 @@ impl<'a> Trace<'a> {
         )
     }
 
-    fn describe_inputs(&self, harness: &InvariantHarness, cycles: usize, from_x: bool) -> String {
-        let program = &harness.program;
+    fn describe_inputs(&self, harness: &TraceLayout<'_>, cycles: usize, from_x: bool) -> String {
+        let program = harness.program;
         let regs = if from_x {
             "X".into()
         } else {
@@ -349,7 +374,7 @@ impl<'a> Trace<'a> {
                 .zip(values)
                 .map(|(p, v)| format!("{}={v}", p.name))
                 .collect::<Vec<_>>();
-            if let Some(reset) = &harness.transition.reset {
+            if let Some(reset) = &harness.reset {
                 let asserted = values
                     .get(harness.domains.len())
                     .is_none_or(|level| level.bits_equals_u64_value(u64::from(!reset.active_low)));
@@ -385,16 +410,57 @@ pub(super) fn run(
         four_valued: qc.cross_check_vastly.then(FourValuedReport::default),
     };
     let result = (|| -> Result<(), String> {
-        let (flat, transition) = prepare_block_transition(hardware, &program.harness)?;
-        let harness = InvariantHarness::from_transition(
+        // The interpreter elaborates the instance tree into a cycle plan.
+        check_block_expansion(hardware, &program.harness)?;
+        let hierarchy = TrialHierarchy::prepare(hardware, &program.harness, options)?;
+        let block = hierarchy
+            .package
+            .get_top_block()
+            .ok_or("missing invariant block")?;
+        let inputs: BTreeMap<_, _> = block
+            .input_ports()
+            .map(|p| (block.port_name(p), block.port_type(p)))
+            .collect();
+        if inputs.len() != program.params.len() + usize::from(block.reset.is_some()) {
+            return Err("invalid invariant input interface".into());
+        }
+        let predicate_count = block.output_ports().count();
+        if predicate_count != program.lemmas.len() + 1
+            || block
+                .output_ports()
+                .any(|p| block.port_type(p) != &Type::Bits(1))
+        {
+            return Err("invalid invariant observation interface".into());
+        }
+        let input_types = program
+            .params
+            .iter()
+            .map(|p| {
+                inputs
+                    .get(p.name.as_str())
+                    .copied()
+                    .ok_or_else(|| format!("missing invariant input port '{}'", p.name))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let domains = program
+            .params
+            .iter()
+            .zip(&input_types)
+            .map(|(p, ty)| Stimulus::new(&p.ty, ty, checked))
+            .collect::<Result<Vec<_>, _>>()?;
+        let harness = TraceLayout {
             program,
-            checked,
-            transition,
             path,
-            InputDomain::Declared,
-        )?;
-        let compiled = options.compile(&flat, &program.harness)?;
-        let mut circuit = Concrete::new(&flat, compiled.as_ref(), options)?;
+            registers: &hierarchy.registers,
+            reset: block.reset.as_ref().map(|r| TransitionReset {
+                name: block.port_name(r.port).to_owned(),
+                active_low: r.active_low,
+            }),
+            domains: &domains,
+            input_types,
+            predicate_count,
+        };
+        let mut circuit = hierarchy.circuit()?;
         let mut rng = Pcg64Mcg::seed_from_u64(qc.seed);
         let cycles = options.invariant_cycles.get();
         for trial in 1..=qc.trials.get() {
@@ -492,7 +558,7 @@ block observe(clk) -> bool {
                 .as_deref()
                 .and_then(|message| message.lines().next()),
             Some(
-                "contract.bx:6:7: invariant 'observe' at cycle 0: IR assertion 'child_contract' failed: assertion failed at contract.bx:2:5"
+                "contract.bx:6:7: invariant 'observe' at cycle 0: IR assertion 'ok.child_contract' failed: assertion failed at contract.bx:2:5"
             )
         );
         let suite = prepare_invariant_proofs(
@@ -515,12 +581,12 @@ block observe(clk) -> bool {
         };
         assert_eq!(result.value, IrValue::bool(false));
         let trace = proof.replay(1, &[])?;
+        // The projected proof uses a flat label for the same edge.
         assert_eq!(
             trace.lines().next(),
-            tests.tests[0]
-                .failure
-                .as_deref()
-                .and_then(|s| s.lines().next())
+            Some(
+                "contract.bx:6:7: invariant 'observe' at cycle 0: IR assertion 'child_contract' failed: assertion failed at contract.bx:2:5"
+            )
         );
         Ok(())
     }

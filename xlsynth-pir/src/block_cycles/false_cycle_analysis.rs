@@ -5,11 +5,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use super::cycle_invokes::CycleInvokes;
 use super::{
     BlockHierarchy, BuilderError, DependencyGraph, FunctionDependencies, OutputDependencies,
     Projection, graph_output_dependencies, verify_graph_acyclic,
 };
-use crate::ir::{Block, NodePayload, Package, PackageMember, Type};
+use crate::ir::{Block, NodePayload, Package, PackageMember};
 use crate::ir_utils::{operands, sccs_from_dependencies};
 
 /// Package member index to node indices, in deterministic allocation order.
@@ -20,8 +21,7 @@ pub(super) type BlockNodeSites = BTreeMap<usize, BTreeSet<usize>>;
 #[derive(Default)]
 pub(super) struct CycleSites {
     pub(super) projections: BlockNodeSites,
-    pub(super) partial_arguments: BlockNodeSites,
-    pub(super) tuple_results: BlockNodeSites,
+    pub(super) invokes: BTreeMap<usize, CycleInvokes>,
 }
 
 /// Find whole-node cycles bottom up. Only cyclic packages need a second,
@@ -109,6 +109,7 @@ pub(super) fn find_false_cycle_sites(
             .iter()
             .filter_map(|instance| Some((instance.name.as_str(), instance.referenced_block()?)))
             .collect();
+        let mut invokes = CycleInvokes::default();
         for component in sccs_from_dependencies(&graph.dependencies)
             .into_iter()
             .filter(|scc| scc.cyclic)
@@ -145,40 +146,33 @@ pub(super) fn find_false_cycle_sites(
                             .or_default()
                             .insert(node.index);
                     }
-                    NodePayload::Invoke { operands, to_apply } => {
-                        if callees[to_apply.as_str()].ffi_proto().is_some() {
-                            // The body of a foreign function is not available.
-                            continue;
-                        }
-                        let deps: HashSet<_> = functions
-                            .dependencies(node.index, &[], &value.payload)?
-                            .into_iter()
-                            .filter(|dep| dep.fields.is_empty())
-                            .map(|dep| dep.index)
-                            .collect();
-                        if operands
-                            .iter()
-                            .any(|arg| members.contains(&arg.index) && !deps.contains(&arg.index))
-                        {
-                            sites
-                                .partial_arguments
-                                .entry(index)
-                                .or_default()
-                                .insert(node.index);
-                        } else if matches!(value.ty, Type::Tuple(_)) {
-                            sites
-                                .tuple_results
-                                .entry(index)
-                                .or_default()
-                                .insert(node.index);
-                        }
-                    }
+                    NodePayload::Invoke { .. } => invokes.consider(
+                        block,
+                        node.index,
+                        |arg| members.contains(&arg),
+                        &mut functions,
+                        |_| true,
+                    )?,
                     _ => {
                         // All other operations retain their operands.
                     }
                 }
             }
         }
+        if !invokes.selected().is_empty() {
+            sites.invokes.insert(index, invokes);
+        }
+    }
+    // Exposing a dependency in a child may break the cycle through a
+    // tuple-returning call in its parent. Prioritize across definitions.
+    if sites
+        .invokes
+        .values()
+        .any(CycleInvokes::has_partial_arguments)
+    {
+        sites
+            .invokes
+            .retain(|_, calls| calls.has_partial_arguments());
     }
     Ok(Some(sites))
 }

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Check how BX hardware assertions are guarded, sampled, and attributed.
+
 use std::{error::Error, fs, num::NonZeroUsize, path::Path};
 use tempfile::tempdir;
 use xlsynth_bx::{
-    ImportOptions, QuickCheckOptions, ResetBehavior, compile, empty_package,
-    run_tests_with_quickcheck,
+    BlockBackend, BxTestOptions, ImportOptions, QuickCheckOptions, ResetBehavior, compile,
+    empty_package, run_tests_with_options, run_tests_with_quickcheck,
 };
 use xlsynth_codegen::{BlockCodegenOptions, emit_system_verilog};
 use xlsynth_pir::{
@@ -307,7 +309,7 @@ pub block stage<T>(clk, x: T) -> T {
         assert_eq!(
             report.tests[0].failure.as_deref(),
             Some(
-                "checks.bx:12:5: test 'unit' at tick 4: IR assertion 'reserved_payload' failed: assertion failed at lib.bx:5:5"
+                "checks.bx:12:5: test 'unit' at tick 4: IR assertion 'bx_inst_0.reserved_payload' failed: assertion failed at lib.bx:5:5"
             )
         );
         assert_eq!(
@@ -316,7 +318,7 @@ pub block stage<T>(clk, x: T) -> T {
                 .as_deref()
                 .and_then(|s| s.lines().next()),
             Some(
-                "checks.bx:18:5: test 'property' at tick 2: IR assertion 'reserved_payload' failed: assertion failed at lib.bx:5:5"
+                "checks.bx:18:5: test 'property' at tick 2: IR assertion 'bx_inst_0.reserved_payload' failed: assertion failed at lib.bx:5:5"
             )
         );
         let four_valued = report.tests[1]
@@ -327,6 +329,62 @@ pub block stage<T>(clk, x: T) -> T {
             .as_ref()
             .unwrap();
         assert_eq!(four_valued.failed, 1);
+    }
+    Ok(())
+}
+
+/// Only the right counter overflows. Its pre-edge state also overflows on
+/// the second reset, when the check must be masked and both counters cleared.
+#[test]
+fn clocked_test_attributes_a_shared_child_assertion_to_its_instance() -> Result<(), String> {
+    let source = r#"block counter(clk, step: u8) -> u8 {
+    reg q: u8 = 0;
+    let next = q + step;
+    let wrapped = next < q;
+    assert!(!wrapped, "overflow");
+    if !wrapped && step != 0 { q := next; }
+    q
+}
+block pair(clk) -> (u8, u8) {
+    let left = counter(u8:1);
+    let right = counter(u8:128);
+    (left, right)
+}
+#[test] block counters() {
+    let values = pair();
+    tick!(rst: true);
+    tick!();
+    assert_eq(values, (u8:1, u8:128));
+    tick!(rst: true);
+    assert_eq(values, (u8:0, u8:0));
+    tick!();
+    tick!();
+}"#;
+    for (block_backend, cross_check_backend) in [
+        (BlockBackend::Cranelift, None),
+        (BlockBackend::Cranelift, Some(BlockBackend::Pir)),
+        (BlockBackend::Pir, Some(BlockBackend::Cranelift)),
+    ] {
+        let report = run_tests_with_options(
+            source,
+            Path::new("shared.bx"),
+            empty_package("shared"),
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+            BxTestOptions {
+                block_backend,
+                cross_check_backend,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            report.tests[0].failure.as_deref(),
+            Some(
+                "shared.bx:22:5: test 'counters' at tick 4: IR assertion 'bx_inst_0.right.overflow' failed: assertion failed at shared.bx:5:5"
+            ),
+            "{block_backend:?} vs {cross_check_backend:?}"
+        );
     }
     Ok(())
 }

@@ -4,9 +4,38 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::{BuilderError, invalid};
+use super::{BuilderError, DependencyGraph, invalid};
 use crate::ir::{self, NodePayload, NodeRef, Unop};
-use crate::ir_utils::operands;
+use crate::ir_utils::{operands, sccs_from_dependencies};
+
+/// Check helper feedback after instance ports have become ordinary operands.
+/// Projecting directly through the connected graph keeps tuple fields distinct
+/// even when an entire tuple crosses a port. Calls outside the original cyclic
+/// components cannot participate, including any retained block calls.
+pub(crate) fn has_call_cycle(
+    graph: &ir::NodeGraph,
+    cyclic_calls: &BTreeSet<usize>,
+    functions: &mut FunctionDependencies<'_, '_>,
+) -> Result<bool, BuilderError> {
+    let mut deps = DependencyGraph::new(graph.nodes.len());
+    while deps.dependencies.len() < deps.len() {
+        let (index, fields) = deps.value(deps.dependencies.len());
+        let payload = &graph.nodes[index].payload;
+        if matches!(payload, NodePayload::Invoke { .. }) && !cyclic_calls.contains(&index) {
+            deps.dependencies.push(Vec::new());
+            continue;
+        }
+        let edges = functions
+            .dependencies(index, fields, payload)?
+            .into_iter()
+            .map(|value| deps.intern(value))
+            .collect::<Result<_, _>>()?;
+        deps.dependencies.push(edges);
+    }
+    Ok(sccs_from_dependencies(&deps.dependencies)
+        .iter()
+        .any(|scc| scc.cyclic))
+}
 
 /// A node or formal parameter and the tuple indices selected from it.
 /// An empty path selects the entire value.
