@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Reference-simulator metadata and conservative value-domain filtering.
-//!
-//! The language standard is the semantic source of truth. These helpers model
-//! which external implementations are suitable for differential grounding over
-//! a given subset of the language.
+//! Simulator capabilities and input filters for differential tests.
 
 use crate::Env;
 use crate::LogicBit;
@@ -12,22 +8,20 @@ use crate::Value4;
 use crate::ast::BinaryOp;
 use crate::ast::Expr;
 
-/// Whether a reference implementation can credibly ground two-value-only or
-/// full four-value semantics for a sample.
+/// The set of logic values a simulator can represent.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ValueDomain {
     TwoValue,
     FourValue,
 }
 
-/// Concrete external implementations used for differential checks.
+/// External simulators available for differential checks.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ReferenceSimKind {
     Iverilog,
 }
 
-/// Describes the semantic/value-domain surface a reference implementation
-/// should be used for.
+/// The logic values and comparisons a simulator supports.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct ReferenceSimCapabilities {
     pub value_domain: ValueDomain,
@@ -36,8 +30,7 @@ pub struct ReferenceSimCapabilities {
 }
 
 impl ReferenceSimKind {
-    /// Returns the current differential-grounding capabilities for this
-    /// reference implementation.
+    /// Returns the capabilities of this simulator.
     pub fn capabilities(self) -> ReferenceSimCapabilities {
         match self {
             Self::Iverilog => ReferenceSimCapabilities {
@@ -49,19 +42,14 @@ impl ReferenceSimKind {
     }
 }
 
-/// Returns whether every environment binding is strictly two-valued (`0/1`
-/// only) and therefore suitable for grounding against a two-valued reference
-/// implementation.
+/// Returns whether all bits in the environment are `0` or `1`.
 pub fn env_is_two_value_safe(env: &Env) -> bool {
     env.iter().all(|(_, value)| value_is_two_value(value))
 }
 
-/// Conservatively checks whether an expression stays within a two-valued subset
-/// suitable for comparison against a two-valued reference implementation.
-///
-/// This intentionally rejects more than strictly necessary. False negatives are
-/// acceptable here because the goal is to keep the initial two-valued grounding
-/// path simple and semantically unsurprising.
+/// Screens expressions for comparison with a two-state simulator.
+/// The filter excludes X/Z inputs and literals, calls, `===`, and `!==`.
+/// An accepted expression can still produce X, for example on division by zero.
 pub fn expr_is_two_value_safe(expr: &Expr, env: &Env) -> bool {
     env_is_two_value_safe(env) && expr_is_two_value_safe_inner(expr)
 }

@@ -39,7 +39,7 @@ struct Args {
     #[arg(long, default_value = "combo.vcd")]
     vcd_out: PathBuf,
 
-    /// Compare our VCD to a reference simulator by semantic VCD diff.
+    /// Compare VCD signal values and timestamps with another simulator.
     #[arg(long, value_enum)]
     compare_to_reference_sim: Option<ReferenceSimBackend>,
 
