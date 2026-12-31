@@ -18,24 +18,24 @@ use crate::Value4;
 use crate::ast::Expr;
 use crate::ast_spanned::SpannedExpr;
 use crate::ast_spanned::SpannedExprKind;
-use crate::combo_compile::CasezArm;
 use crate::combo_compile::CasezPattern;
 use crate::combo_compile::CompiledComboModule;
 use crate::combo_compile::CompiledFunction;
 use crate::combo_compile::CompiledFunctionBody;
-use crate::eval::CallResolver;
 use crate::eval::TernaryContext;
 use crate::eval::binary_operand_expected_signednesses;
 use crate::eval::binary_operand_expected_widths;
-use crate::eval::eval_ast_with_calls;
 use crate::eval::eval_binary_op;
 use crate::eval::eval_unary_op;
 use crate::eval::merged_signedness;
 use crate::eval::replication_count_to_u32;
+use crate::eval::short_circuit;
 use crate::eval::slice_bounds;
 use crate::eval::unary_operand_context;
+use crate::eval::{eval_ast, eval_ast_inner};
 use crate::packed::packed_index_selection;
 use crate::packed::packed_index_selection_if_in_bounds;
+use crate::pipeline_compile::FunctionMeta;
 use crate::sv_ast::Lhs;
 use crate::value::LogicBit;
 
@@ -269,11 +269,7 @@ fn eval_combo_assigns(m: &CompiledComboModule, plan: &ComboEvalPlan, env: &mut E
             .get(lhs_base)
             .ok_or_else(|| Error::Parse(format!("no decl for assign lhs `{lhs_base}`")))?;
         let expected_width = lhs_expected_write_width(&a.lhs, info)?;
-        let resolver = ComboResolver {
-            funcs: &m.functions,
-            globals: env,
-        };
-        let rhs_v = eval_ast_with_calls(&a.rhs, env, Some(&resolver), expected_width)?;
+        let rhs_v = EvalScope::module(env, &m.functions).eval(&a.rhs, expected_width, None)?;
         apply_lhs_to_env(&a.lhs, &rhs_v, env, info)?;
     }
     Ok(())
@@ -314,33 +310,40 @@ pub fn eval_combo_seeded_with_coverage(
             .rhs_spanned
             .as_ref()
             .expect("coverage evaluation requires spanned assign expressions");
-        let rhs_v = eval_spanned_expr_with_funcs(
+        let scope = EvalScope::module(&env, &m.functions);
+        let mut coverage = FunctionCoverage { cov, src, fn_meta };
+        let rhs_v = eval_spanned(
             rhs_spanned,
-            &env,
-            &m.functions,
+            scope,
             expected_width,
             None,
-            cov,
-            src,
-            fn_meta,
+            Some(&mut coverage),
         )?;
         apply_lhs_to_env(&a.lhs, &rhs_v, &mut env, info)?;
     }
     Ok(into_signal_values(m, env))
 }
 
-fn eval_spanned_expr_with_funcs(
+/// Coverage shared by continuous assignments, clocked statements and helpers.
+pub(crate) struct FunctionCoverage<'a> {
+    pub(crate) cov: &'a mut CoverageCounters,
+    pub(crate) src: &'a SourceText,
+    pub(crate) fn_meta: &'a BTreeMap<String, FunctionMeta>,
+}
+
+/// Evaluate an expression with source locations for branch coverage.
+fn eval_spanned(
     expr: &SpannedExpr,
-    env: &Env,
-    funcs: &BTreeMap<String, CompiledFunction>,
+    scope: EvalScope<'_>,
     expected_width: Option<u32>,
     expected_signedness: Option<Signedness>,
-    cov: &mut CoverageCounters,
-    src: &SourceText,
-    fn_meta: &BTreeMap<String, crate::pipeline_compile::FunctionMeta>,
+    mut coverage: Option<&mut FunctionCoverage<'_>>,
 ) -> Result<Value4> {
+    if scope.sizing_only {
+        coverage = None;
+    }
     match &expr.kind {
-        SpannedExprKind::Ident(name) => env
+        SpannedExprKind::Ident(name) => scope
             .get(name)
             .cloned()
             .ok_or_else(|| Error::UnknownIdentifier(name.clone())),
@@ -358,92 +361,51 @@ fn eval_spanned_expr_with_funcs(
                         args.len()
                     )));
                 }
-                let v = eval_spanned_expr_with_funcs(
-                    &args[0], env, funcs, None, None, cov, src, fn_meta,
-                )?;
+                let v = eval_spanned(&args[0], scope, None, None, coverage.as_deref_mut())?;
                 return Ok(if name == "$signed" {
                     v.with_signedness(Signedness::Signed)
                 } else {
                     v.with_signedness(Signedness::Unsigned)
                 });
             }
-            *cov.function_calls.entry(name.clone()).or_insert(0) += 1;
-            let f = funcs
-                .get(name)
-                .ok_or_else(|| Error::Parse(format!("unknown function `{name}`")))?;
-            if args.len() != f.args.len() {
-                return Err(Error::Parse(format!(
-                    "function `{name}` arg count mismatch: got {} want {}",
-                    args.len(),
-                    f.args.len()
-                )));
-            }
-            let mut avs: Vec<Value4> = Vec::with_capacity(args.len());
-            for a in args {
-                avs.push(eval_spanned_expr_with_funcs(
-                    a, env, funcs, None, None, cov, src, fn_meta,
-                )?);
-            }
-            eval_compiled_function(
-                f,
-                &avs,
-                funcs,
-                env,
-                expected_width,
-                expected_signedness,
-                cov,
-                src,
-                fn_meta,
-            )
+            scope.call(name, args, coverage, |arg, width, hits| {
+                eval_spanned(arg, scope, Some(width), None, hits)
+            })
         }
         SpannedExprKind::Concat(parts) => {
             let mut vs: Vec<Value4> = Vec::with_capacity(parts.len());
             for p in parts {
-                vs.push(eval_spanned_expr_with_funcs(
-                    p, env, funcs, None, None, cov, src, fn_meta,
-                )?);
+                vs.push(eval_spanned(p, scope, None, None, coverage.as_deref_mut())?);
             }
             Ok(Value4::concat(&vs))
         }
         SpannedExprKind::Replicate { count, expr } => {
-            let c = eval_spanned_expr_with_funcs(count, env, funcs, None, None, cov, src, fn_meta)?;
+            let c = eval_spanned(count, scope.for_size(), None, None, coverage.as_deref_mut())?;
             let count_u = replication_count_to_u32(&c)?;
-            let v = eval_spanned_expr_with_funcs(expr, env, funcs, None, None, cov, src, fn_meta)?;
+            let v = eval_spanned(expr, scope, None, None, coverage.as_deref_mut())?;
             Ok(Value4::replicate(count_u, &v))
         }
         SpannedExprKind::Cast { width, expr } => {
             let width_v =
-                eval_spanned_expr_with_funcs(width, env, funcs, None, None, cov, src, fn_meta)?;
+                eval_spanned(width, scope.for_size(), None, None, coverage.as_deref_mut())?;
             let width_u = width_v
                 .to_u32_if_known()
                 .ok_or_else(|| Error::Parse("cast width must be known".to_string()))?;
-            let v = eval_spanned_expr_with_funcs(
-                expr,
-                env,
-                funcs,
-                Some(width_u),
-                None,
-                cov,
-                src,
-                fn_meta,
-            )?;
+            let v = eval_spanned(expr, scope, Some(width_u), None, coverage.as_deref_mut())?;
             Ok(v.resize(width_u))
         }
         SpannedExprKind::Index { expr, index } => {
-            let v = eval_spanned_expr_with_funcs(expr, env, funcs, None, None, cov, src, fn_meta)?;
-            let idx_v =
-                eval_spanned_expr_with_funcs(index, env, funcs, None, None, cov, src, fn_meta)?;
+            let v = eval_spanned(expr, scope, None, None, coverage.as_deref_mut())?;
+            let idx_v = eval_spanned(index, scope, None, None, coverage.as_deref_mut())?;
             match idx_v.to_u32_saturating_if_known() {
                 Some(idx_u) => Ok(v.index(idx_u)),
                 None => Ok(Value4::new(1, Signedness::Unsigned, vec![LogicBit::X])),
             }
         }
         SpannedExprKind::Slice { expr, msb, lsb } => {
-            let v = eval_spanned_expr_with_funcs(expr, env, funcs, None, None, cov, src, fn_meta)?;
-            let msb_v =
-                eval_spanned_expr_with_funcs(msb, env, funcs, None, None, cov, src, fn_meta)?;
-            let lsb_v =
-                eval_spanned_expr_with_funcs(lsb, env, funcs, None, None, cov, src, fn_meta)?;
+            let v = eval_spanned(expr, scope, None, None, coverage.as_deref_mut())?;
+            let msb_v = eval_spanned(msb, scope.for_size(), None, None, coverage.as_deref_mut())?;
+            let lsb_v = eval_spanned(lsb, scope.for_size(), None, None, coverage.as_deref_mut())?;
             match slice_bounds(&msb_v, &lsb_v)? {
                 Some((msb_u, lsb_u)) => Ok(v.slice(msb_u, lsb_u)),
                 None => {
@@ -462,11 +424,10 @@ fn eval_spanned_expr_with_funcs(
             width,
             upward,
         } => {
-            let v = eval_spanned_expr_with_funcs(expr, env, funcs, None, None, cov, src, fn_meta)?;
-            let base_v =
-                eval_spanned_expr_with_funcs(base, env, funcs, None, None, cov, src, fn_meta)?;
+            let v = eval_spanned(expr, scope, None, None, coverage.as_deref_mut())?;
+            let base_v = eval_spanned(base, scope, None, None, coverage.as_deref_mut())?;
             let width_v =
-                eval_spanned_expr_with_funcs(width, env, funcs, None, None, cov, src, fn_meta)?;
+                eval_spanned(width, scope.for_size(), None, None, coverage.as_deref_mut())?;
             let width_u = width_v.to_u32_saturating_if_known().ok_or_else(|| {
                 Error::Parse("indexed slice width is unknown (contains x/z)".to_string())
             })?;
@@ -482,15 +443,12 @@ fn eval_spanned_expr_with_funcs(
         SpannedExprKind::Unary { op, expr } => {
             let child_expected_width = unary_operand_context(*op, expected_width);
             let child_expected_signedness = unary_operand_context(*op, expected_signedness);
-            let v = eval_spanned_expr_with_funcs(
+            let v = eval_spanned(
                 expr,
-                env,
-                funcs,
+                scope,
                 child_expected_width,
                 child_expected_signedness,
-                cov,
-                src,
-                fn_meta,
+                coverage.as_deref_mut(),
             )?;
             Ok(eval_unary_op(*op, v, expected_width, expected_signedness))
         }
@@ -499,25 +457,22 @@ fn eval_spanned_expr_with_funcs(
                 binary_operand_expected_widths(*op, expected_width);
             let (lhs_expected_signedness, rhs_expected_signedness) =
                 binary_operand_expected_signednesses(*op, expected_signedness);
-            let a0 = eval_spanned_expr_with_funcs(
+            let a0 = eval_spanned(
                 lhs,
-                env,
-                funcs,
+                scope,
                 lhs_expected_width,
                 lhs_expected_signedness,
-                cov,
-                src,
-                fn_meta,
+                coverage.as_deref_mut(),
             )?;
-            let b0 = eval_spanned_expr_with_funcs(
+            if let Some(result) = short_circuit(*op, &a0) {
+                return Ok(result);
+            }
+            let b0 = eval_spanned(
                 rhs,
-                env,
-                funcs,
+                scope,
                 rhs_expected_width,
                 rhs_expected_signedness,
-                cov,
-                src,
-                fn_meta,
+                coverage.as_deref_mut(),
             )?;
             let op_expected_width = match op {
                 crate::ast::BinaryOp::Add
@@ -596,25 +551,19 @@ fn eval_spanned_expr_with_funcs(
                 || op_lhs_expected_signedness_rhs_expected_signedness
                     != (lhs_expected_signedness, rhs_expected_signedness);
             let (a, b) = if needs_recontext {
-                let a = eval_spanned_expr_with_funcs(
+                let a = eval_spanned(
                     lhs,
-                    env,
-                    funcs,
+                    scope,
                     op_lhs_expected_width_rhs_expected_width.0,
                     op_lhs_expected_signedness_rhs_expected_signedness.0,
-                    cov,
-                    src,
-                    fn_meta,
+                    None,
                 )?;
-                let b = eval_spanned_expr_with_funcs(
+                let b = eval_spanned(
                     rhs,
-                    env,
-                    funcs,
+                    scope,
                     op_lhs_expected_width_rhs_expected_width.1,
                     op_lhs_expected_signedness_rhs_expected_signedness.1,
-                    cov,
-                    src,
-                    fn_meta,
+                    None,
                 )?;
                 (a, b)
             } else {
@@ -629,35 +578,26 @@ fn eval_spanned_expr_with_funcs(
             ))
         }
         SpannedExprKind::Ternary { cond, t, f } => {
-            let c = eval_spanned_expr_with_funcs(cond, env, funcs, None, None, cov, src, fn_meta)?;
-            cov.record_ternary_decision_with_spans(
-                SpanKey::from(expr.span),
-                SpanKey::from(t.span),
-                SpanKey::from(f.span),
-                c.to_bool4(),
-            );
-            let tv0 = eval_spanned_expr_with_funcs(
+            let c = eval_spanned(cond, scope, None, None, coverage.as_deref_mut())?;
+            if let Some(ctx) = coverage.as_deref_mut() {
+                ctx.cov.record_ternary_decision_with_spans(
+                    SpanKey::from(expr.span),
+                    SpanKey::from(t.span),
+                    SpanKey::from(f.span),
+                    c.to_bool4(),
+                );
+            }
+            let (t_scope, f_scope) = scope.ternary_arms(c.to_bool4());
+            let tv0 = eval_spanned(
                 t,
-                env,
-                funcs,
+                t_scope,
                 expected_width,
                 expected_signedness,
-                cov,
-                src,
-                fn_meta,
+                coverage.as_deref_mut(),
             )?;
-            let fv0 = eval_spanned_expr_with_funcs(
-                f,
-                env,
-                funcs,
-                expected_width,
-                expected_signedness,
-                cov,
-                src,
-                fn_meta,
-            )?;
+            let fv0 = eval_spanned(f, f_scope, expected_width, expected_signedness, coverage)?;
             let ctx = TernaryContext::new(&tv0, &fv0, expected_width, expected_signedness);
-            let arm = |expr: &SpannedExpr, value| {
+            let arm = |scope: EvalScope<'_>, expr: &SpannedExpr, value| {
                 let propagate = match &expr.kind {
                     SpannedExprKind::UnbasedUnsized(_) | SpannedExprKind::Ternary { .. } => true,
                     SpannedExprKind::Unary { op, .. } => ctx.propagates_to_unary(*op),
@@ -667,125 +607,14 @@ fn eval_spanned_expr_with_funcs(
                 ctx.arm(value, propagate, |width, sign| {
                     // A second pass for type propagation must not count
                     // another hit.
-                    eval_spanned_expr_with_funcs(
-                        expr,
-                        env,
-                        funcs,
-                        Some(width),
-                        Some(sign),
-                        &mut CoverageCounters::default(),
-                        src,
-                        fn_meta,
-                    )
+                    eval_spanned(expr, scope, Some(width), Some(sign), None)
                 })
             };
-            Ok(Value4::ternary(&c, &arm(t, tv0)?, &arm(f, fv0)?))
-        }
-    }
-}
-
-fn eval_compiled_function(
-    f: &CompiledFunction,
-    args: &[Value4],
-    funcs: &BTreeMap<String, CompiledFunction>,
-    globals: &Env,
-    expected_width: Option<u32>,
-    _expected_signedness: Option<Signedness>,
-    cov: &mut CoverageCounters,
-    src: &SourceText,
-    fn_meta: &BTreeMap<String, crate::pipeline_compile::FunctionMeta>,
-) -> Result<Value4> {
-    let mut env = init_function_env(f, args, globals);
-    if let Some(meta) = fn_meta.get(&f.name) {
-        // Attribute function execution only to scaffold spans, not whole body,
-        // so unselected arms remain line-missed.
-        for s in &meta.scaffold_spans {
-            cov.bump_span(*s);
-            cov.hit_span(src, *s);
-        }
-    }
-    match &f.body {
-        CompiledFunctionBody::Expr { expr, expr_spanned } => {
-            if let Some(meta) = fn_meta.get(&f.name) {
-                if let Some(s) = meta.assign_expr_span {
-                    cov.bump_span(s);
-                    cov.hit_span(src, s);
-                }
-            }
-            // A return assignment supplies only the width to the RHS
-            // (IEEE 1800-2023 §11.8.3), just like a continuous assignment.
-            let v = if let Some(spanned) = expr_spanned {
-                eval_spanned_expr_with_funcs(
-                    spanned,
-                    &env,
-                    funcs,
-                    Some(f.ret_width),
-                    None,
-                    cov,
-                    src,
-                    fn_meta,
-                )?
-            } else {
-                let resolver = ComboResolver { funcs, globals };
-                eval_ast_with_calls(expr, &env, Some(&resolver), Some(f.ret_width))?
-            };
-            Ok(coerce_to_declinfo(&v, &function_return_decl(f)))
-        }
-        CompiledFunctionBody::Casez { selector, arms } => {
-            let resolver = ComboResolver { funcs, globals };
-            let sel_v = eval_ast_with_calls(selector, &env, Some(&resolver), None)?;
-            let sel_bits = sel_v.to_bit_string_msb_first();
-            let mut default_arm: Option<&CasezArm> = None;
-            let mut default_idx: Option<usize> = None;
-            for (i, arm) in arms.iter().enumerate() {
-                if arm.pat.is_none() {
-                    default_arm = Some(arm);
-                    default_idx = Some(i);
-                    continue;
-                }
-                let pat = arm.pat.as_ref().unwrap();
-                if casez_matches(&sel_bits, pat) {
-                    if let Some(meta) = fn_meta.get(&f.name) {
-                        if let Some(am) = meta.arms.get(i) {
-                            cov.bump_selected_arm(am.arm_span);
-                            cov.bump_span(am.value_span);
-                            cov.hit_span(src, am.value_span);
-                            cov.hit_span(src, am.arm_span);
-                        }
-                    }
-                    let mut v =
-                        eval_ast_with_calls(&arm.value, &env, Some(&resolver), Some(f.ret_width))?;
-                    v = coerce_to_declinfo(&v, &function_return_decl(f));
-                    return Ok(v);
-                }
-            }
-            if let Some(d) = default_arm {
-                if let Some(meta) = fn_meta.get(&f.name) {
-                    if let Some(di) = default_idx {
-                        if let Some(am) = meta.arms.get(di) {
-                            cov.bump_selected_arm(am.arm_span);
-                            cov.bump_span(am.value_span);
-                            cov.hit_span(src, am.value_span);
-                            cov.hit_span(src, am.arm_span);
-                        }
-                    } else if let Some(am) = meta.arms.last() {
-                        cov.bump_selected_arm(am.arm_span);
-                        cov.bump_span(am.value_span);
-                        cov.hit_span(src, am.value_span);
-                        cov.hit_span(src, am.arm_span);
-                    }
-                }
-                let mut v =
-                    eval_ast_with_calls(&d.value, &env, Some(&resolver), Some(f.ret_width))?;
-                v = coerce_to_declinfo(&v, &function_return_decl(f));
-                return Ok(v);
-            }
-            let w = expected_width.unwrap_or(f.ret_width);
-            Ok(x_value(w, Signedness::Unsigned))
-        }
-        CompiledFunctionBody::Procedure { assigns } => {
-            let resolver = ComboResolver { funcs, globals };
-            exec_function_procedure(f, &mut env, assigns, &resolver)
+            Ok(Value4::ternary(
+                &c,
+                &arm(t_scope, t, tv0)?,
+                &arm(f_scope, f, fv0)?,
+            ))
         }
     }
 }
@@ -843,7 +672,7 @@ fn apply_lhs_to_env(
             Ok(())
         }
         Lhs::Index { base, index } => {
-            let index_v = eval_ast_with_calls(index, env, None, None)?;
+            let index_v = eval_ast(index, env, None)?;
             let Some(index_u) = index_v.to_u32_saturating_if_known() else {
                 clobber_lhs_base_to_x(base, info, env);
                 return Ok(());
@@ -859,7 +688,7 @@ fn apply_lhs_to_env(
         Lhs::PackedIndex { base, indices } => {
             let mut index_values: Vec<u32> = Vec::with_capacity(indices.len());
             for index in indices {
-                let index_v = eval_ast_with_calls(index, env, None, None)?;
+                let index_v = eval_ast(index, env, None)?;
                 let Some(index_u) = index_v.to_u32_saturating_if_known() else {
                     clobber_lhs_base_to_x(base, info, env);
                     return Ok(());
@@ -875,8 +704,8 @@ fn apply_lhs_to_env(
             Ok(())
         }
         Lhs::Slice { base, msb, lsb, .. } => {
-            let msb_v = eval_ast_with_calls(msb, env, None, None)?;
-            let lsb_v = eval_ast_with_calls(lsb, env, None, None)?;
+            let msb_v = eval_ast(msb, env, None)?;
+            let lsb_v = eval_ast(lsb, env, None)?;
             let Some((msb_u, lsb_u)) = slice_bounds(&msb_v, &lsb_v)? else {
                 clobber_lhs_base_to_x(base, info, env);
                 return Ok(());
@@ -962,8 +791,8 @@ fn static_written_bits(
                 .collect())
         }
         Lhs::Slice { msb, lsb, .. } => {
-            let msb_v = eval_ast_with_calls(msb, consts, None, None)?;
-            let lsb_v = eval_ast_with_calls(lsb, consts, None, None)?;
+            let msb_v = eval_ast(msb, consts, None)?;
+            let lsb_v = eval_ast(lsb, consts, None)?;
             let Some((msb_u, lsb_u)) = slice_bounds(&msb_v, &lsb_v)? else {
                 return Err(Error::Parse(
                     "slice bounds are not statically known".to_string(),
@@ -980,29 +809,34 @@ fn static_written_bits(
 }
 
 fn eval_static_u32(expr: &Expr, consts: &Env) -> Result<Option<u32>> {
-    match eval_ast_with_calls(expr, consts, None, None) {
+    match eval_ast(expr, consts, None) {
         Ok(value) => Ok(value.to_u32_saturating_if_known()),
         Err(_) => Ok(None),
     }
 }
 
-fn init_function_env(f: &CompiledFunction, args: &[Value4], globals: &Env) -> Env {
-    let mut env = globals.clone();
-    for (arg, av) in f.args.iter().zip(args.iter()) {
-        let info = crate::compiled_module::DeclInfo {
-            width: arg.width,
-            signedness: arg.signedness,
-            packed_dims: vec![arg.width],
-            unpacked_dims: vec![],
-        };
-        env.insert(arg.name.clone(), coerce_to_declinfo(av, &info));
+/// Allocate storage only for this activation. All other reads borrow the
+/// module.
+fn init_function_env<T>(
+    f: &CompiledFunction,
+    args: &[T],
+    mut eval: impl FnMut(&T, u32) -> Result<Value4>,
+) -> Result<Env> {
+    let mut env = Env::new();
+    for (formal, actual) in f.args.iter().zip(args) {
+        let value = eval(actual, formal.width)?;
+        env.insert(
+            formal.name.clone(),
+            value
+                .into_width(formal.width)
+                .into_signedness(formal.signedness),
+        );
     }
     for (name, info) in &f.locals {
         env.insert(name.clone(), x_value(info.width, info.signedness));
     }
-    let ret = function_return_decl(f);
-    env.insert(f.name.clone(), x_value(ret.width, ret.signedness));
-    env
+    env.insert(f.name.clone(), x_value(f.ret_width, f.ret_signedness));
+    Ok(env)
 }
 
 fn function_target_decl(
@@ -1030,7 +864,8 @@ fn exec_function_procedure(
     f: &CompiledFunction,
     env: &mut Env,
     assigns: &[crate::combo_compile::FunctionAssign],
-    resolver: &dyn CallResolver,
+    scope: EvalScope<'_>,
+    mut coverage: Option<&mut FunctionCoverage<'_>>,
 ) -> Result<Value4> {
     for a in assigns {
         let info = function_target_decl(f, &a.lhs).ok_or_else(|| {
@@ -1039,7 +874,10 @@ fn exec_function_procedure(
                 a.lhs, f.name
             ))
         })?;
-        let rhs_v = eval_ast_with_calls(&a.expr, env, Some(resolver), Some(info.width))?;
+        let rhs_v =
+            scope
+                .with_locals(env)
+                .eval(&a.expr, Some(info.width), coverage.as_deref_mut())?;
         env.insert(a.lhs.clone(), coerce_to_declinfo(&rhs_v, &info));
     }
     let ret = env
@@ -1100,64 +938,174 @@ fn collect_function_reads(
     Ok(result)
 }
 
-/// Resolves helper calls against the elaborated globals visible at this
-/// instant.
-pub(crate) struct ComboResolver<'a> {
-    pub(crate) funcs: &'a BTreeMap<String, CompiledFunction>,
-    pub(crate) globals: &'a Env,
+/// A helper sees its own locals and the enclosing module. Nested calls
+/// replace the local frame, so a caller cannot shadow a callee's free names.
+#[derive(Clone, Copy)]
+pub(crate) struct EvalScope<'a> {
+    globals: &'a Env,
+    locals: Option<&'a Env>,
+    functions: Option<&'a BTreeMap<String, CompiledFunction>>,
+    pub(crate) sizing_only: bool,
 }
 
-impl<'a> CallResolver for ComboResolver<'a> {
-    fn call(&self, name: &str, args: &[Value4], expected_width: Option<u32>) -> Result<Value4> {
-        let f = self
-            .funcs
+impl<'a> EvalScope<'a> {
+    pub(crate) fn standalone(globals: &'a Env) -> Self {
+        Self {
+            globals,
+            locals: None,
+            functions: None,
+            sizing_only: false,
+        }
+    }
+
+    pub(crate) fn module(
+        globals: &'a Env,
+        functions: &'a BTreeMap<String, CompiledFunction>,
+    ) -> Self {
+        Self {
+            globals,
+            locals: None,
+            functions: Some(functions),
+            sizing_only: false,
+        }
+    }
+
+    fn with_locals(self, locals: &'a Env) -> Self {
+        Self {
+            locals: Some(locals),
+            ..self
+        }
+    }
+
+    /// Both ternary arms contribute to the type. Only a selected arm
+    /// executes calls. An X/Z selector needs values from both arms.
+    pub(crate) fn ternary_arms(self, cond: LogicBit) -> (Self, Self) {
+        let arm = |inactive| Self {
+            sizing_only: self.sizing_only || inactive,
+            ..self
+        };
+        (arm(cond == LogicBit::Zero), arm(cond == LogicBit::One))
+    }
+
+    /// Widths, repetition counts and slice bounds require a constant value
+    /// even when determining the type of an unselected branch.
+    pub(crate) fn for_size(self) -> Self {
+        Self {
+            sizing_only: false,
+            ..self
+        }
+    }
+
+    pub(crate) fn get(self, name: &str) -> Option<&'a Value4> {
+        self.locals
+            .and_then(|env| env.get(name))
+            .or_else(|| self.globals.get(name))
+    }
+
+    pub(crate) fn eval(
+        self,
+        expr: &Expr,
+        width: Option<u32>,
+        coverage: Option<&mut FunctionCoverage<'_>>,
+    ) -> Result<Value4> {
+        eval_ast_inner(expr, self, width, None, coverage)
+    }
+
+    /// Resolve before evaluating actual arguments so each gets the formal
+    /// width.
+    fn resolve(self, name: &str, arity: usize) -> Result<&'a CompiledFunction> {
+        let Some(functions) = self.functions else {
+            return Err(Error::Parse(format!(
+                "function call `{name}` not supported in this context"
+            )));
+        };
+        let f = functions
             .get(name)
             .ok_or_else(|| Error::Parse(format!("unknown function `{name}`")))?;
-        if args.len() != f.args.len() {
+        if arity != f.args.len() {
             return Err(Error::Parse(format!(
-                "function `{name}` arg count mismatch: got {} want {}",
-                args.len(),
+                "function `{name}` arg count mismatch: got {arity} want {}",
                 f.args.len()
             )));
         }
-        let mut env = init_function_env(f, args, self.globals);
-        match &f.body {
-            CompiledFunctionBody::Expr { expr, .. } => {
-                let mut v = eval_ast_with_calls(expr, &env, Some(self), Some(f.ret_width))?;
-                v = coerce_to_declinfo(&v, &function_return_decl(f));
-                Ok(v)
-            }
-            CompiledFunctionBody::Casez { selector, arms } => {
-                let sel_v = eval_ast_with_calls(selector, &env, Some(self), None)?;
-                let sel_bits = sel_v.to_bit_string_msb_first();
+        Ok(f)
+    }
 
-                let mut default_arm: Option<&CasezArm> = None;
-                for arm in arms {
-                    if arm.pat.is_none() {
-                        default_arm = Some(arm);
-                        continue;
-                    }
-                    let pat = arm.pat.as_ref().unwrap();
-                    if casez_matches(&sel_bits, pat) {
-                        let mut v =
-                            eval_ast_with_calls(&arm.value, &env, Some(self), Some(f.ret_width))?;
-                        v = coerce_to_declinfo(&v, &function_return_decl(f));
-                        return Ok(v);
-                    }
-                }
-                if let Some(d) = default_arm {
-                    let mut v = eval_ast_with_calls(&d.value, &env, Some(self), Some(f.ret_width))?;
-                    v = coerce_to_declinfo(&v, &function_return_decl(f));
-                    return Ok(v);
-                }
+    /// Bind actuals in the caller's scope. Assignment context must reach
+    /// each expression before a carry or an unbased literal loses bits.
+    pub(crate) fn call<T>(
+        self,
+        name: &str,
+        args: &[T],
+        mut coverage: Option<&mut FunctionCoverage<'_>>,
+        eval_arg: impl Fn(&T, u32, Option<&mut FunctionCoverage<'_>>) -> Result<Value4>,
+    ) -> Result<Value4> {
+        let f = self.resolve(name, args.len())?;
+        if self.sizing_only {
+            return Ok(x_value(f.ret_width, f.ret_signedness));
+        }
+        let locals = init_function_env(f, args, |arg, width| {
+            eval_arg(arg, width, coverage.as_deref_mut())
+        })?;
+        self.eval_body(f, locals, coverage)
+    }
 
-                let w = expected_width.unwrap_or(f.ret_width);
-                Ok(x_value(w, Signedness::Unsigned))
-            }
-            CompiledFunctionBody::Procedure { assigns } => {
-                exec_function_procedure(f, &mut env, assigns, self)
+    /// Attribute body and arm hits to the callee even for an unspanned caller.
+    fn eval_body(
+        self,
+        f: &CompiledFunction,
+        mut locals: Env,
+        mut coverage: Option<&mut FunctionCoverage<'_>>,
+    ) -> Result<Value4> {
+        let scope = self.with_locals(&locals);
+        if let Some(ctx) = coverage.as_deref_mut() {
+            *ctx.cov.function_calls.entry(f.name.clone()).or_default() += 1;
+            if let Some(meta) = ctx.fn_meta.get(&f.name) {
+                // Leave unselected case arms unhit.
+                for &span in meta.scaffold_spans.iter().chain(&meta.assign_expr_span) {
+                    ctx.cov.bump_span(span);
+                    ctx.cov.hit_span(ctx.src, span);
+                }
             }
         }
+        let value = match &f.body {
+            CompiledFunctionBody::Expr { expr, expr_spanned } => {
+                // A return assignment supplies width only (IEEE 1800-2023
+                // §11.8.3).
+                if let (Some(spanned), Some(ctx)) = (expr_spanned, coverage.as_deref_mut()) {
+                    eval_spanned(spanned, scope, Some(f.ret_width), None, Some(ctx))?
+                } else {
+                    scope.eval(expr, Some(f.ret_width), coverage)?
+                }
+            }
+            CompiledFunctionBody::Casez { selector, arms } => {
+                let sel = scope
+                    .eval(selector, None, coverage.as_deref_mut())?
+                    .to_bit_string_msb_first();
+                let selected = arms
+                    .iter()
+                    .position(|arm| arm.pat.as_ref().is_some_and(|pat| casez_matches(&sel, pat)))
+                    .or_else(|| arms.iter().position(|arm| arm.pat.is_none()));
+                let Some(i) = selected else {
+                    return Ok(x_value(f.ret_width, f.ret_signedness));
+                };
+                if let Some(ctx) = coverage.as_deref_mut()
+                    && let Some(arm) = ctx.fn_meta.get(&f.name).and_then(|meta| meta.arms.get(i))
+                {
+                    ctx.cov.bump_selected_arm(arm.arm_span);
+                    ctx.cov.bump_span(arm.value_span);
+                    ctx.cov.hit_span(ctx.src, arm.value_span);
+                    ctx.cov.hit_span(ctx.src, arm.arm_span);
+                }
+                scope.eval(&arms[i].value, Some(f.ret_width), coverage)?
+            }
+            CompiledFunctionBody::Procedure { assigns } => {
+                return exec_function_procedure(f, &mut locals, assigns, self, coverage);
+            }
+        };
+        Ok(value
+            .into_width(f.ret_width)
+            .into_signedness(f.ret_signedness))
     }
 }
 
@@ -1218,4 +1166,48 @@ fn casez_matches(sel_bits_msb: &str, pat: &CasezPattern) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile_combo_module;
+
+    #[test]
+    fn helper_frame_borrows_unrelated_module_values() {
+        let module = compile_combo_module(
+            r#"module m(input logic g, output logic y);
+  function automatic logic read_g(input logic v);
+    begin
+      read_g = v ^ g;
+    end
+  endfunction
+  assign y = read_g(g);
+endmodule"#,
+        )
+        .unwrap();
+        let mut globals = Env::new();
+        globals.insert("g", x_value(1, Signedness::Unsigned));
+        for i in 0..128 {
+            globals.insert(format!("lane{i}.q"), x_value(32, Signedness::Unsigned));
+        }
+
+        let scope = EvalScope::module(&globals, &module.functions);
+        let f = scope.resolve("read_g", 1).unwrap();
+        let locals = init_function_env(f, &[()], |_, width| {
+            Ok(x_value(width, Signedness::Unsigned))
+        })
+        .unwrap();
+        let frame = scope.with_locals(&locals);
+        assert_eq!(
+            locals
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["read_g", "v"]
+        );
+        for (name, value) in globals.iter() {
+            assert!(std::ptr::eq(frame.get(name).unwrap(), value));
+        }
+    }
 }

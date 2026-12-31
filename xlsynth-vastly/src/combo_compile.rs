@@ -6,7 +6,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Result;
-pub use crate::compiled_module::CasezArm;
 pub use crate::compiled_module::CasezPattern;
 pub use crate::compiled_module::CompiledFunction;
 pub use crate::compiled_module::CompiledFunctionBody;

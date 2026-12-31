@@ -14,10 +14,10 @@ use crate::Result;
 use crate::Signedness;
 use crate::SourceText;
 use crate::Value4;
-use crate::combo_eval::ComboResolver;
 use crate::combo_eval::eval_combo_seeded;
 use crate::combo_eval::eval_combo_seeded_with_coverage;
 use crate::combo_eval::plan_combo_eval;
+use crate::combo_eval::{EvalScope, FunctionCoverage};
 use crate::compiled_module::State;
 use crate::vcd_writer::VcdWriter;
 use std::io::Write;
@@ -33,12 +33,21 @@ pub struct PipelineCycle {
     pub inputs: BTreeMap<String, Value4>,
 }
 
+/// Evaluate all regions against a settled snapshot. Use this entry point
+/// for clocked bodies that call module functions.
 pub fn step_pipeline_state_with_env(
     m: &crate::pipeline_compile::CompiledPipelineModule,
     env: &Env,
     state: &State,
 ) -> Result<State> {
-    crate::module_eval::step_regions(&m.seqs, &m.combo.consts, &m.combo.functions, env, state)
+    crate::module_eval::step_regions(
+        &m.seqs,
+        &m.combo.consts,
+        &m.combo.functions,
+        env,
+        state,
+        None,
+    )
 }
 
 pub fn run_pipeline_and_write_vcd(
@@ -191,10 +200,21 @@ pub fn run_pipeline_and_collect_coverage(
             for s in &m.seq_spans {
                 cov.hit_span(src, *s);
             }
-            let seed = build_seed_env(m, &state, &cyc.inputs, LogicLevel::High)?;
-            let values = eval_combo_seeded(&m.combo, &plan, &seed)?;
-            let env = env_from_values(&values);
-            state = step_pipeline_state_with_env(m, &env, &state)?;
+            // The high-clock settle above is the pre-edge snapshot.
+            let env = env_from_values(&last_values);
+            let mut coverage = FunctionCoverage {
+                src,
+                cov,
+                fn_meta: &m.fn_meta,
+            };
+            state = crate::module_eval::step_regions(
+                &m.seqs,
+                &m.combo.consts,
+                &m.combo.functions,
+                &env,
+                &state,
+                Some(&mut coverage),
+            )?;
 
             // Recompute with updated state.
             let seed2 = build_seed_env(m, &state, &cyc.inputs, LogicLevel::High)?;
@@ -316,26 +336,24 @@ fn exec_observers<W: Write>(
         env.insert(k.clone(), v.clone());
     }
     // Compilation already verified that every local clock aliases this edge.
-    let calls = ComboResolver {
-        funcs: &m.combo.functions,
-        globals: &env,
-    };
-    for obs in &m.observers {
-        if let Some(line) = obs.eval_with_calls(&env, Some(&calls))? {
-            if let Some(path) = obs.instance_path() {
-                writeln!(w, "[cycle {cycle_idx}] {path}: {line}").ok();
-            } else {
-                writeln!(w, "[cycle {cycle_idx}] {line}").ok();
-            }
+    let scope = EvalScope::module(&env, &m.combo.functions);
+    let mut coverage = cov_ctx.map(|(src, cov)| FunctionCoverage {
+        src,
+        cov,
+        fn_meta: &m.fn_meta,
+    });
+    crate::sim_observer::for_each_display(m, scope, coverage.as_mut(), |path, line| {
+        if let Some(path) = path {
+            writeln!(w, "[cycle {cycle_idx}] {path}: {line}").ok();
+        } else {
+            writeln!(w, "[cycle {cycle_idx}] {line}").ok();
         }
-    }
+    })?;
 
-    // Line coverage: if SIMULATION observers are present, the always_ff blocks
-    // are being evaluated each posedge. Mark their spans as hit (even when
-    // the condition is false).
-    if let Some((src, cov)) = cov_ctx {
+    // Each observer block runs on every posedge, even with a false guard.
+    if let Some(ctx) = coverage {
         for s in &m.observer_spans {
-            cov.hit_span(src, *s);
+            ctx.cov.hit_span(ctx.src, *s);
         }
     }
     Ok(())

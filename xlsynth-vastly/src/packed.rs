@@ -13,7 +13,8 @@ use crate::ast::Expr;
 use crate::ast_spanned::SpannedExpr;
 use crate::ast_spanned::SpannedExprKind;
 use crate::compiled_module::DeclInfo;
-use crate::eval::eval_ast_with_calls;
+use crate::compiled_module::DeclLookup;
+use crate::eval::eval_ast;
 use crate::sv_ast::Lhs;
 use crate::sv_ast::Span;
 use crate::sv_ast::Stmt;
@@ -244,7 +245,7 @@ fn collect_spanned_index_chain(expr: &SpannedExpr) -> Option<(SpannedExpr, Vec<S
 fn lower_expr_index_chain(
     base_name: &str,
     indices: Vec<Expr>,
-    decls: &BTreeMap<String, DeclInfo>,
+    decls: &dyn DeclLookup,
 ) -> Result<Option<Expr>> {
     let Some(info) = decls.get(base_name) else {
         return Ok(None);
@@ -278,7 +279,7 @@ fn lower_spanned_index_chain(
     expr_span: Span,
     base: SpannedExpr,
     indices: Vec<SpannedExpr>,
-    decls: &BTreeMap<String, DeclInfo>,
+    decls: &dyn DeclLookup,
 ) -> Result<Option<SpannedExpr>> {
     let SpannedExprKind::Ident(base_name) = &base.kind else {
         return Ok(None);
@@ -321,7 +322,7 @@ fn lower_spanned_index_chain(
     }
 }
 
-pub fn rewrite_packed_expr(expr: Expr, decls: &BTreeMap<String, DeclInfo>) -> Result<Expr> {
+pub(crate) fn rewrite_packed_expr(expr: Expr, decls: &dyn DeclLookup) -> Result<Expr> {
     if let Some((base_name, indices)) = collect_index_chain(&expr) {
         if !indices.is_empty() {
             let mut rewritten_indices = Vec::with_capacity(indices.len());
@@ -408,9 +409,9 @@ pub fn rewrite_packed_expr(expr: Expr, decls: &BTreeMap<String, DeclInfo>) -> Re
     }
 }
 
-pub fn rewrite_packed_spanned_expr(
+pub(crate) fn rewrite_packed_spanned_expr(
     expr: SpannedExpr,
-    decls: &BTreeMap<String, DeclInfo>,
+    decls: &dyn DeclLookup,
 ) -> Result<SpannedExpr> {
     if let Some((base, indices)) = collect_spanned_index_chain(&expr) {
         if !indices.is_empty() {
@@ -576,7 +577,7 @@ pub fn rewrite_packed_lhs(lhs: Lhs, decls: &BTreeMap<String, DeclInfo>) -> Resul
                 // Check each endpoint in its own dimension before flattening,
                 // so an invalid write cannot spill into an adjacent row.
                 let mut endpoint = |bound: &Expr| {
-                    let index = eval_ast_with_calls(bound, &crate::Env::new(), None, None)?
+                    let index = eval_ast(bound, &crate::Env::new(), None)?
                         .to_u32_if_known()
                         .ok_or_else(|| {
                             Error::Parse("expected constant packed slice bound".into())

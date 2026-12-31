@@ -10,12 +10,13 @@ use crate::LogicBit;
 use crate::Result;
 use crate::Value4;
 use crate::ast::Expr;
-use crate::combo_eval::ComboResolver;
+use crate::combo_eval::{EvalScope, FunctionCoverage};
 use crate::compiled_module::CompiledFunction;
 use crate::compiled_module::CompiledSeqBlock;
+use crate::compiled_module::DeclInfo;
 use crate::compiled_module::State;
 use crate::eval::slice_bounds;
-use crate::eval::{CallResolver, eval_ast_with_calls};
+use crate::packed::packed_index_selection;
 use crate::packed::packed_index_selection_if_in_bounds;
 use crate::sv_ast::Lhs;
 use crate::sv_ast::Stmt;
@@ -44,6 +45,7 @@ pub fn step_module_with_env(
         &BTreeMap::new(),
         env,
         state,
+        None,
     )
 }
 
@@ -56,6 +58,7 @@ pub(crate) fn step_regions(
     functions: &BTreeMap<String, CompiledFunction>,
     env: &crate::Env,
     state: &State,
+    mut coverage: Option<&mut FunctionCoverage<'_>>,
 ) -> Result<State> {
     let mut with_consts;
     let env = if consts.is_empty() {
@@ -69,14 +72,11 @@ pub(crate) fn step_regions(
         }
         &with_consts
     };
-    let calls = ComboResolver {
-        funcs: functions,
-        globals: env,
-    };
+    let scope = EvalScope::module(env, functions);
     let mut next = state.clone();
     for m in regions {
         let mut pending = BTreeMap::new();
-        exec_stmt(&m.body, env, &calls, m, &mut pending)?;
+        exec_stmt(&m.body, scope, coverage.as_deref_mut(), m, &mut pending)?;
         commit(m, pending, &mut next)?;
     }
     Ok(next)
@@ -115,15 +115,15 @@ struct PendingBits {
 
 fn exec_stmt(
     stmt: &Stmt,
-    env: &crate::Env,
-    calls: &dyn CallResolver,
+    scope: EvalScope<'_>,
+    mut coverage: Option<&mut FunctionCoverage<'_>>,
     m: &CompiledSeqBlock,
     pending: &mut BTreeMap<String, PendingBits>,
 ) -> Result<()> {
     match stmt {
         Stmt::Begin(stmts) => {
             for s in stmts {
-                exec_stmt(s, env, calls, m, pending)?;
+                exec_stmt(s, scope, coverage.as_deref_mut(), m, pending)?;
             }
             Ok(())
         }
@@ -132,20 +132,20 @@ fn exec_stmt(
             then_branch,
             else_branch,
         } => {
-            let c = eval_ast_with_calls(cond, env, Some(calls), None)?;
+            let c = scope.eval(cond, None, coverage.as_deref_mut())?;
             match c.to_bool4() {
-                LogicBit::One => exec_stmt(then_branch, env, calls, m, pending),
+                LogicBit::One => exec_stmt(then_branch, scope, coverage, m, pending),
                 // Procedural if takes the else branch on 0, X and Z.
                 LogicBit::Zero | LogicBit::X | LogicBit::Z => {
                     if let Some(e) = else_branch {
-                        exec_stmt(e, env, calls, m, pending)
+                        exec_stmt(e, scope, coverage, m, pending)
                     } else {
                         Ok(())
                     }
                 }
             }
         }
-        Stmt::NbaAssign { lhs, rhs } => apply_nba(lhs, rhs, env, calls, m, pending),
+        Stmt::NbaAssign { lhs, rhs } => apply_nba(lhs, rhs, scope, coverage, m, pending),
         Stmt::Display { .. } => Ok(()),
         Stmt::Empty => Ok(()),
     }
@@ -163,14 +163,74 @@ fn ensure_pending<'a>(
         })
 }
 
-/// Resolve the write selection before evaluating the RHS so context-sized
-/// expressions such as `'z` fill the selected bits. Selectors and RHS both
-/// read the original environment, even after earlier writes to this register.
+/// An invalid destination can still give the RHS a width. Only unknown or
+/// reversed slice bounds leave the width undetermined.
+enum NbaSelection {
+    Bits { offset: u32, width: u32 },
+    OutOfBounds(Option<u32>),
+    Unknown(Option<u32>),
+}
+
+/// Evaluate every selector once against the original register snapshot.
+fn select_nba(
+    lhs: &Lhs,
+    info: &DeclInfo,
+    scope: EvalScope<'_>,
+    mut coverage: Option<&mut FunctionCoverage<'_>>,
+) -> Result<NbaSelection> {
+    Ok(match lhs {
+        Lhs::Ident(_) => NbaSelection::Bits {
+            offset: 0,
+            width: info.width,
+        },
+        Lhs::Index { .. } | Lhs::PackedIndex { .. } => {
+            let mut indices = Vec::new();
+            let mut unknown = false;
+            for index in lhs.selectors() {
+                let value = scope.eval(index, None, coverage.as_deref_mut())?;
+                let index = value.to_u32_saturating_if_known();
+                unknown |= index.is_none();
+                indices.push(index.unwrap_or_default());
+            }
+            if !unknown
+                && let Some((offset, width)) = packed_index_selection_if_in_bounds(info, &indices)?
+            {
+                NbaSelection::Bits { offset, width }
+            } else {
+                // The number of consumed dimensions determines the element
+                // width even when no element can be addressed.
+                indices.fill(0);
+                let (_, width) = packed_index_selection(info, &indices)?;
+                if unknown {
+                    NbaSelection::Unknown(Some(width))
+                } else {
+                    NbaSelection::OutOfBounds(Some(width))
+                }
+            }
+        }
+        Lhs::Slice { msb, lsb, .. } => {
+            let hi = scope.eval(msb, None, coverage.as_deref_mut())?;
+            let lo = scope.eval(lsb, None, coverage)?;
+            match slice_bounds(&hi, &lo)? {
+                None => NbaSelection::Unknown(None),
+                Some((hi, lo)) if hi < lo => NbaSelection::OutOfBounds(None),
+                Some((hi, lo)) if lo >= info.width => NbaSelection::OutOfBounds(Some(hi - lo + 1)),
+                Some((hi, lo)) => NbaSelection::Bits {
+                    offset: lo,
+                    width: hi - lo + 1,
+                },
+            }
+        }
+    })
+}
+
+/// Every executed assignment evaluates its RHS, even if the selected bits
+/// cannot be written. Only the pending write depends on the destination.
 fn apply_nba(
     lhs: &Lhs,
     rhs: &Expr,
-    env: &crate::Env,
-    calls: &dyn CallResolver,
+    scope: EvalScope<'_>,
+    mut coverage: Option<&mut FunctionCoverage<'_>>,
     m: &CompiledSeqBlock,
     pending: &mut BTreeMap<String, PendingBits>,
 ) -> Result<()> {
@@ -179,44 +239,24 @@ fn apply_nba(
         .decls
         .get(base)
         .ok_or_else(|| Error::Parse(format!("no decl for {base}")))?;
-    let (offset, width) = match lhs {
-        Lhs::Ident(_) => (0, info.width),
-        Lhs::Index { .. } | Lhs::PackedIndex { .. } => {
-            let mut indices = Vec::new();
-            for index in lhs.selectors() {
-                let value = eval_ast_with_calls(index, env, Some(calls), None)?;
-                let Some(index) = value.to_u32_saturating_if_known() else {
-                    // Vastly conservatively clobbers the register on an unknown
-                    // index.
-                    ensure_pending(pending, base, info.width)
-                        .bits
-                        .fill(Some(LogicBit::X));
-                    return Ok(());
-                };
-                indices.push(index);
-            }
-            let Some(selection) = packed_index_selection_if_in_bounds(info, &indices)? else {
-                // Out-of-bounds indexed writes have no effect.
-                return Ok(());
-            };
-            selection
-        }
-        Lhs::Slice { msb, lsb, .. } => {
-            let hi = eval_ast_with_calls(msb, env, Some(calls), None)?;
-            let lo = eval_ast_with_calls(lsb, env, Some(calls), None)?;
-            let Some((hi, lo)) = slice_bounds(&hi, &lo)? else {
-                ensure_pending(pending, base, info.width)
-                    .bits
-                    .fill(Some(LogicBit::X));
-                return Ok(());
-            };
-            if hi < lo || lo >= info.width {
-                return Ok(());
-            }
-            (lo, hi - lo + 1)
+    let selection = select_nba(lhs, info, scope, coverage.as_deref_mut())?;
+    let width = match selection {
+        NbaSelection::Bits { width, .. } => Some(width),
+        NbaSelection::OutOfBounds(width) | NbaSelection::Unknown(width) => width,
+    };
+    let value = scope.eval(rhs, width, coverage)?;
+    let (offset, width) = match selection {
+        NbaSelection::Bits { offset, width } => (offset, width),
+        NbaSelection::OutOfBounds(_) => return Ok(()),
+        NbaSelection::Unknown(_) => {
+            // Vastly conservatively clobbers the register on an unknown index.
+            ensure_pending(pending, base, info.width)
+                .bits
+                .fill(Some(LogicBit::X));
+            return Ok(());
         }
     };
-    let value = eval_ast_with_calls(rhs, env, Some(calls), Some(width))?.resize(width);
+    let value = value.resize(width);
     let bits = &mut ensure_pending(pending, base, info.width).bits;
     for (dst, bit) in bits
         .iter_mut()

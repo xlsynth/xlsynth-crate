@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Extract pre-edge display actions and preserve their originating clock paths.
+//! Execute pre-edge display blocks in source order and expose individual
+//! display actions for inspection.
 
 use crate::Error;
 use crate::LogicBit;
@@ -9,7 +10,9 @@ use crate::Signedness;
 use crate::Value4;
 use crate::ast::BinaryOp;
 use crate::ast::Expr as VExpr;
-use crate::eval::{CallResolver, eval_ast_with_calls};
+use crate::ast::UnaryOp;
+use crate::combo_eval::{EvalScope, FunctionCoverage};
+use crate::eval::eval_ast;
 use crate::sv_ast::Stmt;
 
 /// One conditional display in the elaborated signal namespace.
@@ -87,70 +90,81 @@ fn true_expr() -> VExpr {
     VExpr::Literal(Value4::new(1, Signedness::Unsigned, vec![LogicBit::One]))
 }
 
+/// A procedural else runs whenever the condition has no known one bit.
 fn else_taken_cond(cond: VExpr) -> VExpr {
-    // Procedural Verilog if/else control flow takes else when condition is
-    // 0/X/Z.
-    let cond_is_zero = VExpr::Binary {
-        op: BinaryOp::CaseEq,
-        lhs: Box::new(cond.clone()),
-        rhs: Box::new(VExpr::Literal(Value4::new(
-            1,
-            Signedness::Unsigned,
-            vec![LogicBit::Zero],
-        ))),
-    };
-    let cond_is_x = VExpr::Binary {
-        op: BinaryOp::CaseEq,
-        lhs: Box::new(cond.clone()),
-        rhs: Box::new(VExpr::Literal(Value4::new(
-            1,
-            Signedness::Unsigned,
-            vec![LogicBit::X],
-        ))),
-    };
-    let cond_is_z = VExpr::Binary {
-        op: BinaryOp::CaseEq,
-        lhs: Box::new(cond),
-        rhs: Box::new(VExpr::Literal(Value4::new(
-            1,
-            Signedness::Unsigned,
-            vec![LogicBit::Z],
-        ))),
-    };
     VExpr::Binary {
-        op: BinaryOp::LogicalOr,
-        lhs: Box::new(VExpr::Binary {
-            op: BinaryOp::LogicalOr,
-            lhs: Box::new(cond_is_zero),
-            rhs: Box::new(cond_is_x),
+        op: BinaryOp::CaseNeq,
+        lhs: Box::new(VExpr::Unary {
+            op: UnaryOp::ReduceOr,
+            expr: Box::new(cond),
         }),
-        rhs: Box::new(cond_is_z),
+        rhs: Box::new(true_expr()),
     }
+}
+
+fn instance_path(clk_name: &str) -> Option<&str> {
+    clk_name.rsplit_once('.').map(|(instance, _)| instance)
+}
+
+/// Walk the original control flow so displays share their guard's evaluation
+/// and only selected branches contribute helper calls.
+pub(crate) fn for_each_display(
+    m: &crate::pipeline_compile::CompiledPipelineModule,
+    scope: EvalScope<'_>,
+    mut coverage: Option<&mut FunctionCoverage<'_>>,
+    mut emit: impl FnMut(Option<&str>, String),
+) -> Result<()> {
+    let mut pending = Vec::new();
+    for block in &m.observer_blocks {
+        let path = instance_path(&block.clk_name);
+        pending.push(&block.body);
+        while let Some(stmt) = pending.pop() {
+            match stmt {
+                Stmt::Begin(stmts) => pending.extend(stmts.iter().rev()),
+                Stmt::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                } => {
+                    let value = scope.eval(cond, None, coverage.as_deref_mut())?;
+                    if value.to_bool4() == LogicBit::One {
+                        pending.push(then_branch);
+                    } else if let Some(other) = else_branch {
+                        pending.push(other);
+                    }
+                }
+                Stmt::Display { fmt, args } => {
+                    let values = args
+                        .iter()
+                        .map(|arg| scope.eval(arg, None, coverage.as_deref_mut()))
+                        .collect::<Result<Vec<_>>>()?;
+                    emit(path, format_display(fmt, &values));
+                }
+                Stmt::Empty => { /* No display or condition to evaluate. */ }
+                Stmt::NbaAssign { .. } => {
+                    unreachable!("pipeline compilation rejects mixed assignments and displays")
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl SimObserver {
     /// The originating instance, or None for displays in the top module.
     pub fn instance_path(&self) -> Option<&str> {
-        self.clk_name.rsplit_once('.').map(|(instance, _)| instance)
+        instance_path(&self.clk_name)
     }
 
+    /// Evaluate one isolated action using only the supplied signal values.
     pub fn eval_and_format(&self, env: &crate::Env) -> Result<Option<String>> {
-        self.eval_with_calls(env, None)
-    }
-
-    /// Evaluate in the same global scope as the pipeline's clocked statements.
-    pub(crate) fn eval_with_calls(
-        &self,
-        env: &crate::Env,
-        calls: Option<&dyn CallResolver>,
-    ) -> Result<Option<String>> {
-        let c = eval_ast_with_calls(&self.cond, env, calls, None)?;
+        let c = eval_ast(&self.cond, env, None)?;
         if c.to_bool4() != LogicBit::One {
             return Ok(None);
         }
         let mut avs: Vec<Value4> = Vec::with_capacity(self.args.len());
         for a in &self.args {
-            avs.push(eval_ast_with_calls(a, env, calls, None)?);
+            avs.push(eval_ast(a, env, None)?);
         }
         Ok(Some(format_display(&self.fmt, &avs)))
     }
@@ -193,10 +207,12 @@ fn format_display(fmt: &str, args: &[Value4]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_display;
+    use super::{EvalScope, for_each_display, format_display};
+    use crate::Env;
     use crate::LogicBit;
     use crate::Signedness;
     use crate::Value4;
+    use crate::compile_pipeline_module_with_top;
 
     fn vbits(width: u32, signedness: Signedness, msb: &str) -> Value4 {
         assert_eq!(msb.len(), width as usize);
@@ -223,5 +239,38 @@ mod tests {
             ],
         );
         assert_eq!(out, "a=3 b=5");
+    }
+
+    #[test]
+    fn child_displays_preserve_order_and_take_else_on_unknown_vector() {
+        let rtl = r#"module top(input wire clk);
+  watch u(.tick(clk));
+endmodule
+module watch(input wire tick);
+  always_ff @(posedge tick) begin
+    if (2'bx0) $display("unexpected");
+    else begin
+      $display("first");
+      $display("second");
+    end
+  end
+endmodule
+"#;
+        let module = compile_pipeline_module_with_top(rtl, "top").unwrap();
+        let env = Env::new();
+        let scope = EvalScope::module(&env, &module.combo.functions);
+        let mut lines = Vec::new();
+        for_each_display(&module, scope, None, |path, line| {
+            assert_eq!(path, Some("u"));
+            lines.push(line);
+        })
+        .unwrap();
+        assert_eq!(lines, ["first", "second"]);
+        let inspected: Vec<_> = module
+            .observers
+            .iter()
+            .filter_map(|obs| obs.eval_and_format(&env).unwrap())
+            .collect();
+        assert_eq!(inspected, lines);
     }
 }

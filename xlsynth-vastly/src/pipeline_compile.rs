@@ -24,6 +24,9 @@ use crate::sv_ast::Span;
 use crate::sv_ast::Stmt;
 
 /// Immutable logic and source metadata for one elaborated clock domain.
+/// Construct it with [`crate::compile_pipeline_module`] or
+/// [`crate::compile_pipeline_module_with_top`] so observer control flow is
+/// preserved alongside the individual display actions.
 #[derive(Debug, Clone)]
 pub struct CompiledPipelineModule {
     pub module_name: String,
@@ -31,7 +34,11 @@ pub struct CompiledPipelineModule {
     pub combo: crate::compiled_module::CompiledModule,
     pub seqs: Vec<crate::compiled_module::CompiledSeqBlock>,
     pub seq_spans: Vec<Span>,
+    /// One entry per display for callers inspecting individual actions.
     pub observers: Vec<SimObserver>,
+    /// Preserve shared guards so simulation evaluates each reached condition
+    /// once.
+    pub(crate) observer_blocks: Vec<AlwaysFf>,
     pub observer_spans: Vec<Span>,
     pub fn_meta: BTreeMap<String, FunctionMeta>,
 }
@@ -144,6 +151,7 @@ fn compile_pipeline_module_with_options(
     let mut always_ffs: Vec<(crate::sv_ast::AlwaysFf, Span)> = Vec::new();
     let mut fn_meta: BTreeMap<String, FunctionMeta> = BTreeMap::new();
     let mut observers: Vec<SimObserver> = Vec::new();
+    let mut observer_blocks = Vec::new();
     let mut observer_spans: Vec<Span> = Vec::new();
 
     crate::compiled_module::extend_decls_from_items(
@@ -216,8 +224,10 @@ fn compile_pipeline_module_with_options(
                         scaffold_spans.extend(*end_span);
                         assign_expr_span = Some(*value_span);
                     }
-                    crate::sv_ast::FunctionBody::Procedure { .. } => {
+                    crate::sv_ast::FunctionBody::Procedure { assigns } => {
                         scaffold_spans.extend(*begin_span);
+                        // This form is a straight-line list of assignments.
+                        scaffold_spans.extend(assigns.iter().map(|a| a.value_span));
                         scaffold_spans.extend(*end_span);
                     }
                 }
@@ -275,6 +285,7 @@ fn compile_pipeline_module_with_options(
                 &af.clk_name,
                 &af.body,
             )?);
+            observer_blocks.push(af);
             observer_spans.push(af_span);
         } else {
             // Empty / unsupported: ignore (v1).
@@ -373,6 +384,7 @@ fn compile_pipeline_module_with_options(
         seqs,
         seq_spans,
         observers,
+        observer_blocks,
         observer_spans,
         fn_meta,
     })

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Exercise source coverage across clock edges, including guarded displays
+//! and calls into module functions.
+
 use std::collections::BTreeMap;
 
 use xlsynth_vastly::CoverageCounters;
@@ -136,28 +139,35 @@ fn pipeline_vcd_rejects_zero_half_period() {
 }
 
 #[test]
-fn pipeline_observer_eval_failures_are_not_swallowed() {
-    let dut = concat!(
-        "module m(\n",
-        "  input logic clk,\n",
-        "  input logic a,\n",
-        "  output wire y\n",
-        ");\n",
-        "  function automatic logic helper(input logic v);\n",
-        "    begin\n",
-        "      helper = v;\n",
-        "    end\n",
-        "  endfunction\n",
-        "  assign y = a;\n",
-        "`ifdef SIMULATION\n",
-        "  always_ff @ (posedge clk) begin\n",
-        "    if (helper(a)) begin\n",
-        "      $display(\"a=%d\", a);\n",
-        "    end\n",
-        "  end\n",
-        "`endif\n",
-        "endmodule\n",
-    );
+fn pipeline_observer_counts_helper_calls_and_propagates_errors() {
+    let dut = r#"module m(
+  input logic clk,
+  input logic a,
+  output wire y
+);
+  function automatic logic helper(input logic v);
+    begin
+      helper = v;
+    end
+  endfunction
+  function automatic logic payload(input logic v);
+    begin
+      payload = v;
+    end
+  endfunction
+  assign y = a;
+`ifdef SIMULATION
+  always_ff @ (posedge clk) begin
+    if (helper(a) == 1'b1) begin
+      $display("a=%d", payload(a));
+      $display("y=%d", payload(y));
+    end else begin
+      if (helper(~a)) $display("unexpected");
+    end
+  end
+`endif
+endmodule
+"#;
     let src = SourceText::new(dut.to_string());
     let mut defs = std::collections::BTreeSet::new();
     defs.insert("SIMULATION".to_string());
@@ -172,7 +182,13 @@ fn pipeline_observer_eval_failures_are_not_swallowed() {
     };
     let init = BTreeMap::new();
     let mut cov = CoverageCounters::default();
+    cov.register_functions(&cm.fn_meta);
     run_pipeline_and_collect_coverage(&cm, &stimulus, &init, &src, &mut cov).unwrap();
+    // Both displays share a single guard. Sizing the comparison and skipping
+    // the nested else condition must not add any calls.
+    assert_eq!(cov.function_calls["helper"], 1);
+    assert_eq!(cov.line_hits[&8], 1); // helper = v;
+    assert_eq!(cov.function_calls["payload"], 2);
 
     // A valid observer can call a module helper. A misspelled call must still
     // surface its evaluation error through the coverage harness.

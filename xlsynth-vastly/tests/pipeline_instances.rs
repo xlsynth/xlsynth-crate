@@ -458,7 +458,7 @@ endmodule
 "#;
     let module = compile_pipeline_module_with_top(rtl, "parent").unwrap();
     assert_eq!(module.clk_name, "launch");
-    let mut runner = FixtureRunner::from_compiled(module).unwrap();
+    let mut runner = FixtureRunner::new(&module).unwrap();
     let sel = runner.port_bindings().input("sel").unwrap();
     let first = runner
         .step_cycle_with_drive(&mut [], |drive| drive.set_u64(&sel, 2))
@@ -470,12 +470,93 @@ endmodule
     runner.reset_with_state(snapshot).unwrap();
     assert_eq!(runner.step_cycle(&mut []).unwrap().outputs, second.outputs);
 
+    let mut cov = CoverageCounters::default();
+    cov.register_functions(&module.fn_meta);
+    run_pipeline_and_collect_coverage(
+        &module,
+        &PipelineStimulus {
+            half_period: 1,
+            cycles: vec![PipelineCycle {
+                inputs: first.inputs,
+            }],
+        },
+        &module.initial_state_x(),
+        &SourceText::new(rtl.to_owned()),
+        &mut cov,
+    )
+    .unwrap();
+    assert_eq!(cov.function_calls["u.flip"], 1);
+    assert_eq!(cov.line_hits[&10], 1); // flip = v ^ MASK;
+
     let slice = rtl.replace("q[index] <= flip(q[index]);", "q[2:1] <= 'z;");
     let module = compile_pipeline_module_with_top(&slice, "parent").unwrap();
     let mut runner = FixtureRunner::from_compiled(module).unwrap();
     assert_eq!(
         runner.step_cycle(&mut []).unwrap().outputs["result"].to_bit_string_msb_first(),
         "1zz1"
+    );
+}
+
+#[test]
+fn invalid_nonblocking_writes_still_evaluate_selectors_and_rhs_once() {
+    let rtl = r#"
+module stage(input wire clk, output logic [1:0] q,
+             output logic [1:0][1:0] rows, output logic [3:0] word);
+  function automatic [1:0] idx(input logic [1:0] i);
+    begin
+      idx = i;
+    end
+  endfunction
+  function automatic data(input logic d);
+    begin
+      data = d;
+    end
+  endfunction
+  always_ff @(posedge clk) begin
+    q <= '0;
+    q[idx(3)] <= data(1'b1);
+    q[idx(3):idx(2)] <= data(1'b1);
+    rows <= '0;
+    rows[idx('x)][idx(1)] <= data(1'b1);
+    rows[idx(0)] <= ~data(1'b0);
+    word <= '0;
+    word[idx('x):idx(0)] <= data(1'b1);
+    word[idx(3):idx(2)] <= ~data(1'b0);
+  end
+endmodule
+"#;
+    let module = compile_pipeline_module_with_top(rtl, "stage").unwrap();
+    let mut runner = FixtureRunner::new(&module).unwrap();
+    let edge = runner.step_cycle(&mut []).unwrap();
+    // Out-of-range writes leave q alone. Unknown selections clobber all bits
+    // before the later two-bit writes overwrite just their selected bits.
+    assert_eq!(edge.outputs["q"].to_bit_string_msb_first(), "00");
+    assert_eq!(edge.outputs["rows"].to_bit_string_msb_first(), "xx11");
+    assert_eq!(edge.outputs["word"].to_bit_string_msb_first(), "11xx");
+
+    let mut cov = CoverageCounters::default();
+    run_pipeline_and_collect_coverage(
+        &module,
+        &PipelineStimulus {
+            half_period: 1,
+            cycles: vec![PipelineCycle {
+                inputs: edge.inputs,
+            }],
+        },
+        &module.initial_state_x(),
+        &SourceText::new(rtl.to_owned()),
+        &mut cov,
+    )
+    .unwrap();
+    assert_eq!(cov.function_calls["idx"], 10);
+    assert_eq!(cov.function_calls["data"], 6);
+
+    let invalid = rtl.replacen("data(1'b1)", "missing(1'b1)", 1);
+    let module = compile_pipeline_module_with_top(&invalid, "stage").unwrap();
+    let mut runner = FixtureRunner::from_compiled(module).unwrap();
+    assert_eq!(
+        runner.step_cycle(&mut []).unwrap_err(),
+        Error::Parse("unknown function `missing`".into())
     );
 }
 
