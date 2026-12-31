@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use flow_arb_fixed_block::br_flow_arb_fixed;
 use flow_mux_fixed_block::br_flow_mux_fixed;
-use flow_mux_fixed_contract::{eligible, offered_word};
+use flow_mux_fixed_contract::{eligible, live_matches};
 use flow_mux_fixed_stable_block::flow_mux_fixed_stable_core;
 use flow_mux_stable_model::check_queue;
 
@@ -17,12 +18,11 @@ block buffered<N: u32, REGISTER_POP_READY: bool>
 }
 
 block check<N: u32>(clk, valid: bits[N], data: u8[N], ready: bool) -> bool {
+    let arb = br_flow_arb_fixed<N>(valid, ready);
     let live = br_flow_mux_fixed<N, 8>(valid, data, ready);
     let fwd = buffered<N, false>(valid, data, ready);
     let both = buffered<N, true>(valid, data, ready);
-    let mask = if ready { eligible<N>(valid) } else { bits[N]:0 };
-    fwd && both && live.push_ready == mask && live.pop_valid_unstable == (valid != 0) &&
-    live.pop_data_unstable == offered_word<N, 8>(valid, data)
+    fwd && both && live_matches<N, 8>(valid, data, ready, arb, live)
 }
 
 #[invariant]

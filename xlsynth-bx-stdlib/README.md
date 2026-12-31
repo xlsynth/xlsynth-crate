@@ -10,6 +10,7 @@ Component names link to source files. Section headings link to the corresponding
 
 ### [Arbitration](BEDROCK.md#arbitration)
 
+- [`br_flow_arb_fixed`](modules/flow_arb_fixed_block.bx) — Arbitrates ready/valid requests without a payload, always choosing the lowest valid lane.
 - [`br_arb_rr`](modules/arb_rr_block.bx) — Grants one request in circular order after the last enabled winner.
 - [`br_flow_arb_rr`](modules/flow_arb_rr_block.bx) — Arbitrates ready/valid requests in round-robin order without a payload.
 - [`br_arb_pri_rr`](modules/arb_pri_rr_block.bx) — Chooses the highest priority and breaks ties round-robin.

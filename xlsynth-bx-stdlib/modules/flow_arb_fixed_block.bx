@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_arb_fixed::{Output, transfer};
+
+// Bedrock uses clock and reset only for assertions. The handshake depends
+// solely on the current requests and downstream readiness.
+#[allow(combinational_block)]
+pub block br_flow_arb_fixed<N: u32 = {1}>(clk, push_valid: bits[N], pop_ready: bool) -> Output<N> {
+    transfer<N>(push_valid, pop_ready)
+}
