@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use xlsynth_pir::ir::{Fn, Package, PackageMember};
 use xlsynth_pir::ir_eval::FnEvalFailure;
+use xlsynth_pir::ir_utils::is_valid_package_name;
 use xlsynth_pir::{IrBits, IrValue};
 
 use crate::ast::{QuickCheckSignature, SourcePosition, TestKind};
@@ -173,6 +174,27 @@ pub struct BxTestRun {
     pub invariant_names: BTreeSet<String>,
 }
 
+impl BxTestRun {
+    /// Require a nonempty run and report all concrete failures in declaration
+    /// order. Separate four-valued observations do not affect this result.
+    pub fn require_all_passed(&self) -> Result<(), String> {
+        if self.tests.is_empty() {
+            return Err("no BX tests found".into());
+        }
+        let mut failures = Vec::new();
+        for test in &self.tests {
+            if let Some(failure) = &test.failure {
+                failures.push(format!("{}: {failure}", test.name));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("\n"))
+        }
+    }
+}
+
 /// Test-only IR names, source locations and sequenced instructions.
 pub(crate) struct TestSuite {
     reserved: BTreeSet<String>,
@@ -309,6 +331,35 @@ pub(crate) enum TestIterable {
 
 pub(crate) fn input_name(index: usize) -> String {
     format!("bx_test_input_{index}")
+}
+
+/// Run the root file's tests, QuickChecks and invariant trials with active-high
+/// synchronous reset, no prelinked IR and warnings treated as errors. Append
+/// the file's directory to the import paths unless already configured.
+///
+/// File errors are returned directly. Use [`BxTestRun::require_all_passed`]
+/// to reject an empty suite or failed cases.
+pub fn run_test_file(
+    path: &Path,
+    imports: &ImportOptions<'_>,
+    options: BxTestOptions,
+) -> Result<BxTestRun, String> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read BX file '{}': {e}", path.display()))?;
+    let name = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|name| is_valid_package_name(name))
+        .unwrap_or("design");
+    run_tests_with_options(
+        &source,
+        path,
+        crate::empty_package(name),
+        ResetBehavior::default(),
+        &imports.clone().with_source_parent(path),
+        true,
+        options,
+    )
 }
 
 /// Check the file and its imports, then execute each root test independently.
