@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use flow_arb_rr_block::br_flow_arb_rr;
 use flow_mux_rr_block::br_flow_mux_rr;
 
 #[test]
@@ -7,11 +8,13 @@ block singleton_passes_ready_while_idle() {
     reg valid: bool;
     reg ready: bool;
     reg data: u8;
+    let arb = br_flow_arb_rr(valid, ready);
     let mux = br_flow_mux_rr<1, 8>(valid, [data], ready);
     tick!(rst: true);
     valid := false;
     ready := true;
     data := 0xab;
+    assert_eq((arb.push_ready, arb.pop_valid_unstable), (true, false));
     assert_eq(mux.push_ready, true);
     assert_eq(mux.pop_valid_unstable, false);
     assert_eq(mux.pop_data_unstable, 0xab);
@@ -19,11 +22,13 @@ block singleton_passes_ready_while_idle() {
     valid := true;
     ready := false;
     data := 0xcd;
+    assert_eq((arb.push_ready, arb.pop_valid_unstable), (false, true));
     assert_eq(mux.push_ready, false);
     assert_eq(mux.pop_valid_unstable, true);
     assert_eq(mux.pop_data_unstable, 0xcd);
     tick!();
     ready := true;
+    assert_eq((arb.push_ready, arb.pop_valid_unstable), (true, true));
     assert_eq(mux.push_ready, true);
     assert_eq(mux.pop_valid_unstable, true);
     assert_eq(mux.pop_data_unstable, 0xcd);
@@ -53,20 +58,49 @@ block wrapped_readiness_and_stalled_preemption() {
     reg valid: u3;
     reg ready: bool;
     let data: u8[3] = [0xa0, 0xb1, 0xc2];
+    let arb = br_flow_arb_rr<3>(valid, ready);
     let mux = br_flow_mux_rr<3, 8>(valid, data, ready);
     tick!(rst: true);
     for (requests, pop_ready, expected_ready, word) in CYCLES {
         valid := requests;
         ready := pop_ready;
+        assert_eq(arb.push_ready, expected_ready);
+        assert_eq(arb.pop_valid_unstable, requests != 0);
         assert_eq(mux.push_ready, expected_ready);
         assert_eq(mux.pop_valid_unstable, requests != 0);
         assert_eq(mux.pop_data_unstable, word);
         tick!();
     }
     // With all lanes requesting, reset moves priority from one back to zero.
+    assert_eq(arb.push_ready, 0b010);
     assert_eq(mux.push_ready, 0b010);
     assert_eq(mux.pop_data_unstable, 0xb1);
     tick!(rst: true);
+    assert_eq(arb.push_ready, 0b001);
     assert_eq(mux.push_ready, 0b001);
     assert_eq(mux.pop_data_unstable, 0xa0);
+}
+
+// With Bedrock's push-valid stability check disabled, withdrawing all
+// requests drops the offer. No lane was served during the stall.
+#[test]
+block withdrawal_does_not_advance_priority() {
+    reg valid: u3;
+    reg ready: bool;
+    let arb = br_flow_arb_rr<3>(valid, ready);
+    tick!(rst: true);
+    valid := 0b010;
+    ready := true;
+    assert_eq(arb.push_ready, 0b011);
+    tick!();
+    valid := 0b100;
+    ready := false;
+    assert_eq((arb.push_ready, arb.pop_valid_unstable), (0b000, true));
+    tick!();
+    valid := 0b000;
+    assert_eq((arb.push_ready, arb.pop_valid_unstable), (0b000, false));
+    tick!();
+    valid := 0b111;
+    ready := true;
+    assert_eq(arb.push_ready, 0b100);
 }

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import flow_arb_rr;
 import flow_mux_core_stable as core;
 import flow_mux_rr;
 
 /// A singleton needs no arbitration state, but still buffers its output.
-pub fn cursor_width(n: u32) -> u32 { if n == 1 { 0 } else { n } }
+pub fn cursor_width(n: u32) -> u32 { flow_arb_rr::cursor_width(n) }
 
 /// The one-hot cursor records the last admission, not the last pop.
 /// The optional skid slot holds a second word when buffer_ready is low.
