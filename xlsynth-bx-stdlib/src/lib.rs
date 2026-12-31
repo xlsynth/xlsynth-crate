@@ -136,6 +136,10 @@ library_sources! {
         FLOW_BURST_MUX_FIXED_STABLE_BLOCK_BX, flow_burst_mux_fixed_stable_block_path;
     "flow_burst_mux_lru.x" => FLOW_BURST_MUX_LRU_DSLX, flow_burst_mux_lru_path;
     "flow_burst_mux_lru_block.bx" => FLOW_BURST_MUX_LRU_BLOCK_BX, flow_burst_mux_lru_block_path;
+    "flow_burst_mux_lru_stable.x" =>
+        FLOW_BURST_MUX_LRU_STABLE_DSLX, flow_burst_mux_lru_stable_path;
+    "flow_burst_mux_lru_stable_block.bx" =>
+        FLOW_BURST_MUX_LRU_STABLE_BLOCK_BX, flow_burst_mux_lru_stable_block_path;
     "flow_burst_mux_rr.x" => FLOW_BURST_MUX_RR_DSLX, flow_burst_mux_rr_path;
     "flow_burst_mux_rr_block.bx" => FLOW_BURST_MUX_RR_BLOCK_BX, flow_burst_mux_rr_block_path;
     "flow_burst_mux_rr_stable.x" =>
