@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Schedules continuous assignments across port boundaries and evaluates the
+//! resulting data flow against a snapshot of inputs and register values.
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
@@ -36,11 +39,15 @@ use crate::packed::packed_index_selection_if_in_bounds;
 use crate::sv_ast::Lhs;
 use crate::value::LogicBit;
 
+/// One evaluation order for every continuous assignment in an elaborated
+/// design.
 pub struct ComboEvalPlan {
     /// Assign indices in evaluation order.
     pub assign_order: Vec<usize>,
 }
 
+/// Orders assignments after all writers of the signals they read, including
+/// free variables captured by functions.
 pub fn plan_combo_eval(m: &CompiledComboModule) -> Result<ComboEvalPlan> {
     let mut lhs_to_idxs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, a) in m.assigns.iter().enumerate() {
@@ -60,18 +67,8 @@ pub fn plan_combo_eval(m: &CompiledComboModule) -> Result<ComboEvalPlan> {
         let mut reads = BTreeSet::new();
         let mut calls = BTreeSet::new();
         assign.rhs.collect_refs(&mut reads, &mut calls);
-        match &assign.lhs {
-            Lhs::Ident(_) => { /* Writing a whole signal does not read its value. */ }
-            Lhs::Index { index, .. } => index.collect_refs(&mut reads, &mut calls),
-            Lhs::PackedIndex { indices, .. } => {
-                for index in indices {
-                    index.collect_refs(&mut reads, &mut calls);
-                }
-            }
-            Lhs::Slice { msb, lsb, .. } => {
-                msb.collect_refs(&mut reads, &mut calls);
-                lsb.collect_refs(&mut reads, &mut calls);
-            }
+        for selector in assign.lhs.selectors() {
+            selector.collect_refs(&mut reads, &mut calls);
         }
         for name in calls {
             if !function_reads.contains_key(&name) {
@@ -149,14 +146,50 @@ pub fn plan_combo_eval(m: &CompiledComboModule) -> Result<ComboEvalPlan> {
             }
         }
     }
-    if order.len() != m.assigns.len() {
-        return Err(Error::Parse(
-            "combinational cycle detected in assigns".to_string(),
-        ));
+    if let Some(blocked) = indeg.iter().position(|&degree| degree != 0) {
+        let cycle = assignment_cycle(m, blocked, &indeg, &succ);
+        return Err(Error::Parse(format!(
+            "combinational cycle detected in assigns: {cycle}"
+        )));
     }
     Ok(ComboEvalPlan {
         assign_order: order,
     })
+}
+
+/// Follows unscheduled writers until one repeats, excluding any downstream
+/// signals which are blocked by the cycle but do not participate in it.
+fn assignment_cycle(
+    m: &CompiledComboModule,
+    mut blocked: usize,
+    indeg: &[u32],
+    succ: &[Vec<usize>],
+) -> String {
+    // Each assignment left by the topological sort has at least one remaining
+    // predecessor. Choose one deterministically in source order.
+    let mut predecessor = vec![0; indeg.len()];
+    for (writer, readers) in succ.iter().enumerate() {
+        if indeg[writer] != 0 {
+            for &reader in readers {
+                predecessor[reader] = writer;
+            }
+        }
+    }
+    let mut positions = vec![None; indeg.len()];
+    let mut path = Vec::new();
+    loop {
+        let signal = m.assigns[blocked].lhs_base();
+        if let Some(start) = positions[blocked] {
+            path.push(signal);
+            // The walk followed reads backwards. Report driver -> reader.
+            let cycle = &mut path[start..];
+            cycle.reverse();
+            return cycle.join(" -> ");
+        }
+        positions[blocked] = Some(path.len());
+        path.push(signal);
+        blocked = predecessor[blocked];
+    }
 }
 
 pub fn eval_combo(
@@ -186,14 +219,7 @@ pub fn eval_combo(
 
     eval_combo_assigns(m, plan, &mut env)?;
 
-    // Snapshot.
-    let mut out: BTreeMap<String, Value4> = BTreeMap::new();
-    for name in m.decls.keys() {
-        if let Some(v) = env.get(name) {
-            out.insert(name.clone(), v.clone());
-        }
-    }
-    Ok(out)
+    Ok(into_signal_values(m, env))
 }
 
 pub fn eval_combo_seeded(
@@ -220,14 +246,18 @@ pub fn eval_combo_seeded(
 
     eval_combo_assigns(m, plan, &mut env)?;
 
-    // Snapshot.
-    let mut out: BTreeMap<String, Value4> = BTreeMap::new();
-    for name in m.decls.keys() {
-        if let Some(v) = env.get(name) {
-            out.insert(name.clone(), v.clone());
+    Ok(into_signal_values(m, env))
+}
+
+/// Reuse the settled environment as the snapshot. All drives and writes are
+/// checked against declarations, so only parameters can be extra entries.
+fn into_signal_values(m: &CompiledComboModule, mut env: Env) -> BTreeMap<String, Value4> {
+    for name in m.consts.keys() {
+        if !m.decls.contains_key(name) {
+            env.remove(name);
         }
     }
-    Ok(out)
+    env.vars
 }
 
 fn eval_combo_assigns(m: &CompiledComboModule, plan: &ComboEvalPlan, env: &mut Env) -> Result<()> {
@@ -296,13 +326,7 @@ pub fn eval_combo_seeded_with_coverage(
         )?;
         apply_lhs_to_env(&a.lhs, &rhs_v, &mut env, info)?;
     }
-    let mut out: BTreeMap<String, Value4> = BTreeMap::new();
-    for name in m.decls.keys() {
-        if let Some(v) = env.get(name) {
-            out.insert(name.clone(), v.clone());
-        }
-    }
-    Ok(out)
+    Ok(into_signal_values(m, env))
 }
 
 fn eval_spanned_expr_with_funcs(
@@ -1076,9 +1100,11 @@ fn collect_function_reads(
     Ok(result)
 }
 
-struct ComboResolver<'a> {
-    funcs: &'a BTreeMap<String, CompiledFunction>,
-    globals: &'a Env,
+/// Resolves helper calls against the elaborated globals visible at this
+/// instant.
+pub(crate) struct ComboResolver<'a> {
+    pub(crate) funcs: &'a BTreeMap<String, CompiledFunction>,
+    pub(crate) globals: &'a Env,
 }
 
 impl<'a> CallResolver for ComboResolver<'a> {

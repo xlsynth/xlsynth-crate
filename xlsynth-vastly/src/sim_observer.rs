@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Extract pre-edge display actions and preserve their originating clock paths.
+
 use crate::Error;
 use crate::LogicBit;
 use crate::Result;
@@ -7,11 +9,13 @@ use crate::Signedness;
 use crate::Value4;
 use crate::ast::BinaryOp;
 use crate::ast::Expr as VExpr;
-use crate::eval::eval_ast_with_calls;
+use crate::eval::{CallResolver, eval_ast_with_calls};
 use crate::sv_ast::Stmt;
 
+/// One conditional display in the elaborated signal namespace.
 #[derive(Debug, Clone)]
 pub struct SimObserver {
+    /// Local clock signal qualified by instance, before clock alias resolution.
     pub clk_name: String,
     pub cond: VExpr,
     pub fmt: String,
@@ -125,14 +129,28 @@ fn else_taken_cond(cond: VExpr) -> VExpr {
 }
 
 impl SimObserver {
+    /// The originating instance, or None for displays in the top module.
+    pub fn instance_path(&self) -> Option<&str> {
+        self.clk_name.rsplit_once('.').map(|(instance, _)| instance)
+    }
+
     pub fn eval_and_format(&self, env: &crate::Env) -> Result<Option<String>> {
-        let c = eval_ast_with_calls(&self.cond, env, None, None)?;
+        self.eval_with_calls(env, None)
+    }
+
+    /// Evaluate in the same global scope as the pipeline's clocked statements.
+    pub(crate) fn eval_with_calls(
+        &self,
+        env: &crate::Env,
+        calls: Option<&dyn CallResolver>,
+    ) -> Result<Option<String>> {
+        let c = eval_ast_with_calls(&self.cond, env, calls, None)?;
         if c.to_bool4() != LogicBit::One {
             return Ok(None);
         }
         let mut avs: Vec<Value4> = Vec::with_capacity(self.args.len());
         for a in &self.args {
-            avs.push(eval_ast_with_calls(a, env, None, None)?);
+            avs.push(eval_ast_with_calls(a, env, calls, None)?);
         }
         Ok(Some(format_display(&self.fmt, &avs)))
     }

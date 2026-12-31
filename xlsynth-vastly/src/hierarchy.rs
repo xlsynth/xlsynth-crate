@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Elaborates combinational instances into ordinary, typed continuous
-//! assignments.
+//! Elaborate the selected instance tree into one signal namespace. Typed port
+//! assignments let the ordinary scheduler order individual signals across
+//! module boundaries, including feedback through independent outputs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,22 +10,62 @@ use crate::ast::Expr;
 use crate::ast_spanned::{SpannedExpr, SpannedExprKind};
 use crate::generate_constructs::elaborate_pipeline_items;
 use crate::sv_ast::{
-    Decl, FunctionBody, FunctionDecl, Lhs, ModuleItem, ParsedModule, PortConnection, PortDir,
+    Decl, FunctionBody, FunctionDecl, Lhs, ModuleItem, ParsedModule, PortConnection, PortDir, Stmt,
 };
 use crate::{Error, Result};
 
-/// Expands the selected top's direct instances before packed lowering and
-/// scheduling.
+/// One active instance. Keep the descent stack off the Rust call stack and
+/// check recursion only along this path, so siblings can reuse a definition.
+struct Frame<'a> {
+    module: &'a str,
+    path: String,
+    items: std::vec::IntoIter<ModuleItem>,
+    bindings: BTreeMap<String, Binding>,
+    instances: BTreeSet<String>,
+}
+
+impl<'a> Frame<'a> {
+    fn new(src: &str, module: &'a ParsedModule, path: String) -> Result<Self> {
+        let items = elaborate_pipeline_items(src, &module.params, &module.items)?;
+        let bindings = parent_bindings(module, &items);
+        Ok(Self {
+            module: &module.name,
+            path,
+            items: items.into_iter(),
+            bindings,
+            instances: BTreeSet::new(),
+        })
+    }
+}
+
+/// Expand only reachable definitions, preserving source spans and lexical
+/// bindings. The top keeps its public interface and all child ports become
+/// typed internal signals.
 pub(crate) fn elaborate_top(
     src: &str,
-    mut top: ParsedModule,
+    name: &str,
     modules: &BTreeMap<String, ParsedModule>,
 ) -> Result<ParsedModule> {
-    let items = elaborate_pipeline_items(src, &top.params, &top.items)?;
-    let bindings = parent_bindings(&top, &items);
-    let mut instances = BTreeSet::new();
-    top.items.clear();
-    for item in items {
+    let root = modules
+        .get(name)
+        .ok_or_else(|| Error::Parse(format!("unknown top module `{name}`")))?;
+    let mut top = ParsedModule {
+        name: root.name.clone(),
+        params: root.params.clone(),
+        ports: root.ports.clone(),
+        header_span: root.header_span,
+        endmodule_span: root.endmodule_span,
+        items: Vec::new(),
+    };
+    let mut stack = vec![Frame::new(src, root, String::new())?];
+    let mut active = BTreeSet::from([root.name.as_str()]);
+    while let Some(frame) = stack.last_mut() {
+        let Some(mut item) = frame.items.next() else {
+            active.remove(frame.module);
+            stack.pop();
+            continue;
+        };
+        let parent = InstanceScope::new(&frame.path);
         let ModuleItem::Instance {
             module,
             name,
@@ -32,27 +73,32 @@ pub(crate) fn elaborate_top(
             ..
         } = item
         else {
+            if !frame.path.is_empty() {
+                parent.qualify_item(&mut item);
+            }
             top.items.push(item);
             continue;
         };
-        if bindings.contains_key(&name) || !instances.insert(name.clone()) {
-            return Err(Error::Parse(format!("duplicate instance `{name}`")));
+        let path = parent.qualified(&name);
+        if frame.bindings.contains_key(&name) || !frame.instances.insert(name) {
+            return Err(Error::Parse(format!("duplicate instance `{path}`")));
         }
         let child = modules.get(&module).ok_or_else(|| {
             Error::Parse(format!(
-                "unknown child module `{module}` in instance `{name}`"
+                "unknown child module `{module}` in instance `{path}`"
             ))
         })?;
-        let scope = InstanceScope {
-            instance: &name,
-            locals: BTreeSet::new(),
-        };
+        if !active.insert(&child.name) {
+            return Err(Error::Parse(format!(
+                "recursive instantiation of module `{module}` at `{path}`"
+            )));
+        }
+        let scope = InstanceScope::new(&path);
         for port in &child.ports {
             let formal = scope.qualified(&port.name);
             let connection = connections
                 .remove(&port.name)
                 .ok_or_else(|| Error::Parse(format!("missing port connection `{formal}`")))?;
-            let span = connection.spanned.span;
             top.items.push(ModuleItem::Decl {
                 decl: Decl {
                     name: formal.clone(),
@@ -61,44 +107,25 @@ pub(crate) fn elaborate_top(
                     packed_dims: port.packed_dims.clone(),
                     unpacked_dims: port.unpacked_dims.clone(),
                 },
-                span,
+                span: connection.spanned.span,
             });
-            top.items
-                .push(connect_port(port.dir, formal, connection, &bindings)?);
+            top.items.push(connect_port(
+                port.dir,
+                formal,
+                connection,
+                &frame.bindings,
+                &parent,
+            )?);
         }
         if let Some(port) = connections.keys().next() {
             return Err(Error::Parse(format!(
-                "unknown port `{port}` on instance `{name}` of `{module}`"
+                "unknown port `{port}` on instance `{path}` of `{module}`"
             )));
         }
         for (param, value) in &child.params {
             top.params.insert(scope.qualified(param), value.clone());
         }
-        for mut item in elaborate_pipeline_items(src, &child.params, &child.items)? {
-            match &mut item {
-                ModuleItem::Decl { decl, .. } => decl.name = scope.qualified(&decl.name),
-                ModuleItem::Assign {
-                    lhs,
-                    rhs,
-                    rhs_spanned,
-                    ..
-                } => {
-                    scope.qualify_lhs(lhs);
-                    scope.qualify_expr(rhs);
-                    scope.qualify_spanned(rhs_spanned);
-                }
-                ModuleItem::Function { func, .. } => scope.qualify_function(func),
-                ModuleItem::AlwaysFf { .. } | ModuleItem::Instance { .. } => {
-                    return Err(Error::Parse(format!(
-                        "instance `{name}` of `{module}` must be a combinational leaf module"
-                    )));
-                }
-                ModuleItem::GenerateIf { .. } | ModuleItem::GenerateFor { .. } => {
-                    unreachable!("generate items were elaborated");
-                }
-            }
-            top.items.push(item);
-        }
+        stack.push(Frame::new(src, child, path)?);
     }
     Ok(top)
 }
@@ -144,8 +171,12 @@ fn connect_port(
     formal: String,
     connection: PortConnection,
     bindings: &BTreeMap<String, Binding>,
+    parent: &InstanceScope,
 ) -> Result<ModuleItem> {
-    let PortConnection { expr, spanned } = connection;
+    let PortConnection {
+        mut expr,
+        mut spanned,
+    } = connection;
     let span = spanned.span;
     let (lhs, rhs, rhs_spanned) = match dir {
         PortDir::Input => {
@@ -169,6 +200,8 @@ fn connect_port(
                     )));
                 }
             }
+            parent.qualify_expr(&mut expr);
+            parent.qualify_spanned(&mut spanned);
             (Lhs::Ident(formal), expr, spanned)
         }
         PortDir::Output => {
@@ -183,7 +216,7 @@ fn connect_port(
                 )));
             }
             (
-                Lhs::Ident(actual),
+                Lhs::Ident(parent.qualified(&actual)),
                 Expr::Ident(formal.clone()),
                 SpannedExpr {
                     span,
@@ -208,9 +241,79 @@ struct InstanceScope<'a> {
     locals: BTreeSet<String>,
 }
 
-impl InstanceScope<'_> {
+impl<'a> InstanceScope<'a> {
+    fn new(instance: &'a str) -> Self {
+        Self {
+            instance,
+            locals: BTreeSet::new(),
+        }
+    }
+
     fn qualified(&self, name: &str) -> String {
-        format!("{}.{name}", self.instance)
+        if self.instance.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}.{name}", self.instance)
+        }
+    }
+
+    /// Keep the spanned coverage AST in lockstep with the simulation AST.
+    fn qualify_item(&self, item: &mut ModuleItem) {
+        match item {
+            ModuleItem::Decl { decl, .. } => decl.name = self.qualified(&decl.name),
+            ModuleItem::Assign {
+                lhs,
+                rhs,
+                rhs_spanned,
+                ..
+            } => {
+                self.qualify_lhs(lhs);
+                self.qualify_expr(rhs);
+                self.qualify_spanned(rhs_spanned);
+            }
+            ModuleItem::Function { func, .. } => self.qualify_function(func),
+            ModuleItem::AlwaysFf { always_ff, .. } => {
+                self.qualify_ident(&mut always_ff.clk_name);
+                self.qualify_stmt(&mut always_ff.body);
+            }
+            ModuleItem::Instance { .. }
+            | ModuleItem::GenerateIf { .. }
+            | ModuleItem::GenerateFor { .. } => {
+                unreachable!("instances and generate items are handled separately");
+            }
+        }
+    }
+
+    /// Qualify both the target and every expression evaluated at the edge.
+    fn qualify_stmt(&self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::Begin(stmts) => {
+                for stmt in stmts {
+                    self.qualify_stmt(stmt);
+                }
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.qualify_expr(cond);
+                self.qualify_stmt(then_branch);
+                if let Some(other) = else_branch {
+                    self.qualify_stmt(other);
+                }
+            }
+            Stmt::NbaAssign { lhs, rhs } => {
+                self.qualify_lhs(lhs);
+                self.qualify_expr(rhs);
+            }
+            Stmt::Display { args, .. } => {
+                for arg in args {
+                    self.qualify_expr(arg);
+                }
+            }
+            Stmt::Empty => { /* No names to bind. */ }
+        }
     }
 
     fn qualify_ident(&self, name: &mut String) {

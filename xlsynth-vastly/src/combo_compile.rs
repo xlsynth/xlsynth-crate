@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+//! Lower flat combinational modules and elaborated clockless hierarchies
+//! into the same assignment graph.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Result;
 pub use crate::compiled_module::CasezArm;
@@ -16,18 +19,29 @@ use crate::sv_ast::ModuleItem;
 use crate::sv_ast::ParsedModule;
 
 pub fn compile_combo_module(src: &str) -> Result<CompiledComboModule> {
-    let parsed: ParsedModule = crate::sv_parser::parse_combo_module(src)?;
-    let items =
+    let mut parsed = crate::sv_parser::parse_combo_module(src)?;
+    parsed.items =
         crate::generate_constructs::elaborate_combo_items(src, &parsed.params, &parsed.items)?;
 
+    lower_combo(parsed, /* reject_duplicates= */ false)
+}
+
+/// Elaborate a named combinational hierarchy without requiring a clock port.
+pub fn compile_combo_module_with_top(src: &str, top: &str) -> Result<CompiledComboModule> {
+    let modules = crate::sv_parser::parse_pipeline_modules(src, &BTreeSet::new())?;
+    let parsed = crate::hierarchy::elaborate_top(src, top, &modules)?;
+    lower_combo(parsed, /* reject_duplicates= */ true)
+}
+
+/// Compile assignments after generate and instance elaboration.
+fn lower_combo(parsed: ParsedModule, reject_duplicates: bool) -> Result<CompiledComboModule> {
     let module_name = parsed.name;
+    let items = parsed.items;
     let (input_ports, output_ports, mut decls) = crate::compiled_module::lower_ports(&parsed.ports);
     let mut functions: BTreeMap<String, CompiledFunction> = BTreeMap::new();
     let mut assigns: Vec<ModuleAssign> = Vec::new();
 
-    crate::compiled_module::extend_decls_from_items(
-        &items, &mut decls, /* reject_duplicates= */ false,
-    )?;
+    crate::compiled_module::extend_decls_from_items(&items, &mut decls, reject_duplicates)?;
 
     for it in &items {
         match it {
@@ -61,7 +75,7 @@ pub fn compile_combo_module(src: &str) -> Result<CompiledComboModule> {
             }
             ModuleItem::Instance { .. } => {
                 return Err(crate::Error::Parse(
-                    "instances require a selected pipeline top".into(),
+                    "instances require compile_combo_module_with_top".into(),
                 ));
             }
             ModuleItem::GenerateFor { .. } | ModuleItem::GenerateIf { .. } => {

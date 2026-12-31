@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Drive a compiled pipeline through clock edges and collect outputs, waveform
+//! changes or source coverage from the same elaborated signal namespace.
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -11,6 +14,7 @@ use crate::Result;
 use crate::Signedness;
 use crate::SourceText;
 use crate::Value4;
+use crate::combo_eval::ComboResolver;
 use crate::combo_eval::eval_combo_seeded;
 use crate::combo_eval::eval_combo_seeded_with_coverage;
 use crate::combo_eval::plan_combo_eval;
@@ -34,19 +38,7 @@ pub fn step_pipeline_state_with_env(
     env: &Env,
     state: &State,
 ) -> Result<State> {
-    if m.seqs.is_empty() {
-        return Ok(state.clone());
-    }
-    let mut next = state.clone();
-    for seq in &m.seqs {
-        let seq_next = crate::module_eval::step_module_with_env(seq, env, state)?;
-        for reg in &seq.state_regs {
-            if let Some(v) = seq_next.get(reg) {
-                next.insert(reg.clone(), v.clone());
-            }
-        }
-    }
-    Ok(next)
+    crate::module_eval::step_regions(&m.seqs, &m.combo.consts, &m.combo.functions, env, state)
 }
 
 pub fn run_pipeline_and_write_vcd(
@@ -323,12 +315,18 @@ fn exec_observers<W: Write>(
     for (k, v) in values {
         env.insert(k.clone(), v.clone());
     }
+    // Compilation already verified that every local clock aliases this edge.
+    let calls = ComboResolver {
+        funcs: &m.combo.functions,
+        globals: &env,
+    };
     for obs in &m.observers {
-        if obs.clk_name != m.clk_name {
-            continue;
-        }
-        if let Some(line) = obs.eval_and_format(&env)? {
-            writeln!(w, "[cycle {cycle_idx}] {line}").ok();
+        if let Some(line) = obs.eval_with_calls(&env, Some(&calls))? {
+            if let Some(path) = obs.instance_path() {
+                writeln!(w, "[cycle {cycle_idx}] {path}: {line}").ok();
+            } else {
+                writeln!(w, "[cycle {cycle_idx}] {line}").ok();
+            }
         }
     }
 

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Shared signal declarations, assignments and sequential regions after
+//! elaboration and packed selection lowering.
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -23,6 +26,8 @@ use crate::sv_ast::PortDir as SvPortDir;
 use crate::sv_ast::Span;
 use crate::sv_ast::Stmt;
 
+/// Committed register values keyed by paths relative to the selected top.
+/// For example, `left.stage.q` names register `q` in instance `left.stage`.
 pub type State = BTreeMap<String, Value4>;
 
 #[derive(Debug, Clone)]
@@ -56,12 +61,7 @@ pub struct ModuleAssign {
 
 impl ModuleAssign {
     pub fn lhs_base(&self) -> &str {
-        match &self.lhs {
-            Lhs::Ident(base) => base,
-            Lhs::Index { base, .. } => base,
-            Lhs::PackedIndex { base, .. } => base,
-            Lhs::Slice { base, .. } => base,
-        }
+        self.lhs.base()
     }
 }
 

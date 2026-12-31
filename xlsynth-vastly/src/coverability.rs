@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Classifies source lines for coverage reports using the module definitions
+//! reachable from the simulated top.
+
 use std::collections::BTreeSet;
 
 use crate::sv_ast::ModuleItem;
@@ -68,10 +71,20 @@ fn compute_coverability_with_options(
         let module = modules
             .get(name)
             .ok_or_else(|| Error::Parse(format!("unknown top module `{name}`")))?;
+        // Repeated instances contribute hits to the same definition spans.
+        // Visit each definition once, even when many paths reach it.
         let mut selected = BTreeSet::from([name]);
-        for item in &module.items {
-            if let ModuleItem::Instance { module, .. } = item {
-                selected.insert(module.as_str());
+        let mut pending = vec![module];
+        while let Some(parent) = pending.pop() {
+            for item in &parent.items {
+                if let ModuleItem::Instance { module, .. } = item
+                    && selected.insert(module.as_str())
+                {
+                    let child = modules
+                        .get(module)
+                        .ok_or_else(|| Error::Parse(format!("unknown child module `{module}`")))?;
+                    pending.push(child);
+                }
             }
         }
         for (name, module) in &modules {

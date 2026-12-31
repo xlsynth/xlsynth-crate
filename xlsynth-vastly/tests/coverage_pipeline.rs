@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use xlsynth_vastly::CoverageCounters;
+use xlsynth_vastly::Error;
 use xlsynth_vastly::LogicBit;
 use xlsynth_vastly::PipelineCycle;
 use xlsynth_vastly::PipelineStimulus;
@@ -171,8 +172,22 @@ fn pipeline_observer_eval_failures_are_not_swallowed() {
     };
     let init = BTreeMap::new();
     let mut cov = CoverageCounters::default();
-    let err = run_pipeline_and_collect_coverage(&cm, &stimulus, &init, &src, &mut cov).unwrap_err();
-    assert!(format!("{err:?}").contains("function call `helper` not supported"));
+    run_pipeline_and_collect_coverage(&cm, &stimulus, &init, &src, &mut cov).unwrap();
+
+    // A valid observer can call a module helper. A misspelled call must still
+    // surface its evaluation error through the coverage harness.
+    let invalid = dut.replace("helper(a)", "missing(a)");
+    let cm = compile_pipeline_module_with_defines(&invalid, &defs).unwrap();
+    let src = SourceText::new(invalid);
+    let err = run_pipeline_and_collect_coverage(
+        &cm,
+        &stimulus,
+        &init,
+        &src,
+        &mut CoverageCounters::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err, Error::Parse("unknown function `missing`".into()));
 }
 
 #[test]

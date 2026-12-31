@@ -12,6 +12,7 @@ use xlsynth_vastly::Value4;
 use xlsynth_vastly::Vcd;
 use xlsynth_vastly::VcdDiffOptions;
 use xlsynth_vastly::compile_combo_module;
+use xlsynth_vastly::compile_combo_module_with_top;
 use xlsynth_vastly::diff_vcd_exact;
 use xlsynth_vastly::eval_combo;
 use xlsynth_vastly::plan_combo_eval;
@@ -29,6 +30,11 @@ enum ReferenceSimBackend {
 struct Args {
     /// Path to the *.combo.v file.
     combo_v: PathBuf,
+
+    /// Combinational top to elaborate from a source containing multiple
+    /// modules.
+    #[arg(long)]
+    top: Option<String>,
 
     /// Input vectors: CSV values, semicolon-separated batches. Example:
     /// "0xf00,0xba5;0x000,0x001"
@@ -60,7 +66,10 @@ fn main_inner() -> xlsynth_vastly::Result<()> {
     let src = std::fs::read_to_string(&args.combo_v)
         .map_err(|e| xlsynth_vastly::Error::Parse(format!("io error: {e}")))?;
 
-    let m = compile_combo_module(&src)?;
+    let m = match &args.top {
+        Some(top) => compile_combo_module_with_top(&src, top)?,
+        None => compile_combo_module(&src)?,
+    };
     let plan = plan_combo_eval(&m)?;
 
     let vectors = parse_vectors(&args.inputs, &m)?;
