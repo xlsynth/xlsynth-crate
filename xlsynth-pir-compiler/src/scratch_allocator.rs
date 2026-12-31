@@ -10,7 +10,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use xlsynth_pir::ir::NodeRef;
 
-use crate::storage_reuse::{LastRead, ReusePlan};
+use crate::in_place_analysis::{LastRead, ReusePlan};
 use crate::{CallScratchPlan, CompilerError, reserve_scratch_region};
 
 /// Non-overlapping intervals can reuse a slot. Active slots expire in

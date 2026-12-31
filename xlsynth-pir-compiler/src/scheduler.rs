@@ -8,7 +8,7 @@ use std::collections::BinaryHeap;
 use xlsynth_pir::ir::{NodePayload, NodeRef, Type};
 use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
 
-use crate::storage_reuse::{borrowed_operands, last_reads, update_source};
+use crate::in_place_analysis::{borrowed_operands, last_reads, update_source};
 use crate::{Body, CompilerError, NativeValueLayout};
 
 /// Hard data and effect edges may never be broken. If competing array

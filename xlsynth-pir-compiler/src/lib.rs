@@ -8,12 +8,12 @@ pub mod aot;
 mod batch;
 mod call_abi;
 mod function_inlining;
+mod in_place_analysis;
 mod literals;
 mod memo;
 mod optimize;
 mod scheduler;
-mod storage;
-mod storage_reuse;
+mod scratch_allocator;
 /// The map proof generator samples bodies within the JIT's cost budget.
 #[doc(hidden)]
 pub use batch::is_batch_eligible as is_batch_candidate;
@@ -2155,8 +2155,8 @@ impl ScratchPlan {
                 },
             );
         }
-        let reuse_plan = storage_reuse::analyze(body, order, &call_sites)?;
-        let storage::Assignment { offsets, reuse } = storage::assign(
+        let reuse_plan = in_place_analysis::analyze(body, order, &call_sites)?;
+        let scratch_allocator::Assignment { offsets, reuse } = scratch_allocator::assign(
             order,
             reuse_plan,
             &mut call_sites,
