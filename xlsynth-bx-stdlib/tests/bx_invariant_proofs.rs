@@ -595,9 +595,9 @@ fn burst_muxes_hold_the_owner_and_follow_each_policy() -> Result<(), Box<dyn Err
 }
 
 #[test]
-fn stable_fixed_burst_mux_tracks_the_owner_and_queued_beats() -> Result<(), Box<dyn Error>> {
+fn stable_burst_muxes_track_priority_ownership_and_queued_beats() -> Result<(), Box<dyn Error>> {
     prove_invariants(
-        "flow_burst_mux_fixed_stable_invariant",
+        "flow_burst_mux_stable_invariant",
         &["single_lane", "forward", "registered_ready"],
         NonZeroUsize::MIN,
     )

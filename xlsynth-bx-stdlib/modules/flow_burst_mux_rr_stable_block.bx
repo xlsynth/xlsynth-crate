@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_rr::arb_rr_init;
+use flow_burst_mux_core_stable::Output;
+use flow_burst_mux_core_stable_block::burst_buffer;
+use flow_burst_mux_rr_stable::{State, transfer};
+use flow_mux_core_stable;
+use flow_mux_rr_stable::cursor_width;
+
+// Expose the before-state for induction. Reset releases the owner and
+// restores lane zero first, independently of the queued beats.
+pub block flow_burst_mux_rr_stable_core<N: u32, W: u32, REGISTER_POP_READY: bool>
+    (clk, push_valid: bits[N], push_last: bits[N], push_data: bits[W][N], pop_ready: bool)
+    -> (State<N, W, REGISTER_POP_READY>, Output<N, W>) {
+    reg last_grant: bits[cursor_width(N)] = arb_rr_init<N>() as bits[cursor_width(N)];
+    reg hold: bits[N] = 0;
+    let next_buffer: flow_mux_core_stable::State<{W + 1}, REGISTER_POP_READY>;
+    let buffer = burst_buffer<W, REGISTER_POP_READY>(next_buffer);
+    let state = State<N, W, REGISTER_POP_READY> { last_grant, hold, buffer };
+    let (output, next) = transfer<N, W, REGISTER_POP_READY>(
+        state, push_valid, push_last, push_data, pop_ready);
+    last_grant := next.last_grant;
+    hold := next.hold;
+    next_buffer = next.buffer;
+    (state, output)
+}
+
+// REGISTER_POP_READY adds a skid slot and cuts the combinational path
+// from pop_ready to push_ready. Both modes register the output.
+pub block br_flow_burst_mux_rr_stable
+    <N: u32 = {1}, W: u32 = {1}, REGISTER_POP_READY: bool = {false}>
+    (clk, push_valid: bits[N], push_last: bits[N], push_data: bits[W][N], pop_ready: bool)
+    -> Output<N, W> {
+    let (_, output) = flow_burst_mux_rr_stable_core<N, W, REGISTER_POP_READY>(
+        push_valid, push_last, push_data, pop_ready);
+    output
+}

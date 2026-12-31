@@ -179,18 +179,22 @@ The [BX invariants](tests/flow_burst_mux_invariant.bx) check ownership and selec
 
 All three transitions use the [same burst core](modules/flow_burst_mux_core.x). If you embed selected DSLX sources, include `FLOW_BURST_MUX_CORE_DSLX`.
 
-### Stable fixed-priority bursts
+### Stable burst multiplexers
 
-[`br_flow_burst_mux_fixed_stable<N, W, REGISTER_POP_READY>`](modules/flow_burst_mux_fixed_stable_block.bx) feeds the [fixed burst mux](modules/flow_burst_mux_fixed.x) into the [stable output stage](modules/flow_mux_core_stable.x). A beat pushed into an empty buffer appears one cycle later. While stalled, `pop_valid`, `pop_last` and `pop_data` stay unchanged until the beat pops or reset empties the buffer.
+[`br_flow_burst_mux_fixed_stable<N, W, REGISTER_POP_READY>`](modules/flow_burst_mux_fixed_stable_block.bx) and [`br_flow_burst_mux_rr_stable<N, W, REGISTER_POP_READY>`](modules/flow_burst_mux_rr_stable_block.bx) feed the [fixed](modules/flow_burst_mux_fixed.x) and [round-robin](modules/flow_burst_mux_rr.x) burst muxes into the [same output stage](modules/flow_burst_mux_core_stable.x). A beat pushed into an empty buffer appears one cycle later. While stalled, `pop_valid`, `pop_last` and `pop_data` stay unchanged until the beat pops or reset empties the buffer.
 
-**A burst ends when the buffer accepts the last beat, not when the consumer pops it.** In the [clocked example](tests/flow_burst_mux_fixed_stable_test.bx), lane two pauses while lane zero waits. Only two can use any available space. Once two's last beat enters the buffer, zero can start a new burst even if that last beat is still waiting to pop.
+**A burst ends when the buffer accepts the last beat, not when the consumer pops it.** In the [fixed-priority example](tests/flow_burst_mux_fixed_stable_test.bx), lane two pauses while lane zero waits. Only two can use any available space. Once two's last beat enters the buffer, zero can start a new burst even if that last beat is still waiting to pop.
+
+**Round-robin priority advances when the buffer accepts the first beat.** In the [round-robin example](tests/flow_burst_mux_rr_stable_test.bx), lane one's single beat is stalled at the output. All three lanes request the next burst. Lane two wins the skid slot ahead of zero, keeps the grant through a gap, then releases it when its last beat enters the buffer. Priority wraps to zero. The service bound above counts competing burst starts, not beats or pops.
 
 - With `REGISTER_POP_READY = false` (default), a single output slot can accept a replacement on the cycle it pops.
 - With `REGISTER_POP_READY = true`, a skid slot can accept a second beat behind a stalled head. A full buffer cannot accept on the cycle it pops. There is no combinational path from `pop_ready` to `push_ready`.
 
-The lane count `N` and word width `W` must be positive and default to one. The [DSLX state](modules/flow_burst_mux_fixed_stable.x) has `N` hold bits plus `W + 2` bits per slot for data, last and occupancy. Initialize `hold` and `buffer.pop_valid` to zero and, when present, `buffer.buffer_ready` to one. Synchronous reset restores these controls. The payload registers are not reset and can still capture on the reset edge.
+The lane count `N` and word width `W` must be positive and default to one. Both [fixed](modules/flow_burst_mux_fixed_stable.x) and [round-robin](modules/flow_burst_mux_rr_stable.x) use `N` hold bits plus `W + 2` bits per slot for data, last and occupancy. Initialize `hold` and `buffer.pop_valid` to zero and, when present, `buffer.buffer_ready` to one. Round-robin adds an `N`-bit `last_grant` cursor only for `N > 1`; initialize it with `arb_rr::arb_rr_init<N>()`. Synchronous reset restores these controls. The payload registers are not reset and can still capture on the reset edge.
 
-The [DSLX contract](tests/flow_burst_mux_fixed_stable_contract.x) and [BX invariants](tests/flow_burst_mux_fixed_stable_invariant.bx) check ownership, the full ready mask and the FIFO order of last and data in both modes. The [two-copy proof](tests/flow_burst_mux_validity.bx) also checks that an idle lane cannot affect an occupied skid slot.
+The [DSLX contract](tests/flow_burst_mux_stable_contract.x) and [BX invariants](tests/flow_burst_mux_stable_invariant.bx) check priority, ownership, the full ready mask and the FIFO order of last and data for both policies in both modes. The [two-copy proof](tests/flow_burst_mux_validity.bx) also checks that an idle lane cannot affect an occupied skid slot.
+
+If you embed selected sources, include `FLOW_BURST_MUX_CORE_STABLE_DSLX` and, for BX, `FLOW_BURST_MUX_CORE_STABLE_BLOCK_BX`. The fixed-priority entry points and types are unchanged.
 
 ### Least recently used selection
 

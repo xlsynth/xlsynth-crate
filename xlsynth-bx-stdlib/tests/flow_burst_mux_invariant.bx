@@ -25,7 +25,7 @@ block lru_order<N: u32>
     (recent, valid & eligible<N>(rank, valid), ok)
 }
 
-block rr_order<N: u32>
+pub block rr_order<N: u32>
     (clk, last_grant: bits[cursor_width(N)], valid: bits[N], open: bool, starts: bits[N])
     -> (bits[N], bits[N], bool) {
     let cursor = if N == 1 { bits[N]:1 } else { last_grant as bits[N] };
