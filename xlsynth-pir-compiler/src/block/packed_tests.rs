@@ -132,6 +132,40 @@ top block dut(clk: clock, rst: bits[1], x: bits[1]) {
     Ok(())
 }
 
+/// The bounds annotation affects neither register storage nor whether an
+/// out-of-range write takes effect.
+#[test]
+fn in_place_updates_ignore_assumed_in_bounds() -> Result<(), Box<dyn std::error::Error>> {
+    for assumed in [false, true] {
+        let ir = format!(
+            r#"package bounds
+top block dut(clk: clock, i: bits[2]) {{
+  reg mem(bits[8][2])
+  i: bits[2] = input_port(name=i, id=1)
+  old: bits[8][2] = register_read(register=mem, id=2)
+  data: bits[8] = literal(value=42, id=3)
+  next: bits[8][2] = array_update(old, data, indices=[i], assumed_in_bounds={assumed}, id=4)
+  w: () = register_write(next, register=mem, id=5)
+}}"#
+        );
+        let package = Parser::new(&ir).parse_and_validate_package()?;
+        let code = CompiledBlock::compile(&package, "dut")?;
+        assert_eq!(code.storage.in_place, [true], "assumed_in_bounds={assumed}");
+        let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+        sim.tick(&[IrValue::make_ubits(2, 2)?])?;
+        assert_eq!(
+            sim.snapshot()?.values(),
+            &[IrValue::parse_typed("[bits[8]:0, bits[8]:0]")?]
+        );
+        sim.tick(&[IrValue::make_ubits(2, 1)?])?;
+        assert_eq!(
+            sim.snapshot()?.values(),
+            &[IrValue::parse_typed("[bits[8]:0, bits[8]:42]")?]
+        );
+    }
+    Ok(())
+}
+
 /// A whole-array port shares the projected RAM's allocation. A second
 /// array written only as a whole belongs in ordinary double-buffered state.
 #[test]

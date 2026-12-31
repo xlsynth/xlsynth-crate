@@ -161,11 +161,13 @@ impl Matcher<'_> {
                 let second = self.visit(cases[1])?;
                 Some(Write::select(self.capture(*selector), true, second, first))
             }
+            // The emitted store checks each index regardless of
+            // assumed_in_bounds.
             P::ArrayUpdate {
                 array,
                 value,
                 indices,
-                assumed_in_bounds: false,
+                ..
             } if !indices.is_empty() => {
                 self.updated = true;
                 let base = self.visit(*array)?;
