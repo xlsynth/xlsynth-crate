@@ -285,3 +285,162 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
     assert_eq!(messages, ["current=42", "previous=17"]);
     Ok(())
 }
+
+/// The updates each compete with a read of the original array at an index
+/// determined by the other update. Only the smaller array can be overwritten.
+#[test]
+fn parameter_copy_yields_to_scratch_reuse() -> Result {
+    let ir = r#"package storage
+top fn f(large: bits[2][4] id=1, x: bits[2] id=2, y: bits[2] id=3, i: bits[1] id=4) -> bits[2] {
+  small: bits[2][2] = array(x, y, id=5)
+  updated_large: bits[2][4] = array_update(large, x, indices=[i], id=6)
+  updated_small: bits[2][2] = array_update(small, y, indices=[i], id=7)
+  li: bits[2] = array_index(updated_small, indices=[i], id=8)
+  si: bits[2] = array_index(updated_large, indices=[i], id=9)
+  l: bits[2] = array_index(large, indices=[li], id=10)
+  s: bits[2] = array_index(small, indices=[si], id=11)
+  left: bits[2] = not(l, id=12)
+  right: bits[2] = not(s, id=13)
+  ret both: bits[2] = xor(left, right, id=14)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
+        let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
+        let plan = &planned.plans["f"];
+        let reused: Vec<_> = plan
+            .order
+            .iter()
+            .filter(|n| plan.scratch_plan.reuse.contains_key(n))
+            .map(|&n| body.get_node(n).text_id)
+            .collect();
+        assert_eq!(reused, [7]);
+        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+        for (x, y, i, expected) in [(0, 1, false, 2), (1, 1, true, 3)] {
+            assert_eq!(
+                compiler.run_ir_values(&[
+                    IrValue::parse_typed("[bits[2]:3, bits[2]:2, bits[2]:1, bits[2]:0]")?,
+                    IrValue::make_ubits(2, x)?,
+                    IrValue::make_ubits(2, y)?,
+                    IrValue::bool(i),
+                ])?,
+                IrValue::make_ubits(2, expected)?
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Both input edges of add consume the same deferred read. Scheduling add
+/// must release the update once and preserve the original scalar.
+#[test]
+fn duplicate_operands_release_the_last_read() -> Result {
+    let ir = r#"package storage
+top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
+  old: bits[8][2] = array(x, y, id=4)
+  changed: bits[8][2] = array_update(old, y, indices=[i], id=5)
+  current: bits[8] = array_index(changed, indices=[i], id=6)
+  previous: bits[8] = array_index(old, indices=[i], id=7)
+  doubled: bits[8] = add(previous, previous, id=8)
+  ret diff: bits[8] = xor(current, doubled, id=9)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
+        let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
+        assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
+        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+        assert_eq!(compiler.run_u64(&[42, 17, 0])?, 17 ^ 84);
+        assert_eq!(compiler.run_u64(&[42, 17, 1])?, 17 ^ 34);
+    }
+    Ok(())
+}
+
+/// The deferred lookup uses an index borrowed from another array. Writing
+/// the new index before the first trace must preserve the second trace's key.
+#[test]
+fn deferred_index_survives_ordered_traces() -> Result {
+    let ir = r#"package storage
+top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
+  t: token = after_all(id=4)
+  zero: bits[1] = literal(value=0, id=5)
+  keys: bits[1][2] = array(i, zero, id=6)
+  data: bits[8][2] = array(x, y, id=7)
+  key: bits[1] = array_index(keys, indices=[i], id=8)
+  previous: bits[8] = array_index(data, indices=[key], id=9)
+  changed: bits[1][2] = array_update(keys, i, indices=[i], id=10)
+  new_key: bits[1] = array_index(changed, indices=[i], id=11)
+  current: bits[8] = array_index(data, indices=[new_key], id=12)
+  first: token = trace(t, i, format="current={:u}", data_operands=[current], verbosity=0, id=13)
+  second: token = trace(first, i, format="previous={:u}", data_operands=[previous], verbosity=0, id=14)
+  ret result: bits[8] = identity(x, id=15)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
+        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+        let result = compiler.run_ir_values_with_events(
+            &[
+                IrValue::make_ubits(8, 42)?,
+                IrValue::make_ubits(8, 17)?,
+                IrValue::bool(true),
+            ],
+            crate::ExecutionOptions::collect_all(),
+        )?;
+        let messages: Vec<_> = result
+            .events
+            .trace_messages
+            .iter()
+            .map(|t| t.message.as_str())
+            .collect();
+        assert_eq!(messages, ["current=17", "previous=42"]);
+    }
+    Ok(())
+}
+
+/// Both events become ready when i is scheduled. The scalar policy favors
+/// the outer trace over producing a scalar return. A scratch-release bonus
+/// would run the nested trace first because the call consumes the array.
+#[test]
+fn transitive_invoke_preserves_pressure_aware_event_order() -> Result {
+    let ir = r#"package storage
+fn leaf(a: bits[8][2] id=1, i: bits[1] id=2) -> bits[8] {
+  t: token = after_all(id=3)
+  v: bits[8] = array_index(a, indices=[i], id=4)
+  event: token = trace(t, i, format="inner={:u}", data_operands=[v], verbosity=0, id=5)
+  ret result: bits[8] = identity(v, id=6)
+}
+fn middle(a: bits[8][2] id=7, i: bits[1] id=8) -> bits[8] {
+  ret result: bits[8] = invoke(a, i, to_apply=leaf, id=9)
+}
+top fn f(x: bits[8] id=10, i: bits[1] id=11) -> bits[8] {
+  t: token = after_all(id=12)
+  a: bits[8][2] = array(x, x, id=13)
+  event: token = trace(t, i, format="outer={:u}", data_operands=[i], verbosity=0, id=14)
+  ret result: bits[8] = invoke(a, i, to_apply=middle, id=15)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    let compiler =
+        PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::PressureAware)?;
+    let result = compiler.run_ir_values_with_events(
+        &[IrValue::make_ubits(8, 42)?, IrValue::bool(true)],
+        crate::ExecutionOptions::collect_all(),
+    )?;
+    let messages: Vec<_> = result
+        .events
+        .trace_messages
+        .iter()
+        .map(|t| t.message.as_str())
+        .collect();
+    assert_eq!(messages, ["outer=1", "inner=42"]);
+    Ok(())
+}

@@ -22,8 +22,7 @@ pub use optimize::is_batch_candidate_after_simplification;
 pub mod block;
 pub mod expr;
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ptr;
 
 use call_abi::{
@@ -72,12 +71,12 @@ enum NativeEntrypoint {
 /// function and its callees.
 #[derive(Clone, Copy)]
 enum NodeSchedule {
-    /// Among nodes whose operands are ready, prefer those that free scalar
-    /// temporaries to reduce register pressure.
+    /// Use scratch and scalar pressure to prioritize ready operations.
     PressureAware,
-    /// Prefer [`xlsynth_pir::ir_eval::evaluation_order`] within each optimized
-    /// body. Rewrites can renumber nodes and retained calls group events, so
-    /// independent events can differ in order from the flat interpreter.
+    /// Preserve scalar scheduling priorities for standalone functions whose
+    /// independent events must stay in their previous relative order.
+    ScalarOnly,
+    /// Block entry with continuation-owned memoization and PIR effect order.
     Interpreter,
 }
 
@@ -1175,12 +1174,30 @@ fn plan_reachable_functions<'a>(
     let mut plans = HashMap::new();
     let mut metadata = CompiledFunctionMetadata::default();
     let mut block_sites = HashMap::new();
+    let mut emits_events = HashSet::<&str>::new();
     for function_name in &function_names {
         let function = resolve_function(package, top, function_name)?;
         let param_layouts = function.param_layouts()?;
         let result_layout = function.result_layout()?;
-        let mut order = reachable_scheduled_order(function, schedule)?;
-        scheduler::schedule(function, &mut order)?;
+        // Block compilation fixes effect order to PIR order. Standalone
+        // functions historically use the scalar-pressure scheduler's order.
+        // Avoid changing their relative event order without a second schedule.
+        let mut policy = schedule;
+        if matches!(schedule, NodeSchedule::PressureAware) {
+            let mut effects = function.nodes.iter().filter(|n| {
+                n.payload.is_side_effecting()
+                    || n.payload
+                        .callee_name()
+                        .is_some_and(|name| emits_events.contains(name))
+            });
+            if effects.next().is_some() {
+                if effects.next().is_some() {
+                    policy = NodeSchedule::ScalarOnly;
+                }
+                emits_events.insert(function_name);
+            }
+        }
+        let order = reachable_scheduled_order(function, policy)?;
         for node_ref in &order {
             NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
         }
@@ -2668,116 +2685,10 @@ fn reachable_scheduled_order(
             stack.extend(operands(&function.get_node(node_ref).payload));
         }
     }
-    if matches!(schedule, NodeSchedule::Interpreter) {
-        return Ok(xlsynth_pir::ir_eval::evaluation_order(function)
-            .filter(|nr| reachable[nr.index])
-            .collect());
-    }
-    let reachable_count = reachable
-        .iter()
-        .filter(|is_reachable| **is_reachable)
-        .count();
-    let dependencies = function
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            if reachable[index] {
-                unique_operands(function, NodeRef { index })
-            } else {
-                Vec::new()
-            }
-        })
-        .collect::<Vec<_>>();
-    let mut users = vec![Vec::<NodeRef>::new(); function.nodes.len()];
-    for (index, is_reachable) in reachable.iter().copied().enumerate() {
-        if !is_reachable {
-            continue;
-        }
-        for operand in &dependencies[index] {
-            users[operand.index].push(NodeRef { index });
-        }
-    }
-    let mut remaining_dependency_count = dependencies.iter().map(Vec::len).collect::<Vec<_>>();
-    let mut remaining_user_count = users.iter().map(Vec::len).collect::<Vec<_>>();
-    let is_scalar = function
-        .nodes
-        .iter()
-        .map(|node| scheduling_is_scalar(&node.ty))
-        .collect::<Result<Vec<_>, _>>()?;
-    let scheduling_priority = |node_ref: NodeRef, remaining_user_count: &[usize]| {
-        let scalar_operand_count = dependencies[node_ref.index]
-            .iter()
-            .filter(|operand| is_scalar[operand.index])
-            .count();
-        let scalars_freed = dependencies[node_ref.index]
-            .iter()
-            .filter(|operand| is_scalar[operand.index] && remaining_user_count[operand.index] == 1)
-            .count();
-        let scalar_result_allocated = usize::from(
-            is_scalar[node_ref.index]
-                && (remaining_user_count[node_ref.index] != 0 || Some(node_ref) == return_node),
-        );
-        (
-            scheduling_gain(scalars_freed, scalar_result_allocated),
-            scalar_operand_count,
-            Reverse(node_ref.index),
-        )
-    };
-    let mut eligible = reachable
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(index, is_reachable)| *is_reachable && remaining_dependency_count[*index] == 0)
-        .map(|(index, _)| scheduling_priority(NodeRef { index }, &remaining_user_count))
-        .collect::<BinaryHeap<_>>();
-    let mut scheduled = vec![false; function.nodes.len()];
-    let mut order = Vec::with_capacity(reachable_count);
-    while let Some(priority @ (_, _, Reverse(index))) = eligible.pop() {
-        if scheduled[index] {
-            continue;
-        }
-        let node_ref = NodeRef { index };
-        let current_priority = scheduling_priority(node_ref, &remaining_user_count);
-        if priority != current_priority {
-            eligible.push(current_priority);
-            continue;
-        }
-        scheduled[index] = true;
-        order.push(node_ref);
-        for operand in &dependencies[index] {
-            remaining_user_count[operand.index] -= 1;
-            if is_scalar[operand.index] && remaining_user_count[operand.index] == 1 {
-                for user in &users[operand.index] {
-                    if !scheduled[user.index] && remaining_dependency_count[user.index] == 0 {
-                        eligible.push(scheduling_priority(*user, &remaining_user_count));
-                    }
-                }
-            }
-        }
-        for user in &users[index] {
-            remaining_dependency_count[user.index] -= 1;
-            if remaining_dependency_count[user.index] == 0 {
-                eligible.push(scheduling_priority(*user, &remaining_user_count));
-            }
-        }
-    }
-    if order.len() != reachable_count {
-        return Err(CompilerError::InvalidFunction(format!(
-            "function '{}' contains a dependency cycle",
-            function.name
-        )));
-    }
-    Ok(order)
+    scheduler::schedule(body, &reachable, schedule)
 }
 
-/// Returns the estimated scalar-register pressure reduction from one node.
-fn scheduling_gain(scalars_freed: usize, scalar_results_allocated: usize) -> i128 {
-    let scalars_freed = i128::try_from(scalars_freed).unwrap_or(i128::MAX);
-    let scalar_results_allocated = i128::try_from(scalar_results_allocated).unwrap_or(i128::MAX);
-    scalars_freed.saturating_sub(scalar_results_allocated)
-}
-
+#[cfg(test)]
 /// Returns the distinct operands of `node_ref` in stable operand order.
 fn unique_operands(function: &ir::NodeGraph, node_ref: NodeRef) -> Vec<NodeRef> {
     let mut seen = HashSet::new();
@@ -2787,6 +2698,7 @@ fn unique_operands(function: &ir::NodeGraph, node_ref: NodeRef) -> Vec<NodeRef> 
         .collect()
 }
 
+#[cfg(test)]
 /// Returns whether a PIR value occupies one scalar Cranelift SSA register.
 fn scheduling_is_scalar(ty: &Type) -> Result<bool, CompilerError> {
     let layout = NativeValueLayout::from_type(ty)?;

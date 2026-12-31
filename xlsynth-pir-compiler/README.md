@@ -189,12 +189,17 @@ share argument staging space. Call results and other local temporaries can
 reuse the same slot when their lifetimes do not overlap. The convenience
 method `step` creates a new continuation for each call.
 
-The scheduler tries to run readers of an array before an indexed update,
-subject to data dependencies and the order of observable effects. When two
-updates have competing requirements, it prefers to copy the smaller array.
-A final liveness pass includes deferred loads and other views of the array.
-An update may overwrite a scratch allocation only after its last old value
-has been read.
+The scheduler uses one priority queue for scratch space and scalar register
+pressure. It tries to run readers of an array before an indexed update.
+When updates compete, it prefers to copy the smaller array. Among other
+ready operations, it favors those that release more scratch bytes, then
+those that free more scalar temporaries.
+
+Blocks preserve PIR effect order. Standalone functions with multiple
+potential event producers, including calls, use only the scalar priorities
+to preserve their existing event order. A final liveness pass checks
+deferred loads and other views against the actual schedule before allowing
+an update to overwrite a scratch allocation.
 
 If a tick leaves every register unchanged and the block and its callees
 have no event sites, the continuation saves the inputs. An identical drive on
