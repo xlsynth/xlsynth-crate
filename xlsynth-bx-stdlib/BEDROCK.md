@@ -49,6 +49,14 @@ The [DSLX contract](tests/arb_multi_rr_contract.x) checks circular order against
 
 The [DSLX contract](tests/arb_lru_contract.x) and [BX invariant](tests/arb_lru_invariant.bx) compare the pair bits with an independent ranking of the lanes for `N = 1, 2, 5, 6`. After reset, priority stays strictly ordered and every nonempty request has exactly one winner. Since the last reset or its last enabled win, a lane can lose at most `N - 1` enabled arbitrations in which it requests. Each such loss moves a peer behind it. Request gaps and disabled updates preserve the loss count, so the bound holds even for intermittent requests. It places no limit on elapsed cycles.
 
+### LRU flow arbitration
+
+[`br_flow_arb_lru<N>`](modules/flow_arb_lru_block.bx) provides the [LRU mux's](#least-recently-used-selection) handshake without a payload. Only an accepted lane moves to the back of the order. In the [clocked example](tests/flow_mux_lru_test.bx), serving lane one first leaves the order 0, 2, 1. With only lane two valid and `pop_ready` high, LRU returns `push_ready = 0b101`. Fixed priority would give `0b111` and [round-robin](#round-robin-flow-arbitration) would give `0b100`. All three accept only lane two: use `push_valid & push_ready` to identify the transfer.
+
+While stalled, no lane sees ready and priority holds. `pop_valid_unstable` reports whether any lane is valid. [Bedrock's default checks](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/flow/rtl/br_flow_arb_lru.sv) require producers to hold valid until acceptance. If all producers withdraw instead, the offer disappears without changing the order.
+
+`N` must be positive and defaults to one. A single lane passes ready and valid through without flops. Initialize the [DSLX transition](modules/flow_arb_lru.x) with all `N × (N - 1) / 2` priority bits set. Synchronous reset restores this lower-index-first order without gating the current handshake. Before reset, the pairwise priorities can form a cycle: with each of three requesting lanes outranked by another, `pop_valid_unstable` is high but no lane wins.
+
 ### Weighted round-robin
 
 In `br_arb_weighted_rr`, active lanes with a positive stored balance take priority, with round-robin selection among ties. The current grant depends on the requests and stored state. An enabled grant spends one unit from the winner. If every active lane has zero balance, that same update refills **all** lanes from their live weights, including inactive lanes. An idle lane’s weight must therefore be known on a refill because its balance can influence a later grant. Bedrock expects each weight to be in `1..=MAX_WEIGHT`. Reset clears all balances and restores lane zero to first priority. A single requester passes through with no stored state. [Weighted transition](modules/arb_weighted_rr.x)
@@ -261,7 +269,11 @@ If you embed selected sources, include `FLOW_BURST_MUX_CORE_STABLE_DSLX` and, fo
 
 ### Least recently used selection
 
-The [LRU transition](modules/flow_mux_lru.x) moves the accepted lane behind all peers. Since reset or its last transfer, a lane can lose at most `N - 1` pops to rivals while valid. Stalls and gaps in its requests preserve the count. A continuously valid lane therefore transfers by the `N`th cycle with `pop_ready` high, assuming no intervening reset. The [DSLX contracts](tests/flow_mux_lru_contract.x) and [BX invariants](tests/flow_mux_lru_invariant.bx) check the full ready mask, the live word and the service bound. In the [three-lane test](tests/flow_mux_lru_test.bx), a new lane preempts the stalled offer and another arrives just as ready returns. Lane two then wins the third pop after two competing transfers.
+The [LRU mux](modules/flow_mux_lru.x) selects the [flow arbiter's](#lru-flow-arbitration) live winner, even during stalls. Since reset or its last transfer, a lane can lose at most `N - 1` pops to rivals while valid. Stalls and gaps in its requests preserve the count. A continuously valid lane therefore transfers by the `N`th cycle with `pop_ready` high, assuming no intervening reset.
+
+The [DSLX contracts](tests/flow_mux_lru_contract.x) and [BX invariants](tests/flow_mux_lru_invariant.bx) check both blocks against an independent ranking of the lanes. In the [three-lane test](tests/flow_mux_lru_test.bx), a new lane preempts the stalled offer and another arrives just as ready returns. Lane two then wins the third pop after two competing transfers.
+
+If you embed selected sources for the LRU mux, include `FLOW_ARB_LRU_DSLX` and, for BX, `FLOW_ARB_LRU_BLOCK_BX`. The mux entry points and output type are unchanged.
 
 ### Weighted selection
 

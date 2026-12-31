@@ -16,6 +16,7 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_arb_pri_rr`](modules/arb_pri_rr_block.bx) — Chooses the highest priority and breaks ties round-robin.
 - [`br_arb_multi_rr`](modules/arb_multi_rr_block.bx) — Grants up to a caller-supplied budget of requests in circular order.
 - [`br_arb_lru`](modules/arb_lru_block.bx) — Grants the least recently served requester.
+- [`br_flow_arb_lru`](modules/flow_arb_lru_block.bx) — Arbitrates ready/valid requests without a payload, moving each accepted lane to lowest priority.
 - [`br_arb_weighted_rr`](modules/arb_weighted_rr_block.bx) — Favors lanes with positive balances and breaks ties round-robin.
 - [`br_arb_weighted_lru`](modules/arb_weighted_lru_block.bx) — Favors lanes with positive balances and breaks ties by least recent service.
 - [`br_arb_grant_hold`](modules/arb_grant_hold_block.bx) — Holds a masked grant and pauses upstream priority updates.

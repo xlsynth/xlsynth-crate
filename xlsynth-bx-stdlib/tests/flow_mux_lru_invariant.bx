@@ -2,11 +2,14 @@
 
 use arb_lru_invariant::check_service;
 use arb_lru_model::{eligible, step};
+use flow_arb_lru_block::{br_flow_arb_lru, flow_arb_lru_core};
 use flow_mux_lru_block::{br_flow_mux_lru, flow_mux_lru_core};
 
 #[invariant]
 block single_lane(clk, rst, valid: bool, data: u8, ready: bool) -> bool {
+    let arb = br_flow_arb_lru(valid, ready);
     let ports = br_flow_mux_lru<1, 8>(valid, [data], ready);
+    arb.push_ready == ready && arb.pop_valid_unstable == valid &&
     ports.push_ready == ready && ports.pop_valid_unstable == valid &&
     ports.pop_data_unstable == data
 }
@@ -16,18 +19,24 @@ block single_lane(clk, rst, valid: bool, data: u8, ready: bool) -> bool {
 // priority state and counts at most N - 1 competing pops while a lane is valid.
 block handshake_and_service<N: u32>(clk, valid: bits[N], data: u8[N], ready: bool) -> bool {
     let words = map(0..N, |i| (bits[N]:1 << i) ++ data[i]);
-    let (priority, ports) = flow_mux_lru_core<N, {N + 8}>(valid, words, ready);
+    let (priority, arb, grant) = flow_arb_lru_core<N>(valid, ready);
+    let (mux_priority, ports) = flow_mux_lru_core<N, {N + 8}>(valid, words, ready);
     let lane = ports.pop_data_unstable[8+:bits[N]];
-    let pop = ports.pop_valid_unstable && ready;
-    let (rank, service) = check_service<N>(priority, pop, valid, lane);
+    let pop = valid != 0 && ready;
+    let (rank, service) = check_service<N>(priority, pop, valid, grant);
 
     // Ready may include several lanes. Only the accepted mask is one-hot on a pop.
     let expected_ready = if ready { eligible<N>(rank, valid) } else { bits[N]:0 };
-    let accepted = valid & ports.push_ready;
+    let accepted = valid & arb.push_ready;
     let one_push = accepted != 0 && (accepted & (accepted - 1)) == 0;
+    let handshake = arb.push_ready == expected_ready && arb.pop_valid_unstable == (valid != 0) &&
+                    one_push == pop && accepted == (if pop { grant } else { 0 });
     let word = for (i, word): (u32, u8) in 0..N {
-        if lane[i+:u1] { data[i] } else { word }
+        if grant[i+:u1] { data[i] } else { word }
     }(0);
+    let selection = mux_priority == priority && ports.push_ready == arb.push_ready &&
+                    ports.pop_valid_unstable == arb.pop_valid_unstable &&
+                    lane == grant && ports.pop_data_unstable as u8 == word;
 
     // If the stalled lane remains valid, only a newly valid lane ahead
     // of it can preempt it, including on the first cycle ready returns.
@@ -39,9 +48,7 @@ block handshake_and_service<N: u32>(clk, valid: bits[N], data: u8[N], ready: boo
     let (winner, _) = step<N>(rank, false, stalled_lane | arrivals);
     let still_pending = (stalled_lane & valid) != 0;
 
-    service && ports.push_ready == expected_ready && ports.pop_valid_unstable == (valid != 0) &&
-    ports.pop_data_unstable as u8 == word && one_push == pop &&
-    accepted == (if pop { lane } else { 0 }) && (!still_pending || lane == winner)
+    service && handshake && selection && (!still_pending || lane == winner)
 }
 
 #[invariant]

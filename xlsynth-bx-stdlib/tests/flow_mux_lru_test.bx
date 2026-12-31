@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use flow_arb_lru_block::br_flow_arb_lru;
 use flow_mux_lru_block::br_flow_mux_lru;
 
 #[test]
@@ -7,11 +8,13 @@ block singleton_passes_ready_while_idle() {
     reg valid: bool;
     reg ready: bool;
     reg data: u8;
+    let arb = br_flow_arb_lru(valid, ready);
     let mux = br_flow_mux_lru<1, 8>(valid, [data], ready);
     tick!(rst: true);
     valid := false;
     ready := true;
     data := 0xab;
+    assert_eq((arb.push_ready, arb.pop_valid_unstable), (true, false));
     assert_eq(mux.push_ready, true);
     assert_eq(mux.pop_valid_unstable, false);
     assert_eq(mux.pop_data_unstable, 0xab);
@@ -19,12 +22,15 @@ block singleton_passes_ready_while_idle() {
     valid := true;
     ready := false;
     data := 0xcd;
+    assert_eq((arb.push_ready, arb.pop_valid_unstable), (false, true));
     assert_eq(mux.push_ready, false);
     assert_eq(mux.pop_valid_unstable, true);
     assert_eq(mux.pop_data_unstable, 0xcd);
     tick!();
     ready := true;
+    assert_eq((arb.push_ready, arb.pop_valid_unstable), (true, true));
     assert_eq(mux.push_ready, true);
+    assert_eq(mux.pop_valid_unstable, true);
     assert_eq(mux.pop_data_unstable, 0xcd);
 }
 
@@ -52,18 +58,51 @@ block idle_readiness_and_stalled_preemption() {
     reg valid: u3;
     reg ready: bool;
     let data: u8[3] = [0xa0, 0xb1, 0xc2];
+    let arb = br_flow_arb_lru<3>(valid, ready);
     let mux = br_flow_mux_lru<3, 8>(valid, data, ready);
     tick!(rst: true);
     for (requests, pop_ready, expected_ready, word) in CYCLES {
         valid := requests;
         ready := pop_ready;
+        assert_eq(arb.push_ready, expected_ready);
+        assert_eq(arb.pop_valid_unstable, requests != 0);
         assert_eq(mux.push_ready, expected_ready);
         assert_eq(mux.pop_valid_unstable, requests != 0);
         assert_eq(mux.pop_data_unstable, word);
         tick!();
     }
     // After serving zero, two leads one. Reset restores lower-index priority.
+    assert_eq(arb.push_ready, 0b100);
     assert_eq(mux.push_ready, 0b100);
+    assert_eq(mux.pop_data_unstable, 0xc2);
     tick!(rst: true);
+    assert_eq(arb.push_ready, 0b001);
     assert_eq(mux.push_ready, 0b001);
+    assert_eq(mux.pop_data_unstable, 0xa0);
+}
+
+// With Bedrock's push-valid stability check disabled, withdrawing the
+// stalled offer must preserve the order 0, 2, 1 established by serving one.
+#[test]
+block withdrawal_preserves_lru_order() {
+    reg valid: u3;
+    reg ready: bool;
+    let arb = br_flow_arb_lru<3>(valid, ready);
+    tick!(rst: true);
+    valid := 0b010;
+    ready := true;
+    assert_eq(arb.push_ready, 0b011);
+    tick!();
+    valid := 0b001;
+    ready := false;
+    assert_eq((arb.push_ready, arb.pop_valid_unstable), (0b000, true));
+    tick!();
+    valid := 0b000;
+    assert_eq((arb.push_ready, arb.pop_valid_unstable), (0b000, false));
+    tick!();
+    // Only idle lane zero precedes two. Fixed priority would give 0b111
+    // and round-robin would give 0b100.
+    valid := 0b100;
+    ready := true;
+    assert_eq(arb.push_ready, 0b101);
 }

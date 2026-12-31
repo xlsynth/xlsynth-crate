@@ -126,6 +126,8 @@ library_sources! {
     "fifo_staging_buffer_block.bx" => FIFO_STAGING_BUFFER_BLOCK_BX, fifo_staging_buffer_block_path;
     "flow_arb_fixed.x" => FLOW_ARB_FIXED_DSLX, flow_arb_fixed_path;
     "flow_arb_fixed_block.bx" => FLOW_ARB_FIXED_BLOCK_BX, flow_arb_fixed_block_path;
+    "flow_arb_lru.x" => FLOW_ARB_LRU_DSLX, flow_arb_lru_path;
+    "flow_arb_lru_block.bx" => FLOW_ARB_LRU_BLOCK_BX, flow_arb_lru_block_path;
     "flow_arb_rr.x" => FLOW_ARB_RR_DSLX, flow_arb_rr_path;
     "flow_arb_rr_block.bx" => FLOW_ARB_RR_BLOCK_BX, flow_arb_rr_block_path;
     "flow_buffer_block.bx" => FLOW_BUFFER_BLOCK_BX, flow_buffer_block_path;
