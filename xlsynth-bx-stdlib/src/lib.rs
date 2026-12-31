@@ -122,6 +122,8 @@ library_sources! {
     "fifo_staging_buffer.x" => FIFO_STAGING_BUFFER_DSLX, fifo_staging_buffer_path;
     "fifo_staging_buffer_block.bx" => FIFO_STAGING_BUFFER_BLOCK_BX, fifo_staging_buffer_block_path;
     "flow_buffer_block.bx" => FLOW_BUFFER_BLOCK_BX, flow_buffer_block_path;
+    "flow_burst_mux_rr.x" => FLOW_BURST_MUX_RR_DSLX, flow_burst_mux_rr_path;
+    "flow_burst_mux_rr_block.bx" => FLOW_BURST_MUX_RR_BLOCK_BX, flow_burst_mux_rr_block_path;
     "flow_deserializer.x" => FLOW_DESERIALIZER_DSLX, flow_deserializer_path;
     "flow_deserializer_block.bx" => FLOW_DESERIALIZER_BLOCK_BX, flow_deserializer_block_path;
     "flow_fork.x" => FLOW_FORK_DSLX, flow_fork_path;

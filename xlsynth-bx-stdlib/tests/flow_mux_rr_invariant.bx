@@ -35,19 +35,24 @@ block handshake_and_service<N: u32>(clk, valid: bits[N], data: u8[N], ready: boo
     service && handshake && preemption
 }
 
-// Service is a pop for the unbuffered mux and an admission for the
-// buffered mux. The cursor follows the circular model, not the DUT's grant.
+// The ordinary muxes also assert ready for eligible idle lanes.
 pub block check_service<N: u32>
     (clk, last: bits[N], valid: bits[N], ready: bool, push_ready: bits[N]) -> (bits[N], bool) {
+    let (expected, service) = check_order<N>(last, valid, ready, valid & push_ready);
+    let expected_ready = if ready { eligible<N>(last, valid) } else { bits[N]:0 };
+    (expected, service && push_ready == expected_ready)
+}
+
+// Count admissions to the arbiter: one per word for ordinary muxes, but
+// only the first beat of each burst. Follow the model, not the DUT's grant.
+pub block check_order<N: u32>
+    (clk, last: bits[N], valid: bits[N], ready: bool, accepted: bits[N]) -> (bits[N], bool) {
     reg previous: bits[N] = bits[N]:1 << (N - 1);
     let advance = ready && valid != 0;
     let expected = winner<N>(previous, valid);
     if advance { previous := expected; }
     let cursor = last == previous && last != 0 && (last & (last - 1)) == 0;
-    let expected_ready = if ready { eligible<N>(previous, valid) } else { bits[N]:0 };
-    let accepted = valid & push_ready;
-    let handshake = push_ready == expected_ready &&
-                    accepted == (if advance { expected } else { bits[N]:0 });
+    let handshake = accepted == (if advance { expected } else { bits[N]:0 });
 
     // Stalls freeze the count. Service while a lane is absent can skip
     // past it and ends its fairness window.

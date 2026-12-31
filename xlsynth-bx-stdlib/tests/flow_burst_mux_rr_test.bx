@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_burst_mux_rr_block::br_flow_burst_mux_rr;
+
+#[test]
+block singleton_passthrough() {
+    reg valid: bool;
+    reg last: bool;
+    reg data: u8;
+    let mux = br_flow_burst_mux_rr<1, 8>(valid, last, [data], true);
+    let ports = (
+        mux.push_ready, mux.pop_valid_unstable, mux.pop_last_unstable, mux.pop_data_unstable
+    );
+    tick!(rst: true);
+    // Last and data always pass through, but an idle lane sees ready
+    // only between an accepted non-final beat and its matching last.
+    valid := false;
+    last := true;
+    data := 0xcd;
+    assert_eq(ports, (false, false, true, 0xcd));
+    tick!();
+    valid := true;
+    last := false;
+    data := 0xab;
+    assert_eq(ports, (true, true, false, 0xab));
+    tick!();
+    valid := false;
+    last := true;
+    data := 0xcd;
+    assert_eq(ports, (true, false, true, 0xcd));
+    tick!();
+    valid := true;
+    assert_eq(ports, (true, true, true, 0xcd));
+    tick!();
+    valid := false;
+    assert_eq(ports, (false, false, true, 0xcd));
+}
+
+// Push valid, push last, lane one's word, pop ready, then the expected
+// (push ready, pop valid, pop last, pop data) before each rising edge.
+const CYCLES: (u3, u3, u8, bool, (u3, bool, bool, u8))[11] = [
+    (0b000, 0b111, 0xb0, true,  (0b000, false, false, 0)),
+    // Lane one preempts two during the stall. Its non-final offer does
+    // not reserve the mux: zero wins a single beat as ready returns.
+    (0b100, 0b101, 0xb0, false, (0b000, true,  true,  0xc2)),
+    (0b110, 0b101, 0xb0, false, (0b000, true,  false, 0xb0)),
+    (0b111, 0b101, 0xb0, true,  (0b001, true,  true,  0xa0)),
+    // Once admitted, one alone sees ready even during its valid gap.
+    // Neither last during the gap nor the stalled final beat releases it.
+    (0b111, 0b101, 0xb0, true,  (0b010, true,  false, 0xb0)),
+    (0b101, 0b111, 0xb1, true,  (0b010, false, true,  0xb1)),
+    (0b111, 0b111, 0xb2, false, (0b000, true,  true,  0xb2)),
+    (0b111, 0b111, 0xb2, true,  (0b010, true,  true,  0xb2)),
+    // Two and zero each get one beat before one's next burst.
+    (0b111, 0b101, 0xb3, true,  (0b100, true,  true,  0xc2)),
+    (0b111, 0b101, 0xb3, true,  (0b001, true,  true,  0xa0)),
+    (0b111, 0b101, 0xb3, true,  (0b010, true,  false, 0xb3)),
+];
+
+#[test]
+block stalled_preemption_and_burst_ownership() {
+    reg valid: u3;
+    reg last: u3;
+    reg lane_one: u8;
+    reg ready: bool;
+    let data: u8[3] = [0xa0, lane_one, 0xc2];
+    let mux = br_flow_burst_mux_rr<3, 8>(valid, last, data, ready);
+    let ports = (
+        mux.push_ready, mux.pop_valid_unstable, mux.pop_last_unstable, mux.pop_data_unstable
+    );
+    tick!(rst: true);
+    for (requests, ends, word, pop_ready, expected) in CYCLES {
+        valid := requests;
+        last := ends;
+        lane_one := word;
+        ready := pop_ready;
+        assert_eq(ports, expected);
+        tick!();
+    }
+    // Reset clears both lane one's hold and lane two's next priority.
+    lane_one := 0xb4;
+    assert_eq(ports, (0b010, true, false, 0xb4));
+    tick!(rst: true);
+    assert_eq(ports, (0b001, true, true, 0xa0));
+}
