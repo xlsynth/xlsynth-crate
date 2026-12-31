@@ -65,9 +65,13 @@ impl Editor {
         for provider in [
             "definitionProvider",
             "typeDefinitionProvider",
+            "implementationProvider",
             "hoverProvider",
             "referencesProvider",
+            "documentHighlightProvider",
             "documentSymbolProvider",
+            "foldingRangeProvider",
+            "selectionRangeProvider",
         ] {
             assert_eq!(capabilities[provider], true, "{provider}");
         }
@@ -1268,6 +1272,93 @@ fn current(s: Status) -> Status { s }
 }
 
 #[test]
+fn folding_ranges_include_nested_methods_and_attached_comments() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("folds.bx")?;
+    let source = r#"/// A packet.
+/// Sent over the bus.
+struct Packet {
+    valid: bool,
+}
+impl Packet {
+    fn ready(self) -> bool {
+        self.valid
+    }
+}
+fn idle() -> bool { false }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    let params = json!({"textDocument": {"uri": uri}});
+    let expected = json!([
+        {"startLine": 0, "endLine": 1, "kind": "comment"},
+        {"startLine": 2, "endLine": 4},
+        {"startLine": 5, "endLine": 9},
+        {"startLine": 6, "endLine": 8}
+    ]);
+    assert_eq!(editor.query("foldingRange", params.clone())?, expected);
+
+    // An incomplete suffix must not lose the parsed prefix's folds.
+    editor.change(&uri, 2, &format!("{source}\nfn"))?;
+    assert_eq!(editor.query("foldingRange", params.clone())?, expected);
+    editor.change(&uri, 3, "")?;
+    assert_eq!(editor.query("foldingRange", params)?, json!([]));
+    editor.shutdown()
+}
+
+#[test]
+fn selection_ranges_preserve_position_order_and_expand_to_the_buffer() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("selection.bx")?;
+    let source = r#"struct Packet {
+    /* 😀 */ valid: bool,
+}
+impl Packet {
+    fn ready(self) -> bool {
+        self.valid
+    }
+}
+"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    let positions = [
+        Position::new(5, 14), // Field use.
+        Position::new(1, 13), // Field declaration after a UTF-16 surrogate pair.
+        Position::new(5, 2),  // Indentation inside the method.
+        Position::new(8, 0),  // EOF after a trailing newline.
+        Position::new(8, 99), // Past the end of the last line.
+    ];
+    let range = |l, c, end_l, end_c| Range::new(Position::new(l, c), Position::new(end_l, end_c));
+    let file = json!({"range": range(0, 0, 8, 0)});
+    let packet = json!({"range": range(0, 0, 2, 1), "parent": file});
+    let field = json!({"range": range(1, 13, 1, 24), "parent": packet});
+    let implementation = json!({"range": range(3, 0, 7, 1), "parent": file});
+    let method = json!({"range": range(4, 4, 6, 5), "parent": implementation});
+    let params = json!({"textDocument": {"uri": uri}, "positions": positions});
+    assert_eq!(
+        editor.query("selectionRange", params)?,
+        json!([
+            {"range": range(5, 13, 5, 18), "parent": method},
+            {"range": range(1, 13, 1, 18), "parent": field},
+            method,
+            file,
+            file
+        ])
+    );
+
+    editor.change(&uri, 2, "")?;
+    let stale = positions[0];
+    let params = json!({"textDocument": {"uri": uri}, "positions": [Position::default(), stale]});
+    assert_eq!(
+        editor.query("selectionRange", params)?,
+        json!([{"range": Range::default()}, {"range": Range::default()}])
+    );
+    editor.shutdown()
+}
+
+#[test]
 fn document_symbols_classify_declarations_and_omit_locals() -> TestResult {
     fn outline(symbol: &DocumentSymbol) -> Value {
         let children: Vec<_> = symbol.children.iter().flatten().map(outline).collect();
@@ -1347,7 +1438,14 @@ fn read(p: Packet, xs: Packet[2], o: Other) -> (Packet, Packet, bool) {
         ("copy(), xs", range(5, 11, 15)),
         ("copy(), id", range(5, 25, 29)),
     ];
+    let highlights = sites.map(|(_, site)| json!({"range":site}));
     for (needle, site) in sites {
+        // Only the caller's two Packet calls, not the imported definition
+        // or the other receiver's same-spelled method and field.
+        assert_eq!(
+            editor.query("documentHighlight", at(needle))?,
+            json!(highlights)
+        );
         assert_eq!(
             editor.query("definition", at(needle))?,
             json!({"uri":library,"range":range(3, 11, 15)})
@@ -1442,6 +1540,56 @@ fn read(s: State) -> bool {
     );
     editor.change(&library, 3, types)?;
     assert!(editor.query("definition", call)?.is_null());
+    editor.shutdown()
+}
+
+#[test]
+fn implementations_follow_imported_types_and_unsaved_impl_blocks() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let library = folder.join("bus.bx")?;
+    let caller = folder.join("reader.bx")?;
+    let types = r#"pub struct Packet { valid: bool }
+pub type Frame = Packet;"#;
+    let bus = format!(
+        r#"{types}
+impl Packet {{ fn copy(self) -> Self {{ self }} }}
+struct Other {{ valid: bool }}
+impl Other {{ fn copy(self) -> Self {{ self }} }}
+impl Packet {{ fn ready(self) -> bool {{ self.valid }} }}"#
+    );
+    let source = r#"use bus as wire;
+struct Packet { valid: bool }
+impl Packet { fn local(self) -> bool { self.valid } }
+fn read(p: wire::Frame) -> bool { let q = p; q.valid }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&library, 1, types)?;
+    editor.open(&caller, 1, source)?;
+    let at = |needle| cursor(&caller, source, needle);
+    assert_eq!(editor.query("implementation", at("Frame"))?, json!([]));
+
+    editor.change(&library, 2, &bus)?;
+    assert_eq!(editor.diagnostics(&library)?.diagnostics, []);
+    let location = |uri: &Url, line| {
+        json!({
+            "uri":uri, "range":Range::new(Position::new(line, 0), Position::new(line, 4))
+        })
+    };
+    let expected = json!([location(&library, 2), location(&library, 5)]);
+    for query in [
+        at("Frame"),
+        at("q.valid"),
+        cursor(&library, &bus, "Packet"),
+        cursor(&library, &bus, "Self"),
+    ] {
+        assert_eq!(editor.query("implementation", query)?, expected);
+    }
+    assert_eq!(
+        editor.query("implementation", at("Packet"))?,
+        json!([location(&caller, 2)])
+    );
+    editor.change(&library, 3, types)?;
+    assert_eq!(editor.query("implementation", at("q.valid"))?, json!([]));
     editor.shutdown()
 }
 
@@ -1590,10 +1738,22 @@ fn references_resolve_across_files_and_respect_shadowing() -> TestResult {
         hover["contents"]["value"],
         "```bx\npub fn echo(x:u8) -> u8\n```"
     );
-    for (word, decl) in [("x +", "x:u8"), ("x }", "x =")] {
+    for (word, decl, columns) in [("x +", "x:u8", [12, 34]), ("x }", "x =", [30, 44])] {
         let def = editor.query("definition", at(word))?;
         assert_eq!(def["range"]["start"], at(decl)["position"]);
+        let expected = columns.map(|col| {
+            json!({
+                "range":Range::new(Position::new(2, col), Position::new(2, col + 1))
+            })
+        });
+        for needle in [word, decl] {
+            assert_eq!(
+                editor.query("documentHighlight", at(needle))?,
+                json!(expected)
+            );
+        }
     }
+    assert!(editor.query("documentHighlight", at("Detached"))?.is_null());
     let mut params = at("echo");
     params["context"] = json!({"includeDeclaration":false});
     let refs = editor.query("references", params.clone())?;
@@ -2223,9 +2383,19 @@ fn read(p: left::Packet, q: right::Packet) -> bool { p.valid && q.valid }"#;
     let mut editor = Editor::start(&folder, json!({}), false)?;
     editor.open(&caller, 1, source)?;
     assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    // Both paths end in `bus`, but only the first binds `left`.
+    let highlights = [(0, 7, 10), (0, 14, 18), (2, 11, 15)].map(|(line, start, end)| {
+        json!({"range": Range::new(Position::new(line, start), Position::new(line, end))})
+    });
     for incomplete in [false, true] {
         if incomplete {
             editor.change(&caller, 2, &format!("{source}\nfn"))?;
+        }
+        for needle in ["bus as left", "left;", "left::"] {
+            assert_eq!(
+                editor.query("documentHighlight", cursor(&caller, source, needle))?,
+                json!(highlights)
+            );
         }
         for (path, occurrences) in [
             ("a/bus.bx", ["bus as left", "left;", "left::", "valid &&"]),
@@ -2237,6 +2407,12 @@ fn read(p: left::Packet, q: right::Packet) -> bool { p.valid && q.valid }"#;
             }
         }
     }
+    // The local alias is still usable when the imported file cannot lex.
+    editor.open(&folder.join("a/bus.bx")?, 1, "/*")?;
+    assert_eq!(
+        editor.query("documentHighlight", cursor(&caller, source, "left::"))?,
+        json!(highlights)
+    );
     // An unfinished or conflicting import must not resolve through the
     // first import just because it has a matching name.
     for (version, source, needle) in [

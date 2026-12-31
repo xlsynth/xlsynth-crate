@@ -46,9 +46,13 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
                 "positionEncoding": "utf-16",
                 "definitionProvider": true,
                 "typeDefinitionProvider": true,
+                "implementationProvider": true,
                 "hoverProvider": true,
                 "referencesProvider": true,
+                "documentHighlightProvider": true,
                 "documentSymbolProvider": true,
+                "foldingRangeProvider": true,
+                "selectionRangeProvider": true,
                 "workspace": { "workspaceFolders": { "supported": true, "changeNotifications": true } },
                 "textDocumentSync": { "openClose": true, "change": 1, "save": true }
             },

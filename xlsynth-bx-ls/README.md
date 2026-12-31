@@ -8,10 +8,11 @@ read from disk.
 
 ## Navigation and documentation
 
-Go to Definition, Go to Type Definition, Find References, Hover and Document
-Symbols use the current editor buffers. For example, hovering over `valid` in
-`p.valid` shows `valid: bool` and the field's documentation. Going to the type
-definition of `p` opens `Packet`.
+Navigation uses the current editor buffers. For example, hovering over
+`valid` in `p.valid` shows `valid: bool` and the field's documentation.
+Go to Type Definition on `p` opens `Packet`. Go to Implementation on `p`
+or `Packet` lists all of the struct's `impl` blocks in source order, even
+when the type comes from an imported BX module.
 
 ```bx
 /// One transfer.
@@ -41,10 +42,18 @@ even if the caller's text is unchanged. If an edit leaves a body incomplete,
 the server can still follow written types and simple initializers in the
 parsed part of the file.
 
-Find References searches unopened `.bx` files in the background for public
+Document highlights show the declaration and uses of the selected name
+in the current file. For example, selecting `valid` in `p.valid` highlights
+the field in `Packet`, but not a field named `valid` in a different struct.
+Find References also searches unopened `.bx` files in the background for public
 declarations, fields and enum variants. It skips hidden entries, `target` and
 `node_modules`. Adding or removing a workspace folder updates both the search
 roots and relative import paths.
+
+Document Symbols, folding and selection expansion use the same declaration
+boundaries. You can fold multiline declarations, methods and attached
+comments. Expand Selection on the field name in `valid: bool` selects the
+name, then the field declaration, then the struct, then the whole file.
 
 ## Running the server
 

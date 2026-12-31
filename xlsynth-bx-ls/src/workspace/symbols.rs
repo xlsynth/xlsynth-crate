@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Present the frontend's source index as UTF-16 ranges, document symbols and
-//! Markdown hovers for one immutable editor snapshot.
+//! Present the frontend's source index in editor coordinates. Document symbols,
+//! folds and selections share the same declaration boundaries.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use lsp_types::{Position, Range as LspRange, SymbolKind};
+use lsp_types::{
+    FoldingRange, FoldingRangeKind, Position, Range as LspRange, SelectionRange, SymbolKind,
+};
 use serde_json::{Value, json};
 use xlsynth_bx::{BindingSource, DeclarationForm, DeclarationRef, SourceBindings, SourceFile};
 
@@ -40,6 +42,7 @@ pub(super) struct Source {
     pub path: PathBuf,
     bindings: SourceBindings,
     ranges: Vec<LspRange>,
+    end: Position,
 }
 
 impl SourceFile for Source {
@@ -61,32 +64,116 @@ impl Source {
 
     /// Translate token offsets in a single pass over the document.
     fn new(path: PathBuf, bindings: SourceBindings) -> Self {
-        let ranges = {
+        let (ranges, end) = {
             let mut position = position_reader(bindings.text());
-            bindings
+            let ranges = bindings
                 .token_spans()
                 .iter()
                 .map(|span| LspRange::new(position(span.start), position(span.end)))
-                .collect()
+                .collect();
+            (ranges, position(bindings.text().len()))
         };
         Self {
             path,
             bindings,
             ranges,
+            end,
         }
     }
 
-    pub fn range(&self, span: Range<usize>) -> LspRange {
+    pub fn token_range(&self, token: usize) -> LspRange {
+        self.ranges[token]
+    }
+
+    fn range(&self, span: Range<usize>) -> LspRange {
         LspRange::new(self.ranges[span.start].start, self.ranges[span.end - 1].end)
     }
 
     /// Return the identifier under the cursor, excluding comments and gaps.
     pub fn at(&self, position: Position) -> Option<usize> {
-        let i = self
-            .ranges
-            .partition_point(|range| range.start <= position)
-            .checked_sub(1)?;
-        (position < self.ranges[i].end && self.bindings.name_for_token(i).is_some()).then_some(i)
+        containing(&self.ranges, position).filter(|&i| self.bindings.name_for_token(i).is_some())
+    }
+
+    /// Fold whole lines of each written declaration and its leading comment.
+    pub fn folding_ranges(&self) -> Vec<FoldingRange> {
+        let mut folds = Vec::new();
+        let mut fold = |start_line, end_line, kind| {
+            if start_line < end_line {
+                folds.push(FoldingRange {
+                    start_line,
+                    end_line,
+                    kind,
+                    ..FoldingRange::default()
+                });
+            }
+        };
+        // Comments are byte spans between tokens. Visit them in source order
+        // so one position reader suffices for the whole document.
+        let mut position = position_reader(self.bindings.text());
+        for item in self.bindings.items() {
+            for decl in std::iter::once(item).chain(item.children()) {
+                if let Some(comment) = decl.leading_comment() {
+                    fold(
+                        position(comment.span.start).line,
+                        position(comment.span.end).line,
+                        Some(FoldingRangeKind::Comment),
+                    );
+                }
+                let extent = decl.extent();
+                let range = self.range(extent.clone());
+                let mut end = range.end.line;
+                // A field or variant's extent excludes its trailing comma.
+                // Keep the last line visible only if more code follows.
+                let mut next = extent.end;
+                if next < self.ranges.len()
+                    && self.bindings.locations().word(self.bindings.text(), next) == ","
+                {
+                    next += 1;
+                }
+                if let Some(next) = self.ranges.get(next)
+                    && next.start.line == end
+                {
+                    end = end.saturating_sub(1);
+                }
+                fold(range.start.line, end, None);
+            }
+        }
+        // If a member starts on its parent's first line, keep the outer fold.
+        folds.dedup_by_key(|fold| fold.start_line);
+        folds
+    }
+
+    /// Expand from a token to the enclosing member, item and whole buffer.
+    /// Search each level independently so whitespace still selects its owner.
+    pub fn selection_ranges(&self, positions: &[Position]) -> Vec<SelectionRange> {
+        let mut items = Vec::new();
+        let mut members = Vec::new();
+        for item in self.bindings.items() {
+            items.push(self.range(item.extent()));
+            members.extend(item.children().map(|child| self.range(child.extent())));
+        }
+        positions
+            .iter()
+            .map(|&position| {
+                // A stale position still needs a result in the current buffer.
+                let position = position.min(self.end);
+                let mut selection = SelectionRange {
+                    range: LspRange::new(Position::default(), self.end),
+                    parent: None,
+                };
+                for ranges in [&items, &members, &self.ranges] {
+                    if let Some(i) = containing(ranges, position)
+                        && ranges[i] != selection.range
+                    {
+                        selection = SelectionRange {
+                            range: ranges[i],
+                            parent: Some(Box::new(selection)),
+                        };
+                    }
+                }
+                selection
+            })
+            .collect()
     }
 
     /// Declaration ranges include bodies. Selection ranges cover only names.
@@ -104,7 +191,7 @@ impl Source {
             "name": label,
             "kind": lsp_kind(decl.form()),
             "range": self.range(decl.extent()),
-            "selectionRange": self.range(id..id+1)
+            "selectionRange": self.token_range(id)
         })
     }
 
@@ -121,6 +208,12 @@ impl Source {
         }
         Value::Array(symbols)
     }
+}
+
+/// Find the range under the cursor in a disjoint, source-ordered list.
+fn containing(ranges: &[LspRange], position: Position) -> Option<usize> {
+    let i = ranges.partition_point(|range| range.end <= position);
+    (ranges.get(i)?.start <= position).then_some(i)
 }
 
 /// Show the declaration as written, followed by any adjacent documentation.
@@ -167,6 +260,36 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use xlsynth_bx::{ImportOptions, analyze_source};
+
+    #[test]
+    fn member_folds_include_trailing_commas_but_not_the_next_member() {
+        let text = r#"struct Word {
+    value:
+        u8,
+    flag:
+        bool, extra: bool,
+}"#;
+        let file = Source::parse("word.bx".into(), text.into()).unwrap();
+        assert_eq!(
+            json!(file.folding_ranges()),
+            json!([{"startLine": 0, "endLine": 5}, {"startLine": 1, "endLine": 2}])
+        );
+    }
+
+    #[test]
+    fn line_folds_preserve_the_next_header_and_prefer_the_outer_item() {
+        let text = r#"struct Word {
+    value: u8,
+} impl Word { fn get(self) -> u8 {
+    self.value
+}
+}"#;
+        let file = Source::parse("word.bx".into(), text.into()).unwrap();
+        assert_eq!(
+            json!(file.folding_ranges()),
+            json!([{"startLine": 0, "endLine": 1}, {"startLine": 2, "endLine": 5}])
+        );
+    }
 
     #[test]
     fn navigation_builds_the_snapshot_once_even_after_errors() {
