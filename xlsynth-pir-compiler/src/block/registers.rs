@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use xlsynth_pir::block_eval::{BlockEvalGraph, BlockEventLayout, RegisterUpdate};
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Type};
 
-use super::{LoweredBlock, Store, rows};
+use super::{LoweredBlock, PackedRegister, Store, rows};
 use crate::{CompilerError, NativeTupleFieldLayout, NativeValueLayout};
 
 /// Register locations in snapshot order and operands needed at commit time.
@@ -148,7 +148,19 @@ pub(super) fn plan_register_storage(
         .iter()
         .map(|&n| NativeValueLayout::from_type(graph.get_node_ty(n)))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut sources = (0..input_count).map(|i| (i, 0)).collect::<Vec<_>>();
+    // Every operand of a register write follows the output ports. Deferred
+    // RAM projection can append more operands, but preserves that prefix.
+    let output_count = updates
+        .iter()
+        .flat_map(|u| {
+            u.reset.iter().map(|r| r.0).chain(
+                u.writes
+                    .iter()
+                    .flat_map(|w| std::iter::once(w.data).chain(w.enable)),
+            )
+        })
+        .min()
+        .unwrap_or(graph.results.len());
     let mut current = Vec::new();
     let mut ram = Vec::new();
     let registers = &graph.params[input_count..];
@@ -185,23 +197,21 @@ pub(super) fn plan_register_storage(
         if storage.has_ram {
             param_layouts.push(ram_layout);
         }
-        let current_arg = param_layouts.len();
         let (mut current_fields, current_layout) = fields(current)?;
         param_layouts.push(current_layout);
         for (i, child) in groups {
             let n = registers[i];
             let field = if storage.ram[i] {
-                let field = ram_fields.next().expect("RAM field");
-                sources.push((input_count, field.offset));
-                field
+                ram_fields.next().expect("RAM field")
             } else {
                 let field = current_fields.next().expect("ordinary field");
                 if let Some(child) = child {
                     // The first source now denotes the subtuple; its remaining
                     // reads are unreachable. Preserve public snapshot order.
-                    for (j, reg) in child.storage.fields.iter().enumerate() {
+                    // The first register begins at the subtuple base.
+                    debug_assert_eq!(child.storage.fields[0].offset, 0);
+                    for reg in &child.storage.fields {
                         let offset = field.offset + reg.offset;
-                        sources.push((current_arg, if j == 0 { field.offset } else { offset }));
                         storage.fields.push(NativeTupleFieldLayout {
                             layout: reg.layout.clone(),
                             offset,
@@ -209,10 +219,9 @@ pub(super) fn plan_register_storage(
                     }
                     continue;
                 }
-                sources.push((current_arg, field.offset));
                 let value = next_value(&mut graph.graph, n, &updates[i], &graph.results, id);
                 next.push(value);
-                destinations.push(field.offset);
+                destinations.push(i);
                 field
             };
             storage.fields.push(field);
@@ -234,17 +243,16 @@ pub(super) fn plan_register_storage(
     if !storage.checked.is_empty() {
         storage.write_fields.resize(operands.len(), None);
     }
-    for ((&source, &index), field) in graph.results.iter().zip(&kept).zip(fields) {
-        stores
-            .entry(source)
-            .or_default()
-            .push(Store::Result(field.offset));
+    for (slot, ((&source, &index), field)) in
+        graph.results.iter().zip(&kept).zip(fields).enumerate()
+    {
+        stores.entry(source).or_default().push(Store::Result(slot));
         if !storage.checked.is_empty() {
             storage.write_fields[index] = Some(field.clone());
         }
     }
-    for (&n, offset) in next.iter().zip(destinations) {
-        stores.entry(n).or_default().push(Store::Register(offset));
+    for (&n, index) in next.iter().zip(destinations) {
+        stores.entry(n).or_default().push(Store::Register(index));
     }
     let mut slots = vec![None; operands.len()];
     for (new, &old) in kept.iter().enumerate() {
@@ -253,8 +261,17 @@ pub(super) fn plan_register_storage(
     Ok((
         LoweredBlock {
             children: HashMap::new(),
-            stateful: !updates.is_empty(),
-            sources,
+            input_count,
+            output_count,
+            registers: storage
+                .fields
+                .iter()
+                .zip(&storage.ram)
+                .map(|(field, &deferred)| PackedRegister {
+                    offset: field.offset,
+                    deferred,
+                })
+                .collect(),
             next,
             param_layouts,
             events,

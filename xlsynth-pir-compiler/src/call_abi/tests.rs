@@ -8,9 +8,13 @@ use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 
+use super::{
+    ArgumentId, BufferRequirements, CallAbi, FunctionCallAbi, InputBuffer, InputLocation,
+    InputSource, NativeArgument, OutputDestination, OutputLocation,
+};
 use crate::{
     Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler,
-    capture_prepared_clif, compile_package_aot,
+    capture_prepared_clif, compile_package_aot, plan_reachable_functions,
 };
 
 /// Skip call-site optimizations while using the normal signature and scratch
@@ -49,6 +53,69 @@ top fn f(seed: bits[5] id=14, data: bits[65] id=15, key: bits[64] id=16) -> bits
     let package = Parser::new(ir)
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
+    let plans = plan_reachable_functions(
+        Some(&package),
+        Body::Function(package.get_top_fn().unwrap()),
+        NodeSchedule::PressureAware,
+    )?;
+    let CallAbi::Function(top) = &plans.plans["f"].abi else {
+        panic!("expected function")
+    };
+    let [
+        NativeArgument::InputTable(inputs),
+        NativeArgument::OutputBuffer {
+            destination: OutputDestination::FunctionResult,
+            requirements,
+        },
+        NativeArgument::Scratch(scratch),
+        NativeArgument::Context,
+    ] = top.native.arguments.as_slice()
+    else {
+        panic!("unexpected entry signature")
+    };
+    assert!(top.native.returns.is_empty());
+    assert_eq!(
+        *requirements,
+        BufferRequirements {
+            byte_count: 2,
+            alignment: 2
+        }
+    );
+    assert_eq!(scratch.byte_count, 0);
+    assert_eq!(top.result, OutputLocation::ByPointer(ArgumentId(1)));
+    assert_eq!(inputs.len(), 3);
+    for (index, input) in inputs.iter().enumerate() {
+        assert_eq!(
+            top.parameters[index],
+            InputLocation::PointerTableEntry {
+                argument: ArgumentId(0),
+                index,
+            }
+        );
+        assert_eq!(
+            *input,
+            InputBuffer::Value {
+                source: InputSource::FunctionArgument(index),
+                requirements: (&plans.plans["f"].param_layouts[index]).into(),
+            }
+        );
+    }
+    let CallAbi::Function(mix) = &plans.plans["mix"].abi else {
+        panic!("expected internal function")
+    };
+    assert_eq!(
+        mix.parameters,
+        [
+            InputLocation::ByValue(ArgumentId(0)),
+            InputLocation::ByPointer(ArgumentId(1)),
+            InputLocation::ByValue(ArgumentId(2)),
+        ]
+    );
+    assert_eq!(mix.result, OutputLocation::NativeReturnValue(0));
+    assert_eq!(
+        mix.native.returns[0].destination,
+        OutputDestination::FunctionResult
+    );
     let compiler = compile_retained(&package)?;
     assert_eq!(compiler.scratch_byte_count(), 0);
     for (seed, data, key) in [
@@ -347,5 +414,45 @@ top fn f(x: bits[1] id=13) -> bits[1] {
         .collect();
     counts.sort_unstable();
     assert_eq!(counts, [(2, 2), (6, 2)]);
+    Ok(())
+}
+
+/// Mutate a planned ABI in both directions. Even a swap of two inputs
+/// with the same layout must fail before generating a call.
+#[test]
+fn verify_rejects_inconsistent_function_bindings() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package test
+top fn f(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
+  ret sum: bits[8] = add(x, y, id=3)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(package.get_top_fn().unwrap());
+    let check = |corrupt: fn(&mut FunctionCallAbi)| -> Result<(), CompilerError> {
+        let mut plans = plan_reachable_functions(Some(&package), body, NodeSchedule::Interpreter)?;
+        let abi = &mut plans.plans.get_mut("f").unwrap().abi;
+        let CallAbi::Function(f) = abi else {
+            panic!("expected a function entry")
+        };
+        corrupt(f);
+        assert!(abi.verify().is_err());
+        Ok(())
+    };
+    check(|f| f.parameters.swap(0, 1))?;
+    check(|f| f.result = OutputLocation::ByPointer(ArgumentId(usize::MAX)))?;
+    check(|f| {
+        let NativeArgument::InputTable(entries) = &mut f.native.arguments[0] else {
+            panic!("expected an input table")
+        };
+        // All logical inputs resolve, but another native entry claims x.
+        entries.push(InputBuffer::Value {
+            source: InputSource::FunctionArgument(0),
+            requirements: BufferRequirements {
+                byte_count: 1,
+                alignment: 1,
+            },
+        });
+    })?;
     Ok(())
 }
