@@ -28,7 +28,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ptr;
 
 use call_abi::{
-    BufferRequirements, CallAbi, CallAbiBuilder, EntryBuffers, NativeCallAbi, OutputDestination,
+    BufferRequirements, CallAbi, CallAbiBuilder, CallLayouts, EntryBuffers, FunctionCallAbi,
+    NativeCallAbi, OutputDestination,
 };
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -376,16 +377,26 @@ impl CompilerError {
 /// bytes. Wider bits values use least-significant-first native `u64` limbs.
 /// Arrays of supported values use native contiguous array storage; tuples use
 /// `#[repr(C)]`-compatible struct storage.
-pub struct PirFunctionCompiler {
-    batched_sites: usize,
-    memoized_sites: usize,
+pub struct CompiledFunction {
+    code: CompiledCode,
+    abi: FunctionCallAbi,
+}
+
+/// Executable memory, entrypoint and observable sites shared by invocations
+/// of one compiled function or block. JitCode keeps all reachable code and
+/// read-only data alive for the lifetime of the entrypoint.
+struct CompiledCode {
     _code: JitCode,
     entrypoint: NativeEntrypoint,
-    param_layouts: Vec<NativeValueLayout>,
-    result_layout: NativeValueLayout,
     metadata: CompiledFunctionMetadata,
-    scratch_byte_count: usize,
-    scratch_alignment: usize,
+    batched_sites: usize,
+    memoized_sites: usize,
+}
+
+/// Finalized entry and its ABI, independent of all compilation plans.
+struct CompiledEntry {
+    code: CompiledCode,
+    abi: CallAbi,
 }
 
 /// Value and observable events produced by one dynamic-value execution.
@@ -484,8 +495,6 @@ impl<'a> Body<'a> {
 /// Per-function lowering work prepared before native code emission.
 struct PlannedFunction<'a> {
     graph: FusedGraph<'a>,
-    param_layouts: Vec<NativeValueLayout>,
-    result_layout: NativeValueLayout,
     abi: CallAbi,
     order: Vec<NodeRef>,
     scratch_plan: ScratchPlan,
@@ -578,7 +587,7 @@ fn verify_standalone_function(function: &ir::Fn) -> Result<(), CompilerError> {
         .map_err(|e| CompilerError::InvalidFunction(e.to_string()))
 }
 
-impl PirFunctionCompiler {
+impl CompiledFunction {
     /// Compiles the reachable portion of a PIR function into native host code.
     pub fn compile(function: &ir::Fn) -> Result<Self, CompilerError> {
         verify_standalone_function(function)?;
@@ -608,6 +617,32 @@ impl PirFunctionCompiler {
         Self::compile_functions(Some(package), function, NodeSchedule::PressureAware)
     }
 
+    fn compile_functions(
+        package: Option<&ir::Package>,
+        top: &ir::Fn,
+        schedule: NodeSchedule,
+    ) -> Result<Self, CompilerError> {
+        let prepared = optimize_package_for_jit(package, top)?;
+        let top = prepared.get_top_fn().expect("prepared entry");
+        Self::compile_prepared(&prepared, top, schedule)
+    }
+
+    /// Compile an already optimized entry and keep only its function ABI.
+    fn compile_prepared(
+        package: &ir::Package,
+        top: &ir::Fn,
+        schedule: NodeSchedule,
+    ) -> Result<Self, CompilerError> {
+        let CompiledEntry { code, abi } =
+            CompiledCode::compile_body(Some(package), Body::Function(top), schedule)?;
+        let CallAbi::Function(abi) = abi else {
+            unreachable!("compiled a function entry")
+        };
+        Ok(Self { code, abi })
+    }
+}
+
+impl CompiledCode {
     /// Declares runtime symbols and reachable functions for host JIT lowering.
     fn jit_module(
         planned: &PlannedFunctions<'_>,
@@ -664,23 +699,13 @@ impl PirFunctionCompiler {
         Ok((module, function_ids))
     }
 
-    fn compile_functions(
-        package: Option<&ir::Package>,
-        top: &ir::Fn,
-        schedule: NodeSchedule,
-    ) -> Result<Self, CompilerError> {
-        let prepared = optimize_package_for_jit(package, top)?;
-        let top = prepared.get_top_fn().expect("prepared entry");
-        Self::compile_body(Some(&prepared), Body::Function(top), schedule)
-    }
-
     /// Share machine-code generation across PIR functions and direct block
     /// graphs.
     fn compile_body(
         package: Option<&ir::Package>,
         top: Body<'_>,
         schedule: NodeSchedule,
-    ) -> Result<Self, CompilerError> {
+    ) -> Result<CompiledEntry, CompilerError> {
         let mut planned = plan_reachable_functions(package, top, schedule)?;
         let (module, function_ids) = Self::jit_module(&planned, top)?;
         let mut code = JitCode(Some(module));
@@ -693,7 +718,6 @@ impl PirFunctionCompiler {
         } else {
             0
         };
-        let top_plan = &planned.plans[&top.name];
         let mut literals = LiteralPool::default();
         define_planned_functions(module, &planned, &function_ids, &batches, &mut literals)?;
         literals.define(module)?;
@@ -701,11 +725,12 @@ impl PirFunctionCompiler {
             .finalize_definitions()
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
 
+        let abi = planned.plans.remove(&top.name).expect("planned entry").abi;
         let function_id = function_ids[&top.name];
         let entrypoint_ptr = module.get_finalized_function(function_id);
         // SAFETY: the entry ABI determines both the declaration and the
         // four- or five-pointer C signature for this finalized symbol.
-        let entrypoint = if top_plan.abi.native().next_state().is_some() {
+        let entrypoint = if abi.native().next_state().is_some() {
             NativeEntrypoint::Cycle(unsafe {
                 std::mem::transmute::<*const u8, CycleEntrypoint>(entrypoint_ptr)
             })
@@ -714,43 +739,44 @@ impl PirFunctionCompiler {
                 std::mem::transmute::<*const u8, CompiledEntrypoint>(entrypoint_ptr)
             })
         };
-        Ok(Self {
-            batched_sites: batches.sites,
-            memoized_sites,
-            _code: code,
-            entrypoint,
-            param_layouts: top_plan.param_layouts.clone(),
-            result_layout: top_plan.result_layout.clone(),
-            metadata: planned.metadata,
-            scratch_byte_count: planned.scratch_byte_count,
-            scratch_alignment: planned.scratch_alignment,
+        Ok(CompiledEntry {
+            code: Self {
+                batched_sites: batches.sites,
+                memoized_sites,
+                _code: code,
+                entrypoint,
+                metadata: planned.metadata,
+            },
+            abi,
         })
     }
+}
 
+impl CompiledFunction {
     /// Returns the native layouts for function parameters.
     pub fn param_layouts(&self) -> &[NativeValueLayout] {
-        &self.param_layouts
+        &self.abi.layouts.params
     }
 
     /// Returns the native layout for the function result.
     pub fn result_layout(&self) -> &NativeValueLayout {
-        &self.result_layout
+        &self.abi.layouts.result
     }
 
     /// Returns static metadata for observable event sites in this function.
     pub fn metadata(&self) -> &CompiledFunctionMetadata {
-        &self.metadata
+        &self.code.metadata
     }
 
     /// Returns the required size of the aggregate-intermediate scratch slab.
     pub fn scratch_byte_count(&self) -> usize {
-        self.scratch_byte_count
+        self.abi.native.entry_scratch().byte_count
     }
 
     /// Returns the required alignment of the aggregate-intermediate scratch
     /// slab.
     pub fn scratch_alignment(&self) -> usize {
-        self.scratch_alignment
+        self.abi.native.entry_scratch().alignment
     }
 
     /// Runs generated code directly against caller-owned native storage.
@@ -778,7 +804,7 @@ impl PirFunctionCompiler {
         inputs: &[*const u8],
         output: *mut u8,
     ) -> Result<(), CompilerError> {
-        let mut context = ExecutionContext::new(&self.metadata);
+        let mut context = ExecutionContext::new(&self.code.metadata);
         // SAFETY: this method forwards the caller's storage contract and owns
         // an active execution context for the duration of generated execution.
         unsafe { self.run_native_with_context(inputs, output, &mut context) }
@@ -795,9 +821,12 @@ impl PirFunctionCompiler {
         output: *mut u8,
         context: &mut ExecutionContext<'_>,
     ) -> Result<(), CompilerError> {
-        debug_assert!(self.scratch_alignment <= std::mem::align_of::<u64>());
-        let mut scratch_words =
-            vec![0u64; self.scratch_byte_count.div_ceil(std::mem::size_of::<u64>())];
+        debug_assert!(self.scratch_alignment() <= std::mem::align_of::<u64>());
+        let mut scratch_words = vec![
+            0u64;
+            self.scratch_byte_count()
+                .div_ceil(std::mem::size_of::<u64>())
+        ];
         let scratch = if scratch_words.is_empty() {
             ptr::null_mut()
         } else {
@@ -838,7 +867,7 @@ impl PirFunctionCompiler {
         scratch: *mut u8,
         scratch_byte_count: usize,
     ) -> Result<(), CompilerError> {
-        let mut context = ExecutionContext::new(&self.metadata);
+        let mut context = ExecutionContext::new(&self.code.metadata);
         // SAFETY: this method forwards the caller's native-storage contract
         // while owning an active context for the generated call.
         unsafe {
@@ -867,32 +896,61 @@ impl PirFunctionCompiler {
         context: &mut ExecutionContext<'_>,
     ) -> Result<(), CompilerError> {
         // SAFETY: this public entrypoint only accepts ordinary functions.
-        unsafe { self.run_native_entry(inputs, output, scratch, scratch_byte_count, context, None) }
+        unsafe {
+            self.code.run_native_entry(
+                &self.abi.layouts,
+                self.abi.native.entry_scratch(),
+                NativeBuffers {
+                    inputs,
+                    output,
+                    scratch,
+                    scratch_byte_count,
+                    next: None,
+                },
+                context,
+            )
+        }
     }
+}
 
+/// Borrowed arguments of a single invocation of the entry ABI.
+struct NativeBuffers<'a> {
+    inputs: &'a [*const u8],
+    output: *mut u8,
+    scratch: *mut u8,
+    scratch_byte_count: usize,
+    next: Option<*mut u8>,
+}
+
+impl CompiledCode {
     /// The caller additionally supplies a disjoint, writable next buffer of
     /// the last parameter's layout for a stateful cycle.
     unsafe fn run_native_entry(
         &self,
-        inputs: &[*const u8],
-        output: *mut u8,
-        scratch: *mut u8,
-        scratch_byte_count: usize,
+        layouts: &CallLayouts,
+        required: BufferRequirements,
+        buffers: NativeBuffers<'_>,
         context: &mut ExecutionContext<'_>,
-        next: Option<*mut u8>,
     ) -> Result<(), CompilerError> {
-        if inputs.len() != self.param_layouts.len() {
+        let NativeBuffers {
+            inputs,
+            output,
+            scratch,
+            scratch_byte_count,
+            next,
+        } = buffers;
+        if inputs.len() != layouts.params.len() {
             return Err(CompilerError::InvalidArgument(format!(
                 "expected {} input pointers, got {}",
-                self.param_layouts.len(),
+                layouts.params.len(),
                 inputs.len()
             )));
         }
         if inputs
             .iter()
-            .zip(&self.param_layouts)
+            .zip(&layouts.params)
             .any(|(pointer, layout)| layout.byte_count() != 0 && pointer.is_null())
-            || (self.result_layout.byte_count() != 0 && output.is_null())
+            || (layouts.result.byte_count() != 0 && output.is_null())
         {
             return Err(CompilerError::InvalidArgument(
                 "nonempty native input/output pointers must be non-null".to_string(),
@@ -901,8 +959,8 @@ impl PirFunctionCompiler {
         // A wide result can overwrite an input limb before a later output
         // limb reads it. For example, an update at bit 64 consumes update[0]
         // only after writing output[0].
-        if let NativeValueLayout::WideBits(wide) = &self.result_layout {
-            for (i, (&input, layout)) in inputs.iter().zip(&self.param_layouts).enumerate() {
+        if let NativeValueLayout::WideBits(wide) = &layouts.result {
+            for (i, (&input, layout)) in inputs.iter().zip(&layouts.params).enumerate() {
                 if native_ranges_overlap(output, wide.byte_count(), input, layout.byte_count()) {
                     return Err(CompilerError::InvalidArgument(format!(
                         "wide result overlaps input {i}"
@@ -910,18 +968,18 @@ impl PirFunctionCompiler {
                 }
             }
         }
-        if scratch_byte_count < self.scratch_byte_count {
+        if scratch_byte_count < required.byte_count {
             return Err(CompilerError::InvalidArgument(format!(
                 "scratch buffer has {scratch_byte_count} bytes, requires {}",
-                self.scratch_byte_count
+                required.byte_count
             )));
         }
-        if self.scratch_byte_count != 0
-            && (scratch.is_null() || (scratch as usize) % self.scratch_alignment != 0)
+        if required.byte_count != 0
+            && (scratch.is_null() || (scratch as usize) % required.alignment != 0)
         {
             return Err(CompilerError::InvalidArgument(format!(
                 "scratch buffer must be non-null and aligned to {} bytes",
-                self.scratch_alignment
+                required.alignment
             )));
         }
         // SAFETY: the caller upholds the pointer and layout contract stated
@@ -942,22 +1000,24 @@ impl PirFunctionCompiler {
         }
         Ok(())
     }
+}
 
+impl CompiledFunction {
     /// Runs scalar compiled code through a convenient integer adapter.
     pub fn run_u64(&self, args: &[u64]) -> Result<u64, CompilerError> {
-        if args.len() != self.param_layouts.len() {
+        if args.len() != self.param_layouts().len() {
             return Err(CompilerError::InvalidArgument(format!(
                 "expected {} arguments, got {}",
-                self.param_layouts.len(),
+                self.param_layouts().len(),
                 args.len()
             )));
         }
         let param_layouts = self
-            .param_layouts
+            .param_layouts()
             .iter()
             .map(require_scalar_layout)
             .collect::<Result<Vec<_>, _>>()?;
-        let result_layout = require_scalar_layout(&self.result_layout)?;
+        let result_layout = require_scalar_layout(self.result_layout())?;
         let inputs = args
             .iter()
             .zip(&param_layouts)
@@ -985,29 +1045,29 @@ impl PirFunctionCompiler {
         args: &[IrValue],
         options: ExecutionOptions,
     ) -> Result<IrExecutionResult, CompilerError> {
-        if args.len() != self.param_layouts.len() {
+        if args.len() != self.param_layouts().len() {
             return Err(CompilerError::InvalidArgument(format!(
                 "expected {} arguments, got {}",
-                self.param_layouts.len(),
+                self.param_layouts().len(),
                 args.len()
             )));
         }
-        let mut context = ExecutionContext::new_with_options(&self.metadata, options);
+        let mut context = ExecutionContext::new_with_options(self.metadata(), options);
         let inputs = args
             .iter()
-            .zip(&self.param_layouts)
+            .zip(self.param_layouts())
             .map(|(arg, layout)| NativeValueStorage::from_ir_value(layout, arg))
             .collect::<Result<Vec<_>, _>>()?;
         let pointers = inputs
             .iter()
             .map(NativeValueStorage::as_ptr)
             .collect::<Vec<_>>();
-        let mut output = NativeValueStorage::zeroed(&self.result_layout);
+        let mut output = NativeValueStorage::zeroed(self.result_layout());
         // SAFETY: each `NativeValueStorage` owns aligned storage with exactly
         // the corresponding published native layout and lives across the call.
         unsafe { self.run_native_with_context(&pointers, output.as_mut_ptr(), &mut context)? };
         Ok(IrExecutionResult {
-            value: output.to_ir_value(&self.result_layout)?,
+            value: output.to_ir_value(self.result_layout())?,
             events: context.result(),
         })
     }
@@ -1224,8 +1284,10 @@ fn plan_reachable_functions<'a>(
         let event_sites = append_event_metadata(&graph, &order, &mut metadata, &mut block_sites)?;
         let builder = CallAbiBuilder {
             graph: &graph,
-            params: &param_layouts,
-            result: &result_layout,
+            layouts: CallLayouts {
+                params: param_layouts,
+                result: result_layout,
+            },
             scratch: BufferRequirements {
                 byte_count: scratch_byte_count,
                 alignment: scratch_alignment,
@@ -1248,8 +1310,6 @@ fn plan_reachable_functions<'a>(
         })?;
         let plan = PlannedFunction {
             graph,
-            param_layouts,
-            result_layout,
             abi,
             order,
             scratch_plan,
@@ -1371,7 +1431,7 @@ fn capture_prepared_clif(
     let schedule = NodeSchedule::PressureAware;
     let top = Body::Function(top);
     let planned = plan_reachable_functions(package, top, schedule)?;
-    let (mut module, ids) = PirFunctionCompiler::jit_module(&planned, top)?;
+    let (mut module, ids) = CompiledCode::jit_module(&planned, top)?;
     let mut functions = BTreeMap::new();
     let batches = batch::Kernels::new(&mut module, &planned, Some(&mut functions))?;
     let mut literals = LiteralPool::default();
@@ -1537,8 +1597,8 @@ pub fn compile_aot_package(
                 })?;
             Ok(AotEntrypointArtifact {
                 entrypoint_symbol: planned_entrypoint.entrypoint_symbol,
-                param_layouts: top_plan.param_layouts.clone(),
-                result_layout: top_plan.result_layout.clone(),
+                param_layouts: top_plan.abi.layouts().params.clone(),
+                result_layout: top_plan.abi.layouts().result.clone(),
                 metadata: planned_entrypoint.planned.metadata,
                 scratch_byte_count: planned_entrypoint.planned.scratch_byte_count,
                 scratch_alignment: planned_entrypoint.planned.scratch_alignment,
@@ -1670,8 +1730,8 @@ fn compile_reachable_aot(
     Ok(AotArtifact {
         object_code,
         entrypoint_symbol: entrypoint_symbol.to_string(),
-        param_layouts: top_plan.param_layouts.clone(),
-        result_layout: top_plan.result_layout.clone(),
+        param_layouts: top_plan.abi.layouts().params.clone(),
+        result_layout: top_plan.abi.layouts().result.clone(),
         metadata: planned.metadata,
         scratch_byte_count: planned.scratch_byte_count,
         scratch_alignment: planned.scratch_alignment,
@@ -2232,7 +2292,7 @@ impl ScratchPlan {
             else {
                 continue;
             };
-            let induction_layout = callees[body].param_layouts.first().ok_or_else(|| {
+            let induction_layout = callees[body].abi.layouts().params.first().ok_or_else(|| {
                 CompilerError::InvalidFunction(format!(
                     "counted_for body '{body}' has no induction parameter"
                 ))
@@ -3790,7 +3850,7 @@ fn lower_function(
                 let tuple_layout = if let FusedOp::Pir { node, .. } = source
                     && let NodePayload::Invoke { to_apply, .. } = &node.payload
                 {
-                    &planned.plans[to_apply].result_layout
+                    &planned.plans[to_apply].abi.layouts().result
                 } else {
                     &NativeValueLayout::from_type(source.ty())?
                 };
@@ -4047,12 +4107,12 @@ fn lower_function(
     }
     if let Some(ret) = function.return_node()
         && !direct_results
-        && plan.result_layout.byte_count() != 0
+        && plan.abi.layouts().result.byte_count() != 0
     {
         let result = computed_value_for(&values, ret)?;
         // A wide concat can already have written every limb to the result.
         if !matches!(result, ComputedValue::Address(src) if src == output_pointer) {
-            store_value_to_storage(builder, output_pointer, result, &plan.result_layout)?;
+            store_value_to_storage(builder, output_pointer, result, &plan.abi.layouts().result)?;
         }
     }
     let mut results = Vec::with_capacity(plan.abi.native().returns.len());
@@ -4367,7 +4427,7 @@ fn lower_counted_for(
         builder,
         induction_pointer,
         induction,
-        &callee.param_layouts[0],
+        &callee.abi.layouts().params[0],
     )?;
     callee.abi.native().emit_pointer_table_call(
         builder,
@@ -8712,8 +8772,8 @@ top fn f(xs: bits[17][3] id=5) -> bits[17][3] {
         .parse_and_validate_package()
         .unwrap();
         let clif = lower_package_to_clif(&package).unwrap();
-        let jit = PirFunctionCompiler::compile_package(&package).unwrap();
-        assert_eq!(clif.scratch_bytes, jit.scratch_byte_count);
+        let jit = CompiledFunction::compile_package(&package).unwrap();
+        assert_eq!(clif.scratch_bytes, jit.scratch_byte_count());
         assert_eq!(clif.functions.len(), 2);
         let caller = &clif.functions[&clif.entry];
         let callee_id = caller

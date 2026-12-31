@@ -11,7 +11,7 @@ use xlsynth_pir::ir_random::{
     ArrayAssumptionMode, DepletableBytes, OperationSet, RandomFnOptions, StopPolicy,
     generate_package,
 };
-use xlsynth_pir_compiler::{ExecutionOptions, PirFunctionCompiler};
+use xlsynth_pir_compiler::{CompiledFunction, ExecutionOptions};
 
 fn sorted<T: Ord>(mut values: Vec<T>) -> Vec<T> {
     values.sort();
@@ -53,7 +53,7 @@ fuzz_target!(|data: &[u8]| {
     let package = &generated.package;
     let function = package.get_top_fn().expect("generated package has a top");
     let ir_text = package.to_string();
-    let compiler = PirFunctionCompiler::compile_package(package).unwrap_or_else(|error| {
+    let compiler = CompiledFunction::compile_package(package).unwrap_or_else(|error| {
         panic!("native compilation failed for generated wide IR:\n{ir_text}\n{error}")
     });
     for args in random_argument_sets(data, function) {

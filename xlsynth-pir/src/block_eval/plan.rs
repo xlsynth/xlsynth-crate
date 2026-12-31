@@ -7,11 +7,11 @@ use std::sync::Arc;
 use rand::SeedableRng;
 use rand_pcg::Pcg64Mcg;
 
-use super::block_eval_graph_builder::{self, CycleBody, Prepared};
+use super::block_eval_graph_builder::{self, CycleBody, NodeOrigin, Prepared};
 use super::{
     BlockAssumptionFailure, BlockCoverCount, BlockCycleResult, BlockEvalError, BlockEvalField,
-    BlockEvalGraph, BlockEvalSite, BlockRuntimeFailure, BlockState, BlockValueKind, RegisterInit,
-    RegisterUpdate, RegisterWrite,
+    BlockEvalGraph, BlockEvalSite, BlockEventLayout, BlockRuntimeFailure, BlockState,
+    BlockValueKind, RegisterInit, RegisterUpdate, RegisterWrite,
 };
 use crate::IrValue;
 use crate::block_inline::reject_reachable_opaque_extern_blocks;
@@ -26,9 +26,23 @@ use crate::random_inputs::generate_uniform_value_with_rng;
 /// with independent outputs and write operands. Each preparation owns its
 /// own register states.
 pub struct BlockEvalPlan<G = Fn> {
-    pub(super) prepared: Prepared<G>,
+    body: G,
+    metadata: BlockMetadata,
+    updates: Vec<RegisterUpdate>,
+    pub(super) origins: Vec<Option<NodeOrigin>>,
+    event_layouts: HashMap<String, BlockEventLayout>,
+    callee_updates: HashMap<String, Vec<RegisterUpdate>>,
+}
+
+/// Logical interface, state identity and diagnostic sites shared by all
+/// executions of one block. A compiled block can retain this without keeping
+/// the scheduled graph, its per-node origins or its register update rules.
+pub struct BlockMetadata {
+    inputs: Vec<BlockEvalField>,
+    outputs: Vec<BlockEvalField>,
+    registers: Vec<BlockEvalField>,
     owner: Arc<()>,
-    origin_by_id: HashMap<usize, usize>,
+    event_sites: HashMap<usize, BlockEvalSite>,
 }
 
 /// Observations collected during one successful clock evaluation.
@@ -61,13 +75,13 @@ impl BlockEvalPlan {
     /// arguments. Its result begins with pre-edge outputs, followed by
     /// sampled register-write operands.
     pub fn function(&self) -> &Fn {
-        &self.prepared.body
+        &self.body
     }
 
     /// Pair each register's old-value parameter with each of its write-data
     /// fields in the cycle result. Independent ports have distinct fields.
     pub fn register_write_samples(&self) -> impl Iterator<Item = (NodeRef, usize)> + '_ {
-        self.write_samples(&self.prepared.body.params)
+        self.write_samples(&self.body.params)
     }
 
     /// Resolve a typed result of the projected function against the original
@@ -107,7 +121,7 @@ impl BlockEvalPlan {
         Ok(BlockCycleResult {
             outputs: results[..self.outputs().len()].to_vec(),
             next_state: BlockState {
-                owner: self.owner.clone(),
+                owner: self.metadata.owner.clone(),
                 values,
             },
             trace_messages: events.trace_messages,
@@ -124,7 +138,7 @@ impl BlockEvalPlan<BlockEvalGraph> {
 
     /// Native source nodes and the roots of all port and register computations.
     pub fn graph(&self) -> &BlockEvalGraph {
-        &self.prepared.body
+        &self.body
     }
 
     /// Prepare the top graph and its retained child graphs in definition order.
@@ -148,23 +162,19 @@ impl BlockEvalPlan<BlockEvalGraph> {
     /// Get the event layout for the top graph or one of its retained
     /// definitions. Only block-local sites require instance-specific slots.
     /// Ordinary functions retain their package-wide identities.
-    pub fn event_layout(&self, name: &str) -> super::BlockEventLayout {
-        self.prepared
-            .event_layouts
-            .get(name)
-            .cloned()
-            .unwrap_or_default()
+    pub fn event_layout(&self, name: &str) -> BlockEventLayout {
+        self.event_layouts.get(name).cloned().unwrap_or_default()
     }
 
     /// Update indices relative to a retained child's graph results.
     pub fn callee_register_updates(&self, name: &str) -> Option<&[RegisterUpdate]> {
-        self.prepared.callee_updates.get(name).map(Vec::as_slice)
+        self.callee_updates.get(name).map(Vec::as_slice)
     }
 
     /// Pair each register's old-value parameter with each of its write-data
     /// fields in the cycle result. Independent ports have distinct fields.
     pub fn register_write_samples(&self) -> impl Iterator<Item = (NodeRef, usize)> + '_ {
-        self.write_samples(&self.prepared.body.params)
+        self.write_samples(&self.body.params)
     }
 }
 
@@ -186,50 +196,207 @@ impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
         Ok(())
     }
 
-    /// Bind state to this plan and index the original sites of runtime events.
+    /// Bind state to this plan and index only the sites that need translation
+    /// from projected event IDs to original block instances at runtime.
     fn new(prepared: Prepared<G>) -> Self {
-        let origin_by_id = prepared
-            .body
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| {
-                matches!(
-                    node.payload,
-                    NodePayload::Cover { .. }
-                        | NodePayload::ArrayIndex {
-                            assumed_in_bounds: true,
-                            ..
-                        }
-                        | NodePayload::ArrayUpdate {
-                            assumed_in_bounds: true,
-                            ..
-                        }
-                )
-            })
-            .map(|(i, node)| (node.text_id, i))
-            .collect();
-        Self {
-            prepared,
-            owner: Arc::new(()),
-            origin_by_id,
+        let mut event_sites = prepared.retained_covers;
+        for (node, origin) in prepared.body.nodes.iter().zip(&prepared.origins) {
+            if matches!(
+                node.payload,
+                NodePayload::Cover { .. }
+                    | NodePayload::ArrayIndex {
+                        assumed_in_bounds: true,
+                        ..
+                    }
+                    | NodePayload::ArrayUpdate {
+                        assumed_in_bounds: true,
+                        ..
+                    }
+            ) && let Some(origin) = origin
+            {
+                event_sites.insert(
+                    node.text_id,
+                    BlockEvalSite {
+                        instance: origin.instance.to_string(),
+                        node_text_id: origin.text_id,
+                    },
+                );
+            }
         }
+        Self {
+            body: prepared.body,
+            metadata: BlockMetadata {
+                inputs: prepared.inputs,
+                outputs: prepared.outputs,
+                registers: prepared.registers,
+                owner: Arc::new(()),
+                event_sites,
+            },
+            updates: prepared.updates,
+            origins: prepared.origins,
+            event_layouts: prepared.event_layouts,
+            callee_updates: prepared.callee_updates,
+        }
+    }
+
+    /// Drop the graph and compilation data, preserving compatibility with
+    /// register snapshots created before compilation.
+    pub fn into_metadata(self) -> BlockMetadata {
+        self.metadata
     }
 
     /// Data inputs in port order, including reset pins. The clock is implicit.
     pub fn inputs(&self) -> &[BlockEvalField] {
-        &self.prepared.inputs
+        self.metadata.inputs()
     }
 
     /// Outputs in port order.
     pub fn outputs(&self) -> &[BlockEvalField] {
-        &self.prepared.outputs
+        self.metadata.outputs()
     }
 
     /// Register layout in declaration order, followed by child instances in
     /// preorder.
     pub fn registers(&self) -> &[BlockEvalField] {
-        &self.prepared.registers
+        self.metadata.registers()
+    }
+
+    /// Initialize register state independently of synchronous reset values.
+    pub fn initial_state(&self, init: RegisterInit) -> Result<BlockState, BlockEvalError> {
+        self.metadata.initial_state(init)
+    }
+
+    /// One update for each register in public snapshot order. Reset, enable
+    /// and data indices refer to the corresponding cycle results.
+    pub fn register_updates(&self) -> &[RegisterUpdate] {
+        &self.updates
+    }
+
+    /// Reject register state originating from another preparation.
+    pub fn validate_state(&self, state: &BlockState) -> Result<(), BlockEvalError> {
+        self.metadata.validate_state(state)
+    }
+
+    /// Check input count, widths and aggregate shapes in port order.
+    pub fn validate_inputs(&self, inputs: &[IrValue]) -> Result<(), BlockEvalError> {
+        self.metadata.validate_inputs(inputs)
+    }
+
+    /// Wired reset constants in register order, suitable for preparing native
+    /// reset images.
+    pub fn reset_values(&self) -> impl Iterator<Item = Option<&IrValue>> {
+        self.updates
+            .iter()
+            .map(|update| update.reset.as_ref().map(|(_, _, value)| value))
+    }
+
+    /// Map cycle events to source sites and report any runtime failures before
+    /// writes.
+    pub fn check_events(
+        &self,
+        assertion_failures: Vec<AssertionFailure>,
+        assumption_failures: Vec<AssumptionFailure>,
+        trace_messages: Vec<TraceMessage>,
+        cover_counts: Vec<CoverCount>,
+    ) -> Result<BlockCycleEvents, BlockEvalError> {
+        self.metadata.check_events(
+            assertion_failures,
+            assumption_failures,
+            trace_messages,
+            cover_counts,
+        )
+    }
+
+    /// Precompute write selection when no control bit can change it.
+    /// Multiple writes always go through the ordinary conflict checks.
+    pub fn fixed_write_sources(&self) -> Option<Vec<BlockRegisterSource<'static>>> {
+        self.updates
+            .iter()
+            .map(|update| match (&update.reset, update.writes.as_slice()) {
+                (None, []) => Some(BlockRegisterSource::Hold),
+                (None, [write]) if write.enable.is_none() => {
+                    Some(BlockRegisterSource::Sample(write.data))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn write_samples<'a>(
+        &'a self,
+        params: &'a [NodeRef],
+    ) -> impl Iterator<Item = (NodeRef, usize)> + 'a {
+        params[self.inputs().len()..]
+            .iter()
+            .zip(&self.updates)
+            .flat_map(|(&old, update)| update.writes.iter().map(move |write| (old, write.data)))
+    }
+
+    /// Resolve all writes using reset and enable bits from the projected
+    /// result.
+    ///
+    /// The selection callback may run for early registers before a later
+    /// register reports a conflict. Write only into staged state and commit
+    /// it on success.
+    pub fn resolve_writes<'a>(
+        &'a self,
+        mut sample_bit: impl FnMut(usize) -> bool,
+        mut select: impl FnMut(usize, BlockRegisterSource<'a>),
+    ) -> Result<(), BlockEvalError> {
+        for index in 0..self.updates.len() {
+            select(index, self.resolve_write(index, &mut sample_bit)?);
+        }
+        Ok(())
+    }
+
+    /// Resolve one register's reset and enables from its sampled operands.
+    ///
+    /// The index must come from this plan's register list.
+    pub fn resolve_write(
+        &self,
+        index: usize,
+        mut sample_bit: impl FnMut(usize) -> bool,
+    ) -> Result<BlockRegisterSource<'_>, BlockEvalError> {
+        let update = &self.updates[index];
+        if let Some((sample, active_low, value)) = &update.reset
+            && sample_bit(*sample) != *active_low
+        {
+            return Ok(BlockRegisterSource::Reset(value));
+        }
+        let mut enabled: Option<&RegisterWrite> = None;
+        for write in &update.writes {
+            if write.enable.is_none_or(&mut sample_bit) {
+                if let Some(first) = enabled {
+                    return Err(BlockEvalError::ConflictingWrites {
+                        register: self.registers()[index].name.clone(),
+                        first: first.node_id,
+                        second: write.node_id,
+                    });
+                }
+                enabled = Some(write);
+            }
+        }
+        Ok(enabled.map_or(BlockRegisterSource::Hold, |write| {
+            BlockRegisterSource::Sample(write.data)
+        }))
+    }
+}
+
+impl BlockMetadata {
+    /// Data inputs in port order, including reset pins. The clock is implicit.
+    pub fn inputs(&self) -> &[BlockEvalField] {
+        &self.inputs
+    }
+
+    /// Outputs in port order.
+    pub fn outputs(&self) -> &[BlockEvalField] {
+        &self.outputs
+    }
+
+    /// Register layout in declaration order, followed by child instances in
+    /// preorder.
+    pub fn registers(&self) -> &[BlockEvalField] {
+        &self.registers
     }
 
     /// Create register state independent of each register's synchronous reset
@@ -259,12 +426,6 @@ impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
         })
     }
 
-    /// One update for each register in public snapshot order. Reset, enable
-    /// and data indices refer to the corresponding cycle results.
-    pub fn register_updates(&self) -> &[RegisterUpdate] {
-        &self.prepared.updates
-    }
-
     /// Reject register state originating from another preparation.
     pub fn validate_state(&self, state: &BlockState) -> Result<(), BlockEvalError> {
         if Arc::ptr_eq(&self.owner, &state.owner) {
@@ -277,15 +438,6 @@ impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
     /// Check input count, widths and aggregate shapes in port order.
     pub fn validate_inputs(&self, inputs: &[IrValue]) -> Result<(), BlockEvalError> {
         validate_values(BlockValueKind::Input, self.inputs(), inputs)
-    }
-
-    /// Wired reset constants in register order, suitable for preparing native
-    /// reset images.
-    pub fn reset_values(&self) -> impl Iterator<Item = Option<&IrValue>> {
-        self.prepared
-            .updates
-            .iter()
-            .map(|update| update.reset.as_ref().map(|(_, _, value)| value))
     }
 
     /// Map cycle events to source sites and report any runtime failures before
@@ -319,101 +471,15 @@ impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
         }
     }
 
-    /// Precompute write selection when no control bit can change it.
-    /// Multiple writes always go through the ordinary conflict checks.
-    pub fn fixed_write_sources(&self) -> Option<Vec<BlockRegisterSource<'static>>> {
-        self.prepared
-            .updates
-            .iter()
-            .map(|update| match (&update.reset, update.writes.as_slice()) {
-                (None, []) => Some(BlockRegisterSource::Hold),
-                (None, [write]) if write.enable.is_none() => {
-                    Some(BlockRegisterSource::Sample(write.data))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn write_samples<'a>(
-        &'a self,
-        params: &'a [NodeRef],
-    ) -> impl Iterator<Item = (NodeRef, usize)> + 'a {
-        params[self.inputs().len()..]
-            .iter()
-            .zip(&self.prepared.updates)
-            .flat_map(|(&old, update)| update.writes.iter().map(move |write| (old, write.data)))
-    }
-
-    /// Resolve all writes using reset and enable bits from the projected
-    /// result.
-    ///
-    /// The selection callback may run for early registers before a later
-    /// register reports a conflict. Write only into staged state and commit
-    /// it on success.
-    pub fn resolve_writes<'a>(
-        &'a self,
-        mut sample_bit: impl FnMut(usize) -> bool,
-        mut select: impl FnMut(usize, BlockRegisterSource<'a>),
-    ) -> Result<(), BlockEvalError> {
-        for index in 0..self.prepared.updates.len() {
-            select(index, self.resolve_write(index, &mut sample_bit)?);
-        }
-        Ok(())
-    }
-
-    /// Resolve one register's reset and enables from its sampled operands.
-    ///
-    /// The index must come from this plan's register list.
-    pub fn resolve_write(
-        &self,
-        index: usize,
-        mut sample_bit: impl FnMut(usize) -> bool,
-    ) -> Result<BlockRegisterSource<'_>, BlockEvalError> {
-        let update = &self.prepared.updates[index];
-        if let Some((sample, active_low, value)) = &update.reset
-            && sample_bit(*sample) != *active_low
-        {
-            return Ok(BlockRegisterSource::Reset(value));
-        }
-        let mut enabled: Option<&RegisterWrite> = None;
-        for write in &update.writes {
-            if write.enable.is_none_or(&mut sample_bit) {
-                if let Some(first) = enabled {
-                    return Err(BlockEvalError::ConflictingWrites {
-                        register: self.registers()[index].name.clone(),
-                        first: first.node_id,
-                        second: write.node_id,
-                    });
-                }
-                enabled = Some(write);
-            }
-        }
-        Ok(enabled.map_or(BlockRegisterSource::Hold, |write| {
-            BlockRegisterSource::Sample(write.data)
-        }))
-    }
-
-    /// Resolve a projected event back to its instance, retaining package IDs of
-    /// called functions.
+    /// Called functions retain their original package IDs.
     fn site(&self, id: usize) -> BlockEvalSite {
-        if let Some(site) = self.prepared.retained_covers.get(&id) {
-            return site.clone();
-        }
-        match self
-            .origin_by_id
+        self.event_sites
             .get(&id)
-            .and_then(|i| self.prepared.origins[*i].as_ref())
-        {
-            Some(origin) => BlockEvalSite {
-                instance: origin.instance.to_string(),
-                node_text_id: origin.text_id,
-            },
-            None => BlockEvalSite {
+            .cloned()
+            .unwrap_or_else(|| BlockEvalSite {
                 instance: String::new(),
                 node_text_id: id,
-            },
-        }
+            })
     }
 
     fn cover_counts(&self, counts: Vec<CoverCount>) -> Vec<BlockCoverCount> {
@@ -489,8 +555,62 @@ fn value_matches_type(value: &IrValue, ty: &Type) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block_eval::test_fixtures::{CALLED_COVER, MODELED_EXTERNAL, SIBLING_STATE};
+    use crate::block_eval::test_fixtures::{
+        CALLED_COVER, CHILD_BOUNDS, MODELED_EXTERNAL, SIBLING_STATE,
+    };
+    use crate::ir_eval::AssumptionFailureKind;
     use crate::ir_parser::Parser;
+
+    #[test]
+    fn metadata_keeps_snapshot_identity_and_child_sites_after_dropping_graph()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let package = Parser::new(CHILD_BOUNDS)
+            .parse_package()
+            .map_err(|e| e.to_string())?;
+        let plan = BlockEvalPlan::prepare_graph(&package, "parent")?;
+        let state = plan.initial_state(RegisterInit::AllZeros)?;
+        let projected_id = plan
+            .graph()
+            .nodes
+            .iter()
+            .find(|n| matches!(n.payload, NodePayload::ArrayIndex { .. }))
+            .expect("fixture contains one indexed read")
+            .text_id;
+        let other = BlockEvalPlan::prepare_graph(&package, "parent")?.into_metadata();
+        let metadata = plan.into_metadata();
+        drop(package);
+
+        metadata.validate_state(&state)?;
+        assert_eq!(
+            other.validate_state(&state),
+            Err(BlockEvalError::ForeignState)
+        );
+        assert_eq!(metadata.inputs()[1].name, "which");
+        assert_eq!(metadata.outputs()[0].name, "result");
+        assert_eq!(metadata.registers()[0].name, "child.r");
+        let err = metadata
+            .check_events(
+                vec![],
+                vec![AssumptionFailure {
+                    node_text_id: projected_id,
+                    kind: AssumptionFailureKind::ArrayIndexOutOfBounds,
+                }],
+                vec![],
+                vec![],
+            )
+            .unwrap_err();
+        let BlockEvalError::Runtime(failure) = err else {
+            panic!("expected a failed bounds assumption");
+        };
+        assert_eq!(
+            failure.assumption_failures[0].site,
+            BlockEvalSite {
+                instance: "child".into(),
+                node_text_id: 3,
+            }
+        );
+        Ok(())
+    }
 
     /// A policy can request calls even for tiny blocks. Only feedback
     /// should force their expansion.

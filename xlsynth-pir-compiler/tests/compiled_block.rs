@@ -332,6 +332,7 @@ fn instances_restore_typed_snapshots_and_reject_foreign_states() {
         .unwrap();
     let compiled = CompiledBlock::compile(&package, "pair").unwrap();
     let other = CompiledBlock::compile(&package, "pair").unwrap();
+    drop(package);
     let mut first = compiled
         .new_continuation(RegisterInit::Random { seed: 4 })
         .unwrap();

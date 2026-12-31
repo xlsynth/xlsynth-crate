@@ -9,7 +9,7 @@ use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir_opt::passes::ir_form_maps::is_map_candidate;
 
 use super::CompiledBlock;
-use crate::PirFunctionCompiler;
+use crate::CompiledFunction;
 
 /// Emit both calls for lane 0, then both for lane 1, etc. Only the chain
 /// carries a dependency from one lane to the next.
@@ -192,9 +192,9 @@ fn check_batched_byte_packing(use_updates: bool) -> Result<(), Box<dyn std::erro
     assert!(crate::is_batch_candidate_after_simplification(
         body.clone()
     )?);
-    let compiler = PirFunctionCompiler::compile_package(&package)?;
+    let compiler = CompiledFunction::compile_package(&package)?;
     if crate::batch::SUPPORTED {
-        assert_eq!(compiler.batched_sites, 64);
+        assert_eq!(compiler.code.batched_sites, 64);
     }
     let inputs = [IrValue::parse_typed("bits[512]:0xff807f0100")?];
     let top = package.get_top_fn().ok_or("missing top")?;
@@ -226,7 +226,7 @@ fn wave_boundaries_partial_vectors_and_scalar_fallback() {
         let block = CompiledBlock::compile(&package, "dut").unwrap();
         if crate::batch::SUPPORTED {
             assert_eq!(
-                block.compiler.batched_sites, sites,
+                block.code.batched_sites, sites,
                 "{width}-bit {op}, stages={stages}, chained={chain}"
             );
         }
@@ -253,9 +253,9 @@ fn form_maps_in_the_selected_function_even_when_it_is_not_top() {
     let mut package = package_with_reachable_callees(&package, plan.function()).unwrap();
     package.set_top_fn("mix").unwrap();
     let entry = plan.function();
-    let compiler = PirFunctionCompiler::compile_package_function(&package, &entry.name).unwrap();
+    let compiler = CompiledFunction::compile_package_function(&package, &entry.name).unwrap();
     if crate::batch::SUPPORTED {
-        assert_eq!(compiler.batched_sites, 128);
+        assert_eq!(compiler.code.batched_sites, 128);
     }
     let inputs = [IrValue::make_ubits(13, 0x1103).unwrap()];
     let expected = xlsynth_pir::ir_eval::eval_fn_in_package_value(&package, entry, &inputs);
@@ -283,10 +283,10 @@ fn simplify_callees_before_forming_block_and_function_maps()
     let block = CompiledBlock::compile(&package, "dut")?;
     let plan = BlockEvalPlan::prepare(&package, "dut")?;
     let functions = package_with_reachable_callees(&package, plan.function())?;
-    let compiler = PirFunctionCompiler::compile_package(&functions)?;
+    let compiler = CompiledFunction::compile_package(&functions)?;
     if crate::batch::SUPPORTED {
-        assert_eq!(block.compiler.batched_sites, 128);
-        assert_eq!(compiler.batched_sites, 128);
+        assert_eq!(block.code.batched_sites, 128);
+        assert_eq!(compiler.code.batched_sites, 128);
     }
     Ok(())
 }
@@ -320,9 +320,9 @@ top fn f(xs: bits[13][67] id=20) -> bits[13][67] {
 }"#,
     );
     let package = Parser::new(&ir).parse_and_validate_package().unwrap();
-    let compiler = PirFunctionCompiler::compile_package(&package).unwrap();
+    let compiler = CompiledFunction::compile_package(&package).unwrap();
     if crate::batch::SUPPORTED {
-        assert_eq!(compiler.batched_sites, 67);
+        assert_eq!(compiler.code.batched_sites, 67);
     }
     for seed in 0..8 {
         let elements: Vec<_> = (0..67)
@@ -347,13 +347,13 @@ fn map_reuses_array_storage_instead_of_per_invoke_scratch() {
     let ir = repeated_calls(13, 13, "sub", count, 5, false).unwrap();
     let package = Parser::new(&ir).parse_and_validate_package().unwrap();
     let block = CompiledBlock::compile(&package, "dut").unwrap();
-    assert_eq!(block.compiler.batched_sites, 2 * count);
+    assert_eq!(block.code.batched_sites, 2 * count);
     // Two waves of native u32 inputs and u16 results, one final concat,
     // plus one argument pointer and alignment padding per map.
     let arrays = 2 * count * (size_of::<u32>() + size_of::<u16>());
     let concat = (13 * count).div_ceil(64) * size_of::<u64>();
     let overhead = 2 * (size_of::<usize>() + size_of::<u64>());
-    let bytes = block.compiler.scratch_byte_count();
+    let bytes = block.abi.native.entry_scratch().byte_count;
     assert!(bytes <= arrays + concat + overhead, "used {bytes} bytes");
 }
 
@@ -376,7 +376,7 @@ top block dut(clk: clock, x: bits[64], y: bits[64], out: bits[64][2]) {
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
-    assert_eq!(code.compiler.scratch_byte_count(), 0);
+    assert_eq!(code.abi.native.entry_scratch().byte_count, 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[IrValue::make_ubits(64, 7)?, IrValue::make_ubits(64, 42)?])?;
     let xy = IrValue::parse_typed("[bits[64]:7, bits[64]:42]")?;
@@ -441,7 +441,7 @@ top block dut(clk: clock, x: bits[8], next: bits[8], prev: bits[8]) {
         .map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
     // Either uninlined tuple return would require a result buffer.
-    assert_eq!(code.compiler.scratch_byte_count(), 0);
+    assert_eq!(code.abi.native.entry_scratch().byte_count, 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let mut state = oracle.initial_state(RegisterInit::AllZeros)?;

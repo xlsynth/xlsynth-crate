@@ -11,7 +11,7 @@ use xlsynth_pir::ir::Fn;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_utils::operands;
-use xlsynth_pir_compiler::PirFunctionCompiler;
+use xlsynth_pir_compiler::CompiledFunction;
 
 const LARGE_FUNCTION_INSTRUCTION_COUNT: usize = 10_000;
 
@@ -213,8 +213,7 @@ fn compiles_and_executes_varied_ten_thousand_node_function() {
         LARGE_FUNCTION_INSTRUCTION_COUNT
     );
 
-    let compiler =
-        PirFunctionCompiler::compile(function).expect("large PIR function should compile");
+    let compiler = CompiledFunction::compile(function).expect("large PIR function should compile");
     for (x, y, index) in [
         (0_u64, 0_u64, 0_u64),
         (0x1234_5678_u64, 0x89ab_cdef_u64, 1_u64),
@@ -265,7 +264,7 @@ fn measure_varied_function_cranelift(instruction_count: usize, execution_count: 
     let timing = {
         let compilation_start = Instant::now();
         let compiler =
-            PirFunctionCompiler::compile(pir_function).expect("large PIR function should compile");
+            CompiledFunction::compile(pir_function).expect("large PIR function should compile");
         let compilation = compilation_start.elapsed();
         let _ = compiler
             .run_ir_values(&args)

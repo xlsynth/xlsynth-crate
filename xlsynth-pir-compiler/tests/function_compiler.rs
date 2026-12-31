@@ -5,23 +5,23 @@ use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::{IrBits, IrValue};
 use xlsynth_pir_compiler::{
-    CompilerError, ExecutionContext, ExecutionOptions, NativeTupleFieldLayout, NativeValueLayout,
-    PirFunctionCompiler, ScalarLayout, WideBitsLayout, lower_package_to_clif, lower_to_clif,
+    CompiledFunction, CompilerError, ExecutionContext, ExecutionOptions, NativeTupleFieldLayout,
+    NativeValueLayout, ScalarLayout, WideBitsLayout, lower_package_to_clif, lower_to_clif,
 };
 
-fn compile(ir: &str) -> PirFunctionCompiler {
+fn compile(ir: &str) -> CompiledFunction {
     let package = Parser::new(ir)
         .parse_and_validate_package()
         .expect("test PIR should parse and validate");
     let function = package.get_fn("f").expect("function f should exist");
-    PirFunctionCompiler::compile(function).expect("function should compile")
+    CompiledFunction::compile(function).expect("function should compile")
 }
 
-fn compile_package(ir: &str) -> PirFunctionCompiler {
+fn compile_package(ir: &str) -> CompiledFunction {
     let package = Parser::new(ir)
         .parse_and_validate_package()
         .expect("test PIR package should parse and validate");
-    PirFunctionCompiler::compile_package(&package).expect("package should compile")
+    CompiledFunction::compile_package(&package).expect("package should compile")
 }
 
 fn assert_matches_evaluator(ir: &str, argument_sets: &[Vec<IrValue>]) {
@@ -29,7 +29,7 @@ fn assert_matches_evaluator(ir: &str, argument_sets: &[Vec<IrValue>]) {
         .parse_and_validate_package()
         .expect("test PIR should parse and validate");
     let function = package.get_fn("f").expect("function f should exist");
-    let compiler = PirFunctionCompiler::compile(function).expect("function should compile");
+    let compiler = CompiledFunction::compile(function).expect("function should compile");
     for args in argument_sets {
         let expected = match eval_fn(function, args) {
             FnEvalResult::Success(success) => success.value,
@@ -98,7 +98,7 @@ fn f(x: bits[8] id=1, y: bits[7] id=2) -> bits[8] {
     )
     .parse_package()
     .expect("invalid semantics should still parse structurally");
-    let error = match PirFunctionCompiler::compile(package.get_fn("f").unwrap()) {
+    let error = match CompiledFunction::compile(package.get_fn("f").unwrap()) {
         Err(error) => error,
         Ok(_) => panic!("invalid XLS node semantics should not compile"),
     };
@@ -129,7 +129,7 @@ top fn f(x: bits[8] id=6) -> bits[8] {
     )
     .parse_and_validate_package()
     .unwrap();
-    let compiler = PirFunctionCompiler::compile_package(&package).unwrap();
+    let compiler = CompiledFunction::compile_package(&package).unwrap();
     assert_eq!(lower_package_to_clif(&package).unwrap().functions.len(), 1);
     assert_eq!(compiler.run_u64(&[41]).expect("execute"), 42);
     assert_eq!(compiler.scratch_byte_count(), 0);
@@ -249,7 +249,7 @@ top fn f(entries: (bits[1], bits[2], bits[16], bits[1])[4] id=16) -> (bits[1], b
         .parse_and_validate_package()
         .expect("test PIR package should parse and validate");
     let function = package.get_top_fn().expect("top function should exist");
-    let compiler = PirFunctionCompiler::compile_package(&package).expect("package should compile");
+    let compiler = CompiledFunction::compile_package(&package).expect("package should compile");
     let args = [IrValue::make_array(&[
         tuple(&[bits(1, 1), bits(2, 0), bits(16, 0), bits(1, 0)]),
         tuple(&[bits(1, 0), bits(2, 0), bits(16, 1), bits(1, 0)]),
@@ -303,7 +303,7 @@ top fn f() -> bits[8][4] {
     let helper = package
         .get_fn("helper")
         .expect("helper function should exist");
-    let helper_compiler = PirFunctionCompiler::compile_package_function(&package, "helper")
+    let helper_compiler = CompiledFunction::compile_package_function(&package, "helper")
         .expect("helper should compile");
     let helper_args = [bits(8, 0)];
     let helper_expected = match eval_fn_in_package(&package, helper, &helper_args) {
@@ -317,7 +317,7 @@ top fn f() -> bits[8][4] {
         helper_expected
     );
     let function = package.get_top_fn().expect("top function should exist");
-    let compiler = PirFunctionCompiler::compile_package(&package).expect("package should compile");
+    let compiler = CompiledFunction::compile_package(&package).expect("package should compile");
     let expected = match eval_fn_in_package(&package, function, &[]) {
         FnEvalResult::Success(success) => success.value,
         other => panic!("PIR evaluation failed: {other:?}"),
@@ -366,7 +366,7 @@ top fn f(init: bits[8][2] id=9, invariant: bits[8] id=10) -> bits[8][2] {
         .parse_and_validate_package()
         .expect("test PIR package should parse and validate");
     let function = package.get_top_fn().expect("top function should exist");
-    let compiler = PirFunctionCompiler::compile_package(&package).expect("package should compile");
+    let compiler = CompiledFunction::compile_package(&package).expect("package should compile");
     let args = [array(8, &[1, 20]), bits(8, 1)];
     let expected = match eval_fn_in_package(&package, function, &args) {
         FnEvalResult::Success(success) => success.value,
@@ -398,7 +398,7 @@ top fn f(init: bits[8][2][2] id=8) -> bits[8][2][2] {
         .parse_and_validate_package()
         .expect("test PIR package should parse and validate");
     let function = package.get_top_fn().expect("top function should exist");
-    let compiler = PirFunctionCompiler::compile_package(&package).expect("package should compile");
+    let compiler = CompiledFunction::compile_package(&package).expect("package should compile");
     let args = [IrValue::make_array(&[array(8, &[1, 2]), array(8, &[3, 4])])
         .expect("nested array should construct")];
     let expected = match eval_fn_in_package(&package, function, &args) {
@@ -432,7 +432,7 @@ top fn f(init: bits[9][4][1][3] id=5) -> bits[9][4][1][3] {
         .parse_and_validate_package()
         .expect("test PIR package should parse and validate");
     let function = package.get_top_fn().expect("top function should exist");
-    let compiler = PirFunctionCompiler::compile_package(&package).expect("package should compile");
+    let compiler = CompiledFunction::compile_package(&package).expect("package should compile");
     let args = [IrValue::make_array(&[
         IrValue::make_array(&[array(9, &[245, 114, 425, 213])])
             .expect("first nested array should construct"),
@@ -546,7 +546,7 @@ top fn f(rows: bits[4][2][3] id=8) -> (bits[73][2][3], bits[4][2][3]) {
 }
 "#;
     let package = Parser::new(ir).parse_and_validate_package().unwrap();
-    let compiler = PirFunctionCompiler::compile_package(&package).unwrap();
+    let compiler = CompiledFunction::compile_package(&package).unwrap();
     let input =
         IrValue::make_array(&[array(4, &[8, 7]), array(4, &[0, 15]), array(4, &[9, 2])]).unwrap();
     let args = [input];
@@ -953,7 +953,7 @@ fn f(x: bits[8] id=1, ok: bits[1] id=2, emit: bits[1] id=3) -> bits[8] {
         .parse_and_validate_package()
         .expect("test PIR should parse and validate");
     let function = package.get_fn("f").expect("function f should exist");
-    let compiler = PirFunctionCompiler::compile(function).expect("function should compile");
+    let compiler = CompiledFunction::compile(function).expect("function should compile");
 
     for args in [
         vec![bits(8, 0xa5), bits(1, 1), bits(1, 1)],
@@ -1078,7 +1078,7 @@ fn f(emit: bits[1] id=1) -> token {
         .parse_and_validate_package()
         .expect("test PIR should parse and validate");
     let function = package.get_fn("f").expect("function f should exist");
-    let compiler = PirFunctionCompiler::compile(function).expect("function should compile");
+    let compiler = CompiledFunction::compile(function).expect("function should compile");
     let args = vec![bits(1, 1)];
     let expected = match eval_fn(function, &args) {
         FnEvalResult::Success(success) => success,
@@ -1116,7 +1116,7 @@ fn f(x: bits[12] id=1, neg: bits[8] id=2) -> token {
         .parse_and_validate_package()
         .expect("test PIR should parse and validate");
     let function = package.get_fn("f").expect("function f should exist");
-    let compiler = PirFunctionCompiler::compile(function).expect("function should compile");
+    let compiler = CompiledFunction::compile(function).expect("function should compile");
     let args = vec![bits(12, 43), bits(8, 251)];
     let actual = compiler
         .run_ir_values_with_events(&args, ExecutionOptions::collect_all())
@@ -1239,7 +1239,7 @@ fn f(x: bits[8] id=1) -> bits[2] {
     .parse_package()
     .expect("unvalidated function should parse as PIR");
     let function = package.get_fn("f").expect("function f should exist");
-    let error = match PirFunctionCompiler::compile(function) {
+    let error = match CompiledFunction::compile(function) {
         Ok(_) => panic!("out-of-bounds bit_slice should not compile"),
         Err(error) => error,
     };
@@ -1580,7 +1580,7 @@ fn f(en: bits[1] id=1, a: bits[8][2] id=2, i: bits[2] id=3) -> bits[8] {
     .parse_and_validate_package()
     .unwrap();
     let function = package.get_fn("f").unwrap();
-    let compiler = PirFunctionCompiler::compile(function).unwrap();
+    let compiler = CompiledFunction::compile(function).unwrap();
     for (en, expected) in [(false, 0), (true, 29)] {
         let args = [IrValue::bool(en), array(8, &[17, 29]), bits(2, 3)];
         let FnEvalResult::Success(interpreted) = eval_fn(function, &args) else {

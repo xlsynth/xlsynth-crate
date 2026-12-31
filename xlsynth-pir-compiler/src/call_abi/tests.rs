@@ -13,21 +13,17 @@ use super::{
     InputSource, NativeArgument, OutputDestination, OutputLocation,
 };
 use crate::{
-    Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler,
-    capture_prepared_clif, compile_package_aot, plan_reachable_functions,
+    Body, CompiledFunction, CompilerError, ExecutionOptions, NodeSchedule, capture_prepared_clif,
+    compile_package_aot, plan_reachable_functions,
 };
 
 /// Skip call-site optimizations while using the normal signature and scratch
 /// plans.
-fn compile_retained(package: &Package) -> Result<PirFunctionCompiler, CompilerError> {
+fn compile_retained(package: &Package) -> Result<CompiledFunction, CompilerError> {
     let entry = package
         .get_top_fn()
         .expect("test package has a top function");
-    PirFunctionCompiler::compile_body(
-        Some(package),
-        Body::Function(entry),
-        NodeSchedule::PressureAware,
-    )
+    CompiledFunction::compile_prepared(package, entry, NodeSchedule::PressureAware)
 }
 
 #[test]
@@ -96,7 +92,7 @@ top fn f(seed: bits[5] id=14, data: bits[65] id=15, key: bits[64] id=16) -> bits
             *input,
             InputBuffer::Value {
                 source: InputSource::FunctionArgument(index),
-                requirements: (&plans.plans["f"].param_layouts[index]).into(),
+                requirements: (&top.layouts.params[index]).into(),
             }
         );
     }
@@ -351,6 +347,7 @@ top fn f(xs: bits[8][2] id=5, x: bits[8] id=6) -> (bits[8][2], bits[8]) {
     assert_eq!(&aot.result_layout, compiler.result_layout());
     assert_eq!(&aot.metadata, compiler.metadata());
     assert_eq!(aot.scratch_byte_count, clif.scratch_bytes);
+    assert_eq!(aot.scratch_byte_count, compiler.scratch_byte_count());
     assert_eq!(aot.scratch_alignment, compiler.scratch_alignment());
 
     let args = [
@@ -360,6 +357,7 @@ top fn f(xs: bits[8][2] id=5, x: bits[8] id=6) -> (bits[8][2], bits[8]) {
     let FnEvalResult::Success(expected) = eval_fn_in_package(&package, top, &args) else {
         panic!("evaluation failed");
     };
+    drop(package);
     assert_eq!(compiler.run_ir_values(&args)?, expected.value);
     Ok(())
 }
@@ -440,6 +438,12 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
         Ok(())
     };
     check(|f| f.parameters.swap(0, 1))?;
+    check(|f| {
+        let NativeArgument::OutputBuffer { requirements, .. } = &mut f.native.arguments[1] else {
+            panic!("expected an output buffer")
+        };
+        requirements.byte_count = 0;
+    })?;
     check(|f| f.result = OutputLocation::ByPointer(ArgumentId(usize::MAX)))?;
     check(|f| {
         let NativeArgument::InputTable(entries) = &mut f.native.arguments[0] else {

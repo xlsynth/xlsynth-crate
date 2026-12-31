@@ -10,7 +10,7 @@ use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{Fn, Package, PackageMember, Type};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package, eval_fn_in_package_value};
 use xlsynth_pir::ir_values::parse_ir_values_with_fields_and_limits;
-use xlsynth_pir_compiler::{ExecutionOptions, PirFunctionCompiler};
+use xlsynth_pir_compiler::{CompiledFunction, ExecutionOptions};
 
 use crate::ast::SourcePosition;
 use crate::lower::{AssertionCatalog, lower_with_imports};
@@ -73,7 +73,7 @@ impl AssertionCatalog {
     /// Enable the failure-only equality trace as well as assertion events.
     pub(crate) fn run_compiled(
         &self,
-        compiled: &PirFunctionCompiler,
+        compiled: &CompiledFunction,
         args: &[IrValue],
     ) -> Result<IrValue, FunctionError> {
         let result = compiled
@@ -107,7 +107,7 @@ pub enum FunctionEvalMode {
 /// The interpreter retains the package for calls. Native code owns its callees.
 enum Backend {
     PirInterp { package: Package, entry: usize },
-    Jit(Box<PirFunctionCompiler>),
+    Jit(Box<CompiledFunction>),
 }
 
 /// A concrete BX function prepared for repeated calls with typed IR arguments.
@@ -169,7 +169,7 @@ impl FunctionEvaluator {
             },
             FunctionEvalMode::Jit => {
                 let compiled =
-                    PirFunctionCompiler::compile_package_function(&lowered.package, &function.name)
+                    CompiledFunction::compile_package_function(&lowered.package, &function.name)
                         .map_err(|error| format!("cannot JIT function '{top}': {error}"))?;
                 Backend::Jit(Box::new(compiled))
             }

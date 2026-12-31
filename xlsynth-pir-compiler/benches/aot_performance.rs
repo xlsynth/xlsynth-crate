@@ -5,16 +5,16 @@ use std::time::Duration;
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use xlsynth_pir::ir_parser::Parser;
-use xlsynth_pir_compiler::{ExecutionContext, ExecutionOptions, PirFunctionCompiler};
+use xlsynth_pir_compiler::{CompiledFunction, ExecutionContext, ExecutionOptions};
 
-fn compile_top(ir_text: &str) -> PirFunctionCompiler {
+fn compile_top(ir_text: &str) -> CompiledFunction {
     let package = Parser::new(ir_text)
         .parse_and_validate_package()
         .expect("benchmark IR should parse and validate");
-    PirFunctionCompiler::compile_package(&package).expect("benchmark IR should compile")
+    CompiledFunction::compile_package(&package).expect("benchmark IR should compile")
 }
 
-fn scratch_storage(compiler: &PirFunctionCompiler) -> Vec<u64> {
+fn scratch_storage(compiler: &CompiledFunction) -> Vec<u64> {
     vec![
         0;
         compiler

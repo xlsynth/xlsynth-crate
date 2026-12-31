@@ -41,7 +41,7 @@ pub mod test_fixtures;
 
 pub use block_eval_graph_builder::{BlockEvalGraph, RegisterUpdate, Write as RegisterWrite};
 pub use events::{BlockEvent, BlockEventLayout};
-pub use plan::{BlockCycleEvents, BlockEvalPlan, BlockRegisterSource};
+pub use plan::{BlockCycleEvents, BlockEvalPlan, BlockMetadata, BlockRegisterSource};
 use std::fmt;
 use std::sync::Arc;
 
@@ -301,7 +301,6 @@ impl<'p> BlockEvaluator<'p> {
         if !instance.is_empty()
             && !self
                 .plan
-                .prepared
                 .origins
                 .iter()
                 .flatten()
@@ -311,7 +310,7 @@ impl<'p> BlockEvaluator<'p> {
         }
         let mut observer = BlockObserver {
             instance,
-            prepared: &self.plan.prepared,
+            plan: &self.plan,
             inner: observer,
         };
         self.step_impl(state, inputs, Some(&mut observer))

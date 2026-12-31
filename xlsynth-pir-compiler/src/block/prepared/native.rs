@@ -30,7 +30,7 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
     ) -> Result<Self, CompiledBlockError> {
         let mut padding = Vec::new();
         check_names::<I>(block.inputs(), "input")?;
-        for (field, layout) in I::FIELDS.iter().zip(block.compiler.param_layouts()) {
+        for (field, layout) in I::FIELDS.iter().zip(&block.abi.layouts.params) {
             if field
                 .offset
                 .checked_add(layout.byte_count())
@@ -46,7 +46,7 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
             .map_err(|_| mismatch(field))?;
         }
 
-        let initial = block.plan.initial_state(init)?;
+        let initial = block.metadata.initial_state(init)?;
         let state = block.native_continuation(&initial, ExecutionOptions::collect_all())?;
 
         // The sample tuple contains exactly the public output fields.

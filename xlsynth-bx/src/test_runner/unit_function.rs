@@ -10,7 +10,7 @@ use crate::function_eval::FunctionError;
 use crate::lower::AssertionCatalog;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{Fn, Package};
-use xlsynth_pir_compiler::PirFunctionCompiler;
+use xlsynth_pir_compiler::CompiledFunction;
 
 /// A unit test makes a single call with no arguments.
 pub(super) fn run(
@@ -27,7 +27,7 @@ pub(super) struct PreparedFunction<'a> {
     package: &'a Package,
     pub(super) function: &'a Fn,
     assertions: &'a AssertionCatalog,
-    compiled: Option<PirFunctionCompiler>,
+    compiled: Option<CompiledFunction>,
 }
 
 impl<'a> PreparedFunction<'a> {
@@ -50,8 +50,7 @@ impl<'a> PreparedFunction<'a> {
             tick: 0,
             error: ExecutionError::Runtime(message),
         })?;
-        let compiled = match PirFunctionCompiler::compile_package_function(package, &function.name)
-        {
+        let compiled = match CompiledFunction::compile_package_function(package, &function.name) {
             Ok(compiled) => Some(compiled),
             Err(error) if error.is_unsupported() => None,
             Err(error) => return Err(program.at_declaration(error.to_string())),
@@ -178,7 +177,7 @@ mod tests {
         let FnEvalResult::Failure(result) = eval_fn_in_package(package, f, &[]) else {
             panic!("expected a PIR assertion failure")
         };
-        let jit = PirFunctionCompiler::compile_package_function(package, &f.name)
+        let jit = CompiledFunction::compile_package_function(package, &f.name)
             .map_err(|e| e.to_string())?;
         let native = jit
             .run_ir_values_with_events(&[], ExecutionOptions::collect_all())

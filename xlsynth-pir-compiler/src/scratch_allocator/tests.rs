@@ -9,7 +9,7 @@ use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::ir_parser::Parser;
 
 use crate::fused_graph::FusedOp;
-use crate::{Body, NodeSchedule, PirFunctionCompiler, plan_reachable_functions};
+use crate::{Body, CompiledFunction, NodeSchedule, plan_reachable_functions};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -46,7 +46,11 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
     assert!(old_read < update);
     assert_eq!(plan.scratch_plan.reuse.len(), 2);
     assert_eq!(planned.scratch_byte_count, 2);
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
     assert_eq!(compiler.run_u64(&[42, 7, 0])?, 255);
     assert_eq!(compiler.run_u64(&[42, 7, 1])?, (!7u8 ^ 42) as u64);
     Ok(())
@@ -71,7 +75,11 @@ top fn f(x: bits[1] id=1, y: bits[1] id=2, i: bits[1] id=3) -> bits[1] {
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
     assert_eq!(planned.scratch_byte_count, 4);
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
     assert_eq!(compiler.run_u64(&[1, 0, 1])?, 1);
     Ok(())
 }
@@ -116,7 +124,11 @@ top fn f(x: bits[8] id=3, i: bits[1] id=4) -> bits[8][2][2] {
     assert_eq!(calls[0].output_offset, calls[1].output_offset);
     assert_ne!(calls[1].output_offset, calls[2].output_offset);
     assert_eq!(plan.scratch_plan.reuse.len(), 1);
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
     assert_eq!(
         compiler.run_ir_values(&[IrValue::make_ubits(8, 42)?, IrValue::bool(true)])?,
         IrValue::parse_typed("[[bits[8]:42, bits[8]:42], [bits[8]:213, bits[8]:213]]")?
@@ -156,7 +168,11 @@ top fn f(x: bits[2] id=1, y: bits[2] id=2, i: bits[1] id=3) -> bits[2] {
             .map(|&n| body.get_node(n).text_id)
             .collect();
         assert_eq!(updates, [6]);
-        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+        let compiler = CompiledFunction::compile_prepared(
+            &pkg,
+            body.as_function().expect("test top"),
+            schedule,
+        )?;
         assert_eq!(compiler.run_u64(&[0, 1, 0])?, 1);
     }
     Ok(())
@@ -185,7 +201,11 @@ top fn f(a: bits[8][2] id=1, b: bits[8][2] id=2, i: bits[1] id=3) -> bits[8] {
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
     assert_eq!(planned.scratch_byte_count, 8);
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
     assert_eq!(
         compiler.run_ir_values(&[
             IrValue::parse_typed("[bits[8]:17, bits[8]:29]")?,
@@ -214,7 +234,11 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> (bits[8], bits[8]
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
     assert_eq!(
         compiler.run_ir_values(&[
             IrValue::make_ubits(8, 17)?,
@@ -243,7 +267,11 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
     assert_eq!(compiler.scratch_byte_count(), 2);
     assert_eq!(compiler.run_u64(&[42, 17, 1])?, 42 ^ 17);
     Ok(())
@@ -269,7 +297,11 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
     let result = compiler.run_ir_values_with_events(
         &[
             IrValue::make_ubits(8, 42)?,
@@ -319,7 +351,11 @@ top fn f(large: bits[2][4] id=1, x: bits[2] id=2, y: bits[2] id=3, i: bits[1] id
             .map(|&n| body.get_node(n).text_id)
             .collect();
         assert_eq!(reused, [7]);
-        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+        let compiler = CompiledFunction::compile_prepared(
+            &pkg,
+            body.as_function().expect("test top"),
+            schedule,
+        )?;
         for (x, y, i, expected) in [(0, 1, false, 2), (1, 1, true, 3)] {
             assert_eq!(
                 compiler.run_ir_values(&[
@@ -355,7 +391,11 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
     for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
         let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
         assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
-        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+        let compiler = CompiledFunction::compile_prepared(
+            &pkg,
+            body.as_function().expect("test top"),
+            schedule,
+        )?;
         assert_eq!(compiler.run_u64(&[42, 17, 0])?, 17 ^ 84);
         assert_eq!(compiler.run_u64(&[42, 17, 1])?, 17 ^ 34);
     }
@@ -386,7 +426,11 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
     for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
-        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+        let compiler = CompiledFunction::compile_prepared(
+            &pkg,
+            body.as_function().expect("test top"),
+            schedule,
+        )?;
         let result = compiler.run_ir_values_with_events(
             &[
                 IrValue::make_ubits(8, 42)?,
@@ -431,8 +475,11 @@ top fn f(x: bits[8] id=10, i: bits[1] id=11) -> bits[8] {
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    let compiler =
-        PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::PressureAware)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::PressureAware,
+    )?;
     let result = compiler.run_ir_values_with_events(
         &[IrValue::make_ubits(8, 42)?, IrValue::bool(true)],
         crate::ExecutionOptions::collect_all(),
@@ -476,7 +523,11 @@ top fn f(x: bits[129] id=1, i: bits[8] id=2, v: bits[8] id=3) -> bits[129] {
             .collect();
         assert_eq!(reused, [7, 8]);
         assert_eq!(planned.scratch_byte_count, 24);
-        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+        let compiler = CompiledFunction::compile_prepared(
+            &pkg,
+            body.as_function().expect("test top"),
+            schedule,
+        )?;
         for start in [0, 62, 64, 127, 129, 255] {
             let args = [
                 IrValue::parse_typed("bits[129]:0x1_1234_5678_9abc_def0_fedc_ba98_7654_3210")?,
@@ -510,7 +561,11 @@ top fn f(x: bits[64] id=1) -> (bits[128], bits[128]) {
     let body = Body::Function(f);
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
     let args = [IrValue::make_ubits(64, 42)?];
     assert_eq!(
         compiler.run_ir_values(&args)?,
@@ -537,7 +592,11 @@ top fn f(x: bits[192] id=1, p: bits[1] id=2, start: bits[65] id=5) -> bits[192] 
     let body = Body::Function(f);
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
     for p in [false, true] {
         for start in [
             "0",
@@ -662,7 +721,11 @@ top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> 
                 }
             }
             assert_eq!(reuse, [(9, 5), (11, 9)]);
-            let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+            let compiler = CompiledFunction::compile_prepared(
+                &pkg,
+                body.as_function().expect("test top"),
+                schedule,
+            )?;
             for i in [0, 1, 2, 62, 63, 64, 125, 128, 129, 255] {
                 for (p, q) in [(false, false), (false, true), (true, false), (true, true)] {
                     let args = [
@@ -713,7 +776,7 @@ top fn f(x: bits[1] id=5, p: bits[1] id=6) -> bits[1][2] {
     };
     assert_eq!(write.predicate, f.params[1]);
     assert!(write.when_true);
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+    let compiler = CompiledFunction::compile_prepared(&pkg, f, schedule)?;
     for p in [false, true] {
         let args = [IrValue::bool(false), IrValue::bool(p)];
         let result =
@@ -749,7 +812,11 @@ top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8][2], bits[8][2]) {
     assert!(plan.order.iter().any(|&n| body.get_node(n).text_id == 6));
     assert!(!plan.graph.has_fusions());
     assert!(plan.scratch_plan.reuse.is_empty());
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
     for p in [false, true] {
         let args = [IrValue::make_ubits(8, 42)?, IrValue::bool(p)];
         assert_eq!(
@@ -792,7 +859,11 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[8] id=3, j: bits[8] id=4, p: 
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     let plan = &planned.plans["f"];
     assert!(!plan.graph.has_fusions());
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
     for p in [false, true] {
         let args = [
             IrValue::make_ubits(8, 0xa5)?,
@@ -843,7 +914,11 @@ top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8], bits[8][2]) {
     assert!(result.reads_operand_before_writing_destination(previous));
     assert!(!result.reads_operand_before_writing_destination(changed));
     assert!(plan.scratch_plan.reuse.is_empty());
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
     for p in [false, true] {
         let args = [IrValue::make_ubits(8, 42)?, IrValue::bool(p)];
         assert_eq!(
@@ -888,7 +963,7 @@ top fn f(old: bits[129] id=1, i: bits[8] id=2, p: bits[1] id=3, v: bits[1] id=4)
         };
         assert_eq!(write.predicate, top.params[2], "{select}");
         assert_eq!(write.when_true, when_true, "{select}");
-        let compiler = PirFunctionCompiler::compile_body(Some(&optimized), body, schedule)?;
+        let compiler = CompiledFunction::compile_prepared(&optimized, top, schedule)?;
         for i in [63, 64, 128, 129] {
             for p in [false, true] {
                 let args = [
@@ -929,8 +1004,11 @@ top fn f(x: bits[137] id=1, i: bits[65] id=2, p: bits[1] id=3, v: bits[71] id=4)
         FusedOp::ConditionalUpdate(_)
     ));
     assert_eq!(planned.scratch_byte_count, 0);
-    let compiler =
-        PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::PressureAware)?;
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::PressureAware,
+    )?;
     for p in [true, false] {
         for start in [
             "0",
@@ -979,7 +1057,7 @@ top fn f(x: bits[8] id=1, i: bits[1] id=2, y: bits[8] id=3) -> (bits[8][2], bits
         let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
         assert!(!planned.plans["f"].graph.has_fusions());
         assert_eq!(planned.scratch_byte_count, 2);
-        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+        let compiler = CompiledFunction::compile_prepared(&pkg, f, schedule)?;
         for i in [false, true] {
             let args = [
                 IrValue::make_ubits(8, 17)?,

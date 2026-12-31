@@ -7,9 +7,10 @@ use std::collections::HashMap;
 use xlsynth_pir::ir::NodeRef;
 
 use super::{
-    ArgumentId, BlockCallAbi, BufferRequirements, CallAbi, FunctionCallAbi, InputBuffer,
-    InputLocation, InputSource, NativeArgument, NativeCallAbi, NativeReturn, OutputDestination,
-    OutputField, OutputLocation, RegisterBufferLayout, RegisterField, RegisterStorage,
+    ArgumentId, BlockCallAbi, BufferRequirements, CallAbi, CallLayouts, FunctionCallAbi,
+    InputBuffer, InputLocation, InputSource, NativeArgument, NativeCallAbi, NativeReturn,
+    OutputDestination, OutputField, OutputLocation, RegisterBufferLayout, RegisterField,
+    RegisterStorage,
 };
 use crate::{FusedGraph, NativeValueLayout, PlannedFunction, block::LoweredBlock};
 
@@ -68,8 +69,7 @@ impl Convention {
 /// its locations and never needs the original graph to interpret them.
 pub(crate) struct CallAbiBuilder<'a> {
     pub graph: &'a FusedGraph<'a>,
-    pub params: &'a [NativeValueLayout],
-    pub result: &'a NativeValueLayout,
+    pub layouts: CallLayouts,
     /// All callees share the same base. Their offsets refer to the prefix
     /// allocated in callee-first order, including earlier siblings.
     pub scratch: BufferRequirements,
@@ -78,35 +78,39 @@ pub(crate) struct CallAbiBuilder<'a> {
 impl CallAbiBuilder<'_> {
     /// Exported entries take a pointer table, one result pointer, scratch
     /// and context. Stateful blocks also receive the next-state pointer.
-    pub fn build_entry(&self) -> CallAbi {
-        self.build(Convention::table(self.scratch))
+    pub fn build_entry(self) -> CallAbi {
+        let convention = Convention::table(self.scratch);
+        self.build(convention)
     }
 
     /// A shared map or loop body keeps its table ABI for ordinary invokes
     /// as well. Bound native stack arguments for designs with many ports.
     pub fn build_internal(
-        &self,
+        self,
         order: &[NodeRef],
         callees: &HashMap<String, PlannedFunction<'_>>,
         pointer_table_target: bool,
         needs_scratch: bool,
         has_events: bool,
     ) -> CallAbi {
-        let convention =
-            if pointer_table_target || self.params.len() > 64 || self.graph.is_ffi_function() {
-                Convention::table(self.scratch)
-            } else {
-                Convention::internal(
-                    self.graph,
-                    order,
-                    callees,
-                    self.scratch,
-                    needs_scratch,
-                    has_events,
-                )
-            };
+        let convention = if pointer_table_target
+            || self.layouts.params.len() > 64
+            || self.graph.is_ffi_function()
+        {
+            Convention::table(self.scratch)
+        } else {
+            Convention::internal(
+                self.graph,
+                order,
+                callees,
+                self.scratch,
+                needs_scratch,
+                has_events,
+            )
+        };
+        let block = self.graph.block();
         let mut abi = self.build(convention);
-        if let (Some(block), CallAbi::Block(callee)) = (self.graph.block(), &mut abi)
+        if let (Some(block), CallAbi::Block(callee)) = (block, &mut abi)
             && block.events.needs_event_base()
         {
             callee.native.push(NativeArgument::EventBase);
@@ -115,10 +119,10 @@ impl CallAbiBuilder<'_> {
     }
 
     /// Bind logical values to the selected native calling convention.
-    fn build(&self, convention: Convention) -> CallAbi {
+    fn build(self, convention: Convention) -> CallAbi {
         match self.graph.block() {
-            None => CallAbi::Function(build_function_abi(self.params, self.result, convention)),
-            Some(block) => CallAbi::Block(build_block_abi(block, convention)),
+            None => CallAbi::Function(build_function_abi(self.layouts, convention)),
+            Some(block) => CallAbi::Block(build_block_abi(block, self.layouts, convention)),
         }
     }
 }
@@ -198,13 +202,11 @@ impl NativeCallAbi {
 
 /// An internal function may return a single scalar. All other function
 /// results, including whole tuples, use one caller-supplied buffer.
-fn build_function_abi(
-    params: &[NativeValueLayout],
-    result: &NativeValueLayout,
-    convention: Convention,
-) -> FunctionCallAbi {
+fn build_function_abi(layouts: CallLayouts, convention: Convention) -> FunctionCallAbi {
     let mut native = NativeCallAbi::new(convention);
-    let parameters = params
+    let result = &layouts.result;
+    let parameters = layouts
+        .params
         .iter()
         .enumerate()
         .map(|(index, layout)| native.add_input(InputSource::FunctionArgument(index), layout))
@@ -226,6 +228,7 @@ fn build_function_abi(
     };
     native.add_resources(convention);
     FunctionCallAbi {
+        layouts,
         native,
         parameters,
         result,
@@ -255,9 +258,13 @@ fn register_bank(
 }
 
 /// Build both directions from the same register offsets and result fields.
-fn build_block_abi(block: &LoweredBlock, convention: Convention) -> BlockCallAbi {
+fn build_block_abi(
+    block: &LoweredBlock,
+    layouts: CallLayouts,
+    convention: Convention,
+) -> BlockCallAbi {
     let mut native = NativeCallAbi::new(convention);
-    let (ports, banks) = block.param_layouts.split_at(block.input_count);
+    let (ports, banks) = layouts.params.split_at(block.input_count);
     let input_ports = ports
         .iter()
         .enumerate()
@@ -276,7 +283,7 @@ fn build_block_abi(block: &LoweredBlock, convention: Convention) -> BlockCallAbi
         let current = native.add_buffer(InputBuffer::CurrentState(bank.clone()));
         (current, bank)
     });
-    let output_ports = native.add_block_results(&block.result_layout);
+    let output_ports = native.add_block_results(&layouts.result);
     native.add_resources(convention);
     let mut registers = Vec::with_capacity(block.registers.len());
     if let Some((current, bank)) = state {
@@ -298,6 +305,7 @@ fn build_block_abi(block: &LoweredBlock, convention: Convention) -> BlockCallAbi
         }
     }
     BlockCallAbi {
+        layouts,
         native,
         input_ports,
         output_ports,

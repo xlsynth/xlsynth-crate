@@ -3,7 +3,7 @@
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
-use xlsynth_pir_compiler::PirFunctionCompiler;
+use xlsynth_pir_compiler::CompiledFunction;
 
 /// Checks storage-view results against both explicit values and the
 /// interpreter.
@@ -14,7 +14,7 @@ fn assert_result(ir: &str, expected: IrValue) {
         panic!("storage-view example must evaluate successfully");
     };
     assert_eq!(interpreted.value, expected);
-    let compiler = PirFunctionCompiler::compile_package(&package).unwrap();
+    let compiler = CompiledFunction::compile_package(&package).unwrap();
     assert_eq!(compiler.run_ir_values(&[]).unwrap(), expected, "{ir}");
 }
 

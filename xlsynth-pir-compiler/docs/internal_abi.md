@@ -102,3 +102,16 @@ in callee-first order. The entry also accounts for any memoization storage.
 [Cranelift lowering](../src/call_abi/lowering.rs) declares the native
 signature, assembles calls, and binds parameters and stores using those
 locations. JIT and AOT compilation use the same descriptors.
+
+## Compiled objects
+
+`CompiledFunction` and `CompiledBlock` each own a `CompiledCode` and the
+entry's typed ABI. The code owns executable memory, read-only literals and
+the event metadata shared by every invocation. The ABI owns the native
+value layouts used to marshal inputs and results. Scratch requirements come
+from its scratch argument, including any memoization space.
+
+Compilation discards the callee plans and PIR graphs after emission. A
+compiled block also keeps its port and register descriptions, snapshot
+identity and diagnostic sites in `BlockMetadata`. Each continuation borrows
+the compiled object and owns independent mutable execution state.

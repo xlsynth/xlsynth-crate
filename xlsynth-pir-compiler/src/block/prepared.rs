@@ -86,7 +86,7 @@ struct Registers {
 impl Registers {
     /// Encode a validated snapshot using the compiled block's register layout.
     fn from_block_state(state: &BlockState, block: &CompiledBlock) -> Result<Self, CompilerError> {
-        let mut layouts = block.compiler.param_layouts()[block.inputs().len()..].iter();
+        let mut layouts = block.abi.layouts.params[block.inputs().len()..].iter();
         let mut allocate = || {
             layouts
                 .next()
@@ -108,7 +108,8 @@ impl Registers {
             let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut storage.words);
             let dest = &mut bytes[field.offset..field.offset + field.layout.byte_count()];
             // SAFETY: each field's absolute offset respects its alignment
-            // within the native tuple. The state was validated by the plan.
+            // within the native tuple. The state was validated against the
+            // block metadata.
             unsafe { write_ir_value_to_native(dest.as_mut_ptr(), &field.layout, value)? };
         }
         Ok(Self { current, in_place })
@@ -130,7 +131,7 @@ impl CompiledBlock {
         init: RegisterInit,
         options: ExecutionOptions,
     ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
-        let state = self.plan.initial_state(init)?;
+        let state = self.metadata.initial_state(init)?;
         self.continuation_from_state(&state, options)
     }
 
@@ -141,7 +142,7 @@ impl CompiledBlock {
         options: ExecutionOptions,
     ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
         let mut continuation = self.native_continuation(state, options)?;
-        let inputs = &self.compiler.param_layouts()[..self.inputs().len()];
+        let inputs = &self.abi.layouts.params[..self.inputs().len()];
         continuation.inputs = inputs.iter().map(NativeValueStorage::zeroed).collect();
         Ok(continuation)
     }
@@ -152,28 +153,29 @@ impl CompiledBlock {
         state: &BlockState,
         options: ExecutionOptions,
     ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
-        let compiler = &self.compiler;
+        let layouts = &self.abi.layouts;
         let registers = Registers::from_block_state(state, self)?;
         let next = NativeValueStorage {
             words: vec![0; registers.current.words.len()],
         };
-        let NativeValueLayout::Tuple { fields, .. } = compiler.result_layout() else {
+        let NativeValueLayout::Tuple { fields, .. } = &layouts.result else {
             return Err(
                 CompilerError::InvalidFunction("invalid native output layout".into()).into(),
             );
         };
+        let scratch_bytes = self.abi.native.entry_scratch().byte_count;
         Ok(BlockContinuation {
             block: self,
             inputs: Vec::new(),
             registers,
             next,
             working: NativeValueStorage { words: Vec::new() },
-            samples: NativeValueStorage::zeroed(compiler.result_layout()),
-            last_samples: NativeValueStorage::zeroed(compiler.result_layout()),
+            samples: NativeValueStorage::zeroed(&layouts.result),
+            last_samples: NativeValueStorage::zeroed(&layouts.result),
             fields,
-            scratch: vec![0; compiler.scratch_byte_count().div_ceil(size_of::<u64>())],
-            pointers: vec![ptr::null(); compiler.param_layouts().len()],
-            context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
+            scratch: vec![0; scratch_bytes.div_ceil(size_of::<u64>())],
+            pointers: vec![ptr::null(); layouts.params.len()],
+            context: ExecutionContext::new_in_execution_order(&self.code.metadata, options),
             has_outputs: false,
             edge: EdgeState::Ready,
             idle_inputs: None,
@@ -183,7 +185,7 @@ impl CompiledBlock {
     /// Binds one name per data input. Subsequent ticks take values in this
     /// order.
     pub fn bind_inputs(&self, names: &[&str]) -> Result<BlockInputBinding<'_>, CompiledBlockError> {
-        let inputs = self.plan.inputs();
+        let inputs = self.metadata.inputs();
         let mut indices = Vec::with_capacity(names.len());
         let mut seen = vec![false; inputs.len()];
         for name in names {
@@ -218,7 +220,7 @@ impl CompiledBlock {
     /// block.
     pub fn bind_output(&self, name: &str) -> Result<BlockOutputPort<'_>, CompiledBlockError> {
         let index = self
-            .plan
+            .metadata
             .outputs()
             .iter()
             .position(|port| port.name == name)
@@ -322,15 +324,14 @@ impl BlockContinuation<'_> {
             }
             .into());
         }
-        let compiler = &self.block.compiler;
         for (value, index) in inputs.iter().zip(order) {
-            self.block.plan.inputs()[index].validate(BlockValueKind::Input, value)?;
+            self.block.metadata.inputs()[index].validate(BlockValueKind::Input, value)?;
             // SAFETY: the storage was sized and aligned for this exact layout,
             // and the port validation checks the complete PIR type.
             unsafe {
                 write_ir_value_to_native(
                     self.inputs[index].as_mut_ptr(),
-                    &compiler.param_layouts()[index],
+                    &self.block.abi.layouts.params[index],
                     value,
                 )?;
             }
@@ -346,7 +347,6 @@ impl BlockContinuation<'_> {
     /// Each data pointer must remain valid for its aligned, initialized
     /// native layout until this call returns, disjoint from all writes.
     unsafe fn evaluate_native(&mut self, mode: Evaluation) -> Result<(), CompiledBlockError> {
-        let compiler = &self.block.compiler;
         // A successful tick swaps current and next. Restore can replace
         // both input allocations, so always refresh their base addresses.
         let mut state_args = self.pointers[self.block.inputs().len()..].iter_mut();
@@ -374,13 +374,17 @@ impl BlockContinuation<'_> {
         // layouts. The drives, register banks, outputs and scratch are
         // disjoint and live for the entire call.
         unsafe {
-            compiler.run_native_entry(
-                &self.pointers,
-                self.samples.as_mut_ptr(),
-                self.scratch.as_mut_ptr().cast(),
-                self.scratch.len() * size_of::<u64>(),
+            self.block.code.run_native_entry(
+                &self.block.abi.layouts,
+                self.block.abi.native.entry_scratch(),
+                crate::NativeBuffers {
+                    inputs: &self.pointers,
+                    output: self.samples.as_mut_ptr(),
+                    scratch: self.scratch.as_mut_ptr().cast(),
+                    scratch_byte_count: self.scratch.len() * size_of::<u64>(),
+                    next,
+                },
                 &mut self.context,
-                next,
             )?;
         }
         Ok(())
@@ -448,7 +452,7 @@ impl BlockContinuation<'_> {
 
     /// Reads an owned, typed output from the last successful tick or settle.
     pub fn output(&self, index: usize) -> Result<IrValue, CompiledBlockError> {
-        if index >= self.block.plan.outputs().len() {
+        if index >= self.block.metadata.outputs().len() {
             return Err(CompilerError::InvalidArgument(format!(
                 "invalid block output index {index}"
             ))
@@ -498,7 +502,7 @@ impl BlockContinuation<'_> {
         }
         Ok(self
             .block
-            .plan
+            .metadata
             .initial_state(RegisterInit::Supplied(values))?)
     }
 
@@ -509,7 +513,7 @@ impl BlockContinuation<'_> {
         if self.edge == EdgeState::Settled {
             self.edge = EdgeState::Ready;
         }
-        self.block.plan.validate_state(state)?;
+        self.block.metadata.validate_state(state)?;
         self.registers = Registers::from_block_state(state, self.block)?;
         self.edge = EdgeState::Ready;
         self.idle_inputs = None;

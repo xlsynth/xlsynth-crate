@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
-use xlsynth_pir_compiler::{PirFunctionCompiler, ScalarLayout};
+use xlsynth_pir_compiler::{CompiledFunction, ScalarLayout};
 
 const SAMPLE_COUNT: usize = 10;
 
@@ -95,7 +95,7 @@ fn compiler_matches_pir_evaluator_on_ten_smallest_external_ir_samples() {
         let function = package
             .get_top_fn()
             .unwrap_or_else(|| panic!("{} has no top function", path.display()));
-        let compiler = PirFunctionCompiler::compile(function)
+        let compiler = CompiledFunction::compile(function)
             .unwrap_or_else(|error| panic!("failed to compile {}: {error}", path.display()));
         let scalar_param_layouts = compiler
             .param_layouts()

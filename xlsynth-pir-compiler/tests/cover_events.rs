@@ -5,7 +5,7 @@
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
-use xlsynth_pir_compiler::{ExecutionOptions, PirFunctionCompiler};
+use xlsynth_pir_compiler::{CompiledFunction, ExecutionOptions};
 
 /// Checks exact cover-site membership and counts against both the contract and
 /// PIR.
@@ -15,7 +15,7 @@ fn assert_cover_counts(ir: &str, args: &[IrValue], expected: &[(usize, &str, u64
     let FnEvalResult::Success(interpreted) = eval_fn_in_package(&package, function, args) else {
         panic!("cover-only package must evaluate without failures");
     };
-    let compiled = PirFunctionCompiler::compile_package(&package).unwrap();
+    let compiled = CompiledFunction::compile_package(&package).unwrap();
     let actual = compiled
         .run_ir_values_with_events(args, ExecutionOptions::collect_all())
         .unwrap();
