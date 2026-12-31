@@ -110,6 +110,16 @@ impl<'src> DeclarationRef<'src> {
         self.spans.extent.clone()
     }
 
+    /// A local cannot be referenced outside its enclosing declaration.
+    /// Its exact scope within that declaration can be disjoint.
+    pub(crate) fn local_reference_extent(self) -> Option<Range<usize>> {
+        if self.form() != DeclarationForm::Binding {
+            return None;
+        }
+        let parent = self.name.source.name(self.spans.parent?).declaration()?;
+        Some(parent.extent())
+    }
+
     /// Borrow the exact header, which may end partway through a `>>` token.
     pub fn signature(self) -> &'src str {
         let span = self.spans.signature;
@@ -177,6 +187,8 @@ pub enum SourceBinding<'src> {
 struct DeclaredMembers {
     fields_and_variants: BTreeMap<String, usize>,
     methods: BTreeMap<String, usize>,
+    /// Written impl keywords, including blocks with no methods.
+    impls: Vec<usize>,
 }
 
 /// The part of a BX parse needed to build [`SourceBindings`] later. The
@@ -382,6 +394,7 @@ impl SourceBindings {
                     if let Some(target) = decl.annotation
                         && let Some(&name) = structs.get(word(target))
                     {
+                        members.entry(name).or_default().impls.push(id);
                         impl_scopes.push(BindingScope {
                             name,
                             extent: target + 1..decl.extent.end,
@@ -490,6 +503,27 @@ impl SourceBindings {
             .filter_map(|i| self.name_for_token(i))
     }
 
+    /// Include both `packets` and `bus` in `use packets as bus;`, but not a
+    /// separate import with the same final path component.
+    pub(crate) fn import_references(&self, token: usize) -> impl Iterator<Item = NameRef<'_>> {
+        let local = self.name(token);
+        let leaf = self
+            .locations
+            .uses
+            .get(&token)
+            .and_then(|path| path.last().copied())
+            .or_else(|| self.locations.imports.get(&token)?.clone().next_back())
+            .unwrap_or(token);
+        let original = self.word(leaf);
+        self.matching_names(move |word| word == local.text() || word == original)
+            .filter(move |candidate| {
+                matches!(
+                    candidate.binding(),
+                    Some(SourceBinding::Imported { name, .. }) if name == local
+                )
+            })
+    }
+
     /// Look up a module-level definition, including a qualified extern.
     pub fn global(&self, name: &str) -> Option<NameRef<'_>> {
         self.globals.get(name).map(|&i| self.name(i))
@@ -542,6 +576,18 @@ impl<'src> NameRef<'src> {
     pub fn declared_method(self, name: &str) -> Option<Self> {
         let members = self.source.members.get(&self.token)?;
         Some(self.source.name(*members.methods.get(name)?))
+    }
+
+    /// Written impl blocks for this struct declaration, in source order.
+    /// Resolve uses and aliases with
+    /// [`crate::SourceQueries::type_definition_at`] first.
+    pub fn implementations(self) -> impl Iterator<Item = DeclarationRef<'src>> + 'src {
+        self.source
+            .members
+            .get(&self.token)
+            .into_iter()
+            .flat_map(|members| &members.impls)
+            .filter_map(move |&token| self.source.name(token).declaration())
     }
 
     /// The nominal name written in a declaration's type or return type.

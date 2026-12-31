@@ -261,6 +261,52 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
         self.resolve(file, name, 0)
     }
 
+    /// Find occurrences of the selected binding in one file and checking
+    /// root, including its declaration when present in that file.
+    pub fn references_in_file<'src>(
+        &mut self,
+        file: &'src Arc<P::File>,
+        name: NameRef<'_>,
+    ) -> Option<Vec<NameRef<'src>>> {
+        let source = file.bindings();
+        if !name.belongs_to(source) {
+            return None;
+        }
+
+        // A module has no declaration in the destination file. Its local
+        // binding is enough even if the imported file is missing or broken.
+        if let Some(SourceBinding::Imported {
+            name: local,
+            import,
+        }) = name.binding()
+            && self
+                .provider
+                .resolve_import(file, local, import)
+                .is_none_or(|resolved| resolved.member.is_none())
+        {
+            return Some(source.import_references(local.name_token()).collect());
+        }
+
+        let target = self.resolve(file, name, 0)?;
+        // Don't resolve every `x` in unrelated functions for a parameter
+        // highlight. Only reuse token bounds from this exact parse.
+        let extent = target
+            .name()
+            .filter(|decl| decl.belongs_to(source))
+            .and_then(|decl| decl.declaration()?.local_reference_extent());
+        Some(
+            target
+                .reference_candidates(source)
+                .filter(|candidate| {
+                    extent
+                        .as_ref()
+                        .is_none_or(|r| r.contains(&candidate.name_token()))
+                })
+                .filter(|&candidate| self.refers_to(file, candidate, &target))
+                .collect(),
+        )
+    }
+
     /// Does this occurrence resolve to the given declaration in this root?
     /// The target may come from a different root's parse of the same source.
     /// A declaration counts as its own reference; a module has no declaration.

@@ -107,6 +107,12 @@ fn first(xs: bus::Packet[2]) -> bus::Leaf { xs[0].item }"#;
     assert!(!target.may_be_referenced_in(text));
     assert!(target.reference_candidates(&root.bindings).next().is_none());
     assert!(!syntax.refers_to(&root, module, &target));
+    // The file's own import binding is still meaningful for local queries.
+    let uses = syntax.references_in_file(&root, module).unwrap();
+    assert_eq!(
+        uses.iter().map(|name| name.text()).collect::<Vec<_>>(),
+        ["packets", "bus", "bus", "bus"]
+    );
     assert!(syntax.type_definition_at(&root, module).is_none());
     assert!(syntax.definition_at(&root, item).is_none());
     assert!(syntax.type_definition_at(&root, item).is_none());
@@ -138,6 +144,30 @@ fn first(xs: bus::Packet[2]) -> bus::Leaf { xs[0].item }"#;
     let written = root.bindings.occurrences("Packet").next().unwrap();
     let target = checked.definition_at(&root, written).unwrap();
     assert!(target.name() == reparsed.bindings.global("Packet"));
+    Ok(())
+}
+
+#[test]
+fn local_references_respect_disjoint_loop_scopes_and_enclosing_functions() -> Result<(), String> {
+    let text = r#"fn f(a: u8) -> u8 {
+    for (i, a): (u32, uN[u32:(uN[a]:8)]) in u32:0..u32:2 { a }(a)
+}
+fn g(a: u8) -> u8 { a }"#;
+    let path = Path::new("root.bx");
+    let root = Arc::new(File {
+        path: path.to_owned(),
+        bindings: SourceBindings::from_bx(text, &parse_module_with_locations(text))?,
+    });
+    let mut sources = Sources {
+        root: Arc::clone(&root),
+        imports: BTreeMap::new(),
+    };
+    let mut syntax = SourceQueries::new(&mut sources, None);
+    let a: Vec<_> = root.bindings.occurrences("a").collect();
+    // The loop binder is visible in the annotation and body but not the seed.
+    assert!(syntax.references_in_file(&root, a[3]).unwrap() == a[1..4]);
+    assert!(syntax.references_in_file(&root, a[4]).unwrap() == [a[0], a[4]]);
+    assert!(syntax.references_in_file(&root, a[5]).unwrap() == a[5..]);
     Ok(())
 }
 

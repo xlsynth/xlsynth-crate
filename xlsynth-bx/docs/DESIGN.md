@@ -101,7 +101,9 @@ but does not resolve uses. The same queries work on a parsed prefix.
 
 Iteration and lookup answer different questions. Two `impl Packet` blocks
 are separate items with their own `children()`, even though both contribute
-methods to `Packet`. Duplicate fields remain separate in the written order.
+methods to `Packet`. On the struct declaration, `NameRef::implementations()`
+returns both blocks in source order, including any without methods.
+Duplicate fields remain separate in the written order.
 Parameters and locals are not members. The language server maps these
 source forms to document symbols and formats signatures for hover.
 
@@ -170,6 +172,11 @@ information it can follow `copy` to the method's return type, including
 through an imported alias. The result retains the destination file; its
 `name()` borrows from that parse. An import of a whole module has a file
 but no declared name or type definition.
+
+`SourceQueries::references_in_file` uses the same root to match the
+declaration and its uses in the current file. For a whole module it matches
+the local import binding instead. In `use packets as bus;`, selecting
+`packets` or `bus` highlights both names and uses of that alias.
 
 ### Checked binding types and member selections
 

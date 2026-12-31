@@ -11,11 +11,13 @@ use std::sync::Arc;
 
 use lsp_server::{ErrorCode, Request, Response};
 use lsp_types::request::{
-    DocumentSymbolRequest, GotoDefinition, GotoTypeDefinition, HoverRequest, References,
-    Request as _,
+    DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition,
+    GotoImplementation, GotoTypeDefinition, HoverRequest, References, Request as _,
+    SelectionRangeRequest,
 };
 use lsp_types::{
-    DocumentSymbolParams, Location, Range, ReferenceParams, TextDocumentPositionParams, Url,
+    DocumentHighlight, DocumentSymbolParams, FoldingRangeParams, Location, Range, ReferenceParams,
+    SelectionRangeParams, TextDocumentPositionParams, Url,
 };
 use serde_json::json;
 use walkdir::WalkDir;
@@ -33,10 +35,10 @@ type Target = DefinitionTarget<Source>;
 fn location(target: &Target) -> Option<Location> {
     let file = target.file();
     let uri = Url::from_file_path(&file.path).ok()?;
-    let range = target.name().map_or_else(Range::default, |name| {
-        let i = name.name_token();
-        file.range(i..i + 1)
-    });
+    let range = target
+        .name()
+        .map(|name| file.token_range(name.name_token()))
+        .unwrap_or_default();
     Some(Location::new(uri, range))
 }
 
@@ -81,6 +83,19 @@ impl Workspace {
                         .open(&p.text_document.uri)
                         .map(|file| file.document_symbols())
                 }),
+            FoldingRangeRequest::METHOD => serde_json::from_value::<FoldingRangeParams>(params)
+                .map(|p| {
+                    let file = lookup.open(&p.text_document.uri)?;
+                    Some(json!(file.folding_ranges()))
+                }),
+            SelectionRangeRequest::METHOD => serde_json::from_value::<SelectionRangeParams>(params)
+                .map(|p| {
+                    let file = lookup.open(&p.text_document.uri)?;
+                    Some(json!(file.selection_ranges(&p.positions)))
+                }),
+            DocumentHighlightRequest::METHOD => {
+                serde_json::from_value(params).map(|p| Some(json!(lookup.highlights(p)?)))
+            }
             References::METHOD => serde_json::from_value::<ReferenceParams>(params).map(|p| {
                 let (target, _) = lookup.selection(p.text_document_position)?;
                 Some(json!(lookup.references(
@@ -94,10 +109,21 @@ impl Workspace {
                 Some(json!(location(&target)?))
             }),
             GotoTypeDefinition::METHOD => serde_json::from_value(params).map(|p| {
-                let (file, i) = lookup.occurrence(p)?;
-                let name = file.bindings().name_for_token(i)?;
-                let ty = lookup.queries().type_definition_at(&file, name)?;
+                let ty = lookup.type_definition(p)?;
                 Some(json!(location(&ty)?))
+            }),
+            GotoImplementation::METHOD => serde_json::from_value(params).map(|p| {
+                let ty = lookup.type_definition(p)?;
+                let file = ty.file();
+                let uri = Url::from_file_path(&file.path).ok()?;
+                let locations: Vec<_> = ty
+                    .name()?
+                    .implementations()
+                    .map(|item| {
+                        Location::new(uri.clone(), file.token_range(item.name().name_token()))
+                    })
+                    .collect();
+                Some(json!(locations))
             }),
             HoverRequest::METHOD => serde_json::from_value(params).map(|p| {
                 let (target, range) = lookup.selection(p)?;
@@ -176,7 +202,31 @@ impl Lookup<'_> {
         let (file, i) = self.occurrence(p)?;
         let name = file.bindings().name_for_token(i)?;
         let target = self.queries().definition_at(&file, name)?;
-        Some((target, file.range(i..i + 1)))
+        Some((target, file.token_range(i)))
+    }
+
+    /// Resolve the same type for navigation to its declaration or its impls.
+    fn type_definition(&mut self, p: TextDocumentPositionParams) -> Option<Target> {
+        let (file, i) = self.occurrence(p)?;
+        let name = file.bindings().name_for_token(i)?;
+        self.queries().type_definition_at(&file, name)
+    }
+
+    /// Match references in the requesting buffer and its own checking root
+    /// only. Moving the cursor must not launch a workspace search.
+    fn highlights(&mut self, p: TextDocumentPositionParams) -> Option<Vec<DocumentHighlight>> {
+        let (file, i) = self.occurrence(p)?;
+        let name = file.bindings().name_for_token(i)?;
+        let names = self.queries().references_in_file(&file, name)?;
+        Some(
+            names
+                .into_iter()
+                .map(|name| DocumentHighlight {
+                    range: file.token_range(name.name_token()),
+                    kind: None,
+                })
+                .collect(),
+        )
     }
 
     /// Prefer the parse from the requesting root's check. A disk import can
@@ -337,8 +387,10 @@ impl Lookup<'_> {
                 }
             }
             for name in matches.names() {
-                let i = name.name_token();
-                locations.push(Location::new(uri.clone(), file.range(i..i + 1)));
+                locations.push(Location::new(
+                    uri.clone(),
+                    file.token_range(name.name_token()),
+                ));
             }
         }
         locations

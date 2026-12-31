@@ -250,6 +250,28 @@ impl A { fn copy(self) -> Self { self } }"#;
 }
 
 #[test]
+fn implementations_preserve_empty_and_unfinished_blocks_in_source_order() -> Result<(), String> {
+    let source = r#"struct A {}
+struct B {}
+impl A {}
+impl B { fn copy(self) -> Self { self } }
+impl A { fn copy(self) -> Self {"#;
+    let parsed = parse_module_with_locations(source);
+    assert!(parsed.is_err());
+    let names = SourceBindings::from_bx(source, &parsed)?;
+    let blocks: Vec<_> = names.occurrences("impl").collect();
+    let a = names.global("A").unwrap();
+    let b = names.global("B").unwrap();
+    assert!(
+        a.implementations()
+            .map(|d| d.name())
+            .eq([blocks[0], blocks[2]])
+    );
+    assert!(b.implementations().map(|d| d.name()).eq([blocks[1]]));
+    Ok(())
+}
+
+#[test]
 fn impl_methods_belong_to_the_struct_even_with_a_conflicting_constant() -> Result<(), String> {
     let names = complete("struct P {} const P = true; impl P { fn f(self) -> Self { self } }")?;
     let mut occurrences = names.occurrences("P");
@@ -257,6 +279,8 @@ fn impl_methods_belong_to_the_struct_even_with_a_conflicting_constant() -> Resul
     let constant = occurrences.next().unwrap();
     assert!(ty.declared_method("f").is_some());
     assert!(constant.declared_method("f").is_none());
+    assert_eq!(ty.implementations().count(), 1);
+    assert!(constant.implementations().next().is_none());
     let result = names.occurrences("Self").next().unwrap();
     assert!(matches!(result.binding(), Some(SourceBinding::DefinedHere(name)) if name == ty));
     Ok(())
