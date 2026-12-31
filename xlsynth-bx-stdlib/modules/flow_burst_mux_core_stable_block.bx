@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_core_stable::State;
+
+// Store the registered head and optional skid slot. Reset clears occupancy
+// without suppressing enabled writes of the packed last bit and data.
+pub block burst_buffer<W: u32, REGISTER_POP_READY: bool>
+    (clk, after: State<{W + 1}, REGISTER_POP_READY>) -> State<{W + 1}, REGISTER_POP_READY> {
+    reg pop_valid: bool = false;
+    reg pop_data: bits[W + 1];
+    reg buffer_ready: bits[REGISTER_POP_READY as u32] = true as bits[REGISTER_POP_READY as u32];
+    reg skid_data: bits[(W + 1) * (REGISTER_POP_READY as u32)];
+    pop_valid := after.pop_valid;
+    pop_data := after.pop_data;
+    buffer_ready := after.buffer_ready;
+    skid_data := after.skid_data;
+    State<{W + 1}, REGISTER_POP_READY> { pop_valid, pop_data, buffer_ready, skid_data }
+}

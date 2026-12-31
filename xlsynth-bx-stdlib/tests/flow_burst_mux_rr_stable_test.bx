@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_burst_mux_rr_stable_block::br_flow_burst_mux_rr_stable;
+
+#[test]
+block singleton_back_to_back_beats() {
+    reg valid: bool;
+    reg last: bool;
+    let fwd = br_flow_burst_mux_rr_stable(valid, last, [!last], true);
+    let both = br_flow_burst_mux_rr_stable<1, 1, true>(valid, last, [!last], true);
+    let masks = (fwd.push_ready, both.push_ready);
+    tick!(rst: true);
+    valid := true;
+    last := false;
+    assert_eq(masks, (true, true));
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    tick!();
+    last := true;
+    assert_eq(masks, (true, true));
+    assert_eq((fwd.pop_valid, fwd.pop_last, fwd.pop_data), (true, false, true));
+    assert_eq((both.pop_valid, both.pop_last, both.pop_data), (true, false, true));
+    tick!();
+    // The tail is still visible, but the idle lane no longer owns the mux.
+    valid := false;
+    assert_eq(masks, (false, false));
+    assert_eq((fwd.pop_valid, fwd.pop_last, fwd.pop_data), (true, true, false));
+    assert_eq((both.pop_valid, both.pop_last, both.pop_data), (true, true, false));
+    tick!();
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+}
+
+// After admitting lane one, each row gives the valid masks (forward,
+// registered ready), last, lane two's word, pop_ready, ready masks and head.
+const CYCLES: (u3, u3, u3, u8, bool, (u3, u3), (bool, u8))[9] = [
+    // Lane two wins over zero before lane one's single beat has popped.
+    // On the pop edge only the forward stage can admit a replacement.
+    (0b111, 0b111, 0b001, 0xc0, false, (0b000, 0b100), (true,  0xb1)),
+    (0b111, 0b011, 0b001, 0xc0, true,  (0b100, 0b000), (true,  0xb1)),
+    // Last during a gap cannot release two. Its real tail can skid behind
+    // the stalled head while zero and one keep requesting.
+    (0b011, 0b011, 0b101, 0xcf, false, (0b000, 0b100), (false, 0xc0)),
+    (0b111, 0b111, 0b101, 0xc1, false, (0b000, 0b100), (false, 0xc0)),
+    (0b111, 0b011, 0b101, 0xc1, true,  (0b100, 0b000), (false, 0xc0)),
+    // Wrap to zero, then start another burst on one.
+    (0b111, 0b111, 0b101, 0xc2, false, (0b000, 0b001), (true,  0xc1)),
+    (0b111, 0b111, 0b101, 0xc2, true,  (0b001, 0b000), (true,  0xc1)),
+    (0b111, 0b111, 0b101, 0xc2, true,  (0b010, 0b010), (true,  0xa0)),
+    (0b111, 0b111, 0b101, 0xc2, false, (0b000, 0b010), (false, 0xb1)),
+];
+
+#[test]
+block round_robin_burst_admission_and_wrap() {
+    reg fwd_valid: u3;
+    reg both_valid: u3;
+    reg last: u3;
+    reg lane_two: u8;
+    reg ready: bool;
+    let data: u8[3] = [0xa0, 0xb1, lane_two];
+    let fwd = br_flow_burst_mux_rr_stable<3, 8>(fwd_valid, last, data, ready);
+    let both = br_flow_burst_mux_rr_stable<3, 8, true>(both_valid, last, data, ready);
+    let masks = (fwd.push_ready, both.push_ready);
+    tick!(rst: true);
+    fwd_valid := 0b010;
+    both_valid := 0b010;
+    last := 0b010;
+    lane_two := 0xc0;
+    ready := false;
+    assert_eq(masks, (0b010, 0b010));
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    tick!();
+    for (fwd_requests, both_requests, ends, word, pop_ready, expected, head) in CYCLES {
+        fwd_valid := fwd_requests;
+        both_valid := both_requests;
+        last := ends;
+        lane_two := word;
+        ready := pop_ready;
+        assert_eq(masks, expected);
+        assert_eq((fwd.pop_valid, both.pop_valid), (true, true));
+        assert_eq((fwd.pop_last, fwd.pop_data), head);
+        assert_eq((both.pop_last, both.pop_data), head);
+        tick!();
+    }
+    // Reset clears one's hold, discards buffered beats and restores zero first.
+    tick!(rst: true);
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    assert_eq(masks, (0b001, 0b001));
+}

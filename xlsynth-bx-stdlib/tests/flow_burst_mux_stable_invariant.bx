@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_burst_mux_fixed_stable_block::flow_burst_mux_fixed_stable_core;
+use flow_burst_mux_invariant::rr_order;
+use flow_burst_mux_rr_stable_block::flow_burst_mux_rr_stable_core;
+use flow_mux_fixed_contract::eligible;
+use flow_mux_stable_model::check_queue;
+
+// Pair each seven-bit word with its last bit for the shared byte FIFO.
+// During a gap the owner can see ready, but no rival can enter the FIFO.
+block check<N: u32, REGISTER_POP_READY: bool, ROUND_ROBIN: bool>
+    (clk, valid: bits[N], last: bits[N], data: u7[N], ready: bool) -> bool {
+    let (state, ports) = const if ROUND_ROBIN {
+        flow_burst_mux_rr_stable_core<N, 7, REGISTER_POP_READY>(valid, last, data, ready)
+    } else {
+        flow_burst_mux_fixed_stable_core<N, 7, REGISTER_POP_READY>(valid, last, data, ready)
+    };
+    reg held: bits[N] = 0;
+    let in_burst = held != 0;
+    let requests = if in_burst { valid & held } else { valid };
+    let words = map(0..N, |i| last[i+:u1] ++ data[i]);
+    let (space, queue) = check_queue<N, REGISTER_POP_READY>(
+        requests, words, ready, ports.push_ready, ports.pop_valid,
+        ports.pop_last ++ ports.pop_data, state.buffer.buffer_ready, state.buffer.skid_data);
+
+    // Count competing starts only when the buffer can admit a new burst.
+    let starts = if in_burst { bits[N]:0 } else { valid & ports.push_ready };
+    let (previous, winner, service) = const if ROUND_ROBIN {
+        rr_order<N>(state.last_grant, valid, space && !in_burst, starts)
+    } else {
+        (held, valid & eligible<N>(valid), true)
+    };
+    let owner = if in_burst { held } else { winner };
+    // Release on admission of a last beat, even behind a stalled head.
+    if space && (owner & valid) != 0 { held := owner & !last; }
+    queue && service && (!in_burst || previous == held) &&
+    state.hold == held && (held & (held - 1)) == 0 &&
+    ports.push_ready == (if space { owner } else { bits[N]:0 })
+}
+
+block both_policies<N: u32, REGISTER_POP_READY: bool>
+    (clk, valid: bits[N], last: bits[N], data: u7[N], ready: bool) -> bool {
+    let fixed = check<N, REGISTER_POP_READY, false>(valid, last, data, ready);
+    let rr = check<N, REGISTER_POP_READY, true>(valid, last, data, ready);
+    fixed && rr
+}
+
+#[invariant]
+block single_lane(clk, rst, valid: bool, last: bool, data: u7, ready: bool) -> bool {
+    let fwd = both_policies<1, false>(valid, last, [data], ready);
+    let both = both_policies<1, true>(valid, last, [data], ready);
+    fwd && both
+}
+
+#[invariant]
+block forward(clk, rst, valid: u3, last: u3, data: u7[3], ready: bool) -> bool {
+    let ok = both_policies<3, false>(valid, last, data, ready);
+    ok
+}
+
+#[invariant]
+block registered_ready(clk, rst, valid: u3, last: u3, data: u7[3], ready: bool) -> bool {
+    let ok = both_policies<3, true>(valid, last, data, ready);
+    ok
+}

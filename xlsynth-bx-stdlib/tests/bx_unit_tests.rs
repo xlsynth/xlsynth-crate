@@ -367,6 +367,17 @@ fn stable_fixed_burst_mux_buffers_last_and_data() -> Result<(), Box<dyn std::err
 }
 
 #[test]
+fn stable_round_robin_burst_mux_advances_on_admission() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_burst_mux_rr_stable_test",
+        &[
+            "singleton_back_to_back_beats",
+            "round_robin_burst_admission_and_wrap",
+        ],
+    )
+}
+
+#[test]
 fn lru_burst_mux_sparse_starts_and_ownership() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "flow_burst_mux_lru_test",

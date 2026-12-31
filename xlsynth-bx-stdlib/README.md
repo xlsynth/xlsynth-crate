@@ -42,6 +42,7 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_flow_burst_mux_rr`](modules/flow_burst_mux_rr_block.bx) — Selects a lane round-robin and holds it through the last accepted beat.
 - [`br_flow_burst_mux_lru`](modules/flow_burst_mux_lru_block.bx) — Starts each burst on the least recently served valid lane and holds it until the burst finishes.
 - [`br_flow_burst_mux_fixed_stable`](modules/flow_burst_mux_fixed_stable_block.bx) — Buffers each beat of a fixed-priority burst so last and data stay stable during stalls.
+- [`br_flow_burst_mux_rr_stable`](modules/flow_burst_mux_rr_stable_block.bx) — Rotates priority when the buffer accepts a burst's first beat and holds last and data stable during stalls.
 - [`br_flow_mux_weighted_rr`](modules/flow_mux_weighted_rr_block.bx) — Shares bandwidth by weight with round-robin tie-breaking.
 - [`br_flow_mux_weighted_lru`](modules/flow_mux_weighted_lru_block.bx) — Shares bandwidth by weight and breaks ties by least recent service.
 - [`br_flow_mux_fixed_stable`](modules/flow_mux_fixed_stable_block.bx) — Buffers the fixed-priority winner so a stalled output cannot change.
@@ -149,6 +150,7 @@ These names identify the Bedrock RTL components. The links lead to their DSLX fu
 - [`arb_weight`](modules/arb_weight.x) — Balance and refill logic shared by the weighted arbiters.
 - [`flow_fork_select_multihot_pending`](modules/flow_fork_select_multihot_pending_block.bx) — Multicasts to selected lanes that can [accept independently](BEDROCK.md#forks-joins-and-valves), using one history bit per lane.
 - [`flow_burst_mux_core`](modules/flow_burst_mux_core.x) — Holds the burst owner, routes last and data, and signals accepted burst starts to the arbiter.
+- [`flow_burst_mux_core_stable`](modules/flow_burst_mux_core_stable.x) — Packs last and data together for the shared [burst buffer](modules/flow_burst_mux_core_stable_block.bx).
 - [`flow_mux_core_stable`](modules/flow_mux_core_stable.x) — Shares the output register and optional skid slot across stable muxes.
 - [`flow_mux_weighted`](modules/flow_mux_weighted.x) — Routes a weighted grant to the flow interface.
 - [`flow_xbar_core`](modules/flow_xbar_core.x) — Routes requests and ready signals and updates the optional buffers on both sides of each crossbar mux.
