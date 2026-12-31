@@ -19,7 +19,8 @@ pub fn available_after_withhold<V: u32>(replenished: bits[V], withhold: bits[V])
 /// Returns outputs for the before-state and the resulting stored value.
 /// Credits arrive before decrement admission. The replenished value is
 /// computed at V bits, then withholding floors the available amount at zero.
-/// The caller is responsible for the configured credit bounds.
+/// The caller must check value + valid increments against MaxValue with
+/// an extra bit. A same-cycle spend cannot create room for the increment.
 pub fn transfer
     <V: u32, C: u32, UNIT_DECREMENT: bool = {C == 1}, WITHHOLD: bool = {true},
      ZERO_INCREMENT: bool = {true}>

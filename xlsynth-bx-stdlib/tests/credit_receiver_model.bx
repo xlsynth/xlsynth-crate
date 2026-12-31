@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+// Either reset discards outstanding credits and exempts returns on that
+// cycle. Count deliveries, not pushes: bypass may return an older credit
+// without ever storing a word. A registered delivery was issued earlier.
+pub block check_returns<REGISTERED: bool>
+    (clk, rst, sender_reset: bool, delivered: u64, returned: u64) -> (u64, bool) {
+    reg outstanding: u64 = 0;
+    outstanding := if sender_reset { 0 } else { outstanding + delivered - returned };
+    let timely = rst || sender_reset || REGISTERED || returned <= outstanding;
+    (outstanding, timely)
+}

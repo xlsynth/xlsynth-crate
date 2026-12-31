@@ -32,7 +32,8 @@ fn refines<N: u32, I: u32, W: u32, L: u32, P: bool>
     let pop = expected.reordered_resp_pop_valid && x.pop_ready;
     let sender = (s.sender_credit as u32) + (s.fifo.receiver.push_credit as u32);
     let receiver = (s.fifo.receiver.credit_count as u32) + (pop as u32);
-    let credits = next.sender_credit as u32 == sender - (expected.ram_rd_addr_valid as u32) &&
+    let credits = sender <= L + 2 && receiver <= L + 2 &&
+                  next.sender_credit as u32 == sender - (expected.ram_rd_addr_valid as u32) &&
                   next.fifo.receiver.push_credit == (receiver != 0) &&
                   next.fifo.receiver.credit_count as u32 ==
                   (if receiver == 0 { 0 } else { receiver - 1 }) &&

@@ -32,7 +32,10 @@ block queue_contract<N: u32, I: u32, W: u32, L: u32, REGISTER_POP: bool>
     pool := pool + (pop as u32) - (release as u32);
     delivered := release;
     after_reset := false;
-    let credits = previous_reset == after_reset &&
+    // Neither issuing a read nor releasing a credit creates return space.
+    let fits = (state.sender_credit as u32) + (delivered as u32) <= L + 2 &&
+               pool + (pop as u32) <= L + 2;
+    let credits = fits && previous_reset == after_reset &&
                   (!after_reset || (q.count == 0 && pool == L + 2 && !delivered)) &&
                   (state.fifo.receiver.credit_count as u32) == pool &&
                   state.fifo.receiver.push_credit == delivered;

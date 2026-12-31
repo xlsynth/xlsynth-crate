@@ -2,7 +2,9 @@
 
 #![allow(block_reset_signal)]
 
+use credit_counter_contract::increment_fits;
 use credit_receiver_block::br_credit_receiver;
+use credit_receiver_model::check_returns;
 
 // Either reset gates new transfers and reloads the balance from the live initial
 // input at the edge. Only local reset starts a new accounting epoch and is
@@ -40,10 +42,9 @@ block receiver_contract
                   (pending as u32) <= PUSH && (REGISTERED || pending == 0) &&
                   ports.pop_valid == (if reset { 0 } else { valid }) && ports.pop_data == data;
 
-    // Account for each credit exactly once, including those in the optional
-    // output register. The sender may spend today's delivery and the buffer
-    // may return credit for today's transfers. Widen the arithmetic so any
-    // overflow of a hardware counter would be visible in the ledger.
+    // Keep the broader conservation result even for a same-cycle round trip.
+    // The sender may spend today's delivery and the buffer may return credit
+    // for today's transfers. Neither implies that the caller obeyed Bedrock.
     reg capacity: bits[V];
     reg sender: bits[V] = 0;
     reg occupied: bits[V] = 0;
@@ -59,16 +60,25 @@ block receiver_contract
     // Sender-only reset doesn't clear the buffer. Accounting remains coherent
     // if the buffer drains and the receiver reloads the same capacity.
     reg coherent: bool;
-    let legal = (returned as u32) <= POP && (reserve as u32) <= MAX &&
-                (WITHHOLD || reserve == 0) && sent <= funded && freed <= filled;
+    let accounted = (returned as u32) <= POP && (reserve as u32) <= MAX &&
+                    (WITHHOLD || reserve == 0) && sent <= funded && freed <= filled;
     coherent := if rst { (initial as u32) <= MAX }
                 else if sender_reset { coherent && filled == freed && initial == capacity }
-                else { coherent && legal };
+                else { coherent && accounted };
     let total = (ports.credit_count as u64) + (pending as u64) +
                 (sender as u64) + (occupied as u64);
     let safe = (capacity as u32) <= MAX && total == (capacity as u64) &&
-               (reset || !legal || filled <= (capacity as u64) + freed);
-    matches && (!coherent || safe)
+               (reset || !accounted || filled <= (capacity as u64) + freed);
+
+    // Independently count earlier deliveries minus returns. For accounted
+    // traffic, timely returns are exactly those that fit the allocation
+    // before release. The allocation itself is bounded by MAX above.
+    let (outstanding, timely) = check_returns<REGISTERED>(
+        sender_reset, ports.push_credit as u64, freed);
+    let tracked = outstanding == (sender as u64) + (occupied as u64);
+    let fits = increment_fits(ports.credit_count, returned != 0, returned, capacity);
+    let integration = timely == fits && (!timely || release <= ports.credit_available);
+    matches && (!coherent || (safe && tracked && (reset || !accounted || integration)))
 }
 
 #[invariant]

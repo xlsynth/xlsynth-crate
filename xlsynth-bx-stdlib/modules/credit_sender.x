@@ -17,8 +17,9 @@ pub struct Admission<N: u32, MAX_CREDIT: u32> {
 }
 
 /// Returns admission decisions and proposed state for Bedrock's br_credit_sender.
-/// Returned credits can fund pushes immediately. Withholding reserves part of
-/// the replenished pool. WITHHOLD=false promises a zero credit_withhold.
+/// Returned credits can fund pushes immediately, but credit_count + pop_credit
+/// must fit MAX_CREDIT before any push spends credit. Withholding reserves
+/// part of the pool. WITHHOLD=false promises a zero credit_withhold.
 /// A single flow can be ready while idle. Multiple flows share the pool in
 /// circular order and only granted lanes are ready. BX handles payload timing.
 pub fn transfer<N: u32, MAX_CREDIT: u32, POP_MAX: u32 = {1}, WITHHOLD: bool = {true}>
