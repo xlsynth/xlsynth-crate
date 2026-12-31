@@ -128,6 +128,7 @@ pub fn compare_block(
         }
         let typed = compiled.step(&compiled_state, inputs);
         let prepared = instance.tick(inputs);
+        let failed = prepared.is_err();
         match (oracle, typed, prepared) {
             (Ok(mut expected), Ok(mut typed), Ok(events)) => {
                 assert_eq!(typed.outputs, expected.outputs, "{context}");
@@ -151,7 +152,7 @@ pub fn compare_block(
                 "unexpected cycle result: interpreter={oracle:?}, step={typed:?}, tick={prepared:?}\n{context}"
             ),
         }
-        // Failed ticks publish no new outputs or register values.
+        // A failed tick leaves the previously published outputs intact.
         check_outputs(
             &instance,
             compiled.outputs(),
@@ -163,6 +164,11 @@ pub fn compare_block(
             oracle_state.values(),
             "step: {context}"
         );
+        if failed && matches!(instance.snapshot(), Err(CompiledBlockError::NeedsRestore)) {
+            // Destructive ticks may need explicit recovery after a failed edge.
+            instance.restore(&compiled_state).unwrap();
+            last_outputs = None;
+        }
         assert_eq!(
             instance.snapshot().unwrap().values(),
             oracle_state.values(),

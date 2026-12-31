@@ -36,8 +36,6 @@ pub(super) struct BlockCallAbi {
     pub input_ports: Vec<InputLocation>,
     pub output_ports: Vec<OutputLocation>,
     pub registers: Vec<RegisterStorage>,
-    /// Private results used to commit deferred RAM updates.
-    pub write_samples: Vec<OutputLocation>,
 }
 
 /// Index into the full native argument list, including implicit arguments.
@@ -52,7 +50,7 @@ pub(super) enum InputLocation {
     PointerTableEntry { argument: ArgumentId, index: usize },
 }
 
-/// Destination of a function result, output port or private write sample.
+/// Destination of a function result or output port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OutputLocation {
     NativeReturnValue(usize),
@@ -60,8 +58,8 @@ pub(super) enum OutputLocation {
     BufferOffset { argument: ArgumentId, offset: usize },
 }
 
-/// Registers share an offset in two banks. Deferred RAM is read in native
-/// code and updated by the runtime after the edge has been validated.
+/// A register occupies either the same offset in separate current and next
+/// banks or a single writable location used for terminal stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RegisterStorage {
     Separate {
@@ -69,7 +67,7 @@ pub(super) enum RegisterStorage {
         next: ArgumentId,
         offset: usize,
     },
-    DeferredRam {
+    InPlace {
         current: InputLocation,
         offset: usize,
     },
@@ -125,7 +123,6 @@ pub(super) enum InputSource {
 pub(super) enum OutputDestination {
     FunctionResult,
     OutputPort(usize),
-    WriteSample(usize),
 }
 
 /// Minimum accessible size and required base alignment in bytes.
@@ -144,7 +141,8 @@ impl From<&NativeValueLayout> for BufferRequirements {
     }
 }
 
-/// One read-only buffer passed directly or through an input table.
+/// One buffer (writable only for in-place state) passed directly or through an
+/// input table.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum InputBuffer {
     Value {
@@ -152,10 +150,10 @@ pub(super) enum InputBuffer {
         requirements: BufferRequirements,
     },
     CurrentState(RegisterBufferLayout),
-    DeferredRam(RegisterBufferLayout),
+    InPlace(RegisterBufferLayout),
 }
 
-/// One port or private write sample in the packed block output buffer.
+/// One port in the packed block output buffer.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct OutputField {
     pub destination: OutputDestination,
@@ -193,7 +191,7 @@ impl CallAbi {
                 RegisterStorage::Separate {
                     current, offset, ..
                 }
-                | RegisterStorage::DeferredRam { current, offset } => (current, offset),
+                | RegisterStorage::InPlace { current, offset } => (current, offset),
             },
         }
     }
@@ -205,17 +203,6 @@ impl CallAbi {
             Self::Function(f) => matches!(f.result, OutputLocation::ByPointer(_)),
             Self::Block(b) => b.native.arguments.iter().any(NativeArgument::is_output),
         }
-    }
-}
-
-impl BlockCallAbi {
-    /// The lowered results start with all data ports, followed by write
-    /// samples.
-    pub fn result(&self, index: usize) -> OutputLocation {
-        self.output_ports
-            .get(index)
-            .copied()
-            .unwrap_or_else(|| self.write_samples[index - self.output_ports.len()])
     }
 }
 

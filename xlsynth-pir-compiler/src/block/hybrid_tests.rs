@@ -414,10 +414,9 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
             offset: 0
         }]
     );
-    assert!(!root.write_samples.is_empty());
     assert!(matches!(
         root.registers[0],
-        RegisterStorage::DeferredRam {
+        RegisterStorage::InPlace {
             current: InputLocation::PointerTableEntry {
                 argument: ArgumentId(0),
                 index: 4
@@ -452,6 +451,7 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
         ];
         if drive == Drive::Conflict {
             let previous = sim.output(0)?;
+            let committed = sim.snapshot()?;
             assert!(matches!(
                 oracle.step(&state, &inputs),
                 Err(BlockEvalError::ConflictingWrites { .. })
@@ -463,6 +463,11 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
                 })) if register == "mem"
             ));
             assert_eq!(sim.output(0)?, previous);
+            assert!(matches!(
+                sim.snapshot(),
+                Err(CompiledBlockError::NeedsRestore)
+            ));
+            sim.restore(&committed)?;
         } else {
             let expected = oracle.step(&state, &inputs)?;
             if drive == Drive::Settle {

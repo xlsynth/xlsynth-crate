@@ -5,9 +5,8 @@ package. The compiler schedules a PIR operation graph directly for the top
 and each retained definition. Instances share the compiled code and keep
 independent registers. Output ports, next-state writes and observable
 effects are independent scheduling roots. Aggregate results can be built
-directly in their first destination. Each call reads the current registers
-and writes a separate next-state buffer. The top commits all updates after
-checking the edge. The interpreter keeps its cycle function.
+directly in their first destination. Ordinary register updates use separate current and next banks.
+The top performs indexed register updates in place after sampling old state. The interpreter keeps its cycle function.
 
 The compiler inlines blocks with up to eight operations, or up to 128 at
 a single static call site. This estimate excludes wiring, literals and
@@ -95,8 +94,8 @@ and the register state for the following edge. Clone a state to fork a run.
 A reset pin must be supplied on each clock. An active synchronous reset takes
 priority over enables for the registers wired to it. Otherwise a register
 holds its old value or takes the value of its single enabled write. Two enabled
-writes to the same register fail the clock. Assertion failures also
-leave the previous state available for retry. Traces and covers are collected
+writes to the same register fail the clock. The value-based `step` API leaves the supplied
+state available for retry on any failure. Traces and covers are collected
 by default. Use `step_with_options` or `new_continuation_with_options` to change
 optional observations. The PIR interpreter additionally supports node observers.
 
@@ -130,12 +129,13 @@ same edge, the first in snapshot order is reported. Assertion and
 assumption failures take precedence. Masking assertions leaves conflict
 checks enabled.
 
-Arrays with recognized indexed writes use a single allocation at the
-root. The JIT returns the indices, data and controls for these updates.
-After checking all events and write conflicts, a successful tick applies
-the selected RAM updates and swaps the ordinary state buffers. A failed
-tick or a call to `settle` does neither. Snapshots combine the two kinds
-of storage in register preorder.
+Recognized indexed writes use one mutable register bank. The compiler
+schedules these stores after consuming the old registers and captures
+borrowed operands before the first store. A tick updates that bank directly.
+If the edge fails after executing code with in-place state, the continuation
+requires `restore(&snapshot)` before it can run again. A rejected input
+never invalidates state. Both `BlockContinuation` and `NativeBlock` support
+`snapshot()` and `restore()`.
 
 Internal PIR functions and retained blocks eligible for direct calls take
 scalar inputs through 64 bits by value and wider or aggregate inputs by
@@ -185,6 +185,11 @@ traces and covers are unaffected.
 Call `settle(&inputs)` to sample the current registers and drives between
 edges, including immediately after a tick. It refreshes the outputs without
 updating registers, checking assertions, or reporting traces or covers.
+The first settle lazily allocates a working bank for in-place registers.
+Every settle starts with a copy of the committed bank. Both settle and
+tick use the same native entry point. Call `commit()` to check the latest
+settled edge and swap the buffers without recomputing it. Failed commits
+preserve committed state. A new tick discards a pending settle.
 A failed tick or settle preserves the last successful outputs. Restoring a
 snapshot clears them until the next tick or settle.
 

@@ -18,14 +18,15 @@ impl CallAbi {
             Self::Block(b) => (
                 b.input_ports.len(),
                 b.registers.as_slice(),
-                b.output_ports.len() + b.write_samples.len(),
+                b.output_ports.len(),
             ),
         };
-        let ram_count = registers
+        let in_place_count = registers
             .iter()
-            .filter(|r| matches!(r, RegisterStorage::DeferredRam { .. }))
+            .filter(|r| matches!(r, RegisterStorage::InPlace { .. }))
             .count();
-        let input_count = inputs + usize::from(ram_count != 0) + usize::from(!registers.is_empty());
+        let input_count =
+            inputs + usize::from(in_place_count != 0) + usize::from(!registers.is_empty());
         let mut args = native.arguments.as_slice();
         let table = if let [Arg::InputTable(entries), rest @ ..] = args {
             if entries.len() != input_count {
@@ -38,7 +39,7 @@ impl CallAbi {
         };
 
         let mut state = None;
-        let mut ram = None;
+        let mut in_place = None;
         for i in 0..input_count {
             let id = ArgumentId(i);
             let (location, buffer) = if let Some(entries) = table {
@@ -65,8 +66,8 @@ impl CallAbi {
             };
             match buffer {
                 InputBuffer::Value { source, .. } => self.verify_input(i, *source, location)?,
-                InputBuffer::DeferredRam(bank) if ram_count != 0 && i == inputs => {
-                    ram = Some((location, bank))
+                InputBuffer::InPlace(bank) if in_place_count != 0 && i == inputs => {
+                    in_place = Some((location, bank))
                 }
                 InputBuffer::CurrentState(bank)
                     if !registers.is_empty() && i + 1 == input_count =>
@@ -97,18 +98,21 @@ impl CallAbi {
                 return Err("current and next register layouts disagree".into());
             }
             let next = ArgumentId(native.arguments.len() - args.len());
-            verify_bank(bank, registers, registers.len() - ram_count, |offset| {
-                RegisterStorage::Separate {
+            verify_bank(
+                bank,
+                registers,
+                registers.len() - in_place_count,
+                |offset| RegisterStorage::Separate {
                     current,
                     next,
                     offset,
-                }
-            })?;
+                },
+            )?;
             args = rest;
         }
-        if let Some((current, bank)) = ram {
-            verify_bank(bank, registers, ram_count, |offset| {
-                RegisterStorage::DeferredRam { current, offset }
+        if let Some((current, bank)) = in_place {
+            verify_bank(bank, registers, in_place_count, |offset| {
+                RegisterStorage::InPlace { current, offset }
             })?;
         }
         if !(args.is_empty() || matches!((self, args), (Self::Block(_), [Arg::EventBase]))) {
@@ -196,13 +200,7 @@ impl CallAbi {
     ) -> Result<(), String> {
         let (expected, binding) = match self {
             Self::Function(f) => (OutputDestination::FunctionResult, f.result),
-            Self::Block(b) if i < b.output_ports.len() => {
-                (OutputDestination::OutputPort(i), b.output_ports[i])
-            }
-            Self::Block(b) => (
-                OutputDestination::WriteSample(i - b.output_ports.len()),
-                b.result(i),
-            ),
+            Self::Block(b) => (OutputDestination::OutputPort(i), b.output_ports[i]),
         };
         if expected != destination || binding != location {
             return Err(format!(

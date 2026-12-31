@@ -440,6 +440,10 @@ impl<'a> Body<'a> {
             .into_iter()
             .chain(fields.iter().chain(next).copied())
             .chain(self.write_controls())
+            .chain(match self {
+                Body::Block(c) => c.terminal.roots(),
+                Body::Function(_) => Default::default(),
+            })
     }
 
     /// Write controls are evaluated for diagnostics even if no result uses
@@ -2014,6 +2018,7 @@ impl NativeScalar {
 
 #[derive(Debug)]
 struct ScratchPlan {
+    terminal: block::terminal_writes::Captures,
     offsets: HashMap<NodeRef, usize>,
     reuse: HashMap<NodeRef, NodeRef>,
     gate_zero_offset: Option<usize>,
@@ -2308,7 +2313,14 @@ impl ScratchPlan {
                 },
             );
         }
+        let terminal = match graph.block() {
+            Some(block) => {
+                block::terminal_writes::Captures::plan(block, &mut byte_count, &mut alignment)?
+            }
+            None => Default::default(),
+        };
         Ok(Self {
+            terminal,
             offsets,
             reuse,
             gate_zero_offset,
@@ -2331,6 +2343,7 @@ impl ScratchPlan {
             })?;
             Ok(())
         };
+        self.terminal.rebase(rebase)?;
         for offset in self.offsets.values_mut() {
             rebase(offset)?;
         }
@@ -2799,6 +2812,7 @@ fn lower_function(
         .map(|(index, parameter)| (parameter, index))
         .collect::<HashMap<_, _>>();
     let mut values = vec![None; function.len()];
+    let mut terminal_values = HashMap::new();
     let write_controls: HashSet<_> = function.write_controls().collect();
 
     for node_ref in order {
@@ -3963,6 +3977,13 @@ fn lower_function(
         if write_controls.contains(node_ref) {
             value = ComputedValue::Scalar(materialize_scalar(builder, value)?);
         }
+        if let Some(saved) =
+            scratch_plan
+                .terminal
+                .capture(builder, scratch_pointer, *node_ref, &value, &layout)?
+        {
+            terminal_values.insert(*node_ref, saved);
+        }
         // Store before releasing the producer or its backing storage. For
         // direct aggregate producers the first field is already populated.
         for (i, &store) in stores.iter().enumerate() {
@@ -4010,6 +4031,14 @@ fn lower_function(
                 site,
             );
         }
+        block.terminal.emit(
+            builder,
+            &block.graph,
+            &values,
+            &terminal_values,
+            module,
+            literals,
+        )?;
     }
     if let Some(ret) = function.return_node()
         && !direct_results
@@ -4028,7 +4057,6 @@ fn lower_function(
                 function.return_node().expect("function with scalar return")
             }
             (Some(b), OutputDestination::OutputPort(i)) => b.graph.results[i],
-            (Some(b), OutputDestination::WriteSample(i)) => b.graph.results[b.output_count + i],
             _ => unreachable!("native return must belong to its body"),
         };
         results.push(scalar_value_for(builder, &mut values, source)?);

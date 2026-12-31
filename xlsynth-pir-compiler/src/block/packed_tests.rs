@@ -57,7 +57,7 @@ top block dut(clk: clock, rst: bits[1], d: bits[32][3], out: bits[32][3]) {
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
-    assert_eq!(code.storage.ram, [false]);
+    assert_eq!(code.storage.in_place, [false]);
     assert_eq!(code.compiler.scratch_byte_count(), 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     let data = IrValue::parse_typed("[bits[32]:1, bits[32]:2, bits[32]:4]")?;
@@ -104,8 +104,8 @@ top block dut(clk: clock, rst: bits[1], x: bits[1]) {
             .collect::<Vec<_>>(),
         [0, 0, 1]
     );
-    assert_eq!(code.storage.ram, [false, true, false]);
-    assert_eq!(code.deferred_ram_writes.iter().flatten().count(), 1);
+    assert_eq!(code.storage.in_place, [false, true, false]);
+    assert!(code.storage.has_in_place);
     let mut sim = code.new_continuation(RegisterInit::Supplied(vec![
         IrValue::bool(false),
         IrValue::parse_typed("[bits[8]:0, bits[8]:0]")?,
@@ -151,7 +151,7 @@ top block dut(clk: clock, row: bits[1], full: bits[1], value: bits[8][2], y: bit
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
-    assert_eq!(code.storage.ram, [true, false]);
+    assert_eq!(code.storage.in_place, [true, false]);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let mut state = oracle.initial_state(RegisterInit::AllZeros)?;
@@ -169,6 +169,32 @@ top block dut(clk: clock, row: bits[1], full: bits[1], value: bits[8][2], y: bit
         assert_eq!(sim.snapshot()?.values(), state.values());
     }
     sim.restore(&saved)?;
+    assert_eq!(sim.snapshot()?.values(), saved.values());
+    Ok(())
+}
+
+/// A disabled second writer must not force a scratch copy of the old array.
+#[test]
+fn explicit_hold_port_uses_no_array_scratch() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package hold
+top block dut(clk: clock, enable: bits[1]) {
+  reg mem(bits[32][1024])
+  enable: bits[1] = input_port(name=enable, id=1)
+  hold: bits[1] = not(enable, id=2)
+  old: bits[32][1024] = register_read(register=mem, id=3)
+  data: bits[32] = literal(value=42, id=4)
+  next: bits[32][1024] = array_update(old, data, indices=[enable], id=5)
+  a: () = register_write(next, register=mem, load_enable=enable, id=6)
+  b: () = register_write(old, register=mem, load_enable=hold, id=7)
+}"#;
+    let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    assert!(code.storage.has_in_place);
+    assert_eq!(code.compiler.scratch_byte_count(), 0);
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    sim.tick(&[IrValue::bool(true)])?;
+    let saved = sim.snapshot()?;
+    sim.tick(&[IrValue::bool(false)])?;
     assert_eq!(sim.snapshot()?.values(), saved.values());
     Ok(())
 }

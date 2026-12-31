@@ -7,7 +7,7 @@ use std::{mem, ptr};
 
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
-    BlockCycleEvents, BlockEvalError, BlockRegisterSource, BlockState, BlockValueKind, RegisterInit,
+    BlockCycleEvents, BlockEvalError, BlockState, BlockValueKind, RegisterInit,
 };
 
 use super::{CompiledBlock, CompiledBlockError};
@@ -29,57 +29,37 @@ pub struct BlockOutputPort<'block> {
     index: usize,
 }
 
-/// The immutable cycle result shared by write selection and commit.
-pub(super) struct Samples<'a> {
-    storage: &'a NativeValueStorage,
-    fields: &'a [Option<NativeTupleFieldLayout>],
+/// A failed destructive tick may have already modified some registers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeState {
+    Ready,
+    Settled,
+    NeedsRestore,
 }
 
-impl Samples<'_> {
-    /// Read a control bit or array index. Native scalar alignment keeps the
-    /// entire field in a single storage word.
-    pub(super) fn scalar(&self, index: usize) -> u64 {
-        let field = self.fields[index]
-            .as_ref()
-            .expect("scheduled write operand");
-        let layout = field.layout.as_scalar().expect("verified scalar sample");
-        let word = self.storage.words[field.offset / 8];
-        let byte = field.offset % 8;
-        let shift = if cfg!(target_endian = "little") {
-            byte
-        } else {
-            8 - byte - layout.byte_count
-        };
-        (word >> (8 * shift)) & layout.mask()
-    }
-
-    /// A sample can start partway through a storage word.
-    pub(super) fn bytes(&self, index: usize) -> &[u8] {
-        let field = self.fields[index]
-            .as_ref()
-            .expect("scheduled write operand");
-        let bytes: &[u8] = bytemuck::cast_slice(&self.storage.words);
-        &bytes[field.offset..field.offset + field.layout.byte_count()]
-    }
+/// Both operations call the same code with different writable state.
+#[derive(Clone, Copy)]
+enum Evaluation {
+    Tick,
+    Settle,
 }
 
 /// Mutable state and reusable buffers for one simulation of a compiled block.
 ///
 /// Supply every input, including reset, when ticking or settling. A tick
 /// samples the pre-edge state and advances the registers. Settling samples
-/// the current state without an edge. Either operation preserves registers
-/// and previously sampled outputs on failure. Output accessors produce owned
-/// values that remain valid across later operations.
+/// the current state without an edge. A failed commit leaves the committed
+/// registers intact. If a tick fails after running code that can update
+/// registers in place, restore a snapshot before using the registers again.
+/// Previously published outputs remain available on failure.
 pub struct BlockContinuation<'block> {
     block: &'block CompiledBlock,
     // Only IrValue drives need staging buffers.
     inputs: Vec<NativeValueStorage>,
-    // Ordinary registers swap as a unit. Indexed RAMs have one copy and
-    // are updated only after the edge has passed every conflict check.
     registers: Registers,
     next: NativeValueStorage,
-    sources: Vec<BlockRegisterSource<'block>>,
-    resets: Vec<Option<NativeValueStorage>>,
+    // Empty until the first settle. Ticks write the committed bank directly.
+    working: NativeValueStorage,
     samples: NativeValueStorage,
     last_samples: NativeValueStorage,
     fields: &'block [NativeTupleFieldLayout],
@@ -90,7 +70,7 @@ pub struct BlockContinuation<'block> {
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,
     has_outputs: bool,
-    settled: bool,
+    edge: EdgeState,
     // The caller lends us inputs for one tick. After an idle tick, keep a
     // copy so we can reuse the outputs while those inputs repeat. A state
     // change, settle or restore invalidates the copy.
@@ -100,7 +80,7 @@ pub struct BlockContinuation<'block> {
 /// Committed state in the two storage classes of the root cycle.
 struct Registers {
     current: NativeValueStorage,
-    ram: NativeValueStorage,
+    in_place: NativeValueStorage,
 }
 
 impl Registers {
@@ -113,15 +93,15 @@ impl Registers {
                 .map(NativeValueStorage::zeroed)
                 .unwrap_or_else(|| NativeValueStorage { words: Vec::new() })
         };
-        let mut ram = if block.storage.has_deferred_ram() {
+        let mut in_place = if block.storage.has_in_place {
             allocate()
         } else {
             NativeValueStorage { words: Vec::new() }
         };
         let mut current = allocate();
         for (i, (field, value)) in block.storage.fields.iter().zip(state.values()).enumerate() {
-            let storage = if block.storage.ram[i] {
-                &mut ram
+            let storage = if block.storage.in_place[i] {
+                &mut in_place
             } else {
                 &mut current
             };
@@ -131,7 +111,7 @@ impl Registers {
             // within the native tuple. The state was validated by the plan.
             unsafe { write_ir_value_to_native(dest.as_mut_ptr(), &field.layout, value)? };
         }
-        Ok(Self { current, ram })
+        Ok(Self { current, in_place })
     }
 }
 
@@ -173,20 +153,6 @@ impl CompiledBlock {
         options: ExecutionOptions,
     ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
         let compiler = &self.compiler;
-        let updates = self.plan.register_updates();
-        let resets = self
-            .storage
-            .deferred_ram_registers
-            .iter()
-            .map(|&reg| {
-                if let Some((_, _, value)) = &updates[reg].reset {
-                    NativeValueStorage::from_ir_value(&self.storage.fields[reg].layout, value)
-                        .map(Some)
-                } else {
-                    Ok(None)
-                }
-            })
-            .collect::<Result<_, CompilerError>>()?;
         let registers = Registers::from_block_state(state, self)?;
         let next = NativeValueStorage {
             words: vec![0; registers.current.words.len()],
@@ -201,8 +167,7 @@ impl CompiledBlock {
             inputs: Vec::new(),
             registers,
             next,
-            sources: vec![BlockRegisterSource::Hold; self.storage.deferred_ram_registers.len()],
-            resets,
+            working: NativeValueStorage { words: Vec::new() },
             samples: NativeValueStorage::zeroed(compiler.result_layout()),
             last_samples: NativeValueStorage::zeroed(compiler.result_layout()),
             fields,
@@ -210,7 +175,7 @@ impl CompiledBlock {
             pointers: vec![ptr::null(); compiler.param_layouts().len()],
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
             has_outputs: false,
-            settled: false,
+            edge: EdgeState::Ready,
             idle_inputs: None,
         })
     }
@@ -271,9 +236,9 @@ impl BlockContinuation<'_> {
     /// observed at clock edges.
     pub fn settle(&mut self, inputs: &[IrValue]) -> Result<(), CompiledBlockError> {
         self.idle_inputs = None;
-        self.evaluate(inputs, 0..self.inputs.len())?;
+        self.evaluate(inputs, 0..self.inputs.len(), Evaluation::Settle)?;
         self.publish_outputs();
-        self.settled = true;
+        self.edge = EdgeState::Settled;
         Ok(())
     }
 
@@ -282,13 +247,18 @@ impl BlockContinuation<'_> {
     /// be consumed once, including on an edge error. Outputs remain pre-edge.
     /// Events follow the same ordering rules as [`Self::tick`].
     pub fn commit(&mut self) -> Result<BlockCycleEvents, CompiledBlockError> {
-        if !self.settled {
+        self.check_valid()?;
+        if self.edge != EdgeState::Settled {
             return Err(CompilerError::InvalidArgument(
                 "commit requires a fresh successful settle".into(),
             )
             .into());
         }
-        self.apply_edge(true).map(|(events, _)| events)
+        self.edge = EdgeState::Ready;
+        let events = self.block.decode_events(&self.context, true)?;
+        mem::swap(&mut self.registers.current, &mut self.next);
+        mem::swap(&mut self.registers.in_place, &mut self.working);
+        Ok(events)
     }
 
     /// Advances one edge with inputs in the block's declared order.
@@ -317,7 +287,8 @@ impl BlockContinuation<'_> {
         inputs: &[IrValue],
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
         if !ptr::eq(self.block, binding.block) {
-            self.settled = false;
+            self.check_valid()?;
+            self.edge = EdgeState::Ready;
             return Err(CompilerError::InvalidArgument(
                 "input binding belongs to another compiled block".into(),
             )
@@ -326,13 +297,23 @@ impl BlockContinuation<'_> {
         self.tick_in_order(inputs, binding.indices.iter().copied(), true)
     }
 
+    /// Guard committed register reads after a destructive error.
+    fn check_valid(&self) -> Result<(), CompiledBlockError> {
+        if self.edge == EdgeState::NeedsRestore {
+            return Err(CompiledBlockError::NeedsRestore);
+        }
+        Ok(())
+    }
+
     /// Evaluates the input drives and committed registers into private samples.
     fn evaluate(
         &mut self,
         inputs: &[IrValue],
         order: impl Iterator<Item = usize>,
+        mode: Evaluation,
     ) -> Result<(), CompiledBlockError> {
-        self.settled = false;
+        self.check_valid()?;
+        self.edge = EdgeState::Ready;
         if inputs.len() != self.inputs.len() {
             return Err(BlockEvalError::ValueCount {
                 kind: BlockValueKind::Input,
@@ -356,7 +337,7 @@ impl BlockContinuation<'_> {
             self.pointers[index] = self.inputs[index].as_ptr();
         }
         // SAFETY: all input pointers refer to the validated storage above.
-        unsafe { self.evaluate_native() }
+        unsafe { self.evaluate_native(mode) }
     }
 
     /// Run the block with the prepared data pointers.
@@ -364,23 +345,34 @@ impl BlockContinuation<'_> {
     /// # Safety
     /// Each data pointer must remain valid for its aligned, initialized
     /// native layout until this call returns, disjoint from all writes.
-    unsafe fn evaluate_native(&mut self) -> Result<(), CompiledBlockError> {
+    unsafe fn evaluate_native(&mut self, mode: Evaluation) -> Result<(), CompiledBlockError> {
         let compiler = &self.block.compiler;
         // A successful tick swaps current and next. Restore can replace
         // both input allocations, so always refresh their base addresses.
         let mut state_args = self.pointers[self.block.inputs().len()..].iter_mut();
-        if self.block.storage.has_deferred_ram() {
-            *state_args.next().expect("RAM parameter") = self.registers.ram.as_ptr();
+        if self.block.storage.has_in_place {
+            let bank = match mode {
+                Evaluation::Tick => &mut self.registers.in_place,
+                Evaluation::Settle => {
+                    // Always start from committed state, even after another
+                    // settle.
+                    self.working
+                        .words
+                        .clone_from(&self.registers.in_place.words);
+                    &mut self.working
+                }
+            };
+            *state_args.next().expect("in-place register parameter") = bank.as_mut_ptr();
         }
         let next = state_args.next().map(|current| {
             *current = self.registers.current.as_ptr();
             self.next.as_mut_ptr()
         });
         self.context.clear();
-        // SAFETY: argument storage matches the input/register layouts, sample
-        // storage matches output and control layouts, and next has the same
-        // size and alignment as current. All four allocations and the u64
-        // scratch slab are disjoint and live for the entire call.
+        // SAFETY: The in-place bank is exclusively writable. All other
+        // inputs are read-only. Output and next-state storage match their
+        // layouts. The drives, register banks, outputs and scratch are
+        // disjoint and live for the entire call.
         unsafe {
             compiler.run_native_entry(
                 &self.pointers,
@@ -409,8 +401,8 @@ impl BlockContinuation<'_> {
         {
             return Ok(BlockCycleEvents::default());
         }
-        self.evaluate(inputs, order.clone())?;
-        let (events, unchanged) = self.apply_edge(check_assertions)?;
+        self.evaluate(inputs, order.clone(), Evaluation::Tick)?;
+        let (events, unchanged) = self.finish_tick(check_assertions)?;
         if unchanged {
             let saved = self
                 .idle_inputs
@@ -425,69 +417,26 @@ impl BlockContinuation<'_> {
         Ok(events)
     }
 
-    /// Apply pending register and RAM writes and report whether a tick
-    /// can reuse its outputs on identical inputs.
-    fn apply_edge(
+    /// Commit a direct tick. An error can leave the in-place bank partially
+    /// updated, even though the ordinary register bank has not been swapped.
+    fn finish_tick(
         &mut self,
         check_assertions: bool,
     ) -> Result<(BlockCycleEvents, bool), CompiledBlockError> {
-        // A settle publishes its samples before the edge. A tick keeps them
-        // private until the edge succeeds, preserving outputs on failure.
-        let published = mem::take(&mut self.settled);
-        let events = self.block.decode_events(&self.context, check_assertions)?;
-        let storage = &self.block.storage;
-        let samples = Samples {
-            storage: if published {
-                &self.last_samples
-            } else {
-                &self.samples
-            },
-            fields: &storage.write_fields,
-        };
-        // All conflicts were checked in generated code. Only deferred RAMs
-        // still need their source selected in Rust.
-        for (&reg, source) in storage.deferred_ram_registers.iter().zip(&mut self.sources) {
-            *source = self
-                .block
-                .plan
-                .resolve_write(reg, |index| samples.scalar(index) != 0)?;
-        }
+        let events = self
+            .block
+            .decode_events(&self.context, check_assertions)
+            .inspect_err(|_| {
+                if self.block.storage.has_in_place {
+                    self.edge = EdgeState::NeedsRestore;
+                }
+            })?;
 
-        // Both allocations start zeroed, including padding. A difference in
-        // padding can at most prevent an idle cache hit. RAM is excluded so
-        // testing for idle never scans the contents of a projected memory.
-        let mut unchanged = !published
+        // There is no old copy of in-place state to compare for idle ticks.
+        let unchanged = !self.block.storage.has_in_place
             && self.block.can_cache_idle_ticks
             && self.registers.current.words == self.next.words;
-        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut self.registers.ram.words);
-        for (i, &reg) in storage.deferred_ram_registers.iter().enumerate() {
-            let field = &storage.fields[reg];
-            let dest = &mut bytes[field.offset..field.offset + field.layout.byte_count()];
-            match self.sources[i] {
-                BlockRegisterSource::Hold => continue,
-                BlockRegisterSource::Reset(_) => {
-                    unchanged = false;
-                    let reset = self.resets[i].as_ref().expect("prepared reset value");
-                    dest.copy_from_slice(&bytemuck::cast_slice(&reset.words)[..dest.len()]);
-                }
-                BlockRegisterSource::Sample(index) => {
-                    if let Some(write) = self
-                        .block
-                        .deferred_ram_writes
-                        .get(index)
-                        .and_then(Option::as_deref)
-                    {
-                        unchanged &= write.commit(dest, &samples);
-                    } else {
-                        // Another port on the same RAM writes a full image.
-                        dest.copy_from_slice(samples.bytes(index));
-                        unchanged = false;
-                    }
-                }
-            }
-        }
         mem::swap(&mut self.registers.current, &mut self.next);
-
         Ok((events, unchanged))
     }
 
@@ -533,10 +482,11 @@ impl BlockContinuation<'_> {
 
     /// Takes an independent typed snapshot of the committed registers.
     pub fn snapshot(&self) -> Result<BlockState, CompiledBlockError> {
+        self.check_valid()?;
         let mut values = Vec::with_capacity(self.block.storage.fields.len());
         for (i, field) in self.block.storage.fields.iter().enumerate() {
-            let storage = if self.block.storage.ram[i] {
-                &self.registers.ram
+            let storage = if self.block.storage.in_place[i] {
+                &self.registers.in_place
             } else {
                 &self.registers.current
             };
@@ -554,9 +504,9 @@ impl BlockContinuation<'_> {
 
     /// Restores registers from this compiled block and clears sampled outputs.
     pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
-        self.settled = false;
         self.block.plan.validate_state(state)?;
         self.registers = Registers::from_block_state(state, self.block)?;
+        self.edge = EdgeState::Ready;
         self.idle_inputs = None;
         self.has_outputs = false;
         Ok(())
@@ -565,11 +515,9 @@ impl BlockContinuation<'_> {
 
 #[cfg(test)]
 mod tests {
-    use xlsynth_pir::IrValue;
-    use xlsynth_pir::block_eval::{BlockEvalError, RegisterInit, test_fixtures};
+    use super::*;
+    use xlsynth_pir::block_eval::test_fixtures;
     use xlsynth_pir::ir_parser::Parser;
-
-    use super::{CompiledBlock, CompiledBlockError};
 
     #[test]
     fn idle_ticks_with_write_conflict_checks_are_cached() -> Result<(), Box<dyn std::error::Error>>
@@ -596,6 +544,47 @@ mod tests {
         sim.tick(&[false, true, false].map(IrValue::bool))?;
         assert!(sim.idle_inputs.is_none());
         assert_eq!(sim.snapshot()?.values(), &[IrValue::make_ubits(8, 1)?]);
+        Ok(())
+    }
+
+    /// Neither direct ticks nor successful commits copy an in-place register
+    /// bank. Only settling needs a second allocation.
+    #[test]
+    fn only_settle_allocates_a_working_bank() -> Result<(), Box<dyn std::error::Error>> {
+        let ir = r#"package store
+top block dut(clk: clock, i: bits[1]) {
+  reg mem(bits[32][2])
+  i: bits[1] = input_port(name=i, id=1)
+  old: bits[32][2] = register_read(register=mem, id=2)
+  data: bits[32] = literal(value=42, id=3)
+  update: bits[32][2] = array_update(old, data, indices=[i], id=4)
+  write: () = register_write(update, register=mem, id=5)
+}"#;
+        let package = Parser::new(ir)
+            .parse_and_validate_package()
+            .map_err(|e| e.to_string())?;
+        let block = CompiledBlock::compile(&package, "dut")?;
+        let mut sim = block.new_continuation(RegisterInit::AllZeros)?;
+        let committed = sim.registers.in_place.as_ptr();
+        let inputs = [IrValue::bool(false)];
+        sim.tick(&inputs)?;
+        assert_eq!(sim.working.words.capacity(), 0);
+        assert_eq!(sim.registers.in_place.as_ptr(), committed);
+
+        sim.settle(&inputs)?;
+        assert!(!sim.working.words.is_empty());
+        let working = sim.working.as_ptr();
+        assert_ne!(working, committed);
+        sim.settle(&inputs)?;
+        assert_eq!(sim.working.as_ptr(), working);
+        sim.commit()?;
+        assert_eq!(sim.registers.in_place.as_ptr(), working);
+        assert_eq!(sim.working.as_ptr(), committed);
+
+        sim.tick(&[IrValue::bool(true)])?;
+        assert_eq!(sim.registers.in_place.as_ptr(), working);
+        assert_eq!(sim.working.as_ptr(), committed);
+        assert_ne!(sim.registers.in_place.words, sim.working.words);
         Ok(())
     }
 }
