@@ -5406,6 +5406,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 args,
                 ..
             } => {
+                self.check_map_parametrics(name, parametrics, |target| {
+                    self.has_local_name(target)
+                })?;
                 if self.decls.is_block(name) && self.callback_index(name).is_none() {
                     self.check_block_call_signature(
                         name,

@@ -420,6 +420,25 @@ fn pair<F: fn(u8) -> u8, G: fn(s8) -> u8>(x: u8) -> u8 { F(x) + G(x as s8) }
 }
 
 #[test]
+fn skipped_map_callback_cannot_specialize_a_shadowed_template() -> Result<(), String> {
+    let source = r#"
+fn run<F: fn(u8) -> u8>(x: u8) -> u8 {
+    unroll_for! (_, a) in u8:0..u8:0 { map([a], F<u8>)[0] }(x)
+}
+fn flip(x: u8) -> u8 { rev(x) }
+fn test(x: u8) -> u8 { run<flip>(x) }
+"#;
+    for declaration in ["", "fn F<T>(x: T) -> T { x }"] {
+        let module = parse_module(&format!("{declaration}{source}"))?;
+        assert_eq!(
+            check_module(&module).unwrap_err(),
+            "fn 'run': result: 'F' does not accept type arguments"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn unroll_wildcards_leave_named_callbacks_visible() -> Result<(), Box<dyn Error>> {
     for trips in [0, 1] {
         let bx = format!(

@@ -1,5 +1,31 @@
 # BX frontend design
 
+## Parsing and type checking
+
+Keep the grammar as close to LL(1) as practical. Prefer productions that
+the parser can choose from the next token. When alternatives share a
+prefix, parse it once and decide at the first token that distinguishes
+them. Avoid looking up a declaration or trying several parses just to
+decide whether an operation is legal.
+
+For example, `f(x)`, `f<>(x)` and `f::<>(x)` all supply zero parametric
+arguments. They use the same operand grammar and produce the same call
+node. The type checker resolves the callee in the caller's lexical scope,
+then checks the operation against that binding. The builtin `map` takes
+no explicit parametric arguments, but a user-defined function named
+`map` can. In `map(xs, resize<8, 16>)` the arguments belong to `resize`.
+The parser still recognizes special operand syntax such as inline
+lambdas in `map` and `fold`. Don't extend those branches to check
+signatures or decide which binding a call uses.
+
+Some existing DSLX syntax needs more context. In `pair(x < y, z > (w))`,
+the comma can separate comparisons or parametric arguments. BX uses
+declaration and import information to disambiguate this form. For new
+syntax, prefer an explicit marker such as `::` in `x::<y, z>(w)`. If a
+choice depends on what a name denotes rather than how tokens group,
+preserve the operands and their source locations for the checker. This
+also lets editor tools parse an incomplete file without all its imports.
+
 ## Source locations and AST identity
 
 The parser stores each declaration's source location on the AST node.

@@ -115,6 +115,20 @@ fn named_map_builtin_yields_to_a_visible_type() {
 }
 
 #[test]
+fn empty_map_calls_before_a_type_parametric_struct() -> Result<(), String> {
+    for callee in ["map", "map<>", "map::<>"] {
+        let source = format!(
+            r#"
+fn test(xs: u8[2]) -> u8[2] {{ {callee}(xs, rev) }}
+struct map<T> {{ data: T }}
+"#
+        );
+        check_module(&parse_module(&source)?)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn parametric_struct_shadows_map_from_its_declaration() -> Result<(), Box<dyn Error>> {
     let declaration = "struct map<N: u32> { data: uN[N] }";
     let callback = "fn flip(x: u8) -> u8 { rev(x) }";
@@ -586,6 +600,79 @@ block sample(clk, xs:s8[1])->s16 { map(before(false, xs), u1:0) }
         IrValue::make_ubits(16, 65408)?
     );
     assert!(compile(&bx.replace("s16", "s17"), linked, ResetBehavior::default()).is_err());
+    Ok(())
+}
+
+#[test]
+fn empty_map_parametrics_preserve_callback_syntax() -> Result<(), Box<dyn Error>> {
+    assert_expr_matches_dslx(
+        "xs: u8[2]",
+        "u8[2]",
+        "map<>(xs, |x| x + u8:1)",
+        [(
+            vec![IrValue::parse_typed("[bits[8]:3, bits[8]:7]")?],
+            IrValue::parse_typed("[bits[8]:4, bits[8]:8]")?,
+        )],
+    );
+    let source = r#"
+fn add<K: u8>(x: u8) -> u8 { x + K }
+fn before(xs: u8[2]) -> u8[2] { map<>(xs, add<1>) }
+fn map<N: u32>(xs: u8[N]) -> u8 { xs[u32:0] }
+const RESULT = map<2>(before([u8:3, u8:7]));
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(checked.constants()[0].value, IrValue::make_ubits(8, 4)?);
+    Ok(())
+}
+
+#[test]
+fn builtin_map_rejects_explicit_parametrics() -> Result<(), String> {
+    let source = |body: &str| {
+        format!(
+            r#"
+fn widen(x: u8) -> u16 {{ x as u16 }}
+fn sample(xs: u8[2]) -> u16[2] {{ {body} }}
+"#
+        )
+    };
+    for (actuals, count) in [("8", 1), ("u16, u8, 2", 3)] {
+        let call = format!("map<{actuals}>(xs, widen)");
+        assert!(compile_dslx_module(&source(&call), &[]).is_err());
+        // Unlike DSLX, BX resolves explicit specializations even in a skipped
+        // loop.
+        let skipped = format!("unroll_for! (_, _) in u8:0..u8:0 {{ {call} }}(zero!<u16[2]>())");
+        for body in [call, skipped] {
+            assert_eq!(
+                check_module(&parse_module(&source(&body))?).unwrap_err(),
+                format!(
+                    "fn 'sample': result: builtin 'map' expects 0 parametric arguments, got {count}"
+                )
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn skipped_calls_check_type_arguments_against_the_visible_function() -> Result<(), String> {
+    for (name, declaration, carry) in [
+        ("map", "fn map(x: u8) -> u8 { x }", "a"),
+        ("helper", "fn helper(x: u8) -> u8 { x }", "a"),
+        ("map", "fn map<T>(x: T) -> T { x }", "map"),
+    ] {
+        let source = format!(
+            r#"
+{declaration}
+fn sample(x: u8) -> u8 {{
+    unroll_for! (_, {carry}) in u8:0..u8:0 {{ {name}<u8>({carry}) }}(x)
+}}
+"#
+        );
+        assert_eq!(
+            check_module(&parse_module(&source)?).unwrap_err(),
+            format!("fn 'sample': result: '{name}' does not accept type arguments")
+        );
+    }
     Ok(())
 }
 

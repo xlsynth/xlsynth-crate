@@ -257,9 +257,15 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dsl
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_builtins.rs
 
-Generates calls to pure DSLX builtins in BX module constants, local functions, and combinational blocks. It compares source acceptance, constant values, and runtime results against pinned DSLX. The target varies signedness, zero-width and wide operands, aggregate shapes, selector masks, and indices near clipping boundaries. It also generates calls with extra arguments and incompatible operand types, and uses unary builtins as named `map` callbacks. It compares the sum of multiply partial products because the interpreters may split the product differently. It checks `ceillog2` in constants and uses DSLX constexpr execution for decode widths the pinned IR converter cannot lower.
+Generates calls to pure DSLX builtins in BX module constants, local functions, and combinational blocks. It compares source acceptance, constant values, and runtime results against pinned DSLX. The target varies signedness, zero-width and wide operands, aggregate shapes, selector masks, and indices near clipping boundaries. It also generates calls with extra arguments and incompatible operand types, and uses unary builtins as named callbacks in both `map` and `map<>` calls. It compares the sum of multiply partial products because the interpreters may split the product differently. It checks `ceillog2` in constants and uses DSLX constexpr execution for decode widths the pinned IR converter cannot lower.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_builtins`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_call_parametrics.rs
+
+Checks BX call and callback resolution with omitted, empty, and explicit type arguments. It varies the visible declaration, shadowing, import spelling, and loop count. Empty lists must behave like omission, including inside overwritten literal annotations and on forward calls to helpers named like typed intrinsics. For the generated unary signatures, a type argument requires a visible type template even when a loop executes zero times. This is a BX acceptance check rather than a DSLX comparison because skipped loops need not elaborate their bodies in DSLX.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_call_parametrics -- -max_len=4 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_derive_to_bits.rs
 

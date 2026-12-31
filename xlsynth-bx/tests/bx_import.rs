@@ -900,6 +900,84 @@ block circuit(clk, x:u8) -> u8 {
 }
 
 #[test]
+fn skipped_calls_check_native_type_parametrics() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "native.x",
+        r#"#![feature(generics)]
+pub fn fixed(x: u8) -> u8 { x }
+pub fn by_width<N: u32>(x: uN[N]) -> uN[N] { x }
+pub fn by_type<T: type>(x: T) -> T { x }
+"#,
+    )?;
+    let options = search_paths(&[dir.path()]);
+    for name in ["fixed", "by_width", "by_type"] {
+        let callee = format!("native::{name}<u8>");
+        for call in [format!("{callee}(a)"), format!("map([a], {callee})[0]")] {
+            let source = format!(
+                r#"
+use native;
+fn test(x: u8) -> u8 {{
+    unroll_for! (_, a) in u8:0..u8:0 {{ {call} }}(x)
+}}
+"#
+            );
+            // Parse without an import outline so the checker must resolve the
+            // formal.
+            let checked = check_module_with_options(&parse_module(&source)?, &options);
+            if name == "by_type" {
+                checked?;
+                check_source_with_options(&source, &options)?;
+            } else {
+                assert_eq!(
+                    checked.unwrap_err(),
+                    format!("fn 'test': result: 'native::{name}' does not accept type arguments"),
+                    "{call}"
+                );
+                assert!(
+                    check_source_with_options(&source, &options).is_err(),
+                    "{call}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_map_parametrics_resolve_builtin_callbacks_in_unrolled_bodies() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    let caller =
+        "use lib; #[allow(combinational_block)] block circuit(clk, x: u8) -> u8 { lib::run(x) }";
+    for (trips, expected) in [(0, 1), (1, 128)] {
+        for callee in ["map", "map<>", "map::<>"] {
+            let source = format!(
+                r#"
+pub fn run(x: u8) -> u8 {{
+    unroll_for! (_, a) in u8:0..u8:{trips} {{ {callee}([a], rev)[u32:0] }}(x)
+}}
+"#
+            );
+            write_module(dir.path(), "lib.bx", &source)?;
+            let standalone = format!(
+                "{source}\n#[allow(combinational_block)] block circuit(clk, x: u8) -> u8 {{ run(x) }}"
+            );
+            for program in [standalone.as_str(), caller] {
+                assert_eq!(
+                    run(compile_design(program, &options)?, 1)?,
+                    IrValue::make_ubits(8, expected)?,
+                    "{source}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_library_enum_hides_map_starting_at_its_declaration() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     write_module(

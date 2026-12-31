@@ -196,7 +196,7 @@ pub fn check_builtins(data: &[u8]) -> Result<(), String> {
             if flags & 8 != 0 {
                 BuiltinCase::new(
                     "map",
-                    "",
+                    if flags & 16 == 0 { "" } else { "<>" },
                     &format!("a, {name}"),
                     vec![array(operand, count)],
                     array(result, count),

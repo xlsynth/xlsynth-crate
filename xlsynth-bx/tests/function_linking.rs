@@ -291,10 +291,14 @@ block delay(clk, input: Payload) -> Payload {
     let compile_reset =
         |source: &str| compile(source, empty_package("design"), ResetBehavior::default());
     let explicit = source.replace("zero!()", "zero!<Payload>()");
-    assert_eq!(
-        compile_reset(source)?.to_string(),
-        compile_reset(&explicit)?.to_string()
-    );
+    let expected = compile_reset(&explicit)?.to_string();
+    for call in ["zero!()", "zero!<>()", "zero!::<>()"] {
+        assert_eq!(
+            compile_reset(&source.replace("zero!()", call))?.to_string(),
+            expected,
+            "{call}"
+        );
+    }
     // A specialization used only to compute the reset leaves the same hardware.
     let factory = format!(
         "fn cleared<T>() -> T {{ zero!() }}\n{}",

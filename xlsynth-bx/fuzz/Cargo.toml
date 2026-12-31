@@ -89,6 +89,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_bx_call_parametrics"
+path = "fuzz_targets/fuzz_bx_call_parametrics.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_bx_dslx_clocked_test"
 path = "fuzz_targets/fuzz_bx_dslx_clocked_test.rs"
 test = false

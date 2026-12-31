@@ -3,6 +3,7 @@
 //! Expand structural loops with a fresh lexical scope per iteration. Skipped
 //! bodies still resolve names without instantiating hardware.
 
+use super::callables::{CallbackSource, MapCallee};
 use super::generic_blocks::callback_argument_name;
 use super::struct_parametrics::StructWitness;
 use super::*;
@@ -16,6 +17,15 @@ use crate::typed::TypedIterable;
 use std::borrow::Cow;
 use std::cell::Cell;
 use xlsynth_pir::IrBits;
+
+/// The declaration that can supply formals without instantiating a skipped
+/// call.
+enum LexicalTemplate<'m> {
+    Block(Option<&'m Block>),
+    Function(&'m Function),
+    Imported { module: String, member: String },
+    None,
+}
 
 /// Static bounds for a fold. Keep the index in its source bit width and
 /// convert only the distance between endpoints to a host iteration count.
@@ -2305,7 +2315,7 @@ impl BodyChecker<'_, '_> {
                 for (index, arg) in args.iter().enumerate() {
                     match (index, arg) {
                         (1, Expr::Name(callback)) => {
-                            self.check_map_callee_name(callback, locals)?
+                            self.lexical_map_callee(callback, locals)?;
                         }
                         _ => self.check_expr_names(arg, locals)?,
                     }
@@ -2354,28 +2364,44 @@ impl BodyChecker<'_, '_> {
                 args,
                 ..
             } => {
-                let block = self.decls.is_block(name) && self.callback_index(name).is_none();
+                self.check_map_parametrics(name, parametrics, |target| {
+                    self.lexical_callee_hidden(target, locals)
+                })?;
+                let callback = self.callback_index(name).is_some();
+                let block = self.decls.is_block(name) && !callback;
                 let template = self.decls.function_templates.get(name.as_str());
                 let type_actuals = self.lexical_type_actuals(parametrics, locals);
                 let hidden = self.lexical_callee_hidden(name, locals);
-                if hidden && parametrics.is_empty() {
+                let target = if hidden && parametrics.is_empty() {
                     // As in a plain call, no template is needed to resolve
                     // the local in a skipped iteration of `f<>(x)`.
                     self.check_value_name(name, locals, /* callee= */ true)?;
+                    LexicalTemplate::None
                 } else if block {
                     self.check_lexical_block_call(name, &type_actuals, hidden, locals)?;
                     if self.kind == BodyKind::Function || locals.in_lambda {
                         return Err(format!("pure function cannot call block '{name}'"));
                     }
                     child_initializer = true;
+                    LexicalTemplate::Block(self.decls.templates.get(name.as_str()).map(|t| t.block))
                 } else if template.is_some_and(|f| !f.has_inferred_parametrics()) {
-                    self.callable_template(name, hidden, &type_actuals)?;
+                    let (f, _) = self.callable_template(name, hidden, &type_actuals)?;
+                    LexicalTemplate::Function(f)
                 } else {
                     self.check_value_name(name, locals, /* callee= */ true)?;
-                }
+                    if hidden || callback || !self.decls.visible(name, self.function_position) {
+                        LexicalTemplate::None
+                    } else if let Some(f) = template {
+                        LexicalTemplate::Function(f)
+                    } else if let Some((module, member)) = self.resolver.lookup(name)? {
+                        LexicalTemplate::Imported { module, member }
+                    } else {
+                        LexicalTemplate::None
+                    }
+                };
                 self.check_parametric_argument_names(
                     name,
-                    block,
+                    target,
                     parametrics,
                     &type_actuals,
                     locals,
@@ -2578,11 +2604,19 @@ impl BodyChecker<'_, '_> {
                     return Err("this named map requires the built-in map".into());
                 }
                 self.check_iterable_names(iterable, locals)?;
-                self.check_map_callee_name(callback, locals)?;
+                let target = match self.lexical_map_callee(callback, locals)? {
+                    MapCallee::ValueTemplate(f) => LexicalTemplate::Function(f),
+                    MapCallee::Declaration(CallbackSource::Imported { module, member }) => {
+                        LexicalTemplate::Imported { module, member }
+                    }
+                    MapCallee::Formal(_)
+                    | MapCallee::Builtin(_)
+                    | MapCallee::Declaration(CallbackSource::Named(_)) => LexicalTemplate::None,
+                };
                 let type_actuals = self.lexical_type_actuals(parametrics, locals);
                 self.check_parametric_argument_names(
                     callback,
-                    false,
+                    target,
                     parametrics,
                     &type_actuals,
                     locals,
@@ -2742,29 +2776,44 @@ impl BodyChecker<'_, '_> {
     fn check_parametric_argument_names(
         &self,
         callee: &str,
-        block: bool,
+        target: LexicalTemplate<'_>,
         actuals: &[Expr],
         type_actuals: &[bool],
         locals: &LexicalScope<'_>,
     ) -> Result<(), String> {
-        let blocks = self.decls.templates.get(callee).filter(|_| block);
-        let functions = self.decls.function_templates.get(callee);
-        let declared = blocks
+        let skipped_child = matches!(target, LexicalTemplate::Block(_)) && locals.in_const_arm;
+        let imported = matches!(target, LexicalTemplate::Imported { .. });
+        let (block, function) = match target {
+            LexicalTemplate::Block(block) => (block, None),
+            LexicalTemplate::Function(f) => (None, Some(f)),
+            _ => (None, None),
+        };
+        let declared = block
             .into_iter()
-            .flat_map(|t| t.block.all_parametric_bindings())
+            .flat_map(Block::all_parametric_bindings)
             .chain(
-                functions
+                function
                     .into_iter()
-                    .flat_map(|f| f.all_parametric_bindings()),
+                    .flat_map(Function::all_parametric_bindings),
             );
         let mut formals =
             align_call_parametrics(declared.map(CallParametricRef::kind), type_actuals)
                 .filter_map(|(kind, pos)| pos.map(|_| kind));
-        let skipped_child = block && locals.in_const_arm;
-        let imported = !block && functions.is_none() && self.resolver.lookup(callee)?.is_some();
+        let accepts_types = match target {
+            LexicalTemplate::Imported { module, member } => self
+                .resolver
+                .function_has_type_parametrics(&module, &member),
+            LexicalTemplate::Block(block) => block.is_some_and(|b| !b.type_params.is_empty()),
+            LexicalTemplate::Function(f) => !f.type_params.is_empty(),
+            LexicalTemplate::None => false,
+        };
         for (actual, &is_type) in actuals.iter().zip(type_actuals) {
             let kind = formals.next();
-            if (kind == Some(CallParametricKind::Type) || skipped_child || imported)
+            if !skipped_child && kind == Some(CallParametricKind::Callback) {
+                self.check_callback_argument_names(actual, locals)?;
+            } else if !skipped_child && is_type && !accepts_types {
+                return Err(format!("'{callee}' does not accept type arguments"));
+            } else if (kind == Some(CallParametricKind::Type) || skipped_child || imported)
                 && is_type
                 && let Expr::Name(name) = actual
             {
@@ -2777,8 +2826,6 @@ impl BodyChecker<'_, '_> {
                 // Forwarding a visible callback is checked when the child is
                 // selected.
                 locals.visited.set(locals.visited.get().saturating_add(1));
-            } else if !skipped_child && kind == Some(CallParametricKind::Callback) {
-                self.check_callback_argument_names(actual, locals)?;
             } else {
                 self.check_expr_names(actual, locals)?;
             }
@@ -2786,14 +2833,15 @@ impl BodyChecker<'_, '_> {
         Ok(())
     }
 
-    fn check_map_callee_name(
+    /// Keep the resolved callback: an unrelated template can share its
+    /// spelling.
+    fn lexical_map_callee(
         &self,
         callback: &str,
         locals: &LexicalScope<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<MapCallee<'_>, String> {
         locals.visited.set(locals.visited.get().saturating_add(1));
         self.map_callee(callback, |head| self.lexical_callee_hidden(head, locals))
-            .map(|_| ())
     }
 
     /// Resolve a named callable in a skipped body without binding its
