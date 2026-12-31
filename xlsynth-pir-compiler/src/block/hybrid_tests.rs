@@ -57,7 +57,7 @@ top block dut(clk: clock, x: bits[1]) {
         assert_eq!(compilation.retained.len(), 1);
         let mut inspect = BlockCompilation::prepare(&package, "dut")?;
         let top = inspect.lower_blocks()?.top;
-        let planned = plan_reachable_functions(
+        let mut planned = plan_reachable_functions(
             Some(&inspect.package),
             Body::Block(&top),
             NodeSchedule::Interpreter,
@@ -139,6 +139,18 @@ top block dut(clk: clock, x: bits[1]) {
                 offsets.push(offset);
             }
         }
+        // A dropped next-state field is inconsistent even though every
+        // current-state read still resolves to the right register.
+        let entry = &mut planned.plans.get_mut("dut").unwrap().abi;
+        let CallAbi::Block(block) = entry else {
+            panic!("expected a block")
+        };
+        let Some(NativeArgument::NextState(bank)) = block.native.arguments.last_mut() else {
+            panic!("expected next state")
+        };
+        bank.fields.pop();
+        assert!(entry.verify().is_err());
+
         let code = compilation.compile()?;
         let [_, NativeValueLayout::Tuple { fields, .. }] = code.compiler.param_layouts() else {
             panic!("expected a data port and a single state parameter");
@@ -343,7 +355,7 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
     assert_eq!(compilation.retained.len(), 2);
     let mut inspect = BlockCompilation::prepare(&package, "dut")?;
     let top = inspect.lower_blocks()?.top;
-    let planned = plan_reachable_functions(
+    let mut planned = plan_reachable_functions(
         Some(&inspect.package),
         Body::Block(&top),
         NodeSchedule::Interpreter,
@@ -384,6 +396,14 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
             );
         }
     }
+    // A physical return must name the port that references its slot.
+    let child = &mut planned.plans.get_mut("leaf").unwrap().abi;
+    let CallAbi::Block(block) = child else {
+        panic!("expected a block")
+    };
+    block.native.returns[0].destination = OutputDestination::OutputPort(usize::MAX);
+    assert!(child.verify().is_err());
+
     let CallAbi::Block(root) = &planned.plans["dut"].abi else {
         panic!("expected entry block")
     };

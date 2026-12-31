@@ -9,8 +9,8 @@ use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 
 use super::{
-    ArgumentId, BufferRequirements, CallAbi, InputBuffer, InputLocation, InputSource,
-    NativeArgument, OutputDestination, OutputLocation,
+    ArgumentId, BufferRequirements, CallAbi, FunctionCallAbi, InputBuffer, InputLocation,
+    InputSource, NativeArgument, OutputDestination, OutputLocation,
 };
 use crate::{
     Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler,
@@ -414,5 +414,45 @@ top fn f(x: bits[1] id=13) -> bits[1] {
         .collect();
     counts.sort_unstable();
     assert_eq!(counts, [(2, 2), (6, 2)]);
+    Ok(())
+}
+
+/// Mutate a planned ABI in both directions. Even a swap of two inputs
+/// with the same layout must fail before generating a call.
+#[test]
+fn verify_rejects_inconsistent_function_bindings() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package test
+top fn f(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
+  ret sum: bits[8] = add(x, y, id=3)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(package.get_top_fn().unwrap());
+    let check = |corrupt: fn(&mut FunctionCallAbi)| -> Result<(), CompilerError> {
+        let mut plans = plan_reachable_functions(Some(&package), body, NodeSchedule::Interpreter)?;
+        let abi = &mut plans.plans.get_mut("f").unwrap().abi;
+        let CallAbi::Function(f) = abi else {
+            panic!("expected a function entry")
+        };
+        corrupt(f);
+        assert!(abi.verify().is_err());
+        Ok(())
+    };
+    check(|f| f.parameters.swap(0, 1))?;
+    check(|f| f.result = OutputLocation::ByPointer(ArgumentId(usize::MAX)))?;
+    check(|f| {
+        let NativeArgument::InputTable(entries) = &mut f.native.arguments[0] else {
+            panic!("expected an input table")
+        };
+        // All logical inputs resolve, but another native entry claims x.
+        entries.push(InputBuffer::Value {
+            source: InputSource::FunctionArgument(0),
+            requirements: BufferRequirements {
+                byte_count: 1,
+                alignment: 1,
+            },
+        });
+    })?;
     Ok(())
 }

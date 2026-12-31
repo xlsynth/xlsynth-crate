@@ -10,6 +10,7 @@ mod lowering;
 mod plan;
 #[cfg(test)]
 mod tests;
+mod verify;
 
 use crate::{NativeValueLayout, ScalarLayout};
 pub(super) use lowering::EntryBuffers;

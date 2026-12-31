@@ -2,7 +2,10 @@
 
 Each compiled PIR body has one native signature. The compiler plans callees
 before their callers so each caller knows which arguments to pass and
-where to find each result.
+where to find each result. Before JIT or AOT lowering, `CallAbi::verify()`
+walks the native signature in order and checks that each parameter, result
+and register maps back to its logical binding. The check runs once per
+compiled body and requires no additional work at call time.
 
 ## Argument order
 

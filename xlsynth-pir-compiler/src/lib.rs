@@ -1211,6 +1211,9 @@ fn plan_reachable_functions<'a>(
                 !event_sites.is_empty(),
             )
         };
+        abi.verify().map_err(|reason| {
+            CompilerError::Backend(format!("invalid call ABI for {function_name}: {reason}"))
+        })?;
         let plan = PlannedFunction {
             function,
             param_layouts,
