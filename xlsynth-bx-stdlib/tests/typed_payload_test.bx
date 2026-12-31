@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_flops_typed as fifo;
+use flow_reg;
+
+// Neither a zero value nor a decoder for arbitrary bit patterns exists.
+enum Op: u2 { Load = 1, Store = 2 }
+struct Packet { op: Op, operands: (s5, u8[2]) }
+const A = Packet { op: Op::Load, operands: (s5:-3, [u8:1, u8:2]) };
+const B = Packet { op: Op::Store, operands: (s5:7, [u8:3, u8:4]) };
+
+#[test]
+block bypass_and_hold() {
+    reg valid: bool;
+    reg data: Packet = A;
+    reg ready: bool;
+    let none = flow_reg::flow_reg_none(valid, data, ready);
+    let rev = flow_reg::flow_reg_rev(valid, data, ready);
+    let fwd = flow_reg::flow_reg_fwd<Packet>(valid, data, ready);
+    let q = fifo::fifo_flops(valid, data, ready);
+    let valids = (none.pop_valid, rev.pop_valid, fwd.pop_valid, q.pop_valid);
+    valid := false;
+    ready := false;
+    tick!(rst: true);
+    valid := true;
+    assert_eq(valids, (true, true, false, true));
+    assert_eq((none.pop_data, rev.pop_data, q.pop_data), (A, A, A));
+    tick!();
+
+    valid := false;
+    data := B;
+    assert_eq(valids, (true, true, true, true));
+    assert_eq((none.pop_data, rev.pop_data, fwd.pop_data, q.pop_data), (A, A, A, A));
+    ready := true;
+    assert_eq((none.push_ready, rev.push_ready, fwd.push_ready), (true, false, true));
+    tick!();
+    assert_eq(valids, (false, false, false, false));
+}
+
+#[test]
+block skid_and_registered_head() {
+    reg valid: bool;
+    reg data: Packet = A;
+    reg ready: bool;
+    let both = flow_reg::flow_reg_both(valid, data, ready);
+    let q = fifo::fifo_flops<Packet, 2, true, true>(valid, data, ready);
+    let heads = (both.pop_data, q.pop_data);
+    valid := false;
+    ready := false;
+    tick!(rst: true);
+    valid := true;
+    assert_eq((both.pop_valid, q.pop_valid), (false, false));
+    tick!();
+    data := B;
+    assert_eq((both.pop_valid, q.pop_valid), (true, true));
+    assert_eq(heads, (A, A));
+    tick!();
+
+    // B is hidden in the skid slot or the FIFO's sole backing row.
+    valid := false;
+    ready := true;
+    assert_eq((both.push_ready, q.push_ready, q.full), (false, false, true));
+    assert_eq(heads, (A, A));
+    tick!();
+    ready := false;
+    assert_eq((both.pop_valid, q.pop_valid), (true, true));
+    assert_eq(heads, (B, B));
+    tick!(rst: true);
+    assert_eq((both.pop_valid, q.pop_valid, q.empty), (false, false, true));
+}
+
+#[test]
+block no_bypass() {
+    reg push: bool;
+    let op = if push { Op::Store } else { Op::Load };
+    let q = fifo::fifo_flops<Op, 3, false, true>(push, op, true);
+    push := false;
+    tick!(rst: true);
+    push := true;
+    tick!();
+    // The word is in the array but hasn't reached the registered head.
+    push := false;
+    assert_eq((q.empty, q.pop_valid), (false, false));
+    tick!();
+    assert_eq((q.pop_valid, q.pop_data), (true, Op::Store));
+    tick!();
+    assert_eq(q.empty, true);
+}
+
+#[test]
+block reset_keeps_enabled_writes() {
+    reg data: Packet = A;
+    let fwd = flow_reg::flow_reg_fwd(true, data, true);
+    let q = fifo::fifo_flops<Packet, 2, false>(true, data, true);
+    tick!(rst: true);
+    data := B;
+    tick!(rst: true);
+
+    // The second reset edge wrote B to both the forward register and row
+    // zero. Their raw outputs are known, but neither word can transfer.
+    data := A;
+    assert_eq((fwd.pop_valid, q.pop_valid, q.empty), (false, false, true));
+    assert_eq((fwd.pop_data, q.pop_data), (B, B));
+    tick!();
+    assert_eq((fwd.pop_valid, q.pop_valid), (true, true));
+    assert_eq((fwd.pop_data, q.pop_data), (A, A));
+}

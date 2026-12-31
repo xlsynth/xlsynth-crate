@@ -155,6 +155,19 @@ block check_mode(clk, data: bits[{width}]) -> bool {{
 }
 
 #[test]
+fn native_payloads_need_no_zero_or_bit_conversions() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "typed_payload_test",
+        &[
+            "bypass_and_hold",
+            "skid_and_registered_head",
+            "no_bypass",
+            "reset_keeps_enabled_writes",
+        ],
+    )
+}
+
+#[test]
 fn flop_fifo_preserves_capacity_and_pop_timing() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "fifo_flops_test",

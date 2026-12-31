@@ -119,6 +119,7 @@ library_sources! {
     "fifo_flops_push_credit.x" => FIFO_FLOPS_PUSH_CREDIT_DSLX, fifo_flops_push_credit_path;
     "fifo_flops_push_credit_block.bx" =>
         FIFO_FLOPS_PUSH_CREDIT_BLOCK_BX, fifo_flops_push_credit_block_path;
+    "fifo_flops_typed.bx" => FIFO_FLOPS_TYPED_BX, fifo_flops_typed_path;
     "fifo_staging_buffer.x" => FIFO_STAGING_BUFFER_DSLX, fifo_staging_buffer_path;
     "fifo_staging_buffer_block.bx" => FIFO_STAGING_BUFFER_BLOCK_BX, fifo_staging_buffer_block_path;
     "flow_buffer_block.bx" => FLOW_BUFFER_BLOCK_BX, flow_buffer_block_path;
@@ -158,6 +159,7 @@ library_sources! {
     "flow_mux_weighted_rr.x" => FLOW_MUX_WEIGHTED_RR_DSLX, flow_mux_weighted_rr_path;
     "flow_mux_weighted_rr_block.bx" =>
         FLOW_MUX_WEIGHTED_RR_BLOCK_BX, flow_mux_weighted_rr_block_path;
+    "flow_reg.bx" => FLOW_REG_BX, flow_reg_path;
     "flow_reg_both.x" => FLOW_REG_BOTH_DSLX, flow_reg_both_path;
     "flow_reg_both_block.bx" => FLOW_REG_BOTH_BLOCK_BX, flow_reg_both_block_path;
     "flow_reg_fwd.x" => FLOW_REG_FWD_DSLX, flow_reg_fwd_path;

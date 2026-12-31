@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_reg;
+use flow_reg_both_block::flow_reg_both_core;
+use flow_reg_fwd_block::br_flow_reg_fwd;
+use flow_reg_none_block::flow_reg_none_core;
+use flow_reg_rev_block::br_flow_reg_rev;
+
+// A fall-through stage must also pass the raw input on idle cycles. Only
+// an invalid registered head can expose independent unreset payloads.
+fn agrees<W: u32, REGISTER_POP: bool>
+    (typed: flow_reg::Output<bits[W]>, ready: bool, valid: bool, data: bits[W]) -> bool {
+    typed.push_ready == ready && typed.pop_valid == valid &&
+    ((REGISTER_POP && !valid) || typed.pop_data == data)
+}
+
+block equivalent<W: u32>(clk, push: bool, data: bits[W], ready: bool) -> bool {
+    let (occupied, none) = flow_reg::bypass_core<bits[W], false>(push, data, ready);
+    let (full, n) = flow_reg_none_core<W>(push, data, ready);
+    let rev = flow_reg::flow_reg_rev(push, data, ready);
+    let r = br_flow_reg_rev<W>(push, data, ready);
+    let fwd = flow_reg::flow_reg_fwd(push, data, ready);
+    let f = br_flow_reg_fwd<W>(push, data, ready);
+    let (skid, both) = flow_reg::both_core(push, data, ready);
+    let (state, b) = flow_reg_both_core<W>(push, data, ready);
+
+    // Distinguish a live bypass from a stored head and relate the hidden
+    // word behind the registered head until it can advance.
+    occupied == full && (b.push_ready || skid == state.skid_data) &&
+    agrees<W, false>(none, n.push_ready, n.pop_valid, n.pop_data) &&
+    agrees<W, false>(rev, r.push_ready, r.pop_valid, r.pop_data) &&
+    agrees<W, true>(fwd, f.push_ready, f.pop_valid, f.pop_data) &&
+    agrees<W, true>(both, b.push_ready, b.pop_valid, b.pop_data)
+}
+
+#[invariant]
+block one_bit(clk, rst, push: bool, data: u1, ready: bool) -> bool {
+    let ok = equivalent<1>(push, data, ready);
+    ok
+}
+
+#[invariant]
+block byte(clk, rst, push: bool, data: u8, ready: bool) -> bool {
+    let ok = equivalent<8>(push, data, ready);
+    ok
+}

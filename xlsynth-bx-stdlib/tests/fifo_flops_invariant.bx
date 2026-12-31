@@ -2,16 +2,16 @@
 
 use fifo_flops::{Output, ram_depth};
 use fifo_flops_block::fifo_flops_core;
-use fifo_flops_model::represents_queue;
+use fifo_flops_model::{represents_queue, represents_ring};
+use fifo_flops_typed;
 
 fn observed<D: u32, W: u32>(ports: Output<D, W>) -> Output<D, W> {
     Output<D, W> { pop_data: if ports.pop_valid { ports.pop_data } else { 0 }, ..ports }
 }
 
-// The two cores share the inputs the protocol requires to be known. They
-// start with independent unreset payloads and receive independent push_data
-// whenever push_valid is low. Both cores must represent the same ordered
-// queue and produce identical observations, including valid data while stalled.
+// The two width-based copies and the native T implementation must represent
+// the same ordered queue despite independent unreset storage. The second
+// width-based copy also receives different data on idle cycles.
 block fifo_contract<D: u32, W: u32, BYPASS: bool, REGISTER_POP: bool,
                     R: u32 = {ram_depth(D, BYPASS, REGISTER_POP)}>
     (clk, push_valid: bool, push_data: bits[W], idle_data: bits[W], pop_ready: bool) -> bool {
@@ -20,6 +20,8 @@ block fifo_contract<D: u32, W: u32, BYPASS: bool, REGISTER_POP: bool,
     let other_data = if push_valid { push_data } else { idle_data };
     let second = fifo_flops_core<D, W, BYPASS, REGISTER_POP>(push_valid, other_data, pop_ready);
     let (b_state, b_out) = second;
+    let (ring, typed) = fifo_flops_typed::fifo_flops_core<bits[W], D, BYPASS, REGISTER_POP>(
+        push_valid, push_data, pop_ready);
 
     reg count: u32 = 0;
     reg words: bits[W][D];
@@ -60,6 +62,17 @@ block fifo_contract<D: u32, W: u32, BYPASS: bool, REGISTER_POP: bool,
                  (a_out.items_next as u32) == count_next && (a_out.slots_next as u32) == D - count_next;
     let payload = if empty { push_data } else { words[0] };
     let staged = REGISTER_POP && valid;
+    // Compare projections even on reset cycles and raw data even on idle
+    // fall-through cycles. Otherwise an invalid pop can expose unreset bits.
+    let compare_data = typed.pop_valid || (BYPASS && !REGISTER_POP);
+    let equivalent = typed.push_ready == a_out.push_ready && typed.pop_valid == a_out.pop_valid &&
+                     (!compare_data || typed.pop_data == a_out.pop_data) &&
+                     typed.full == a_out.full && typed.full_next == a_out.full_next &&
+                     typed.empty == a_out.empty && typed.empty_next == a_out.empty_next &&
+                     typed.items == a_out.items && typed.items_next == a_out.items_next &&
+                     typed.slots == a_out.slots && typed.slots_next == a_out.slots_next;
+    equivalent && represents_ring<D, W, R>(
+        ring.mem, ring.rd as u32, ring.wr as u32, count, words, staged) &&
     a_state.ctrl.rd_addr == b_state.ctrl.rd_addr && a_state.ctrl.wr_addr == b_state.ctrl.wr_addr &&
     (!hidden || (REGISTER_POP && !BYPASS && count == 1)) &&
     drain_budget <= D && count + (hidden as u32) <= drain_budget &&

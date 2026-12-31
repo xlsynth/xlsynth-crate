@@ -24,6 +24,7 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_flow_reg_fwd`](modules/flow_reg_fwd_block.bx) — Registers valid and data while passing readiness back combinationally.
 - [`br_flow_reg_rev`](modules/flow_reg_rev_block.bx) — Registers readiness and saves a word if the consumer stalls.
 - [`br_flow_reg_both`](modules/flow_reg_both_block.bx) — Registers both directions and holds up to two words.
+- [`flow_reg_none<T>`, `flow_reg_fwd<T>`, `flow_reg_rev<T>`, `flow_reg_both<T>`](modules/flow_reg.bx) — The same four stages for [native BX payloads](BEDROCK.md#native-bx-payloads).
 - [`br_multi_xfer_reg_fwd`](modules/multi_xfer_reg_fwd_block.bx) — Buffers several symbols and transfers a variable count each cycle.
 - [`br_flow_buffer`](modules/flow_buffer_block.bx) — Selects wires, flow registers or a FIFO by depth and timing requirements.
 
@@ -60,6 +61,7 @@ Component names link to source files. Section headings link to the corresponding
 ### [FIFOs](BEDROCK.md#fifos)
 
 - [`br_fifo_flops`](modules/fifo_flops_block.bx) — Stores words in a flop array with optional bypass and output registration.
+- [`fifo_flops<T, D>`](modules/fifo_flops_typed.bx) — Stores [native BX payloads](BEDROCK.md#native-bx-payloads) with the same FIFO timing and status ports.
 - [`br_fifo_flops_push_credit`](modules/fifo_flops_push_credit_block.bx) — Adds a credit-based push interface to the flop-array FIFO.
 - [`br_fifo_staging_buffer`](modules/fifo_staging_buffer_block.bx) — Keeps returning RAM reads and bypassed words in FIFO order.
 - [`br_fifo_ctrl_1r1w`](modules/fifo_ctrl_1r1w_block.bx) — Controls a FIFO backed by an external RAM with one read and one write port.
