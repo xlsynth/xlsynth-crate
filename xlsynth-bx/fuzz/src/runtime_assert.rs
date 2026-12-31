@@ -134,17 +134,14 @@ fn compare_first_failure(
         .enumerate()
         .find_map(|(row, text)| text.find("assert!(").map(|column| (row + 1, column + 1)))
         .ok_or("missing generated BX assertion")?;
-    let expected = expected_tick.map(|tick| {
-        format!(": test 'edges' at tick {tick}: IR assertion '{label}' failed: assertion failed at runtime_assert.bx:{row}:{column}")
-    });
     let four = test
         .quickcheck
         .as_ref()
         .and_then(|qc| qc.four_valued.as_ref())
         .ok_or("missing Vastly four-valued trial")?;
     let counts = (
-        usize::from(expected.is_none()),
-        usize::from(expected.is_some()),
+        usize::from(expected_tick.is_none()),
+        usize::from(expected_tick.is_some()),
         0,
     );
     if (four.passed, four.failed, four.indeterminate) != counts {
@@ -152,16 +149,23 @@ fn compare_first_failure(
             "DSLX first failing edge: {expected_tick:?}; Vastly outcomes: {four:?}"
         ));
     }
-    for (backend, failure) in [
-        ("PIR/Vastly", &test.failure),
-        ("Vastly from X", &four.first_false),
+    // The concrete cross-check reports the primary simulator's instance
+    // path. The separate X trial runs on Vastly's flattened RTL.
+    for (backend, failure, prefix) in [
+        ("Cranelift/Vastly", &test.failure, "bx_inst_0."),
+        ("Vastly from X", &four.first_false, ""),
     ] {
-        let agrees = match (failure, expected.as_deref()) {
+        let agrees = match (failure, expected_tick) {
             (None, None) => true,
-            (Some(actual), Some(suffix)) => actual
-                .lines()
-                .next()
-                .is_some_and(|line| line.ends_with(suffix)),
+            (Some(actual), Some(tick)) => {
+                let suffix = format!(
+                    ": test 'edges' at tick {tick}: IR assertion '{prefix}{label}' failed: assertion failed at runtime_assert.bx:{row}:{column}"
+                );
+                actual
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.ends_with(&suffix))
+            }
             _ => false,
         };
         if !agrees {
