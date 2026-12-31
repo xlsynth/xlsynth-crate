@@ -23,6 +23,7 @@
 mod block_inlining;
 mod prepared;
 mod registers;
+mod row_updates;
 pub(super) mod terminal_writes;
 pub use prepared::{
     BlockContinuation, BlockInputBinding, BlockOutputPort, NativeBlock, NativeField, NativeRecord,
@@ -413,6 +414,9 @@ mod packed_tests;
 
 #[cfg(test)]
 mod hybrid_tests;
+
+#[cfg(test)]
+mod row_update_tests;
 
 #[cfg(test)]
 mod selective_tests;

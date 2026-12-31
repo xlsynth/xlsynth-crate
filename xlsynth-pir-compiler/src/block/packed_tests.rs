@@ -327,3 +327,144 @@ top block dut(clk: clock, addr: bits[1], data: bits[8], out: bits[8], previous: 
     }
     Ok(())
 }
+
+/// A narrow dynamic update can straddle two limbs, land in the partial
+/// final limb, or miss the register entirely. The output reads old state.
+#[test]
+fn wide_register_slice_updates_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package slices
+top block dut(clk: clock, rst: bits[1], en: bits[1], idx: bits[65], val: bits[17], out: bits[257]) {
+  #![reset(port="rst", asynchronous=false, active_low=true)]
+  reg r(bits[257], reset_value=3)
+  rst: bits[1] = input_port(name=rst, id=1)
+  en: bits[1] = input_port(name=en, id=2)
+  idx: bits[65] = input_port(name=idx, id=3)
+  val: bits[17] = input_port(name=val, id=4)
+  q: bits[257] = register_read(register=r, id=5)
+  update: bits[257] = bit_slice_update(q, idx, val, id=6)
+  w: () = register_write(update, register=r, reset=rst, load_enable=en, id=7)
+  out: () = output_port(q, name=out, id=8)
+}"#;
+    let package = Parser::new(ir).parse_and_validate_package()?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    assert_eq!(code.storage.in_place, [true]);
+    let oracle = BlockEvaluator::prepare(&package, "dut")?;
+    let init = RegisterInit::Random { seed: 79 };
+    let mut state = oracle.initial_state(init.clone())?;
+    let mut sim = code.new_continuation(init)?;
+    for (rst, en, idx) in [
+        (false, true, "0"),
+        (true, true, "0"),
+        (true, true, "63"),
+        (true, false, "64"),
+        (true, true, "127"),
+        (true, true, "192"),
+        (true, true, "250"),
+        (true, true, "256"),
+        (true, true, "257"),
+        (true, true, "0x1_0000_0000_0000_0001"),
+    ] {
+        let inputs = [
+            IrValue::bool(rst),
+            IrValue::bool(en),
+            IrValue::parse_typed(&format!("bits[65]:{idx}"))?,
+            IrValue::make_ubits(17, 0x1a5a5)?,
+        ];
+        let expected = oracle.step(&state, &inputs)?;
+        sim.tick(&inputs)?;
+        assert_eq!(sim.output(0)?, expected.outputs[0]);
+        state = expected.next_state;
+        assert_eq!(sim.snapshot()?.values(), state.values(), "start {idx}");
+    }
+    Ok(())
+}
+
+/// The second update reads the old register, including the low limb
+/// overwritten by the first update. A self-aliasing copy must not cascade.
+#[test]
+fn chained_slice_updates_preserve_borrowed_old_data() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package slices
+top block dut(clk: clock, en: bits[1]) {
+  reg r(bits[191])
+  en: bits[1] = input_port(name=en, id=1)
+  q: bits[191] = register_read(register=r, id=2)
+  zero: bits[8] = literal(value=0, id=3)
+  one: bits[8] = literal(value=1, id=4)
+  amount: bits[8] = literal(value=64, id=5)
+  lo: bits[191] = bit_slice_update(q, zero, one, id=6)
+  shifted: bits[191] = bit_slice_update(lo, amount, q, id=7)
+  chosen: bits[191] = sel(en, cases=[q, shifted], id=8)
+  w: () = register_write(chosen, register=r, id=9)
+}"#;
+    let package = Parser::new(ir).parse_and_validate_package()?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    assert_eq!(code.storage.in_place, [true]);
+    let init = RegisterInit::Random { seed: 911 };
+    let oracle = BlockEvaluator::prepare(&package, "dut")?;
+    let mut state = oracle.initial_state(init.clone())?;
+    let mut sim = code.new_continuation(init)?;
+    for enable in [true, false, true] {
+        let inputs = [IrValue::bool(enable)];
+        state = oracle.step(&state, &inputs)?.next_state;
+        sim.settle(&inputs)?;
+        sim.commit()?;
+        assert_eq!(sim.snapshot()?.values(), state.values());
+    }
+    Ok(())
+}
+
+/// The nested memory keeps its address as sibling arrays exchange values.
+/// Both the exchange and the sampled output must see the pre-edge state.
+#[test]
+fn nested_tuple_update_preserves_borrowed_siblings() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package packed
+top block dut(clk: clock, rst: bits[1], hold: bits[1], i: bits[2], data: bits[8], old_word: bits[8]) {
+  #![reset(port="rst", asynchronous=false, active_low=false)]
+  reg state((bits[8], (bits[8][3], bits[8][2]), bits[8][2]), reset_value=(4, ([1, 2, 3], [10, 11]), [20, 21]))
+  rst: bits[1] = input_port(name=rst, id=1)
+  hold: bits[1] = input_port(name=hold, id=2)
+  i: bits[2] = input_port(name=i, id=3)
+  data: bits[8] = input_port(name=data, id=4)
+  old: (bits[8], (bits[8][3], bits[8][2]), bits[8][2]) = register_read(register=state, id=5)
+  inner: (bits[8][3], bits[8][2]) = tuple_index(old, index=1, id=6)
+  mem: bits[8][3] = tuple_index(inner, index=0, id=7)
+  a: bits[8][2] = tuple_index(inner, index=1, id=8)
+  b: bits[8][2] = tuple_index(old, index=2, id=9)
+  read: bits[8] = array_index(mem, indices=[i], id=10)
+  updated: bits[8][3] = array_update(mem, data, indices=[i], id=11)
+  nested: (bits[8][3], bits[8][2]) = tuple(updated, b, id=12)
+  next: (bits[8], (bits[8][3], bits[8][2]), bits[8][2]) = tuple(read, nested, a, id=13)
+  gated: (bits[8], (bits[8][3], bits[8][2]), bits[8][2]) = sel(hold, cases=[next, old], id=14)
+  w: () = register_write(gated, register=state, reset=rst, id=15)
+  old_word: () = output_port(read, name=old_word, id=16)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    assert_eq!(code.storage.in_place, [true]);
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    let oracle = BlockEvaluator::prepare(&package, "dut")?;
+    let mut state = oracle.initial_state(RegisterInit::AllZeros)?;
+    for (reset, hold, index) in [
+        (true, false, 0),
+        (false, false, 1),
+        (false, true, 2),
+        (false, false, 3),
+        (false, false, 1),
+        (true, true, 1),
+    ] {
+        let inputs = [
+            IrValue::bool(reset),
+            IrValue::bool(hold),
+            IrValue::make_ubits(2, index)?,
+            IrValue::make_ubits(8, 42)?,
+        ];
+        let expected = oracle.step(&state, &inputs)?;
+        sim.tick(&inputs)?;
+        assert_eq!(sim.output(0)?, expected.outputs[0]);
+        assert_eq!(sim.snapshot()?.values(), expected.next_state.values());
+        state = expected.next_state;
+    }
+    Ok(())
+}
