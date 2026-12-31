@@ -144,6 +144,17 @@ The [DSLX contracts](tests/flow_serdes_contract.x) and [BX invariants](tests/flo
 
 ## Flow multiplexers
 
+### Binary selection
+
+[`br_flow_mux_select_unstable<N, W>`](modules/flow_mux_select_unstable_block.bx) and [`br_flow_mux_select<N, W>`](modules/flow_mux_select_block.bx) use an explicit lane index rather than arbitration. **Only the selected lane can see ready**, even if it is idle and another lane is valid. The lane count `N` and word width `W` must be positive and both default to one.
+
+- The [live selector](modules/flow_mux_select_unstable.x) passes `pop_ready` back to that lane and forwards its valid bit and word even during a stall. Changing `select` can change the word or withdraw the offer. Bedrock uses clock and reset only for assertions.
+- The [registered mux](modules/flow_mux_select.x) feeds the same selector into a [forward register](modules/flow_reg_fwd.x). An empty stage can accept a word even when `pop_ready` is low. A full stage holds its word until it pops and can accept a replacement on the same edge. Synchronous reset clears validity, not the payload. An enabled write still captures data on the reset edge. Even a single lane uses `W + 1` flops.
+
+In the [clocked example](tests/flow_mux_select_test.bx), the register accepts lane two while the consumer stalls. Switching to lane zero and then idle lane one changes the live offer and then drops it. The registered output still holds lane two. When the consumer becomes ready, lane two pops and lane zero takes its place.
+
+**Keep `select < N`**, as required by [Bedrock](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/flow/rtl/br_flow_mux_select_unstable.sv). The index has `max(1, ceil(log2(N)))` bits. The single-lane datapath ignores the index. For multiple lanes, a spare code selects no lane in BX: the live outputs are zero and the register accepts nothing, though a stored word can still pop. Bedrock's out-of-range array reads are undefined. The [DSLX contracts](tests/flow_mux_select_contract.x) and [BX invariants](tests/flow_mux_select_invariant.bx) also check the BX behavior on these codes.
+
 ### Live offers and backpressure
 
 [`br_flow_mux_fixed`](modules/flow_mux_fixed_block.bx), [`br_flow_mux_rr`](modules/flow_mux_rr_block.bx), [`br_flow_mux_lru`](modules/flow_mux_lru_block.bx), [`br_flow_mux_weighted_rr`](modules/flow_mux_weighted_rr_block.bx) and [`br_flow_mux_weighted_lru`](modules/flow_mux_weighted_lru_block.bx) route the winning word in the same cycle. **`_unstable` means the offer can change during backpressure.** All five muxes are deterministic. The current inputs and arbiter state uniquely determine the outputs on each cycle.

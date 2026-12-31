@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_select_block::br_flow_mux_select;
+use flow_mux_select_unstable_block::br_flow_mux_select_unstable;
+
+#[test]
+block changing_selection_under_stall() {
+    reg select: u2;
+    reg ready: bool;
+    let data: u8[3] = [0xa0, 0xb1, 0xc2];
+    let live = br_flow_mux_select_unstable<3, 8>(select, 0b101, data, ready);
+    let fwd = br_flow_mux_select<3, 8>(select, 0b101, data, ready);
+    let offer = (live.push_ready, live.pop_valid_unstable, live.pop_data_unstable);
+    let head = (fwd.push_ready, fwd.pop_valid, fwd.pop_data);
+    tick!(rst: true);
+    select := 2;
+    ready := false;
+    assert_eq(offer, (0, true, 0xc2));
+    assert_eq((fwd.push_ready, fwd.pop_valid), (0b100, false));
+    tick!();
+
+    // Without changing any producer, switch the live offer, withdraw it
+    // by selecting an idle lane, then reselect zero. Lane two stays buffered.
+    select := 0;
+    assert_eq(offer, (0, true, 0xa0));
+    assert_eq(head, (0, true, 0xc2));
+    tick!();
+    select := 1;
+    assert_eq(offer, (0, false, 0xb1));
+    assert_eq(head, (0, true, 0xc2));
+    tick!();
+    select := 0;
+    ready := true;
+    assert_eq(offer, (0b001, true, 0xa0));
+    assert_eq(head, (0b001, true, 0xc2));
+    tick!();
+
+    // Lane zero replaced two without a bubble. The selected idle lane
+    // sees ready but cannot replace zero on the next pop.
+    select := 1;
+    assert_eq(offer, (0b010, false, 0xb1));
+    assert_eq(head, (0b010, true, 0xa0));
+    tick!();
+    ready := false;
+    assert_eq(head, (0b010, false, 0xa0));
+}
+
+#[test]
+block singleton_ignores_select_and_resets_only_valid() {
+    reg data: bool;
+    let live = br_flow_mux_select_unstable(true, true, [data], true);
+    let fwd = br_flow_mux_select(true, true, [data], true);
+    tick!(rst: true);
+    data := false;
+    assert_eq((fwd.push_ready, fwd.pop_valid), (true, false));
+    tick!();
+    data := true;
+    assert_eq((live.push_ready, live.pop_valid_unstable, live.pop_data_unstable), (true, true, true));
+    assert_eq((fwd.push_ready, fwd.pop_valid, fwd.pop_data), (true, true, false));
+    tick!(rst: true);
+    assert_eq((fwd.push_ready, fwd.pop_valid, fwd.pop_data), (true, false, true));
+}
+
+// Outside Bedrock's select < N contract, BX specifies no offer and no
+// admission. A previously accepted word can still drain normally.
+#[test]
+block spare_selector() {
+    reg select: u2;
+    let data: u8[3] = [0xa0, 0xb1, 0xc2];
+    let live = br_flow_mux_select_unstable<3, 8>(select, 0b111, data, true);
+    let fwd = br_flow_mux_select<3, 8>(select, 0b111, data, true);
+    tick!(rst: true);
+    select := 1;
+    tick!();
+    select := 3;
+    assert_eq((live.push_ready, live.pop_valid_unstable, live.pop_data_unstable), (0, false, 0));
+    assert_eq((fwd.push_ready, fwd.pop_valid, fwd.pop_data), (0, true, 0xb1));
+    tick!();
+    assert_eq((fwd.push_ready, fwd.pop_valid, fwd.pop_data), (0, false, 0xb1));
+}
