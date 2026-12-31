@@ -1014,6 +1014,27 @@ fn block(x: u8) -> u8 { offset!(x) }
 }
 
 #[test]
+fn empty_calls_to_helpers_named_like_typed_builtins() -> Result<(), Box<dyn Error>> {
+    for suffix in ["", "<>", "::<>"] {
+        let bx = format!(
+            r#"
+fn zero!() -> u8 {{ u8:7 }}
+#[allow(combinational_block)]
+block sample(clk) -> u8 {{ decode{suffix}(zero!{suffix}()) }}
+fn decode(x: u8) -> u8 {{ x + u8:1 }}
+"#
+        );
+        let package = compile(&bx, empty_package("design"), ResetBehavior::default())?;
+        let top = package.get_top_block().ok_or("missing sample block")?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, &combinational_block_to_fn(top)?, &[]),
+            IrValue::make_ubits(8, 8)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn zero_calls_resolve_in_source_order_and_obey_shadowing() -> Result<(), Box<dyn Error>> {
     let helpers = r#"
 fn before() -> u8 { zero!<u8>() }

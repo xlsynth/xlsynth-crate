@@ -560,6 +560,7 @@ fn structural_unrolls_instantiate_only_matching_iterations() -> Result<(), Strin
 #[test]
 fn skipped_child_calls_resolve_names_and_defer_signature_checks() -> Result<(), String> {
     let source = r#"
+        type Word = u8;
         block delay<INIT:u32>(clk, x:u8) -> u8 { reg q:u8 = INIT as u8; q := x; q }
         #[allow(combinational_block)] block parent(x:u8) -> u8 {
             let result = const match false { true => delay<9>(x), false => x };
@@ -574,6 +575,7 @@ fn skipped_child_calls_resolve_names_and_defer_signature_checks() -> Result<(), 
         "{error}"
     );
     compile_design(&source.replace("delay<9>(x)", "delay<9>(x, false)"))?;
+    compile_design(&source.replace("delay<9>(x)", "delay<Word>(x)"))?;
     for child in ["missing(x)", "delay<missing>(x)", "delay<9>(missing)"] {
         let error = compile_design(&source.replace("delay<9>(x)", child)).unwrap_err();
         assert!(error.contains("missing"), "{child}: {error}");

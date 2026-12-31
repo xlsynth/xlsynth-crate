@@ -471,6 +471,10 @@ impl ImportResolver {
         self.structs.function_has_parametrics(subject, member)
     }
 
+    pub(crate) fn function_has_type_parametrics(&self, subject: &str, member: &str) -> bool {
+        self.structs.function_has_type_parametrics(subject, member)
+    }
+
     /// Expose declared types without constructing or specializing an
     /// invocation.
     pub(crate) fn fixed_function_signature(

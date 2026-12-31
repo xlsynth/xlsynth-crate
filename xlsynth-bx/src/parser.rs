@@ -1385,6 +1385,14 @@ impl<'s> Parser<'s> {
         self.peek(1) == "<" && self.eat("::")
     }
 
+    /// Recognize `f(x)`, `f<>(x)`, and `f::<>(x)` as ordinary calls,
+    /// regardless of the name's binding.
+    fn ordinary_call_ahead(&self) -> bool {
+        let angle = usize::from(self.peek(0) == "::");
+        self.peek(0) == "("
+            || self.peek(angle) == "<" && self.peek(angle + 1) == ">" && self.peek(angle + 2) == "("
+    }
+
     /// Whether this opening angle is explicitly prefixed with `::`.
     fn turbofish_at(&self, angle: usize) -> bool {
         angle > 0 && self.tokens[angle].text == "<" && self.tokens[angle - 1].text == "::"
@@ -3604,7 +3612,7 @@ impl<'s> Parser<'s> {
             || self.has_type_parameter(head)
             || self.is_visible_value(name)
             || crate::check::is_dslx_builtin_value(head)
-            || (matches!(name, "fold" | "rfold") && self.peek(0) == "(")
+            || (matches!(name, "fold" | "rfold") && self.ordinary_call_ahead())
         {
             return Ok(());
         }
@@ -5381,7 +5389,9 @@ impl<'s> Parser<'s> {
             return self.counted_for();
         }
         let angle_offset = if self.peek(1) == "::" { 2 } else { 1 };
-        if self.peek(angle_offset) == "<" {
+        // An empty list supplies no type. Keep it on the ordinary call path,
+        // including for names shared with typed intrinsics.
+        if self.peek(angle_offset) == "<" && self.peek(angle_offset + 1) != ">" {
             let angle = self.pos + angle_offset;
             if text == "zero!" && !self.zero_parametric_call(angle) {
                 let site = self.call_site(self.pos);
@@ -5470,22 +5480,17 @@ impl<'s> Parser<'s> {
         let name_token = self.pos - 1;
         let turbofish = self.eat_turbofish();
         let type_struct = self.type_structs.contains_key(&name);
-        if (!turbofish || !type_struct) && self.parametric_arguments_end(self.pos, &["("]).is_some()
+        if self.ordinary_call_ahead()
+            || (!turbofish || !type_struct)
+                && self.parametric_arguments_end(self.pos, &["("]).is_some()
         {
             let site = self.call_site(name_token);
-            self.expect("<")?;
             let mut height = 0;
             let parametrics = self.parametric_arguments(&name, &mut height)?;
-            return self.parametric_call(site, name, parametrics, height);
-        }
-        let typed_struct_args = (turbofish && type_struct)
-            .then(|| self.struct_arguments(&name))
-            .transpose()?;
-        let explicit = (turbofish && !type_struct)
-            .then(|| self.parsed_angle_arguments())
-            .transpose()?;
-        if typed_struct_args.is_none() && explicit.is_none() && self.eat("(") {
-            let site = self.call_site(name_token);
+            if !parametrics.is_empty() {
+                return self.parametric_call(site, name, parametrics, height);
+            }
+            self.expect("(")?;
             if matches!(name.as_str(), "fold" | "rfold") && !self.fold_shadowed(&name) {
                 return self.fold_call(name == "rfold");
             }
@@ -5510,12 +5515,14 @@ impl<'s> Parser<'s> {
                 .ordinary_call(name, /* assertion_label= */ false)?
                 .into_expr(self, site);
         }
-        let struct_args = if typed_struct_args.is_some() {
+        let struct_args = if turbofish && type_struct {
+            let args = self.struct_arguments(&name)?;
             if self.peek(0) != "{" {
                 return Err(self.error("expected '{' after struct type arguments"));
             }
-            typed_struct_args
-        } else if let Some(arguments) = explicit {
+            Some(args)
+        } else if turbofish {
+            let arguments = self.parsed_angle_arguments()?;
             if self.peek(0) != "{" {
                 return Err(self.error("expected '(' or '{' after explicit value arguments"));
             }
@@ -5773,19 +5780,20 @@ impl<'s> Parser<'s> {
         self.compose(height, Expr::TypeBuiltin { name, types, args })
     }
 
-    /// Read actuals after the opening angle and include their heights in the
-    /// parent.
+    /// Omitted and empty lists both supply zero explicit arguments.
     fn parametric_arguments(
         &mut self,
         name: &str,
         height: &mut usize,
     ) -> Result<Vec<Expr>, String> {
+        if !self.eat("<") || self.eat(">") {
+            return Ok(Vec::new());
+        }
         let (head, member) = name
             .split_once("::")
             .map_or((name, None), |(h, m)| (h, Some(m)));
-        let accepts_types = self
-            .call_grammar(head, member)
-            .is_some_and(|g| g != CallArgumentGrammar::Values);
+        // Without a signature, preserve type arguments for the checker.
+        let accepts_types = self.call_grammar(head, member) != Some(CallArgumentGrammar::Values);
         self.list(">", |p| {
             let actual = p.call_parametric_argument(accepts_types)?;
             *height = (*height).max(actual.height);
@@ -6164,7 +6172,7 @@ impl<'s> Parser<'s> {
             .is_some_and(|end| {
                 let mut depth = 0usize;
                 self.tokens[end + 2].text != ")"
-                    || matches!(self.tokens[angle + 1].text, "{" | "true" | "false" | ">")
+                    || matches!(self.tokens[angle + 1].text, "{" | "true" | "false")
                     || number_token(self.tokens[angle + 1].text)
                     || self.tokens[angle + 1..end].iter().any(|t| {
                         match t.text {
@@ -6521,7 +6529,6 @@ impl<'s> Parser<'s> {
     ) -> Result<ParsedExpr, String> {
         let callback = self.name_or_qualified_member()?;
         self.eat_turbofish();
-        self.expect("<")?;
         let (iterable, mut height) = iterable.into_iterable();
         let parametrics = self.parametric_arguments(&callback, &mut height)?;
         self.compose(
@@ -6670,7 +6677,7 @@ impl<'s> Parser<'s> {
         } else {
             let name = self.name_or_qualified_member()?;
             let site = self.call_site(self.pos - 1);
-            let turbofish = self.eat_turbofish();
+            self.eat_turbofish();
             // These binders cannot be spelled in BX, so explicit parametric
             // arguments continue to refer to the surrounding lexical scope.
             let accumulator = LambdaParameter {
@@ -6686,17 +6693,16 @@ impl<'s> Parser<'s> {
                 Expr::Name(element.name.clone()),
             ];
             let mut height = 0;
-            let call = if turbofish || self.peek(0) == "<" {
-                self.expect("<")?;
-                let parametrics = self.parametric_arguments(&name, &mut height)?;
+            let parametrics = self.parametric_arguments(&name, &mut height)?;
+            let call = if parametrics.is_empty() {
+                Expr::Call { site, name, args }
+            } else {
                 Expr::ParametricCall {
                     site,
                     name,
                     parametrics,
                     args,
                 }
-            } else {
-                Expr::Call { site, name, args }
             };
             (accumulator, element, None, self.compose(height, call)?)
         };
@@ -8391,6 +8397,23 @@ block wires(clk, xs: (sN[sizes::WIDTH], bool)[WORDS]) -> (sN[sizes::WIDTH], bool
     }
 
     #[test]
+    fn empty_parametrics_use_the_same_call_grammar_as_omission() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+fn plain(xs: u8[2]) -> u8 { fold(xs, id(u8:0), add) }
+fn empty(xs: u8[2]) -> u8 { fold<>(xs, id<>(u8:0), add<>) }
+fn qualified(xs: u8[2]) -> u8 { fold::<>(xs, id::<>(u8:0), add::<>) }
+"#,
+        )?;
+        let [plain, empty, qualified] = module.functions.as_slice() else {
+            panic!("expected three call spellings");
+        };
+        assert_eq!(plain.body, empty.body);
+        assert_eq!(plain.body, qualified.body);
+        Ok(())
+    }
+
+    #[test]
     fn explicit_parametric_arguments_keep_expressions_and_nested_delimiters() -> Result<(), String>
     {
         let module = parse_module(
@@ -8413,9 +8436,7 @@ fn g(x:u8)->u8 {
             Expr::Bool(true), Expr::Name(name),
         ] if matches!(then_value.as_ref(), Expr::ParametricCall { parametrics, .. } if parametrics.len() == 1)
           && text == "8" && name == "lib::Enum::Member"));
-        assert!(
-            matches!(args.as_slice(), [Expr::ParametricCall { parametrics, .. }] if parametrics.is_empty())
-        );
+        assert!(matches!(args.as_slice(), [Expr::Call { name, .. }] if name == "f"));
         Ok(())
     }
 
@@ -11224,7 +11245,7 @@ block wrapper(clk, xs: u8[2]) -> u8 {
             "unroll_for! (i, a) in 0..2 { reg r: u32; r }(0)",
             "unroll_for! (i, a) in 0..2 { let x = a; }(0)",
             "unroll_for! (i, a) in 0..2 { a }",
-            "zero!<>()",
+            "zero!<,>()",
             "zero!<u32>",
             "zero!<u32>(1)",
         ] {

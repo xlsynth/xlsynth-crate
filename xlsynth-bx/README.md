@@ -970,6 +970,9 @@ example, `let z = zero!(); take8(z)` constructs a `u8` zero. The same
 rule applies to `let z = cleared();` when `cleared<T>() -> T` returns a
 tuple, an array, or a record required by the caller.
 
+In BX, `zero!<>()` and `zero!::<>()` infer the result type just like
+`zero!()`. For source shared with DSLX, specify the type as in `zero!<u8>()`.
+
 BX collects these constraints within one concrete function or block.
 For a generic DSLX import, DSLX determines the specialized signature. If
 that signature supplies the only evidence for a local’s intended width or
@@ -1283,6 +1286,10 @@ Use `map(array, function_name)` or `map(array, |element| expression)` in a funct
 fn widen(x: u8) -> u16 { x as u16 }
 fn widen_all(xs: u8[4]) -> u16[4] { map(xs, widen) }
 ```
+
+The builtin `map` infers its input and output element types and array length.
+It takes no explicit parametric arguments: `map<>(xs, widen)` is equivalent
+to `map(xs, widen)`. Put any explicit arguments on the callback instead.
 
 A named callback can be a visible BX function, a public pure DSLX function imported with `use`, a signature-checked `extern fn`, or an enclosing compile-time function parameter such as `F`. Module-qualified names work directly, as in `map(xs, math::widen)`. BX can infer a callback's type and value parameters from the input element type, as in `map(xs, id)` for `fn id<T>(x: T) -> T { x }`. A BX callback can supply a type explicitly, as in `map(xs, id<u8>)`. Supply explicit values on a BX or DSLX callback, as in `map(xs, resize<8, 16>)` or `map(xs, std::msbs<4>)`. Give literals their intended width when calling a concrete function, for example `map([u8:1, u8:3], widen)`.
 

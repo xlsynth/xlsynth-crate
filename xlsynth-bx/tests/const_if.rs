@@ -725,6 +725,7 @@ fn skipped_child_calls_check_names_and_defer_the_hardware_signature() -> Result<
     let source = |selected: bool, child: &str| {
         format!(
             r#"
+type Word = u8;
 fn identity(x: u8) -> u8 {{ x }}
 block clocked(clk, x: u8) -> u8 {{ reg q: u8; q := x; q }}
 #[allow(combinational_block)]
@@ -761,6 +762,10 @@ pub block wrapper(x: u8) -> u8 {{ let p = parent<identity>(x); p }}
         ),
         ("apply_child<x>(x)", "'x' names a local value here"),
         ("apply_child<G>(x)", "cannot forward callable parameter 'G'"),
+        (
+            "apply_child<Word>(x)",
+            "expects a named function, got a type",
+        ),
     ] {
         assert_eq!(instance_count(false, child)?, 0, "{child}");
         let error = compile_design(&source(true, child)).unwrap_err();

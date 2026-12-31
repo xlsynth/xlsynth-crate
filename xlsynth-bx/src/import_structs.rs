@@ -743,6 +743,15 @@ impl ImportedStructs {
             .is_some_and(|module| module.outline.function_parametrics.contains_key(member))
     }
 
+    /// Check the native declaration without evaluating defaults or
+    /// instantiating a call.
+    pub(crate) fn function_has_type_parametrics(&self, subject: &str, member: &str) -> bool {
+        self.graph
+            .module_reference(subject, &[])
+            .and_then(|module| module.outline.function_parametrics.get(member))
+            .is_some_and(|formals| formals.iter().any(|f| f.ty.syntax == "type"))
+    }
+
     pub(crate) fn has_public_type(&self, subject: &str, member: &str) -> bool {
         self.graph.has_public_type(subject, member)
     }

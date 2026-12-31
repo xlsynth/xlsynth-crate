@@ -259,6 +259,22 @@ fn narrow(x: u8) -> u8 {{
 }
 
 #[test]
+fn overwritten_dimensions_resolve_empty_fold_calls() -> Result<(), String> {
+    for fold in ["fold", "rfold"] {
+        for suffix in ["", "<>", "::<>"] {
+            let source = format!(
+                r#"
+fn add(a: u32, b: u32) -> u32 {{ a + b }}
+fn test() -> u8 {{ u8:(uN[{fold}{suffix}([u32:8], u32:0, add)]:1) }}
+"#
+            );
+            check_module(&parse_module(&source)?)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn overwritten_literal_dimensions_resolve_local_operands() -> Result<(), Box<dyn Error>> {
     let helpers = r#"
 enum Mode: u1 { Active = 1 }

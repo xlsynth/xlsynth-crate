@@ -22,6 +22,22 @@ enum MapCallback<'e, 'm> {
 }
 
 impl<'m> BodyChecker<'_, 'm> {
+    /// Only the callback can be specialized explicitly on the builtin map.
+    pub(super) fn check_map_parametrics(
+        &self,
+        name: &str,
+        parametrics: &[Expr],
+        is_local: impl FnOnce(&str) -> bool,
+    ) -> Result<(), String> {
+        if !parametrics.is_empty() && self.is_builtin_map(name, is_local)? {
+            return Err(format!(
+                "builtin 'map' expects 0 parametric arguments, got {}",
+                parametrics.len()
+            ));
+        }
+        Ok(())
+    }
+
     /// Check the array in its caller's scope and the body as a function
     /// of one element. The result array keeps the input length.
     pub(super) fn map_lambda(&mut self, map: &MapExpr) -> Result<(Type, K), String> {
