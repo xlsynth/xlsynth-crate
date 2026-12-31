@@ -11,7 +11,9 @@ mod function_inlining;
 mod literals;
 mod memo;
 mod optimize;
+mod scheduler;
 mod storage;
+mod storage_reuse;
 /// The map proof generator samples bodies within the JIT's cost budget.
 #[doc(hidden)]
 pub use batch::is_batch_eligible as is_batch_candidate;
@@ -1178,7 +1180,7 @@ fn plan_reachable_functions<'a>(
         let param_layouts = function.param_layouts()?;
         let result_layout = function.result_layout()?;
         let mut order = reachable_scheduled_order(function, schedule)?;
-        storage::schedule(function, &mut order)?;
+        scheduler::schedule(function, &mut order)?;
         for node_ref in &order {
             NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
         }
@@ -2153,9 +2155,10 @@ impl ScratchPlan {
                 },
             );
         }
+        let reuse_plan = storage_reuse::analyze(body, order, &call_sites)?;
         let storage::Assignment { offsets, reuse } = storage::assign(
-            body,
             order,
+            reuse_plan,
             &mut call_sites,
             &mut byte_count,
             &mut alignment,
