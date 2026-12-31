@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import flow_arb_fixed as arb;
 import flow_mux_core_stable as core;
 import flow_mux_fixed as live;
 import flow_mux_fixed_stable as stable;
@@ -17,11 +18,27 @@ pub fn offered_word<N: u32, W: u32>(valid: bits[N], data: bits[W][N]) -> bits[W]
     }(if N == 1 { data[0] } else { bits[W]:0 })
 }
 
-/// Check the live offer even under backpressure, not just on a transfer.
-fn live_matches<N: u32, W: u32>(valid: bits[N], data: bits[W][N], ready: bool) -> bool {
-    let ports = live::transfer(valid, data, ready);
-    ports.push_ready == (if ready { eligible(valid) } else { 0 }) &&
-    ports.pop_valid_unstable == (valid != 0) && ports.pop_data_unstable == offered_word(valid, data)
+/// Check the live offer even under backpressure. Several lanes can be
+/// ready, but exactly one push must be accepted for each pop.
+pub fn live_matches<N: u32, W: u32>
+    (valid: bits[N], data: bits[W][N], ready: bool, control: arb::Output<N>,
+     ports: live::Output<N, W>) -> bool {
+    let accepted = valid & control.push_ready;
+    let pop = ready && valid != 0;
+    let one_or_none = (accepted & (accepted - 1)) == 0;
+    control.push_ready == (if ready { eligible(valid) } else { 0 }) &&
+    control.pop_valid_unstable == (valid != 0) && (accepted != 0) == pop && one_or_none &&
+    ports.push_ready == control.push_ready && ports.pop_valid_unstable == control.pop_valid_unstable &&
+    ports.pop_data_unstable == offered_word(valid, data)
+}
+
+#[quickcheck(exhaustive)]
+fn qc_ready_independent_of_own_valid(valid: u5, ready: bool) -> bool {
+    let base = arb::transfer(valid, ready);
+    for (i, ok): (u32, bool) in 0..5 {
+        let toggled = arb::transfer(valid ^ (u5:1 << i), ready);
+        ok && base.push_ready[i+:u1] == toggled.push_ready[i+:u1]
+    }(true)
 }
 
 /// Compare with a FIFO of admitted winners from any legal occupancy.
@@ -60,7 +77,11 @@ fn stable_matches<N: u32, W: u32, REGISTER_POP_READY: bool>
 fn matches<N: u32, W: u32>
     (count: u2, head: bits[W], tail: bits[W], valid: bits[N], data: bits[W][N], ready: bool)
     -> bool {
-    live_matches(valid, data, ready) &&
+    let control = arb::transfer(valid, ready);
+    let (shared, grant) = arb::transfer_with_grant(valid, ready);
+    let ports = live::transfer(valid, data, ready);
+    shared == control && grant == (valid & eligible(valid)) &&
+    live_matches(valid, data, ready, control, ports) &&
     stable_matches<N, W, false>(count, head, tail, valid, data, ready) &&
     stable_matches<N, W, true>(count, head, tail, valid, data, ready)
 }

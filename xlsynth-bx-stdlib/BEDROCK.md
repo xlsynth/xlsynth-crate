@@ -11,6 +11,14 @@ Use the [component catalog](README.md) to find a block or function. This guide d
 
 ## Arbitration
 
+### Fixed-priority flow arbitration
+
+[`br_flow_arb_fixed<N>`](modules/flow_arb_fixed_block.bx) provides the [fixed mux's](#fixed-priority) handshake without a payload. The [fixed arbiter](modules/arb_fixed.x) gives lower indices priority. When `pop_ready` is high, a lane sees ready if no lower-index lane is valid, even if the lane itself is idle. For example, `push_valid = 0b110` gives `push_ready = 0b011`. Only lane one transfers: `push_valid & push_ready = 0b010`. If both requests persist, lane one wins again.
+
+While stalled, no lane sees ready, but `pop_valid_unstable` still reports whether any lane is valid. [Bedrock's default checks](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/flow/rtl/br_flow_arb_fixed.sv) require producers to hold valid until acceptance. If all producers withdraw instead, the offer disappears.
+
+`N` must be positive and defaults to one. The [DSLX function](modules/flow_arb_fixed.x) and BX block are combinational at every size. Bedrock uses clock and reset only for assertions. A single lane passes ready and valid straight through.
+
 ### Round-robin grants
 
 In [`br_arb_rr`](modules/arb_rr_block.bx), `enable_priority_update` guards only the priority update. The grant still responds to requests while the enable is low. After an enabled grant, the [circular search](modules/arb_rr.x) starts just after the winner. Reset gives lane zero first priority. The [BX invariants](tests/arb_rr_invariant.bx) check the grant and the effect of idle and disabled cycles.
@@ -149,9 +157,11 @@ While `pop_ready` is low, every `push_ready` bit is low and the arbiter holds it
 
 ### Fixed priority
 
-The [fixed mux](modules/flow_mux_fixed.x) always selects the lowest-index valid lane. It has no flops. A single lane passes its word through even when idle; an idle multi-lane mux drives zero. Neither the live nor the [buffered version](modules/flow_mux_fixed_stable.x) guarantees fairness: if lane zero stays valid, it wins every admission.
+The [fixed mux](modules/flow_mux_fixed.x) selects the [flow arbiter's](#fixed-priority-flow-arbitration) live winner even during a stall. It has no flops. A single lane passes its word through even when idle; an idle multi-lane mux drives zero. Neither the live nor the [buffered version](modules/flow_mux_fixed_stable.x) guarantees fairness: if lane zero stays valid, it wins every admission.
 
 In the [clocked example](tests/flow_mux_fixed_test.bx), lane two offers a word while the consumer is stalled. Lane one and then lane zero preempt the live offer. The stable muxes have already accepted lane two, so its word still pops first.
+
+The [DSLX contracts](tests/flow_mux_fixed_contract.x) and [BX invariants](tests/flow_mux_fixed_invariant.bx) check the arbiter and mux against an independent ready mask and payload selection. If you embed selected sources for the fixed mux, include `FLOW_ARB_FIXED_DSLX`. The mux entry points and output type are unchanged.
 
 ### Round-robin selection
 
