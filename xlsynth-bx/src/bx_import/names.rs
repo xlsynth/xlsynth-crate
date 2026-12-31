@@ -164,10 +164,8 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         let mut scope = Scope::new(names, position(&def.name), &def.name);
         out.functions.push(scope.function(def)?);
     }
-    let hardware_callees = hardware_callees(module);
     for def in &module.blocks {
-        out.blocks
-            .push(qualify_block(def, names, &hardware_callees)?);
+        out.blocks.push(qualify_block(def, names)?);
     }
     Ok(out)
 }
@@ -241,20 +239,9 @@ impl<'a> Scope<'a> {
     }
 }
 
-fn hardware_callees(module: &Module) -> BTreeSet<&str> {
-    module
-        .externs
-        .iter()
-        .map(|d| d.name.as_str())
-        .chain(module.blocks.iter().map(|d| d.name.as_str()))
-        .chain(module.extern_blocks.iter().map(|d| d.name.as_str()))
-        .collect()
-}
-
 /// Resolve only the tests requested by the runner, using their own lexical
 /// scopes.
 pub(super) fn qualify_tests(module: &Module, names: &Names) -> Result<Vec<TestDecl>, String> {
-    let hardware = hardware_callees(module);
     module
         .tests
         .iter()
@@ -265,7 +252,6 @@ pub(super) fn qualify_tests(module: &Module, names: &Names) -> Result<Vec<TestDe
             let mut scope = Scope::new(names, at, &test.name);
             if test.kind == TestKind::Block {
                 scope.region = DeclarationRegion::BlockSignature;
-                scope.hardware_callees = Some(&hardware);
             }
             let function = test
                 .function
@@ -303,13 +289,12 @@ pub(super) fn qualify_invariants(
     module: &Module,
     names: &Names,
 ) -> Result<Vec<InvariantDecl>, String> {
-    let hardware = hardware_callees(module);
     module
         .invariants
         .iter()
         .map(|i| {
             Ok(InvariantDecl {
-                block: qualify_block(&i.block, names, &hardware)?,
+                block: qualify_block(&i.block, names)?,
                 position: i.position,
                 lemmas: i.lemmas.clone(),
                 overwritten_literal_types: i.overwritten_literal_types.clone(),
@@ -319,14 +304,9 @@ pub(super) fn qualify_invariants(
 }
 
 /// Qualify a block with module-wide callable visibility.
-fn qualify_block(
-    block: &Block,
-    names: &Names,
-    hardware_callees: &BTreeSet<&str>,
-) -> Result<Block, String> {
+fn qualify_block(block: &Block, names: &Names) -> Result<Block, String> {
     let mut scope = Scope::new(names, None, &block.name);
     scope.region = DeclarationRegion::BlockSignature;
-    scope.hardware_callees = Some(hardware_callees);
     scope.block(block)
 }
 
@@ -334,7 +314,6 @@ fn qualify_block(
 /// possible child names overlap data binders.
 pub(crate) struct UnlinkedBlockScope<'m> {
     names: Names<'m>,
-    hardware_callees: BTreeSet<&'m str>,
 }
 
 impl<'m> UnlinkedBlockScope<'m> {
@@ -347,17 +326,16 @@ impl<'m> UnlinkedBlockScope<'m> {
             .collect();
         Ok(Self {
             names: Names::new(module, None, uses)?,
-            hardware_callees: hardware_callees(module),
         })
     }
 
     pub(crate) fn qualify(&self, block: &Block) -> Result<Block, String> {
-        qualify_block(block, &self.names, &self.hardware_callees)
+        qualify_block(block, &self.names)
     }
 }
 
-/// BX data wires can share a spelling with an extern or a structural child
-/// target. Lexical lets and loop binders shadow those targets as well.
+/// Local values shadow module callees. Hardware bindings, unlike ordinary
+/// pattern bindings, can also introduce a readable name `_`.
 #[derive(Clone, Copy, PartialEq)]
 enum Local {
     Lexical,
@@ -373,13 +351,12 @@ impl Local {
     }
 }
 
-/// A direct call may be inspected in a skipped loop. Parametric and structural
-/// calls use their own callable-name resolution.
+/// Explicit parametric arguments can require resolving the template even
+/// when a loop has no iterations.
 #[derive(Clone, Copy, PartialEq)]
 enum CallSite {
     Direct,
     Parametric,
-    Structural,
 }
 
 /// The block body can call later functions, while declaration types evaluate
@@ -411,7 +388,7 @@ struct Scope<'a> {
     /// even when a nearer data binding shadows the formal itself.
     formals: BTreeSet<String>,
     introduced: Vec<(String, Option<LocalBinding<'a>>)>,
-    hardware_callees: Option<&'a BTreeSet<&'a str>>,
+    in_callback: bool,
     region: DeclarationRegion,
     /// Branches retain type-qualified source names until the checker selects an
     /// arm.
@@ -429,7 +406,7 @@ impl<'a> Scope<'a> {
             source_owner: names.order.as_ref().map(|_| owner),
             locals: BTreeMap::new(),
             formals: BTreeSet::new(),
-            hardware_callees: None,
+            in_callback: false,
             region: DeclarationRegion::Other,
             in_const_arm: false,
             introduced: Vec::new(),
@@ -559,8 +536,7 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// Preserve BX's structural call namespace for a data wire that has the
-    /// same spelling as an extern function or a locally declared child block.
+    /// Resolve a bare callee in the same lexical scope as a value reference.
     fn callee(&self, name: &str, site: CallSite) -> Result<String, String> {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         if self.formals.contains(head)
@@ -586,28 +562,12 @@ impl<'a> Scope<'a> {
             );
         }
         match self.local(name) {
-            Some(Local::Hardware)
-                if site != CallSite::Parametric
-                    && self
-                        .hardware_callees
-                        .is_some_and(|known| known.contains(name)) =>
-            {
-                self.names.resolve(
-                    name,
-                    self.at,
-                    self.source_owner,
-                    ReferenceKind::Name,
-                    self.in_const_arm,
-                )
-            }
             Some(Local::Lexical | Local::Hardware | Local::TypeAlias)
                 if site == CallSite::Direct
-                    || site == CallSite::Parametric
-                        && matches!(self.names.uses.get(name), Some(Binding::Dslx(_))) =>
+                    || matches!(self.names.uses.get(name), Some(Binding::Dslx(_))) =>
             {
-                // An imported function can be hidden by a data binding. DSLX
-                // resolves that local in a skipped loop and diagnoses calling
-                // it only when an iteration is typechecked.
+                // A skipped loop resolves the local and only diagnoses
+                // calling it when an iteration is typechecked.
                 Ok(mark_local_callee(name))
             }
             Some(Local::Lexical | Local::Hardware | Local::TypeAlias) => self
@@ -1043,17 +1003,7 @@ impl<'a> Scope<'a> {
                 let record = self.binding_record(ty.as_ref(), value);
                 let ty = self.optional_type(ty)?;
                 let value = self.expr(value)?;
-                // After the initializer, a rebound data name also hides a
-                // same-named structural callee, just like a tuple-pattern leaf.
-                let kind = if matches!(
-                    self.local(&binding.name),
-                    Some(Local::Hardware | Local::Lexical)
-                ) {
-                    Local::Lexical
-                } else {
-                    local
-                };
-                self.bind_record(&binding.name, kind, record);
+                self.bind_record(&binding.name, local, record);
                 Stmt::Let {
                     instance_name: instance_name.clone(),
                     name: binding.clone(),
@@ -1337,8 +1287,7 @@ impl<'a> Scope<'a> {
                                 && self.names.uses.contains_key("zero!"))
                     }
                     ZeroBinding::ExternOrDslx => {
-                        self.region == DeclarationRegion::BlockBody
-                            && self.hardware_callees.is_none()
+                        self.region == DeclarationRegion::BlockBody && self.in_callback
                     }
                     ZeroBinding::Intrinsic => false,
                 };
@@ -1606,9 +1555,7 @@ impl<'a> Scope<'a> {
                 name: self.callee(
                     name,
                     if parametrics.is_empty() {
-                        // AST callers may represent a plain structural call
-                        // this way.
-                        CallSite::Structural
+                        CallSite::Direct
                     } else {
                         CallSite::Parametric
                     },
@@ -1725,7 +1672,7 @@ impl<'a> Scope<'a> {
         let target = self.map_reference(&map.target)?;
         let iterable = self.iterable(&map.iterable)?;
         let parameter_type = self.optional_type(&map.parameter_type)?;
-        let outer_hardware = self.hardware_callees.take();
+        let outer_callback = std::mem::replace(&mut self.in_callback, true);
         let (result_type, body) = self.nested(|scope| {
             scope.bind(&map.parameter);
             Ok((
@@ -1733,7 +1680,7 @@ impl<'a> Scope<'a> {
                 scope.expr(&map.body)?,
             ))
         })?;
-        self.hardware_callees = outer_hardware;
+        self.in_callback = outer_callback;
         Ok(MapExpr {
             target,
             iterable,
@@ -1755,7 +1702,7 @@ impl<'a> Scope<'a> {
         let seed = self.expr(&fold.seed)?;
         let element = copy_pattern(&fold.element, 0)?;
         let accumulator = copy_pattern(&fold.accumulator, 0)?;
-        let outer_hardware = self.hardware_callees;
+        let outer_callback = self.in_callback;
         let qualified = self.nested(|scope| {
             let syntax = match &fold.syntax {
                 ForSyntax::Counted(_) => {
@@ -1764,7 +1711,7 @@ impl<'a> Scope<'a> {
                     ForSyntax::Counted(counted_annotation)
                 }
                 ForSyntax::Callback(cb) => {
-                    scope.hardware_callees = None;
+                    scope.in_callback = true;
                     let accumulator_type = scope.optional_type(&cb.accumulator_type)?;
                     scope.bind_pattern(&accumulator);
                     let element_type = scope.optional_type(&cb.element_type)?;
@@ -1779,7 +1726,7 @@ impl<'a> Scope<'a> {
             };
             Ok((syntax, scope.expr(&fold.body)?))
         });
-        self.hardware_callees = outer_hardware;
+        self.in_callback = outer_callback;
         let (syntax, body) = qualified?;
         Ok(ForLoop {
             element,

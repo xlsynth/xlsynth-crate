@@ -203,11 +203,10 @@ impl BodyChecker<'_, '_> {
             } => (name, parametrics.as_slice(), args),
             _ => return None,
         };
-        (self.decls.is_block(name) && self.callback_index(name).is_none()).then_some((
-            name,
-            parametrics,
-            args,
-        ))
+        (self.decls.is_block(name)
+            && self.callback_index(name).is_none()
+            && !self.has_local_name(name))
+        .then_some((name, parametrics, args))
     }
 
     /// Check an ordinary binding or elaborate its child instance.
@@ -222,9 +221,6 @@ impl BodyChecker<'_, '_> {
         if let Some((target, parametrics, args)) = self.direct_block_call(expr) {
             if self.kind == BodyKind::Function || !structural {
                 return Err(self.block_in_value_error(target));
-            }
-            if self.loop_values.contains_key(target) {
-                return Err(format!("'{target}' names a loop-local value"));
             }
             return self.block_call(name, instance_name, target, parametrics, args, expected);
         }
@@ -2336,28 +2332,15 @@ impl BodyChecker<'_, '_> {
                     self.check_type_names(ty, locals)?;
                 }
                 if let Expr::Call { name, .. } | Expr::MapBeforeUse { name, .. } = expr {
-                    let local = locals.lookup(name);
-                    if self.callback_index(name).is_none() && self.decls.is_block(name) {
-                        if local.is_none() {
-                            if self.kind == BodyKind::Function || locals.in_lambda {
-                                return Err(format!("pure function cannot call block '{name}'"));
-                            }
-                            self.check_lexical_block_call(name, &[], false, locals)?;
-                            child_initializer = true;
-                        } else if self.kind != BodyKind::Function
-                            && !locals.in_lambda
-                            && local.is_some_and(|scope| scope.parent.is_none())
-                            && !self.function_values.contains_key(name)
-                            && !self.loop_values.contains_key(name)
-                        {
-                            // A hardware port or wire can share the structural
-                            // child's name. A nearer lexical or iteration
-                            // binder shadows it.
-                            self.check_lexical_block_call(name, &[], false, locals)?;
-                            child_initializer = true;
+                    let hidden = self.lexical_callee_hidden(name, locals);
+                    if !hidden && self.callback_index(name).is_none() && self.decls.is_block(name) {
+                        if self.kind == BodyKind::Function || locals.in_lambda {
+                            return Err(format!("pure function cannot call block '{name}'"));
                         }
+                        self.check_lexical_block_call(name, &[], false, locals)?;
+                        child_initializer = true;
                     }
-                    if self.callback_index(name).is_none() || local.is_some() {
+                    if self.callback_index(name).is_none() || hidden {
                         self.check_value_name(name, locals, /* callee= */ true)?;
                     }
                 }
@@ -2374,23 +2357,19 @@ impl BodyChecker<'_, '_> {
                 let block = self.decls.is_block(name) && self.callback_index(name).is_none();
                 let template = self.decls.function_templates.get(name.as_str());
                 let type_actuals = self.lexical_type_actuals(parametrics, locals);
-                if block {
-                    self.check_lexical_block_call(
-                        name,
-                        &type_actuals,
-                        self.lexical_callee_hidden(name, locals),
-                        locals,
-                    )?;
+                let hidden = self.lexical_callee_hidden(name, locals);
+                if hidden && parametrics.is_empty() {
+                    // As in a plain call, no template is needed to resolve
+                    // the local in a skipped iteration of `f<>(x)`.
+                    self.check_value_name(name, locals, /* callee= */ true)?;
+                } else if block {
+                    self.check_lexical_block_call(name, &type_actuals, hidden, locals)?;
                     if self.kind == BodyKind::Function || locals.in_lambda {
                         return Err(format!("pure function cannot call block '{name}'"));
                     }
                     child_initializer = true;
                 } else if template.is_some_and(|f| !f.has_inferred_parametrics()) {
-                    self.callable_template(
-                        name,
-                        self.lexical_callee_hidden(name, locals),
-                        &type_actuals,
-                    )?;
+                    self.callable_template(name, hidden, &type_actuals)?;
                 } else {
                     self.check_value_name(name, locals, /* callee= */ true)?;
                 }

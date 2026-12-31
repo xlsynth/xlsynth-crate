@@ -614,6 +614,11 @@ impl<'m> BindingInference<'_, 'm> {
         sources: Option<(&Expr, &[Expr])>,
         out: Term,
     ) {
+        // A shadowed declaration cannot supply argument or result types.
+        // The checker diagnoses calling a value if it elaborates this call.
+        if self.names.contains_key(name) || self.aliases.contains_key(name) {
+            return;
+        }
         if let Some(&callback) = self.callbacks.get(name) {
             self.fixed_signature(
                 callback.params.iter().map(Some),

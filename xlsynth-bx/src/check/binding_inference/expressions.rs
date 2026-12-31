@@ -631,11 +631,12 @@ impl BindingInference<'_, '_> {
                 Stmt::LetPattern(binding) => self.let_binding(binding),
                 Stmt::Reg { name, ty, reset } => {
                     let term = self.concrete(ty);
+                    // The register is already in scope in its reset expression.
+                    self.bind(name, term, None);
                     if let Some(reset) = reset {
                         let initial = self.expr(reset, None);
                         self.same(term, initial);
                     }
-                    self.bind(name, term, None);
                 }
                 Stmt::Wire { name: binding, ty } => {
                     let term = self.concrete(ty);

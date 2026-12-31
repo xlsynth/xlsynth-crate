@@ -513,6 +513,18 @@ fn a_local_named_self_is_not_a_method_receiver() -> Result<(), String> {
 #[test]
 fn scoped_names_do_not_capture_unrelated_occurrences() -> Result<(), String> {
     for (source, name, expected) in [
+        // A let shadows the callee after its initializer, a register before
+        // its reset. Even an invalid call refers to the nearest binding.
+        (
+            "extern fn chip(x: u8) -> u8; block b(clk, data: u8) -> u8 { let chip = chip(data); chip(chip) }",
+            "chip",
+            vec![Some(0), Some(1), Some(0), Some(1), Some(1)],
+        ),
+        (
+            "extern fn chip(x: u8) -> u8; block b(clk) -> u8 { reg chip: u8 = chip(u8:0); chip }",
+            "chip",
+            vec![Some(0), Some(1), Some(1), Some(1)],
+        ),
         // A fold parameter is not in scope in its own annotation.
         (
             "fn sum(xs: u8[1]) -> u8 { fold(xs, u8:0, |fold: uN[fold([u32:8], u32:0, step)], x| fold + x) }",
