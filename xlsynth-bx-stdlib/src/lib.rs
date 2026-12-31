@@ -124,6 +124,8 @@ library_sources! {
     "fifo_staging_buffer_block.bx" => FIFO_STAGING_BUFFER_BLOCK_BX, fifo_staging_buffer_block_path;
     "flow_buffer_block.bx" => FLOW_BUFFER_BLOCK_BX, flow_buffer_block_path;
     "flow_burst_mux_core.x" => FLOW_BURST_MUX_CORE_DSLX, flow_burst_mux_core_path;
+    "flow_burst_mux_fixed.x" => FLOW_BURST_MUX_FIXED_DSLX, flow_burst_mux_fixed_path;
+    "flow_burst_mux_fixed_block.bx" => FLOW_BURST_MUX_FIXED_BLOCK_BX, flow_burst_mux_fixed_block_path;
     "flow_burst_mux_lru.x" => FLOW_BURST_MUX_LRU_DSLX, flow_burst_mux_lru_path;
     "flow_burst_mux_lru_block.bx" => FLOW_BURST_MUX_LRU_BLOCK_BX, flow_burst_mux_lru_block_path;
     "flow_burst_mux_rr.x" => FLOW_BURST_MUX_RR_DSLX, flow_burst_mux_rr_path;

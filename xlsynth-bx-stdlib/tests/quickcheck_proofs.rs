@@ -271,6 +271,15 @@ fn stable_round_robin_flow_mux_queue_and_service_prove() {
 }
 
 #[test]
+fn burst_mux_handshakes_ownership_and_fixed_priority_prove() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("flow_burst_mux_fixed_contract.x"),
+        &[&tests, xlsynth_bx_stdlib::modules_dir()],
+    );
+}
+
+#[test]
 fn burst_mux_handshakes_ownership_and_round_robin_order_prove() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

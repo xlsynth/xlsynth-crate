@@ -345,6 +345,17 @@ fn stable_round_robin_flow_mux_stalls_and_service() -> Result<(), Box<dyn std::e
 }
 
 #[test]
+fn fixed_burst_mux_strict_priority_and_ownership() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_burst_mux_fixed_test",
+        &[
+            "singleton_reset_during_gap",
+            "fixed_priority_and_burst_ownership",
+        ],
+    )
+}
+
+#[test]
 fn lru_burst_mux_sparse_starts_and_ownership() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "flow_burst_mux_lru_test",

@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_burst_mux_core::Output;
+use flow_burst_mux_fixed::transfer;
+
+// Expose the before-state for induction. Synchronous reset releases the
+// owner without gating the current offer. Fixed priority needs no state.
+pub block flow_burst_mux_fixed_core<N: u32, W: u32>
+    (clk, push_valid: bits[N], push_last: bits[N], push_data: bits[W][N], pop_ready: bool)
+    -> (bits[N], Output<N, W>) {
+    reg hold: bits[N] = 0;
+    let (output, next) = transfer<N, W>(hold, push_valid, push_last, push_data, pop_ready);
+    hold := next;
+    (hold, output)
+}
+
+pub block br_flow_burst_mux_fixed<N: u32 = {1}, W: u32 = {1}>
+    (clk, push_valid: bits[N], push_last: bits[N], push_data: bits[W][N], pop_ready: bool)
+    -> Output<N, W> {
+    let (_, output) = flow_burst_mux_fixed_core<N, W>(push_valid, push_last, push_data, pop_ready);
+    output
+}
