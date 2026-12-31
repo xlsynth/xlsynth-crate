@@ -4,7 +4,7 @@
 
 mod support;
 
-use std::{error::Error, fs, path::Path};
+use std::{error::Error, fs, num::NonZeroUsize, path::Path};
 use support::search_paths;
 
 use tempfile::tempdir;
@@ -12,7 +12,7 @@ use tempfile::tempdir;
 use xlsynth::dslx::{ImportData, parse_and_typecheck};
 use xlsynth_bx::{
     BlockBackend, BxTestOptions, BxTestReport, ImportOptions, QuickCheckOptions, ResetBehavior,
-    compile, empty_package, parse_module, run_tests, run_tests_with_options,
+    compile, empty_package, parse_module, run_test_file, run_tests, run_tests_with_options,
 };
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
@@ -26,6 +26,83 @@ fn run(source: &str) -> Result<BxTestReport, String> {
         &ImportOptions::default(),
         true,
     )
+}
+
+#[test]
+fn test_file_runs_only_root_cases_with_supplied_options() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let library = tempdir()?;
+    fs::write(library.path().join("choice.x"), "pub const VALUE = true;")?;
+    fs::write(dir.path().join("choice.x"), "pub const VALUE = false;")?;
+    fs::write(
+        dir.path().join("sibling.bx"),
+        r#"pub fn echo(x: bool) -> bool { x }
+#[test] fn imported() { assert_eq(true, false); }"#,
+    )?;
+    let path = dir.path().join("my-suite.bx");
+    fs::write(
+        &path,
+        r#"use choice;
+use sibling::echo;
+#[test] block paths() { assert_eq(echo(choice::VALUE), true); }
+#[quickcheck] fn identity(x: bool) -> bool { echo(x) == x }
+#[invariant] block holds(clk, x: bool) -> bool { echo(x) == x }"#,
+    )?;
+    let options = BxTestOptions {
+        quickcheck: QuickCheckOptions {
+            trials: NonZeroUsize::new(3).unwrap(),
+            seed: 42,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let run = run_test_file(&path, &search_paths(&[library.path()]), options)?;
+    run.require_all_passed()?;
+    let names: Vec<_> = run.tests.iter().map(|case| case.name.as_str()).collect();
+    assert_eq!(names, ["paths", "identity", "holds"]);
+    assert!(run.invariant_names.contains("holds"));
+    for case in &run.tests[1..] {
+        let qc = case.quickcheck.as_ref().unwrap();
+        assert_eq!((qc.seed, qc.trials), (42, 3));
+    }
+    Ok(())
+}
+
+#[test]
+fn test_file_distinguishes_file_errors_from_empty_runs() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let path = dir.path().join("empty.bx");
+    let run = || run_test_file(&path, &ImportOptions::default(), BxTestOptions::default());
+    let error = run().unwrap_err();
+    assert!(error.contains(&path.display().to_string()), "{error}");
+    fs::write(&path, "pub block echo(x: bool) -> bool { x }")?;
+    let error = run().unwrap_err();
+    assert!(error.ends_with("BX warnings treated as errors"), "{error}");
+    fs::write(&path, "pub fn echo(x: bool) -> bool { x }")?;
+    assert_eq!(run()?.require_all_passed(), Err("no BX tests found".into()));
+    Ok(())
+}
+
+#[test]
+fn test_file_reports_all_failures_in_source_order() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let path = dir.path().join("failures.bx");
+    fs::write(
+        &path,
+        r#"#[test] fn z() { assert!(false, "first"); }
+#[test] fn pass() { assert_eq(true, true); }
+#[test] block a() { tick!(); assert!(false, "last"); }"#,
+    )?;
+    let run = run_test_file(&path, &ImportOptions::default(), BxTestOptions::default())?;
+    assert_eq!(
+        run.require_all_passed().unwrap_err(),
+        format!(
+            r#"z: {0}:1:18: test 'z': assertion failed: first
+a: {0}:3:30: test 'a' at tick 1: assertion failed: last"#,
+            path.display()
+        )
+    );
+    Ok(())
 }
 
 #[test]

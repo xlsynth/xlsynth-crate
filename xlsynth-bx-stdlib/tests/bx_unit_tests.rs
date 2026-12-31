@@ -5,10 +5,7 @@
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use xlsynth_bx::{
-    BlockBackend, BxTestOptions, ImportOptions, QuickCheckOptions, ResetBehavior, empty_package,
-    run_tests_with_options,
-};
+use xlsynth_bx::{BlockBackend, BxTestOptions, ImportOptions, QuickCheckOptions, run_test_file};
 
 #[test]
 fn csr_demux_routes_to_memory_and_translates_at_delivery() -> Result<(), Box<dyn std::error::Error>>
@@ -278,43 +275,24 @@ fn run_clocked_tests(module: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// A block can carry its own clocked examples and invariants alongside the
 /// implementation.
 fn run_clocked_tests_at_path(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let module = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .ok_or("missing BX module name")?;
-    let source = std::fs::read_to_string(path)?;
     let imports = ImportOptions {
         additional_search_paths: vec![xlsynth_bx_stdlib::modules_dir()],
         ..Default::default()
-    }
-    .with_source_parent(path);
-    let report = run_tests_with_options(
-        &source,
-        path,
-        empty_package(module),
-        ResetBehavior::default(),
-        &imports,
-        true,
-        BxTestOptions {
-            cross_check_backend: Some(BlockBackend::Vastly),
-            // Keep the RTL cross-check corpus fixed and independent of the
-            // default trial budget for interactive runs.
-            quickcheck: QuickCheckOptions {
-                trials: NonZeroUsize::new(100).unwrap(),
-                seed: 0,
-                cross_check_vastly: false,
-            },
-            ..Default::default()
+    };
+    let options = BxTestOptions {
+        cross_check_backend: Some(BlockBackend::Vastly),
+        // Keep the RTL cross-check corpus fixed and independent of the
+        // default trial budget for interactive runs.
+        quickcheck: QuickCheckOptions {
+            trials: NonZeroUsize::new(100).unwrap(),
+            seed: 0,
+            cross_check_vastly: false,
         },
-    )?;
-    assert!(
-        !report.tests.is_empty(),
-        "no BX tests found in {}",
-        path.display()
-    );
-    for test in report.tests {
-        assert_eq!(test.failure, None, "{}", test.name);
-    }
+        ..Default::default()
+    };
+    run_test_file(path, &imports, options)?
+        .require_all_passed()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(())
 }
 

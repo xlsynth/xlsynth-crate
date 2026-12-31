@@ -67,7 +67,8 @@ pub use test_runner::invariant::{
 pub use test_runner::{
     BlockBackend, BxProofCase, BxProofSuite, BxQuickCheckProof, BxTestOptions, BxTestReport,
     BxTestResult, BxTestRun, FourValuedReport, QuickCheckOptions, QuickCheckReport,
-    prepare_quickcheck_proofs, run_tests, run_tests_with_options, run_tests_with_quickcheck,
+    prepare_quickcheck_proofs, run_test_file, run_tests, run_tests_with_options,
+    run_tests_with_quickcheck,
 };
 pub use typed::{BoundParametricArgument, BoundParametricValue};
 pub use warnings::{BxWarning, BxWarningKind};
