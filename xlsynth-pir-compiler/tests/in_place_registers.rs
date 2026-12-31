@@ -107,6 +107,18 @@ top block dut(clk: clock, d: bits[8], q: bits[8]) {
     let bad = [IrValue::make_ubits(8, 0)?];
     sim.tick(&good)?;
     let saved = sim.snapshot()?;
+    let foreign =
+        BlockEvaluator::prepare(&package, "dut")?.initial_state(RegisterInit::AllZeros)?;
+    // A rejected restore cancels a pending edge but leaves the committed state
+    // intact.
+    sim.settle(&[IrValue::make_ubits(8, 5)?])?;
+    assert!(matches!(
+        sim.restore(&foreign),
+        Err(CompiledBlockError::Evaluation(BlockEvalError::ForeignState))
+    ));
+    assert!(sim.commit().is_err());
+    assert_eq!(sim.snapshot()?.values(), saved.values());
+    assert_eq!(sim.output(0)?, good[0]);
     sim.settle(&bad)?;
     assert!(matches!(
         sim.commit(),
@@ -130,6 +142,12 @@ top block dut(clk: clock, d: bits[8], q: bits[8]) {
     assert!(sim.commit().is_err());
     assert!(sim.tick(&good).is_err());
     assert!(sim.settle(&good).is_err());
+    // Only a successful restore can recover a failed in-place tick.
+    assert!(sim.restore(&foreign).is_err());
+    assert!(matches!(
+        sim.snapshot(),
+        Err(CompiledBlockError::NeedsRestore)
+    ));
     sim.restore(&saved)?;
     sim.settle(&good)?;
     assert_eq!(sim.output(0)?, good[0]);

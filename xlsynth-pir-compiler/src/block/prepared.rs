@@ -503,7 +503,12 @@ impl BlockContinuation<'_> {
     }
 
     /// Restores registers from this compiled block and clears sampled outputs.
+    /// Even a failed restore cancels any pending commit. Only a successful
+    /// restore recovers a continuation after a destructive tick failure.
     pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
+        if self.edge == EdgeState::Settled {
+            self.edge = EdgeState::Ready;
+        }
         self.block.plan.validate_state(state)?;
         self.registers = Registers::from_block_state(state, self.block)?;
         self.edge = EdgeState::Ready;
