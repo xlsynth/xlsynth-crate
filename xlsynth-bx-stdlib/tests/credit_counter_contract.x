@@ -2,6 +2,16 @@
 
 import credit_counter;
 
+/// Bedrock caller check, not a restriction on the fixed-width model below.
+/// Neither a debit nor withholding creates room for an incoming credit.
+pub fn increment_fits<V: u32, C: u32>
+    (value: bits[V], incr_valid: bool, incr: bits[C], maximum: bits[V]) -> bool {
+    const_assert!(C <= V);
+    type Wide = bits[V + 1];
+    let incoming = if incr_valid { incr as Wide } else { 0 };
+    (value as Wide) + incoming <= maximum as Wide
+}
+
 /// A stored credit balance and one cycle of requests.
 struct Transaction<V: u32, C: u32> {
     value: bits[V],
@@ -10,6 +20,20 @@ struct Transaction<V: u32, C: u32> {
     decr_valid: bool,
     decr: bits[C],
     withhold: bits[V],
+}
+
+/// Compare against unused capacity even for limits below the largest encoding.
+/// When the increment fits, the accepted debit also balances without wrapping.
+#[quickcheck(exhaustive)]
+fn qc_increment_fits(t: Transaction<3, 2>, maximum: u3) -> bool {
+    let fits = increment_fits(t.value, t.incr_valid, t.incr, maximum);
+    let added = if t.incr_valid { t.incr as u3 } else { 0 };
+    let room = t.value <= maximum && added <= maximum - t.value;
+    let (ports, next) =
+        credit_counter::transfer(t.value, t.incr_valid, t.incr, t.decr_valid, t.decr, t.withhold);
+    let spent = if t.decr_valid && ports.decr_ready { t.decr as u4 } else { 0 };
+    fits == room &&
+    (!fits || (next <= maximum && (next as u4) + spent == (t.value as u4) + (added as u4)))
 }
 
 /// The balance after replenishment partitions into reserved and available

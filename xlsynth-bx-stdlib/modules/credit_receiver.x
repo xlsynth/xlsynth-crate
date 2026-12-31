@@ -28,8 +28,10 @@ pub struct Output<N: u32, W: u32, MAX_CREDIT: u32, PUSH_MAX: u32> {
 /// REGISTER_PUSH delays delivery by one cycle. The balance is debited on
 /// release. The BX block supplies push_receiver_in_reset, which is false here.
 ///
-/// Credit and change limits are inclusive. The caller must respect the bounds
-/// and only send words backed by credit. WITHHOLD=false promises a zero
+/// Credit and change limits are inclusive. Returns must fit MAX_CREDIT before
+/// release. Only send words backed by credit. Without REGISTER_PUSH, return
+/// at most the credits outstanding before this cycle: an older credit can
+/// bypass the buffer, but a new release cannot. WITHHOLD=false promises a zero
 /// credit_withhold input and specializes single-credit admission as in Bedrock.
 pub fn transfer
     <N: u32, W: u32, MAX_CREDIT: u32, PUSH_MAX: u32 = {1}, POP_MAX: u32 = {1},

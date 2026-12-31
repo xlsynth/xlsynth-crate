@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use credit_receiver_block::br_credit_receiver;
+use credit_receiver_model::check_returns;
 
 #[test]
 block registered_credit_survives_new_stall_or_sender_reset() {
@@ -51,4 +52,44 @@ block registered_credit_survives_new_stall_or_sender_reset() {
     assert_eq(credits, (0, 0));
     assert_eq((direct.credit_count, delayed.credit_count), (1, 1));
     assert_eq(reset_flags, (false, false));
+}
+
+#[test]
+block bypass_needs_an_earlier_issue() {
+    reg peer: bool;
+    reg bypass: bool;
+    reg reserve: u2;
+    let direct = br_credit_receiver<1, 1, 3>(peer, false, bypass, [true], bypass, 1, reserve);
+    let delayed = br_credit_receiver<1, 1, 3, 1, 1, true>(
+        peer, false, bypass, [true], bypass, 1, reserve);
+    let direct_check = check_returns<false>(peer, direct.push_credit as u64, bypass as u64);
+    let delayed_check = check_returns<true>(peer, delayed.push_credit as u64, bypass as u64);
+    peer := false;
+    bypass := true;
+    reserve := 1;
+    tick!(rst: true);
+
+    // The return fits MAX=3, and appears to fund its own bypass despite
+    // withholding. Nothing was issued before this cycle. Withdraw the offer.
+    assert_eq((direct.credit_count, direct.credit_available, direct.push_credit), (1, 1, true));
+    assert_eq(direct_check, (0, false));
+    bypass := false;
+    assert_eq(direct.push_credit, false);
+    reserve := 0;
+    assert_eq((direct.push_credit, delayed.push_credit), (true, false));
+    tick!();
+
+    // Bypass and reissue the earlier credit. In the registered case it is
+    // only now arriving at the sender, so no earlier delivery is needed.
+    bypass := true;
+    assert_eq((direct.push_credit, delayed.push_credit), (true, true));
+    assert_eq(direct_check, (1, true));
+    assert_eq(delayed_check, (0, true));
+    tick!();
+    peer := true;
+    assert_eq((direct.pop_valid, direct.push_credit), (false, false));
+    tick!();
+    assert_eq(direct_check, (0, true));
+    peer := false;
+    assert_eq(direct_check, (0, false));
 }

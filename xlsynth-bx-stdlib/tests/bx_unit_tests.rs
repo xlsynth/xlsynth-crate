@@ -178,7 +178,11 @@ fn flop_fifo_credit_delivery_and_reset() -> Result<(), Box<dyn std::error::Error
 fn credit_sender_grant_and_reset_timing() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "credit_sender_test",
-        &["ready_without_request", "registered_grants_and_reset"],
+        &[
+            "ready_without_request",
+            "registered_grants_and_reset",
+            "return_must_fit_before_acceptance",
+        ],
     )
 }
 
@@ -186,7 +190,10 @@ fn credit_sender_grant_and_reset_timing() -> Result<(), Box<dyn std::error::Erro
 fn credit_receiver_delays_sender_outputs() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "credit_receiver_test",
-        &["registered_credit_survives_new_stall_or_sender_reset"],
+        &[
+            "registered_credit_survives_new_stall_or_sender_reset",
+            "bypass_needs_an_earlier_issue",
+        ],
     )
 }
 
@@ -425,7 +432,8 @@ fn run_clocked_tests_at_path(
     let imports = ImportOptions {
         additional_search_paths: vec![xlsynth_bx_stdlib::modules_dir()],
         ..Default::default()
-    };
+    }
+    .with_source_parent(path);
     let report = run_tests_with_options(
         &source,
         path,

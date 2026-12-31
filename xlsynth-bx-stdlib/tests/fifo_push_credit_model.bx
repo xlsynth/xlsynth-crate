@@ -2,7 +2,9 @@
 
 #![allow(block_reset_signal)]
 
+use credit_counter_contract::increment_fits;
 use credit_receiver::{State, credit_width};
+use credit_receiver_model::check_returns;
 
 // Read rst to predict immediate release suppression, the dynamic reload at
 // either reset edge and the optionally delayed indication of local reset.
@@ -50,9 +52,27 @@ pub block matches_credits<D: u32, MAX: u32, REGISTER_PUSH: bool, WITHHOLD: bool,
     let total = (balance as u64) + (pending as u64) + (sender as u64) + (items as u64);
     let conserved = (capacity as u32) <= D && total == (capacity as u64);
     let no_drop = !offer || items < D;
+
+    // Prove the receiver's caller checks, rather than assuming them. On an
+    // empty bypass the popped word spends an older sender credit, not the
+    // one the receiver may be reissuing combinationally.
+    let (outstanding, timely) = check_returns<REGISTER_PUSH>(
+        sender_reset, push_credit as u64, pop as u64);
+    let tracked = outstanding == (sender as u64) + (items as u64);
+    let receiver_fits = increment_fits(credit_count_push, pop, pop, MAX as bits[V]);
+
+    // The offer is independent of this cycle's delivery. Check when the
+    // modeled balance would exceed MAX before spending, without wiring a
+    // combinational path from the returned credit back to the offer.
+    let sender_fits = increment_fits(sender, delivered, delivered, MAX as bits[V]);
+    let full_bypass = !REGISTER_PUSH && (sender as u32) == MAX && items == 0 &&
+                      offer && pop && delivered;
+    let integration = reset || (timely && receiver_fits && sender_fits == !full_bypass);
+
     // Once drained, an exhausted sender gets a credit now or on the
     // next cycle if stall and withholding permit release together.
     let opportunity = !reset && !stall && reserve < capacity && items == 0 && sender == 0;
     let progress = !opportunity || delivered || release;
-    credits && (!funded || (conserved && (!legal || (no_drop && progress))))
+    let safe = !legal || (no_drop && progress && integration);
+    credits && (!funded || (conserved && tracked && safe))
 }

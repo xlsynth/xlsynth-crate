@@ -4,6 +4,7 @@
 
 use arb_multi_rr_invariant::bounded_service;
 use bit_scans::count_set_bits;
+use credit_counter_contract::increment_fits;
 use credit_receiver::credit_width;
 use credit_sender_block::credit_sender_core;
 use credit_sender_contract::model;
@@ -58,16 +59,24 @@ block sender_contract
     let pool = (count as u64) + (returned as u64);
     ledger := if reset { initial as u64 } else { ledger + (returned as u64) - delivered };
 
-    // Only the widened accounting needs a legal history. Returns may be
-    // spent immediately, provided the net balance fits the counter limit.
-    reg legal: bool;
-    legal := if reset { (initial as u32) <= MAX } else {
-        legal && (returned as u32) <= POP && (reserve as u32) <= MAX &&
-        (WITHHOLD || reserve == 0) && pool <= (MAX as u64) + spent
+    // Bedrock requires room before acceptance, even for registered pops.
+    // Under that contract every handshake is backed by reported availability.
+    let in_range = (returned as u32) <= POP && (reserve as u32) <= MAX &&
+                   (WITHHOLD || reserve == 0);
+    let legal = in_range && increment_fits(
+        ports.credit_count, returned != 0, returned, MAX as bits[credit_width(MAX)]);
+    let funded = spent <= (ports.credit_available as u64) && (balance as u64) + spent == pool;
+
+    // Conservation also holds for some out-of-contract histories: only the
+    // net balance has to fit. Keep this broader result independent of legal.
+    reg net_bounded: bool;
+    net_bounded := if reset { (initial as u32) <= MAX } else {
+        net_bounded && in_range && pool <= (MAX as u64) + spent
     };
     let inflight = if REGISTERED { delivered } else { 0 };
     let conserved = (count as u32) <= MAX && ledger == (count as u64) + inflight;
-    admission && fair && delivery && spent <= pool && (!legal || conserved)
+    admission && fair && delivery && spent <= pool && (!net_bounded || conserved) &&
+    (reset || !legal || funded)
 }
 
 #[invariant]

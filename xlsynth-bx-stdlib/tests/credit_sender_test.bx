@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use credit_counter_contract::increment_fits;
 use credit_sender_block::br_credit_sender;
 
 #[test]
@@ -67,4 +68,37 @@ block registered_grants_and_reset() {
     tick!(rst: true);
     assert_eq(delivery, (true, 0));
     assert_eq(admission, (3, 2, 0b011));
+}
+
+#[test]
+block return_must_fit_before_acceptance() {
+    reg initial: u3;
+    reg returned: bool;
+    let p = br_credit_sender<1, 1, 7, 1, true, false>(true, [true], false, returned, initial, 0);
+    let fits = increment_fits(p.credit_count, returned, returned, u3:7);
+    let admission = (p.credit_count, p.credit_available, p.push_ready, fits);
+    returned := true;
+    initial := 6;
+    tick!(rst: true);
+    assert_eq(admission, (6, 7, true, true));
+    assert_eq(p.pop_valid, false);
+    tick!();
+    assert_eq((p.credit_count, p.pop_valid), (6, true));
+
+    // The first grant can be spent immediately, even from a zero reload.
+    initial := 0;
+    tick!(rst: true);
+    assert_eq(admission, (0, 1, true, true));
+    tick!();
+    assert_eq((p.credit_count, p.pop_valid), (0, true));
+
+    // Outside the contract, 7 + 1 wraps before admission. The unit shortcut
+    // still accepts the word and the net count fits, but the return did not.
+    initial := 7;
+    tick!(rst: true);
+    assert_eq(admission, (7, 0, true, false));
+    tick!();
+    returned := false;
+    assert_eq((p.credit_count, p.pop_valid), (7, true));
+    assert_eq(admission, (7, 7, true, true));
 }
