@@ -43,6 +43,7 @@ impl CallAbi {
             None
         };
 
+        let mut shared_result = None;
         let mut state = None;
         let mut in_place = None;
         for (i, param) in params.iter().enumerate() {
@@ -63,6 +64,20 @@ impl CallAbi {
                 match arg {
                     Arg::Scalar { source, layout } if param.as_scalar() == Some(*layout) => {
                         self.verify_input(i, *source, InputLocation::ByValue(id))?;
+                        continue;
+                    }
+                    Arg::InPlaceBuffer {
+                        source,
+                        destination,
+                        requirements,
+                    } => {
+                        if shared_result.is_some()
+                            || *requirements != BufferRequirements::from(param)
+                        {
+                            return Err(format!("inconsistent shared buffer at input {i}"));
+                        }
+                        self.verify_input(i, *source, InputLocation::ByPointer(id))?;
+                        shared_result = Some((id, *destination));
                         continue;
                     }
                     Arg::InputBuffer(buffer) => (InputLocation::ByPointer(id), buffer),
@@ -90,7 +105,7 @@ impl CallAbi {
             }
         }
 
-        args = self.verify_results(args, outputs)?;
+        args = self.verify_results(args, outputs, shared_result)?;
         if let [Arg::Scratch(_), rest @ ..] = args {
             args = rest;
         } else if table.is_some() {
@@ -134,7 +149,12 @@ impl CallAbi {
     }
 
     /// Consume the result buffer, if present, and check every result slot.
-    fn verify_results<'a>(&self, args: &'a [Arg], outputs: usize) -> Result<&'a [Arg], String> {
+    fn verify_results<'a>(
+        &self,
+        args: &'a [Arg],
+        outputs: usize,
+        shared_result: Option<(ArgumentId, OutputDestination)>,
+    ) -> Result<&'a [Arg], String> {
         let native = self.native();
         let result = &self.layouts().result;
         let block_fields = match (self, result) {
@@ -146,6 +166,19 @@ impl CallAbi {
             }
             _ => return Err("result layout does not match block ports".into()),
         };
+        if let Some((argument, destination)) = shared_result {
+            // A block returns the port itself in the shared input, not
+            // the tuple layout used for a separate packed output buffer.
+            if outputs != 1 || !native.returns.is_empty() {
+                return Err("shared storage requires a single buffered result".into());
+            }
+            let layout = block_fields.map_or(result, |fields| fields[0].layout.as_ref());
+            if layout != &self.layouts().params[argument.0] {
+                return Err("input and result layouts disagree for shared storage".into());
+            }
+            self.verify_output(0, destination, OutputLocation::ByPointer(argument))?;
+            return Ok(args);
+        }
         let argument = ArgumentId(native.arguments.len() - args.len());
         match args {
             [

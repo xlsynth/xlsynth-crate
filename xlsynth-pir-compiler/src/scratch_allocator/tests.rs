@@ -8,6 +8,10 @@ use xlsynth_pir::ir::NodePayload;
 use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::ir_parser::Parser;
 
+use crate::call_abi::{
+    ArgumentId, CallAbi, InputLocation, InputSource, NativeArgument, OutputDestination,
+    OutputLocation,
+};
 use crate::fused_graph::FusedOp;
 use crate::{Body, CompiledFunction, NodeSchedule, plan_reachable_functions};
 
@@ -317,6 +321,364 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
         .map(|t| t.message.as_str())
         .collect();
     assert_eq!(messages, ["current=42", "previous=17"]);
+    Ok(())
+}
+
+/// The invoke's result feeds another update and a deferred read. All three
+/// array versions can use the original two-byte temporary.
+#[test]
+fn invoke_updates_owned_scratch_without_an_extra_result_buffer() -> Result {
+    let ir = r#"package storage
+fn set(i: bits[1] id=1, a: bits[8][2] id=2, v: bits[8] id=3) -> bits[8][2] {
+  ret result: bits[8][2] = array_update(a, v, indices=[i], id=4)
+}
+top fn f(x: bits[8] id=5, y: bits[8] id=6, i: bits[1] id=7) -> bits[8] {
+  original: bits[8][2] = array(x, y, id=8)
+  changed: bits[8][2] = invoke(i, original, y, to_apply=set, id=9)
+  j: bits[1] = not(i, id=10)
+  final_array: bits[8][2] = array_update(changed, x, indices=[j], id=11)
+  zero: bits[1] = literal(value=0, id=12)
+  ret first: bits[8] = array_index(final_array, indices=[zero], id=13)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    let mut planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let CallAbi::Function(callee) = &planned.plans["set"].abi else {
+        panic!("expected a direct function")
+    };
+    assert_eq!(
+        callee.parameters[1],
+        InputLocation::ByPointer(ArgumentId(1))
+    );
+    assert_eq!(callee.result, OutputLocation::ByPointer(ArgumentId(1)));
+    assert_eq!(callee.native.arguments.len(), 3);
+    assert!(matches!(
+        callee.native.arguments[1],
+        NativeArgument::InPlaceBuffer {
+            source: InputSource::FunctionArgument(1),
+            destination: OutputDestination::FunctionResult,
+            ..
+        }
+    ));
+    let scratch = &planned.plans["f"].scratch_plan;
+    assert_eq!(scratch.reuse.len(), 2);
+    assert_eq!(planned.scratch_byte_count, 2);
+    assert!(
+        scratch
+            .call_sites
+            .values()
+            .all(|call| call.output_offset.is_none())
+    );
+    // A shared input must point back to the very same result argument.
+    let abi = &mut planned.plans.get_mut("set").unwrap().abi;
+    let CallAbi::Function(callee) = abi else {
+        panic!("expected a direct function")
+    };
+    callee.result = OutputLocation::ByPointer(ArgumentId(0));
+    assert!(abi.verify().is_err());
+
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
+    assert_eq!(compiler.run_u64(&[17, 42, 0])?, 42);
+    assert_eq!(compiler.run_u64(&[17, 42, 1])?, 17);
+    Ok(())
+}
+
+/// Using the same function as a loop body forces a pointer-table call. Its
+/// scalar operand borrows a row that the first update will overwrite.
+#[test]
+fn pointer_table_invoke_captures_scalar_before_overwrite() -> Result {
+    let ir = r#"package storage
+fn set(i: bits[1] id=1, a: bits[8][2] id=2, v: bits[8] id=3) -> bits[8][2] {
+  zero: bits[1] = literal(value=0, id=4)
+  value: bits[8] = literal(value=7, id=5)
+  overwritten: bits[8][2] = array_update(a, value, indices=[zero], id=6)
+  ret result: bits[8][2] = array_update(overwritten, v, indices=[i], id=7)
+}
+top fn f(x: bits[8] id=8, y: bits[8] id=9) -> bits[8] {
+  original: bits[8][2] = array(x, y, id=10)
+  first: bits[1] = literal(value=0, id=11)
+  second: bits[1] = literal(value=1, id=12)
+  old: bits[8] = array_index(original, indices=[first], id=13)
+  changed: bits[8][2] = invoke(second, original, old, to_apply=set, id=14)
+  carried: bits[8][2] = counted_for(changed, trip_count=0, stride=1, body=set, invariant_args=[y], id=15)
+  ret result: bits[8] = array_index(carried, indices=[second], id=16)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let callee = &planned.plans["set"];
+    assert!(callee.abi.native().uses_pointer_table());
+    assert_eq!(callee.abi.in_place_input(), None);
+    assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
+    assert_eq!(compiler.run_u64(&[17, 42])?, 17);
+    Ok(())
+}
+
+/// A second argument is a view of the old array. Even though its last use
+/// is the invoke, the callee needs the old row after it writes that row.
+#[test]
+fn overlapping_row_argument_forces_a_disjoint_result() -> Result {
+    let ir = r#"package storage
+fn set(a: bits[8][2][2] id=1, v: bits[8][2] id=2) -> bits[8][2][2] {
+  first: bits[1] = literal(value=0, id=3)
+  second: bits[1] = literal(value=1, id=4)
+  zeros: bits[8][2] = literal(value=[0,0], id=5)
+  overwritten: bits[8][2][2] = array_update(a, zeros, indices=[first], id=6)
+  ret result: bits[8][2][2] = array_update(overwritten, v, indices=[second], id=7)
+}
+top fn f(x: bits[8] id=8, y: bits[8] id=9) -> bits[8] {
+  row: bits[8][2] = array(x, y, id=10)
+  original: bits[8][2][2] = array(row, row, id=11)
+  first: bits[1] = literal(value=0, id=12)
+  second: bits[1] = literal(value=1, id=13)
+  view: bits[8][2] = array_index(original, indices=[first], id=14)
+  changed: bits[8][2][2] = invoke(original, view, to_apply=set, id=15)
+  ret result: bits[8] = array_index(changed, indices=[second, first], id=16)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    assert_eq!(planned.plans["set"].abi.in_place_input(), Some(0));
+    assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
+    assert_eq!(compiler.run_u64(&[17, 42])?, 17);
+    Ok(())
+}
+
+/// A repeated operand, then a deferred read of an older version, both
+/// require copies. A distinct whole-array argument is safe on the last call.
+#[test]
+fn invoke_requires_an_exclusive_last_read() -> Result {
+    let ir = r#"package storage
+fn set(a: bits[8][2] id=1, b: bits[8][2] id=2) -> bits[8][2] {
+  first: bits[1] = literal(value=0, id=3)
+  second: bits[1] = literal(value=1, id=4)
+  value: bits[8] = array_index(b, indices=[second], id=5)
+  ret result: bits[8][2] = array_update(a, value, indices=[first], id=6)
+}
+top fn f(x: bits[8] id=7, y: bits[8] id=8) -> bits[8] {
+  original: bits[8][2] = array(x, y, id=9)
+  a: bits[8][2] = invoke(original, original, to_apply=set, id=10)
+  first: bits[1] = literal(value=0, id=11)
+  earlier: bits[8] = array_index(a, indices=[first], id=12)
+  other: bits[8][2] = array(y, x, id=13)
+  b: bits[8][2] = invoke(a, other, to_apply=set, id=14)
+  c: bits[8][2] = invoke(b, other, to_apply=set, id=15)
+  later: bits[8] = array_index(c, indices=[first], id=16)
+  ret difference: bits[8] = xor(earlier, later, id=17)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let plan = &planned.plans["f"];
+    let reuse: Vec<_> = plan
+        .order
+        .iter()
+        .filter(|n| plan.scratch_plan.reuse.contains_key(n))
+        .map(|&n| body.get_node(n).text_id)
+        .collect();
+    assert_eq!(reuse, [15]);
+    let compiler = CompiledFunction::compile_prepared(
+        &pkg,
+        body.as_function().expect("test top"),
+        NodeSchedule::Interpreter,
+    )?;
+    assert_eq!(compiler.run_u64(&[17, 42])?, 17 ^ 42);
+    Ok(())
+}
+
+/// Both spellings lower to a guarded second write. Its predicate is a
+/// deferred load from the very element the first write clears.
+#[test]
+fn in_place_callee_captures_the_original_guard_before_writing() -> Result {
+    for guarded_write in [
+        r#"  changed: bits[1][2] = array_update(cleared, one, indices=[one], id=6)
+  ret result: bits[1][2] = sel(enabled, cases=[cleared, changed], id=7)"#,
+        r#"  held: bits[1] = array_index(cleared, indices=[one], id=6)
+  next: bits[1] = sel(enabled, cases=[held, one], id=7)
+  ret result: bits[1][2] = array_update(cleared, next, indices=[one], id=8)"#,
+    ] {
+        let ir = format!(
+            r#"package guarded
+fn update(a: bits[1][2] id=1) -> bits[1][2] {{
+  zero: bits[1] = literal(value=0, id=2)
+  one: bits[1] = literal(value=1, id=3)
+  enabled: bits[1] = array_index(a, indices=[zero], id=4)
+  cleared: bits[1][2] = array_update(a, zero, indices=[zero], id=5)
+{guarded_write}
+}}
+top fn f(x: bits[1] id=9, y: bits[1] id=10) -> bits[2] {{
+  original: bits[1][2] = array(x, y, id=11)
+  result: bits[1][2] = invoke(original, to_apply=update, id=12)
+  zero: bits[1] = literal(value=0, id=13)
+  one: bits[1] = literal(value=1, id=14)
+  a: bits[1] = array_index(result, indices=[zero], id=15)
+  b: bits[1] = array_index(result, indices=[one], id=16)
+  ret bits_out: bits[2] = concat(a, b, id=17)
+}}"#
+        );
+        let pkg = Parser::new(&ir)
+            .parse_and_validate_package()
+            .map_err(|e| e.to_string())?;
+        let top = pkg.get_top_fn().expect("test top");
+        for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
+            let planned = plan_reachable_functions(Some(&pkg), Body::Function(top), schedule)?;
+            let update = &planned.plans["update"];
+            assert_eq!(update.abi.in_place_input(), Some(0));
+            assert!(update.graph.has_fusions());
+            assert_eq!(update.scratch_plan.reuse.len(), 2);
+            assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
+            let compiler = CompiledFunction::compile_prepared(&pkg, top, schedule)?;
+            for x in 0..=1 {
+                for y in 0..=1 {
+                    assert_eq!(compiler.run_u64(&[x, y])?, x | y);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The wrapper forwards an owned buffer through two direct calls. A scalar
+/// borrowed from the original row must be captured before the first call.
+#[test]
+fn guarded_callee_captures_reads_before_nested_updates() -> Result {
+    let ir = r#"package nested
+fn set(a: bits[8][2] id=1, i: bits[1] id=2, x: bits[8] id=3) -> bits[8][2] {
+  ret changed: bits[8][2] = array_update(a, x, indices=[i], id=4)
+}
+fn replace(a: bits[8][2] id=5, en: bits[1] id=6, x: bits[8] id=7) -> bits[8][2] {
+  zero: bits[1] = literal(value=0, id=8)
+  one: bits[1] = literal(value=1, id=9)
+  old: bits[8] = array_index(a, indices=[zero], id=10)
+  first: bits[8][2] = invoke(a, zero, x, to_apply=set, id=11)
+  second: bits[8][2] = invoke(first, one, old, to_apply=set, id=12)
+  ret held: bits[8][2] = sel(en, cases=[second, a], id=13)
+}
+top fn f(x: bits[8] id=14, y: bits[8] id=15, en: bits[1] id=16) -> bits[16] {
+  original: bits[8][2] = array(x, y, id=17)
+  updated: bits[8][2] = invoke(original, en, y, to_apply=replace, id=18)
+  first: bits[1] = literal(value=0, id=19)
+  second: bits[1] = literal(value=1, id=20)
+  a: bits[8] = array_index(updated, indices=[first], id=21)
+  b: bits[8] = array_index(updated, indices=[second], id=22)
+  ret result: bits[16] = concat(a, b, id=23)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
+        let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
+        assert_eq!(planned.plans["replace"].abi.in_place_input(), Some(0));
+        assert_eq!(planned.plans["replace"].scratch_plan.reuse.len(), 2);
+        assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
+        assert_eq!(planned.scratch_byte_count, 2);
+        let compiler = CompiledFunction::compile_prepared(
+            &pkg,
+            body.as_function().expect("test top"),
+            schedule,
+        )?;
+        assert_eq!(compiler.run_u64(&[17, 42, 0])?, 0x2a11);
+        assert_eq!(compiler.run_u64(&[17, 42, 1])?, 0x112a);
+    }
+    Ok(())
+}
+
+/// A nested call overwrites the old array only after the deferred load
+/// has been consumed. The two array versions then need one scratch slot.
+#[test]
+fn independent_reader_moves_before_an_in_place_call() -> Result {
+    let ir = r#"package storage
+fn set(i: bits[1] id=1, a: bits[8][2] id=2, v: bits[8] id=3) -> bits[8][2] {
+  ret result: bits[8][2] = array_update(a, v, indices=[i], id=4)
+}
+top fn f(x: bits[8] id=5, y: bits[8] id=6, i: bits[1] id=7) -> bits[8] {
+  original: bits[8][2] = array(x, y, id=8)
+  changed: bits[8][2] = invoke(i, original, y, to_apply=set, id=9)
+  previous: bits[8] = array_index(original, indices=[i], id=10)
+  inverted: bits[8] = not(previous, id=11)
+  current: bits[8] = array_index(changed, indices=[i], id=12)
+  ret diff: bits[8] = xor(inverted, current, id=13)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let top = pkg.get_top_fn().expect("test top");
+    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
+        let planned = plan_reachable_functions(Some(&pkg), Body::Function(top), schedule)?;
+        assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
+        assert_eq!(planned.scratch_byte_count, 2);
+        let compiler = CompiledFunction::compile_prepared(&pkg, top, schedule)?;
+        assert_eq!(compiler.run_u64(&[42, 7, 0])?, (!42u8 ^ 7) as u64);
+        assert_eq!(compiler.run_u64(&[42, 7, 1])?, 255);
+    }
+    Ok(())
+}
+
+/// Selecting the old array suppresses the store, but a called function's
+/// trace must still execute when its updated array is discarded.
+#[test]
+fn guarded_call_cannot_skip_a_trace() -> Result {
+    let ir = r#"package storage
+fn traced(a: bits[8][2] id=1, v: bits[8] id=2) -> bits[8][2] {
+  t: token = after_all(id=3)
+  one: bits[1] = literal(value=1, id=4)
+  event: token = trace(t, one, format="write={:u}", data_operands=[v], verbosity=0, id=5)
+  ret changed: bits[8][2] = array_update(a, v, indices=[one], id=6)
+}
+fn guarded(a: bits[8][2] id=7, v: bits[8] id=8, en: bits[1] id=9) -> bits[8][2] {
+  updated: bits[8][2] = invoke(a, v, to_apply=traced, id=10)
+  ret result: bits[8][2] = sel(en, cases=[a, updated], id=11)
+}
+top fn f(x: bits[8] id=12, y: bits[8] id=13, en: bits[1] id=14) -> bits[8] {
+  old: bits[8][2] = array(x, x, id=15)
+  result: bits[8][2] = invoke(old, y, en, to_apply=guarded, id=16)
+  one: bits[1] = literal(value=1, id=17)
+  ret row: bits[8] = array_index(result, indices=[one], id=18)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let top = pkg.get_top_fn().expect("test top");
+    let schedule = NodeSchedule::Interpreter;
+    let planned = plan_reachable_functions(Some(&pkg), Body::Function(top), schedule)?;
+    for name in ["guarded", "traced"] {
+        assert_eq!(planned.plans[name].abi.in_place_input(), None);
+    }
+    let compiler = CompiledFunction::compile_prepared(&pkg, top, schedule)?;
+    let result = compiler.run_ir_values_with_events(
+        &[
+            IrValue::make_ubits(8, 42)?,
+            IrValue::make_ubits(8, 17)?,
+            IrValue::bool(false),
+        ],
+        crate::ExecutionOptions::collect_all(),
+    )?;
+    assert_eq!(result.events.trace_messages.len(), 1);
+    assert_eq!(result.events.trace_messages[0].message, "write=17");
+    assert_eq!(compiler.run_u64(&[42, 17, 0])?, 42);
     Ok(())
 }
 

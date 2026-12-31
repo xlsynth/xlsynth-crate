@@ -15,8 +15,8 @@ use super::{
 };
 use crate::{
     CallScratchPlan, CompilerError, ComputedValue, NativeValueLayout, PlannedFunction,
-    address_value_for, block, load_value_from_storage, mask_value, memo, pointer_at_offset,
-    scalar_value_for, zero_sized_computed_value,
+    address_value_for, block, emit_nonoverlapping_memory_copy, load_value_from_storage, mask_value,
+    memo, pointer_at_offset, scalar_value_for, zero_sized_computed_value,
 };
 
 impl CallAbi {
@@ -37,7 +37,7 @@ impl CallAbi {
                 OutputLocation::BufferOffset { argument, offset } => (argument, offset),
                 // Direct scalar returns have no materialized destination.
                 OutputLocation::NativeReturnValue(_) => return unused,
-                OutputLocation::ByPointer(_) => unreachable!("packed block results"),
+                OutputLocation::ByPointer(argument) => (argument, 0),
             },
             block::Store::Register(index) => {
                 let RegisterStorage::Separate { next, offset, .. } = abi.registers[index] else {
@@ -136,7 +136,7 @@ impl NativeCallAbi {
 }
 
 impl InputSource {
-    fn operand(self) -> usize {
+    pub(super) fn operand(self) -> usize {
         match self {
             Self::FunctionArgument(i) | Self::InputPort(i) => i,
         }
@@ -154,6 +154,7 @@ impl PlannedFunction<'_> {
         operands: &[NodeRef],
         values: &mut [Option<ComputedValue>],
         site: Option<&CallScratchPlan>,
+        reused: Option<NodeRef>,
         scratch: Value,
         next_state: Option<Value>,
         execution_context: Value,
@@ -169,6 +170,25 @@ impl PlannedFunction<'_> {
                 "internal call argument count mismatch".into(),
             ));
         }
+        let output = if let Some(source) = reused {
+            Some(address_value_for(values, source)?)
+        } else if self.abi.uses_result_buffer() {
+            let pointer = match site.and_then(|s| s.output_offset) {
+                Some(offset) => pointer_at_offset(builder, scratch, offset),
+                None if result_layout.byte_count() == 0 => {
+                    let ty = builder.func.dfg.value_type(scratch);
+                    builder.ins().iconst(ty, 0)
+                }
+                None => {
+                    return Err(CompilerError::InvalidFunction(
+                        "missing internal call result storage".into(),
+                    ));
+                }
+            };
+            Some(pointer)
+        } else {
+            None
+        };
         let mut args = Vec::with_capacity(native.arguments.len());
         for (index, argument) in native.arguments[..operands.len()].iter().enumerate() {
             let value = match argument {
@@ -178,6 +198,25 @@ impl PlannedFunction<'_> {
                     } else {
                         scalar_value_for(builder, values, operands[source.operand()])?
                     }
+                }
+                NativeArgument::InPlaceBuffer {
+                    source,
+                    requirements,
+                    ..
+                } => {
+                    let destination = output.expect("in-place result requires storage");
+                    if reused.is_none() {
+                        // The source is borrowed or still live. Seed a fresh
+                        // scratch slot before calling the same mutable ABI.
+                        let original = address_value_for(values, operands[source.operand()])?;
+                        emit_nonoverlapping_memory_copy(
+                            builder,
+                            destination,
+                            original,
+                            requirements.byte_count,
+                        )?;
+                    }
+                    destination
                 }
                 NativeArgument::InputBuffer(buffer) => {
                     let (operand, requirements) = match buffer {
@@ -201,23 +240,6 @@ impl PlannedFunction<'_> {
             };
             args.push(value);
         }
-        let output = if self.abi.uses_result_buffer() {
-            let pointer = match site.and_then(|s| s.output_offset) {
-                Some(offset) => pointer_at_offset(builder, scratch, offset),
-                None if result_layout.byte_count() == 0 => {
-                    let ty = builder.func.dfg.value_type(scratch);
-                    builder.ins().iconst(ty, 0)
-                }
-                None => {
-                    return Err(CompilerError::InvalidFunction(
-                        "missing internal call result storage".into(),
-                    ));
-                }
-            };
-            Some(pointer)
-        } else {
-            None
-        };
         native.append_buffers(
             &mut args,
             EntryBuffers {

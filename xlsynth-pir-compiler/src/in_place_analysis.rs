@@ -7,7 +7,10 @@ use std::collections::HashMap;
 use xlsynth_pir::ir::NodeRef;
 
 use crate::fused_graph::{FusedGraph, FusedOp};
-use crate::{BufferRequirements, CallScratchPlan, CompilerError, NativeValueLayout};
+use crate::{
+    BufferRequirements, CallScratchPlan, CompilerError, InPlaceCall, NativeValueLayout,
+    PlannedFunction,
+};
 
 /// Constructors preload scalar views before their first store. A slot
 /// whose final use is such a preload may also serve as that constructor's
@@ -52,6 +55,18 @@ pub(super) fn last_reads(graph: &FusedGraph<'_>, order: &[NodeRef]) -> Vec<LastR
     last
 }
 
+/// A direct call can also consume an operand when its ABI permits it.
+pub(super) fn in_place_candidate(
+    op: FusedOp<'_>,
+    callees: &HashMap<String, PlannedFunction<'_>>,
+) -> Option<NodeRef> {
+    if let Some((to_apply, operands)) = op.invoke() {
+        let input = callees[to_apply].abi.in_place_input()?;
+        return Some(operands[input]);
+    }
+    op.in_place_update_operand()
+}
+
 /// A projection can borrow a subarray of one scratch allocation. To allow
 /// a write through a view, every alternative must have the same owner.
 fn view_owner(op: FusedOp<'_>, owners: &[Option<NodeRef>]) -> Option<NodeRef> {
@@ -60,6 +75,35 @@ fn view_owner(op: FusedOp<'_>, owners: &[Option<NodeRef>]) -> Option<NodeRef> {
     inputs
         .all(|arg| owners[arg.index] == Some(owner))
         .then_some(owner)
+}
+
+/// A direct callee can issue many stores. Its other addresses must remain
+/// disjoint from the donated scratch throughout the call. Independent owners
+/// and externally supplied buffers satisfy this. Unknown views require a copy.
+fn reusable_operand(
+    graph: &FusedGraph<'_>,
+    op: FusedOp<'_>,
+    callees: &HashMap<String, PlannedFunction<'_>>,
+    owners: &[Option<NodeRef>],
+) -> Option<NodeRef> {
+    let source = in_place_candidate(op, callees)?;
+    if let Some((to_apply, operands)) = op.invoke() {
+        let callee = &callees[to_apply];
+        let input = callee.abi.in_place_input()?;
+        let owner = owners[source.index]?;
+        for (index, &arg) in operands.iter().enumerate() {
+            if index == input || callee.abi.layouts().params[index].as_scalar().is_some() {
+                // Direct arguments capture scalar views before the call.
+                continue;
+            }
+            match owners[arg.index] {
+                Some(other) if other != owner => continue,
+                None if graph.op(arg).is_input_or_literal() => continue,
+                _ => return None,
+            }
+        }
+    }
+    Some(source)
 }
 
 /// Storage requirements indexed by node, before scratch offsets are assigned.
@@ -77,6 +121,8 @@ pub(super) struct ReusePlan {
 pub(super) fn analyze(
     graph: &FusedGraph<'_>,
     order: &[NodeRef],
+    callees: &HashMap<String, PlannedFunction<'_>>,
+    update: Option<&InPlaceCall>,
     calls: &HashMap<NodeRef, CallScratchPlan>,
 ) -> Result<ReusePlan, CompilerError> {
     let mut reuse = HashMap::new();
@@ -89,6 +135,11 @@ pub(super) fn analyze(
         let op = graph.op(n);
         let layout = NativeValueLayout::from_type(op.ty())?;
         let bytes = layout.byte_count();
+        if update.is_some_and(|u| u.writes.contains_key(&n)) {
+            // The parameter already supplies this storage. Its backing
+            // buffer can never enter the local scratch pool.
+            continue;
+        }
         if calls.contains_key(&n) {
             if bytes == 0 {
                 continue;
@@ -105,7 +156,7 @@ pub(super) fn analyze(
             continue;
         }
         if bytes != 0
-            && let Some(source) = op.in_place_update_operand()
+            && let Some(source) = reusable_operand(graph, op, callees, &owners)
             && let Some(owner) = owners[source.index]
             && last[owner.index].pos == pos
         {
@@ -127,6 +178,9 @@ pub(super) fn analyze(
         }
     }
 
+    if let Some(update) = update {
+        reuse.extend(&update.writes);
+    }
     Ok(ReusePlan {
         reuse,
         slots,

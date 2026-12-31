@@ -5,13 +5,13 @@
 //! against the final schedule before any storage may be overwritten.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 use xlsynth_pir::ir::{NodeRef, Type};
 
 use crate::fused_graph::FusedGraph;
-use crate::in_place_analysis::last_reads;
-use crate::{CompilerError, NativeValueLayout, NodeSchedule};
+use crate::in_place_analysis::{in_place_candidate, last_reads};
+use crate::{CompilerError, NativeValueLayout, NodeSchedule, PlannedFunction};
 
 /// Max-heap priority among nodes whose hard dependencies have been met.
 #[derive(Clone, Copy, PartialEq, Eq, Ord, PartialOrd)]
@@ -85,6 +85,7 @@ pub(super) fn schedule(
     graph: &FusedGraph<'_>,
     order: Vec<NodeRef>,
     schedule: NodeSchedule,
+    callees: &HashMap<String, PlannedFunction<'_>>,
 ) -> Result<Vec<NodeRef>, CompilerError> {
     let mut writer = vec![None; graph.len()];
     let mut dag: Vec<_> = order.iter().map(|_| Node::default()).collect();
@@ -94,7 +95,7 @@ pub(super) fn schedule(
     let track_storage = !matches!(schedule, NodeSchedule::ScalarOnly)
         && order.iter().any(|&n| {
             let op = graph.op(n);
-            matches!(op.ty(), Type::Array(_)) || op.in_place_update_operand().is_some()
+            matches!(op.ty(), Type::Array(_)) || in_place_candidate(op, callees).is_some()
         });
     let last = if track_storage {
         last_reads(graph, &order)
@@ -117,8 +118,8 @@ pub(super) fn schedule(
             uses[pos].bytes = NativeValueLayout::from_type(op.ty())?.byte_count();
         }
         if track_storage
-            && let Some(source) = op.in_place_update_operand()
-            && !graph.has_destination(n)
+            && let Some(source) = in_place_candidate(op, callees)
+            && (!graph.has_destination(n) || op.invoke().is_some())
             && !graph.has_destination(source)
             // Delaying writes through borrowed wide views can extend many
             // live ranges even when the underlying register cannot be reused.
@@ -128,7 +129,7 @@ pub(super) fn schedule(
             && !graph.op(source).is_input_or_literal()
         {
             writer[source.index] = Some(pos);
-            dag[pos].copy_bytes = NativeValueLayout::from_type(op.ty())?.byte_count();
+            dag[pos].copy_bytes = NativeValueLayout::from_type(graph.op(source).ty())?.byte_count();
         }
     }
 

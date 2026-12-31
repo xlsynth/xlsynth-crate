@@ -322,3 +322,64 @@ top block dut(clk: clock) {
     );
     Ok(())
 }
+
+/// Two retained instances update a single private copy of the entry input.
+/// This also exercises donation through tuple_index of the first result.
+#[test]
+fn retained_block_updates_its_single_array_port() -> Result {
+    let ir = r#"package updates
+block update(mem: bits[8][2], idx: bits[1], result: bits[8][2]) {
+  mem: bits[8][2] = input_port(name=mem, id=1)
+  idx: bits[1] = input_port(name=idx, id=2)
+  value: bits[8] = array_index(mem, indices=[idx], id=3)
+  one: bits[8] = literal(value=1, id=4)
+  a: bits[8] = add(value, one, id=5)
+  b: bits[8] = add(a, one, id=6)
+  c: bits[8] = add(b, one, id=7)
+  d: bits[8] = add(c, one, id=8)
+  e: bits[8] = add(d, one, id=9)
+  f: bits[8] = add(e, one, id=10)
+  g: bits[8] = add(f, one, id=11)
+  updated: bits[8][2] = array_update(mem, g, indices=[idx], id=12)
+  result: () = output_port(updated, name=result, id=13)
+}
+top block dut(old: bits[8][2], out: bits[8][2]) {
+  instantiation first(block=update, kind=block)
+  instantiation second(block=update, kind=block)
+  old: bits[8][2] = input_port(name=old, id=14)
+  lo: bits[1] = literal(value=0, id=15)
+  hi: bits[1] = literal(value=1, id=16)
+  a: () = instantiation_input(old, instantiation=first, port_name=mem, id=17)
+  b: () = instantiation_input(lo, instantiation=first, port_name=idx, id=18)
+  tmp: bits[8][2] = instantiation_output(instantiation=first, port_name=result, id=19)
+  c: () = instantiation_input(tmp, instantiation=second, port_name=mem, id=20)
+  d: () = instantiation_input(hi, instantiation=second, port_name=idx, id=21)
+  next: bits[8][2] = instantiation_output(instantiation=second, port_name=result, id=22)
+  out: () = output_port(next, name=out, id=23)
+}"#;
+    let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+    let compilation = BlockCompilation::prepare(&package, "dut")?;
+    assert_eq!(compilation.retained.len(), 1);
+    let mut inspect = BlockCompilation::prepare(&package, "dut")?;
+    let program = inspect.lower_blocks()?;
+    let planned = crate::plan_reachable_functions(
+        Some(&inspect.package),
+        crate::Body::Block(&program.top),
+        crate::NodeSchedule::Interpreter,
+    )?;
+    assert_eq!(planned.plans["update"].abi.in_place_input(), Some(0));
+    assert_eq!(planned.plans["dut"].abi.in_place_input(), None);
+    assert_eq!(planned.plans["dut"].scratch_plan.reuse.len(), 1);
+    assert_eq!(planned.scratch_byte_count, 2);
+    let code = compilation.compile()?;
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    let inputs = [IrValue::parse_typed("[bits[8]:3,bits[8]:5]")?];
+    for _ in 0..2 {
+        sim.tick(&inputs)?;
+        assert_eq!(
+            sim.output(0)?,
+            IrValue::parse_typed("[bits[8]:10,bits[8]:12]")?
+        );
+    }
+    Ok(())
+}

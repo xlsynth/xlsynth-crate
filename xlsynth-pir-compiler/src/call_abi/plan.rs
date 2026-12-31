@@ -8,9 +8,9 @@ use xlsynth_pir::ir::NodeRef;
 
 use super::{
     ArgumentId, BlockCallAbi, BufferRequirements, CallAbi, CallLayouts, FunctionCallAbi,
-    InputBuffer, InputLocation, InputSource, NativeArgument, NativeCallAbi, NativeReturn,
-    OutputDestination, OutputField, OutputLocation, RegisterBufferLayout, RegisterField,
-    RegisterStorage,
+    InPlaceCall, InputBuffer, InputLocation, InputSource, NativeArgument, NativeCallAbi,
+    NativeReturn, OutputDestination, OutputField, OutputLocation, RegisterBufferLayout,
+    RegisterField, RegisterStorage,
 };
 use crate::{FusedGraph, NativeValueLayout, PlannedFunction, block::LoweredBlock};
 
@@ -21,6 +21,7 @@ struct Convention {
     table: bool,
     scratch: Option<BufferRequirements>,
     context: bool,
+    in_place_input: Option<usize>,
 }
 
 impl Convention {
@@ -29,6 +30,7 @@ impl Convention {
             table: true,
             scratch: Some(scratch),
             context: true,
+            in_place_input: None,
         }
     }
 
@@ -45,6 +47,7 @@ impl Convention {
             table: false,
             scratch: needs_scratch.then_some(scratch),
             context: has_events,
+            in_place_input: None,
         };
         for &node_ref in order {
             let Some(target) = graph.op(node_ref).callee_name() else {
@@ -83,20 +86,23 @@ impl CallAbiBuilder<'_> {
         self.build(convention)
     }
 
+    /// Only direct internal calls can consume a writable argument.
+    pub fn uses_table(graph: &FusedGraph<'_>, param_count: usize, table_target: bool) -> bool {
+        table_target || param_count > 64 || graph.is_ffi_function()
+    }
+
     /// A shared map or loop body keeps its table ABI for ordinary invokes
     /// as well. Bound native stack arguments for designs with many ports.
     pub fn build_internal(
         self,
         order: &[NodeRef],
         callees: &HashMap<String, PlannedFunction<'_>>,
-        pointer_table_target: bool,
+        table: bool,
+        update: Option<&InPlaceCall>,
         needs_scratch: bool,
         has_events: bool,
     ) -> CallAbi {
-        let convention = if pointer_table_target
-            || self.layouts.params.len() > 64
-            || self.graph.is_ffi_function()
-        {
+        let mut convention = if table {
             Convention::table(self.scratch)
         } else {
             Convention::internal(
@@ -109,6 +115,7 @@ impl CallAbiBuilder<'_> {
             )
         };
         let block = self.graph.block();
+        convention.in_place_input = update.map(|u| u.input);
         let mut abi = self.build(convention);
         if let (Some(block), CallAbi::Block(callee)) = (block, &mut abi)
             && block.events.needs_event_base()
@@ -190,6 +197,31 @@ impl NativeCallAbi {
         }
     }
 
+    /// Make the direct array argument the single writable result buffer
+    /// in both views of the ABI. No second pointer is passed for this result.
+    fn share_result(
+        &mut self,
+        argument: InputLocation,
+        destination: OutputDestination,
+    ) -> OutputLocation {
+        let InputLocation::ByPointer(id) = argument else {
+            unreachable!("direct array argument")
+        };
+        let NativeArgument::InputBuffer(InputBuffer::Value {
+            source,
+            requirements,
+        }) = self.arguments[id.0]
+        else {
+            unreachable!("input parameter or port")
+        };
+        self.arguments[id.0] = NativeArgument::InPlaceBuffer {
+            source,
+            destination,
+            requirements,
+        };
+        OutputLocation::ByPointer(id)
+    }
+
     fn add_resources(&mut self, convention: Convention) {
         if let Some(scratch) = convention.scratch {
             self.push(NativeArgument::Scratch(scratch));
@@ -205,14 +237,16 @@ impl NativeCallAbi {
 fn build_function_abi(layouts: CallLayouts, convention: Convention) -> FunctionCallAbi {
     let mut native = NativeCallAbi::new(convention);
     let result = &layouts.result;
-    let parameters = layouts
+    let parameters: Vec<_> = layouts
         .params
         .iter()
         .enumerate()
         .map(|(index, layout)| native.add_input(InputSource::FunctionArgument(index), layout))
         .collect();
     let destination = OutputDestination::FunctionResult;
-    let result = if !convention.table
+    let result = if let Some(index) = convention.in_place_input {
+        native.share_result(parameters[index], destination)
+    } else if !convention.table
         && let Some(layout) = result.as_scalar().filter(|s| s.bit_count != 0)
     {
         native.returns.push(NativeReturn {
@@ -265,7 +299,7 @@ fn build_block_abi(
 ) -> BlockCallAbi {
     let mut native = NativeCallAbi::new(convention);
     let (ports, banks) = layouts.params.split_at(block.input_count);
-    let input_ports = ports
+    let input_ports: Vec<_> = ports
         .iter()
         .enumerate()
         .map(|(index, layout)| native.add_input(InputSource::InputPort(index), layout))
@@ -283,7 +317,11 @@ fn build_block_abi(
         let current = native.add_buffer(InputBuffer::CurrentState(bank.clone()));
         (current, bank)
     });
-    let output_ports = native.add_block_results(&layouts.result);
+    let output_ports = if let Some(index) = convention.in_place_input {
+        vec![native.share_result(input_ports[index], OutputDestination::OutputPort(0))]
+    } else {
+        native.add_block_results(&layouts.result)
+    };
     native.add_resources(convention);
     let mut registers = Vec::with_capacity(block.registers.len());
     if let Some((current, bank)) = state {

@@ -32,7 +32,7 @@ use std::ptr;
 
 use call_abi::{
     BufferRequirements, CallAbi, CallAbiBuilder, CallLayouts, EntryBuffers, FunctionCallAbi,
-    NativeCallAbi, OutputDestination,
+    InPlaceCall, NativeCallAbi, OutputDestination,
 };
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -499,6 +499,7 @@ impl<'a> Body<'a> {
 struct PlannedFunction<'a> {
     graph: FusedGraph<'a>,
     abi: CallAbi,
+    update: Option<InPlaceCall>,
     order: Vec<NodeRef>,
     scratch_plan: ScratchPlan,
     event_sites: HashMap<NodeRef, u32>,
@@ -1261,11 +1262,21 @@ fn plan_reachable_functions<'a>(
                 emits_events.insert(function_name);
             }
         }
-        let (order, graph) = reachable_scheduled_order(function, policy)?;
+        let (mut order, graph) = reachable_scheduled_order(function, policy, &plans)?;
+        let table = CallAbiBuilder::uses_table(
+            &graph,
+            param_layouts.len(),
+            function_name == &top.name || pointer_table_targets.contains(function_name),
+        );
+        let update = if table {
+            None
+        } else {
+            InPlaceCall::plan(&graph, &mut order, &param_layouts, &plans)
+        };
         for node_ref in &order {
             NativeValueLayout::from_type(graph.op(*node_ref).ty())?;
         }
-        let mut scratch_plan = ScratchPlan::for_function(&graph, &order, &plans)?;
+        let mut scratch_plan = ScratchPlan::for_function(&graph, &order, &plans, update.as_ref())?;
         scratch_byte_count = align_up(scratch_byte_count, scratch_plan.alignment)?;
         let scratch_base = scratch_byte_count;
         scratch_byte_count = scratch_byte_count
@@ -1293,7 +1304,8 @@ fn plan_reachable_functions<'a>(
             builder.build_internal(
                 &order,
                 &plans,
-                pointer_table_targets.contains(function_name),
+                table,
+                update.as_ref(),
                 scratch_plan.byte_count != 0,
                 !event_sites.is_empty()
                     || matches!(function, Body::Block(b) if !b.write_checks.is_empty()),
@@ -1305,6 +1317,7 @@ fn plan_reachable_functions<'a>(
         let plan = PlannedFunction {
             graph,
             abi,
+            update,
             order,
             scratch_plan,
             event_sites,
@@ -2125,6 +2138,7 @@ impl ScratchPlan {
         graph: &FusedGraph<'_>,
         order: &[NodeRef],
         callees: &HashMap<String, PlannedFunction<'_>>,
+        update: Option<&InPlaceCall>,
     ) -> Result<Self, CompilerError> {
         let mut byte_count = 0;
         let mut alignment = 1;
@@ -2275,7 +2289,7 @@ impl ScratchPlan {
                 },
             );
         }
-        let reuse_plan = in_place_analysis::analyze(graph, order, &call_sites)?;
+        let reuse_plan = in_place_analysis::analyze(graph, order, callees, update, &call_sites)?;
         let scratch_allocator::Assignment { offsets, reuse } = scratch_allocator::assign(
             order,
             reuse_plan,
@@ -2709,9 +2723,10 @@ fn append_event_metadata(
 fn reachable_scheduled_order<'a>(
     body: Body<'a>,
     schedule: NodeSchedule,
+    callees: &HashMap<String, PlannedFunction<'_>>,
 ) -> Result<(Vec<NodeRef>, FusedGraph<'a>), CompilerError> {
     let (graph, initial) = FusedGraph::build(body, schedule)?;
-    let order = scheduler::schedule(&graph, initial, schedule)?;
+    let order = scheduler::schedule(&graph, initial, schedule, callees)?;
     Ok((order, graph))
 }
 
@@ -2877,8 +2892,14 @@ fn lower_function(
     let mut values = vec![None; function.len()];
     let mut terminal_values = HashMap::new();
     let write_controls: HashSet<_> = function.write_controls().collect();
+    let mut guard_join = None;
 
     for node_ref in order {
+        if let Some(update) = &plan.update
+            && let Some(join) = update.begin(*node_ref, builder, &mut values)?
+        {
+            guard_join = Some(join);
+        }
         // Both write forms use the ordinary array or bit-slice emitter.
         // Only the memory update is conditional.
         let (node, guard) = match function.op(*node_ref) {
@@ -3068,6 +3089,7 @@ fn lower_function(
                         operands,
                         &mut values,
                         scratch_plan.call_sites.get(node_ref),
+                        scratch_plan.reuse.get(node_ref).copied(),
                         scratch_pointer,
                         child_next,
                         execution_context,
@@ -3931,6 +3953,15 @@ fn lower_function(
                 &layout,
                 pointer_type,
             )?,
+            NodePayload::Sel { .. }
+                if plan.update.as_ref().is_some_and(|u| u.is_guard(*node_ref)) =>
+            {
+                let join = guard_join.take().expect("guarded call result");
+                builder.ins().jump(join, &[]);
+                builder.switch_to_block(join);
+                builder.seal_block(join);
+                ComputedValue::Address(output_pointer)
+            }
             NodePayload::Sel {
                 selector,
                 cases,
@@ -8899,16 +8930,23 @@ fn f(a: bits[32] id=1, b: bits[32] id=2, c: bits[32] id=3, d: bits[32] id=4, e: 
             .into_iter()
             .filter(|node_ref| node_ref.index != 0)
             .collect::<Vec<_>>();
-        let scheduled =
-            reachable_scheduled_order(Body::Function(&function), NodeSchedule::PressureAware)
-                .unwrap()
-                .0;
+        let scheduled = reachable_scheduled_order(
+            Body::Function(&function),
+            NodeSchedule::PressureAware,
+            &Default::default(),
+        )
+        .unwrap()
+        .0;
         assert_is_topological(&function, &scheduled);
         assert_eq!(
             scheduled,
-            reachable_scheduled_order(Body::Function(&function), NodeSchedule::PressureAware)
-                .unwrap()
-                .0
+            reachable_scheduled_order(
+                Body::Function(&function),
+                NodeSchedule::PressureAware,
+                &Default::default()
+            )
+            .unwrap()
+            .0
         );
         assert!(
             peak_live_scalar_count(&function, &scheduled)
