@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_burst_mux_fixed_stable_block::flow_burst_mux_fixed_stable_core;
+use flow_mux_fixed_contract::eligible;
+use flow_mux_stable_model::check_queue;
+
+// Pair each seven-bit word with its last bit for the shared byte FIFO.
+// During a gap the owner can see ready, but no rival can enter the FIFO.
+block check<N: u32, REGISTER_POP_READY: bool>
+    (clk, valid: bits[N], last: bits[N], data: u7[N], ready: bool) -> bool {
+    let (state, ports) = flow_burst_mux_fixed_stable_core<N, 7, REGISTER_POP_READY>(
+        valid, last, data, ready);
+    reg held: bits[N] = 0;
+    let owner = if held != 0 { held } else { valid & eligible<N>(valid) };
+    let words = map(0..N, |i| last[i+:u1] ++ data[i]);
+    let (space, queue) = check_queue<N, REGISTER_POP_READY>(
+        valid & owner, words, ready, ports.push_ready, ports.pop_valid,
+        ports.pop_last ++ ports.pop_data, state.buffer.buffer_ready, state.buffer.skid_data);
+
+    // Release on admission of a last beat, even behind a stalled head.
+    if space && (owner & valid) != 0 { held := owner & !last; }
+    queue && state.hold == held && (held & (held - 1)) == 0 &&
+    ports.push_ready == (if space { owner } else { bits[N]:0 })
+}
+
+#[invariant]
+block single_lane(clk, rst, valid: bool, last: bool, data: u7, ready: bool) -> bool {
+    let fwd = check<1, false>(valid, last, [data], ready);
+    let both = check<1, true>(valid, last, [data], ready);
+    fwd && both
+}
+
+#[invariant]
+block forward(clk, rst, valid: u3, last: u3, data: u7[3], ready: bool) -> bool {
+    let ok = check<3, false>(valid, last, data, ready);
+    ok
+}
+
+#[invariant]
+block registered_ready(clk, rst, valid: u3, last: u3, data: u7[3], ready: bool) -> bool {
+    let ok = check<3, true>(valid, last, data, ready);
+    ok
+}
