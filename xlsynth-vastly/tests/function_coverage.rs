@@ -217,6 +217,59 @@ fn function_casez_arm_coverage_is_aggregated_at_definition() {
 }
 
 #[test]
+fn ternary_widens_both_arms_with_the_common_signedness() {
+    // IEEE 1800-2023 §11.6.1 (Table 11-21) and §§11.8.1–11.8.3.
+    // The assignment supplies the width. Both arms determine the sign,
+    // even when the selector is known.
+    let dut = r#"module m(
+  input logic clk, input logic sel, input logic a, input logic signed [0:0] b,
+  output wire [2:0] mixed, output wire [2:0] reversed,
+  output wire [2:0] arithmetic, output wire [2:0] both_signed,
+  output wire [2:0] nested, output wire [2:0] from_fn, output wire [2:0] reduced
+);
+  function automatic logic signed [2:0] pick(input logic s, input logic t, input logic signed [0:0] f);
+    begin
+      pick = s ? t : f;
+    end
+  endfunction
+  assign mixed = sel ? a : b;
+  assign reversed = sel ? b : a;
+  assign arithmetic = sel ? a : (b + 1'sb0);
+  assign both_signed = sel ? 1'sb0 : b;
+  assign nested = sel ? a : (sel ? 1'sb0 : b);
+  assign from_fn = pick(sel, a, b);
+  assign reduced = sel ? a : (&(2'sb10 >>> 1));
+endmodule
+"#;
+    let module = compile_pipeline_module(dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let source = SourceText::new(dut.to_owned());
+    for (sel, mixed, reversed, both_signed) in [
+        ("0", "001", "000", "111"),
+        ("1", "000", "001", "000"),
+        ("x", "00x", "00x", "xxx"),
+    ] {
+        let inputs = BTreeMap::from([
+            ("sel".into(), vbits(1, Signedness::Unsigned, sel)),
+            ("a".into(), vbits(1, Signedness::Unsigned, "0")),
+            ("b".into(), vbits(1, Signedness::Signed, "1")),
+        ]);
+        let mut cov = CoverageCounters::default();
+        let outputs = eval_step_and_compare(&module, &plan, &inputs, "0", &source, &mut cov);
+        for port in ["mixed", "arithmetic", "nested", "from_fn", "reduced"] {
+            assert_eq!(outputs[port], mixed, "port={port} sel={sel}");
+        }
+        assert_eq!(outputs["reversed"], reversed, "sel={sel}");
+        assert_eq!(outputs["both_signed"], both_signed, "sel={sel}");
+        // Propagating unsignedness into the inner conditional must not
+        // count its decision twice.
+        for counts in cov.ternary_branches.values() {
+            assert_eq!(counts.t_taken + counts.f_taken + counts.cond_unknown, 1);
+        }
+    }
+}
+
+#[test]
 fn function_expr_ternary_coverage_is_tracked() {
     let dut = concat!(
         "module m(input logic clk, input logic sel, input logic a, input logic b, output logic y);\n",

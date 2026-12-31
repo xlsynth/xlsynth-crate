@@ -1483,21 +1483,24 @@ already-legalized mapped netlists.
 
 ### xlsynth-vastly/fuzz/fuzz_targets/diff_refsim_4value.rs
 
-Builds random expression+environment pairs, normalizes expressions through the
-local parser/renderer, and compares evaluation results against an
-`iverilog`/`vvp` oracle for accepted samples. The target surfaces semantic
-mismatches in value bits and inferred widths.
+Generates four-state expressions and input values, then runs the same
+normalized expression in two simulators. Differences in result bits or
+inferred widths identify cases to investigate using the SystemVerilog LRM.
 
 Primarily tests:
 
-- Consistency between `xlsynth-vastly` expression evaluation and
-  `iverilog`/`vvp` semantics on shared accepted inputs
+- Four-state expression evaluation and width inference
 - Stability of parser+pretty-printer normalization before differential
   evaluation
 
 ### xlsynth-vastly/fuzz/fuzz_targets/vast_assignments.rs
 
-Checks that Verilog and SystemVerilog assignments emitted by VAST produce the expected bits in Vastly and Icarus. An independent arbitrary-precision model catches sign extension, sizing and cast errors even if both simulators agree. The target varies operand types, selects, casts, arithmetic and destination widths from 1 to 257 bits. Icarus alone checks `**`, including signed negative exponents. See [fixed-seed coverage and the wide division workaround](xlsynth-vastly/fuzz/FUZZ.md#vast_assignments).
+Checks Verilog and SystemVerilog assignments emitted by VAST against an
+independent arbitrary-precision model. The model catches sign extension,
+sizing and cast errors even if both simulators agree. The target varies
+operand types, selects, casts, arithmetic (including signed negative
+exponents) and destination widths from 1 to 257 bits. See
+[fixed-seed coverage and the wide division workaround](xlsynth-vastly/fuzz/FUZZ.md#vast_assignments).
 
 ### xlsynth-vastly/fuzz/fuzz_targets/xls_ir_codegen_semantics.rs
 

@@ -21,17 +21,16 @@ use crate::combo_compile::CompiledComboModule;
 use crate::combo_compile::CompiledFunction;
 use crate::combo_compile::CompiledFunctionBody;
 use crate::eval::CallResolver;
+use crate::eval::TernaryContext;
 use crate::eval::binary_operand_expected_signednesses;
 use crate::eval::binary_operand_expected_widths;
 use crate::eval::eval_ast_with_calls;
-use crate::eval::eval_ast_with_calls_and_ctx;
 use crate::eval::eval_binary_op;
 use crate::eval::eval_unary_op;
 use crate::eval::merged_signedness;
-use crate::eval::operand_with_own_sign_ctx;
 use crate::eval::replication_count_to_u32;
 use crate::eval::slice_bounds;
-use crate::eval::unary_operand_expected_width;
+use crate::eval::unary_operand_context;
 use crate::packed::packed_index_selection;
 use crate::packed::packed_index_selection_if_in_bounds;
 use crate::sv_ast::Lhs;
@@ -457,13 +456,14 @@ fn eval_spanned_expr_with_funcs(
             }
         }
         SpannedExprKind::Unary { op, expr } => {
-            let child_expected_width = unary_operand_expected_width(*op, expected_width);
+            let child_expected_width = unary_operand_context(*op, expected_width);
+            let child_expected_signedness = unary_operand_context(*op, expected_signedness);
             let v = eval_spanned_expr_with_funcs(
                 expr,
                 env,
                 funcs,
                 child_expected_width,
-                expected_signedness,
+                child_expected_signedness,
                 cov,
                 src,
                 fn_meta,
@@ -632,60 +632,32 @@ fn eval_spanned_expr_with_funcs(
                 src,
                 fn_meta,
             )?;
-            let branch_expected_width =
-                Some(expected_width.unwrap_or(0).max(tv0.width.max(fv0.width)));
-            let recontext_t = branch_expected_width != expected_width
-                && ternary_branch_needs_width_recontext_spanned(t);
-            let recontext_f = branch_expected_width != expected_width
-                && ternary_branch_needs_width_recontext_spanned(f);
-            let tv = if recontext_t {
-                eval_spanned_expr_with_funcs(
-                    t,
-                    env,
-                    funcs,
-                    branch_expected_width,
-                    expected_signedness,
-                    cov,
-                    src,
-                    fn_meta,
-                )?
-            } else {
-                tv0
+            let ctx = TernaryContext::new(&tv0, &fv0, expected_width, expected_signedness);
+            let arm = |expr: &SpannedExpr, value| {
+                let propagate = match &expr.kind {
+                    SpannedExprKind::UnbasedUnsized(_) | SpannedExprKind::Ternary { .. } => true,
+                    SpannedExprKind::Unary { op, .. } => ctx.propagates_to_unary(*op),
+                    SpannedExprKind::Binary { op, .. } => ctx.propagates_to_binary(*op),
+                    _ => false,
+                };
+                ctx.arm(value, propagate, |width, sign| {
+                    // A second pass for type propagation must not count
+                    // another hit.
+                    eval_spanned_expr_with_funcs(
+                        expr,
+                        env,
+                        funcs,
+                        Some(width),
+                        Some(sign),
+                        &mut CoverageCounters::default(),
+                        src,
+                        fn_meta,
+                    )
+                })
             };
-            let fv = if recontext_f {
-                eval_spanned_expr_with_funcs(
-                    f,
-                    env,
-                    funcs,
-                    branch_expected_width,
-                    expected_signedness,
-                    cov,
-                    src,
-                    fn_meta,
-                )?
-            } else {
-                fv0
-            };
-            let tv = operand_with_own_sign_ctx(tv, expected_width, expected_signedness);
-            let fv = operand_with_own_sign_ctx(fv, expected_width, expected_signedness);
-            Ok(operand_with_own_sign_ctx(
-                Value4::ternary(&c, &tv, &fv),
-                expected_width,
-                expected_signedness,
-            ))
+            Ok(Value4::ternary(&c, &arm(t, tv0)?, &arm(f, fv0)?))
         }
     }
-}
-
-fn ternary_branch_needs_width_recontext_spanned(expr: &SpannedExpr) -> bool {
-    matches!(
-        expr.kind,
-        SpannedExprKind::UnbasedUnsized(_)
-            | SpannedExprKind::Call { .. }
-            | SpannedExprKind::Unary { .. }
-            | SpannedExprKind::Binary { .. }
-            | SpannedExprKind::Ternary { .. }
-    )
 }
 
 fn eval_compiled_function(
@@ -716,28 +688,22 @@ fn eval_compiled_function(
                     cov.hit_span(src, s);
                 }
             }
+            // A return assignment supplies only the width to the RHS
+            // (IEEE 1800-2023 §11.8.3), just like a continuous assignment.
             let v = if let Some(spanned) = expr_spanned {
-                let ret = function_return_decl(f);
                 eval_spanned_expr_with_funcs(
                     spanned,
                     &env,
                     funcs,
-                    Some(ret.width),
-                    Some(ret.signedness),
+                    Some(f.ret_width),
+                    None,
                     cov,
                     src,
                     fn_meta,
                 )?
             } else {
-                let ret = function_return_decl(f);
                 let resolver = ComboResolver { funcs, globals };
-                eval_ast_with_calls_and_ctx(
-                    expr,
-                    &env,
-                    Some(&resolver),
-                    Some(ret.width),
-                    Some(ret.signedness),
-                )?
+                eval_ast_with_calls(expr, &env, Some(&resolver), Some(f.ret_width))?
             };
             Ok(coerce_to_declinfo(&v, &function_return_decl(f)))
         }

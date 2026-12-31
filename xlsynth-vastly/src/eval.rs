@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Evaluates SystemVerilog expressions and shares sizing and signedness
+//! rules with the coverage evaluator.
+
 use crate::Env;
 use crate::Error;
 use crate::EvalResult;
@@ -36,7 +39,7 @@ pub(crate) fn merged_signedness(lhs: &Value4, rhs: &Value4) -> Signedness {
     }
 }
 
-pub(crate) fn operand_with_own_sign_ctx(
+fn operand_with_own_sign_ctx(
     v: Value4,
     expected_width: Option<u32>,
     expected_signedness: Option<Signedness>,
@@ -85,23 +88,60 @@ fn operand_with_merged_sign_ctx(
     (lhs, rhs)
 }
 
-pub(crate) fn ternary_branch_needs_width_recontext(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::UnbasedUnsized(_)
-            | Expr::Call { .. }
-            | Expr::Unary { .. }
-            | Expr::Binary { .. }
-            | Expr::Ternary { .. }
-    )
+/// Common integral type of the two value arms of a conditional expression.
+pub(crate) struct TernaryContext {
+    width: u32,
+    signedness: Signedness,
 }
 
-pub(crate) fn unary_operand_expected_width(
-    op: UnaryOp,
-    expected_width: Option<u32>,
-) -> Option<u32> {
+impl TernaryContext {
+    /// IEEE 1800-2023 §11.6.1 (Table 11-21) and §§11.8.1–11.8.2.
+    /// The selector is self-determined. An enclosing expression can supply
+    /// a wider or unsigned context for both arms.
+    pub(crate) fn new(
+        t: &Value4,
+        f: &Value4,
+        expected_width: Option<u32>,
+        expected_signedness: Option<Signedness>,
+    ) -> Self {
+        Self {
+            width: expected_width.unwrap_or(0).max(t.width).max(f.width),
+            signedness: expected_signedness.unwrap_or_else(|| merged_signedness(t, f)),
+        }
+    }
+
+    /// Only operators with context-determined operands need another pass.
+    pub(crate) fn propagates_to_unary(&self, op: UnaryOp) -> bool {
+        unary_operand_context(op, Some(self.width)).is_some()
+    }
+
+    pub(crate) fn propagates_to_binary(&self, op: BinaryOp) -> bool {
+        let (lhs, rhs) = binary_operand_expected_widths(op, Some(self.width));
+        lhs.is_some() || rhs.is_some()
+    }
+
+    /// Propagate the common type into operations before widening their result.
+    pub(crate) fn arm(
+        &self,
+        value: Value4,
+        context_dependent: bool,
+        reevaluate: impl FnOnce(u32, Signedness) -> Result<Value4>,
+    ) -> Result<Value4> {
+        let value = if context_dependent
+            && (value.width != self.width || value.signedness != self.signedness)
+        {
+            reevaluate(self.width, self.signedness)?
+        } else {
+            value
+        };
+        Ok(value.into_width_and_signedness(self.width, self.signedness))
+    }
+}
+
+/// Logical negation and reductions have self-determined operands.
+pub(crate) fn unary_operand_context<T>(op: UnaryOp, expected: Option<T>) -> Option<T> {
     match op {
-        UnaryOp::BitNot | UnaryOp::UnaryPlus | UnaryOp::UnaryMinus => expected_width,
+        UnaryOp::BitNot | UnaryOp::UnaryPlus | UnaryOp::UnaryMinus => expected,
         UnaryOp::LogicalNot
         | UnaryOp::ReduceAnd
         | UnaryOp::ReduceNand
@@ -264,24 +304,6 @@ pub(crate) fn eval_ast_with_calls(
     expected_width: Option<u32>,
 ) -> Result<Value4> {
     eval_ast_with_calls_inner(expr, env, calls, expected_width, None, None, None)
-}
-
-pub(crate) fn eval_ast_with_calls_and_ctx(
-    expr: &Expr,
-    env: &Env,
-    calls: Option<&dyn CallResolver>,
-    expected_width: Option<u32>,
-    expected_signedness: Option<Signedness>,
-) -> Result<Value4> {
-    eval_ast_with_calls_inner(
-        expr,
-        env,
-        calls,
-        expected_width,
-        expected_signedness,
-        None,
-        None,
-    )
 }
 
 fn eval_ast_with_calls_inner(
@@ -495,14 +517,15 @@ fn eval_ast_with_calls_inner(
             }
         }
         Expr::Unary { op, expr } => {
-            let child_expected_width = unary_operand_expected_width(*op, expected_width);
+            let child_expected_width = unary_operand_context(*op, expected_width);
+            let child_expected_signedness = unary_operand_context(*op, expected_signedness);
             let v = if let Some(obs) = observer.as_deref_mut() {
                 eval_ast_with_calls_inner(
                     expr,
                     env,
                     calls,
                     child_expected_width,
-                    expected_signedness,
+                    child_expected_signedness,
                     Some(obs),
                     context_span,
                 )?
@@ -512,7 +535,7 @@ fn eval_ast_with_calls_inner(
                     env,
                     calls,
                     child_expected_width,
-                    expected_signedness,
+                    child_expected_signedness,
                     None,
                     context_span,
                 )?
@@ -721,91 +744,36 @@ fn eval_ast_with_calls_inner(
                     context_span,
                 )?
             };
-            let fv0 = if let Some(obs) = observer.as_deref_mut() {
-                eval_ast_with_calls_inner(
-                    f,
-                    env,
-                    calls,
-                    expected_width,
-                    expected_signedness,
-                    Some(obs),
-                    context_span,
-                )?
-            } else {
-                eval_ast_with_calls_inner(
-                    f,
-                    env,
-                    calls,
-                    expected_width,
-                    expected_signedness,
-                    None,
-                    context_span,
-                )?
-            };
-            let branch_expected_width =
-                Some(expected_width.unwrap_or(0).max(tv0.width.max(fv0.width)));
-            let branch_expected_signedness = Some(merged_signedness(&tv0, &fv0));
-            let needs_branch_recontext = branch_expected_width != expected_width
-                || branch_expected_signedness != expected_signedness;
-            let recontext_t = needs_branch_recontext && ternary_branch_needs_width_recontext(t);
-            let recontext_f = needs_branch_recontext && ternary_branch_needs_width_recontext(f);
-            let tv = if recontext_t {
-                if let Some(obs) = observer.as_deref_mut() {
-                    eval_ast_with_calls_inner(
-                        t,
-                        env,
-                        calls,
-                        branch_expected_width,
-                        branch_expected_signedness,
-                        Some(obs),
-                        context_span,
-                    )?
-                } else {
-                    eval_ast_with_calls_inner(
-                        t,
-                        env,
-                        calls,
-                        branch_expected_width,
-                        branch_expected_signedness,
-                        None,
-                        context_span,
-                    )?
-                }
-            } else {
-                tv0
-            };
-            let fv = if recontext_f {
-                if let Some(obs) = observer.as_deref_mut() {
-                    eval_ast_with_calls_inner(
-                        f,
-                        env,
-                        calls,
-                        branch_expected_width,
-                        branch_expected_signedness,
-                        Some(obs),
-                        context_span,
-                    )?
-                } else {
-                    eval_ast_with_calls_inner(
-                        f,
-                        env,
-                        calls,
-                        branch_expected_width,
-                        branch_expected_signedness,
-                        None,
-                        context_span,
-                    )?
-                }
-            } else {
-                fv0
-            };
-            let tv = operand_with_own_sign_ctx(tv, expected_width, expected_signedness);
-            let fv = operand_with_own_sign_ctx(fv, expected_width, expected_signedness);
-            Ok(operand_with_own_sign_ctx(
-                Value4::ternary(&c, &tv, &fv),
+            let fv0 = eval_ast_with_calls_inner(
+                f,
+                env,
+                calls,
                 expected_width,
                 expected_signedness,
-            ))
+                observer,
+                context_span,
+            )?;
+            let ctx = TernaryContext::new(&tv0, &fv0, expected_width, expected_signedness);
+            let arm = |expr: &Expr, value| {
+                let propagate = match expr {
+                    Expr::UnbasedUnsized(_) | Expr::Ternary { .. } => true,
+                    Expr::Unary { op, .. } => ctx.propagates_to_unary(*op),
+                    Expr::Binary { op, .. } => ctx.propagates_to_binary(*op),
+                    _ => false,
+                };
+                ctx.arm(value, propagate, |width, sign| {
+                    eval_ast_with_calls_inner(
+                        expr,
+                        env,
+                        calls,
+                        Some(width),
+                        Some(sign),
+                        None,
+                        context_span,
+                    )
+                })
+            };
+            Ok(Value4::ternary(&c, &arm(t, tv0)?, &arm(f, fv0)?))
         }
     }
 }
@@ -825,6 +793,22 @@ mod tests {
             false_branch.value.to_bit_string_msb_first(),
             "11111111001110011010001011001101"
         );
+    }
+
+    #[test]
+    fn ternary_ambiguous_selector_preserves_only_matching_known_bits() {
+        // IEEE 1800-2023 §11.4.11, Table 11-20. Only an ambiguous
+        // selector turns matching high-impedance bits into X.
+        for (sel, expected) in [
+            ("x", "01xxx"),
+            ("z", "01xxx"),
+            ("1", "01zx1"),
+            ("0", "01zx0"),
+        ] {
+            let expr = format!("1'b{sel} ? 5'b01zx1 : 5'b01zx0");
+            let result = eval_expr(&expr, &Env::new()).unwrap();
+            assert_eq!(result.value.to_bit_string_msb_first(), expected, "{expr}");
+        }
     }
 
     #[test]

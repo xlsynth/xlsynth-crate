@@ -818,7 +818,13 @@ impl Value4 {
                 for i in 0..out_width {
                     let tb = t2.bit(i);
                     let fb = f2.bit(i);
-                    bits.push(if tb == fb { tb } else { LogicBit::X });
+                    // IEEE 1800-2023 §11.4.11, Table 11-20. Even Z/Z merges to
+                    // X.
+                    bits.push(if tb.is_known_01() && tb == fb {
+                        tb
+                    } else {
+                        LogicBit::X
+                    });
                 }
                 Value4 {
                     width: out_width,
