@@ -12,12 +12,11 @@ use crate::ir_utils::{operands, sccs_from_dependencies};
 /// Projecting directly through the connected graph keeps tuple fields distinct
 /// even when an entire tuple crosses a port. Calls outside the original cyclic
 /// components cannot participate, including any retained block calls.
-pub(crate) fn has_call_cycle<'p>(
+pub(crate) fn has_call_cycle(
     graph: &ir::NodeGraph,
     cyclic_calls: &BTreeSet<usize>,
-    get_fn: &dyn Fn(&str) -> Option<&'p ir::Fn>,
+    functions: &mut FunctionDependencies<'_, '_>,
 ) -> Result<bool, BuilderError> {
-    let mut functions = FunctionDependencies::new(get_fn);
     let mut deps = DependencyGraph::new(graph.nodes.len());
     while deps.dependencies.len() < deps.len() {
         let (index, fields) = deps.value(deps.dependencies.len());

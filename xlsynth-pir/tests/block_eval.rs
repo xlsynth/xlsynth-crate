@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
 use xlsynth_pir::IrValue;
+use xlsynth_pir::block_cycles::eliminate_false_block_cycles;
 use xlsynth_pir::block_eval::{
     BlockEvalError, BlockEvalPlan, BlockEvaluator, RegisterInit, test_fixtures,
 };
@@ -351,6 +352,61 @@ top block parent(x: bits[1], out: bits[1]) {
         BlockEvalPlan::prepare_program(&package, "parent", |_| HashSet::from(["leaf"])),
         Err(BlockEvalError::Preparation(_))
     ));
+}
+
+#[test]
+fn feedback_only_expands_the_helper_that_ignores_its_argument() {
+    // All three calls are on the cycle, but only keep_first ignores feedback.
+    // Even projecting the first field of pair would still require q.
+    let ir = r#"package feedback
+fn pair(a: bits[1] id=1, b: bits[1] id=2) -> (bits[1], bits[1]) {
+  ret fields: (bits[1], bits[1]) = tuple(a, b, id=3)
+}
+fn keep_first(data: bits[1] id=4, unused: bits[1] id=5) -> bits[1] {
+  ret kept: bits[1] = identity(data, id=6)
+}
+fn expensive(data: bits[1] id=7) -> bits[1] {
+  ret inverted: bits[1] = not(data, id=8)
+}
+block wire(d: bits[1], q: bits[1]) {
+  d: bits[1] = input_port(name=d, id=9)
+  q: () = output_port(d, name=q, id=10)
+}
+top block parent(x: bits[1], out: bits[1]) {
+  instantiation w(block=wire, kind=block)
+  x: bits[1] = input_port(name=x, id=11)
+  q: bits[1] = instantiation_output(instantiation=w, port_name=q, id=12)
+  fields: (bits[1], bits[1]) = invoke(q, x, to_apply=pair, id=13)
+  feedback: bits[1] = tuple_index(fields, index=0, id=14)
+  kept: bits[1] = invoke(x, feedback, to_apply=keep_first, id=15)
+  d: bits[1] = invoke(kept, to_apply=expensive, id=16)
+  drive: () = instantiation_input(d, instantiation=w, port_name=d, id=17)
+  out: () = output_port(feedback, name=out, id=18)
+}
+"#;
+    let package = Parser::new(ir).parse_and_verify_package().unwrap();
+    let plan = BlockEvalPlan::prepare(&package, "parent").unwrap();
+    let flat = flatten_block_for_evaluation(&package, "parent").unwrap();
+    let hierarchical = eliminate_false_block_cycles(package.clone()).unwrap();
+    for nodes in [
+        &plan.function().nodes,
+        &flat.get_top_block().unwrap().nodes,
+        &hierarchical.get_top_block().unwrap().nodes,
+    ] {
+        let mut calls: Vec<_> = nodes
+            .iter()
+            .filter_map(|n| n.payload.callee_name())
+            .collect();
+        calls.sort_unstable();
+        assert_eq!(calls, ["expensive", "pair"]);
+    }
+
+    let eval = BlockEvaluator::prepare(&package, "parent").unwrap();
+    let state = eval.initial_state(RegisterInit::AllZeros).unwrap();
+    for x in [false, true] {
+        let step = eval.step(&state, &[IrValue::bool(x)]).unwrap();
+        assert_eq!(step.outputs, [IrValue::bool(!x)]);
+    }
 }
 
 #[test]

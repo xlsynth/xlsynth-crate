@@ -2,10 +2,11 @@
 
 //! Make tuple-field dependencies explicit when scheduling hierarchy wiring.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::DerefMut;
 
-use crate::block_cycles::field_dependencies::has_call_cycle;
+use crate::block_cycles::cycle_invokes::{CycleInvokes, inline_call_sites};
+use crate::block_cycles::field_dependencies::{FunctionDependencies, has_call_cycle};
 use crate::block_invoke_inline::append_callee_body_with_ids;
 use crate::ir::{self, Node, NodeGraph, NodePayload, NodeRef, Type, Unop};
 use crate::ir_utils::{CYCLE_ERROR_PREFIX, get_sccs, remap_payload_with};
@@ -94,18 +95,22 @@ pub(crate) fn schedule_with_helpers<'p, G: DerefMut<Target = NodeGraph>, T>(
 ) -> Result<Option<T>, String> {
     let mut expand_blocks = Some(expand_blocks);
     let mut project_fields = true;
+    // Only the caller changes across rounds. Reuse callee summaries and
+    // eligibility checks even when a nested call exposes many more sites.
+    let mut functions = FunctionDependencies::new(get_fn);
+    let mut eligible = HashMap::new();
     loop {
         let error = match schedule(graph) {
             Ok(mapping) => return Ok(Some(mapping)),
             Err(error) if error.starts_with(CYCLE_ERROR_PREFIX) => error,
             Err(error) => return Err(error),
         };
-        let mut cyclic: BTreeSet<_> = get_sccs(graph, |_| [])
+        let components: BTreeMap<_, _> = get_sccs(graph, |_| [])
             .map_err(|e| e.to_string())?
             .into_iter()
             .filter(|scc| scc.cyclic)
-            .flat_map(|scc| scc.nodes)
-            .map(|node| node.index)
+            .enumerate()
+            .flat_map(|(id, scc)| scc.nodes.into_iter().map(move |node| (node.index, id)))
             .collect();
         // Only reads on feedback paths can unblock scheduling. Project
         // them once per helper expansion, then recompute the components
@@ -113,15 +118,18 @@ pub(crate) fn schedule_with_helpers<'p, G: DerefMut<Target = NodeGraph>, T>(
         if project_fields
             && materialize_selected_tuple_fields(
                 graph,
-                |node| cyclic.contains(&node.index),
+                |node| components.contains_key(&node.index),
                 &mut fresh_id,
             )?
         {
             project_fields = false;
             continue;
         }
-        cyclic.retain(|&i| matches!(graph.nodes[i].payload, NodePayload::Invoke { .. }));
-        let calls = cyclic;
+        let calls: BTreeSet<_> = components
+            .keys()
+            .copied()
+            .filter(|&i| matches!(graph.nodes[i].payload, NodePayload::Invoke { .. }))
+            .collect();
         if calls.is_empty() {
             return Err(error);
         }
@@ -132,50 +140,42 @@ pub(crate) fn schedule_with_helpers<'p, G: DerefMut<Target = NodeGraph>, T>(
             // Reject actual feedback before expanding a potentially large
             // call tree. Replacing invokes can only remove dependencies
             // between existing nodes, so one check suffices.
-            if has_call_cycle(graph, &calls, get_fn).map_err(|e| e.to_string())? {
+            if has_call_cycle(graph, &calls, &mut functions).map_err(|e| e.to_string())? {
                 return Err(error);
             }
         }
-        if !expose_helpers(get_fn, graph, calls, budget, &mut fresh_id)? {
+        let mut invokes = CycleInvokes::default();
+        for index in calls {
+            let component = components[&index];
+            invokes
+                .consider(
+                    graph,
+                    index,
+                    |arg| components.get(&arg) == Some(&component),
+                    &mut functions,
+                    |callee| {
+                        // Keep hardware events at their original function
+                        // sites.
+                        *eligible.entry(callee.name.as_str()).or_insert_with(|| {
+                            !callee.nodes.iter().any(|n| n.payload.is_side_effecting())
+                        })
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let sites = invokes.selected();
+        if sites.is_empty() {
             return Err(error);
         }
+        inline_call_sites(graph, sites, get_fn, |callee, operands, _, nodes| {
+            // Copy the whole body so eager nested calls still run even if
+            // their results are discarded.
+            append_callee_body_with_ids(callee, operands, nodes, &mut fresh_id, |_, _| {
+                budget.charge_node()
+            })
+        })?;
         project_fields = true;
     }
-}
-
-/// Expose one level of ordinary calls on feedback paths. Keep events at
-/// their original function sites. Copy complete bodies so eager nested
-/// calls still run even when their results are discarded.
-fn expose_helpers<'p>(
-    get_fn: &dyn Fn(&str) -> Option<&'p ir::Fn>,
-    graph: &mut NodeGraph,
-    calls: BTreeSet<usize>,
-    budget: &mut FeedbackBudget,
-    fresh_id: &mut impl FnMut() -> usize,
-) -> Result<bool, String> {
-    let mut expanded = false;
-    for index in calls {
-        let NodePayload::Invoke { to_apply, operands } = &graph.nodes[index].payload else {
-            unreachable!("selected an invoke");
-        };
-        let callee = get_fn(to_apply).ok_or_else(|| format!("missing helper '{to_apply}'"))?;
-        if callee.ffi_proto().is_some()
-            || callee.nodes.iter().any(|n| n.payload.is_side_effecting())
-        {
-            continue;
-        }
-        let operands = operands.clone();
-        let result = append_callee_body_with_ids(
-            callee,
-            &operands,
-            &mut graph.nodes,
-            &mut *fresh_id,
-            |_, _| budget.charge_node(),
-        )?;
-        graph.nodes[index].replace_payload(NodePayload::Unop(Unop::Identity, result));
-        expanded = true;
-    }
-    Ok(expanded)
 }
 
 /// Project only the requested reads, sharing producers across those paths.

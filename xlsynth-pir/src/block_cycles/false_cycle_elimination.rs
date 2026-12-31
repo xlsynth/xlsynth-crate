@@ -2,12 +2,13 @@
 
 //! Expose only dependencies needed by whole-node block schedulers.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::false_cycle_analysis::{BlockNodeSites, find_false_cycle_sites};
+use super::cycle_invokes::{CycleInvokes, inline_call_sites};
+use super::false_cycle_analysis::find_false_cycle_sites;
 use crate::block_field_projections::materialize_selected_tuple_fields;
 use crate::block_invoke_inline::{InlineOrigins, copy_callee};
-use crate::ir::{NodePayload, Package, PackageMember, Unop};
+use crate::ir::{Package, PackageMember};
 use crate::ir_rebase_ids::package_max_emitted_node_id;
 use crate::ir_utils::allocate_node_id;
 use crate::ir_verify::{
@@ -49,11 +50,7 @@ pub fn eliminate_false_block_cycles(mut package: Package) -> Result<Package, Str
             }
         }
 
-        let calls = if sites.partial_arguments.is_empty() {
-            sites.tuple_results
-        } else {
-            sites.partial_arguments
-        };
+        let calls = sites.invokes;
         if calls.is_empty() {
             return Err(
                 "cannot expose dependencies to break whole-node combinational cycle".into(),
@@ -81,7 +78,7 @@ pub fn eliminate_false_block_cycles(mut package: Package) -> Result<Package, Str
 /// sharing the source-position budget across rounds for each block.
 fn inline_selected_calls(
     package: &mut Package,
-    calls: &BlockNodeSites,
+    calls: &BTreeMap<usize, CycleInvokes>,
     last_id: &mut usize,
     source_positions: &mut HashMap<usize, usize>,
 ) -> Result<(), String> {
@@ -101,25 +98,25 @@ fn inline_selected_calls(
     }
     for (index, block) in targets {
         let mut names = block.occupied_names();
-        for &node in &calls[&index] {
-            let call = block.nodes[node].clone();
-            let NodePayload::Invoke { to_apply, operands } = &call.payload else {
-                unreachable!("selected an invoke");
-            };
-            let result = copy_callee(
-                functions[to_apply.as_str()],
-                operands,
-                &call,
-                &mut block.nodes,
-                &mut names,
-                last_id,
-                InlineOrigins {
-                    source_positions: source_positions.entry(index).or_default(),
-                    on_assertion: &mut |_, _| {},
-                },
-            )?;
-            block.nodes[node].replace_payload(NodePayload::Unop(Unop::Identity, result));
-        }
+        inline_call_sites(
+            block,
+            calls[&index].selected(),
+            &|name| functions.get(name).copied(),
+            |callee, operands, call, nodes| {
+                copy_callee(
+                    callee,
+                    operands,
+                    call,
+                    nodes,
+                    &mut names,
+                    last_id,
+                    InlineOrigins {
+                        source_positions: source_positions.entry(index).or_default(),
+                        on_assertion: &mut |_, _| {},
+                    },
+                )
+            },
+        )?;
     }
     Ok(())
 }
