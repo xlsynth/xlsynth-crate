@@ -9,14 +9,15 @@ use std::path::Path;
 
 use rand::{Rng, SeedableRng};
 use rand_pcg::Pcg64Mcg;
-use xlsynth_pir::ir::{Fn, Package, Type as IrType};
+use xlsynth_pir::block_inline::extract_modeled_block_hierarchy;
+use xlsynth_pir::ir::{Fn, Package, Register, Type as IrType};
 use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 use xlsynth_pir::{IrBits, IrValue};
 
 use super::backends::{Concrete, ConcreteCircuit};
 use super::interpreted::PirCircuit;
 use super::simulation::Simulation;
-use super::trial_hierarchy::flatten_for_trials;
+use super::trial_hierarchy::TrialHierarchy;
 use super::unit_function::PreparedFunction;
 use super::{
     BxTestOptions, BxTestResult, ClockedHarness, Execution, ExecutionError, Failure,
@@ -218,14 +219,20 @@ impl<'a> Trial<'a> {
         package: &Package,
         path: &Path,
         assertions: &AssertionCatalog,
+        registers: &[Register],
     ) -> Result<String, String> {
         let mut trace = TrialTrace::default();
         let replay = match self.program.kind {
             TestKind::Function => PreparedFunction::new(self.program, package, assertions)
                 .and_then(|execution| execution.execute(&self.args)),
             TestKind::Block => {
-                let flat = flatten_for_trials(package, &self.program.harness)?;
-                let mut pir = PirCircuit::new(&flat, &self.program.harness)?;
+                // Bind the proof's ordered state directly to the original
+                // circuit so failures retain their instance paths.
+                let hierarchy = extract_modeled_block_hierarchy(package, &self.program.harness)?;
+                let block = hierarchy
+                    .get_top_block()
+                    .ok_or("missing QuickCheck block")?;
+                let mut pir = PirCircuit::new(&hierarchy, block, registers)?;
                 pir.reset_trial(&self.registers)?;
                 self.execute(&mut pir, Some(&mut trace))
             }
@@ -429,10 +436,12 @@ pub(super) fn run(
             }
             return Ok(None);
         }
-        let package = flatten_for_trials(package, &program.harness)?;
-        let block = package.get_top_block().ok_or("missing QuickCheck block")?;
-        let compiled = test_options.compile(&package, &program.harness)?;
-        let mut circuit = Concrete::new(&package, compiled.as_ref(), test_options)?;
+        let hierarchy = TrialHierarchy::prepare(package, &program.harness, test_options)?;
+        let block = hierarchy
+            .package
+            .get_top_block()
+            .ok_or("missing QuickCheck block")?;
+        let mut circuit = hierarchy.circuit()?;
         let stimuli = Stimulus::for_params(
             params,
             block
@@ -442,7 +451,7 @@ pub(super) fn run(
         )?;
         for number in 1..=trials.get() {
             let args = draw_arguments(&stimuli, &mut rng)?;
-            let registers = block
+            let registers = hierarchy
                 .registers
                 .iter()
                 .map(|r| {
@@ -610,7 +619,7 @@ extern block resetless(clk, good: bool) -> bool;
                     .as_deref()
                     .and_then(|f| f.lines().next()),
                 Some(
-                    "edges.bx:21:5: test 'after_reset' at tick 1: IR assertion 'value_ok' failed: bad value"
+                    "edges.bx:21:5: test 'after_reset' at tick 1: IR assertion 'bx_inst_0.value_ok' failed: bad value"
                 )
             );
         }

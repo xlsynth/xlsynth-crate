@@ -7,29 +7,30 @@ use std::collections::{BTreeMap, HashMap};
 
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{BlockEvalError, RegisterInit};
-use xlsynth_pir::ir::{Block, Package};
+use xlsynth_pir::ir::{Block, Package, Register};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir_compiler::ExecutionOptions;
 use xlsynth_pir_compiler::block::{BlockContinuation, CompiledBlock, CompiledBlockError};
 
 use super::backends::ConcreteCircuit;
+use super::trial_hierarchy::check_layout;
 use super::{ClockedHarness, Observed};
 use super::{ExecutionError, ir_assertion_diagnostic};
 
-/// Compile a flattened test circuit, leaving unsupported PIR to the
+/// Compile the selected test hierarchy, leaving unsupported PIR to the
 /// interpreter. Invalid layouts, invalid programs and JIT failures remain
 /// errors.
 pub(super) fn compile(
-    flat: &Package,
+    package: &Package,
     top: &str,
     allow_fallback: bool,
 ) -> Result<Option<CompiledBlock>, String> {
-    for member in &flat.members {
+    for member in &package.members {
         for node in &member.graph().nodes {
             crate::typed::check_value_materialization(&node.ty)?;
         }
     }
-    match CompiledBlock::compile(flat, top) {
+    match CompiledBlock::compile(package, top) {
         Ok(compiled) => Ok(Some(compiled)),
         Err(CompiledBlockError::Compiler(error)) if allow_fallback && error.is_unsupported() => {
             Ok(None)
@@ -46,11 +47,17 @@ pub(super) struct NativeSimulation<'a> {
     ports: HashMap<&'a str, usize>,
     inputs: Vec<IrValue>,
     block: &'a Block,
+    registers: &'a [Register],
     settled: bool,
 }
 
 impl<'a> NativeSimulation<'a> {
-    pub(super) fn new(compiled: &'a CompiledBlock, block: &'a Block) -> Result<Self, String> {
+    pub(super) fn new(
+        compiled: &'a CompiledBlock,
+        block: &'a Block,
+        registers: &'a [Register],
+    ) -> Result<Self, String> {
+        check_layout(registers, compiled.registers().iter().map(|r| &r.ty))?;
         let continuation = compiled
             .new_continuation_with_options(RegisterInit::AllZeros, ExecutionOptions::default())
             .map_err(|e| e.to_string())?;
@@ -69,6 +76,7 @@ impl<'a> NativeSimulation<'a> {
                 .map(|p| zero_ir_value_for_type(&p.ty))
                 .collect(),
             block,
+            registers,
             settled: false,
         })
     }
@@ -78,7 +86,6 @@ impl ConcreteCircuit for NativeSimulation<'_> {
     /// Reuse the JIT and native buffers, replacing every register and drive.
     fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String> {
         let values = self
-            .block
             .registers
             .iter()
             .map(|reg| state[&reg.name].clone())
@@ -110,7 +117,6 @@ impl ConcreteCircuit for NativeSimulation<'_> {
     fn registers(&self) -> Result<BTreeMap<String, IrValue>, String> {
         let state = self.continuation.snapshot().map_err(|e| e.to_string())?;
         Ok(self
-            .block
             .registers
             .iter()
             .zip(state.values())

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Select and inline modeled block hierarchies for consumers of flat PIR.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::block_cycles::eliminate_false_block_cycles;
-use crate::block_field_projections::schedule_with_tuple_fields;
+use crate::block_field_projections::{
+    FeedbackBudget, schedule_with_helpers, schedule_with_tuple_fields,
+};
 use crate::ir::{
     self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register,
 };
@@ -100,6 +104,52 @@ pub fn flatten_block_hierarchy(package: &ir::Package, top: &str) -> Result<ir::P
     Ok(hierarchy)
 }
 
+/// Build a flat block for a transition that will be replayed in the evaluator.
+/// Schedule after connecting each instance so individual fields can cross a
+/// tuple port. Use the evaluator's rules for retaining eager function events.
+pub fn flatten_block_for_evaluation(
+    package: &ir::Package,
+    top: &str,
+) -> Result<ir::Package, String> {
+    let mut hierarchy = extract_modeled_block_hierarchy(package, top)?;
+    let mut copies = HashMap::from([(top.to_owned(), 1usize)]);
+    for member in hierarchy.members.iter().rev() {
+        if let PackageMember::Block(block) = member {
+            let count = copies[&block.name];
+            for child in block
+                .instantiations
+                .iter()
+                .filter_map(|i| i.referenced_block())
+            {
+                let total = copies.entry(child.to_owned()).or_default();
+                *total = total.saturating_add(count);
+            }
+        }
+    }
+    let mut budget = FeedbackBudget::new();
+    let functions: HashMap<_, _> = package
+        .members
+        .iter()
+        .filter_map(|member| match member {
+            PackageMember::Function(f) => Some((f.name.as_str(), f)),
+            PackageMember::Block(_) => None,
+        })
+        .collect();
+    inline_and_schedule_blocks(&mut hierarchy, |block, mut last_id| {
+        budget.copies = copies[&block.name];
+        schedule_with_helpers(
+            block,
+            Block::compact_and_toposort,
+            || allocate_node_id(&mut last_id),
+            &|name| functions.get(name).copied(),
+            &mut budget,
+            |_| false,
+        )?;
+        Ok(())
+    })?;
+    Ok(hierarchy)
+}
+
 /// Extracts one block hierarchy and its function dependencies without inlining.
 /// This lets consumers of standard XLS IR exclude unrelated PIR declarations.
 pub fn extract_modeled_block_hierarchy(
@@ -192,7 +242,7 @@ pub fn inline_all_blocks_with_scheduling(
     pkg: &mut ir::Package,
     schedule: HierarchySchedule,
 ) -> Result<(), String> {
-    let schedule: ScheduleBlock = match schedule {
+    let schedule: fn(&mut Block, usize) -> Result<(), String> = match schedule {
         HierarchySchedule::WholeValues => |block, _| block.compact_and_toposort(),
         HierarchySchedule::TupleFields => |block, mut max_text_id| {
             schedule_with_tuple_fields(block, Block::compact_and_toposort, || {
@@ -205,12 +255,12 @@ pub fn inline_all_blocks_with_scheduling(
 
 /// Restore operand order after one instance substitution. The second
 /// argument is the largest text ID already in use across the package.
-type ScheduleBlock = fn(&mut Block, usize) -> Result<(), String>;
+type ScheduleBlock<'a> = &'a mut dyn FnMut(&mut Block, usize) -> Result<(), String>;
 
 /// Share hierarchy substitution with passes that provide their own scheduler.
 pub(crate) fn inline_and_schedule_blocks(
     pkg: &mut ir::Package,
-    schedule: ScheduleBlock,
+    mut schedule: impl FnMut(&mut Block, usize) -> Result<(), String>,
 ) -> Result<(), String> {
     reject_reachable_opaque_extern_blocks(pkg, pkg.get_top_block().map(|top| top.name.as_str()))?;
     if let Some(top) = pkg.get_top_block() {
@@ -261,7 +311,7 @@ pub(crate) fn inline_and_schedule_blocks(
                 continue;
             }
             has_instantiations = true;
-            let inlined = inline_block_instantiations(pkg, &mut block, schedule)?;
+            let inlined = inline_block_instantiations(pkg, &mut block, &mut schedule)?;
             if inlined {
                 pkg.replace_block(&name, block)?;
                 progress = true;
@@ -278,6 +328,70 @@ pub(crate) fn inline_and_schedule_blocks(
     }
     prune_to_single_top_block(pkg)?;
     Ok(())
+}
+
+/// Return logical registers for a verified hierarchy from
+/// [`extract_modeled_block_hierarchy`] without copying or scheduling nodes.
+/// The order matches block evaluation and inlining, with local declarations
+/// followed by child instances in preorder. Names use `instance__register`
+/// and avoid collisions in each declaration scope. Bind physical state by
+/// slot since inlining debug labels can introduce additional name conflicts.
+pub fn hierarchy_registers(package: &ir::Package) -> Result<Vec<Register>, String> {
+    let top = package.get_top_block().ok_or("missing top block")?;
+    // Reuse each child layout until its last reference. On a deep chain this
+    // avoids retaining every intermediate copy of every descendant path.
+    let mut uses = HashMap::<&str, usize>::new();
+    for member in &package.members {
+        if let PackageMember::Block(block) = member {
+            for instance in &block.instantiations {
+                let name = instance
+                    .referenced_block()
+                    .ok_or_else(|| format!("missing model for instance '{}'", instance.name))?;
+                *uses.entry(name).or_default() += 1;
+            }
+        }
+    }
+    let mut layouts = HashMap::<&str, Vec<Register>>::new();
+    for member in &package.members {
+        let PackageMember::Block(block) = member else {
+            continue;
+        };
+        let mut registers = block.registers.clone();
+        if !block.instantiations.is_empty() {
+            let mut names = fixed_names(block);
+            for instance in &block.instantiations {
+                let name = instance.referenced_block().expect("checked model");
+                let child = layouts.get(name).ok_or_else(|| {
+                    format!("missing register layout for instance '{}'", instance.name)
+                })?;
+                for reg in child {
+                    registers.push(instance_register(&instance.name, reg, &mut names));
+                }
+                let left = uses.get_mut(name).expect("counted instance");
+                *left -= 1;
+                if *left == 0 {
+                    layouts.remove(name);
+                }
+            }
+        }
+        layouts.insert(&block.name, registers);
+    }
+    layouts
+        .remove(top.name.as_str())
+        .ok_or_else(|| "missing top register layout".into())
+}
+
+/// Scope an instance register, resolving collisions with names already in use.
+fn instance_register(
+    instance: &str,
+    reg: &Register,
+    names: &mut HashMap<String, usize>,
+) -> Register {
+    Register {
+        name: uniquify_name(&format!("{instance}__{}", reg.name), names),
+        ty: reg.ty.clone(),
+        reset_value: reg.reset_value.clone(),
+    }
 }
 
 /// Collects names that inlined registers and debug labels must avoid. Stock
@@ -309,7 +423,7 @@ fn fixed_names(block: &Block) -> HashMap<String, usize> {
 fn inline_block_instantiations(
     pkg: &ir::Package,
     block: &mut Block,
-    schedule: ScheduleBlock,
+    schedule: ScheduleBlock<'_>,
 ) -> Result<bool, String> {
     let mut inlined_any = false;
     let mut names = fixed_names(block);
@@ -367,7 +481,7 @@ fn inline_single_instantiation(
     callee: &Block,
     package_max_id: usize,
     names: &mut HashMap<String, usize>,
-    schedule: ScheduleBlock,
+    schedule: ScheduleBlock<'_>,
 ) -> Result<(), String> {
     let input_map = collect_instantiation_inputs(caller, inst_name)?;
     let output_map = collect_callee_outputs(callee)?;
@@ -380,14 +494,9 @@ fn inline_single_instantiation(
 
     let mut register_name_map: HashMap<String, String> = HashMap::new();
     for reg in callee.registers.iter() {
-        let base_name = format!("{}__{}", inst_name, reg.name);
-        let unique_name = uniquify_name(&base_name, names);
-        register_name_map.insert(reg.name.clone(), unique_name.clone());
-        caller.registers.push(Register {
-            name: unique_name,
-            ty: reg.ty.clone(),
-            reset_value: reg.reset_value.clone(),
-        });
+        let scoped = instance_register(inst_name, reg, names);
+        register_name_map.insert(reg.name.clone(), scoped.name.clone());
+        caller.registers.push(scoped);
     }
     // Child ports cease to be observation boundaries. Only register pairs
     // still name resources in the flattened block.

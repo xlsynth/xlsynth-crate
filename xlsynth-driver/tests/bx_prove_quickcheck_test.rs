@@ -397,7 +397,7 @@ fn inline_assertions_sample_only_on_enabled_nonreset_ticks() -> Result<()> {
             "quickcheck safe ... proved\nquickcheck unsafe_edge ... DISPROVED\n1 proved; 1 disproved; 0 inconclusive; 0 errors\n"
         );
         assert!(
-            trace.contains("at tick 0: IR assertion 'valid_needs_good' failed"),
+            trace.contains("at tick 0: IR assertion 'bx_inst_0.valid_needs_good' failed"),
             "{trace}"
         );
         assert!(trace.contains("inputs: [reset=bits[1]:0]"), "{trace}");

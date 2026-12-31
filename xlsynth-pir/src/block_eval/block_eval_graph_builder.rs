@@ -8,7 +8,6 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::IrValue;
-use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::block_inline::collect_block_hierarchy;
 use crate::ir::{
     Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
@@ -537,7 +536,8 @@ fn build_block_eval_graph<G: CycleBody>(
     loop {
         let instances = elaborate(definitions, block, &inline)?;
         let name = definitions.cycle_name(&block.name);
-        if let Some(prepared) = try_build_block_eval_graph(&instances, name, fresh_id, &mut inline)?
+        if let Some(prepared) =
+            try_build_block_eval_graph(definitions, &instances, name, fresh_id, &mut inline)?
         {
             return Ok(prepared);
         }
@@ -547,6 +547,7 @@ fn build_block_eval_graph<G: CycleBody>(
 /// Build and schedule the graph for these instances. Return `None` only
 /// after adding instances to `inline` for the next attempt.
 fn try_build_block_eval_graph<G: CycleBody>(
+    definitions: &Definitions<'_>,
     instances: &[Instance<'_>],
     function_name: String,
     fresh_id: &mut impl FnMut() -> usize,
@@ -672,12 +673,11 @@ fn try_build_block_eval_graph<G: CycleBody>(
     // A parent and a child can each be acyclic alone, but their wiring can
     // close a combinational loop. This also schedules reused instances for a
     // single pass per edge.
-    let mapping = match schedule_with_tuple_fields(&mut body, G::compact, fresh_id) {
-        Ok(mapping) => mapping,
-        Err(_) if block_call_lowering::expand_feedback(&body, instances, inline)? => {
-            return Ok(None);
-        }
-        Err(e) => return Err(format!("cannot schedule block '{}': {e}", block.name)),
+    let Some(mapping) =
+        block_call_lowering::schedule(&mut body, definitions, instances, inline, fresh_id)
+            .map_err(|e| format!("cannot schedule block '{}': {e}", block.name))?
+    else {
+        return Ok(None);
     };
     let mut sorted = vec![None; body.nodes.len()];
     for (origin, new_ref) in origins.into_iter().zip(mapping) {

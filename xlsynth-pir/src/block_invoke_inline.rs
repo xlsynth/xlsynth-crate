@@ -556,6 +556,24 @@ pub fn append_callee_body(
     operands: &[NodeRef],
     nodes: &mut Vec<Node>,
     last_id: &mut usize,
+    annotate: impl FnMut(&Node, &mut Node) -> Result<(), String>,
+) -> Result<NodeRef, String> {
+    append_callee_body_with_ids(
+        function,
+        operands,
+        nodes,
+        || allocate_node_id(last_id),
+        annotate,
+    )
+}
+
+/// Evaluation graphs fill ID gaps to keep projected nodes disjoint from
+/// original function sites, even if the package already uses `usize::MAX`.
+pub(crate) fn append_callee_body_with_ids(
+    function: &Fn,
+    operands: &[NodeRef],
+    nodes: &mut Vec<Node>,
+    mut fresh_id: impl FnMut() -> usize,
     mut annotate: impl FnMut(&Node, &mut Node) -> Result<(), String>,
 ) -> Result<NodeRef, String> {
     // Bind parameters first, including when the callee returns one directly.
@@ -572,7 +590,7 @@ pub fn append_callee_body(
     {
         mapping[index] = NodeRef { index: nodes.len() };
         let mut copy = Node {
-            text_id: allocate_node_id(last_id),
+            text_id: fresh_id(),
             name: None,
             ty: source.ty.clone(),
             payload: remap_payload_with(&source.payload, |(_, arg)| mapping[arg.index]),

@@ -5,11 +5,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xlsynth_pir::IrValue;
+use xlsynth_pir::block_inline::{
+    extract_modeled_block_hierarchy, flatten_block_for_evaluation, hierarchy_registers,
+};
 use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::call_graph::package_with_reachable_callees;
-use xlsynth_pir::ir::Package;
+use xlsynth_pir::ir::{Package, Register};
 
-use super::{TestProgram, compile_tests, proof, proof_bounds, quickcheck, trial_hierarchy};
+use super::trial_hierarchy::check_layout;
+use super::{TestProgram, compile_tests, proof, proof_bounds, quickcheck};
 use crate::ast::TestKind;
 use crate::lower::AssertionCatalog;
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
@@ -35,7 +39,7 @@ pub struct BxQuickCheckProof {
     pub package: Package,
     program: TestProgram,
     domains: Vec<quickcheck::Stimulus>,
-    register_names: Vec<String>,
+    registers: Vec<Register>,
     choices: Vec<proof_bounds::Choice>,
     /// Uninstrumented function or block harnesses shared across properties.
     replay_package: Arc<Package>,
@@ -61,8 +65,10 @@ impl BxQuickCheckProof {
             .ok_or("expected a QuickCheck")?
             .params;
         let transition;
+        let registers;
         let (mut callees, layout, domains) = match program.kind {
             TestKind::Function => {
+                registers = Vec::new();
                 let function = program.function(&replay_package)?;
                 let layout = proof::HarnessLayout {
                     inputs: function
@@ -83,8 +89,13 @@ impl BxQuickCheckProof {
             }
             TestKind::Block => {
                 proof::check_block_expansion(&replay_package, &program.harness)?;
-                let flat = trial_hierarchy::flatten_for_trials(&replay_package, &program.harness)?;
+                let hierarchy = extract_modeled_block_hierarchy(&replay_package, &program.harness)?;
+                // Keep the same witness names as random trials, even if an
+                // inlined assertion forces a physical register to be renamed.
+                registers = hierarchy_registers(&hierarchy)?;
+                let flat = flatten_block_for_evaluation(&hierarchy, &program.harness)?;
                 transition = lower_block_transition(&flat, &program.harness)?;
+                check_layout(&registers, transition.registers.iter().map(|r| &r.ty))?;
                 let layout = proof::HarnessLayout {
                     inputs: transition
                         .inputs
@@ -99,7 +110,7 @@ impl BxQuickCheckProof {
                     checked,
                 )?;
                 (
-                    package_with_reachable_callees(&flat, &transition.function)?,
+                    package_with_reachable_callees(&hierarchy, &transition.function)?,
                     layout,
                     domains,
                 )
@@ -107,12 +118,11 @@ impl BxQuickCheckProof {
         };
         let checks = proof_bounds::TransitionChecks::prepare(&mut callees)?;
         let predicate = proof::lower_property(&program, &layout, &domains, &callees, &checks)?;
-        let register_names = layout.registers().iter().map(|r| r.name.clone()).collect();
         Ok(Self {
             package: package_with_reachable_callees(&callees, &predicate)?,
             program,
             domains,
-            register_names,
+            registers,
             choices: checks.choices,
             replay_package,
             assertions,
@@ -131,8 +141,9 @@ impl BxQuickCheckProof {
             .as_ref()
             .ok_or("expected a QuickCheck")?
             .params;
-        let names = &self.register_names;
-        if inputs.len() != predicate.params.len() || inputs.len() < params.len() + names.len() {
+        if inputs.len() != predicate.params.len()
+            || inputs.len() < params.len() + self.registers.len()
+        {
             return Err(format!(
                 "invalid counterexample arity for '{}'",
                 self.program.name
@@ -142,8 +153,8 @@ impl BxQuickCheckProof {
             if value.type_() != param.ty {
                 let subject = if i < params.len() {
                     format!("parameter '{}'", params[i].name)
-                } else if let Some(name) = names.get(i - params.len()) {
-                    format!("register '{name}'")
+                } else if let Some(reg) = self.registers.get(i - params.len()) {
+                    format!("register '{}'", reg.name)
                 } else if i + 1 == inputs.len() {
                     "bounds_only tag".to_string()
                 } else {
@@ -161,8 +172,13 @@ impl BxQuickCheckProof {
                 ));
             }
         }
-        let (state, extra) = rest.split_at(names.len());
-        let registers = names.iter().cloned().zip(state.iter().cloned()).collect();
+        let (state, extra) = rest.split_at(self.registers.len());
+        let registers = self
+            .registers
+            .iter()
+            .zip(state)
+            .map(|(r, value)| (r.name.clone(), value.clone()))
+            .collect();
         let trial =
             quickcheck::Trial::from_model(&self.program, params, args, registers, self.active_low);
         if let Some((bounds_only, values)) = extra.split_last()
@@ -176,7 +192,12 @@ impl BxQuickCheckProof {
                 proof::describe_choices(&self.choices, values),
             ));
         }
-        trial.replay_counterexample(&self.replay_package, &self.path, &self.assertions)
+        trial.replay_counterexample(
+            &self.replay_package,
+            &self.path,
+            &self.assertions,
+            &self.registers,
+        )
     }
 }
 
@@ -240,7 +261,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use xlsynth_pir::IrBits;
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
-    use xlsynth_pir::ir_parser::parse_xls_ir_package;
+    use xlsynth_pir::ir_parser::{Parser, parse_xls_ir_package};
 
     const LOOKUP: &str = r#"package linked
 fn lookup(i: bits[8] id=1) -> bits[8] {
@@ -519,6 +540,61 @@ block store(clk, input: Op) -> Op {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// The first field crosses a child port before feeding the helper's
+    /// second argument. Both proof lowering and replay must see that it is x.
+    #[test]
+    fn proof_and_replay_handle_feedback_through_a_childs_helper_result() -> Result<(), String> {
+        let package = Parser::new(
+            r#"package linked
+fn pair(x: bits[1] id=1, y: bits[1] id=2) -> (bits[1], bits[1]) {
+  ret p: (bits[1], bits[1]) = tuple(x, y, id=3)
+}
+block leaf(x: bits[1], d: bits[1], q: (bits[1], bits[1])) {
+  x: bits[1] = input_port(name=x, id=4)
+  d: bits[1] = input_port(name=d, id=5)
+  value: (bits[1], bits[1]) = invoke(x, d, to_apply=pair, id=6)
+  q: () = output_port(value, name=q, id=7)
+}
+block monitor(clk: clock, x: bits[1], out: bits[1]) {
+  instantiation child(block=leaf, kind=block)
+  x: bits[1] = input_port(name=x, id=8)
+  drive: () = instantiation_input(x, instantiation=child, port_name=x, id=9)
+  q: (bits[1], bits[1]) = instantiation_output(instantiation=child, port_name=q, id=10)
+  first: bits[1] = tuple_index(q, index=0, id=11)
+  feedback: () = instantiation_input(first, instantiation=child, port_name=d, id=12)
+  out: () = output_port(first, name=out, id=13)
+}"#,
+        )
+        .parse_and_verify_package()
+        .map_err(|e| e.to_string())?;
+        let source = r#"extern block monitor(clk, x: bool) -> bool;
+#[quickcheck] block property(x: bool) -> bool {
+    let ok = monitor(x);
+    tick!();
+    !ok
+}"#;
+        let suite = prepare_quickcheck_proofs(
+            source,
+            Path::new("feedback.bx"),
+            package,
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+        )?;
+        let proof = suite.properties.into_iter().next().unwrap().proof?;
+        assert!(holds(&proof, &[IrValue::bool(false)])?);
+        let model = [IrValue::bool(true)];
+        assert!(!holds(&proof, &model)?);
+        assert_eq!(
+            proof.replay(&model)?,
+            r#"feedback.bx:5:5: test 'property' at tick 1: assertion failed: quickcheck property returned false
+  inputs: [x=bits[1]:1]
+  concrete initial registers: []
+  stimulus trace: [tick!()]"#
+        );
         Ok(())
     }
 

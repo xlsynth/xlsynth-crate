@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xlsynth_pir::IrValue;
+use xlsynth_pir::block_inline::flatten_block_for_evaluation;
 use xlsynth_pir::block_transition::{BlockTransition, lower_block_transition};
 use xlsynth_pir::call_graph::package_with_reachable_callees;
 use xlsynth_pir::ir::{MemberType, NodePayload, Package, Type};
@@ -26,7 +27,6 @@ use super::proof::{
 use super::proof_bounds::{TransitionChecks, executed_callee, marked};
 use super::proof_domain::{conjunction, legal_stimulus};
 use super::quickcheck::Stimulus;
-use super::trial_hierarchy::flatten_for_trials;
 use super::{InvariantProgram, compile_tests};
 use crate::invariant_prover::{InvariantSelection, InvariantTactic};
 use crate::lower::LoweredModule;
@@ -55,8 +55,8 @@ pub(super) enum InputDomain {
     ValidityPair,
 }
 
-/// The original transition, source observations, and stimulus domains shared
-/// by concrete invariant trials and symbolic queries.
+/// The transition, source observations and stimulus domains for symbolic
+/// queries and replay of their counterexamples.
 pub(super) struct InvariantHarness {
     pub(super) program: InvariantProgram,
     pub(super) transition: BlockTransition,
@@ -435,7 +435,7 @@ pub(super) fn prepare_block_transition(
     top: &str,
 ) -> Result<(Package, BlockTransition), String> {
     check_block_expansion(hardware, top)?;
-    let flat = flatten_for_trials(hardware, top)?;
+    let flat = flatten_block_for_evaluation(hardware, top)?;
     let transition = lower_block_transition(&flat, top)?;
     Ok((flat, transition))
 }

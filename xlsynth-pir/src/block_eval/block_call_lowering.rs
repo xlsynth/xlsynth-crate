@@ -7,30 +7,32 @@
 use std::collections::{HashMap, HashSet};
 
 use super::block_eval_graph_builder::{
-    BlockEvalGraph, BlockEvalGraphBuilder, Instance, Prepared, RegisterUpdate, Write,
+    BlockEvalGraph, BlockEvalGraphBuilder, CycleBody, Instance, Prepared, RegisterUpdate, Write,
 };
-use crate::ir::{Block, Node, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember, Type};
-use crate::ir_utils::get_sccs;
+use crate::block_field_projections::{FeedbackBudget, schedule_with_helpers};
+use crate::ir::{
+    Block, Fn, Node, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember, Type,
+};
 
 /// Shared definitions indexed by the original block name. The package verifier
 /// orders definitions before their users, so a call can only point backwards.
 pub(super) struct Definitions<'a> {
     pub(super) blocks: HashMap<&'a str, &'a Block>,
     pub(super) callees: HashMap<String, Prepared<BlockEvalGraph>>,
-    functions: HashSet<&'a str>,
+    functions: HashMap<&'a str, &'a Fn>,
 }
 
 impl<'a> Definitions<'a> {
     pub(super) fn new(package: &'a Package) -> Self {
         let mut blocks = HashMap::new();
-        let mut functions = HashSet::new();
+        let mut functions = HashMap::new();
         for member in &package.members {
             match member {
                 PackageMember::Block(b) => {
                     blocks.insert(b.name.as_str(), b);
                 }
                 PackageMember::Function(f) => {
-                    functions.insert(f.name.as_str());
+                    functions.insert(f.name.as_str(), f);
                 }
             }
         }
@@ -43,14 +45,14 @@ impl<'a> Definitions<'a> {
 
     /// Block and function names live in separate namespaces in the input.
     pub(super) fn cycle_name(&self, name: &str) -> String {
-        if !self.functions.contains(name) {
+        if !self.functions.contains_key(name) {
             return name.to_owned();
         }
         (0..=self.blocks.len() + self.functions.len())
             .map(|n| format!("{name}__cycle_{n}"))
             .find(|candidate| {
                 !self.blocks.contains_key(candidate.as_str())
-                    && !self.functions.contains(candidate.as_str())
+                    && !self.functions.contains_key(candidate.as_str())
             })
             .expect("more candidate cycle names than occupied member names")
     }
@@ -149,31 +151,30 @@ impl BlockEvalGraphBuilder<'_, '_> {
     }
 }
 
-/// Whole calls introduce false dependencies between otherwise independent
-/// ports. On a failed schedule, expand the calls in cyclic components together.
-/// A retry may expose further calls lower down the hierarchy.
-pub(super) fn expand_feedback(
-    graph: &NodeGraph,
+/// First expose tuple fields, then expand retained instances on feedback
+/// paths. Only a remaining cycle through an ordinary call needs its body.
+/// Return `None` when the caller must re-elaborate newly inlined instances.
+pub(super) fn schedule<G: CycleBody>(
+    graph: &mut G,
+    definitions: &Definitions<'_>,
     instances: &[Instance<'_>],
     inline: &mut HashSet<String>,
-) -> Result<bool, String> {
-    let calls: HashMap<_, _> = instances
-        .iter()
-        .filter(|i| i.callee.is_some())
-        .map(|i| (i.node_base, &i.path))
-        .collect();
-    if calls.is_empty() {
-        return Ok(false);
-    }
-    let before = inline.len();
-    for component in get_sccs(graph, |_| []).map_err(|e| e.to_string())? {
-        if component.cyclic {
-            for node in component.nodes {
-                if let Some(path) = calls.get(&node.index) {
-                    inline.insert((*path).clone());
+    fresh_id: &mut impl FnMut() -> usize,
+) -> Result<Option<Vec<Option<NodeRef>>>, String> {
+    schedule_with_helpers(
+        graph,
+        G::compact,
+        fresh_id,
+        &|name| definitions.functions.get(name).copied(),
+        &mut FeedbackBudget::new(),
+        |calls| {
+            let before = inline.len();
+            for inst in instances {
+                if inst.callee.is_some() && calls.contains(&inst.node_base) {
+                    inline.insert(inst.path.clone());
                 }
             }
-        }
-    }
-    Ok(inline.len() > before)
+            inline.len() > before
+        },
+    )
 }

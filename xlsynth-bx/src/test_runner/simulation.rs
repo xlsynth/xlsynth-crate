@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::borrow::Cow;
+//! Prepare the flat RTL fixture and bind its physical signals to BX test state.
+
 use std::collections::BTreeMap;
 
 use xlsynth_codegen::{
@@ -8,8 +9,7 @@ use xlsynth_codegen::{
     flatten_block_for_codegen_with_limit,
 };
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_invoke_inline::BlockInvokeInliner;
-use xlsynth_pir::ir::{Block, NaryOp, Node, NodePayload, NodeRef, Package, Type};
+use xlsynth_pir::ir::{self, Block, NaryOp, Node, NodePayload, NodeRef, Package, Type};
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
 use xlsynth_pir::ir_value_utils::{
     flatten_ir_value_to_lsb0_bits_for_type, ir_value_from_lsb0_bits_with_layout,
@@ -19,6 +19,7 @@ use xlsynth_vastly::{
     compile_pipeline_module_without_spans,
 };
 
+use super::trial_hierarchy::check_layout;
 use super::{ExecutionError, ir_assertion_diagnostic};
 
 /// One typed stimulus input and its current drive. Zero-width inputs have no
@@ -68,52 +69,32 @@ impl Simulation {
         top: &str,
         max_added_nodes: usize,
     ) -> Result<Self, String> {
-        let package = flatten_block_for_codegen_with_limit(package, top, max_added_nodes)
-            .map_err(|e| e.to_string())?;
-        Self::compile_rtl(Cow::Owned(package), top, None)
+        Self::compile_rtl(package, top, max_added_nodes, None)
     }
 
-    /// Prepares RTL from the same flattened hierarchy used for PIR evaluation.
-    pub(super) fn from_flattened(
+    /// Use the same RTL lowering for concrete and X runs. The physical
+    /// register names can depend on labels introduced by RTL call expansion.
+    pub(super) fn for_trials(
         package: &Package,
         top: &str,
         max_added_nodes: usize,
+        registers: &[ir::Register],
     ) -> Result<Self, String> {
-        // Only the RTL cross-check unrolls loops and maps. PIR evaluates them
-        // directly. Ordinary function inlining does not need this budget.
-        let has_loops = package.members.iter().any(|member| {
-            member.graph().nodes.iter().any(|node| {
-                matches!(
-                    node.payload,
-                    NodePayload::Map { .. } | NodePayload::CountedFor { .. }
-                )
-            })
-        });
-        let mut inliner = BlockInvokeInliner::new(package)?;
-        let block = if has_loops {
-            inliner.inline_block_with_unrolling(top, max_added_nodes)?
-        } else {
-            inliner.inline_block(top)?
-        };
-        let expanded = match block {
-            Cow::Owned(block) => Some(block),
-            Cow::Borrowed(_) => None,
-        };
-        Self::compile_rtl(Cow::Borrowed(package), top, expanded)
+        Self::compile_rtl(package, top, max_added_nodes, Some(registers))
     }
 
-    /// Compiles the flattened, call-expanded test block and binds its ports and
-    /// state. A cross-check can supply its expanded block separately so PIR
-    /// keeps the original calls.
+    /// Only the RTL backend needs a single module with loops and calls
+    /// expanded.
     fn compile_rtl(
-        mut package: Cow<'_, Package>,
+        package: &Package,
         top: &str,
-        expanded: Option<Block>,
+        max_added_nodes: usize,
+        registers: Option<&[ir::Register]>,
     ) -> Result<Self, String> {
-        let mut block = match expanded {
-            Some(block) => Cow::Owned(block),
-            None => Cow::Borrowed(package.get_block(top).ok_or("missing test block")?),
-        };
+        let mut package = flatten_block_for_codegen_with_limit(package, top, max_added_nodes)
+            .map_err(|e| e.to_string())?;
+        let max_id = package_max_emitted_node_id(&package);
+        let block = package.get_block_mut(top).ok_or("missing test block")?;
         let outputs = block
             .output_ports()
             .map(|port| {
@@ -125,27 +106,18 @@ impl Simulation {
             .collect();
         // RTL emission can omit clamping for marked accesses. Ask for ordinary
         // array semantics in the expanded simulation block only.
-        if block
-            .nodes
-            .iter()
-            .any(|n| super::proof_bounds::marked(&n.payload))
-        {
-            for node in &mut block.to_mut().nodes {
-                if let NodePayload::ArrayIndex {
-                    assumed_in_bounds, ..
-                }
-                | NodePayload::ArrayUpdate {
-                    assumed_in_bounds, ..
-                } = &mut node.payload
-                {
-                    *assumed_in_bounds = false;
-                }
+        for node in &mut block.nodes {
+            if let NodePayload::ArrayIndex {
+                assumed_in_bounds, ..
+            }
+            | NodePayload::ArrayUpdate {
+                assumed_in_bounds, ..
+            } = &mut node.payload
+            {
+                *assumed_in_bounds = false;
             }
         }
-        let assertion_probes = add_assertion_probes(&mut block, &package)?;
-        if let Cow::Owned(expanded) = block {
-            package.to_mut().replace_block(top, expanded)?;
-        }
+        let assertion_probes = add_assertion_probes(block, max_id)?;
         let block = package.get_block(top).ok_or("missing inlined test block")?;
         let reset = block.reset.as_ref();
         if reset.is_some_and(|r| r.asynchronous)
@@ -206,10 +178,13 @@ impl Simulation {
             );
         }
         let mut rtl_names = rtl.top_register_names;
+        let logical = registers.unwrap_or(&block.registers);
+        check_layout(logical, block.registers.iter().map(|r| &r.ty))?;
         let registers = block
             .registers
             .iter()
-            .map(|reg| {
+            .zip(logical)
+            .map(|(reg, slot)| {
                 let rtl_name = rtl_names.remove(&reg.name);
                 if reg.ty.bit_count() != 0 && rtl_name.is_none() {
                     return Err(format!(
@@ -218,7 +193,7 @@ impl Simulation {
                     ));
                 }
                 Ok((
-                    reg.name.clone(),
+                    slot.name.clone(),
                     Register {
                         ty: reg.ty.clone(),
                         rtl_name,
@@ -246,7 +221,7 @@ impl Simulation {
     ) -> Result<(), String> {
         if let Some(initial) = initial {
             if self.registers.keys().ne(initial.keys()) {
-                return Err("initial state must supply exactly the flattened PIR registers".into());
+                return Err("initial state must supply exactly the test registers".into());
             }
             let mut state = BTreeMap::new();
             for (name, register) in &self.registers {
@@ -424,8 +399,8 @@ impl super::backends::ConcreteCircuit for Simulation {
 /// Exposes assertion predicates on the private simulation module. Vastly
 /// samples these just before ticking, as the emitted SystemVerilog does.
 fn add_assertion_probes(
-    block: &mut Cow<'_, Block>,
-    package: &Package,
+    block: &mut Block,
+    max_id: usize,
 ) -> Result<Option<AssertionProbes>, String> {
     let (mut predicates, diagnostics): (Vec<_>, Vec<_>) = block
         .nodes
@@ -444,21 +419,11 @@ fn add_assertion_probes(
         return Ok(None);
     }
 
-    let block = block.to_mut();
     let occupied = block.occupied_names();
     let port = (0usize..)
         .map(|i| format!("__bx_assert_probe_{i}"))
         .find(|name| !occupied.contains(name))
         .ok_or("no available probe name")?;
-    // The inliner can allocate IDs above the original package's maximum.
-    let max_id = package_max_emitted_node_id(package).max(
-        block
-            .nodes
-            .iter()
-            .map(|node| node.text_id)
-            .max()
-            .unwrap_or(0),
-    );
     // Concat takes its most significant input first. Bit zero reports the
     // first assertion in source graph order.
     predicates.reverse();
@@ -636,7 +601,7 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
             IrValue::parse_typed("(bits[80]:0xabcdef12345678012345, [bits[4]:2, bits[4]:7], ())")
                 .map_err(|e| e.to_string())?;
         let state = BTreeMap::from([(register.name.clone(), value.clone())]);
-        let mut sim = Simulation::from_flattened(&flat, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+        let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         sim.reset_trial(Some(&state))?;
         assert_eq!(sim.output(1)?, value);
         sim.drive("data", &value)?;
@@ -878,19 +843,16 @@ block sample(clk, words: u8[2]) -> u8[2] {
 }
 "#;
         let package = compile(source, empty_package("design"), ResetBehavior::default())?;
-        let flat = flatten_block_hierarchy(&package, "sample")?;
         // The top-level map adds six nodes. Its copied callbacks and counted
         // loops must share that same allowance.
         assert_eq!(
-            Simulation::from_flattened(&flat, "sample", 6)
-                .err()
-                .as_deref(),
+            Simulation::new(&package, "sample", 6).err().as_deref(),
             Some("expanding calls in block 'sample' exceeds the budget of 6 additional IR nodes")
         );
         let words = IrValue::parse_typed("[bits[8]:2, bits[8]:10]").map_err(|e| e.to_string())?;
         let expected =
             IrValue::parse_typed("[bits[8]:10, bits[8]:34]").map_err(|e| e.to_string())?;
-        let mut sim = Simulation::from_flattened(&flat, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+        let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         sim.reset_trial(Some(&BTreeMap::from([("q".into(), words.clone())])))?;
         assert_eq!(sim.output(0)?, words);
         sim.drive("words", &words)?;

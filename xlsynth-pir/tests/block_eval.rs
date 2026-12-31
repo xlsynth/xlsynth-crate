@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+//! Exercise prepared synchronous blocks through their public interfaces,
+//! including the original node identities visible to observers.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvalError, BlockEvaluator, RegisterInit, test_fixtures};
+use xlsynth_pir::block_eval::{
+    BlockEvalError, BlockEvalPlan, BlockEvaluator, RegisterInit, test_fixtures,
+};
 use xlsynth_pir::block_inline::{
-    HierarchySchedule, extract_modeled_block_hierarchy, flatten_block_hierarchy,
-    inline_all_blocks_in_package, inline_all_blocks_with_scheduling,
+    HierarchySchedule, extract_modeled_block_hierarchy, flatten_block_for_evaluation,
+    flatten_block_hierarchy, inline_all_blocks_in_package, inline_all_blocks_with_scheduling,
 };
 use xlsynth_pir::block_transition::lower_block_transition;
-use xlsynth_pir::ir::NodeRef;
+use xlsynth_pir::ir::{NodePayload, NodeRef};
 use xlsynth_pir::ir_eval::{EvalObserver, SelectEvent, SelectKind};
 use xlsynth_pir::ir_parser::Parser;
 
@@ -247,6 +253,173 @@ impl EvalObserver for Observed {
     fn on_select(&mut self, event: SelectEvent) {
         self.selections.push(event);
     }
+}
+
+#[test]
+fn helper_feedback_keeps_unrelated_calls_and_eager_function_events() {
+    let ir = r#"package feedback
+fn observe(x: bits[1] id=1) -> () {
+  ret seen: () = cover(x, label="seen", id=2)
+}
+fn pair(x: bits[1] id=3, y: bits[1] id=4) -> (bits[1], bits[1]) {
+  event: () = invoke(x, to_apply=observe, id=5)
+  ret p: (bits[1], bits[1]) = tuple(x, y, id=6)
+}
+fn wrap(x: bits[1] id=7, y: bits[1] id=8) -> (bits[1], bits[1]) {
+  ret result: (bits[1], bits[1]) = invoke(x, y, to_apply=pair, id=9)
+}
+block leaf(x: bits[1], d: bits[1], q: (bits[1], bits[1])) {
+  x: bits[1] = input_port(name=x, id=10)
+  d: bits[1] = input_port(name=d, id=11)
+  fields: (bits[1], bits[1]) = invoke(x, d, to_apply=wrap, id=12)
+  q: () = output_port(fields, name=q, id=14)
+}
+top block parent(x: bits[1], out: bits[1]) {
+  instantiation child(block=leaf, kind=block)
+  x: bits[1] = input_port(name=x, id=15)
+  input: () = instantiation_input(x, instantiation=child, port_name=x, id=16)
+  fields: (bits[1], bits[1]) = instantiation_output(instantiation=child, port_name=q, id=17)
+  feedback: bits[1] = tuple_index(fields, index=0, id=13)
+  drive: () = instantiation_input(feedback, instantiation=child, port_name=d, id=18)
+  other: (bits[1], bits[1]) = invoke(x, feedback, to_apply=wrap, id=19)
+  bundle: (bits[1], (bits[1], bits[1])) = tuple(x, other, id=22)
+  pair_out: (bits[1], bits[1]) = tuple_index(bundle, index=1, id=23)
+  second: bits[1] = tuple_index(pair_out, index=1, id=20)
+  out: () = output_port(second, name=out, id=21)
+}
+"#;
+    let package = Parser::new(ir).parse_and_verify_package().unwrap();
+    let (plan, retained) =
+        BlockEvalPlan::prepare_program(&package, "parent", |_| HashSet::from(["leaf"])).unwrap();
+    assert!(retained.is_empty());
+    let mut calls: Vec<_> = plan
+        .graph()
+        .nodes
+        .iter()
+        .filter_map(|n| n.payload.callee_name())
+        .collect();
+    calls.sort_unstable();
+    assert_eq!(calls, ["observe", "wrap"]);
+    // Scheduling the feedback must leave the two unrelated tuple reads
+    // intact, even as successive helper bodies are exposed.
+    assert_eq!(
+        plan.graph()
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.payload, NodePayload::TupleIndex { .. }))
+            .count(),
+        2
+    );
+
+    let eval = BlockEvaluator::prepare(&package, "parent").unwrap();
+    let state = eval.initial_state(RegisterInit::AllZeros).unwrap();
+    let mut seen = Observed::default();
+    let cycle = eval
+        .step_with_instance_observer(&state, &[IrValue::bool(true)], "child", &mut seen)
+        .unwrap();
+    assert_eq!(cycle.outputs, [IrValue::bool(true)]);
+    let leaf = package.get_block("leaf").unwrap();
+    assert_eq!(leaf.get_node(seen.values[&12].0).text_id, 12);
+    assert_eq!(
+        seen.values[&12].1,
+        IrValue::make_tuple(&[IrValue::bool(true), IrValue::bool(true)])
+    );
+    assert_eq!(cycle.cover_counts.len(), 1);
+    let hit = &cycle.cover_counts[0];
+    assert_eq!(
+        (hit.site.instance.as_str(), hit.site.node_text_id, hit.count),
+        ("", 2, 2)
+    );
+
+    // A proof must not silently move a directly observed function event
+    // into a block when the evaluator cannot replay that expansion.
+    let direct = ir.replace(
+        "invoke(x, to_apply=observe, id=5)",
+        r#"cover(x, label="direct", id=5)"#,
+    );
+    let package = Parser::new(&direct).parse_and_verify_package().unwrap();
+    assert!(BlockEvaluator::prepare(&package, "parent").is_err());
+    assert!(flatten_block_for_evaluation(&package, "parent").is_err());
+
+    let cyclic = ir.replace("tuple_index(fields, index=0", "tuple_index(fields, index=1");
+    let package = Parser::new(&cyclic).parse_and_verify_package().unwrap();
+    assert!(matches!(
+        BlockEvaluator::prepare(&package, "parent"),
+        Err(BlockEvalError::Preparation(_))
+    ));
+    assert!(matches!(
+        BlockEvalPlan::prepare_program(&package, "parent", |_| HashSet::from(["leaf"])),
+        Err(BlockEvalError::Preparation(_))
+    ));
+}
+
+#[test]
+fn feedback_expansion_is_bounded_across_nested_helper_calls() {
+    let mut ir = String::from(
+        r#"package branching
+fn f0(x: bits[1] id=1, y: bits[1] id=2) -> bits[1] {
+  ret value: bits[1] = identity(x, id=3)
+}
+"#,
+    );
+    // The feedback input is unused at every leaf. Each level can expose
+    // twice as many calls on the apparent cycle as the previous level.
+    for level in 1..=14 {
+        let n = 5 * level;
+        writeln!(
+            ir,
+            r#"fn f{level}(x: bits[1] id={n}, y: bits[1] id={}) -> bits[1] {{
+  a: bits[1] = invoke(x, y, to_apply=f{prev}, id={})
+  b: bits[1] = invoke(x, y, to_apply=f{prev}, id={})
+  ret value: bits[1] = xor(a, b, id={})
+}}"#,
+            n + 1,
+            n + 2,
+            n + 3,
+            n + 4,
+            prev = level - 1
+        )
+        .unwrap();
+    }
+    // Each instance requires 65,533 copied nodes. A proof expands the
+    // definition once but must account for both copies during replay.
+    ir.push_str(
+        r#"block wire(d: bits[1], q: bits[1]) {
+  d: bits[1] = input_port(name=d, id=110)
+  q: () = output_port(d, name=q, id=111)
+}
+block stage(x: bits[1], out: bits[1]) {
+  instantiation w(block=wire, kind=block)
+  x: bits[1] = input_port(name=x, id=112)
+  q: bits[1] = instantiation_output(instantiation=w, port_name=q, id=113)
+  result: bits[1] = invoke(x, q, to_apply=f14, id=114)
+  drive: () = instantiation_input(result, instantiation=w, port_name=d, id=115)
+  out: () = output_port(q, name=out, id=116)
+}
+top block parent(x: bits[1], out: bits[1]) {
+  instantiation a(block=stage, kind=block)
+  instantiation b(block=stage, kind=block)
+  x: bits[1] = input_port(name=x, id=117)
+  a_in: () = instantiation_input(x, instantiation=a, port_name=x, id=118)
+  a_out: bits[1] = instantiation_output(instantiation=a, port_name=out, id=119)
+  b_in: () = instantiation_input(a_out, instantiation=b, port_name=x, id=120)
+  b_out: bits[1] = instantiation_output(instantiation=b, port_name=out, id=121)
+  out: () = output_port(b_out, name=out, id=122)
+}"#,
+    );
+    let package = Parser::new(&ir).parse_and_verify_package().unwrap();
+    let Err(BlockEvalError::Preparation(message)) = BlockEvaluator::prepare(&package, "parent")
+    else {
+        panic!("expected bounded feedback expansion");
+    };
+    assert_eq!(
+        message,
+        "cannot schedule block 'parent': feedback helper expansion exceeds 100000 additional nodes"
+    );
+    assert_eq!(
+        flatten_block_for_evaluation(&package, "parent").unwrap_err(),
+        "block_inline: compaction failed: feedback helper expansion exceeds 100000 additional nodes"
+    );
 }
 
 #[test]
