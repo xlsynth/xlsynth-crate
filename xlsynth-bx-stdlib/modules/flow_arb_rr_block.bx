@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_rr::arb_rr_init;
+use flow_arb_rr::{Output, cursor_width, transfer_with_grant};
+
+// Expose the cursor for induction and the live grant for payload selection.
+// Reset restores lane zero first without gating the current handshake.
+pub block flow_arb_rr_core<N: u32>(clk, push_valid: bits[N], pop_ready: bool)
+    -> (bits[N], Output<N>, bits[N]) {
+    reg last_grant: bits[cursor_width(N)] = arb_rr_init<N>() as bits[cursor_width(N)];
+    let last = if N == 1 { bits[N]:1 } else { last_grant as bits[N] };
+    let (output, grant, next) = transfer_with_grant<N>(last, push_valid, pop_ready);
+    last_grant := next as bits[cursor_width(N)];
+    (last, output, grant)
+}
+
+pub block br_flow_arb_rr<N: u32 = {1}>(clk, push_valid: bits[N], pop_ready: bool) -> Output<N> {
+    let (_, output, _) = flow_arb_rr_core<N>(push_valid, pop_ready);
+    output
+}

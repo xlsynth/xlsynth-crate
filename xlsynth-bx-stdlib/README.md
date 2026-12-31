@@ -11,6 +11,7 @@ Component names link to source files. Section headings link to the corresponding
 ### [Arbitration](BEDROCK.md#arbitration)
 
 - [`br_arb_rr`](modules/arb_rr_block.bx) — Grants one request in circular order after the last enabled winner.
+- [`br_flow_arb_rr`](modules/flow_arb_rr_block.bx) — Arbitrates ready/valid requests in round-robin order without a payload.
 - [`br_arb_pri_rr`](modules/arb_pri_rr_block.bx) — Chooses the highest priority and breaks ties round-robin.
 - [`br_arb_multi_rr`](modules/arb_multi_rr_block.bx) — Grants up to a caller-supplied budget of requests in circular order.
 - [`br_arb_lru`](modules/arb_lru_block.bx) — Grants the least recently served requester.

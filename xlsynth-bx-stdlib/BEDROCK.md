@@ -15,6 +15,14 @@ Use the [component catalog](README.md) to find a block or function. This guide d
 
 In [`br_arb_rr`](modules/arb_rr_block.bx), `enable_priority_update` guards only the priority update. The grant still responds to requests while the enable is low. After an enabled grant, the [circular search](modules/arb_rr.x) starts just after the winner. Reset gives lane zero first priority. The [BX invariants](tests/arb_rr_invariant.bx) check the grant and the effect of idle and disabled cycles.
 
+### Round-robin flow arbitration
+
+[`br_flow_arb_rr<N>`](modules/flow_arb_rr_block.bx) provides the [round-robin mux's](#round-robin-selection) handshake without a payload. **`push_ready` is not a grant.** When `pop_ready` is high, every lane that would win if it requested sees ready, including idle lanes. Use `push_valid & push_ready` to identify the accepted lane. For example, after lane one transfers in a three-lane arbiter, `push_valid = 0b001` and `pop_ready = 1` give `push_ready = 0b101`. Lane two is eligible but only lane zero transfers.
+
+While stalled, no lane sees ready and priority holds. `pop_valid_unstable` reports whether any lane is valid, even during a stall. [Bedrock's default checks](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/flow/rtl/br_flow_arb_rr.sv) require producers to hold valid until acceptance. If all producers withdraw instead, the offer disappears without advancing priority. [Clocked examples](tests/flow_mux_rr_test.bx)
+
+`N` must be positive and defaults to one. A single lane passes ready and valid straight through without flops. Otherwise the arbiter stores an `N`-bit one-hot cursor. Synchronous reset restores lane zero first without gating the current handshake. Initialize the [DSLX transition](modules/flow_arb_rr.x) with `arb_rr::arb_rr_init<N>()`.
+
 ### Priority classes
 
 [`br_arb_pri_rr<N, P>`](modules/arb_pri_rr_block.bx) selects the highest numeric priority among requesting lanes. Both the lane count `N` and the priority count `P` default to 2 and must be at least 2. Each requesting lane must supply a known priority below `P`. Inactive lanes may carry any encoding. All priorities share one round-robin cursor. Ties go to the first contender after the last enabled winner, wrapping at `N`. A synchronous reset edge gives lane zero first place in ties. The grant remains live during reset and while updates are disabled.
@@ -147,11 +155,13 @@ In the [clocked example](tests/flow_mux_fixed_test.bx), lane two offers a word w
 
 ### Round-robin selection
 
-The [round-robin transition](modules/flow_mux_rr.x) starts just after the last accepted lane and wraps at `N`. After lane one transfers in a three-lane mux, the order is 2, 0, 1. With only lane zero valid and the consumer ready, `push_ready = 0b101`. A synchronous reset edge restores lane zero first. The singleton has no flops and passes its payload through even when idle.
+The [round-robin mux](modules/flow_mux_rr.x) uses the [flow arbiter](#round-robin-flow-arbitration) to select the live word, even during a stall. The search starts just after the last accepted lane and wraps at `N`. After lane one transfers in a three-lane mux, the order is 2, 0, 1. The singleton passes its payload through even when idle.
 
 **Initialize the DSLX cursor with `arb_rr::arb_rr_init<N>()`, not zero.** The handshake guarantee requires a one-hot cursor, which BX establishes on reset and preserves thereafter. For example, with two lanes, an invalid zero cursor and both inputs valid, Bedrock and the port assert `pop_valid_unstable` but grant neither lane.
 
-A continuously valid lane can lose at most `N - 1` competing pops before service, absent reset. Stalls preserve its place, but a pop while it is absent can skip past it. The [DSLX contracts](tests/flow_mux_rr_contract.x) and [BX invariants](tests/flow_mux_rr_invariant.bx) check readiness, handshakes, preemption and this bound. In the [clocked example](tests/flow_mux_rr_test.bx), lane two preempts lane zero during a stall, then lane one preempts both as ready returns. Lane zero wins the third pop despite another stall.
+A continuously valid lane can lose at most `N - 1` competing pops before service, absent reset. Stalls preserve its place, but a pop while it is absent can skip past it. The [DSLX contracts](tests/flow_mux_rr_contract.x) and [BX invariants](tests/flow_mux_rr_invariant.bx) check both the arbiter and the mux against a circular scan. In the [clocked example](tests/flow_mux_rr_test.bx), lane two preempts lane zero during a stall, then lane one preempts both as ready returns. Lane zero wins the third pop despite another stall.
+
+If you embed selected sources for the round-robin mux, include `FLOW_ARB_RR_DSLX` and, for BX, `FLOW_ARB_RR_BLOCK_BX`. The mux entry points and output type are unchanged.
 
 ### Burst multiplexers
 
