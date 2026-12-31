@@ -7,7 +7,6 @@ mod navigation;
 mod symbols;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,8 +16,8 @@ use lsp_types::{
 };
 use serde::Deserialize;
 use xlsynth_bx::{
-    BindingSource, DiagnosticSeverity as BxSeverity, ImportInputs, ImportOptions, SemanticFacts,
-    SourceDiagnostic, analyze_source, source_file_identity,
+    CheckedBindingSources, DiagnosticSeverity as BxSeverity, ImportOptions, SourceDiagnostic,
+    analyze_source, source_file_identity,
 };
 
 /// Search paths supplied by the editor at initialization.
@@ -66,14 +65,9 @@ struct Document {
     diagnostics: BTreeMap<PathBuf, Vec<Diagnostic>>,
 }
 
-/// A root and the BX dependencies parsed with its import search paths.
-/// Another open root can see different template signatures for the same file.
-struct CheckedSources {
-    root: symbols::SourceSnapshot,
-    imports: BTreeMap<PathBuf, (String, symbols::SourceSnapshot)>,
-    facts: SemanticFacts,
-    import_inputs: ImportInputs,
-}
+/// Each checking root gets its own lazy navigation caches, even for a
+/// library shared with another root.
+type CheckedSources = CheckedBindingSources<symbols::SourceSnapshot>;
 
 /// Current editor-owned BX text and the last reports sent to the client.
 #[derive(Default)]
@@ -214,25 +208,14 @@ impl Workspace {
             }
             let checked = self.settings.with_imports(&self.folders, path, |options| {
                 analyze_source(&self.texts[path], path, options, &self.texts)
+                    .into_binding_sources_with(symbols::SourceSnapshot::new)
             });
-            // Imported signatures can change the grammar of an unchanged root.
-            let sources = CheckedSources {
-                root: symbols::SourceSnapshot::new(BindingSource::from_bx(checked.parsed).ok()),
-                facts: checked.facts,
-                import_inputs: checked.import_inputs,
-                imports: checked
-                    .imports
-                    .into_iter()
-                    .map(|(path, source)| {
-                        let input = BindingSource::from_bx(source.parsed).ok();
-                        (path, (source.text, symbols::SourceSnapshot::new(input)))
-                    })
-                    .collect(),
-            };
-            Arc::make_mut(&mut self.sources).insert(path.clone(), Arc::new(sources));
             affected.extend(doc.diagnostics.keys().cloned());
-            doc.diagnostics = render_diagnostics(checked.diagnostics, &self.texts);
+            doc.diagnostics =
+                render_diagnostics(checked.diagnostics, &self.texts, &checked.sources);
             doc.dependencies = checked.dependencies;
+            // Imported signatures can change the grammar of an unchanged root.
+            Arc::make_mut(&mut self.sources).insert(path.clone(), Arc::new(checked.sources));
             affected.extend(doc.diagnostics.keys().cloned());
             affected.insert(path.clone());
             rechecked.insert(path.clone());
@@ -306,6 +289,7 @@ impl Workspace {
 fn render_diagnostics(
     diagnostics: Vec<SourceDiagnostic>,
     texts: &BTreeMap<PathBuf, String>,
+    sources: &CheckedSources,
 ) -> BTreeMap<PathBuf, Vec<Diagnostic>> {
     let mut by_file = BTreeMap::<PathBuf, Vec<SourceDiagnostic>>::new();
     for diagnostic in diagnostics {
@@ -322,23 +306,17 @@ fn render_diagnostics(
                 .filter_map(|d| d.span)
                 .flat_map(|span| [span.start, span.end])
                 .collect();
-            let positions = if offsets.is_empty() {
-                BTreeMap::new()
-            } else {
-                let disk_text;
-                let text = match texts.get(&file) {
-                    Some(text) => text,
-                    None => {
-                        disk_text = fs::read_to_string(&file).unwrap_or_default();
-                        &disk_text
-                    }
-                };
-                let mut position = position_reader(text);
-                offsets
-                    .into_iter()
-                    .map(|offset| (offset, position(offset)))
-                    .collect()
-            };
+            let text = sources
+                .imports
+                .get(&file)
+                .map(|import| import.text.as_str())
+                .or_else(|| texts.get(&file).map(String::as_str))
+                .unwrap_or_default();
+            let mut position = position_reader(text);
+            let positions: BTreeMap<_, _> = offsets
+                .into_iter()
+                .map(|offset| (offset, position(offset)))
+                .collect();
             let rendered = diagnostics
                 .into_iter()
                 .map(|d| {
@@ -396,9 +374,44 @@ fn position_reader(text: &str) -> impl FnMut(usize) -> Position + '_ {
 
 #[cfg(test)]
 mod tests {
-    use lsp_types::Url;
+    use std::collections::BTreeMap;
+    use std::error::Error;
+    use std::fs;
 
-    use super::file_path;
+    use lsp_types::{Position, Range, Url};
+    use tempfile::tempdir;
+    use xlsynth_bx::{ImportOptions, analyze_source};
+
+    use super::symbols::SourceSnapshot;
+    use super::{file_path, render_diagnostics};
+
+    #[test]
+    fn imported_diagnostic_ranges_use_the_checked_revision() -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        let root = dir.path().join("root.bx");
+        let library = dir.path().join("library.bx");
+        let texts = BTreeMap::from([(root.clone(), "use library;".to_owned())]);
+        for (text, start, end) in [
+            ("pub fn f() -> u8 { // 🧪\r\n    true\n}", 4, 8),
+            ("// heading\r\n/* 🧪 */ €", 9, 10),
+        ] {
+            fs::write(&library, text)?;
+            let analysis = analyze_source(&texts[&root], &root, &ImportOptions::default(), &texts);
+            // The file can change between analysis and publication, even
+            // when lexing failed before there was a parse to navigate.
+            fs::write(&library, "")?;
+            let checked = analysis.into_binding_sources_with(SourceSnapshot::new);
+            let reports = render_diagnostics(checked.diagnostics, &texts, &checked.sources);
+            let [error] = reports[&library].as_slice() else {
+                panic!("expected one imported diagnostic: {reports:?}");
+            };
+            assert_eq!(
+                error.range,
+                Range::new(Position::new(1, start), Position::new(1, end))
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn virtual_revisions_do_not_own_disk_buffers() {

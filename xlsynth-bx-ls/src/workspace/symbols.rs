@@ -14,26 +14,24 @@ use xlsynth_bx::{BindingSource, DeclarationForm, DeclarationRef, SourceBindings,
 use super::position_reader;
 
 /// Share a lazy navigation index with background reference searches.
-/// A file with a lexer error has no indexable input.
 pub(super) struct SourceSnapshot {
-    input: Option<BindingSource>,
+    input: BindingSource,
     source: OnceLock<Arc<Source>>,
 }
 
 impl SourceSnapshot {
-    pub fn new(input: Option<BindingSource>) -> Self {
+    pub fn new(input: BindingSource) -> Self {
         Self {
             input,
             source: OnceLock::new(),
         }
     }
 
-    pub fn source(&self, path: &Path, text: &str) -> Option<Arc<Source>> {
-        let input = self.input.as_ref()?;
+    pub fn source(&self, path: &Path, text: &str) -> Arc<Source> {
         let source = self
             .source
-            .get_or_init(|| Arc::new(Source::new(path.to_owned(), input.bindings(text))));
-        Some(Arc::clone(source))
+            .get_or_init(|| Arc::new(Source::new(path.to_owned(), self.input.bindings(text))));
+        Arc::clone(source)
     }
 }
 
@@ -178,12 +176,13 @@ mod tests {
             "fn f() -> u8 { true }",
             "fn f() -> u8 { u8:1 } fn unfinished(",
         ] {
-            let check = analyze_source(text, path, &ImportOptions::default(), &BTreeMap::new());
-            let snapshot = SourceSnapshot::new(BindingSource::from_bx(check.parsed).ok());
+            let check = analyze_source(text, path, &ImportOptions::default(), &BTreeMap::new())
+                .into_binding_sources_with(SourceSnapshot::new);
+            let snapshot = check.sources.root.expect("navigable prefix");
             assert!(snapshot.source.get().is_none());
-            let file = snapshot.source(path, text).expect("navigable prefix");
+            let file = snapshot.source(path, text);
             assert!(file.bindings.global("f").is_some());
-            assert!(Arc::ptr_eq(&file, &snapshot.source(path, text).unwrap()));
+            assert!(Arc::ptr_eq(&file, &snapshot.source(path, text)));
         }
     }
 }

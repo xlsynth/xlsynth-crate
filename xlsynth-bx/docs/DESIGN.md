@@ -123,6 +123,20 @@ owns the parsed syntax, diagnostics, import observations and `SemanticFacts`
 for that check. A failed check keeps the available syntax and diagnostics
 but publishes no semantic facts.
 
+`SourceAnalysis::into_binding_sources()` consumes the analysis when the
+client needs queries but not module bodies. The client can handle the
+diagnostics and dependencies immediately and keep the `CheckedBindingSources`
+for later. These pair the root and imported binding inputs with the facts
+and import observations from that same check. The language server uses
+`into_binding_sources_with` to wrap each available input in its own lazy
+cache without building an index during checking.
+
+The caller retains the root text. Each imported BX file carries the exact
+text that its byte offsets refer to, even if a lexer error left it without
+a binding source. This lets the server render diagnostic ranges without
+rereading a file that may have changed since the check. Navigation still
+compares the current text with this revision before reusing a disk import.
+
 `SourceResolver` can also resolve an import without checking a body.
 It takes the root path at lookup time, so the same resolver can answer
 queries for different roots. The root need not appear in the overlays.

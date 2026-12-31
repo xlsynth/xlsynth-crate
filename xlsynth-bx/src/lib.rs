@@ -33,8 +33,9 @@ mod typed;
 mod warnings;
 
 pub use analysis::{
-    ImportInputs, ImportSpec, ImportedSource, MemberSelection, ResolvedImport, SemanticFacts,
-    SourceAnalysis, SourceDefinition, SourceResolver, analyze_source, source_file_identity,
+    BindingAnalysis, CheckedBindingSources, ImportInputs, ImportSpec, ImportedBindingSource,
+    ImportedSource, MemberSelection, ResolvedImport, SemanticFacts, SourceAnalysis,
+    SourceDefinition, SourceResolver, analyze_source, source_file_identity,
 };
 pub use bx_import::library_item;
 pub use check::{CheckedModule, check_module, check_module_with_options};

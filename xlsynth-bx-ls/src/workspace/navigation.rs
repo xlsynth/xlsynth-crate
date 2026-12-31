@@ -55,13 +55,13 @@ impl Workspace {
     /// Supply the parse and text captured by this particular checking root.
     fn reference_source(&self, context: ReferenceContext<'_>) -> Option<Arc<Source>> {
         let checked = self.sources.get(context.root)?;
-        if !context.is_import() {
-            return checked
-                .root
-                .source(context.path, self.texts.get(context.root)?);
-        }
-        let (text, syntax) = checked.imports.get(context.path)?;
-        syntax.source(context.path, text)
+        let (snapshot, text) = if context.is_import() {
+            let imported = checked.imports.get(context.path)?;
+            (imported.source.as_ref()?, &imported.text)
+        } else {
+            (checked.root.as_ref()?, self.texts.get(context.root)?)
+        };
+        Some(snapshot.source(context.path, text))
     }
 
     pub(crate) fn navigation(&self, request: Request, cancelled: impl Fn() -> bool) -> Response {
@@ -197,12 +197,12 @@ impl Lookup<'_> {
             .sources
             .get(&self.root)
             .and_then(|checked| checked.imports.get(path));
-        let file = if let Some((original, syntax)) = imported
-            && text == *original
+        let file = if let Some(imported) = imported
+            && text == imported.text
         {
-            syntax.source(path, &text)?
+            imported.source.as_ref()?.source(path, &imported.text)
         } else if let Some(checked) = self.workspace.sources.get(path) {
-            checked.root.source(path, &text)?
+            checked.root.as_ref()?.source(path, &text)
         } else {
             Arc::new(Source::parse(path.to_owned(), text.into_owned())?)
         };
