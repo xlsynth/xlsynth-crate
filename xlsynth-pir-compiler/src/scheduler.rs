@@ -98,11 +98,12 @@ pub(super) fn schedule(
     let mut uses: Vec<_> = order.iter().map(|_| Uses::default()).collect();
     let mut positions = vec![0; body.nodes.len()];
     let mut seen = vec![usize::MAX; body.nodes.len()];
-    let arrays = !matches!(schedule, NodeSchedule::ScalarOnly)
-        && order
-            .iter()
-            .any(|&n| matches!(body.get_node(n).ty, Type::Array(_)));
-    let last = if arrays {
+    let track_storage = !matches!(schedule, NodeSchedule::ScalarOnly)
+        && order.iter().any(|&n| {
+            let node = body.get_node(n);
+            matches!(node.ty, Type::Array(_)) || update_source(node).is_some()
+        });
+    let last = if track_storage {
         last_reads(body, &order)
     } else {
         Vec::new()
@@ -111,7 +112,7 @@ pub(super) fn schedule(
         positions[n.index] = pos;
         let node = body.get_node(n);
         uses[pos].scalar = matches!(node.ty, Type::Bits(0..=64));
-        if arrays
+        if track_storage
             && matches!(node.ty, Type::Array(_))
             && last[n.index].pos < order.len()
             && !body.has_destination(n)
@@ -126,20 +127,20 @@ pub(super) fn schedule(
                 uses[pos].bytes = layout.byte_count();
             }
         }
-        if arrays
-            && let Some(array) = update_source(&node.payload)
+        if track_storage
+            && let Some(source) = update_source(node)
             && !body.has_destination(n)
-            && !body.has_destination(array)
-            && last[array.index].pos < order.len()
+            && !body.has_destination(source)
+            && last[source.index].pos < order.len()
             && !matches!(
-                body.get_node(array).payload,
+                body.get_node(source).payload,
                 NodePayload::Param
                     | NodePayload::InputPort { .. }
                     | NodePayload::RegisterRead { .. }
                     | NodePayload::Literal(_)
             )
         {
-            writer[array.index] = Some(pos);
+            writer[source.index] = Some(pos);
             dag[pos].copy_bytes = NativeValueLayout::from_type(&node.ty)?.byte_count();
         }
     }
@@ -147,7 +148,7 @@ pub(super) fn schedule(
     let mut effect = None;
     for (pos, &n) in order.iter().enumerate() {
         let node = body.get_node(n);
-        let view = arrays && !borrowed_operands(node).is_empty();
+        let view = track_storage && !borrowed_operands(node).is_empty();
         for arg in operands(&node.payload) {
             if seen[arg.index] == pos {
                 continue;
@@ -160,11 +161,12 @@ pub(super) fn schedule(
             dag[pos].scalar_operands += usize::from(usage.scalar);
             // A deferred load may happen later than the view itself. A new
             // order can change its last consumer, so this is only a hint.
-            let reader = if view && matches!(body.get_node(arg).ty, Type::Array(_)) {
-                last[n.index].pos
-            } else {
-                pos
-            };
+            let reader =
+                if view && matches!(body.get_node(arg).ty, Type::Array(_) | Type::Bits(65..)) {
+                    last[n.index].pos
+                } else {
+                    pos
+                };
             if reader >= order.len() {
                 continue;
             }

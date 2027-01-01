@@ -3553,18 +3553,23 @@ fn lower_function(
                 )?;
                 let update = computed_value_for(&values, *update_value)?;
                 if let NativeValueLayout::WideBits(wide) = &layout {
-                    let destination = materialized_destination(
-                        builder,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
-                    )?;
+                    let input = address_value_for(&values, *arg)?;
+                    let destination = if scratch_plan.reuse.contains_key(node_ref) {
+                        input
+                    } else {
+                        materialized_destination(
+                            builder,
+                            *node_ref,
+                            return_node,
+                            output_pointer,
+                            scratch_pointer,
+                            scratch_plan,
+                        )?
+                    };
                     lower_wide_bit_slice_update(
                         builder,
                         destination,
-                        expect_address(computed_value_for(&values, *arg)?)?,
+                        input,
                         *wide,
                         offset,
                         update,
@@ -5072,6 +5077,84 @@ fn load_dynamic_limb(
     Ok(builder.ins().select(valid, raw, fill))
 }
 
+/// Only visit the words spanned by the patch and its possible spill.
+/// Read all replacement words first because the replacement can be a view
+/// of the same scratch allocation, including a deferred scalar load.
+fn lower_in_place_bit_slice_update(
+    builder: &mut FunctionBuilder<'_>,
+    input: Value,
+    layout: WideBitsLayout,
+    offset: DynamicBitOffset,
+    update: ComputedValue,
+    update_layout: &NativeValueLayout,
+) -> Result<(), CompilerError> {
+    let width = bits_bit_count(update_layout)?.min(layout.bit_count);
+    if width == 0 {
+        return Ok(());
+    }
+    let words = (0..width.div_ceil(LIMB_BITS))
+        .map(|i| load_raw_bits_limb(builder, update.clone(), update_layout, i))
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = builder
+        .ins()
+        .ushr_imm(offset.low_bits, i64::from(LIMB_SHIFT));
+    let shift = builder
+        .ins()
+        .band_imm(offset.low_bits, (LIMB_BITS - 1) as i64);
+    let aligned = builder.ins().icmp_imm(IntCC::Equal, shift, 0);
+    let spill_shift = builder.ins().irsub_imm(shift, LIMB_BITS as i64);
+    let zero = builder.ins().iconst(types::I64, 0);
+    let mut spill = zero;
+    let mut spill_mask = zero;
+    let count = (width + LIMB_BITS - 1)
+        .div_ceil(LIMB_BITS)
+        .min(layout.limb_count);
+    for i in 0..count {
+        let word = words.get(i).copied().unwrap_or(zero);
+        let bits = width.saturating_sub(i * LIMB_BITS).min(LIMB_BITS);
+        let mask = u64::MAX.checked_shr((LIMB_BITS - bits) as u32).unwrap_or(0);
+        let mask = builder.ins().iconst(types::I64, mask as i64);
+        let data = builder.ins().ishl(word, shift);
+        let write = builder.ins().ishl(mask, shift);
+        let data = builder.ins().bor(data, spill);
+        let write = builder.ins().bor(write, spill_mask);
+
+        // An out-of-range word must neither address past the allocation nor
+        // modify its contents. Also preserve padding on a partial last word.
+        let index = builder.ins().iadd_imm(first, i as i64);
+        let valid =
+            builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThan, index, layout.limb_count as i64);
+        let valid = builder.ins().band(valid, offset.in_bounds);
+        let mut write = builder.ins().select(valid, write, zero);
+        if !layout.bit_count.is_multiple_of(LIMB_BITS) {
+            let last = builder
+                .ins()
+                .icmp_imm(IntCC::Equal, index, (layout.limb_count - 1) as i64);
+            let clipped = builder.ins().band_imm(write, layout.high_mask() as i64);
+            write = builder.ins().select(last, clipped, write);
+        }
+        let index = builder.ins().select(valid, index, zero);
+        let pointer_type = builder.func.dfg.value_type(input);
+        let index = if pointer_type == types::I64 {
+            index
+        } else {
+            builder.ins().ireduce(pointer_type, index)
+        };
+        let target = array_element_pointer_from_address_index(builder, input, index, LIMB_BITS / 8);
+        let old = load_wide_limb(builder, target, 0);
+        let merged = builder.ins().bitselect(write, data, old);
+        builder.ins().store(MemFlags::new(), merged, target, 0);
+
+        let high = builder.ins().ushr(word, spill_shift);
+        let high_mask = builder.ins().ushr(mask, spill_shift);
+        spill = builder.ins().select(aligned, zero, high);
+        spill_mask = builder.ins().select(aligned, zero, high_mask);
+    }
+    Ok(())
+}
+
 /// Shift the update and its write mask together. Each destination word gets
 /// the low part of one update word and the spill from the preceding word.
 fn lower_wide_bit_slice_update(
@@ -5083,6 +5166,16 @@ fn lower_wide_bit_slice_update(
     update: ComputedValue,
     update_layout: &NativeValueLayout,
 ) -> Result<(), CompilerError> {
+    if input == destination {
+        return lower_in_place_bit_slice_update(
+            builder,
+            input,
+            layout,
+            offset,
+            update,
+            update_layout,
+        );
+    }
     let width = bits_bit_count(update_layout)?;
     let full_words = (width / LIMB_BITS) as i64;
     let first = builder

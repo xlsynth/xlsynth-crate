@@ -76,9 +76,12 @@ pub(super) fn last_reads(body: Body<'_>, order: &[NodeRef]) -> Vec<LastRead> {
 }
 
 /// Identify a candidate operand before checking ownership and liveness.
-pub(super) fn update_source(payload: &NodePayload) -> Option<NodeRef> {
-    match payload {
+pub(super) fn update_source(node: &Node) -> Option<NodeRef> {
+    match &node.payload {
         NodePayload::ArrayUpdate { array, indices, .. } if !indices.is_empty() => Some(*array),
+        NodePayload::BitSliceUpdate { arg, .. } if matches!(node.ty, Type::Bits(65..)) => {
+            Some(*arg)
+        }
         _ => None,
     }
 }
@@ -144,7 +147,7 @@ pub(super) fn analyze(
             continue;
         }
         if bytes != 0
-            && let Some(source) = update_source(&node.payload)
+            && let Some(source) = update_source(node)
             && let Some(owner) = owners[source.index]
             && last[owner.index].pos == pos
         {
