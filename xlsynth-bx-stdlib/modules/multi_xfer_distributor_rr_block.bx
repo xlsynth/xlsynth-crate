@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_multi_rr::count_width;
+use arb_multi_rr_block::arb_multi_rr_core;
+use multi_xfer_distributor_rr::{Output, with_data};
+
+// Expose the arbiter's one-hot before-state for induction. Ready flows
+// request service and the number of offered symbols bounds the grants.
+pub block multi_xfer_distributor_rr_core<N: u32, K: u32, W: u32>
+    (clk, push_sendable: bits[count_width(K)], push_data: bits[W][K], pop_ready: bits[N])
+    -> (bits[N], Output<N, K, W>) {
+    let (lowest, grants) = arb_multi_rr_core<N, K>(true, pop_ready, push_sendable);
+    (lowest, with_data<N, K, W>(grants, push_data))
+}
+
+// Distribute up to K symbols of W bits to N flows without buffering.
+// A synchronous reset edge puts lane zero first without gating current outputs.
+pub block br_multi_xfer_distributor_rr<N: u32 = {2}, K: u32 = {2}, W: u32 = {1}>
+    (clk, push_sendable: bits[count_width(K)], push_data: bits[W][K], pop_ready: bits[N])
+    -> Output<N, K, W> {
+    let (_, ports) = multi_xfer_distributor_rr_core<N, K, W>(push_sendable, push_data, pop_ready);
+    ports
+}

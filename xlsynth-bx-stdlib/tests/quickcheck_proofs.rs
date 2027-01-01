@@ -423,6 +423,15 @@ fn tracker_freelist_selection_and_bitmap_updates_prove() {
 }
 
 #[test]
+fn multi_xfer_distributor_rr_matches_circular_delivery() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("multi_xfer_distributor_rr_contract.x"),
+        &[&tests, xlsynth_bx_stdlib::modules_dir()],
+    );
+}
+
+#[test]
 fn multi_xfer_reg_fwd_queue_transitions_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/multi_xfer_reg_fwd_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(&path, &[xlsynth_bx_stdlib::modules_dir()]);

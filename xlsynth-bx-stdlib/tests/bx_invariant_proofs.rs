@@ -289,6 +289,15 @@ fn bypass_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn multi_xfer_distributor_rr_preserves_order_and_bounds_waiting() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "multi_xfer_distributor_rr_invariant",
+        &["two_flows", "three_of_five", "four_of_four"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn multi_xfer_reg_fwd_preserves_the_queue() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "multi_xfer_reg_fwd_invariant",

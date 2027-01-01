@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_multi_rr::count_width;
+use arb_multi_rr_invariant::bounded_service;
+use multi_xfer_distributor_rr_block::multi_xfer_distributor_rr_core;
+use multi_xfer_distributor_rr_contract::model;
+
+// Cover all legal offers. Even unoffered symbols and idle lanes are checked:
+// no unaccepted symbol may appear on any output.
+block delivery<N: u32, K: u32, W: u32>
+    (clk, offered: bits[count_width(K)], data: bits[W][K], ready: bits[N]) -> bool {
+    let sendable = if (offered as u32) <= K { offered } else { 0 };
+    let (lowest, actual) = multi_xfer_distributor_rr_core<N, K, W>(sendable, data, ready);
+    reg previous: u32 = N - 1;
+    let (expected, next) = model<N, K, W>(previous, sendable, data, ready);
+    previous := next;
+
+    // While a flow stays ready, no rival can pass it twice between resets.
+    let fair = bounded_service<N>(previous, true, ready, actual.pop_valid, sendable != 0);
+    previous < N && lowest == (bits[N]:1 << previous) && actual == expected && fair
+}
+
+#[invariant]
+block two_flows(clk, rst, offered: u2, data: u1[2], ready: u2) -> bool {
+    let ok = delivery<2, 2, 1>(offered, data, ready);
+    ok
+}
+
+#[invariant]
+block three_of_five(clk, rst, offered: u2, data: u8[3], ready: u5) -> bool {
+    let ok = delivery<5, 3, 8>(offered, data, ready);
+    ok
+}
+
+#[invariant]
+block four_of_four(clk, rst, offered: u3, data: u3[4], ready: u4) -> bool {
+    let ok = delivery<4, 4, 3>(offered, data, ready);
+    ok
+}
