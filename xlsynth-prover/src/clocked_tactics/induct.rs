@@ -13,6 +13,7 @@ use xlsynth_pir::ir_rebase_ids::{package_max_emitted_node_id, rebase_fn_ids_in_p
 
 use super::InductionObligation::{Base, LemmaStep, PropertyStep};
 use super::check::{Solver, check_direct};
+use super::rules::RuleContext;
 use super::{
     ClockedModel, FrameBudget, InductionObligation, InvariantMode, InvariantQueryResult,
     InvariantResult, Rule, Subgoals, Theorem, Transfer, transfer,
@@ -199,7 +200,13 @@ fn induction_queries<'p>(
         let reset_ok = implication(&mut builder, &[first.legal], first.edge_ok)?;
         obligations.require("initial reset edge".into(), reset_ok);
     }
-    let rule = rule.lower(&mut builder, parent.hardware(), &bindings, &facts, "goal")?;
+    let rule = rule.lower(
+        &mut builder,
+        parent.hardware(),
+        &bindings,
+        &mut RuleContext::Induct(&facts),
+        "goal",
+    )?;
     obligations.prove("", &rule, &mut builder, &assumptions, goal)?;
     obligations.queries(builder)
 }
@@ -277,17 +284,13 @@ pub(super) fn check_plan<M: ClockedModel>(
         let queries = transfer::transfer_queries(
             parent,
             child,
-            &package,
+            &checked,
             &parent_entry,
             &child_entries[&transfer.child],
             transfer,
         )
         .map_err(|e| format!("transfer '{name}': {e}"))?;
-        if let Some(reason) = discharge(
-            &format!("transfer '{name}'"),
-            queries.into_iter().map(Ok),
-            &mut solve_leaf,
-        )? {
+        if let Some(reason) = discharge(&format!("transfer '{name}'"), queries, &mut solve_leaf)? {
             return Ok(InvariantResult::Inconclusive { reason });
         }
     }

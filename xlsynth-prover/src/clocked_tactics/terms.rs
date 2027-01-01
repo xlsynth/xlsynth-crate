@@ -153,12 +153,12 @@ fn check_helper(hardware: &dyn ProofEnvironment, ir_name: &str, name: &str) -> R
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
     /// Exercises proof checks with a small linked package and local limits.
-    struct TestEnvironment(Package);
+    pub struct TestEnvironment(pub Package);
 
     impl ProofEnvironment for TestEnvironment {
         fn package(&self) -> &Package {
