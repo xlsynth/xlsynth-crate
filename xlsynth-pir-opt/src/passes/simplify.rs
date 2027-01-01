@@ -363,6 +363,29 @@ fn flatten_concat(g: &NodeGraph, args: &[NodeRef], uses: &[usize]) -> Option<P> 
     changed.then_some(P::Nary(N::Concat, flat))
 }
 
+/// Order the arms by selector value. With one case, sel defaults on one
+/// and priority_sel defaults on zero.
+fn canonicalize_one_bit_select(g: &NodeGraph, n: NodeRef) -> Option<P> {
+    let (selector, low, high) = match &g.get_node(n).payload {
+        P::Sel {
+            selector,
+            cases,
+            default: Some(d),
+        } if cases.len() == 1 => (*selector, cases[0], *d),
+        P::PrioritySel {
+            selector,
+            cases,
+            default: Some(d),
+        } if cases.len() == 1 => (*selector, *d, cases[0]),
+        _ => return None,
+    };
+    (g.get_node_ty(selector) == &Type::Bits(1)).then(|| P::Sel {
+        selector,
+        cases: vec![low, high],
+        default: None,
+    })
+}
+
 /// Recognize a local replacement after all operands have been simplified.
 fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
     let node = g.get_node(n);
@@ -877,6 +900,10 @@ fn fold_and_simplify(
         // particular, a dead update must never take a live array literal.
         if uses[r.index] == 0 {
             return None;
+        }
+        if let Some(p) = canonicalize_one_bit_select(g, r) {
+            g.nodes[r.index].replace_payload(p);
+            changed = true;
         }
         if let Some(p) = simplify_node(g, r, &uses)
             && p != g.nodes[r.index].payload
@@ -1396,6 +1423,40 @@ mod tests {
         assert_eq!(results.map(|r| f.get_node(r).text_id), [4, 1, 4]);
         assert!(
             matches!(f.nodes[4].payload, P::Cover { predicate, .. } if predicate == results[0])
+        );
+    }
+
+    #[test]
+    fn canonicalize_one_bit_selects_before_map_formation() {
+        let mut f = Parser::new(
+            r#"fn f(p: bits[1] id=1, s: bits[2] id=2, a: bits[8] id=3, b: bits[8] id=4) -> (bits[8], bits[8], bits[8]) {
+  ordinary: bits[8] = sel(p, cases=[a], default=b, id=5)
+  priority: bits[8] = priority_sel(p, cases=[b], default=a, id=6)
+  wider: bits[8] = sel(s, cases=[a], default=b, id=7)
+  ret out: (bits[8], bits[8], bits[8]) = tuple(ordinary, priority, wider, id=8)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        simplify_graph(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice());
+        let P::Tuple(fields) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected a tuple of selects")
+        };
+        let expected = P::Sel {
+            selector: f.params[0],
+            cases: f.params[2..].to_vec(),
+            default: None,
+        };
+        assert_eq!(f.get_node(fields[0]).payload, expected);
+        assert_eq!(f.get_node(fields[1]).payload, expected);
+        // A two-bit selector also needs its default for values 2 and 3.
+        assert_eq!(
+            f.get_node(fields[2]).payload,
+            P::Sel {
+                selector: f.params[1],
+                cases: vec![f.params[2]],
+                default: Some(f.params[3]),
+            }
         );
     }
 

@@ -2551,8 +2551,8 @@ fn literal_bits_as_usize(value: &IrValue) -> Option<usize> {
     Some(result)
 }
 
-/// Returns whether an index node is provably below an array dimension from its
-/// literal value or its bits type.
+/// Check whether a literal or the entire range of its bits type fits
+/// below an array length or bit width.
 fn bits_node_is_statically_less_than(
     function: &FusedGraph<'_>,
     node_ref: NodeRef,
@@ -3516,14 +3516,29 @@ fn lower_function(
                 let start_layout = NativeValueLayout::from_type(&function.get_node(*start).ty)?;
                 let update_layout =
                     NativeValueLayout::from_type(&function.get_node(*update_value).ty)?;
-                let offset = lower_dynamic_bit_offset(
-                    builder,
-                    computed_value_for(&values, *start)?,
-                    &start_layout,
-                    bits_bit_count(&layout)?,
-                )?;
+                let start_value = computed_value_for(&values, *start)?;
                 let update = computed_value_for(&values, *update_value)?;
                 if let NativeValueLayout::WideBits(wide) = &layout {
+                    // Proving the start fits removes only the bounds guard.
+                    // The last word of the patch may still need clipping.
+                    let (start, enabled) =
+                        if bits_node_is_statically_less_than(function, *start, wide.bit_count) {
+                            (
+                                load_raw_bits_limb(builder, start_value, &start_layout, 0)?,
+                                guard,
+                            )
+                        } else {
+                            let offset = lower_dynamic_bit_offset(
+                                builder,
+                                start_value,
+                                &start_layout,
+                                wide.bit_count,
+                            )?;
+                            (
+                                offset.low_bits,
+                                combine_optional_conditions(builder, guard, Some(offset.in_bounds)),
+                            )
+                        };
                     let input = address_value_for(&values, *arg)?;
                     let destination = if scratch_plan.reuse.contains_key(node_ref) {
                         input
@@ -3542,22 +3557,24 @@ fn lower_function(
                     if destination != input {
                         emit_memory_copy(builder, destination, input, wide.byte_count())?;
                     }
-                    let valid = match guard {
-                        Some(enabled) => builder.ins().band(enabled, offset.in_bounds),
-                        None => offset.in_bounds,
-                    };
-                    emit_guarded_write(builder, valid, |builder| {
+                    emit_guarded_write(builder, enabled, |builder| {
                         lower_wide_bit_slice_update(
                             builder,
                             destination,
                             *wide,
-                            offset.low_bits,
+                            start,
                             update,
                             &update_layout,
                         )
                     })?;
                     ComputedValue::Address(destination)
                 } else {
+                    let offset = lower_dynamic_bit_offset(
+                        builder,
+                        start_value,
+                        &start_layout,
+                        bits_bit_count(&layout)?,
+                    )?;
                     let scalar = require_scalar_layout(&layout)?;
                     let arg = scalar_value_for(builder, &mut values, *arg)?;
                     // A scalar result can only use the low word of the update.
@@ -5061,9 +5078,12 @@ fn load_dynamic_limb(
 /// branch-local values in the shared table used by subsequent operations.
 fn emit_guarded_write(
     builder: &mut FunctionBuilder<'_>,
-    enabled: Value,
+    enabled: Option<Value>,
     write: impl FnOnce(&mut FunctionBuilder<'_>) -> Result<(), CompilerError>,
 ) -> Result<(), CompilerError> {
+    let Some(enabled) = enabled else {
+        return write(builder);
+    };
     let active = builder.create_block();
     let done = builder.create_block();
     builder.ins().brif(enabled, active, &[], done, &[]);
@@ -7159,12 +7179,8 @@ fn lower_array_update(
         return Ok(ComputedValue::ZeroSized);
     };
     let replacement = computed_value_for(values, value)?;
-    if let Some(enabled) = guard {
-        let valid = if let Some(in_bounds) = all_in_bounds {
-            builder.ins().band(enabled, in_bounds)
-        } else {
-            enabled
-        };
+    if guard.is_some() {
+        let valid = combine_optional_conditions(builder, guard, all_in_bounds);
         emit_guarded_write(builder, valid, |builder| {
             store_value_to_storage(builder, target, replacement, &target_layout)
         })?;
@@ -8601,6 +8617,34 @@ top fn f(xs: bits[17][3] id=5) -> bits[17][3] {
                 .block_insts(block)
                 .any(|inst| callee.dfg.insts[inst].opcode() == cranelift_codegen::ir::Opcode::Isub)
         );
+    }
+
+    /// A u7 index always fits in 129 bits. A u8 index needs a bounds
+    /// branch, and an explicit write predicate still needs its own guard.
+    #[test]
+    fn wide_bit_slice_update_elides_only_proven_bounds_checks() {
+        for (width, result, expected_branches) in [
+            (7, "identity(updated, id=6)", 0),
+            (8, "identity(updated, id=6)", 1),
+            (7, "sel(p, cases=[x, updated], id=6)", 1),
+        ] {
+            let f = parse_function(&format!(
+                r#"package test
+fn f(x: bits[129] id=1, i: bits[{width}] id=2, p: bits[1] id=3, v: bits[1] id=4) -> bits[129] {{
+  updated: bits[129] = bit_slice_update(x, i, v, id=5)
+  ret result: bits[129] = {result}
+}}"#
+            ));
+            let code = capture_prepared_clif(None, &f).unwrap();
+            let clif = code.entry_function();
+            let branches = clif
+                .layout
+                .blocks()
+                .flat_map(|b| clif.layout.block_insts(b))
+                .filter(|&i| clif.dfg.insts[i].opcode() == cranelift_codegen::ir::Opcode::Brif)
+                .count();
+            assert_eq!(branches, expected_branches, "u{width} {result}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exercise scheduling and scratch ownership on the original graph so PIR
-//! optimizations cannot simplify away the memory operations under test.
+//! Exercise scheduling and scratch ownership, usually on the original graph
+//! so PIR optimizations cannot simplify away the memory operations under test.
 
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::NodePayload;
@@ -675,6 +675,48 @@ top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> 
     Ok(())
 }
 
+/// The guard controls the store. The replacement's assertion must fire
+/// exactly once even when the original array is selected.
+#[test]
+fn guarded_write_preserves_replacement_effects() -> Result {
+    let ir = r#"package storage
+fn checked(x: bits[1] id=1) -> bits[1] {
+  t: token = after_all(id=2)
+  check: token = assert(t, x, message="bad input", label="replacement", id=3)
+  ret value: bits[1] = not(x, id=4)
+}
+top fn f(x: bits[1] id=5, p: bits[1] id=6) -> bits[1][2] {
+  old: bits[1][2] = array(x, x, id=7)
+  i: bits[1] = literal(value=1, id=8)
+  v: bits[1] = invoke(x, to_apply=checked, id=9)
+  updated: bits[1][2] = array_update(old, v, indices=[i], id=10)
+  ret result: bits[1][2] = sel(p, cases=[old, updated], id=11)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_verify_package()
+        .map_err(|e| e.to_string())?;
+    let f = pkg.get_top_fn().expect("test top");
+    let body = Body::Function(f);
+    let schedule = NodeSchedule::PressureAware;
+    let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
+    let graph = &planned.plans["f"].graph;
+    assert_eq!(
+        graph.guard(f.ret_node_ref.unwrap()),
+        Some((f.params[1], true))
+    );
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+    for p in [false, true] {
+        let args = [IrValue::bool(false), IrValue::bool(p)];
+        let result =
+            compiler.run_ir_values_with_events(&args, crate::ExecutionOptions::collect_all())?;
+        let expected = IrValue::make_array(&[IrValue::bool(false), IrValue::bool(p)])?;
+        assert_eq!(result.value, expected);
+        assert_eq!(result.events.assertion_failures.len(), 1);
+        assert_eq!(result.events.assertion_failures[0].node_text_id, 3);
+    }
+    Ok(())
+}
+
 /// An independent use needs the unconditionally updated result even when
 /// the guard is false. The select must not absorb the write.
 #[test]
@@ -789,6 +831,60 @@ top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8], bits[8][2]) {
             compiler.run_ir_values(&args)?,
             eval_fn_in_package_value(&pkg, f, &args)
         );
+    }
+    Ok(())
+}
+
+/// Run the JIT optimizer before planning so all three select spellings must
+/// reach the same guarded write, including at the last bit of a partial word.
+#[test]
+fn canonicalized_selects_fuse_one_bit_updates() -> Result {
+    for (select, when_true) in [
+        ("sel(p, cases=[old, updated], id=6)", true),
+        ("sel(p, cases=[old], default=updated, id=6)", true),
+        ("priority_sel(p, cases=[updated], default=old, id=6)", true),
+        ("sel(p, cases=[updated, old], id=6)", false),
+        ("sel(p, cases=[updated], default=old, id=6)", false),
+        ("priority_sel(p, cases=[old], default=updated, id=6)", false),
+    ] {
+        let ir = format!(
+            r#"package storage
+top fn f(old: bits[129] id=1, i: bits[8] id=2, p: bits[1] id=3, v: bits[1] id=4) -> bits[129] {{
+  updated: bits[129] = bit_slice_update(old, i, v, id=5)
+  ret result: bits[129] = {select}
+}}"#
+        );
+        let pkg = Parser::new(&ir)
+            .parse_and_verify_package()
+            .map_err(|e| e.to_string())?;
+        let f = pkg.get_top_fn().expect("test top");
+        let optimized = crate::optimize_package_for_jit(Some(&pkg), f)?;
+        let top = optimized.get_top_fn().expect("optimized top");
+        let body = Body::Function(top);
+        let schedule = NodeSchedule::PressureAware;
+        let planned = plan_reachable_functions(Some(&optimized), body, schedule)?;
+        let graph = &planned.plans["f"].graph;
+        assert_eq!(
+            graph.guard(top.ret_node_ref.unwrap()),
+            Some((top.params[2], when_true)),
+            "{select}"
+        );
+        let compiler = PirFunctionCompiler::compile_body(Some(&optimized), body, schedule)?;
+        for i in [63, 64, 128, 129] {
+            for p in [false, true] {
+                let args = [
+                    IrValue::parse_typed("bits[129]:0x1_0000_0000_0000_0001_8000_0000_0000_0000")?,
+                    IrValue::make_ubits(8, i)?,
+                    IrValue::bool(p),
+                    IrValue::bool(false),
+                ];
+                assert_eq!(
+                    compiler.run_ir_values(&args)?,
+                    eval_fn_in_package_value(&pkg, f, &args),
+                    "{select}, i={i}, p={p}"
+                );
+            }
+        }
     }
     Ok(())
 }

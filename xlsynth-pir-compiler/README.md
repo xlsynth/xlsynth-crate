@@ -193,7 +193,7 @@ The scheduler uses one priority queue for scratch space and scalar register
 pressure. It tries to schedule readers before an array update or a wide
 bit-slice update. When updates compete, it prefers to copy the smaller
 value. Among other ready operations, it favors those that release more
-scratch bytes. It delays a temporary guarded array write used only to
+scratch bytes. It delays a temporary array write used only to
 construct an output tuple or array so other fields can be ready first.
 It then favors operations that free more scalar temporaries.
 
