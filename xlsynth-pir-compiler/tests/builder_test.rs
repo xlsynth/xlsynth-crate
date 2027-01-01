@@ -7,7 +7,7 @@ use xlsynth_pir::ir::{self, ExtNaryAddArchitecture, MemberType, Type};
 use xlsynth_pir::ir_eval::{self, FnEvalResult, eval_fn, eval_fn_in_package};
 use xlsynth_pir::ir_utils::remap_payload_with;
 use xlsynth_pir::{FnBuilder, IrValue, NaryAddOptions, NaryAddTerm, NormalizeLeftOptions};
-use xlsynth_pir_compiler::{ExecutionOptions, IrExecutionResult, PirFunctionCompiler};
+use xlsynth_pir_compiler::{CompiledFunction, ExecutionOptions, IrExecutionResult};
 
 /// Cross-backend event representation, preserving the metadata shared by both.
 #[derive(Debug, PartialEq)]
@@ -86,11 +86,7 @@ fn bit_corners(width: usize) -> [IrValue; 4] {
 }
 
 /// Checks compiled package execution against the interpreter and its events.
-fn assert_package_execution(
-    package: &ir::Package,
-    compiled: &PirFunctionCompiler,
-    args: &[IrValue],
-) {
+fn assert_package_execution(package: &ir::Package, compiled: &CompiledFunction, args: &[IrValue]) {
     let expected = eval_fn_in_package(package, package.get_top_fn().unwrap(), args);
     let actual = compiled
         .run_ir_values_with_events(args, ExecutionOptions::collect_all())
@@ -129,7 +125,7 @@ fn jit_binds_interleaved_aggregate_parameters_by_signature_order() {
             .collect();
         function.params = function.params.iter().copied().map(remap).collect();
         function.ret_node_ref = function.ret_node_ref.map(remap);
-        let compiled = PirFunctionCompiler::compile(&function).unwrap();
+        let compiled = CompiledFunction::compile(&function).unwrap();
         let expected = IrValue::make_tuple(&[aggregate.clone(), scalar.clone(), one]);
         assert_eq!(
             compiled.run_ir_values(&[aggregate, scalar]).unwrap(),
@@ -150,7 +146,7 @@ fn jit_compiles_builder_output_with_wide_aggregates() {
         let count = b.clz(x).unwrap();
         let result = b.tuple(&[array, count]).unwrap();
         let function = b.build(result).unwrap();
-        let compiled = PirFunctionCompiler::compile(&function).unwrap();
+        let compiled = CompiledFunction::compile(&function).unwrap();
         let corners = [
             IrValue::make_ubits(width, 0).unwrap(),
             IrValue::make_ubits(width, 1).unwrap(),
@@ -177,7 +173,7 @@ fn jit_compiles_builder_scalar_function() {
     let incremented = b.add(x, one).unwrap();
     b.set_name(incremented, "incremented").unwrap();
     let function = b.build(incremented).unwrap();
-    let compiled = PirFunctionCompiler::compile(&function).unwrap();
+    let compiled = CompiledFunction::compile(&function).unwrap();
     assert_eq!(compiled.run_u64(&[41]).unwrap(), 42);
     assert_eq!(compiled.run_u64(&[u32::MAX as u64]).unwrap(), 0);
 }
@@ -189,7 +185,7 @@ fn jit_compiles_zero_width_one_hot_from_builder() {
         let x = b.param("x", Type::Bits(0)).unwrap();
         let result = b.one_hot(x, lsb_priority).unwrap();
         let function = b.build(result).unwrap();
-        let compiled = PirFunctionCompiler::compile(&function).unwrap();
+        let compiled = CompiledFunction::compile(&function).unwrap();
         assert_eq!(
             compiled
                 .run_ir_values(&[IrValue::make_ubits(0, 0).unwrap()])
@@ -229,7 +225,7 @@ fn jit_compiles_builder_invokes_with_wide_aggregate_signatures() {
         .unwrap();
     entry.build_into_package(called, &mut package).unwrap();
     package.top = Some(("entry".to_string(), MemberType::Function));
-    let compiled = PirFunctionCompiler::compile_package(&package).unwrap();
+    let compiled = CompiledFunction::compile_package(&package).unwrap();
     let corners = bit_corners(width);
     for x in &corners {
         for y in &corners {
@@ -274,7 +270,7 @@ fn jit_compiles_builder_counted_for_with_wide_array_carry() {
             .unwrap();
         entry.build_into_package(result, &mut package).unwrap();
         package.top = Some(("entry".to_string(), MemberType::Function));
-        let compiled = PirFunctionCompiler::compile_package(&package).unwrap();
+        let compiled = CompiledFunction::compile_package(&package).unwrap();
         let corners = bit_corners(width);
         for (index, first) in corners.iter().enumerate() {
             let second = &corners[(index + 1) % corners.len()];
@@ -305,7 +301,7 @@ fn jit_compiles_builder_contracts_with_matching_structured_events() {
     let completed = b.after_all(&[checked, traced_again]).unwrap();
     let result = b.tuple(&[x, completed]).unwrap();
     let function = b.build(result).unwrap();
-    let compiled = PirFunctionCompiler::compile(&function).unwrap();
+    let compiled = CompiledFunction::compile(&function).unwrap();
     for x in bit_corners(129) {
         for okay in [false, true] {
             for emit in [false, true] {
@@ -363,7 +359,7 @@ fn jit_compiles_all_builder_extension_operations() {
         ];
         let result = b.tuple(&values).unwrap();
         let function = b.build(result).unwrap();
-        let compiled = PirFunctionCompiler::compile(&function).unwrap();
+        let compiled = CompiledFunction::compile(&function).unwrap();
         let corners = bit_corners(width);
         for (index, x) in corners.iter().enumerate() {
             let y = &corners[(index + 1) % corners.len()];

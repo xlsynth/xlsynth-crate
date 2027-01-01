@@ -3,7 +3,7 @@
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::{IrBits, IrValue};
-use xlsynth_pir_compiler::PirFunctionCompiler;
+use xlsynth_pir_compiler::CompiledFunction;
 
 /// Creates selectors with set bits on either side of native limb boundaries.
 fn selector(width: usize, set_bits: &[usize]) -> IrValue {
@@ -38,7 +38,7 @@ fn value_shapes(pattern: u8) -> Vec<IrValue> {
 fn assert_results(ir: &str, cases: Vec<(Vec<IrValue>, IrValue)>) {
     let package = Parser::new(ir).parse_and_validate_package().unwrap();
     let function = package.get_top_fn().unwrap();
-    let compiler = PirFunctionCompiler::compile_package(&package).unwrap();
+    let compiler = CompiledFunction::compile_package(&package).unwrap();
     for (args, expected) in cases {
         let FnEvalResult::Success(interpreted) = eval_fn_in_package(&package, function, &args)
         else {

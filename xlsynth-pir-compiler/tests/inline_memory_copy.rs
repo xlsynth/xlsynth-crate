@@ -2,7 +2,7 @@
 
 use cranelift_codegen::ir::{Opcode, types};
 use xlsynth_pir::ir_parser::Parser;
-use xlsynth_pir_compiler::{PirFunctionCompiler, lower_to_clif};
+use xlsynth_pir_compiler::{CompiledFunction, lower_to_clif};
 
 /// Include both full SIMD chunks and tails. The identity operation allows
 /// exact aliasing. Verify the stronger load-before-store invariant in CLIF.
@@ -44,7 +44,7 @@ fn f(x: bits[8][{bytes}] id=1) -> bits[8][{bytes}] {{
         }
         assert_eq!(calls, usize::from(bytes > 128));
         assert_eq!(vectors, if bytes <= 128 { bytes / 16 } else { 0 });
-        let compiler = PirFunctionCompiler::compile(f)?;
+        let compiler = CompiledFunction::compile(f)?;
         let mut source = (0..bytes as u8).collect::<Vec<_>>();
         let expected = source.clone();
         let mut output = vec![0xa5; bytes + 2];

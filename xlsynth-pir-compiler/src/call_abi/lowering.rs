@@ -162,7 +162,8 @@ impl PlannedFunction<'_> {
     ) -> Result<ComputedValue, CompilerError> {
         let native = self.abi.native();
         debug_assert!(!native.uses_pointer_table());
-        let layouts = &self.param_layouts;
+        let layouts = &self.abi.layouts().params;
+        let result_layout = &self.abi.layouts().result;
         if operands.len() != layouts.len() {
             return Err(CompilerError::InvalidFunction(
                 "internal call argument count mismatch".into(),
@@ -203,7 +204,7 @@ impl PlannedFunction<'_> {
         let output = if self.abi.uses_result_buffer() {
             let pointer = match site.and_then(|s| s.output_offset) {
                 Some(offset) => pointer_at_offset(builder, scratch, offset),
-                None if self.result_layout.byte_count() == 0 => {
+                None if result_layout.byte_count() == 0 => {
                     let ty = builder.func.dfg.value_type(scratch);
                     builder.ins().iconst(ty, 0)
                 }
@@ -240,11 +241,9 @@ impl PlannedFunction<'_> {
                 })
                 .collect::<Vec<_>>();
             let result = match output {
-                Some(ptr) => memo::Output::Buffer(ptr, self.result_layout.byte_count()),
+                Some(ptr) => memo::Output::Buffer(ptr, result_layout.byte_count()),
                 None => memo::Output::Scalar(
-                    self.result_layout
-                        .as_scalar()
-                        .expect("memoized scalar function"),
+                    result_layout.as_scalar().expect("memoized scalar function"),
                 ),
             };
             let scalar =
@@ -259,8 +258,8 @@ impl PlannedFunction<'_> {
         }
         let call = builder.ins().call(target, &args);
         Ok(match (output, &self.abi) {
-            (Some(_), _) if self.result_layout.byte_count() == 0 => {
-                zero_sized_computed_value(&self.result_layout)
+            (Some(_), _) if result_layout.byte_count() == 0 => {
+                zero_sized_computed_value(result_layout)
             }
             (Some(pointer), _) => ComputedValue::Address(pointer),
             (None, CallAbi::Block(_)) => ComputedValue::BlockResults(call),

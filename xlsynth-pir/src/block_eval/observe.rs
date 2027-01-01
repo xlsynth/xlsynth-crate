@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::block_eval_graph_builder::{NodeOrigin, Prepared};
+use super::BlockEvalPlan;
+use super::block_eval_graph_builder::NodeOrigin;
 use crate::IrValue;
 use crate::corners::{CornerEvent, FailureEvent};
 use crate::ir::NodeRef;
@@ -10,7 +11,7 @@ use crate::ir_eval::{BoolNodeEvent, EvalObserver, SelectEvent};
 /// instance.
 pub(super) struct BlockObserver<'a> {
     pub instance: &'a str,
-    pub prepared: &'a Prepared,
+    pub plan: &'a BlockEvalPlan,
     pub inner: &'a mut dyn EvalObserver,
 }
 
@@ -18,11 +19,11 @@ impl BlockObserver<'_> {
     /// Nested function callbacks use local refs and package IDs; only projected
     /// refs match both.
     fn origin(&self, node: NodeRef, text_id: usize) -> Option<&NodeOrigin> {
-        let graph = &self.prepared.body;
+        let graph = self.plan.function();
         if graph.nodes.get(node.index)?.text_id != text_id {
             return None;
         }
-        self.prepared.origins[node.index]
+        self.plan.origins[node.index]
             .as_ref()
             .filter(|o| &*o.instance == self.instance)
     }

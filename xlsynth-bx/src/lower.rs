@@ -2492,7 +2492,7 @@ mod tests {
     use xlsynth_pir::IrValue;
     use xlsynth_pir::ir::{MemberType, NodePayload, Type};
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
-    use xlsynth_pir_compiler::{ExecutionOptions, PirFunctionCompiler};
+    use xlsynth_pir_compiler::{CompiledFunction, ExecutionOptions};
 
     #[test]
     fn only_concrete_local_blocks_replace_a_linked_top() -> Result<(), String> {
@@ -2572,7 +2572,7 @@ pub fn run(enable: bool, x: u32, y: u32) -> u32 {
         });
         assert_eq!(label, Some("bx_check_2_returned_one"));
 
-        let jit = PirFunctionCompiler::compile_package_function(&package, &entry.name)
+        let jit = CompiledFunction::compile_package_function(&package, &entry.name)
             .map_err(|e| e.to_string())?;
         // A failure in the active arm precedes the discarded call. With the
         // arm inactive, the discarded call or the caller itself fails first.

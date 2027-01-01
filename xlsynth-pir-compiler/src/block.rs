@@ -34,17 +34,18 @@ use thiserror::Error;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
     BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockEvalGraph,
-    BlockEvalPlan, BlockEventLayout, BlockState, RegisterInit,
+    BlockEvalPlan, BlockEventLayout, BlockMetadata, BlockState, RegisterInit,
 };
 use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{self, NodeRef, Package};
 use xlsynth_pir::ir_eval;
 use xlsynth_pir::ir_utils::direct_function_references;
 
+use crate::call_abi::{BlockCallAbi, CallAbi};
 use crate::optimize::optimize_block_graphs_for_jit;
 use crate::{
-    AssumptionFailureKind, Body, CompilerError, EventKind, ExecutionContext, ExecutionOptions,
-    NativeValueLayout, NodeSchedule, PirFunctionCompiler,
+    AssumptionFailureKind, Body, CompiledCode, CompiledEntry, CompilerError, EventKind,
+    ExecutionContext, ExecutionOptions, NativeValueLayout, NodeSchedule,
 };
 
 /// An error preparing or evaluating a block, or compiling or calling native
@@ -162,23 +163,27 @@ impl BlockCompilation {
     /// callees.
     pub fn compile(mut self) -> Result<CompiledBlock, CompiledBlockError> {
         let LoweredBlockProgram { top, storage } = self.lower_blocks()?;
-        let compiler = PirFunctionCompiler::compile_body(
+        let CompiledEntry { code, abi } = CompiledCode::compile_body(
             Some(&self.package),
             Body::Block(&top),
             NodeSchedule::Interpreter,
         )?;
+        let CallAbi::Block(abi) = abi else {
+            unreachable!("compiled a block entry")
+        };
         // A successful idle tick can't have a write conflict on identical
         // inputs and state. Other sites may need to report events every tick.
-        let can_cache_idle_ticks = compiler
-            .metadata()
+        let can_cache_idle_ticks = code
+            .metadata
             .event_sites
             .iter()
             .all(|site| matches!(site.kind, EventKind::WriteConflict { .. }));
         Ok(CompiledBlock {
             can_cache_idle_ticks,
+            code,
+            abi,
+            metadata: self.plan.into_metadata(),
             storage,
-            plan: self.plan,
-            compiler,
         })
     }
 
@@ -252,8 +257,9 @@ impl BlockCompilation {
 /// Native code and interface shared by independent simulations of one block.
 pub struct CompiledBlock {
     can_cache_idle_ticks: bool,
-    plan: BlockEvalPlan<BlockEvalGraph>,
-    compiler: PirFunctionCompiler,
+    code: CompiledCode,
+    abi: BlockCallAbi,
+    metadata: BlockMetadata,
     storage: registers::Storage,
 }
 
@@ -268,35 +274,35 @@ impl CompiledBlock {
     /// The differential fuzzer checks this to catch a silent scalar fallback.
     #[doc(hidden)]
     pub fn batched_elements(&self) -> Option<usize> {
-        crate::batch::SUPPORTED.then_some(self.compiler.batched_sites)
+        crate::batch::SUPPORTED.then_some(self.code.batched_sites)
     }
 
     /// Number of call sites guarded by a previous-input comparison. The
     /// differential fuzzer checks that it actually exercises memoization.
     #[doc(hidden)]
     pub fn memoized_sites(&self) -> Option<usize> {
-        crate::batch::SUPPORTED.then_some(self.compiler.memoized_sites)
+        crate::batch::SUPPORTED.then_some(self.code.memoized_sites)
     }
 
     /// Data inputs in port order, including wired reset pins. The clock is
     /// implicit.
     pub fn inputs(&self) -> &[BlockEvalField] {
-        self.plan.inputs()
+        self.metadata.inputs()
     }
 
     /// Sampled outputs in port order.
     pub fn outputs(&self) -> &[BlockEvalField] {
-        self.plan.outputs()
+        self.metadata.outputs()
     }
 
     /// Registers in declaration order, followed by child instances in preorder.
     pub fn registers(&self) -> &[BlockEvalField] {
-        self.plan.registers()
+        self.metadata.registers()
     }
 
     /// Sets the register values before the first clock, independently of reset.
     pub fn initial_state(&self, init: RegisterInit) -> Result<BlockState, CompiledBlockError> {
-        Ok(self.plan.initial_state(init)?)
+        Ok(self.metadata.initial_state(init)?)
     }
 
     /// Executes one edge, collecting all traces and covers. Events respect
@@ -319,7 +325,7 @@ impl CompiledBlock {
         inputs: &[IrValue],
         options: ExecutionOptions,
     ) -> Result<BlockCycleResult, CompiledBlockError> {
-        self.plan.validate_state(state)?;
+        self.metadata.validate_state(state)?;
         let mut continuation = self.continuation_from_state(state, options)?;
         let events = continuation.tick(inputs)?;
         Ok(BlockCycleResult {
@@ -385,7 +391,7 @@ impl CompiledBlock {
         // Assertion and assumption failures precede conflicting writes, even
         // if the generated code observed the conflict first.
         let result = self
-            .plan
+            .metadata
             .check_events(assertions, assumptions, traces, covers)?;
         if let Some(conflict) = context.write_conflict() {
             return Err(BlockEvalError::ConflictingWrites {

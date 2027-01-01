@@ -10,7 +10,7 @@ use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_random::{
     DepletableBytes, OperationSet, RandomFnOptions, RandomOperation, StopPolicy, generate_package,
 };
-use xlsynth_pir_compiler::PirFunctionCompiler;
+use xlsynth_pir_compiler::CompiledFunction;
 
 fn options() -> RandomFnOptions {
     RandomFnOptions {
@@ -100,7 +100,7 @@ fuzz_target!(|data: &[u8]| {
     let package = &generated.package;
     let function = package.get_top_fn().expect("generated package has a top");
     let ir_text = package.to_string();
-    let compiler = PirFunctionCompiler::compile_package(package).unwrap_or_else(|error| {
+    let compiler = CompiledFunction::compile_package(package).unwrap_or_else(|error| {
         panic!("compiled-function compilation failed for generated IR:\n{ir_text}\n{error}")
     });
     for args in random_argument_sets(data, function) {

@@ -22,10 +22,18 @@ pub(super) enum CallAbi {
     Block(BlockCallAbi),
 }
 
+/// Storage layouts for marshalling one call's parameter list and result.
+/// A block's parameters include any state banks and its result packs ports.
+pub(super) struct CallLayouts {
+    pub params: Vec<NativeValueLayout>,
+    pub result: NativeValueLayout,
+}
+
 /// Parameter locations in PIR declaration order and the single function result.
 /// A tuple-valued function still has one result.
 pub(super) struct FunctionCallAbi {
     pub native: NativeCallAbi,
+    pub layouts: CallLayouts,
     pub parameters: Vec<InputLocation>,
     pub result: OutputLocation,
 }
@@ -33,6 +41,7 @@ pub(super) struct FunctionCallAbi {
 /// Port locations in declaration order and state in elaborated snapshot order.
 pub(super) struct BlockCallAbi {
     pub native: NativeCallAbi,
+    pub layouts: CallLayouts,
     pub input_ports: Vec<InputLocation>,
     pub output_ports: Vec<OutputLocation>,
     pub registers: Vec<RegisterStorage>,
@@ -175,6 +184,13 @@ pub(super) struct RegisterField {
 }
 
 impl CallAbi {
+    pub fn layouts(&self) -> &CallLayouts {
+        match self {
+            Self::Function(f) => &f.layouts,
+            Self::Block(b) => &b.layouts,
+        }
+    }
+
     pub fn native(&self) -> &NativeCallAbi {
         match self {
             Self::Function(f) => &f.native,
@@ -216,6 +232,17 @@ impl NativeArgument {
 }
 
 impl NativeCallAbi {
+    /// All external entries receive scratch, even when the slab is empty.
+    pub fn entry_scratch(&self) -> BufferRequirements {
+        self.arguments
+            .iter()
+            .find_map(|arg| match arg {
+                NativeArgument::Scratch(requirements) => Some(*requirements),
+                _ => None,
+            })
+            .expect("entry always receives scratch")
+    }
+
     pub fn uses_pointer_table(&self) -> bool {
         matches!(self.arguments.first(), Some(NativeArgument::InputTable(_)))
     }

@@ -4,8 +4,9 @@
 //! This runs once per compiled body, before any lowering trusts the indices.
 
 use super::{
-    ArgumentId, CallAbi, InputBuffer, InputLocation, InputSource, NativeArgument as Arg,
-    OutputDestination, OutputLocation, RegisterBufferLayout, RegisterField, RegisterStorage,
+    ArgumentId, BufferRequirements, CallAbi, InputBuffer, InputLocation, InputSource,
+    NativeArgument as Arg, NativeValueLayout, OutputDestination, OutputLocation,
+    RegisterBufferLayout, RegisterField, RegisterStorage,
 };
 
 impl CallAbi {
@@ -27,6 +28,10 @@ impl CallAbi {
             .count();
         let input_count =
             inputs + usize::from(in_place_count != 0) + usize::from(!registers.is_empty());
+        let params = &self.layouts().params;
+        if params.len() != input_count {
+            return Err("wrong number of input layouts".into());
+        }
         let mut args = native.arguments.as_slice();
         let table = if let [Arg::InputTable(entries), rest @ ..] = args {
             if entries.len() != input_count {
@@ -40,7 +45,7 @@ impl CallAbi {
 
         let mut state = None;
         let mut in_place = None;
-        for i in 0..input_count {
+        for (i, param) in params.iter().enumerate() {
             let id = ArgumentId(i);
             let (location, buffer) = if let Some(entries) = table {
                 (
@@ -56,7 +61,7 @@ impl CallAbi {
                 };
                 args = rest;
                 match arg {
-                    Arg::Scalar { source, .. } => {
+                    Arg::Scalar { source, layout } if param.as_scalar() == Some(*layout) => {
                         self.verify_input(i, *source, InputLocation::ByValue(id))?;
                         continue;
                     }
@@ -64,6 +69,13 @@ impl CallAbi {
                     _ => return Err(format!("expected data input at argument {i}")),
                 }
             };
+            let requirements = match buffer {
+                InputBuffer::Value { requirements, .. } => *requirements,
+                InputBuffer::CurrentState(bank) | InputBuffer::InPlace(bank) => bank.requirements,
+            };
+            if requirements != BufferRequirements::from(param) {
+                return Err(format!("inconsistent buffer layout at input {i}"));
+            }
             match buffer {
                 InputBuffer::Value { source, .. } => self.verify_input(i, *source, location)?,
                 InputBuffer::InPlace(bank) if in_place_count != 0 && i == inputs => {
@@ -124,11 +136,28 @@ impl CallAbi {
     /// Consume the result buffer, if present, and check every result slot.
     fn verify_results<'a>(&self, args: &'a [Arg], outputs: usize) -> Result<&'a [Arg], String> {
         let native = self.native();
+        let result = &self.layouts().result;
+        let block_fields = match (self, result) {
+            (Self::Function(_), _) => None,
+            (Self::Block(_), NativeValueLayout::Tuple { fields, .. })
+                if fields.len() == outputs =>
+            {
+                Some(fields)
+            }
+            _ => return Err("result layout does not match block ports".into()),
+        };
         let argument = ArgumentId(native.arguments.len() - args.len());
         match args {
-            [Arg::OutputBuffer { destination, .. }, rest @ ..]
-                if native.returns.is_empty() && matches!(self, Self::Function(_)) =>
-            {
+            [
+                Arg::OutputBuffer {
+                    destination,
+                    requirements,
+                },
+                rest @ ..,
+            ] if native.returns.is_empty() && matches!(self, Self::Function(_)) => {
+                if *requirements != BufferRequirements::from(result) {
+                    return Err("inconsistent result buffer layout".into());
+                }
                 self.verify_output(0, *destination, OutputLocation::ByPointer(argument))?;
                 Ok(rest)
             }
@@ -139,13 +168,13 @@ impl CallAbi {
                 },
                 rest @ ..,
             ] if native.returns.is_empty() && matches!(self, Self::Block(_)) => {
-                if fields.len() != outputs {
-                    return Err("wrong number of packed results".into());
+                if fields.len() != outputs || *requirements != BufferRequirements::from(result) {
+                    return Err("inconsistent packed result layout".into());
                 }
+                let layout = block_fields.ok_or("packed output requires a block")?;
                 for (i, field) in fields.iter().enumerate() {
-                    // A zero-sized field can begin at the end of the buffer.
-                    if field.offset > requirements.byte_count {
-                        return Err(format!("output {i} is outside the packed result"));
+                    if field.offset != layout[i].offset {
+                        return Err(format!("inconsistent packed offset for output {i}"));
                     }
                     self.verify_output(
                         i,
@@ -163,6 +192,10 @@ impl CallAbi {
                 && outputs <= 2 =>
             {
                 for (i, ret) in native.returns.iter().enumerate() {
+                    let layout = block_fields.map_or(result, |fields| &fields[i].layout);
+                    if layout.as_scalar() != Some(ret.layout) || ret.layout.bit_count == 0 {
+                        return Err(format!("inconsistent layout for native return {i}"));
+                    }
                     self.verify_output(i, ret.destination, OutputLocation::NativeReturnValue(i))?;
                 }
                 Ok(args)

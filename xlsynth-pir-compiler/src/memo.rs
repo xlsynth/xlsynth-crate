@@ -45,10 +45,11 @@ pub(super) fn plan(
         .values()
         .filter(|p| pure_leaf(p))
         .map(|p| {
-            let bytes = p
-                .param_layouts
+            let layouts = p.abi.layouts();
+            let bytes = layouts
+                .params
                 .iter()
-                .fold(p.result_layout.byte_count(), |sum, layout| {
+                .fold(layouts.result.byte_count(), |sum, layout| {
                     sum.saturating_add(layout.byte_count())
                 });
             (p.graph.name().to_owned(), (p.order.len(), bytes))
