@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Source spans let coverage and diagnostics track expressions through
+//! elaboration.
+
 use crate::ast::BinaryOp;
 use crate::ast::UnaryOp;
 use crate::lexer::Token;
@@ -64,56 +67,77 @@ pub enum SpannedExprKind {
 }
 
 impl SpannedExpr {
-    /// Visits every expression node so elaboration can rewrite names in place.
-    pub(crate) fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Self)) {
-        visit(self);
-        match &mut self.kind {
-            SpannedExprKind::Ident(_)
-            | SpannedExprKind::Literal(_)
-            | SpannedExprKind::UnsizedNumber(_)
-            | SpannedExprKind::UnbasedUnsized(_) => {
-                // Leaf expressions have no children.
-            }
-            SpannedExprKind::Call { args, .. } | SpannedExprKind::Concat(args) => {
-                for arg in args {
-                    arg.visit_mut(visit);
-                }
-            }
-            SpannedExprKind::Replicate { count, expr } => {
-                count.visit_mut(visit);
-                expr.visit_mut(visit);
-            }
-            SpannedExprKind::Cast { width, expr } => {
-                width.visit_mut(visit);
-                expr.visit_mut(visit);
-            }
-            SpannedExprKind::Index { expr, index } => {
-                expr.visit_mut(visit);
-                index.visit_mut(visit);
-            }
-            SpannedExprKind::Slice { expr, msb, lsb } => {
-                expr.visit_mut(visit);
-                msb.visit_mut(visit);
-                lsb.visit_mut(visit);
-            }
-            SpannedExprKind::IndexedSlice {
-                expr, base, width, ..
-            } => {
-                expr.visit_mut(visit);
-                base.visit_mut(visit);
-                width.visit_mut(visit);
-            }
-            SpannedExprKind::Binary { lhs, rhs, .. } => {
-                lhs.visit_mut(visit);
-                rhs.visit_mut(visit);
-            }
-            SpannedExprKind::Ternary { cond, t, f } => {
-                cond.visit_mut(visit);
-                t.visit_mut(visit);
-                f.visit_mut(visit);
-            }
-            SpannedExprKind::Unary { expr, .. } => expr.visit_mut(visit),
+    /// Move this subtree out for rewriting, leaving an unsized 'x in its place.
+    pub(crate) fn take(&mut self) -> Self {
+        Self {
+            span: self.span,
+            kind: std::mem::replace(&mut self.kind, SpannedExprKind::UnbasedUnsized(LogicBit::X)),
         }
+    }
+
+    /// Visit each node before descending into its possibly replaced children.
+    pub(crate) fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Self)) {
+        let Ok(()) = self.try_visit_mut(|node| {
+            visit(node);
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
+
+    /// Visit each node before its children without recursing on the host stack.
+    pub(crate) fn try_visit_mut<E>(
+        &mut self,
+        mut visit: impl FnMut(&mut Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            visit(node)?;
+            match &mut node.kind {
+                SpannedExprKind::Ident(_)
+                | SpannedExprKind::Literal(_)
+                | SpannedExprKind::UnsizedNumber(_)
+                | SpannedExprKind::UnbasedUnsized(_) => {
+                    // Leaf expressions have no children.
+                }
+                SpannedExprKind::Call { args, .. } | SpannedExprKind::Concat(args) => {
+                    pending.extend(args.iter_mut().rev());
+                }
+                SpannedExprKind::Replicate { count, expr } => {
+                    pending.push(expr);
+                    pending.push(count);
+                }
+                SpannedExprKind::Cast { width, expr } => {
+                    pending.push(expr);
+                    pending.push(width);
+                }
+                SpannedExprKind::Index { expr, index } => {
+                    pending.push(index);
+                    pending.push(expr);
+                }
+                SpannedExprKind::Slice { expr, msb, lsb } => {
+                    pending.push(lsb);
+                    pending.push(msb);
+                    pending.push(expr);
+                }
+                SpannedExprKind::IndexedSlice {
+                    expr, base, width, ..
+                } => {
+                    pending.push(width);
+                    pending.push(base);
+                    pending.push(expr);
+                }
+                SpannedExprKind::Binary { lhs, rhs, .. } => {
+                    pending.push(rhs);
+                    pending.push(lhs);
+                }
+                SpannedExprKind::Ternary { cond, t, f } => {
+                    pending.push(f);
+                    pending.push(t);
+                    pending.push(cond);
+                }
+                SpannedExprKind::Unary { expr, .. } => pending.push(expr),
+            }
+        }
+        Ok(())
     }
 
     pub fn shift_spans(&mut self, delta: usize) {
