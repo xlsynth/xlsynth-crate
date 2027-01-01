@@ -13,10 +13,11 @@
 use xlsynth_pir::ir::{self, NodeGraph, NodePayload, NodeRef, Type};
 use xlsynth_pir::{IrValue, ir_verify};
 
+pub(crate) mod conditional;
 mod eval;
 mod extensions;
 mod interval_set;
-mod ops;
+pub(crate) mod ops;
 mod policy;
 
 pub use crate::analysis::AnalysisError;
@@ -276,7 +277,7 @@ fn analyze_graph<'a>(
             values[reference.index] = Some(RangeValue::unknown(&node.ty));
             continue;
         }
-        let value = eval::evaluate(node, &values).map_err(|e| {
+        let value = eval::evaluate(node, |r| values.get(r.index)?.as_ref()).map_err(|e| {
             AnalysisError::new(format!(
                 "ranges for {} node id={} ({}): {e}",
                 graph.name,

@@ -10,14 +10,18 @@ use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
 use xlsynth_pir::ir_utils;
 
 /// Borrows an operand already evaluated in topological order.
-fn value_at(values: &[Option<RangeValue>], node: NodeRef) -> Result<&RangeValue, AnalysisError> {
-    values
-        .get(node.index)
-        .and_then(Option::as_ref)
+fn value_at<'a>(
+    values: impl Fn(NodeRef) -> Option<&'a RangeValue>,
+    node: NodeRef,
+) -> Result<&'a RangeValue, AnalysisError> {
+    values(node)
         .ok_or_else(|| AnalysisError::new(format!("missing range operand at index {}", node.index)))
 }
 
-fn bits_at(values: &[Option<RangeValue>], node: NodeRef) -> Result<&IntervalSet, AnalysisError> {
+fn bits_at<'a>(
+    values: impl Fn(NodeRef) -> Option<&'a RangeValue>,
+    node: NodeRef,
+) -> Result<&'a IntervalSet, AnalysisError> {
     value_at(values, node)?
         .as_bits()
         .ok_or_else(|| AnalysisError::new("range operand is not bits-typed"))
@@ -180,9 +184,9 @@ fn array_update(
 }
 
 /// Applies one operation to validated operand facts.
-pub(super) fn evaluate(
+pub(super) fn evaluate<'a>(
     node: &ir::Node,
-    values: &[Option<RangeValue>],
+    values: impl Fn(NodeRef) -> Option<&'a RangeValue> + Copy,
 ) -> Result<RangeValue, AnalysisError> {
     let width = node
         .ty

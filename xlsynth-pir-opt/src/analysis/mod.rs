@@ -6,6 +6,7 @@ use std::fmt;
 use xlsynth_pir::ir::{NodeGraph, NodeRef, Type};
 use xlsynth_pir::{ValueError, ir_utils, ir_verify};
 
+pub(crate) mod conditions;
 pub mod demanded_bits;
 pub mod ir_annotate_ranges;
 pub mod ir_bool_cones;

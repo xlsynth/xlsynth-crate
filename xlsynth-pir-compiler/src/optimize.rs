@@ -11,6 +11,7 @@ use xlsynth_pir::ir::{
     FileTable, Fn, MemberType, NodeGraph, NodePayload, NodeRef, Package, PackageMember,
 };
 use xlsynth_pir_opt::passes::arithmetic_narrowing::narrow_arithmetic;
+use xlsynth_pir_opt::passes::conditional_specialization::specialize_conditions;
 use xlsynth_pir_opt::passes::ir_form_maps::{form_maps_in_graph, is_map_candidate};
 use xlsynth_pir_opt::passes::loop_unrolling::unroll_counted_loops;
 use xlsynth_pir_opt::passes::simplify::{
@@ -146,8 +147,8 @@ pub(super) fn optimize_block_graphs_for_jit(
 
 const MAX_UNROLL_TRIP_COUNT: usize = 65_536;
 
-/// Narrow wide arithmetic after simplification exposes constants.
-/// Revisit the graph only when narrowing rewrites it.
+/// Run conditional specialization and narrowing after simplification
+/// exposes constants. Revisit the graph only when a pass rewrites it.
 fn optimize_local_graph(
     graph: &mut NodeGraph,
     params: &mut [NodeRef],
@@ -157,6 +158,9 @@ fn optimize_local_graph(
 ) {
     let is_pure = |name: &str| pure.contains(name);
     optimize_graph_with_pure_callees(graph, params, results, last_id, is_pure);
+    if specialize_conditions(graph, results) {
+        optimize_graph_with_pure_callees(graph, params, results, last_id, is_pure);
+    }
     if narrow_arithmetic(graph, params, results, last_id) {
         optimize_graph_with_pure_callees(graph, params, results, last_id, is_pure);
     }
