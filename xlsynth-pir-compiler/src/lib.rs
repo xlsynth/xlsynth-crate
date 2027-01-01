@@ -7,9 +7,9 @@
 pub mod aot;
 mod batch;
 mod call_abi;
+mod conditional_updates;
 mod function_inlining;
 mod fused_graph;
-mod guarded_updates;
 mod in_place_analysis;
 mod literals;
 mod memo;
@@ -2751,7 +2751,7 @@ fn lower_function(
         // Only the memory update is conditional.
         let (node, guard) = match function.op(*node_ref) {
             FusedOp::Pir { node, .. } => (node, None),
-            FusedOp::GuardedUpdate(write) => {
+            FusedOp::ConditionalUpdate(write) => {
                 let predicate = scalar_value_for(builder, &mut values, write.predicate)?;
                 let enabled = if write.when_true {
                     predicate
