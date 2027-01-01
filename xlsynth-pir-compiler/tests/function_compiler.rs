@@ -2865,6 +2865,24 @@ fn f(x: bits[129] id=1, start: bits[65] id=2, update: bits[8] id=3) -> bits[129]
 }
 
 #[test]
+fn wide_slice_update_clips_a_wider_replacement_to_the_destination() {
+    let ir = r#"package test
+
+fn f(x: bits[129] id=1, start: bits[8] id=2, update: bits[192] id=3) -> bits[129] {
+  ret updated: bits[129] = bit_slice_update(x, start, update, id=4)
+}
+"#;
+    let args = [0, 1, 63, 64, 127, 128, 129, 255].map(|start| {
+        vec![
+            wide_bits("bits[129]:0x1_1234_5678_9abc_def0_fedc_ba98_7654_3210"),
+            bits(8, start),
+            wide_bits("bits[192]:0xaaaa_bbbb_cccc_dddd_1111_2222_3333_4444_5555_6666_7777_8888"),
+        ]
+    });
+    assert_matches_evaluator(ir, &args);
+}
+
+#[test]
 fn scalar_slice_update_checks_the_full_start_before_truncating() {
     let ir = r#"package test
 
