@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub struct Output<W: u32> {
+    out_valid: bool,
+    out: bits[W],
+}
+
+// Bedrock br_delay_deskew. The announcement leads its word by one cycle.
+// Capture every announcement, including bubbles. Data never waits for a clock.
+pub block br_delay_deskew<W: u32>(clk, in_valid_next: bool, in: bits[W]) -> Output<W> {
+    const_assert!(W >= 1);
+    reg valid_q: bool;
+    valid_q := in_valid_next;
+    Output<W> { out_valid: valid_q, out: in }
+}
+
+#[test]
+block announcements_lead_their_words() {
+    reg valid_next: bool;
+    reg data: u8;
+    let ports = br_delay_deskew(valid_next, data);
+
+    // No reset: only the data output is defined before the first edge.
+    valid_next := true;
+    data := u8:0x12;
+    assert_eq(ports.out, u8:0x12);
+    tick!();
+    valid_next := false;
+    data := u8:0x34;
+    assert_eq(ports.out_valid, true);
+    assert_eq(ports.out, u8:0x34);
+    tick!();
+    valid_next := true;
+    data := u8:0x56;
+    assert_eq(ports.out_valid, false);
+    assert_eq(ports.out, u8:0x56);
+    tick!();
+    data := u8:0x78;
+    assert_eq(ports.out_valid, true);
+    assert_eq(ports.out, u8:0x78);
+}
+
+// Only the proof harness takes an initial edge. Both unreset registers
+// sample that edge's arbitrary announcement and every subsequent one.
+#[invariant]
+block previous_announcement(clk, rst, in_valid_next: bool, in: u8) -> bool {
+    reg expected: bool;
+    expected := in_valid_next;
+    let ports = br_delay_deskew(in_valid_next, in);
+    assert!(ports.out == in, "data_bypass");
+    ports.out_valid == expected
+}

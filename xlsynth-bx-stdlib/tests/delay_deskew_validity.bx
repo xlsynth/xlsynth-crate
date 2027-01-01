@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use delay_deskew_block::{Output, br_delay_deskew};
+
+// A source announces each word one cycle before driving it. The proof-only
+// reset selects one initial sampling edge, not a reset value: both the
+// source data and the deskew valid bit capture their inputs on that edge.
+pub block skewed_source(clk, rst, valid: bool, data: u8) -> Output<8> {
+    reg word: u8;
+    word := data;
+    let ports = br_delay_deskew(valid, word);
+    ports
+}
+
+prove_validity!(skewed_source, {
+    data when valid,
+    out.out when out.out_valid,
+});

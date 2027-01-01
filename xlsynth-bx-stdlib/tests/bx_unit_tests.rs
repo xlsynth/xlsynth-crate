@@ -135,6 +135,11 @@ fn delay_lines_bypass_and_reset_during_traffic() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
+fn delay_deskew_aligns_early_valid_with_live_data() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests_at_path(xlsynth_bx_stdlib::delay_deskew_block_path())
+}
+
+#[test]
 fn delay_shift_reg_shifts_the_new_load() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests("delay_shift_reg_test")
 }

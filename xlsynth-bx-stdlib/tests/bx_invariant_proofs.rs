@@ -349,6 +349,20 @@ fn delay_taps_follow_the_input_history() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn delay_deskew_registers_only_the_announcement() -> Result<(), Box<dyn Error>> {
+    prove_invariants_at_path(
+        xlsynth_bx_stdlib::delay_deskew_block_path(),
+        &["previous_announcement"],
+        NonZeroUsize::MIN,
+    )?;
+    prove_validity(
+        "delay_deskew_validity",
+        &["skewed_source"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn delay_shift_reg_tracks_loads_and_shifts() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "delay_shift_reg_invariant",
