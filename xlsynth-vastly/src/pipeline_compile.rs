@@ -516,6 +516,8 @@ fn collect_state_regs(stmt: &Stmt, out: &mut BTreeSet<String>) {
             }
         }
         Stmt::NbaAssign { lhs, .. } => {
+            // Even a write selecting no bits can read the register on its
+            // RHS. A standalone block needs its initial value in scope.
             out.insert(lhs.base().to_owned());
         }
         Stmt::Display { .. } => {}

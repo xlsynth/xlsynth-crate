@@ -346,7 +346,7 @@ impl<'a> InstanceScope<'a> {
 
     fn qualify_lhs(&self, lhs: &mut Lhs) {
         let base = match lhs {
-            Lhs::Ident(base) => base,
+            Lhs::Ident(base) | Lhs::OutOfBounds { base, .. } => base,
             Lhs::Index { base, index } => {
                 self.qualify_expr(index);
                 base

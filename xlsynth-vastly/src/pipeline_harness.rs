@@ -441,8 +441,9 @@ fn prepare_coverage(
             SpannedExprKind::Literal(_)
                 | SpannedExprKind::UnsizedNumber(_)
                 | SpannedExprKind::UnbasedUnsized(_)
-        ) {
-            skip_toggles.insert(a.lhs_base().to_string());
+        ) && let Some(base) = a.lhs.driven_base()
+        {
+            skip_toggles.insert(base.to_owned());
         }
     }
     for function in m.combo.functions.values() {

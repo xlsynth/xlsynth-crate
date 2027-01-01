@@ -1184,6 +1184,26 @@ endmodule"#;
 }
 
 #[test]
+fn signed_negative_prefix_does_not_drive_a_packed_part_select() {
+    // IEEE 1800-2023 §§7.4.5, 11.5.1 and 11.8.1. The second index
+    // selects row 3 as unsigned and no row as signed -1.
+    let rtl = r#"module writes(output wire [1:0][3:0][3:0] d);
+  assign d[1] = 16'h1234;
+  assign d[0][2:0] = 12'h567;
+  assign d[0][3][3] = 1'b0;
+  assign d[0][3][0] = 1'b0;
+  assign d[0][2'b11][2:1] = 2'b11;
+  assign d[0][2'sb11][2:1] = d[1][0][1:0];
+endmodule"#;
+    let module = compile_combo_module(rtl).unwrap();
+    // The invalid write reads d but drives no bits, so it cannot form
+    // a feedback loop or conflict with the unsigned write.
+    let plan = plan_combo_eval(&module).unwrap();
+    let out = eval_combo(&module, &plan, &BTreeMap::new()).unwrap();
+    assert_eq!(out["d"].to_u64_if_known(), Some(0x1234_6567));
+}
+
+#[test]
 fn oob_rhs_index_read_returns_x_for_bitvector() {
     let dut = r#"
 module oob_rhs_bitvector(

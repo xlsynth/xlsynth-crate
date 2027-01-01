@@ -39,10 +39,9 @@ pub struct ComboEvalPlan {
 pub fn plan_combo_eval(m: &CompiledComboModule) -> Result<ComboEvalPlan> {
     let mut lhs_to_idxs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, a) in m.assigns.iter().enumerate() {
-        lhs_to_idxs
-            .entry(a.lhs_base().to_string())
-            .or_default()
-            .push(i);
+        if let Some(base) = a.lhs.driven_base() {
+            lhs_to_idxs.entry(base.to_owned()).or_default().push(i);
+        }
     }
     let mut const_env = Env::new();
     for (name, value) in &m.consts {
@@ -362,6 +361,7 @@ pub(crate) fn select_write(
     mut coverage: Option<&mut FunctionCoverage<'_>>,
 ) -> Result<WriteSelection> {
     Ok(match lhs {
+        Lhs::OutOfBounds { width, .. } => WriteSelection::OutOfBounds(*width),
         Lhs::Ident(_) => WriteSelection::Bits {
             offset: 0,
             width: info.width,
@@ -441,6 +441,7 @@ fn static_written_bits(
     consts: &Env,
 ) -> Result<Vec<u32>> {
     match lhs {
+        Lhs::OutOfBounds { .. } => Ok(Vec::new()),
         Lhs::Ident(_) => Ok((0..info.width).collect()),
         Lhs::Index { index, .. } => {
             let Some(index_u) = eval_static_index(index, consts)? else {

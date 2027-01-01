@@ -1676,9 +1676,17 @@ impl<'a> Parser<'a> {
             self.expect(TokKind::LBracket)?;
             let first = self.parse_expr_until(&[TokKind::Colon, TokKind::RBracket])?;
             if *self.cur() == TokKind::Colon {
+                // Each prefix is a self-determined array index, including
+                // its sign (IEEE 1800-2023 §§11.5.1 and 11.8.1).
                 let indices = indices
                     .iter()
-                    .map(|index| self.eval_const_u32(index))
+                    .map(|index| {
+                        self.eval_const_expr_value(index, None)?
+                            .to_zero_based_index()
+                            .ok_or_else(|| {
+                                Error::Parse("expected known index before part-select".into())
+                            })
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 self.bump();
                 let lsb = self.parse_expr_until(&[TokKind::RBracket])?;

@@ -332,7 +332,7 @@ pub(crate) fn rewrite_packed_spanned_expr(
 
 pub fn rewrite_packed_lhs(lhs: Lhs, decls: &BTreeMap<String, DeclInfo>) -> Result<Lhs> {
     match lhs {
-        Lhs::Ident(_) => Ok(lhs),
+        Lhs::Ident(_) | Lhs::OutOfBounds { .. } => Ok(lhs),
         Lhs::Index { base, index } => Ok(Lhs::Index {
             base,
             index: rewrite_packed_expr(index, decls)?,
@@ -363,8 +363,13 @@ pub fn rewrite_packed_lhs(lhs: Lhs, decls: &BTreeMap<String, DeclInfo>) -> Resul
                     |a, n| add_expr(a, literal_u32(n)),
                 )
             } else {
-                // Check each endpoint in its own dimension before flattening,
-                // so an invalid write cannot spill into an adjacent row.
+                // An invalid prefix selects no bits (IEEE 1800-2023 §§7.4.5
+                // and 11.5.1). Use row zero only to validate the endpoints
+                // and determine the RHS width in that case.
+                let in_bounds = packed_index_selection_if_in_bounds(info, &indices)?.is_some();
+                if !in_bounds {
+                    indices.fill(0);
+                }
                 let mut endpoint = |bound: &Expr| {
                     let index = eval_ast(bound, &crate::Env::new(), None)?
                         .to_u32_if_known()
@@ -378,7 +383,14 @@ pub fn rewrite_packed_lhs(lhs: Lhs, decls: &BTreeMap<String, DeclInfo>) -> Resul
                 };
                 let (hi, width) = endpoint(&msb)?;
                 let (lo, _) = endpoint(&lsb)?;
-                (literal_u32(hi + width - 1), literal_u32(lo))
+                let hi = hi + width - 1;
+                if !in_bounds {
+                    return Ok(Lhs::OutOfBounds {
+                        base,
+                        width: hi.checked_sub(lo).map(|n| n + 1),
+                    });
+                }
+                (literal_u32(hi), literal_u32(lo))
             };
             Ok(Lhs::Slice {
                 base,

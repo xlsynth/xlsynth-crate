@@ -640,9 +640,12 @@ fn reject_clock_sensitive_outputs(
     let locals = BTreeMap::new();
     for &index in &plan.assign_order {
         let assign = &module.combo.assigns[index];
+        let Some(base) = assign.lhs.driven_base() else {
+            continue;
+        };
         for expr in std::iter::once(&assign.rhs).chain(assign.lhs.selectors()) {
             if analyzer.expr_depends_on_clock(expr, &locals)? {
-                analyzer.sensitive.insert(assign.lhs_base());
+                analyzer.sensitive.insert(base);
                 break;
             }
         }
