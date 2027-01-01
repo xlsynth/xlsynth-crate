@@ -7,12 +7,11 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use xlsynth_pir::ir::{NodePayload, NodeRef, Type};
-use xlsynth_pir::ir_utils::is_observable_effect_root;
+use xlsynth_pir::ir::{NodeRef, Type};
 
-use crate::fused_graph::{FusedGraph, update_source};
-use crate::in_place_analysis::{borrowed_operands, last_reads};
-use crate::{CompilerError, NativeValueLayout, NodeSchedule, needs_materialized_destination};
+use crate::fused_graph::FusedGraph;
+use crate::in_place_analysis::last_reads;
+use crate::{CompilerError, NativeValueLayout, NodeSchedule};
 
 /// Max-heap priority among nodes whose hard dependencies have been met.
 #[derive(Clone, Copy, PartialEq, Eq, Ord, PartialOrd)]
@@ -94,8 +93,8 @@ pub(super) fn schedule(
     let mut seen = vec![usize::MAX; graph.len()];
     let track_storage = !matches!(schedule, NodeSchedule::ScalarOnly)
         && order.iter().any(|&n| {
-            let node = graph.get_node(n);
-            matches!(node.ty, Type::Array(_)) || update_source(node).is_some()
+            let op = graph.op(n);
+            matches!(op.ty(), Type::Array(_)) || op.in_place_update_operand().is_some()
         });
     let last = if track_storage {
         last_reads(graph, &order)
@@ -104,53 +103,40 @@ pub(super) fn schedule(
     };
     for (pos, &n) in order.iter().enumerate() {
         positions[n.index] = pos;
-        let node = graph.get_node(n);
-        uses[pos].scalar = matches!(node.ty, Type::Bits(0..=64));
+        let op = graph.op(n);
+        uses[pos].scalar = matches!(op.ty(), Type::Bits(0..=64));
         // The initial order is topological. Inspect each view once even if
         // many updates read the same select with a large list of arms.
-        uses[pos].borrows_storage = track_storage && !borrowed_operands(node).is_empty();
+        uses[pos].borrows_storage = track_storage && !op.borrowed_operands().is_empty();
         if track_storage
-            && matches!(node.ty, Type::Array(_))
+            && matches!(op.ty(), Type::Array(_))
             && last[n.index].pos < order.len()
             && !graph.has_destination(n)
+            && op.needs_destination_buffer()
         {
-            let layout = NativeValueLayout::from_type(&node.ty)?;
-            if needs_materialized_destination(node, &layout)
-                || matches!(
-                    node.payload,
-                    NodePayload::Invoke { .. } | NodePayload::Map { .. }
-                )
-            {
-                uses[pos].bytes = layout.byte_count();
-            }
+            uses[pos].bytes = NativeValueLayout::from_type(op.ty())?.byte_count();
         }
         if track_storage
-            && let Some(source) = update_source(node)
+            && let Some(source) = op.in_place_update_operand()
             && !graph.has_destination(n)
             && !graph.has_destination(source)
             // Delaying writes through borrowed wide views can extend many
             // live ranges even when the underlying register cannot be reused.
-            && (!matches!(node.payload, NodePayload::BitSliceUpdate { .. })
+            && (!matches!(op.ty(), Type::Bits(_))
                 || !uses[positions[source.index]].borrows_storage)
             && last[source.index].pos < order.len()
-            && !matches!(
-                graph.get_node(source).payload,
-                NodePayload::Param
-                    | NodePayload::InputPort { .. }
-                    | NodePayload::RegisterRead { .. }
-                    | NodePayload::Literal(_)
-            )
+            && !graph.op(source).is_input_or_literal()
         {
             writer[source.index] = Some(pos);
-            dag[pos].copy_bytes = NativeValueLayout::from_type(&node.ty)?.byte_count();
+            dag[pos].copy_bytes = NativeValueLayout::from_type(op.ty())?.byte_count();
         }
     }
 
     let mut effect = None;
     for (pos, &n) in order.iter().enumerate() {
-        let node = graph.get_node(n);
+        let op = graph.op(n);
         let view = uses[pos].borrows_storage;
-        for arg in graph.operands(n) {
+        for arg in op.operands() {
             if seen[arg.index] == pos {
                 continue;
             }
@@ -162,12 +148,12 @@ pub(super) fn schedule(
             dag[pos].scalar_operands += usize::from(usage.scalar);
             // A deferred load may happen later than the view itself. A new
             // order can change its last consumer, so this is only a hint.
-            let reader =
-                if view && matches!(graph.get_node(arg).ty, Type::Array(_) | Type::Bits(65..)) {
-                    last[n.index].pos
-                } else {
-                    pos
-                };
+            let reader = if view && matches!(graph.op(arg).ty(), Type::Array(_) | Type::Bits(65..))
+            {
+                last[n.index].pos
+            } else {
+                pos
+            };
             if reader >= order.len() {
                 continue;
             }
@@ -185,7 +171,7 @@ pub(super) fn schedule(
             }
         }
         if matches!(schedule, NodeSchedule::Interpreter)
-            && is_observable_effect_root(&node.payload)
+            && op.is_side_effecting()
             && let Some(prev) = effect.replace(pos)
         {
             dag[prev].successors.push(pos);
@@ -202,12 +188,9 @@ pub(super) fn schedule(
             // Delay an array update whose only reader constructs a result.
             // Its scratch slot can then serve other fields first.
             if usage.bytes != 0
-                && update_source(graph.get_node(order[pos])).is_some()
+                && graph.op(order[pos]).in_place_update_operand().is_some()
                 && graph.has_destination(order[user])
-                && matches!(
-                    graph.get_node(order[user]).payload,
-                    NodePayload::Tuple(_) | NodePayload::Array(_)
-                )
+                && graph.op(order[user]).is_aggregate_constructor()
             {
                 dag[pos].new_buffer = usage.bytes;
             }

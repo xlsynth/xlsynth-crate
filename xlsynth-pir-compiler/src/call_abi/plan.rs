@@ -4,7 +4,7 @@
 //! native role and returns the corresponding logical location.
 
 use std::collections::HashMap;
-use xlsynth_pir::ir::{NodePayload, NodeRef};
+use xlsynth_pir::ir::NodeRef;
 
 use super::{
     ArgumentId, BlockCallAbi, BufferRequirements, CallAbi, FunctionCallAbi, InputBuffer,
@@ -45,12 +45,9 @@ impl Convention {
             scratch: needs_scratch.then_some(scratch),
             context: has_events,
         };
-        for &node in order {
-            let target = match &graph.get_node(node).payload {
-                NodePayload::Invoke { to_apply, .. }
-                | NodePayload::Map { to_apply, .. }
-                | NodePayload::CountedFor { body: to_apply, .. } => to_apply,
-                _ => continue,
+        for &node_ref in order {
+            let Some(target) = graph.op(node_ref).callee_name() else {
+                continue;
             };
             for arg in &callees[target].abi.native().arguments {
                 match arg {

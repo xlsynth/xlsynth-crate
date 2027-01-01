@@ -198,9 +198,11 @@ construct an output tuple or array so other fields can be ready first.
 It then favors operations that free more scalar temporaries.
 
 Before scheduling, the compiler builds a `FusedGraph` for each body.
-A fused operation keeps the node ID of its result. Scheduling, liveness
-analysis, and code generation use its selected operands, including the
-predicate of a conditional write. Intermediate results remain scheduled
+Each `FusedOp` keeps the node ID of its result and describes its operands,
+including the predicate of a conditional write. The scheduler and in-place
+analysis use the operation's storage requirements, borrowed operands and
+read timing to decide when storage can be reused. The emitter matches the
+operation to generate code. Intermediate results remain scheduled
 if another operation still needs them. The original PIR stays unchanged.
 
 The compiler recognizes both a select between an update and its source

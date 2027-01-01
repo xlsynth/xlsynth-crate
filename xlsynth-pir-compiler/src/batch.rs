@@ -6,6 +6,7 @@ mod columns;
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::fused_graph::FusedOp;
 use crate::{CompilerError, PirModule, PlannedFunction, PlannedFunctions, comparison};
 use cranelift_codegen::ir::{AbiParam, FuncRef, Function, InstBuilder, Signature, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -198,11 +199,13 @@ fn iter_batchable_maps<'a>(
     plan: &'a PlannedFunction<'_>,
 ) -> impl Iterator<Item = (NodeRef, &'a str, usize)> {
     plan.order.iter().filter_map(|&node| {
-        let P::Map { to_apply, .. } = &plan.graph.get_node(node).payload else {
+        let FusedOp::Pir { node: map, .. } = plan.graph.op(node) else {
             return None;
         };
-        get_batchable_map_length(&plan.graph.get_node(node).ty)
-            .map(|len| (node, to_apply.as_str(), len))
+        let P::Map { to_apply, .. } = &map.payload else {
+            return None;
+        };
+        get_batchable_map_length(&map.ty).map(|len| (node, to_apply.as_str(), len))
     })
 }
 

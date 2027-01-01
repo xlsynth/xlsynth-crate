@@ -6,11 +6,11 @@
 use std::collections::HashMap;
 use std::num::NonZeroU8;
 
+use crate::fused_graph::FusedOp;
 use cranelift_codegen::ir::{InstBuilder, MemFlags, Value, condcodes::IntCC, types};
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::FunctionBuilder;
 use xlsynth_pir::ir::{NodePayload, Type};
-use xlsynth_pir::ir_utils::is_observable_effect_root;
 
 use crate::{
     CompilerError, PlannedFunction, PlannedFunctions, ScalarLayout, batch,
@@ -59,10 +59,13 @@ pub(super) fn plan(
     let mut sites = 0;
     // Assign storage in evaluation order so the budget is deterministic.
     for &node in &cycle.order {
-        let (callee, count) = match &cycle.graph.get_node(node).payload {
+        let FusedOp::Pir { node: call, .. } = cycle.graph.op(node) else {
+            continue;
+        };
+        let (callee, count) = match &call.payload {
             NodePayload::Invoke { to_apply, .. } => (to_apply, 1),
             NodePayload::Map { to_apply, .. } if kernels.contains(to_apply) => {
-                let Type::Array(ty) = cycle.graph.get_node_ty(node) else {
+                let Type::Array(ty) = &call.ty else {
                     continue;
                 };
                 if !(batch::LANES..=MAX_GROUPS * batch::LANES).contains(&ty.element_count) {
@@ -110,14 +113,14 @@ fn pure_leaf(p: &PlannedFunction<'_>) -> bool {
         && p.event_sites.is_empty()
         && graph
             .return_node()
-            .is_some_and(|n| matches!(graph.get_node_ty(n), Type::Bits(1..)))
+            .is_some_and(|n| matches!(graph.op(n).ty(), Type::Bits(1..)))
         && graph
             .params()
             .iter()
-            .all(|&n| matches!(graph.get_node_ty(n), Type::Bits(1..)))
+            .all(|&n| matches!(graph.op(n).ty(), Type::Bits(1..)))
         && p.order.iter().all(|&r| {
-            let n = graph.get_node(r);
-            matches!(n.ty, Type::Bits(_)) && !is_observable_effect_root(&n.payload)
+            let op = graph.op(r);
+            matches!(op.ty(), Type::Bits(_)) && !op.is_side_effecting()
         })
 }
 

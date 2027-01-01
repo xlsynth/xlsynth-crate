@@ -4,13 +4,10 @@
 //! operand. No physical offsets are assigned here.
 
 use std::collections::HashMap;
-use xlsynth_pir::ir::{Binop, Node, NodePayload, NodeRef, Type, Unop};
+use xlsynth_pir::ir::NodeRef;
 
-use crate::fused_graph::{FusedGraph, update_source};
-use crate::{
-    BufferRequirements, CallScratchPlan, CompilerError, NativeValueLayout,
-    aliased_storage_operands, needs_materialized_destination,
-};
+use crate::fused_graph::{FusedGraph, FusedOp};
+use crate::{BufferRequirements, CallScratchPlan, CompilerError, NativeValueLayout};
 
 /// Constructors preload scalar views before their first store. A slot
 /// whose final use is such a preload may also serve as that constructor's
@@ -30,24 +27,6 @@ impl LastRead {
     }
 }
 
-/// A scalar select, gate or identity materializes its operands immediately.
-/// Other views can defer the load through subsequent users.
-pub(super) fn borrowed_operands(node: &Node) -> Vec<NodeRef> {
-    if matches!(node.ty, Type::Bits(0..=64))
-        && matches!(
-            node.payload,
-            NodePayload::Sel { .. }
-                | NodePayload::PrioritySel { .. }
-                | NodePayload::Binop(Binop::Gate, _, _)
-                | NodePayload::Unop(Unop::Identity, _)
-        )
-    {
-        Vec::new()
-    } else {
-        aliased_storage_operands(&node.payload)
-    }
-}
-
 /// Last position that might read each value's backing storage. A projection
 /// can outlive the node producing the address, including when its result is
 /// a deferred scalar load. Propagate end positions through views backwards
@@ -60,15 +39,13 @@ pub(super) fn last_reads(graph: &FusedGraph<'_>, order: &[NodeRef]) -> Vec<LastR
         last[ret.index] = LastRead::at(order.len());
     }
     for (pos, &n) in order.iter().enumerate().rev() {
-        let node = graph.get_node(n);
-        let payload = &node.payload;
+        let op = graph.op(n);
         last[n.index] = last[n.index].max(LastRead::at(pos));
-        let preloads = matches!(payload, NodePayload::Tuple(_) | NodePayload::Array(_));
-        for arg in graph.operands(n) {
-            let through_store = !preloads || !matches!(graph.get_node(arg).ty, Type::Bits(0..=64));
+        for arg in op.operands() {
+            let through_store = !op.reads_operand_before_writing_destination(arg);
             last[arg.index] = last[arg.index].max(LastRead { pos, through_store });
         }
-        for arg in borrowed_operands(node) {
+        for arg in op.borrowed_operands() {
             last[arg.index] = last[arg.index].max(last[n.index]);
         }
     }
@@ -77,20 +54,12 @@ pub(super) fn last_reads(graph: &FusedGraph<'_>, order: &[NodeRef]) -> Vec<LastR
 
 /// A projection can borrow a subarray of one scratch allocation. To allow
 /// a write through a view, every alternative must have the same owner.
-fn view_owner(payload: &NodePayload, owners: &[Option<NodeRef>]) -> Option<NodeRef> {
-    match payload {
-        // A disabled gate points at the shared zero buffer.
-        NodePayload::Binop(Binop::Gate, _, _) => None,
-        // Indices affect the address but never own the result's storage.
-        NodePayload::ArrayIndex { array, .. } => owners[array.index],
-        _ => {
-            let mut inputs = aliased_storage_operands(payload).into_iter();
-            let owner = owners[inputs.next()?.index]?;
-            inputs
-                .all(|arg| owners[arg.index] == Some(owner))
-                .then_some(owner)
-        }
-    }
+fn view_owner(op: FusedOp<'_>, owners: &[Option<NodeRef>]) -> Option<NodeRef> {
+    let mut inputs = op.storage_sources().into_iter();
+    let owner = owners[inputs.next()?.index]?;
+    inputs
+        .all(|arg| owners[arg.index] == Some(owner))
+        .then_some(owner)
 }
 
 /// Storage requirements indexed by node, before scratch offsets are assigned.
@@ -117,8 +86,8 @@ pub(super) fn analyze(
     // This lets a chain consume a projection without losing its true owner.
     let mut owners = vec![None; graph.len()];
     for (pos, &n) in order.iter().enumerate() {
-        let node = graph.get_node(n);
-        let layout = NativeValueLayout::from_type(&node.ty)?;
+        let op = graph.op(n);
+        let layout = NativeValueLayout::from_type(op.ty())?;
         let bytes = layout.byte_count();
         if calls.contains_key(&n) {
             if bytes == 0 {
@@ -129,14 +98,14 @@ pub(super) fn analyze(
                 // call.
                 last[n.index] = LastRead::at(pos);
             }
-        } else if graph.has_destination(n) || !needs_materialized_destination(node, &layout) {
+        } else if graph.has_destination(n) || !op.needs_destination_buffer() {
             if !graph.has_destination(n) && layout.is_memory_backed() {
-                owners[n.index] = view_owner(&node.payload, &owners);
+                owners[n.index] = view_owner(op, &owners);
             }
             continue;
         }
         if bytes != 0
-            && let Some(source) = update_source(node)
+            && let Some(source) = op.in_place_update_operand()
             && let Some(owner) = owners[source.index]
             && last[owner.index].pos == pos
         {

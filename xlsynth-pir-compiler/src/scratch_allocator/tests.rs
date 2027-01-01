@@ -8,6 +8,7 @@ use xlsynth_pir::ir::NodePayload;
 use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::ir_parser::Parser;
 
+use crate::fused_graph::FusedOp;
 use crate::{Body, NodeSchedule, PirFunctionCompiler, plan_reachable_functions};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -636,10 +637,14 @@ top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> 
             for &n in &plan.order {
                 let id = body.get_node(n).text_id;
                 assert!(!matches!(id, 8 | 10 | 13 | 14), "unfused node {id}");
-                assert_eq!(plan.graph.guard(n).is_some(), matches!(id, 9 | 11));
+                let op = plan.graph.op(n);
+                assert_eq!(
+                    matches!(op, FusedOp::GuardedUpdate(_)),
+                    matches!(id, 9 | 11)
+                );
                 // Every effective operand, including the predicate, must
                 // precede its user. Neither spelling needs the hold read.
-                let args = plan.graph.operands(n);
+                let args = op.operands();
                 for arg in &args {
                     assert!(scheduled.contains(arg), "missing dependency for {id}");
                 }
@@ -650,6 +655,9 @@ top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> 
                     assert_eq!(ids, [2, 3, 5, 7]);
                 }
                 if let Some(&source) = plan.scratch_plan.reuse.get(&n) {
+                    assert_eq!(op.in_place_update_operand(), Some(source));
+                    assert!(op.needs_destination_buffer());
+                    assert!(op.borrowed_operands().is_empty());
                     reuse.push((id, body.get_node(source).text_id));
                 }
             }
@@ -700,10 +708,11 @@ top fn f(x: bits[1] id=5, p: bits[1] id=6) -> bits[1][2] {
     let schedule = NodeSchedule::PressureAware;
     let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
     let graph = &planned.plans["f"].graph;
-    assert_eq!(
-        graph.guard(f.ret_node_ref.unwrap()),
-        Some((f.params[1], true))
-    );
+    let FusedOp::GuardedUpdate(write) = graph.op(f.ret_node_ref.unwrap()) else {
+        panic!("expected guarded array update");
+    };
+    assert_eq!(write.predicate, f.params[1]);
+    assert!(write.when_true);
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
     for p in [false, true] {
         let args = [IrValue::bool(false), IrValue::bool(p)];
@@ -782,7 +791,7 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[8] id=3, j: bits[8] id=4, p: 
     let body = Body::Function(f);
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     let plan = &planned.plans["f"];
-    assert!(plan.order.iter().all(|&n| plan.graph.guard(n).is_none()));
+    assert!(!plan.graph.has_fusions());
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
     for p in [false, true] {
         let args = [
@@ -821,8 +830,15 @@ top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8], bits[8][2]) {
     let body = Body::Function(f);
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     let plan = &planned.plans["f"];
-    assert!(plan.order.iter().any(|&n| body.get_node(n).text_id == 5));
-    assert!(plan.order.iter().any(|&n| plan.graph.guard(n).is_some()));
+    let result = plan.graph.op(f.ret_node_ref.unwrap());
+    let operands = result.operands();
+    let &[previous, changed] = operands.as_slice() else {
+        panic!("expected a tuple containing the previous value and updated array");
+    };
+    assert!(plan.order.contains(&previous));
+    assert!(matches!(plan.graph.op(changed), FusedOp::GuardedUpdate(_)));
+    assert!(result.reads_operand_before_writing_destination(previous));
+    assert!(!result.reads_operand_before_writing_destination(changed));
     assert!(plan.scratch_plan.reuse.is_empty());
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
     for p in [false, true] {
@@ -864,11 +880,11 @@ top fn f(old: bits[129] id=1, i: bits[8] id=2, p: bits[1] id=3, v: bits[1] id=4)
         let schedule = NodeSchedule::PressureAware;
         let planned = plan_reachable_functions(Some(&optimized), body, schedule)?;
         let graph = &planned.plans["f"].graph;
-        assert_eq!(
-            graph.guard(top.ret_node_ref.unwrap()),
-            Some((top.params[2], when_true)),
-            "{select}"
-        );
+        let FusedOp::GuardedUpdate(write) = graph.op(top.ret_node_ref.unwrap()) else {
+            panic!("expected guarded bit-slice update for {select}");
+        };
+        assert_eq!(write.predicate, top.params[2], "{select}");
+        assert_eq!(write.when_true, when_true, "{select}");
         let compiler = PirFunctionCompiler::compile_body(Some(&optimized), body, schedule)?;
         for i in [63, 64, 128, 129] {
             for p in [false, true] {
@@ -905,7 +921,10 @@ top fn f(x: bits[137] id=1, i: bits[65] id=2, p: bits[1] id=3, v: bits[71] id=4)
     let body = Body::Function(f);
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::PressureAware)?;
     let plan = &planned.plans["f"];
-    assert!(plan.graph.guard(f.ret_node_ref.unwrap()).is_some());
+    assert!(matches!(
+        plan.graph.op(f.ret_node_ref.unwrap()),
+        FusedOp::GuardedUpdate(_)
+    ));
     assert_eq!(planned.scratch_byte_count, 0);
     let compiler =
         PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::PressureAware)?;
