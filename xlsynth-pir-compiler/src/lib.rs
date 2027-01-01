@@ -53,8 +53,8 @@ use xlsynth_pir::{IrBits, IrValue};
 pub use xlsynth_pir_compiler_runtime::{
     AssertionFailure, AssumptionFailure, AssumptionFailureKind, CompiledEntrypoint,
     CompiledFunctionMetadata, CoverCount, EventKind, EventSiteMetadata, ExecutionContext,
-    ExecutionOptions, ExecutionResult, RawExecutionContext, TraceMessage, TraceTupleFieldLayout,
-    TraceValueLayout, WideBinaryOp, WideUnaryOp,
+    ExecutionOptions, ExecutionResult, RawExecutionContext, ScratchBuffer, TraceMessage,
+    TraceTupleFieldLayout, TraceValueLayout, WideBinaryOp, WideUnaryOp,
 };
 use xlsynth_pir_compiler_runtime::{
     native_ranges_overlap, xlsynth_pir_record_assert, xlsynth_pir_record_cover_predicate,
@@ -789,22 +789,15 @@ impl PirFunctionCompiler {
         output: *mut u8,
         context: &mut ExecutionContext<'_>,
     ) -> Result<(), CompilerError> {
-        debug_assert!(self.scratch_alignment <= std::mem::align_of::<u64>());
-        let mut scratch_words =
-            vec![0u64; self.scratch_byte_count.div_ceil(std::mem::size_of::<u64>())];
-        let scratch = if scratch_words.is_empty() {
-            ptr::null_mut()
-        } else {
-            scratch_words.as_mut_ptr().cast::<u8>()
-        };
-        // SAFETY: the caller upholds the native argument/result contract; the
-        // scratch vector is aligned and remains alive for this call.
+        let mut scratch = ScratchBuffer::new(self.scratch_byte_count);
+        // SAFETY: the caller upholds the native argument and result contract.
+        // This scratch allocation is aligned and live for the whole call.
         unsafe {
             self.run_native_with_scratch_and_context(
                 inputs,
                 output,
-                scratch,
-                scratch_words.len() * std::mem::size_of::<u64>(),
+                scratch.as_mut_ptr(),
+                scratch.byte_count(),
                 context,
             )
         }
@@ -816,7 +809,7 @@ impl PirFunctionCompiler {
     /// This is the allocation-free execution entrypoint for repeated calls.
     /// A nonempty scratch buffer must have at least
     /// [`Self::scratch_byte_count`] bytes and satisfy
-    /// [`Self::scratch_alignment`].
+    /// [`Self::scratch_alignment`]. [`ScratchBuffer`] provides this alignment.
     ///
     /// # Safety
     ///
@@ -2049,25 +2042,29 @@ impl ScratchPlan {
             for operand in operands {
                 let layout = NativeValueLayout::from_type(&graph.get_node(*operand).ty)?;
                 if matches!(layout, NativeValueLayout::Scalar(_)) {
-                    byte_count = align_up(byte_count, layout.alignment())?;
-                    scalar_operand_offsets.push(Some(byte_count));
-                    byte_count = byte_count.checked_add(layout.byte_count()).ok_or_else(|| {
-                        CompilerError::UnsupportedType("trace scratch size overflow".into())
-                    })?;
-                    alignment = alignment.max(layout.alignment());
+                    scalar_operand_offsets.push(Some(reserve_scratch_region(
+                        &mut byte_count,
+                        &mut alignment,
+                        layout.byte_count(),
+                        layout.alignment(),
+                        "trace scratch size overflow",
+                    )?));
                 } else {
                     scalar_operand_offsets.push(None);
                 }
             }
-            let pointer_alignment = std::mem::align_of::<*const u8>();
-            byte_count = align_up(byte_count, pointer_alignment)?;
-            let pointer_array_offset = byte_count;
-            byte_count = byte_count
-                .checked_add(operands.len() * std::mem::size_of::<*const u8>())
-                .ok_or_else(|| {
-                    CompilerError::UnsupportedType("trace pointer size overflow".into())
-                })?;
-            alignment = alignment.max(pointer_alignment);
+            let pointer_array_offset = reserve_scratch_region(
+                &mut byte_count,
+                &mut alignment,
+                operands
+                    .len()
+                    .checked_mul(size_of::<*const u8>())
+                    .ok_or_else(|| {
+                        CompilerError::UnsupportedType("trace pointer size overflow".into())
+                    })?,
+                std::mem::align_of::<*const u8>(),
+                "trace pointer size overflow",
+            )?;
             trace_sites.insert(
                 *node_ref,
                 TraceScratchPlan {
@@ -2083,24 +2080,23 @@ impl ScratchPlan {
                 else {
                     continue;
                 };
-                byte_count = align_up(byte_count, std::mem::align_of::<u64>())?;
-                runtime_scalar_offsets.insert(*node_ref, byte_count);
-                byte_count = byte_count
-                    .checked_add(std::mem::size_of::<u64>())
-                    .ok_or_else(|| {
-                        CompilerError::UnsupportedType("runtime scratch size overflow".into())
-                    })?;
-                alignment = alignment.max(std::mem::align_of::<u64>());
+                let offset = reserve_scratch_region(
+                    &mut byte_count,
+                    &mut alignment,
+                    size_of::<u64>(),
+                    std::mem::align_of::<u64>(),
+                    "runtime scratch size overflow",
+                )?;
+                runtime_scalar_offsets.insert(*node_ref, offset);
             }
             for offset in &mut runtime_temporary_offsets {
-                byte_count = align_up(byte_count, std::mem::align_of::<u64>())?;
-                *offset = Some(byte_count);
-                byte_count = byte_count
-                    .checked_add(std::mem::size_of::<u64>())
-                    .ok_or_else(|| {
-                        CompilerError::UnsupportedType("runtime temporary size overflow".into())
-                    })?;
-                alignment = alignment.max(std::mem::align_of::<u64>());
+                *offset = Some(reserve_scratch_region(
+                    &mut byte_count,
+                    &mut alignment,
+                    size_of::<u64>(),
+                    std::mem::align_of::<u64>(),
+                    "runtime temporary size overflow",
+                )?);
             }
         }
         // Invokes and maps in one body execute serially. A pointer-table call's
@@ -2344,6 +2340,7 @@ impl ScratchPlan {
     }
 }
 
+/// Reserve one independent buffer without changing its internal value layout.
 fn reserve_scratch_region(
     byte_count: &mut usize,
     alignment: &mut usize,
@@ -2351,6 +2348,8 @@ fn reserve_scratch_region(
     region_alignment: usize,
     overflow_message: &'static str,
 ) -> Result<usize, CompilerError> {
+    let region_alignment =
+        scratch_allocator::required_alignment(region_byte_count, region_alignment);
     *byte_count = align_up(*byte_count, region_alignment)?;
     let offset = *byte_count;
     *byte_count = byte_count
@@ -2415,12 +2414,13 @@ fn reserve_gate_zero_storage(
     if gate_zero_byte_count == 0 {
         return Ok((None, 0));
     }
-    *byte_count = align_up(*byte_count, gate_zero_alignment)?;
-    let offset = *byte_count;
-    *byte_count = (*byte_count)
-        .checked_add(gate_zero_byte_count)
-        .ok_or_else(|| CompilerError::UnsupportedType("gate zero scratch size overflow".into()))?;
-    *alignment = (*alignment).max(gate_zero_alignment);
+    let offset = reserve_scratch_region(
+        byte_count,
+        alignment,
+        gate_zero_byte_count,
+        gate_zero_alignment,
+        "gate zero scratch size overflow",
+    )?;
     Ok((Some(offset), gate_zero_byte_count))
 }
 

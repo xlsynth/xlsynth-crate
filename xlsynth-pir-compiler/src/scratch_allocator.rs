@@ -11,7 +11,15 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use xlsynth_pir::ir::NodeRef;
 
 use crate::in_place_analysis::{LastRead, ReusePlan};
-use crate::{CallScratchPlan, CompilerError, reserve_scratch_region};
+use crate::{CallScratchPlan, CompilerError, ScratchBuffer, reserve_scratch_region};
+
+/// Align each independent scratch buffer to the next power of two up to
+/// the width of an inline vector copy. Always honor the native alignment.
+pub(super) fn required_alignment(size: usize, native: usize) -> usize {
+    size.clamp(1, ScratchBuffer::ALIGNMENT)
+        .next_power_of_two()
+        .max(native)
+}
 
 /// Non-overlapping intervals can reuse a slot. Active slots expire in
 /// last-use order. Free slots are grouped by alignment and sorted by size
@@ -71,7 +79,7 @@ pub(super) fn assign(
             continue;
         };
         let size = requirements.byte_count;
-        let align = requirements.alignment;
+        let align = required_alignment(size, requirements.alignment);
         let (capacity, offset) = if let Some(slot) = pool.take(pos, size, align) {
             *alignment = (*alignment).max(align);
             slot

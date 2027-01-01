@@ -136,7 +136,7 @@ impl CallAbiBuilder<'_> {
 impl CallAbi {
     /// Memoization appends persistent bytes to the entry's scratch allocation
     /// after target-specific batch kernels have been selected.
-    pub fn set_entry_scratch_size(&mut self, byte_count: usize) {
+    pub fn set_entry_scratch(&mut self, scratch: BufferRequirements) {
         let native = match self {
             Self::Function(f) => &mut f.native,
             Self::Block(b) => &mut b.native,
@@ -148,7 +148,7 @@ impl CallAbi {
         else {
             unreachable!("entry always receives scratch")
         };
-        requirements.byte_count = byte_count;
+        *requirements = scratch;
     }
 }
 

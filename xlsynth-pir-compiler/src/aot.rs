@@ -1815,7 +1815,7 @@ fn render_runner_items(
 #[allow(unused_imports)]
 use xlsynth_pir_compiler_runtime::{{
     AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
-    ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
+    ExecutionContext, RawExecutionContext, ScratchBuffer, TraceTupleFieldLayout, TraceValueLayout,
     xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
     xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
     xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
@@ -1849,7 +1849,7 @@ static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
 
 /// Reusable runner for the generated native AOT entrypoint.
 pub struct Runner {{
-    scratch: Vec<u64>,
+    scratch: ScratchBuffer,
     context: ExecutionContext<'static>,
 }}
 
@@ -1857,13 +1857,13 @@ impl Runner {{
     /// Creates a runner with reusable scratch storage and an event collector.
     pub fn new() -> Result<Self, RunError> {{
         ensure_runtime_symbols_linked();
-        if SCRATCH_ALIGNMENT > std::mem::align_of::<u64>() {{
+        if SCRATCH_ALIGNMENT > ScratchBuffer::ALIGNMENT {{
             return Err(RunError(format!(
                 "unsupported AOT scratch alignment: {{SCRATCH_ALIGNMENT}}"
             )));
         }}
         Ok(Self {{
-            scratch: vec![0u64; SCRATCH_BYTE_COUNT.div_ceil(std::mem::size_of::<u64>())],
+            scratch: ScratchBuffer::new(SCRATCH_BYTE_COUNT),
             context: ExecutionContext::new(&*FUNCTION_METADATA),
         }})
     }}
@@ -1875,14 +1875,9 @@ impl Runner {{
         options: ExecutionOptions,
     ) {{
         self.context.clear_with_options(options);
-        let scratch = if self.scratch.is_empty() {{
-            std::ptr::null_mut()
-        }} else {{
-            self.scratch.as_mut_ptr().cast::<u8>()
-        }};
         let mut raw_context = self.context.raw_context();
         unsafe {{
-            linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
+            linked_entrypoint(inputs.as_ptr(), output, self.scratch.as_mut_ptr(), &mut raw_context);
         }}
     }}
 

@@ -6,7 +6,8 @@ use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::{IrBits, IrValue};
 use xlsynth_pir_compiler::{
     CompilerError, ExecutionContext, ExecutionOptions, NativeTupleFieldLayout, NativeValueLayout,
-    PirFunctionCompiler, ScalarLayout, WideBitsLayout, lower_package_to_clif, lower_to_clif,
+    PirFunctionCompiler, ScalarLayout, ScratchBuffer, WideBitsLayout, lower_package_to_clif,
+    lower_to_clif,
 };
 
 fn compile(ir: &str) -> PirFunctionCompiler {
@@ -1776,15 +1777,15 @@ fn intermediate_array_construction_uses_scratch_storage() {
     let compiler = compile(
         r#"package test
 
-fn f(x: bits[8] id=1, y: bits[8] id=2, index: bits[2] id=3) -> bits[8] {
-  made: bits[8][2] = array(x, y, id=4)
+fn f(x: bits[8] id=1, y: bits[8] id=2, index: bits[4] id=3) -> bits[8] {
+  made: bits[8][9] = array(x, y, x, x, x, x, x, x, y, id=4)
   ret selected: bits[8] = array_index(made, indices=[index], id=5)
 }
 "#,
     );
     assert_eq!(compiler.run_u64(&[7, 13, 0]).expect("execute"), 7);
     assert_eq!(compiler.run_u64(&[7, 13, 1]).expect("execute"), 13);
-    assert_eq!(compiler.run_u64(&[7, 13, 3]).expect("execute"), 13);
+    assert_eq!(compiler.run_u64(&[7, 13, 15]).expect("execute"), 13);
 
     let x: u8 = 7;
     let y: u8 = 13;
@@ -1795,14 +1796,11 @@ fn f(x: bits[8] id=1, y: bits[8] id=2, index: bits[2] id=3) -> bits[8] {
         std::ptr::from_ref(&y).cast::<u8>(),
         std::ptr::from_ref(&index).cast::<u8>(),
     ];
-    let mut scratch = vec![
-        0u64;
-        compiler
-            .scratch_byte_count()
-            .div_ceil(std::mem::size_of::<u64>())
-    ];
-    assert!(compiler.scratch_byte_count() > 0);
-    assert!(compiler.scratch_alignment() <= std::mem::align_of::<u64>());
+    // Align the start of the nine-byte temporary without padding its elements.
+    assert_eq!(compiler.scratch_byte_count(), 9);
+    assert_eq!(compiler.scratch_alignment(), 16);
+    let mut scratch = ScratchBuffer::new(compiler.scratch_byte_count());
+    assert!((scratch.as_mut_ptr() as usize).is_multiple_of(compiler.scratch_alignment()));
     // SAFETY: all values use their native scalar layouts, and `scratch` is
     // sufficiently sized and aligned for the published scratch requirement.
     unsafe {
@@ -1810,8 +1808,8 @@ fn f(x: bits[8] id=1, y: bits[8] id=2, index: bits[2] id=3) -> bits[8] {
             .run_native_with_scratch(
                 &inputs,
                 std::ptr::from_mut(&mut output).cast(),
-                scratch.as_mut_ptr().cast(),
-                scratch.len() * std::mem::size_of::<u64>(),
+                scratch.as_mut_ptr(),
+                scratch.byte_count(),
             )
             .expect("execution with caller-owned scratch should succeed");
     }

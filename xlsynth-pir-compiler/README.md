@@ -189,6 +189,16 @@ share argument staging space. Call results and other local temporaries can
 reuse the same slot when their lifetimes do not overlap. The convenience
 method `step` creates a new continuation for each call.
 
+Each independent scratch slot requires the next power-of-two alignment for its size,
+up to 16 bytes, or the native alignment if greater. A 7-byte temporary
+requires 8-byte alignment and a 9-byte temporary requires 16-byte alignment.
+The allocator only reuses slots that satisfy this requirement. In-place
+updates to tuple fields and array elements keep their native offsets and
+may have weaker alignment than the slot base.
+
+Callers providing their own scratch can use `ScratchBuffer::new(compiler.scratch_byte_count())` or allocate
+storage respecting `compiler.scratch_alignment()`.
+
 The scheduler uses one priority queue for scratch space and scalar register
 pressure. It tries to schedule readers before an array update or a wide
 bit-slice update. When updates compete, it prefers to copy the smaller
