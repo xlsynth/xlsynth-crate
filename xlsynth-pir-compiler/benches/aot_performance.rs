@@ -5,30 +5,15 @@ use std::time::Duration;
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use xlsynth_pir::ir_parser::Parser;
-use xlsynth_pir_compiler::{ExecutionContext, ExecutionOptions, PirFunctionCompiler};
+use xlsynth_pir_compiler::{
+    ExecutionContext, ExecutionOptions, PirFunctionCompiler, ScratchBuffer,
+};
 
 fn compile_top(ir_text: &str) -> PirFunctionCompiler {
     let package = Parser::new(ir_text)
         .parse_and_validate_package()
         .expect("benchmark IR should parse and validate");
     PirFunctionCompiler::compile_package(&package).expect("benchmark IR should compile")
-}
-
-fn scratch_storage(compiler: &PirFunctionCompiler) -> Vec<u64> {
-    vec![
-        0;
-        compiler
-            .scratch_byte_count()
-            .div_ceil(std::mem::size_of::<u64>())
-    ]
-}
-
-fn scratch_pointer(scratch: &mut [u64]) -> *mut u8 {
-    if scratch.is_empty() {
-        ptr::null_mut()
-    } else {
-        scratch.as_mut_ptr().cast::<u8>()
-    }
 }
 
 fn bench_no_event_run(c: &mut Criterion) {
@@ -50,8 +35,7 @@ top fn f(x: bits[32] id=1, y: bits[32] id=2) -> bits[32] {
         ptr::from_ref(&y).cast::<u8>(),
     ];
     let mut output = 0u32;
-    let mut scratch = scratch_storage(&compiler);
-    let scratch_bytes = scratch.len() * std::mem::size_of::<u64>();
+    let mut scratch = ScratchBuffer::new(compiler.scratch_byte_count());
     let mut context =
         ExecutionContext::new_with_options(compiler.metadata(), ExecutionOptions::NO_EVENTS);
 
@@ -65,8 +49,8 @@ top fn f(x: bits[32] id=1, y: bits[32] id=2) -> bits[32] {
                     .run_native_with_scratch_and_context(
                         black_box(inputs.as_slice()),
                         ptr::from_mut(&mut output).cast(),
-                        scratch_pointer(&mut scratch),
-                        scratch_bytes,
+                        scratch.as_mut_ptr(),
+                        scratch.byte_count(),
                         &mut context,
                     )
                     .expect("benchmark execution should succeed");
@@ -99,8 +83,7 @@ top fn f(x: bits[32] id=1, y: bits[32] id=2, emit: bits[1] id=3) -> bits[32] {
         ptr::from_ref(&emit).cast::<u8>(),
     ];
     let mut output = 0u32;
-    let mut scratch = scratch_storage(&compiler);
-    let scratch_bytes = scratch.len() * std::mem::size_of::<u64>();
+    let mut scratch = ScratchBuffer::new(compiler.scratch_byte_count());
     let mut context =
         ExecutionContext::new_with_options(compiler.metadata(), ExecutionOptions::NO_EVENTS);
 
@@ -114,8 +97,8 @@ top fn f(x: bits[32] id=1, y: bits[32] id=2, emit: bits[1] id=3) -> bits[32] {
                     .run_native_with_scratch_and_context(
                         black_box(inputs.as_slice()),
                         ptr::from_mut(&mut output).cast(),
-                        scratch_pointer(&mut scratch),
-                        scratch_bytes,
+                        scratch.as_mut_ptr(),
+                        scratch.byte_count(),
                         &mut context,
                     )
                     .expect("benchmark execution should succeed");
@@ -134,8 +117,8 @@ top fn f(x: bits[32] id=1, y: bits[32] id=2, emit: bits[1] id=3) -> bits[32] {
                     .run_native_with_scratch_and_context(
                         black_box(inputs.as_slice()),
                         ptr::from_mut(&mut output).cast(),
-                        scratch_pointer(&mut scratch),
-                        scratch_bytes,
+                        scratch.as_mut_ptr(),
+                        scratch.byte_count(),
                         &mut context,
                     )
                     .expect("benchmark execution should succeed");

@@ -137,7 +137,7 @@ pub mod native_aot_tests {
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
             AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
-            ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
+            ExecutionContext, RawExecutionContext, ScratchBuffer, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
@@ -171,7 +171,7 @@ pub mod native_aot_tests {
 
         /// Reusable runner for the generated native AOT entrypoint.
         pub struct Runner {
-            scratch: Vec<u64>,
+            scratch: ScratchBuffer,
             context: ExecutionContext<'static>,
         }
 
@@ -179,13 +179,13 @@ pub mod native_aot_tests {
             /// Creates a runner with reusable scratch storage and an event collector.
             pub fn new() -> Result<Self, RunError> {
                 ensure_runtime_symbols_linked();
-                if SCRATCH_ALIGNMENT > std::mem::align_of::<u64>() {
+                if SCRATCH_ALIGNMENT > ScratchBuffer::ALIGNMENT {
                     return Err(RunError(format!(
                         "unsupported AOT scratch alignment: {SCRATCH_ALIGNMENT}"
                     )));
                 }
                 Ok(Self {
-                    scratch: vec![0u64; SCRATCH_BYTE_COUNT.div_ceil(std::mem::size_of::<u64>())],
+                    scratch: ScratchBuffer::new(SCRATCH_BYTE_COUNT),
                     context: ExecutionContext::new(&*FUNCTION_METADATA),
                 })
             }
@@ -197,14 +197,9 @@ pub mod native_aot_tests {
                 options: ExecutionOptions,
             ) {
                 self.context.clear_with_options(options);
-                let scratch = if self.scratch.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    self.scratch.as_mut_ptr().cast::<u8>()
-                };
                 let mut raw_context = self.context.raw_context();
                 unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
+                    linked_entrypoint(inputs.as_ptr(), output, self.scratch.as_mut_ptr(), &mut raw_context);
                 }
             }
 
@@ -288,7 +283,7 @@ pub mod native_aot_tests {
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
             AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
-            ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
+            ExecutionContext, RawExecutionContext, ScratchBuffer, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
@@ -322,7 +317,7 @@ pub mod native_aot_tests {
 
         /// Reusable runner for the generated native AOT entrypoint.
         pub struct Runner {
-            scratch: Vec<u64>,
+            scratch: ScratchBuffer,
             context: ExecutionContext<'static>,
         }
 
@@ -330,13 +325,13 @@ pub mod native_aot_tests {
             /// Creates a runner with reusable scratch storage and an event collector.
             pub fn new() -> Result<Self, RunError> {
                 ensure_runtime_symbols_linked();
-                if SCRATCH_ALIGNMENT > std::mem::align_of::<u64>() {
+                if SCRATCH_ALIGNMENT > ScratchBuffer::ALIGNMENT {
                     return Err(RunError(format!(
                         "unsupported AOT scratch alignment: {SCRATCH_ALIGNMENT}"
                     )));
                 }
                 Ok(Self {
-                    scratch: vec![0u64; SCRATCH_BYTE_COUNT.div_ceil(std::mem::size_of::<u64>())],
+                    scratch: ScratchBuffer::new(SCRATCH_BYTE_COUNT),
                     context: ExecutionContext::new(&*FUNCTION_METADATA),
                 })
             }
@@ -348,14 +343,9 @@ pub mod native_aot_tests {
                 options: ExecutionOptions,
             ) {
                 self.context.clear_with_options(options);
-                let scratch = if self.scratch.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    self.scratch.as_mut_ptr().cast::<u8>()
-                };
                 let mut raw_context = self.context.raw_context();
                 unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
+                    linked_entrypoint(inputs.as_ptr(), output, self.scratch.as_mut_ptr(), &mut raw_context);
                 }
             }
 
@@ -439,7 +429,7 @@ pub mod native_aot_tests {
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
             AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
-            ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
+            ExecutionContext, RawExecutionContext, ScratchBuffer, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
@@ -456,7 +446,7 @@ pub mod native_aot_tests {
         }
 
         const SCRATCH_BYTE_COUNT: usize = 2;
-        const SCRATCH_ALIGNMENT: usize = 1;
+        const SCRATCH_ALIGNMENT: usize = 2;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -473,7 +463,7 @@ pub mod native_aot_tests {
 
         /// Reusable runner for the generated native AOT entrypoint.
         pub struct Runner {
-            scratch: Vec<u64>,
+            scratch: ScratchBuffer,
             context: ExecutionContext<'static>,
         }
 
@@ -481,13 +471,13 @@ pub mod native_aot_tests {
             /// Creates a runner with reusable scratch storage and an event collector.
             pub fn new() -> Result<Self, RunError> {
                 ensure_runtime_symbols_linked();
-                if SCRATCH_ALIGNMENT > std::mem::align_of::<u64>() {
+                if SCRATCH_ALIGNMENT > ScratchBuffer::ALIGNMENT {
                     return Err(RunError(format!(
                         "unsupported AOT scratch alignment: {SCRATCH_ALIGNMENT}"
                     )));
                 }
                 Ok(Self {
-                    scratch: vec![0u64; SCRATCH_BYTE_COUNT.div_ceil(std::mem::size_of::<u64>())],
+                    scratch: ScratchBuffer::new(SCRATCH_BYTE_COUNT),
                     context: ExecutionContext::new(&*FUNCTION_METADATA),
                 })
             }
@@ -499,14 +489,9 @@ pub mod native_aot_tests {
                 options: ExecutionOptions,
             ) {
                 self.context.clear_with_options(options);
-                let scratch = if self.scratch.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    self.scratch.as_mut_ptr().cast::<u8>()
-                };
                 let mut raw_context = self.context.raw_context();
                 unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
+                    linked_entrypoint(inputs.as_ptr(), output, self.scratch.as_mut_ptr(), &mut raw_context);
                 }
             }
 
@@ -590,7 +575,7 @@ pub mod native_aot_tests {
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
             AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
-            ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
+            ExecutionContext, RawExecutionContext, ScratchBuffer, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
@@ -624,7 +609,7 @@ pub mod native_aot_tests {
 
         /// Reusable runner for the generated native AOT entrypoint.
         pub struct Runner {
-            scratch: Vec<u64>,
+            scratch: ScratchBuffer,
             context: ExecutionContext<'static>,
         }
 
@@ -632,13 +617,13 @@ pub mod native_aot_tests {
             /// Creates a runner with reusable scratch storage and an event collector.
             pub fn new() -> Result<Self, RunError> {
                 ensure_runtime_symbols_linked();
-                if SCRATCH_ALIGNMENT > std::mem::align_of::<u64>() {
+                if SCRATCH_ALIGNMENT > ScratchBuffer::ALIGNMENT {
                     return Err(RunError(format!(
                         "unsupported AOT scratch alignment: {SCRATCH_ALIGNMENT}"
                     )));
                 }
                 Ok(Self {
-                    scratch: vec![0u64; SCRATCH_BYTE_COUNT.div_ceil(std::mem::size_of::<u64>())],
+                    scratch: ScratchBuffer::new(SCRATCH_BYTE_COUNT),
                     context: ExecutionContext::new(&*FUNCTION_METADATA),
                 })
             }
@@ -650,14 +635,9 @@ pub mod native_aot_tests {
                 options: ExecutionOptions,
             ) {
                 self.context.clear_with_options(options);
-                let scratch = if self.scratch.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    self.scratch.as_mut_ptr().cast::<u8>()
-                };
                 let mut raw_context = self.context.raw_context();
                 unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
+                    linked_entrypoint(inputs.as_ptr(), output, self.scratch.as_mut_ptr(), &mut raw_context);
                 }
             }
 
@@ -741,7 +721,7 @@ pub mod native_aot_tests {
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
             AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
-            ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
+            ExecutionContext, RawExecutionContext, ScratchBuffer, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
@@ -775,7 +755,7 @@ pub mod native_aot_tests {
 
         /// Reusable runner for the generated native AOT entrypoint.
         pub struct Runner {
-            scratch: Vec<u64>,
+            scratch: ScratchBuffer,
             context: ExecutionContext<'static>,
         }
 
@@ -783,13 +763,13 @@ pub mod native_aot_tests {
             /// Creates a runner with reusable scratch storage and an event collector.
             pub fn new() -> Result<Self, RunError> {
                 ensure_runtime_symbols_linked();
-                if SCRATCH_ALIGNMENT > std::mem::align_of::<u64>() {
+                if SCRATCH_ALIGNMENT > ScratchBuffer::ALIGNMENT {
                     return Err(RunError(format!(
                         "unsupported AOT scratch alignment: {SCRATCH_ALIGNMENT}"
                     )));
                 }
                 Ok(Self {
-                    scratch: vec![0u64; SCRATCH_BYTE_COUNT.div_ceil(std::mem::size_of::<u64>())],
+                    scratch: ScratchBuffer::new(SCRATCH_BYTE_COUNT),
                     context: ExecutionContext::new(&*FUNCTION_METADATA),
                 })
             }
@@ -801,14 +781,9 @@ pub mod native_aot_tests {
                 options: ExecutionOptions,
             ) {
                 self.context.clear_with_options(options);
-                let scratch = if self.scratch.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    self.scratch.as_mut_ptr().cast::<u8>()
-                };
                 let mut raw_context = self.context.raw_context();
                 unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
+                    linked_entrypoint(inputs.as_ptr(), output, self.scratch.as_mut_ptr(), &mut raw_context);
                 }
             }
 
@@ -892,7 +867,7 @@ pub mod native_aot_tests {
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
             AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
-            ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
+            ExecutionContext, RawExecutionContext, ScratchBuffer, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
@@ -908,8 +883,8 @@ pub mod native_aot_tests {
             );
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 40;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 48;
+        const SCRATCH_ALIGNMENT: usize = 16;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![EventSiteMetadata { node_text_id: 7, kind: EventKind::Cover, label: Some("accepted".to_string()), message: None, format: None, verbosity: 0, operand_layouts: vec![] }, EventSiteMetadata { node_text_id: 8, kind: EventKind::Assert, label: Some("A".to_string()), message: Some("bad condition".to_string()), format: None, verbosity: 0, operand_layouts: vec![] }, EventSiteMetadata { node_text_id: 9, kind: EventKind::Trace, label: None, message: None, format: Some("x={} y={:x}".to_string()), verbosity: 0, operand_layouts: vec![TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }, TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }] }, EventSiteMetadata { node_text_id: 6, kind: EventKind::Cover, label: Some("covered".to_string()), message: None, format: None, verbosity: 0, operand_layouts: vec![] }, EventSiteMetadata { node_text_id: 10, kind: EventKind::Trace, label: None, message: None, format: Some("ok={}".to_string()), verbosity: 0, operand_layouts: vec![TraceValueLayout::Bits { bit_count: 1, byte_count: 1 }] }] });
 
@@ -926,7 +901,7 @@ pub mod native_aot_tests {
 
         /// Reusable runner for the generated native AOT entrypoint.
         pub struct Runner {
-            scratch: Vec<u64>,
+            scratch: ScratchBuffer,
             context: ExecutionContext<'static>,
         }
 
@@ -934,13 +909,13 @@ pub mod native_aot_tests {
             /// Creates a runner with reusable scratch storage and an event collector.
             pub fn new() -> Result<Self, RunError> {
                 ensure_runtime_symbols_linked();
-                if SCRATCH_ALIGNMENT > std::mem::align_of::<u64>() {
+                if SCRATCH_ALIGNMENT > ScratchBuffer::ALIGNMENT {
                     return Err(RunError(format!(
                         "unsupported AOT scratch alignment: {SCRATCH_ALIGNMENT}"
                     )));
                 }
                 Ok(Self {
-                    scratch: vec![0u64; SCRATCH_BYTE_COUNT.div_ceil(std::mem::size_of::<u64>())],
+                    scratch: ScratchBuffer::new(SCRATCH_BYTE_COUNT),
                     context: ExecutionContext::new(&*FUNCTION_METADATA),
                 })
             }
@@ -952,14 +927,9 @@ pub mod native_aot_tests {
                 options: ExecutionOptions,
             ) {
                 self.context.clear_with_options(options);
-                let scratch = if self.scratch.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    self.scratch.as_mut_ptr().cast::<u8>()
-                };
                 let mut raw_context = self.context.raw_context();
                 unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
+                    linked_entrypoint(inputs.as_ptr(), output, self.scratch.as_mut_ptr(), &mut raw_context);
                 }
             }
 
@@ -1043,7 +1013,7 @@ pub mod native_aot_tests {
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
             AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
-            ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
+            ExecutionContext, RawExecutionContext, ScratchBuffer, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
@@ -1059,8 +1029,8 @@ pub mod native_aot_tests {
             );
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 33;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 41;
+        const SCRATCH_ALIGNMENT: usize = 16;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -1077,7 +1047,7 @@ pub mod native_aot_tests {
 
         /// Reusable runner for the generated native AOT entrypoint.
         pub struct Runner {
-            scratch: Vec<u64>,
+            scratch: ScratchBuffer,
             context: ExecutionContext<'static>,
         }
 
@@ -1085,13 +1055,13 @@ pub mod native_aot_tests {
             /// Creates a runner with reusable scratch storage and an event collector.
             pub fn new() -> Result<Self, RunError> {
                 ensure_runtime_symbols_linked();
-                if SCRATCH_ALIGNMENT > std::mem::align_of::<u64>() {
+                if SCRATCH_ALIGNMENT > ScratchBuffer::ALIGNMENT {
                     return Err(RunError(format!(
                         "unsupported AOT scratch alignment: {SCRATCH_ALIGNMENT}"
                     )));
                 }
                 Ok(Self {
-                    scratch: vec![0u64; SCRATCH_BYTE_COUNT.div_ceil(std::mem::size_of::<u64>())],
+                    scratch: ScratchBuffer::new(SCRATCH_BYTE_COUNT),
                     context: ExecutionContext::new(&*FUNCTION_METADATA),
                 })
             }
@@ -1103,14 +1073,9 @@ pub mod native_aot_tests {
                 options: ExecutionOptions,
             ) {
                 self.context.clear_with_options(options);
-                let scratch = if self.scratch.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    self.scratch.as_mut_ptr().cast::<u8>()
-                };
                 let mut raw_context = self.context.raw_context();
                 unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
+                    linked_entrypoint(inputs.as_ptr(), output, self.scratch.as_mut_ptr(), &mut raw_context);
                 }
             }
 
@@ -1194,7 +1159,7 @@ pub mod native_aot_tests {
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
             AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
-            ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
+            ExecutionContext, RawExecutionContext, ScratchBuffer, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
@@ -1210,8 +1175,8 @@ pub mod native_aot_tests {
             );
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 320;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 392;
+        const SCRATCH_ALIGNMENT: usize = 16;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -1228,7 +1193,7 @@ pub mod native_aot_tests {
 
         /// Reusable runner for the generated native AOT entrypoint.
         pub struct Runner {
-            scratch: Vec<u64>,
+            scratch: ScratchBuffer,
             context: ExecutionContext<'static>,
         }
 
@@ -1236,13 +1201,13 @@ pub mod native_aot_tests {
             /// Creates a runner with reusable scratch storage and an event collector.
             pub fn new() -> Result<Self, RunError> {
                 ensure_runtime_symbols_linked();
-                if SCRATCH_ALIGNMENT > std::mem::align_of::<u64>() {
+                if SCRATCH_ALIGNMENT > ScratchBuffer::ALIGNMENT {
                     return Err(RunError(format!(
                         "unsupported AOT scratch alignment: {SCRATCH_ALIGNMENT}"
                     )));
                 }
                 Ok(Self {
-                    scratch: vec![0u64; SCRATCH_BYTE_COUNT.div_ceil(std::mem::size_of::<u64>())],
+                    scratch: ScratchBuffer::new(SCRATCH_BYTE_COUNT),
                     context: ExecutionContext::new(&*FUNCTION_METADATA),
                 })
             }
@@ -1254,14 +1219,9 @@ pub mod native_aot_tests {
                 options: ExecutionOptions,
             ) {
                 self.context.clear_with_options(options);
-                let scratch = if self.scratch.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    self.scratch.as_mut_ptr().cast::<u8>()
-                };
                 let mut raw_context = self.context.raw_context();
                 unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
+                    linked_entrypoint(inputs.as_ptr(), output, self.scratch.as_mut_ptr(), &mut raw_context);
                 }
             }
 
@@ -1345,7 +1305,7 @@ pub mod native_aot_tests {
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
             AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
-            ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
+            ExecutionContext, RawExecutionContext, ScratchBuffer, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
@@ -1379,7 +1339,7 @@ pub mod native_aot_tests {
 
         /// Reusable runner for the generated native AOT entrypoint.
         pub struct Runner {
-            scratch: Vec<u64>,
+            scratch: ScratchBuffer,
             context: ExecutionContext<'static>,
         }
 
@@ -1387,13 +1347,13 @@ pub mod native_aot_tests {
             /// Creates a runner with reusable scratch storage and an event collector.
             pub fn new() -> Result<Self, RunError> {
                 ensure_runtime_symbols_linked();
-                if SCRATCH_ALIGNMENT > std::mem::align_of::<u64>() {
+                if SCRATCH_ALIGNMENT > ScratchBuffer::ALIGNMENT {
                     return Err(RunError(format!(
                         "unsupported AOT scratch alignment: {SCRATCH_ALIGNMENT}"
                     )));
                 }
                 Ok(Self {
-                    scratch: vec![0u64; SCRATCH_BYTE_COUNT.div_ceil(std::mem::size_of::<u64>())],
+                    scratch: ScratchBuffer::new(SCRATCH_BYTE_COUNT),
                     context: ExecutionContext::new(&*FUNCTION_METADATA),
                 })
             }
@@ -1405,14 +1365,9 @@ pub mod native_aot_tests {
                 options: ExecutionOptions,
             ) {
                 self.context.clear_with_options(options);
-                let scratch = if self.scratch.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    self.scratch.as_mut_ptr().cast::<u8>()
-                };
                 let mut raw_context = self.context.raw_context();
                 unsafe {
-                    linked_entrypoint(inputs.as_ptr(), output, scratch, &mut raw_context);
+                    linked_entrypoint(inputs.as_ptr(), output, self.scratch.as_mut_ptr(), &mut raw_context);
                 }
             }
 

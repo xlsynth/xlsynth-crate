@@ -13,7 +13,7 @@ use xlsynth_pir::block_eval::{
 use super::{CompiledBlock, CompiledBlockError};
 use crate::{
     CompilerError, ExecutionContext, ExecutionOptions, NativeTupleFieldLayout, NativeValueLayout,
-    NativeValueStorage, read_ir_value_from_native, write_ir_value_to_native,
+    NativeValueStorage, ScratchBuffer, read_ir_value_from_native, write_ir_value_to_native,
 };
 
 /// Binds a caller's complete input order to one compiled block's data ports.
@@ -86,7 +86,7 @@ pub struct BlockContinuation<'block> {
     // The JIT keeps memoized arguments and results past the temporary region.
     // Zeroed validity bytes make the first access miss, even for all-zero
     // inputs.
-    scratch: Vec<u64>,
+    scratch: ScratchBuffer,
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,
     has_outputs: bool,
@@ -208,7 +208,7 @@ impl CompiledBlock {
             samples: NativeValueStorage::zeroed(compiler.result_layout()),
             last_samples: NativeValueStorage::zeroed(compiler.result_layout()),
             fields,
-            scratch: vec![0; compiler.scratch_byte_count().div_ceil(size_of::<u64>())],
+            scratch: ScratchBuffer::new(compiler.scratch_byte_count()),
             pointers: vec![ptr::null(); compiler.param_layouts().len()],
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
             has_outputs: false,
@@ -381,14 +381,14 @@ impl BlockContinuation<'_> {
         self.context.clear();
         // SAFETY: argument storage matches the input/register layouts, sample
         // storage matches output and control layouts, and next has the same
-        // size and alignment as current. All four allocations and the u64
-        // scratch slab are disjoint and live for the entire call.
+        // size and alignment as current. These allocations and the aligned
+        // scratch buffer are disjoint and live for the entire call.
         unsafe {
             compiler.run_native_entry(
                 &self.pointers,
                 self.samples.as_mut_ptr(),
-                self.scratch.as_mut_ptr().cast(),
-                self.scratch.len() * size_of::<u64>(),
+                self.scratch.as_mut_ptr(),
+                self.scratch.byte_count(),
                 &mut self.context,
                 next,
             )?;

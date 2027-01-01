@@ -3,12 +3,45 @@
 //! Exercise scheduling and scratch ownership on the original graph so PIR
 //! optimizations cannot simplify away the memory operations under test.
 
+use std::cmp::Reverse;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::NodePayload;
 use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::ir_parser::Parser;
 
+use super::{Slots, required_alignment};
+use crate::in_place_analysis::LastRead;
 use crate::{Body, NodeSchedule, PirFunctionCompiler, plan_reachable_functions};
+
+#[test]
+fn scratch_alignment_follows_size_up_to_one_vector() {
+    for (size, alignment) in [
+        (0, 1),
+        (1, 1),
+        (2, 2),
+        (3, 4),
+        (4, 4),
+        (5, 8),
+        (7, 8),
+        (8, 8),
+        (9, 16),
+        (16, 16),
+        (17, 16),
+        (usize::MAX, 16),
+    ] {
+        assert_eq!(required_alignment(size, 1), alignment, "size {size}");
+    }
+    assert_eq!(required_alignment(2, 8), 8);
+}
+
+#[test]
+fn reuse_requires_size_based_alignment_even_for_byte_arrays() {
+    let mut pool = Slots::default();
+    // A slot at offset 8 has sufficient capacity for either array.
+    pool.active.push(Reverse((LastRead::at(0), 16, 8)));
+    assert_eq!(pool.take(1, 9, required_alignment(9, 1)), None);
+    assert_eq!(pool.take(1, 7, required_alignment(7, 1)), Some((16, 8)));
+}
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 

@@ -10,6 +10,43 @@ use std::ptr;
 
 use num_bigint::{BigInt, BigUint, Sign};
 
+/// Storage unit large enough for one 128-bit load or store.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(16))]
+struct ScratchChunk([u8; 16]);
+
+/// Zero-initialized, reusable storage for JIT and AOT scratch regions.
+#[derive(Debug)]
+pub struct ScratchBuffer {
+    chunks: Vec<ScratchChunk>,
+}
+
+impl ScratchBuffer {
+    /// Guaranteed alignment of the base address in bytes.
+    pub const ALIGNMENT: usize = std::mem::align_of::<ScratchChunk>();
+
+    /// Reserve at least `byte_count` bytes, rounding up to whole chunks.
+    pub fn new(byte_count: usize) -> Self {
+        Self {
+            chunks: vec![ScratchChunk::default(); byte_count.div_ceil(size_of::<ScratchChunk>())],
+        }
+    }
+
+    /// Number of usable bytes in this allocation, including tail padding.
+    pub fn byte_count(&self) -> usize {
+        self.chunks.len() * size_of::<ScratchChunk>()
+    }
+
+    /// Return the aligned base address, or null for an empty buffer.
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        if self.chunks.is_empty() {
+            ptr::null_mut()
+        } else {
+            self.chunks.as_mut_ptr().cast()
+        }
+    }
+}
+
 /// Whether two native storage ranges share any bytes.
 #[inline]
 pub fn native_ranges_overlap(a: *const u8, a_bytes: usize, b: *const u8, b_bytes: usize) -> bool {
@@ -28,6 +65,12 @@ pub fn native_ranges_overlap(a: *const u8, a_bytes: usize, b: *const u8, b_bytes
 /// The caller supplies output storage and receives events through the context.
 ///
 /// # Safety
+///
+/// If scratch is required, the caller must provide writable storage meeting
+/// the compiled function's size and alignment requirements for the entire
+/// call. Keep it disjoint from inputs, output, and context. A
+/// [`ScratchBuffer`] of the required size provides the necessary alignment.
+/// The scratch pointer may be null when the required size is zero.
 ///
 /// A wide bits result can be written one limb at a time while inputs are
 /// still being read. Its entire output range must be disjoint from every
@@ -2277,6 +2320,16 @@ impl TraceValueLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_storage_is_aligned_and_covers_the_request() {
+        for size in [0, 1, 8, 15, 16, 17, 4097] {
+            let mut scratch = ScratchBuffer::new(size);
+            assert_eq!(scratch.as_mut_ptr().is_null(), size == 0);
+            assert!((scratch.as_mut_ptr() as usize).is_multiple_of(16));
+            assert!((size..size + 16).contains(&scratch.byte_count()));
+        }
+    }
 
     #[test]
     fn all_zeros_recursively_initializes_native_values() {

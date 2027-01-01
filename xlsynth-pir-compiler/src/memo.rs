@@ -13,8 +13,8 @@ use xlsynth_pir::ir::{NodePayload, Type};
 use xlsynth_pir::ir_utils::is_observable_effect_root;
 
 use crate::{
-    CompilerError, PlannedFunction, PlannedFunctions, ScalarLayout, batch,
-    emit_nonoverlapping_memory_copy, mask_value, pointer_at_offset,
+    BufferRequirements, CompilerError, PlannedFunction, PlannedFunctions, ScalarLayout, align_up,
+    batch, emit_nonoverlapping_memory_copy, mask_value, pointer_at_offset, scratch_allocator,
 };
 
 // Bound storage per block and unrolling per map. Comparing inputs and
@@ -85,18 +85,31 @@ pub(super) fn plan(
         if bytes > remaining {
             continue;
         }
-        let offset = planned.scratch_byte_count;
+        // The validity bytes, keys and results form one packed memo record.
+        // Charge any padding before this record to the same storage budget.
+        let align = scratch_allocator::required_alignment(bytes, 1);
+        let Ok(offset) = align_up(planned.scratch_byte_count, align) else {
+            continue;
+        };
         let Some(end) = offset.checked_add(bytes) else {
             continue;
         };
+        let used = end - planned.scratch_byte_count;
+        if used > remaining {
+            continue;
+        }
         // A direct scalar invoke needs no other per-call storage.
         let call = cycle.scratch_plan.call_sites.entry(node).or_default();
         call.memo_offset = Some(offset);
         planned.scratch_byte_count = end;
-        remaining -= bytes;
+        planned.scratch_alignment = planned.scratch_alignment.max(align);
+        remaining -= used;
         sites += 1;
     }
-    cycle.abi.set_entry_scratch_size(planned.scratch_byte_count);
+    cycle.abi.set_entry_scratch(BufferRequirements {
+        byte_count: planned.scratch_byte_count,
+        alignment: planned.scratch_alignment,
+    });
     sites
 }
 

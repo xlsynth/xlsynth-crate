@@ -247,6 +247,7 @@ top fn f(x: bits[8] id=5) -> bits[8] {
     // Both calls share the callee's 32-byte array. Scalar arguments and
     // results travel directly, so neither call site needs its own storage.
     assert_eq!(compiler.scratch_byte_count(), 32);
+    assert_eq!(compiler.scratch_alignment(), 16);
     assert_eq!(compiler.run_u64(&[42]).expect("execute"), 42);
 }
 
