@@ -440,6 +440,10 @@ impl<'a> Body<'a> {
             .into_iter()
             .chain(fields.iter().chain(next).copied())
             .chain(self.write_controls())
+            .chain(match self {
+                Body::Block(c) => c.terminal.roots(),
+                Body::Function(_) => Default::default(),
+            })
     }
 
     /// Write controls are evaluated for diagnostics even if no result uses
@@ -701,7 +705,7 @@ impl PirFunctionCompiler {
         let entrypoint_ptr = module.get_finalized_function(function_id);
         // SAFETY: the entry ABI determines both the declaration and the
         // four- or five-pointer C signature for this finalized symbol.
-        let entrypoint = if top_plan.abi.native().takes_next_state() {
+        let entrypoint = if top_plan.abi.native().next_state().is_some() {
             NativeEntrypoint::Cycle(unsafe {
                 std::mem::transmute::<*const u8, CycleEntrypoint>(entrypoint_ptr)
             })
@@ -2014,6 +2018,7 @@ impl NativeScalar {
 
 #[derive(Debug)]
 struct ScratchPlan {
+    terminal: block::terminal_writes::Captures,
     offsets: HashMap<NodeRef, usize>,
     reuse: HashMap<NodeRef, NodeRef>,
     gate_zero_offset: Option<usize>,
@@ -2308,7 +2313,14 @@ impl ScratchPlan {
                 },
             );
         }
+        let terminal = match graph.block() {
+            Some(block) => {
+                block::terminal_writes::Captures::plan(block, &mut byte_count, &mut alignment)?
+            }
+            None => Default::default(),
+        };
         Ok(Self {
+            terminal,
             offsets,
             reuse,
             gate_zero_offset,
@@ -2331,6 +2343,7 @@ impl ScratchPlan {
             })?;
             Ok(())
         };
+        self.terminal.rebase(rebase)?;
         for offset in self.offsets.values_mut() {
             rebase(offset)?;
         }
@@ -2799,6 +2812,7 @@ fn lower_function(
         .map(|(index, parameter)| (parameter, index))
         .collect::<HashMap<_, _>>();
     let mut values = vec![None; function.len()];
+    let mut terminal_values = HashMap::new();
     let write_controls: HashSet<_> = function.write_controls().collect();
 
     for node_ref in order {
@@ -2930,34 +2944,39 @@ fn lower_function(
             }
             NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
                 let callee = &planned.plans[to_apply];
-                let child_next = if callee.abi.native().takes_next_state() {
-                    if function.block().is_none() {
-                        return Err(CompilerError::InvalidFunction(
-                            "only blocks can call stateful blocks".into(),
-                        ));
+                let child_next = match callee.abi.native().next_state() {
+                    None => None,
+                    // An all-in-place child has no ordinary parent field.
+                    Some(bank) if bank.requirements.byte_count == 0 => {
+                        Some(builder.ins().iconst(pointer_type, 0))
                     }
-                    let NodePayload::Invoke { operands, .. } = &node.payload else {
-                        return Err(CompilerError::InvalidFunction(
-                            "cannot map a stateful block".into(),
-                        ));
-                    };
-                    // The last operand is a direct view into the current
-                    // buffer. Both buffers have exactly the same hierarchy
-                    // layout.
-                    let src = operands
-                        .last()
-                        .and_then(|r| parameter_indices.get(r))
-                        .ok_or_else(|| {
-                            CompilerError::InvalidFunction("missing child state".into())
-                        })?;
-                    let (_, offset) = plan.abi.source(*src);
-                    Some(pointer_at_offset(
-                        builder,
-                        next_state.expect("stateful caller"),
-                        offset,
-                    ))
-                } else {
-                    None
+                    Some(_) => {
+                        if function.block().is_none() {
+                            return Err(CompilerError::InvalidFunction(
+                                "only blocks can call stateful blocks".into(),
+                            ));
+                        }
+                        let NodePayload::Invoke { operands, .. } = &node.payload else {
+                            return Err(CompilerError::InvalidFunction(
+                                "cannot map a stateful block".into(),
+                            ));
+                        };
+                        // The last operand is a direct view into the current
+                        // buffer. Both buffers have exactly the same hierarchy
+                        // layout.
+                        let src = operands
+                            .last()
+                            .and_then(|r| parameter_indices.get(r))
+                            .ok_or_else(|| {
+                                CompilerError::InvalidFunction("missing child state".into())
+                            })?;
+                        let (_, offset) = plan.abi.source(*src);
+                        Some(pointer_at_offset(
+                            builder,
+                            next_state.expect("stateful caller"),
+                            offset,
+                        ))
+                    }
                 };
                 let child_base = if callee.abi.native().takes_event_base() {
                     let Some(caller) = function.block() else {
@@ -3963,6 +3982,13 @@ fn lower_function(
         if write_controls.contains(node_ref) {
             value = ComputedValue::Scalar(materialize_scalar(builder, value)?);
         }
+        if let Some(saved) =
+            scratch_plan
+                .terminal
+                .capture(builder, scratch_pointer, *node_ref, &value, &layout)?
+        {
+            terminal_values.insert(*node_ref, saved);
+        }
         // Store before releasing the producer or its backing storage. For
         // direct aggregate producers the first field is already populated.
         for (i, &store) in stores.iter().enumerate() {
@@ -4010,6 +4036,14 @@ fn lower_function(
                 site,
             );
         }
+        block.terminal.emit(
+            builder,
+            &block.graph,
+            &values,
+            &terminal_values,
+            module,
+            literals,
+        )?;
     }
     if let Some(ret) = function.return_node()
         && !direct_results
@@ -4028,7 +4062,6 @@ fn lower_function(
                 function.return_node().expect("function with scalar return")
             }
             (Some(b), OutputDestination::OutputPort(i)) => b.graph.results[i],
-            (Some(b), OutputDestination::WriteSample(i)) => b.graph.results[b.output_count + i],
             _ => unreachable!("native return must belong to its body"),
         };
         results.push(scalar_value_for(builder, &mut values, source)?);

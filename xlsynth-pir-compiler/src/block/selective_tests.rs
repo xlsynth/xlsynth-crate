@@ -274,10 +274,10 @@ top block dut(clk: clock, fail: bits[1]) {
     Ok(())
 }
 
-/// The parent owns the RAM. Two combinational children build the two
-/// updates, so a retained array result would force a whole-memory copy.
+/// A shared array-valued helper follows the normal size policy even when
+/// the caller stores its result in a register.
 #[test]
-fn array_result_keeps_parent_indexed_write_visible() -> Result {
+fn retained_array_result_drives_parent_register() -> Result {
     let ir = r#"package updates
 block update(mem: bits[8][2], idx: bits[1], result: bits[8][2]) {
   mem: bits[8][2] = input_port(name=mem, id=1)
@@ -310,8 +310,10 @@ top block dut(clk: clock) {
   w: () = register_write(next, register=ram, id=23)
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
-    let code = BlockCompilation::prepare(&package, "dut")?.compile()?;
-    assert_eq!(code.deferred_ram_writes.iter().flatten().count(), 1);
+    let compilation = BlockCompilation::prepare(&package, "dut")?;
+    assert_eq!(compilation.retained.len(), 1);
+    assert_eq!(compilation.retained[0].name, "update");
+    let code = compilation.compile()?;
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[])?;
     assert_eq!(

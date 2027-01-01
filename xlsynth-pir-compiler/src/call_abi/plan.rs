@@ -236,13 +236,13 @@ fn build_function_abi(
 fn register_bank(
     block: &LoweredBlock,
     layout: &NativeValueLayout,
-    deferred: bool,
+    in_place: bool,
 ) -> RegisterBufferLayout {
     let fields = block
         .registers
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.deferred == deferred)
+        .filter(|(_, r)| r.in_place == in_place)
         .map(|(register_index, r)| RegisterField {
             register_index,
             offset: r.offset,
@@ -263,10 +263,11 @@ fn build_block_abi(block: &LoweredBlock, convention: Convention) -> BlockCallAbi
         .enumerate()
         .map(|(index, layout)| native.add_input(InputSource::InputPort(index), layout))
         .collect();
-    // Deferred RAM precedes ordinary state. An all-RAM block still passes
-    // empty current and next banks, preserving the stateful entry signature.
-    let ram = if let [ram, _] = banks {
-        Some(native.add_buffer(InputBuffer::DeferredRam(register_bank(block, ram, true))))
+    // In-place state precedes ordinary state. An all-in-place block still
+    // passes empty current and next banks, preserving the stateful entry
+    // signature.
+    let in_place = if let [layout, _] = banks {
+        Some(native.add_buffer(InputBuffer::InPlace(register_bank(block, layout, true))))
     } else {
         None
     };
@@ -275,17 +276,16 @@ fn build_block_abi(block: &LoweredBlock, convention: Convention) -> BlockCallAbi
         let current = native.add_buffer(InputBuffer::CurrentState(bank.clone()));
         (current, bank)
     });
-    let mut output_ports = native.add_block_results(&block.result_layout, block.output_count);
-    let write_samples = output_ports.split_off(block.output_count);
+    let output_ports = native.add_block_results(&block.result_layout);
     native.add_resources(convention);
     let mut registers = Vec::with_capacity(block.registers.len());
     if let Some((current, bank)) = state {
         let next = native.push(NativeArgument::NextState(bank));
         for register in &block.registers {
             let offset = register.offset;
-            registers.push(if register.deferred {
-                RegisterStorage::DeferredRam {
-                    current: ram.expect("deferred RAM input"),
+            registers.push(if register.in_place {
+                RegisterStorage::InPlace {
+                    current: in_place.expect("in-place state bank"),
                     offset,
                 }
             } else {
@@ -302,27 +302,15 @@ fn build_block_abi(block: &LoweredBlock, convention: Convention) -> BlockCallAbi
         input_ports,
         output_ports,
         registers,
-        write_samples,
     }
 }
 
 impl NativeCallAbi {
     /// Only block results are consumed exclusively through projections. A
     /// direct call can return up to two nonempty scalar fields by value.
-    fn add_block_results(
-        &mut self,
-        result: &NativeValueLayout,
-        output_count: usize,
-    ) -> Vec<OutputLocation> {
+    fn add_block_results(&mut self, result: &NativeValueLayout) -> Vec<OutputLocation> {
         let NativeValueLayout::Tuple { fields, .. } = result else {
             unreachable!("block results have a tuple layout")
-        };
-        let destination = |i| {
-            if i < output_count {
-                OutputDestination::OutputPort(i)
-            } else {
-                OutputDestination::WriteSample(i - output_count)
-            }
         };
         if !self.uses_pointer_table()
             && fields.len() <= 2
@@ -335,7 +323,7 @@ impl NativeCallAbi {
                 .enumerate()
                 .map(|(i, field)| {
                     self.returns.push(NativeReturn {
-                        destination: destination(i),
+                        destination: OutputDestination::OutputPort(i),
                         layout: field.layout.as_scalar().expect("scalar field"),
                     });
                     OutputLocation::NativeReturnValue(i)
@@ -348,7 +336,7 @@ impl NativeCallAbi {
                 .iter()
                 .enumerate()
                 .map(|(i, f)| OutputField {
-                    destination: destination(i),
+                    destination: OutputDestination::OutputPort(i),
                     offset: f.offset,
                 })
                 .collect(),

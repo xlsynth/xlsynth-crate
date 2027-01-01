@@ -23,7 +23,7 @@
 mod block_inlining;
 mod prepared;
 mod registers;
-mod rows;
+pub(super) mod terminal_writes;
 pub use prepared::{
     BlockContinuation, BlockInputBinding, BlockOutputPort, NativeBlock, NativeField, NativeRecord,
     NativeType,
@@ -51,6 +51,8 @@ use crate::{
 /// code.
 #[derive(Debug, Error)]
 pub enum CompiledBlockError {
+    #[error("block state invalid after failed tick, restore a snapshot before continuing")]
+    NeedsRestore,
     #[error(transparent)]
     Evaluation(#[from] BlockEvalError),
     #[error(transparent)]
@@ -63,7 +65,7 @@ pub(super) struct LoweredBlock {
     /// Only the entry owns the set of shared definitions.
     pub(super) children: HashMap<String, LoweredBlock>,
     pub(super) input_count: usize,
-    pub(super) output_count: usize,
+    pub(super) terminal: terminal_writes::Writes,
     pub(super) param_layouts: Vec<NativeValueLayout>,
     pub(super) registers: Vec<PackedRegister>,
     pub(super) next: Vec<NodeRef>,
@@ -91,10 +93,10 @@ impl WriteCheck {
     }
 }
 
-/// Offset in the ordinary or deferred register bank, before ABI assignment.
+/// Offset in the ordinary or in-place register bank, before ABI assignment.
 pub(super) struct PackedRegister {
     pub offset: usize,
-    pub deferred: bool,
+    pub in_place: bool,
 }
 
 /// Logical result or register index. The ABI determines its physical location.
@@ -129,11 +131,10 @@ fn callees(
     })
 }
 
-/// Lowered block hierarchy and the storage and RAM writes needed at runtime.
+/// Lowered block hierarchy and its runtime register layout.
 struct LoweredBlockProgram {
     top: LoweredBlock,
     storage: registers::Storage,
-    deferred_ram_writes: Vec<Option<Box<rows::Write>>>,
 }
 
 /// A validated cycle plan and its reachable functions, ready for JIT
@@ -160,11 +161,7 @@ impl BlockCompilation {
     /// Generates executable code for the previously prepared block and its
     /// callees.
     pub fn compile(mut self) -> Result<CompiledBlock, CompiledBlockError> {
-        let LoweredBlockProgram {
-            top,
-            storage,
-            deferred_ram_writes,
-        } = self.lower_blocks()?;
+        let LoweredBlockProgram { top, storage } = self.lower_blocks()?;
         let compiler = PirFunctionCompiler::compile_body(
             Some(&self.package),
             Body::Block(&top),
@@ -181,7 +178,6 @@ impl BlockCompilation {
             can_cache_idle_ticks,
             storage,
             plan: self.plan,
-            deferred_ram_writes,
             compiler,
         })
     }
@@ -189,7 +185,20 @@ impl BlockCompilation {
     /// Bind child layouts before scheduling the caller that owns their state.
     fn lower_blocks(&mut self) -> Result<LoweredBlockProgram, CompilerError> {
         let mut graph = self.plan.graph().clone();
-        let deferred_ram_writes = rows::project(&self.plan, &mut graph);
+        let writes = terminal_writes::project(&mut graph, self.plan.register_updates());
+        // Project stores in their owning definition before optimization can
+        // obscure indexed writes. Optimization preserves graph and root order.
+        let child_writes = self
+            .retained
+            .iter_mut()
+            .map(|child| {
+                let updates = self
+                    .plan
+                    .callee_register_updates(&child.name)
+                    .expect("retained definition");
+                (updates, terminal_writes::project(child, updates))
+            })
+            .collect::<Vec<_>>();
         optimize_block_graphs_for_jit(&mut self.package, &mut graph, &mut self.retained)?;
         let mut ids = (1..=usize::MAX).filter({
             let used: HashSet<_> = std::iter::once(&graph)
@@ -208,17 +217,13 @@ impl BlockCompilation {
         let mut id = || ids.next().expect("IR node ID overflow");
         let mut children = HashMap::new();
         let mut states = HashMap::new();
-        for child in self.retained.drain(..) {
+        for (child, (updates, projection)) in self.retained.drain(..).zip(child_writes) {
             let name = child.name.clone();
-            let updates = self
-                .plan
-                .callee_register_updates(&name)
-                .expect("retained definition");
             let (lowered, state) = registers::plan_register_storage(
                 child,
                 self.plan.event_layout(&name),
                 updates,
-                &[],
+                projection,
                 &mut id,
                 &states,
             )?;
@@ -232,7 +237,7 @@ impl BlockCompilation {
             graph,
             events,
             self.plan.register_updates(),
-            &deferred_ram_writes,
+            writes,
             &mut id,
             &states,
         )?;
@@ -240,7 +245,6 @@ impl BlockCompilation {
         Ok(LoweredBlockProgram {
             top,
             storage: state.into_storage(),
-            deferred_ram_writes,
         })
     }
 }
@@ -250,7 +254,6 @@ pub struct CompiledBlock {
     can_cache_idle_ticks: bool,
     plan: BlockEvalPlan<BlockEvalGraph>,
     compiler: PirFunctionCompiler,
-    deferred_ram_writes: Vec<Option<Box<rows::Write>>>,
     storage: registers::Storage,
 }
 

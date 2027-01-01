@@ -414,10 +414,9 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
             offset: 0
         }]
     );
-    assert!(!root.write_samples.is_empty());
     assert!(matches!(
         root.registers[0],
-        RegisterStorage::DeferredRam {
+        RegisterStorage::InPlace {
             current: InputLocation::PointerTableEntry {
                 argument: ArgumentId(0),
                 index: 4
@@ -452,6 +451,7 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
         ];
         if drive == Drive::Conflict {
             let previous = sim.output(0)?;
+            let committed = sim.snapshot()?;
             assert!(matches!(
                 oracle.step(&state, &inputs),
                 Err(BlockEvalError::ConflictingWrites { .. })
@@ -463,6 +463,11 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
                 })) if register == "mem"
             ));
             assert_eq!(sim.output(0)?, previous);
+            assert!(matches!(
+                sim.snapshot(),
+                Err(CompiledBlockError::NeedsRestore)
+            ));
+            sim.restore(&committed)?;
         } else {
             let expected = oracle.step(&state, &inputs)?;
             if drive == Drive::Settle {
@@ -481,6 +486,119 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
             assert_eq!(sim.output(0)?, expected.outputs[0]);
         }
         assert_eq!(sim.snapshot()?.values(), state.values(), "step {i}");
+    }
+    Ok(())
+}
+
+/// Both levels call the same child twice. Each first child's pre-edge read
+/// feeds the second child's write, even when a settle is discarded.
+#[test]
+fn retained_siblings_have_independent_register_banks() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package cascade
+block leaf(clk: clock, d: bits[16], y: bits[16]) {
+  reg mem(bits[16][2])
+  reg head(bits[1])
+  d: bits[16] = input_port(name=d, id=1)
+  old: bits[16][2] = register_read(register=mem, id=2)
+  i: bits[1] = register_read(register=head, id=3)
+  j: bits[1] = not(i, id=4)
+  first: bits[16] = array_index(old, indices=[i], id=5)
+  second: bits[16] = array_index(old, indices=[j], id=6)
+  sum: bits[16] = add(first, d, id=7)
+  data: bits[16] = xor(sum, second, id=8)
+  next: bits[16][2] = array_update(old, data, indices=[i], id=9)
+  low: bits[1] = bit_slice(d, start=0, width=1, id=10)
+  advance: bits[1] = xor(j, low, id=11)
+  value: bits[16] = sub(second, sum, id=12)
+  wm: () = register_write(next, register=mem, id=13)
+  wh: () = register_write(advance, register=head, id=14)
+  y: () = output_port(value, name=y, id=15)
+}
+block pair(clk: clock, d: bits[16], y: bits[16]) {
+  reg acc(bits[16])
+  instantiation a(block=leaf, kind=block)
+  instantiation b(block=leaf, kind=block)
+  d: bits[16] = input_port(name=d, id=16)
+  q: bits[16] = register_read(register=acc, id=17)
+  source: bits[16] = add(q, d, id=18)
+  ia: () = instantiation_input(source, instantiation=a, port_name=d, id=19)
+  left: bits[16] = instantiation_output(instantiation=a, port_name=y, id=20)
+  mix: bits[16] = xor(left, source, id=21)
+  ib: () = instantiation_input(mix, instantiation=b, port_name=d, id=22)
+  right: bits[16] = instantiation_output(instantiation=b, port_name=y, id=23)
+  sum: bits[16] = add(left, right, id=24)
+  delta: bits[16] = sub(right, d, id=25)
+  next: bits[16] = add(delta, mix, id=26)
+  diff: bits[16] = sub(sum, q, id=27)
+  value: bits[16] = xor(diff, source, id=28)
+  w: () = register_write(next, register=acc, id=29)
+  y: () = output_port(value, name=y, id=30)
+}
+top block dut(clk: clock, d: bits[16], y: bits[16]) {
+  reg saved(bits[16])
+  reg history(bits[8][3])
+  instantiation a(block=pair, kind=block)
+  instantiation b(block=pair, kind=block)
+  d: bits[16] = input_port(name=d, id=31)
+  prev: bits[16] = register_read(register=saved, id=32)
+  old: bits[8][3] = register_read(register=history, id=33)
+  source: bits[16] = xor(d, prev, id=34)
+  ia: () = instantiation_input(source, instantiation=a, port_name=d, id=35)
+  left: bits[16] = instantiation_output(instantiation=a, port_name=y, id=36)
+  ib: () = instantiation_input(left, instantiation=b, port_name=d, id=37)
+  right: bits[16] = instantiation_output(instantiation=b, port_name=y, id=38)
+  i: bits[2] = bit_slice(d, start=0, width=2, id=39)
+  data: bits[8] = bit_slice(right, start=0, width=8, id=40)
+  next: bits[8][3] = array_update(old, data, indices=[i], id=41)
+  wh: () = register_write(next, register=history, id=42)
+  ws: () = register_write(right, register=saved, id=43)
+  y: () = output_port(right, name=y, id=44)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let compilation = BlockCompilation::prepare(&package, "dut")?;
+    assert_eq!(compilation.retained.len(), 2);
+    let code = compilation.compile()?;
+    // Preorder is (saved, history), then (acc, mem, head, mem, head)
+    // for each pair. The three-byte history forces padding before the leaves.
+    assert_eq!(
+        code.storage.in_place,
+        [
+            false, true, false, true, false, true, false, false, true, false, true, false,
+        ]
+    );
+    let oracle = BlockEvaluator::prepare(&package, "dut")?;
+    let init = RegisterInit::Random { seed: 39 };
+    let mut sim = code.new_continuation(init.clone())?;
+    let saved = sim.snapshot()?;
+    for split in [false, true] {
+        let mut state = oracle.initial_state(init.clone())?;
+        assert_eq!(sim.snapshot()?.values(), state.values());
+        for d in [5, 10, 7, 128, 991, 1] {
+            let inputs = [IrValue::make_ubits(16, d)?];
+            let expected = oracle.step(&state, &inputs)?;
+            if split {
+                sim.settle(&[IrValue::make_ubits(16, d ^ 0xffff)?])?;
+                sim.settle(&inputs)?;
+                assert_eq!(sim.output(0)?, expected.outputs[0]);
+                assert_eq!(sim.snapshot()?.values(), state.values());
+                sim.commit()?;
+            } else {
+                sim.tick(&inputs)?;
+            }
+            assert_eq!(sim.output(0)?, expected.outputs[0]);
+            state = expected.next_state;
+            assert_eq!(
+                sim.snapshot()?.values(),
+                state.values(),
+                "d={d}, split={split}"
+            );
+        }
+        sim.settle(&[IrValue::make_ubits(16, 123)?])?;
+        sim.restore(&saved)?;
+        assert!(sim.commit().is_err());
+        assert_eq!(sim.snapshot()?.values(), saved.values());
     }
     Ok(())
 }
