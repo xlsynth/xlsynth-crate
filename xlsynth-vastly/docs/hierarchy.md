@@ -92,11 +92,14 @@ Only continuous assignments and single-expression helper bodies retain
 spans for ternary branch coverage. Clocked statements can still contribute
 helper call counts and source line hits.
 
-Vastly allows up to 32 active function calls and 128 nested expressions
-across their bodies. These limits bound recursive evaluation on the host
-stack and are independent of module nesting. The fixture runner
-conservatively rejects recursive combinational calls when checking top
-outputs for clock dependencies.
+Vastly uses an explicit stack for expression evaluation, including operand
+sizing and coverage. Function bodies still use the host stack, so Vastly
+limits the call chain to 32 active functions. Operator and module nesting
+do not count toward that limit. Parsing and cloning very deep syntax trees
+can still exhaust the host stack before evaluation starts.
+
+The fixture runner conservatively rejects recursive combinational calls
+when checking top outputs for clock dependencies.
 
 ## Repeated registered datapaths
 
@@ -115,19 +118,19 @@ initialization. Throughput measures complete simulated clock cycles.
 
 | Lanes | Flat setup (ms) | Hierarchical setup (ms) | Flat cycles/s | Hierarchical cycles/s |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.215 | 0.268 | 41,279 | 36,786 |
-| 8 | 1.142 | 0.804 | 4,770 | 3,994 |
-| 32 | 4.284 | 2.566 | 989 | 792 |
-| 128 | 17.144 | 10.506 | 207 | 162 |
+| 1 | 0.217 | 0.272 | 38,851 | 35,046 |
+| 8 | 1.166 | 0.856 | 4,364 | 3,598 |
+| 32 | 4.336 | 2.727 | 891 | 723 |
+| 128 | 17.749 | 11.125 | 191 | 151 |
 
-At 128 lanes, hierarchical RTL took **39% less time to set up** and ran
-**22% fewer cycles per second**. At one lane, flat RTL was faster on both
+At 128 lanes, hierarchical RTL took **37% less time to set up** and ran
+**21% fewer cycles per second**. At one lane, flat RTL was faster on both
 measures.
 
 Vastly parses the lane definition once and elaborates a copy for each
-instance. At 128 lanes, parsing, elaboration and lowering took 8.22 ms for
-hierarchical RTL and 16.11 ms for flat RTL. Building the evaluation order
-and initializing the fixture took 2.28 ms and 0.99 ms, respectively.
+instance. At 128 lanes, parsing, elaboration and lowering took 8.89 ms for
+hierarchical RTL and 16.74 ms for flat RTL. Building the evaluation order
+and initializing the fixture took 2.20 ms and 1.00 ms, respectively.
 
 Both inputs produce a single evaluation order. The hierarchical design
 adds six typed port assignments per lane, bringing the schedule from
@@ -143,20 +146,17 @@ elaborated function.
 
 | Lanes | Flat setup (ms) | Hierarchical setup (ms) | Flat cycles/s | Hierarchical cycles/s |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.229 | 0.276 | 32,317 | 29,541 |
-| 8 | 1.162 | 0.834 | 3,614 | 3,087 |
-| 32 | 4.322 | 2.636 | 772 | 640 |
-| 128 | 17.416 | 10.979 | 167 | 136 |
+| 1 | 0.225 | 0.299 | 38,726 | 34,765 |
+| 8 | 1.184 | 0.877 | 4,323 | 3,570 |
+| 32 | 4.425 | 2.819 | 890 | 714 |
+| 128 | 17.630 | 11.570 | 190 | 149 |
 
-At 128 lanes, the hierarchical design ran 136.1 cycles/s with the helper and
-162.1 cycles/s with a direct write. Lowering borrows the module declaration
-table. Each call borrows the settled signals and allocates only the
-function's own variables. A call no longer copies all lanes' signal values.
-
-The 16% throughput difference measures the whole design. When the module
-contains functions, the evaluator also checks types before evaluating
-context-dependent arithmetic operands so that sizing cannot repeat a call.
-That work affects expressions outside the helper.
+At 128 lanes, the hierarchical design ran 148.8 cycles/s with the helper and
+150.6 cycles/s with a direct write. Both versions use the same operand sizing
+rules. The evaluator reads the helper's declared return type when sizing an
+expression. It enters the body only when the call executes. Each call borrows
+the settled module signals and allocates storage for the function's own
+variables.
 
 ### Method
 

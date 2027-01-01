@@ -13,22 +13,15 @@ use crate::Error;
 use crate::Result;
 use crate::Signedness;
 use crate::SourceText;
-use crate::SpanKey;
 use crate::Value4;
 use crate::ast::Expr;
-use crate::ast_spanned::SpannedExpr;
-use crate::ast_spanned::SpannedExprKind;
 use crate::combo_compile::CasezPattern;
 use crate::combo_compile::CompiledComboModule;
 use crate::combo_compile::CompiledFunction;
 use crate::combo_compile::CompiledFunctionBody;
 use crate::compiled_module::DeclInfo;
-use crate::eval::eval_unary_op;
-use crate::eval::replication_count_to_u32;
 use crate::eval::slice_bounds;
-use crate::eval::unary_operand_context;
-use crate::eval::{Operand, binary_takes_context, eval_binary, eval_conditional};
-use crate::eval::{eval_ast, eval_ast_inner};
+use crate::eval::{eval_ast, eval_ast_inner, eval_spanned};
 use crate::packed::packed_index_selection;
 use crate::packed::packed_index_selection_if_in_bounds;
 use crate::pipeline_compile::FunctionMeta;
@@ -309,13 +302,7 @@ pub fn eval_combo_seeded_with_coverage(
         let scope = EvalScope::module(&env, &m.functions);
         let mut coverage = FunctionCoverage { cov, src, fn_meta };
         let selection = select_write(&a.lhs, info, scope, Some(&mut coverage))?;
-        let rhs = eval_spanned(
-            rhs_spanned,
-            scope,
-            selection.width(),
-            None,
-            Some(&mut coverage),
-        )?;
+        let rhs = eval_spanned(rhs_spanned, scope, selection.width(), &mut coverage)?;
         apply_write(lhs_base, info, selection, rhs, &mut env);
     }
     Ok(into_signal_values(m, env))
@@ -326,181 +313,6 @@ pub(crate) struct FunctionCoverage<'a> {
     pub(crate) cov: &'a mut CoverageCounters,
     pub(crate) src: &'a SourceText,
     pub(crate) fn_meta: &'a BTreeMap<String, FunctionMeta>,
-}
-
-impl Operand for SpannedExpr {
-    fn evaluate(
-        &self,
-        scope: EvalScope<'_>,
-        width: Option<u32>,
-        sign: Option<Signedness>,
-        coverage: Option<&mut FunctionCoverage<'_>>,
-    ) -> Result<Value4> {
-        eval_spanned(self, scope, width, sign, coverage)
-    }
-
-    fn takes_context(&self) -> bool {
-        match &self.kind {
-            SpannedExprKind::UnbasedUnsized(_) | SpannedExprKind::Ternary { .. } => true,
-            SpannedExprKind::Unary { op, .. } => unary_operand_context(*op, Some(())).is_some(),
-            SpannedExprKind::Binary { op, .. } => binary_takes_context(*op),
-            _ => false,
-        }
-    }
-}
-
-/// Evaluate an expression with source locations for branch coverage.
-fn eval_spanned(
-    expr: &SpannedExpr,
-    scope: EvalScope<'_>,
-    expected_width: Option<u32>,
-    expected_signedness: Option<Signedness>,
-    mut coverage: Option<&mut FunctionCoverage<'_>>,
-) -> Result<Value4> {
-    let scope = scope.enter_expression()?;
-    if scope.sizing_only {
-        coverage = None;
-    }
-    match &expr.kind {
-        SpannedExprKind::Ident(name) => scope
-            .get(name)
-            .cloned()
-            .ok_or_else(|| Error::UnknownIdentifier(name.clone())),
-        SpannedExprKind::Literal(v) => Ok(v.clone()),
-        SpannedExprKind::UnsizedNumber(v) => Ok(v.clone()),
-        SpannedExprKind::UnbasedUnsized(bit) => {
-            let w = expected_width.unwrap_or(1);
-            Ok(Value4::new(w, Signedness::Unsigned, vec![*bit; w as usize]))
-        }
-        SpannedExprKind::Call { name, args } => {
-            if name == "$signed" || name == "$unsigned" {
-                if args.len() != 1 {
-                    return Err(Error::Parse(format!(
-                        "builtin cast `{name}` expects 1 argument, got {}",
-                        args.len()
-                    )));
-                }
-                let v = eval_spanned(&args[0], scope, None, None, coverage.as_deref_mut())?;
-                return Ok(if name == "$signed" {
-                    v.with_signedness(Signedness::Signed)
-                } else {
-                    v.with_signedness(Signedness::Unsigned)
-                });
-            }
-            scope.call(name, args, coverage, |arg, width, hits| {
-                eval_spanned(arg, scope, Some(width), None, hits)
-            })
-        }
-        SpannedExprKind::Concat(parts) => {
-            let mut vs: Vec<Value4> = Vec::with_capacity(parts.len());
-            for p in parts {
-                vs.push(eval_spanned(p, scope, None, None, coverage.as_deref_mut())?);
-            }
-            Ok(Value4::concat(&vs))
-        }
-        SpannedExprKind::Replicate { count, expr } => {
-            let c = eval_spanned(count, scope.for_size(), None, None, coverage.as_deref_mut())?;
-            let count_u = replication_count_to_u32(&c)?;
-            let v = eval_spanned(expr, scope, None, None, coverage.as_deref_mut())?;
-            Ok(Value4::replicate(count_u, &v))
-        }
-        SpannedExprKind::Cast { width, expr } => {
-            let width_v =
-                eval_spanned(width, scope.for_size(), None, None, coverage.as_deref_mut())?;
-            let width_u = width_v
-                .to_u32_if_known()
-                .ok_or_else(|| Error::Parse("cast width must be known".to_string()))?;
-            let v = eval_spanned(expr, scope, Some(width_u), None, coverage.as_deref_mut())?;
-            Ok(v.resize(width_u))
-        }
-        SpannedExprKind::Index { expr, index } => {
-            let v = eval_spanned(expr, scope, None, None, coverage.as_deref_mut())?;
-            let idx_v = eval_spanned(index, scope, None, None, coverage.as_deref_mut())?;
-            match idx_v.to_u32_saturating_if_known() {
-                Some(idx_u) => Ok(v.index(idx_u)),
-                None => Ok(Value4::new(1, Signedness::Unsigned, vec![LogicBit::X])),
-            }
-        }
-        SpannedExprKind::Slice { expr, msb, lsb } => {
-            let v = eval_spanned(expr, scope, None, None, coverage.as_deref_mut())?;
-            let msb_v = eval_spanned(msb, scope.for_size(), None, None, coverage.as_deref_mut())?;
-            let lsb_v = eval_spanned(lsb, scope.for_size(), None, None, coverage.as_deref_mut())?;
-            match slice_bounds(&msb_v, &lsb_v)? {
-                Some((msb_u, lsb_u)) => Ok(v.slice(msb_u, lsb_u)),
-                None => {
-                    let width = expected_width.unwrap_or(1);
-                    Ok(Value4::new(
-                        width,
-                        Signedness::Unsigned,
-                        vec![LogicBit::X; width as usize],
-                    ))
-                }
-            }
-        }
-        SpannedExprKind::IndexedSlice {
-            expr,
-            base,
-            width,
-            upward,
-        } => {
-            let v = eval_spanned(expr, scope, None, None, coverage.as_deref_mut())?;
-            let base_v = eval_spanned(base, scope, None, None, coverage.as_deref_mut())?;
-            let width_v =
-                eval_spanned(width, scope.for_size(), None, None, coverage.as_deref_mut())?;
-            let width_u = width_v.to_u32_saturating_if_known().ok_or_else(|| {
-                Error::Parse("indexed slice width is unknown (contains x/z)".to_string())
-            })?;
-            match base_v.to_u32_saturating_if_known() {
-                Some(base_u) => Ok(v.indexed_slice(base_u, width_u, *upward)),
-                None => Ok(Value4::new(
-                    width_u,
-                    Signedness::Unsigned,
-                    vec![LogicBit::X; width_u as usize],
-                )),
-            }
-        }
-        SpannedExprKind::Unary { op, expr } => {
-            let child_expected_width = unary_operand_context(*op, expected_width);
-            let child_expected_signedness = unary_operand_context(*op, expected_signedness);
-            let v = eval_spanned(
-                expr,
-                scope,
-                child_expected_width,
-                child_expected_signedness,
-                coverage.as_deref_mut(),
-            )?;
-            Ok(eval_unary_op(*op, v, expected_width, expected_signedness))
-        }
-        SpannedExprKind::Binary { op, lhs, rhs } => eval_binary(
-            *op,
-            lhs.as_ref(),
-            rhs.as_ref(),
-            scope,
-            expected_width,
-            expected_signedness,
-            coverage,
-        ),
-        SpannedExprKind::Ternary { cond, t, f } => {
-            let c = eval_spanned(cond, scope, None, None, coverage.as_deref_mut())?;
-            if let Some(ctx) = coverage.as_deref_mut() {
-                ctx.cov.record_ternary_decision_with_spans(
-                    SpanKey::from(expr.span),
-                    SpanKey::from(t.span),
-                    SpanKey::from(f.span),
-                    c.to_bool4(),
-                );
-            }
-            eval_conditional(
-                &c,
-                t.as_ref(),
-                f.as_ref(),
-                scope,
-                expected_width,
-                expected_signedness,
-                coverage,
-            )
-        }
-    }
 }
 
 fn x_value(width: u32, signedness: Signedness) -> Value4 {
@@ -691,14 +503,9 @@ fn eval_static_u32(expr: &Expr, consts: &Env) -> Result<Option<u32>> {
 
 /// Allocate storage only for this activation. All other reads borrow the
 /// module.
-fn init_function_env<T>(
-    f: &CompiledFunction,
-    args: &[T],
-    mut eval: impl FnMut(&T, u32) -> Result<Value4>,
-) -> Result<Env> {
+fn init_function_env(f: &CompiledFunction, args: impl Iterator<Item = Value4>) -> Env {
     let mut env = Env::new();
-    for (formal, actual) in f.args.iter().zip(args) {
-        let value = eval(actual, formal.width)?;
+    for (formal, value) in f.args.iter().zip(args) {
         env.insert(
             formal.name.clone(),
             value
@@ -710,7 +517,7 @@ fn init_function_env<T>(
         env.insert(name.clone(), x_value(info.width, info.signedness));
     }
     env.insert(f.name.clone(), x_value(f.ret_width, f.ret_signedness));
-    Ok(env)
+    env
 }
 
 fn function_target_decl(
@@ -815,8 +622,6 @@ fn collect_function_reads(
 /// Bodies use the host stack. Bound active calls for both ordinary and
 /// instrumented execution, including recursion through an unknown selector.
 const MAX_ACTIVE_FUNCTIONS: u32 = 32;
-// A recursive call can also retain many operators from each calling body.
-const MAX_HELPER_EXPRESSIONS: u32 = 128;
 
 /// A helper sees its own locals and the enclosing module. Nested calls
 /// replace the local frame, so a caller cannot shadow a callee's free names.
@@ -825,9 +630,7 @@ pub(crate) struct EvalScope<'a> {
     globals: &'a Env,
     locals: Option<&'a Env>,
     functions: Option<&'a BTreeMap<String, CompiledFunction>>,
-    pub(crate) sizing_only: bool,
     active_functions: u32,
-    helper_expressions: u32,
 }
 
 impl<'a> EvalScope<'a> {
@@ -837,8 +640,6 @@ impl<'a> EvalScope<'a> {
             locals: None,
             functions: None,
             active_functions: 0,
-            helper_expressions: 0,
-            sizing_only: false,
         }
     }
 
@@ -851,8 +652,6 @@ impl<'a> EvalScope<'a> {
             locals: None,
             functions: Some(functions),
             active_functions: 0,
-            helper_expressions: 0,
-            sizing_only: false,
         }
     }
 
@@ -863,46 +662,11 @@ impl<'a> EvalScope<'a> {
         }
     }
 
-    /// Track the full expression path across helper bodies. Sibling
-    /// expressions reuse the parent scope and do not consume this budget.
-    pub(crate) fn enter_expression(mut self) -> Result<Self> {
-        if self.active_functions != 0 {
-            if self.helper_expressions >= MAX_HELPER_EXPRESSIONS {
-                return Err(Error::Parse(format!(
-                    "function evaluation exceeds the limit of {MAX_HELPER_EXPRESSIONS} nested expressions"
-                )));
-            }
-            self.helper_expressions += 1;
-        }
-        Ok(self)
-    }
-
-    pub(crate) fn has_functions(self) -> bool {
-        self.functions
-            .is_some_and(|functions| !functions.is_empty())
-    }
-
-    /// Inspect the result type without entering function bodies.
-    pub(crate) fn for_type(self) -> Self {
-        Self {
-            sizing_only: true,
-            ..self
-        }
-    }
-
-    /// Widths, repetition counts and slice bounds require a constant value
-    /// even when determining the type of an unselected branch.
-    pub(crate) fn for_size(self) -> Self {
-        Self {
-            sizing_only: false,
-            ..self
-        }
-    }
-
-    pub(crate) fn get(self, name: &str) -> Option<&'a Value4> {
+    pub(crate) fn read(self, name: &str) -> Result<&'a Value4> {
         self.locals
             .and_then(|env| env.get(name))
             .or_else(|| self.globals.get(name))
+            .ok_or_else(|| Error::UnknownIdentifier(name.to_owned()))
     }
 
     pub(crate) fn eval(
@@ -911,12 +675,12 @@ impl<'a> EvalScope<'a> {
         width: Option<u32>,
         coverage: Option<&mut FunctionCoverage<'_>>,
     ) -> Result<Value4> {
-        eval_ast_inner(expr, self, width, None, coverage)
+        eval_ast_inner(expr, self, width, coverage)
     }
 
     /// Resolve before evaluating actual arguments so each gets the formal
     /// width.
-    fn resolve(self, name: &str, arity: usize) -> Result<&'a CompiledFunction> {
+    pub(crate) fn resolve(self, name: &str, arity: usize) -> Result<&'a CompiledFunction> {
         let Some(functions) = self.functions else {
             return Err(Error::Parse(format!(
                 "function call `{name}` not supported in this context"
@@ -934,27 +698,20 @@ impl<'a> EvalScope<'a> {
         Ok(f)
     }
 
-    /// Bind actuals in the caller's scope. Assignment context must reach
-    /// each expression before a carry or an unbased literal loses bits.
-    pub(crate) fn call<T>(
+    /// Arguments have already been evaluated in the caller's scope.
+    pub(crate) fn call(
         self,
-        name: &str,
-        args: &[T],
-        mut coverage: Option<&mut FunctionCoverage<'_>>,
-        eval_arg: impl Fn(&T, u32, Option<&mut FunctionCoverage<'_>>) -> Result<Value4>,
+        f: &CompiledFunction,
+        args: impl Iterator<Item = Value4>,
+        coverage: Option<&mut FunctionCoverage<'_>>,
     ) -> Result<Value4> {
-        let f = self.resolve(name, args.len())?;
-        if self.sizing_only {
-            return Ok(x_value(f.ret_width, f.ret_signedness));
-        }
         if self.active_functions >= MAX_ACTIVE_FUNCTIONS {
             return Err(Error::Parse(format!(
-                "call to `{name}` exceeds the limit of {MAX_ACTIVE_FUNCTIONS} active functions"
+                "call to `{}` exceeds the limit of {MAX_ACTIVE_FUNCTIONS} active functions",
+                f.name
             )));
         }
-        let locals = init_function_env(f, args, |arg, width| {
-            eval_arg(arg, width, coverage.as_deref_mut())
-        })?;
+        let locals = init_function_env(f, args);
         Self {
             active_functions: self.active_functions + 1,
             ..self
@@ -985,7 +742,7 @@ impl<'a> EvalScope<'a> {
                 // A return assignment supplies width only (IEEE 1800-2023
                 // §11.8.3).
                 if let (Some(spanned), Some(ctx)) = (expr_spanned, coverage.as_deref_mut()) {
-                    eval_spanned(spanned, scope, Some(f.ret_width), None, Some(ctx))?
+                    eval_spanned(spanned, scope, Some(f.ret_width), ctx)?
                 } else {
                     scope.eval(expr, Some(f.ret_width), coverage)?
                 }
@@ -1106,10 +863,7 @@ endmodule"#,
 
         let scope = EvalScope::module(&globals, &module.functions);
         let f = scope.resolve("read_g", 1).unwrap();
-        let locals = init_function_env(f, &[()], |_, width| {
-            Ok(x_value(width, Signedness::Unsigned))
-        })
-        .unwrap();
+        let locals = init_function_env(f, std::iter::once(x_value(1, Signedness::Unsigned)));
         let frame = scope.with_locals(&locals);
         assert_eq!(
             locals
@@ -1119,7 +873,7 @@ endmodule"#,
             ["read_g", "v"]
         );
         for (name, value) in globals.iter() {
-            assert!(std::ptr::eq(frame.get(name).unwrap(), value));
+            assert!(std::ptr::eq(frame.read(name).unwrap(), value));
         }
     }
 }

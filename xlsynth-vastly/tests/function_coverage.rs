@@ -741,22 +741,86 @@ endmodule
 }
 
 #[test]
+fn sizing_a_short_circuited_expression_does_not_execute_its_rhs() {
+    let dut = r#"module m(input logic clk, output wire y);
+  function automatic logic [7:0] count(input logic [7:0] n);
+    begin
+      count = n ? count(n - 8'd1) : 8'd1;
+    end
+  endfunction
+  assign y = 1'b1 ? ((1'b0 ? 1'b1 : 1'b0) && count(8'd32)'(1'b1)) : 1'b1;
+endmodule
+"#;
+    // The logical expression has a one-bit type regardless of the cast
+    // width. Its false left operand makes the call unreachable at run time.
+    let module = compile_pipeline_module(dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let mut cov = CoverageCounters::default();
+    let outputs = eval_step_and_compare(
+        &module,
+        &plan,
+        &BTreeMap::new(),
+        "0",
+        &SourceText::new(dut.to_owned()),
+        &mut cov,
+    );
+    assert_eq!(outputs["y"], "0");
+    assert!(cov.function_calls.is_empty());
+}
+
+#[test]
+fn helper_evaluates_a_deep_generated_xor_chain() {
+    const WIDTH: u32 = 256;
+    let chain = (0..WIDTH)
+        .map(|i| format!("v[{i}]"))
+        .collect::<Vec<_>>()
+        .join(" ^ ");
+    let dut = format!(
+        r#"module m(input logic clk, input logic [{msb}:0] data, output wire y);
+  function automatic logic parity(input logic [{msb}:0] v);
+    begin
+      parity = {chain};
+    end
+  endfunction
+  assign y = parity(data);
+endmodule
+"#,
+        msb = WIDTH - 1
+    );
+    let module = compile_pipeline_module(&dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let source = SourceText::new(dut);
+    // Toggle the deepest operand while keeping the last operand set.
+    for (lsb, expected) in [("0", "1"), ("1", "0")] {
+        let data = format!("1{}{lsb}", "0".repeat(WIDTH as usize - 2));
+        let inputs = BTreeMap::from([("data".into(), vbits(WIDTH, Signedness::Unsigned, &data))]);
+        let mut cov = CoverageCounters::default();
+        let outputs = eval_step_and_compare(&module, &plan, &inputs, "0", &source, &mut cov);
+        assert_eq!(outputs["y"], expected);
+        assert_eq!(cov.function_calls["parity"], 1);
+    }
+}
+
+#[test]
 fn recursive_arithmetic_helper_evaluates_one_call_per_level() {
+    // Each recursive call retains several enclosing muxes. Only active
+    // calls count toward the recursion limit, regardless of expression depth.
     let dut = r#"module m(input logic clk, output logic [7:0] q);
   function automatic logic [7:0] count(input logic [7:0] n);
     begin
-      count = n ? count(n - 8'd1) + 8'd1 : 8'd0;
+      count = 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : 1'b0 ? n :
+              n ? count(n - 8'd1) + 8'd1 : 8'd0;
     end
   endfunction
-  always_ff @(posedge clk) q <= count(8'd24);
+  always_ff @(posedge clk) q <= count(8'd31);
 endmodule
 "#;
-    // Re-executing the call to size the addition would take over 16 million
-    // invocations instead of the 25 requested by this edge.
+    // Counting down through zero uses exactly 32 calls. Re-executing each
+    // call to size the addition would take billions of invocations.
     let module = compile_pipeline_module(dut).unwrap();
     let init = module.initial_state_x();
     let next = step_pipeline_state_with_env(&module, &Env::new(), &init).unwrap();
-    assert_eq!(next["q"].to_bit_string_msb_first(), "00011000");
+    assert_eq!(next["q"].to_bit_string_msb_first(), "00011111");
     let stimulus = PipelineStimulus {
         half_period: 1,
         cycles: vec![PipelineCycle {
@@ -772,13 +836,13 @@ endmodule
         &mut cov,
     )
     .unwrap();
-    assert_eq!(cov.function_calls["count"], 25);
-    assert_eq!(cov.line_hits[&4], 25);
+    assert_eq!(cov.function_calls["count"], 32);
+    assert_eq!(cov.line_hits[&4], 32);
 
-    // Deep finite recursion and a nonterminating X condition both return a
-    // diagnostic, including when the body is being instrumented.
-    for input in ["8'd96", "'x"] {
-        let deep = dut.replace("8'd24", input);
+    // Both a countdown needing one more call and an unknown selector
+    // reach the same limit in plain and instrumented evaluation.
+    for input in ["8'd32", "'x"] {
+        let deep = dut.replace("8'd31", input);
         let module = compile_pipeline_module(&deep).unwrap();
         let expected =
             Error::Parse("call to `count` exceeds the limit of 32 active functions".into());
@@ -799,30 +863,6 @@ endmodule
             expected
         );
     }
-
-    // A nested mux holds several expression frames open across each call.
-    let nested = dut.replace(
-        "count = n ?",
-        "count = 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : n ?",
-    );
-    let module = compile_pipeline_module(&nested).unwrap();
-    let expected =
-        Error::Parse("function evaluation exceeds the limit of 128 nested expressions".into());
-    assert_eq!(
-        step_pipeline_state_with_env(&module, &Env::new(), &init).unwrap_err(),
-        expected
-    );
-    assert_eq!(
-        run_pipeline_and_collect_coverage(
-            &module,
-            &stimulus,
-            &init,
-            &SourceText::new(nested),
-            &mut CoverageCounters::default()
-        )
-        .unwrap_err(),
-        expected
-    );
 }
 
 #[test]
