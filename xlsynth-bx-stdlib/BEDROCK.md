@@ -425,6 +425,10 @@ The single-clock `br_ram_flops_tile` uses behavioral read muxes (`UseStructuredG
 
 The [DSLX contracts](tests/csr_demux_contract.x) check routing, lane ordering and response merging. The [BX scoreboard](tests/csr_demux_invariant.bx) checks transaction conservation, timing and payloads for the three delays above, with explicit selection and with decoding both with and without a default. It does not assume eventual replies. The [validity proof](tests/csr_demux_validity.bx) varies idle requests, unstrobed bytes and invalid replies independently. Bases are live configuration even when upstream valid is low. The [clocked tests](tests/csr_demux_test.bx) connect a memory interface and show what happens if a base changes too early.
 
+## CSR default responder
+
+[`br_csr_default_responder<A, C>`](modules/csr_default_responder_block.bx) returns a decode error one cycle after each CSR request. The address width `A` must be positive and the data width `C` must be 32 or 64. Only `req_valid` is registered. An abort does not cancel the response. Synchronous reset clears the register at the edge without masking a response already visible. Read data and `resp_slverr` are always zero.
+
 ## CSR memory interface
 
 [`br_csr_mem_interface<A, C, D, W, REGISTER_MEM_OUTPUTS, REGISTER_RESPONSE_OUTPUTS, ENABLE_PARTIAL_WRITES>`](modules/csr_mem_interface_block.bx) connects Bedrock's CSR bus (SCB) to an external single-port memory. It stores one pending request, not the memory itself. Pulse `req_valid` once per transaction. Do not issue another request while one is outstanding or assert `req_abort` with a new request. The memory accepts an offer on `mem_access_valid && mem_access_ready` and supplies exactly one `mem_read_data_valid` return per accepted read. With neither interface registered, return reads no earlier than the cycle after issue to avoid a combinational SCB response.

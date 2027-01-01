@@ -8,6 +8,11 @@ use std::path::Path;
 use xlsynth_bx::{BlockBackend, BxTestOptions, ImportOptions, QuickCheckOptions, run_test_file};
 
 #[test]
+fn csr_default_responder_reports_aborted_misses() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests_at_path(xlsynth_bx_stdlib::csr_default_responder_block_path())
+}
+
+#[test]
 fn csr_demux_routes_to_memory_and_translates_at_delivery() -> Result<(), Box<dyn std::error::Error>>
 {
     run_clocked_tests("csr_demux_test")

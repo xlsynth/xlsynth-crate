@@ -90,6 +90,7 @@ Component names link to source files. Section headings link to the corresponding
 
 ### [CSR routing](BEDROCK.md#csr-routing)
 
+- [`br_csr_default_responder`](modules/csr_default_responder_block.bx) — Returns a registered decode error for an unmapped CSR request.
 - [`br_csr_demux_select_onehot`](modules/csr_demux_block.bx) — Routes CSR requests by one-hot selection with independent pipeline depths per downstream.
 - [`br_csr_demux`](modules/csr_demux_block.bx) — Routes CSR requests by address range, with optional normalization, masks and a default downstream.
 
