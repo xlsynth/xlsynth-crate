@@ -6,17 +6,21 @@ use pretty_assertions::assert_eq;
 mod cases;
 mod support;
 use cases::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use xlsynth_codegen::{
-    BlockCodegenError, BlockCodegenOptions, Layout, emit_system_verilog, inline_invokes_for_codegen,
+    BlockCodegenError, BlockCodegenOptions, DEFAULT_MAX_RTL_EXPANSION_NODES, Layout,
+    ModuleSimulationSignals, emit_system_verilog, emit_system_verilog_for_simulation,
+    emit_system_verilog_with_register_names, inline_invokes_for_codegen,
+    prepare_block_for_simulation,
 };
+use xlsynth_pir::block_inline::extract_modeled_block_hierarchy;
 use xlsynth_pir::ir::{BlockReset, PackageMember};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_test_helpers::assert_valid_sv;
 use xlsynth_vastly::LogicBit::{One, X, Zero};
 use xlsynth_vastly::{
     FixtureRunner, LogicBit, Signedness, Value4, compile_combo_module, compile_pipeline_module,
-    eval_combo, plan_combo_eval,
+    compile_pipeline_module_with_top, eval_combo, plan_combo_eval,
 };
 
 const SHARED_INOUT: &str = include_str!("goldens/block2sv/hierarchy/shared_inout.golden.ir");
@@ -508,12 +512,19 @@ top block public_block(initial: bits[8], result: bits[8]) {
 }
 "#;
     assert_stock_xls_accepts(ir);
+    let block = package(ir);
+    let options = BlockCodegenOptions::default();
+    let error = emit_system_verilog(&block, &options).unwrap_err();
     assert_eq!(
-        emit_system_verilog(&package(ir), &BlockCodegenOptions::default()),
-        Err(BlockCodegenError::InvalidBlock(
+        emit_system_verilog_for_simulation(&block, &options).unwrap_err(),
+        error
+    );
+    assert_eq!(
+        error,
+        BlockCodegenError::InvalidBlock(
             "invalid SystemVerilog port identifier `initial`: identifier is reserved, malformed, or requires escaping"
                 .to_owned()
-        ))
+        )
     );
 }
 
@@ -552,7 +563,7 @@ top block caller(value: bits[8], result: bits[8]) {
 }
 
 #[test]
-fn private_instance_names_avoid_keywords_and_emitted_ports() {
+fn production_and_simulation_emit_identical_rtl_for_private_instance_names() {
     let ir = r#"package public_names
 
 block child(value: bits[8], result: bits[8]) {
@@ -586,6 +597,9 @@ top block parent(value: bits[8], output_: bits[0], result: bits[8]) {
                 ..Default::default()
             };
             let production = emit_system_verilog(&design, &options).unwrap();
+            let simulation = emit_system_verilog_for_simulation(&design, &options).unwrap();
+            assert_eq!(production.system_verilog, simulation.system_verilog);
+            assert_eq!(simulation.modules["parent"].instance_names[name], expected);
             assert_eq!(production, emit_system_verilog(&legal, &options).unwrap());
         }
     }
@@ -625,6 +639,11 @@ top block parent(data: bits[1], result: bits[1]) {
         assert_eq!(
             emit_system_verilog(&design, &options).unwrap(),
             emit_system_verilog(&legal, &options).unwrap(),
+        );
+        let simulation = emit_system_verilog_for_simulation(&design, &options).unwrap();
+        assert_eq!(
+            simulation.modules["parent"].instance_names["data"],
+            expected
         );
     }
 }
@@ -1824,6 +1843,167 @@ top block wire_(clk: clock, output_: bits[1], data: bits[1], result: bits[1]) {{
         emit_system_verilog(&reserved, &options).unwrap(),
         emit_system_verilog(&legal, &options).unwrap(),
     );
+    let rtl = emit_system_verilog_for_simulation(&reserved, &options).unwrap();
+    let reference = emit_system_verilog_for_simulation(&legal, &options).unwrap();
+    assert_eq!(rtl.system_verilog, reference.system_verilog);
+    assert_eq!(rtl.modules["wire_"].instance_names["output"], "output___1");
+    assert_eq!(rtl.modules["wire"].assertion_probes.len(), 1);
+
+    let collision = hierarchy(
+        "wire___1",
+        "output_",
+        "edge_",
+        "input___1",
+        "output_",
+        "child_check",
+    );
+    let rtl = emit_system_verilog_for_simulation(&collision, &options).unwrap();
+    assert_eq!(rtl.system_verilog, reference.system_verilog);
+    assert_eq!(rtl.modules["wire_"].instance_names["output_"], "output___1");
+}
+
+#[test]
+fn simulation_signals_use_allocated_names_and_preserve_assertion_order() {
+    let ir = r#"package simulation
+
+block child(clk: clock, __assert_probe_0: bits[1], out: bits[1]) {
+  reg logic(bits[1])
+  reg empty(bits[0])
+  __assert_probe_0: bits[1] = input_port(name=__assert_probe_0, id=1)
+  q: bits[1] = register_read(register=logic, id=2)
+  d: () = register_write(__assert_probe_0, register=logic, id=3)
+  empty_q: bits[0] = register_read(register=empty, id=4)
+  empty_d: () = register_write(empty_q, register=empty, id=5)
+  tok: token = after_all(id=6)
+  check_q: token = assert(tok, q, message="state", id=8)
+  check_d: token = assert(tok, __assert_probe_0, message="input", id=7)
+  out: () = output_port(q, name=out, id=9)
+}
+
+top block parent(clk: clock, data: bits[1], out: bits[1]) {
+  instantiation u_child(block=child, kind=block)
+  reg state(bits[1])
+  data: bits[1] = input_port(name=data, id=10)
+  drive: () = instantiation_input(data, instantiation=u_child, port_name=__assert_probe_0, id=11)
+  sample: bits[1] = instantiation_output(instantiation=u_child, port_name=out, id=12)
+  d: () = register_write(sample, register=state, id=13)
+  q: bits[1] = register_read(register=state, id=14)
+  out: () = output_port(q, name=out, id=15)
+}
+"#;
+    let package = package(ir);
+    let options = BlockCodegenOptions {
+        module_name: Some("dut".into()),
+        emit_asserts: false,
+        ..Default::default()
+    };
+    let rtl = emit_system_verilog_for_simulation(&package, &options).unwrap();
+    assert_eq!(rtl.modules.len(), 2);
+    assert_eq!(
+        rtl.modules["parent"],
+        ModuleSimulationSignals {
+            instance_names: BTreeMap::from([("u_child".into(), "u_child".into())]),
+            register_names: BTreeMap::from([("state".into(), "state".into())]),
+            assertion_probes: vec![],
+        }
+    );
+    let child = package.get_block("child").unwrap();
+    let signals = &rtl.modules["child"];
+    assert_eq!(
+        signals.register_names,
+        BTreeMap::from([("logic".into(), "logic_".into())])
+    );
+    let probes = &signals.assertion_probes;
+    assert_eq!(
+        probes
+            .iter()
+            .map(|probe| (child.get_node(probe.node).text_id, probe.signal.as_str()))
+            .collect::<Vec<_>>(),
+        [(8, "__assert_probe_0__1"), (7, "__assert_probe_1")]
+    );
+    let module = compile_pipeline_module_with_top(&rtl.system_verilog, "dut").unwrap();
+    let mut runner = FixtureRunner::from_compiled(module).unwrap();
+    let edge = runner.step_cycle(&mut []).unwrap();
+    // Before the first edge, the register is unknown and the input is zero.
+    let state = format!("u_child.{}", probes[0].signal);
+    let input = format!("u_child.{}", probes[1].signal);
+    assert_eq!(edge.pre_outputs[&state].bits_lsb_first(), &[X]);
+    assert_eq!(edge.pre_outputs[&input].bits_lsb_first(), &[Zero]);
+    assert_eq!(edge.outputs[&state].bits_lsb_first(), &[Zero]);
+    let ordinary = emit_system_verilog_with_register_names(&package, &options).unwrap();
+    assert_eq!(
+        ordinary.top_register_names,
+        rtl.modules["parent"].register_names
+    );
+    assert_eq!(
+        ordinary.system_verilog,
+        emit_system_verilog(&package, &options)
+            .unwrap()
+            .system_verilog
+    );
+}
+
+#[test]
+fn simulation_preparation_emits_the_external_model_and_its_clocked_child() {
+    let hierarchy =
+        extract_modeled_block_hierarchy(&package(MODEL_BACKED_EXTERN), "wrapper").unwrap();
+    let prepared =
+        prepare_block_for_simulation(hierarchy, DEFAULT_MAX_RTL_EXPANSION_NODES).unwrap();
+    let options = BlockCodegenOptions::default();
+    let rtl = emit_system_verilog_for_simulation(&prepared, &options).unwrap();
+
+    let ordinary = MODEL_BACKED_EXTERN.replace(
+        "module_name=external_rtl, kind=behavioral_extern_block",
+        "kind=block",
+    );
+    let expected = emit_system_verilog_for_simulation(&package(&ordinary), &options).unwrap();
+    assert_eq!(rtl.modules.len(), 3);
+    assert_eq!(rtl, expected);
+}
+
+#[test]
+fn simulation_probes_are_private_and_opt_in() {
+    let package = package(
+        r#"package simulation
+
+top block check(data: bits[1], out: bits[1]) {
+  data: bits[1] = input_port(name=data, id=1)
+  not.2: bits[1] = not(data, id=2)
+  tok: token = after_all(id=3)
+  checked: token = assert(tok, not.2, message="input", id=4)
+  out: () = output_port(data, name=out, id=5)
+}
+"#,
+    );
+    let options = BlockCodegenOptions {
+        emit_asserts: false,
+        ..Default::default()
+    };
+    let rtl = emit_system_verilog_for_simulation(&package, &options).unwrap();
+    assert_eq!(
+        rtl.system_verilog,
+        r#"module check(
+  input logic data,
+  output logic out
+);
+  wire __assert_probe_0;
+  assign out = data;
+  assign __assert_probe_0 = ~data;
+endmodule
+"#
+    );
+    assert_eq!(
+        emit_system_verilog(&package, &options)
+            .unwrap()
+            .system_verilog,
+        r#"module check(
+  input logic data,
+  output logic out
+);
+  assign out = data;
+endmodule
+"#
+    );
 }
 
 #[test]
@@ -2317,11 +2497,15 @@ top block invalid_label(clk: clock, predicate: bits[1], result: bits[1]) {{
 "#
         );
         assert_stock_xls_accepts(&ir);
+        let block = package(&ir);
+        let options = BlockCodegenOptions::default();
+        let error = BlockCodegenError::InvalidBlock(format!(
+            "invalid SystemVerilog {category} identifier `initial`: identifier is reserved, malformed, or requires escaping"
+        ));
+        assert_eq!(emit_system_verilog(&block, &options).unwrap_err(), error);
         assert_eq!(
-            emit_system_verilog(&package(&ir), &BlockCodegenOptions::default()),
-            Err(BlockCodegenError::InvalidBlock(format!(
-                "invalid SystemVerilog {category} identifier `initial`: identifier is reserved, malformed, or requires escaping"
-            )))
+            emit_system_verilog_for_simulation(&block, &options).unwrap_err(),
+            error
         );
     }
 }

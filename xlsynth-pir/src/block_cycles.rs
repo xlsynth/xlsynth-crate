@@ -21,7 +21,7 @@ pub mod field_dependencies;
 mod legalize;
 mod wiring_dependencies;
 
-pub use false_cycle_elimination::eliminate_false_block_cycles;
+pub use false_cycle_elimination::{eliminate_false_block_cycles, schedule_for_packed_ports};
 use field_dependencies::{FunctionDependencies, Projection};
 pub use legalize::legalize_block_wiring;
 

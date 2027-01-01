@@ -38,6 +38,40 @@ cargo run -p xlsynth-driver -- block2sv /path/to/public_block.ir
 cargo run -p xlsynth-driver -- block2sv --layout pipeline /path/to/public_block.ir
 ```
 
+## Keeping simulation and production RTL aligned
+
+Keep differences between the RTL we test and the RTL we ship to a minimum.
+A branch such as `` `ifdef SIMULATION `` can hide a bug by changing the logic
+or wiring that a test exercises. Even a simulation-only rename can let a test
+pass while `block2sv` rejects the same design. Use the same emitter and
+identifier rules for both paths.
+
+Given the same prepared package and options, an assertion-free hierarchy
+must produce byte-for-byte identical SystemVerilog in both paths. Keep
+instrumentation observational. For example, a private wire can expose an
+assertion predicate without changing a module's ports or driving the design.
+
+Keep any differences in input preparation or options narrow and document
+why the simulator needs them. For example, `bx-test` keeps array bounds
+checks so randomized inputs can exercise indices that production RTL
+assumes are in range.
+
+For a simulator that can sample internal signals, pass the result of
+`xlsynth_pir::block_inline::extract_modeled_block_hierarchy` to
+`prepare_block_for_simulation`. This expands helper calls, substitutes
+behavioral models and prepares tuple feedback for packed RTL ports.
+If independent fields on opposite sides of a packed port cause an apparent
+cycle, PIR can inline the entire hierarchy. This fallback requires child
+resets to connect directly to parent inputs and share one reset domain.
+
+Then call `emit_system_verilog_for_simulation`. Its `modules` map uses IR
+block names, including when `module_name` overrides the top. Each entry
+maps nonzero-width registers to their RTL names and pairs each assertion
+node with its private predicate wire in block node order. Use each module's
+`instance_names` to build the RTL path to a specific copy, such as
+`left.stage.q`. Probes carry raw predicates even with `emit_asserts: false`,
+so the simulator can apply reset and unknown-value rules at the sampling edge.
+
 ## DSLX type bridges
 
 `xlsynth_codegen::sv_bridge_builder::SvBridgeBuilder` emits SystemVerilog enums,
