@@ -8,9 +8,12 @@ pub mod aot;
 mod batch;
 mod call_abi;
 mod function_inlining;
+mod in_place_analysis;
 mod literals;
 mod memo;
 mod optimize;
+mod scheduler;
+mod scratch_allocator;
 /// The map proof generator samples bodies within the JIT's cost budget.
 #[doc(hidden)]
 pub use batch::is_batch_eligible as is_batch_candidate;
@@ -19,8 +22,7 @@ pub use optimize::is_batch_candidate_after_simplification;
 pub mod block;
 pub mod expr;
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ptr;
 
 use call_abi::{
@@ -69,12 +71,12 @@ enum NativeEntrypoint {
 /// function and its callees.
 #[derive(Clone, Copy)]
 enum NodeSchedule {
-    /// Among nodes whose operands are ready, prefer those that free scalar
-    /// temporaries to reduce register pressure.
+    /// Use scratch and scalar pressure to prioritize ready operations.
     PressureAware,
-    /// Follow [`xlsynth_pir::ir_eval::evaluation_order`] within each optimized
-    /// body. Rewrites can renumber nodes and retained calls group events, so
-    /// independent events can differ in order from the flat interpreter.
+    /// Preserve scalar scheduling priorities for standalone functions whose
+    /// independent events must stay in their previous relative order.
+    ScalarOnly,
+    /// Block entry with continuation-owned memoization and PIR effect order.
     Interpreter,
 }
 
@@ -1172,11 +1174,30 @@ fn plan_reachable_functions<'a>(
     let mut plans = HashMap::new();
     let mut metadata = CompiledFunctionMetadata::default();
     let mut block_sites = HashMap::new();
+    let mut emits_events = HashSet::<&str>::new();
     for function_name in &function_names {
         let function = resolve_function(package, top, function_name)?;
         let param_layouts = function.param_layouts()?;
         let result_layout = function.result_layout()?;
-        let order = reachable_scheduled_order(function, schedule)?;
+        // Block compilation fixes effect order to PIR order. Standalone
+        // functions historically use the scalar-pressure scheduler's order.
+        // Avoid changing their relative event order without a second schedule.
+        let mut policy = schedule;
+        if matches!(schedule, NodeSchedule::PressureAware) {
+            let mut effects = function.nodes.iter().filter(|n| {
+                n.payload.is_side_effecting()
+                    || n.payload
+                        .callee_name()
+                        .is_some_and(|name| emits_events.contains(name))
+            });
+            if effects.next().is_some() {
+                if effects.next().is_some() {
+                    policy = NodeSchedule::ScalarOnly;
+                }
+                emits_events.insert(function_name);
+            }
+        }
+        let order = reachable_scheduled_order(function, policy)?;
         for node_ref in &order {
             NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
         }
@@ -1964,7 +1985,7 @@ impl NativeScalar {
 #[derive(Debug)]
 struct ScratchPlan {
     offsets: HashMap<NodeRef, usize>,
-    in_place_array_updates: HashSet<NodeRef>,
+    reuse: HashMap<NodeRef, NodeRef>,
     gate_zero_offset: Option<usize>,
     gate_zero_byte_count: usize,
     call_sites: HashMap<NodeRef, CallScratchPlan>,
@@ -2000,26 +2021,6 @@ struct TraceScratchPlan {
     scalar_operand_offsets: Vec<Option<usize>>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ScratchSlot {
-    offset: usize,
-    byte_count: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ActiveScratchSlot {
-    slot: ScratchSlot,
-    last_use: usize,
-}
-
-/// Identifies the storage an address-valued node can return at runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackingStorageOrigin {
-    MaterializedScratch(NodeRef),
-    NonReusable(NodeRef),
-    SharedGateZero,
-}
-
 impl ScratchPlan {
     /// Assigns reusable native scratch slots for materialized intermediates.
     fn for_function(
@@ -2028,8 +2029,8 @@ impl ScratchPlan {
         callees: &HashMap<String, PlannedFunction<'_>>,
     ) -> Result<Self, CompilerError> {
         let function = &*body;
-        let (offsets, in_place_array_updates, mut byte_count, mut alignment) =
-            assign_materialized_scratch_offsets(body, order)?;
+        let mut byte_count = 0;
+        let mut alignment = 1;
         let (gate_zero_offset, gate_zero_byte_count) =
             reserve_gate_zero_storage(function, order, &mut byte_count, &mut alignment)?;
         let mut call_sites = HashMap::new();
@@ -2099,6 +2100,11 @@ impl ScratchPlan {
                 alignment = alignment.max(std::mem::align_of::<u64>());
             }
         }
+        // Invokes and maps in one body execute serially. A pointer-table call's
+        // pointer table and scalar arguments expire as soon as it returns.
+        // Its result may outlive the call, so allocate it with the other
+        // intermediates below. Memo entries live outside all temporaries.
+        let arg_base = byte_count;
         for node_ref in order {
             let operands = match &function.get_node(*node_ref).payload {
                 NodePayload::Invoke { operands, to_apply } => {
@@ -2118,13 +2124,14 @@ impl ScratchPlan {
                 NodePayload::Map { array, .. } => std::slice::from_ref(array),
                 _ => continue,
             };
+            let mut arg_end = arg_base;
             let mut scalar_operand_offsets = Vec::with_capacity(operands.len());
             for operand in operands {
                 let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
                 let offset =
                     if matches!(layout, NativeValueLayout::Scalar(_)) && layout.byte_count() != 0 {
                         Some(reserve_scratch_region(
-                            &mut byte_count,
+                            &mut arg_end,
                             &mut alignment,
                             layout.byte_count(),
                             layout.alignment(),
@@ -2147,35 +2154,32 @@ impl ScratchPlan {
                         )
                     })?;
                 Some(reserve_scratch_region(
-                    &mut byte_count,
+                    &mut arg_end,
                     &mut alignment,
                     pointer_array_byte_count,
                     std::mem::align_of::<*const u8>(),
                     "call argument pointer storage size overflow",
                 )?)
             };
-            let result_layout = NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
-            let output_offset = if result_layout.byte_count() == 0 {
-                None
-            } else {
-                Some(reserve_scratch_region(
-                    &mut byte_count,
-                    &mut alignment,
-                    result_layout.byte_count(),
-                    result_layout.alignment(),
-                    "call result storage size overflow",
-                )?)
-            };
+            byte_count = byte_count.max(arg_end);
             call_sites.insert(
                 *node_ref,
                 CallScratchPlan {
                     memo_offset: None,
                     pointer_array_offset,
                     scalar_operand_offsets,
-                    output_offset,
+                    output_offset: None,
                 },
             );
         }
+        let reuse_plan = in_place_analysis::analyze(body, order, &call_sites)?;
+        let scratch_allocator::Assignment { offsets, reuse } = scratch_allocator::assign(
+            order,
+            reuse_plan,
+            &mut call_sites,
+            &mut byte_count,
+            &mut alignment,
+        )?;
         for node_ref in order {
             let NodePayload::CountedFor {
                 body,
@@ -2268,7 +2272,7 @@ impl ScratchPlan {
         }
         Ok(Self {
             offsets,
-            in_place_array_updates,
+            reuse,
             gate_zero_offset,
             gate_zero_byte_count,
             call_sites,
@@ -2353,278 +2357,6 @@ fn reserve_scratch_region(
     Ok(offset)
 }
 
-/// Assigns overlapping scratch offsets to materialized values with disjoint
-/// lifetimes.
-fn assign_materialized_scratch_offsets(
-    body: Body<'_>,
-    order: &[NodeRef],
-) -> Result<(HashMap<NodeRef, usize>, HashSet<NodeRef>, usize, usize), CompilerError> {
-    let function = &*body;
-    let return_node = body.return_node();
-    let positions = order
-        .iter()
-        .enumerate()
-        .map(|(position, node_ref)| (*node_ref, position))
-        .collect::<HashMap<_, _>>();
-    let direct_last_uses = direct_last_uses(function, order, return_node);
-    let (materialized, in_place_array_updates, owners) =
-        plan_scratch_storage_owners(body, order, &direct_last_uses)?;
-    let mut last_uses = materialized
-        .iter()
-        .map(|node_ref| (*node_ref, positions[node_ref]))
-        .collect::<HashMap<_, _>>();
-    for (position, node_ref) in order.iter().enumerate() {
-        for operand in operands(&function.get_node(*node_ref).payload) {
-            for owner in owners.get(&operand).into_iter().flatten() {
-                let owner_last_use =
-                    if aggregate_construction_preloads_scalar_operand(function, *node_ref, operand)
-                    {
-                        position.saturating_sub(1)
-                    } else {
-                        position
-                    };
-                last_uses
-                    .entry(*owner)
-                    .and_modify(|last_use| *last_use = (*last_use).max(owner_last_use));
-            }
-        }
-    }
-    // Only a function return is read after the last scheduled node. Block
-    // outputs and writes are stored as soon as their producers run.
-    if let Some(ret) = return_node {
-        for owner in owners.get(&ret).into_iter().flatten() {
-            last_uses
-                .entry(*owner)
-                .and_modify(|last_use| *last_use = (*last_use).max(order.len()));
-        }
-    }
-
-    let mut offsets = HashMap::new();
-    let mut active = Vec::<ActiveScratchSlot>::new();
-    let mut free = Vec::<ScratchSlot>::new();
-    let mut byte_count = 0usize;
-    let mut alignment = 1usize;
-    for (position, node_ref) in order.iter().copied().enumerate() {
-        if !materialized.contains(&node_ref) {
-            continue;
-        }
-        let mut still_active = Vec::with_capacity(active.len());
-        for allocation in active.drain(..) {
-            if allocation.last_use < position {
-                free.push(allocation.slot);
-            } else {
-                still_active.push(allocation);
-            }
-        }
-        active = still_active;
-
-        let node = function.get_node(node_ref);
-        let layout = NativeValueLayout::from_type(&node.ty)?;
-        let layout_alignment = layout.alignment();
-        let layout_byte_count = layout.byte_count();
-        let reusable = free
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| {
-                slot.byte_count >= layout_byte_count && slot.offset % layout_alignment == 0
-            })
-            .min_by_key(|(_, slot)| slot.byte_count)
-            .map(|(index, _)| index);
-        let slot = if let Some(index) = reusable {
-            free.swap_remove(index)
-        } else {
-            byte_count = align_up(byte_count, layout_alignment)?;
-            let slot = ScratchSlot {
-                offset: byte_count,
-                byte_count: layout_byte_count,
-            };
-            byte_count = byte_count.checked_add(layout_byte_count).ok_or_else(|| {
-                CompilerError::UnsupportedType(format!("scratch size overflow for {}", node.ty))
-            })?;
-            slot
-        };
-        offsets.insert(node_ref, slot.offset);
-        active.push(ActiveScratchSlot {
-            slot,
-            last_use: last_uses[&node_ref],
-        });
-        alignment = alignment.max(layout_alignment);
-    }
-    Ok((offsets, in_place_array_updates, byte_count, alignment))
-}
-
-/// Returns whether lowering reads a scalar operand before writing aggregate
-/// destination storage, allowing its backing scratch slot to be reused.
-fn aggregate_construction_preloads_scalar_operand(
-    function: &ir::NodeGraph,
-    node_ref: NodeRef,
-    operand: NodeRef,
-) -> bool {
-    matches!(
-        function.get_node(node_ref).payload,
-        NodePayload::Array(_) | NodePayload::Tuple(_)
-    ) && matches!(
-        NativeValueLayout::from_type(&function.get_node(operand).ty),
-        Ok(NativeValueLayout::Scalar(_))
-    )
-}
-
-/// Returns the final use position for each node value.
-fn direct_last_uses(
-    function: &ir::NodeGraph,
-    order: &[NodeRef],
-    return_node: Option<NodeRef>,
-) -> HashMap<NodeRef, usize> {
-    let mut last_uses = order
-        .iter()
-        .enumerate()
-        .map(|(position, node_ref)| (*node_ref, position))
-        .collect::<HashMap<_, _>>();
-    for (position, node_ref) in order.iter().enumerate() {
-        for operand in operands(&function.get_node(*node_ref).payload) {
-            last_uses
-                .entry(operand)
-                .and_modify(|last_use| *last_use = (*last_use).max(position));
-        }
-    }
-    if let Some(ret) = return_node {
-        last_uses.insert(ret, order.len());
-    }
-    last_uses
-}
-
-/// Resolves scratch allocations and storage aliases, including array updates
-/// that can consume a dead scratch-owned input in place.
-fn plan_scratch_storage_owners(
-    body: Body<'_>,
-    order: &[NodeRef],
-    direct_last_uses: &HashMap<NodeRef, usize>,
-) -> Result<
-    (
-        HashSet<NodeRef>,
-        HashSet<NodeRef>,
-        HashMap<NodeRef, Vec<NodeRef>>,
-    ),
-    CompilerError,
-> {
-    let mut materialized = HashSet::new();
-    let mut in_place_array_updates = HashSet::new();
-    let mut owners = HashMap::<NodeRef, Vec<NodeRef>>::new();
-    let mut storage_origins = HashMap::<NodeRef, Vec<BackingStorageOrigin>>::new();
-    for (position, node_ref) in order.iter().enumerate() {
-        let node = body.get_node(*node_ref);
-        let layout = NativeValueLayout::from_type(&node.ty)?;
-        let destination = body.has_destination(*node_ref);
-        // Block producers with a dedicated destination write straight to it.
-        // The destination must stay live even after the final graph use.
-        // Function returns still support forwarding a dead scratch array.
-        let can_update_in_place = match &node.payload {
-            NodePayload::ArrayUpdate { array, indices, .. }
-                if !indices.is_empty()
-                    && layout.byte_count() != 0
-                    && !(destination && matches!(body, Body::Block(_))) =>
-            {
-                if let Some([BackingStorageOrigin::MaterializedScratch(owner)]) =
-                    storage_origins.get(array).map(Vec::as_slice)
-                {
-                    scratch_owner_is_dead_after_position(
-                        *owner,
-                        position,
-                        &owners,
-                        direct_last_uses,
-                    )
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-        if can_update_in_place {
-            in_place_array_updates.insert(*node_ref);
-        } else if !destination && needs_materialized_destination(node, &layout) {
-            materialized.insert(*node_ref);
-        }
-        let mut node_owners = if materialized.contains(node_ref) {
-            vec![*node_ref]
-        } else if can_update_in_place {
-            let NodePayload::ArrayUpdate { array, .. } = &node.payload else {
-                unreachable!("in-place update decision requires array_update")
-            };
-            owners.get(array).cloned().unwrap_or_default()
-        } else if layout.is_memory_backed() || scalar_storage_view_payload(&node.payload) {
-            aliased_storage_operands(&node.payload)
-                .into_iter()
-                .flat_map(|operand| owners.get(&operand).into_iter().flatten().copied())
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        node_owners.sort_by_key(|owner| owner.index);
-        node_owners.dedup();
-        owners.insert(*node_ref, node_owners);
-
-        let mut node_storage_origins = if materialized.contains(node_ref) {
-            vec![BackingStorageOrigin::MaterializedScratch(*node_ref)]
-        } else if can_update_in_place {
-            let NodePayload::ArrayUpdate { array, .. } = &node.payload else {
-                unreachable!("in-place update decision requires array_update")
-            };
-            storage_origins.get(array).cloned().unwrap_or_default()
-        } else if layout.is_memory_backed() || scalar_storage_view_payload(&node.payload) {
-            let mut origins = aliased_backing_storage_operands(&node.payload)
-                .into_iter()
-                .flat_map(|operand| storage_origins.get(&operand).into_iter().flatten().copied())
-                .collect::<Vec<_>>();
-            if layout.is_memory_backed()
-                && matches!(node.payload, NodePayload::Binop(Binop::Gate, _, _))
-            {
-                // A false gate can return the buffer shared by every gate.
-                origins.push(BackingStorageOrigin::SharedGateZero);
-            }
-            if origins.is_empty() && layout.is_memory_backed() {
-                // Inputs, read-only literals, call results, and return
-                // destinations must never be reused for in-place updates, even
-                // through aliases.
-                origins.push(BackingStorageOrigin::NonReusable(*node_ref));
-            }
-            origins
-        } else {
-            Vec::new()
-        };
-        node_storage_origins.sort_by_key(|origin| match origin {
-            BackingStorageOrigin::MaterializedScratch(owner) => (0, owner.index),
-            BackingStorageOrigin::NonReusable(owner) => (1, owner.index),
-            BackingStorageOrigin::SharedGateZero => (2, 0),
-        });
-        node_storage_origins.dedup();
-        storage_origins.insert(*node_ref, node_storage_origins);
-    }
-    Ok((materialized, in_place_array_updates, owners))
-}
-
-/// Returns whether no existing view of a scratch owner survives an update.
-fn scratch_owner_is_dead_after_position(
-    owner: NodeRef,
-    position: usize,
-    owners: &HashMap<NodeRef, Vec<NodeRef>>,
-    direct_last_uses: &HashMap<NodeRef, usize>,
-) -> bool {
-    owners.iter().all(|(node_ref, node_owners)| {
-        !node_owners.contains(&owner) || direct_last_uses[node_ref] <= position
-    })
-}
-
-/// Returns whether a scalar result can preserve a view into backing storage.
-fn scalar_storage_view_payload(payload: &NodePayload) -> bool {
-    matches!(
-        payload,
-        NodePayload::Unop(Unop::Identity, _)
-            | NodePayload::ArrayIndex { .. }
-            | NodePayload::TupleIndex { .. }
-            | NodePayload::CountedFor { trip_count: 0, .. }
-    )
-}
-
 /// Returns operands whose backing storage is preserved by a memory-backed view.
 fn aliased_storage_operands(payload: &NodePayload) -> Vec<NodeRef> {
     match payload {
@@ -2654,15 +2386,6 @@ fn aliased_storage_operands(payload: &NodePayload) -> Vec<NodeRef> {
             operands
         }
         _ => Vec::new(),
-    }
-}
-
-/// Returns only operands whose backing storage is preserved by a memory-backed
-/// view.
-fn aliased_backing_storage_operands(payload: &NodePayload) -> Vec<NodeRef> {
-    match payload {
-        NodePayload::ArrayIndex { array, .. } => vec![*array],
-        _ => aliased_storage_operands(payload),
     }
 }
 
@@ -2962,116 +2685,10 @@ fn reachable_scheduled_order(
             stack.extend(operands(&function.get_node(node_ref).payload));
         }
     }
-    if matches!(schedule, NodeSchedule::Interpreter) {
-        return Ok(xlsynth_pir::ir_eval::evaluation_order(function)
-            .filter(|nr| reachable[nr.index])
-            .collect());
-    }
-    let reachable_count = reachable
-        .iter()
-        .filter(|is_reachable| **is_reachable)
-        .count();
-    let dependencies = function
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            if reachable[index] {
-                unique_operands(function, NodeRef { index })
-            } else {
-                Vec::new()
-            }
-        })
-        .collect::<Vec<_>>();
-    let mut users = vec![Vec::<NodeRef>::new(); function.nodes.len()];
-    for (index, is_reachable) in reachable.iter().copied().enumerate() {
-        if !is_reachable {
-            continue;
-        }
-        for operand in &dependencies[index] {
-            users[operand.index].push(NodeRef { index });
-        }
-    }
-    let mut remaining_dependency_count = dependencies.iter().map(Vec::len).collect::<Vec<_>>();
-    let mut remaining_user_count = users.iter().map(Vec::len).collect::<Vec<_>>();
-    let is_scalar = function
-        .nodes
-        .iter()
-        .map(|node| scheduling_is_scalar(&node.ty))
-        .collect::<Result<Vec<_>, _>>()?;
-    let scheduling_priority = |node_ref: NodeRef, remaining_user_count: &[usize]| {
-        let scalar_operand_count = dependencies[node_ref.index]
-            .iter()
-            .filter(|operand| is_scalar[operand.index])
-            .count();
-        let scalars_freed = dependencies[node_ref.index]
-            .iter()
-            .filter(|operand| is_scalar[operand.index] && remaining_user_count[operand.index] == 1)
-            .count();
-        let scalar_result_allocated = usize::from(
-            is_scalar[node_ref.index]
-                && (remaining_user_count[node_ref.index] != 0 || Some(node_ref) == return_node),
-        );
-        (
-            scheduling_gain(scalars_freed, scalar_result_allocated),
-            scalar_operand_count,
-            Reverse(node_ref.index),
-        )
-    };
-    let mut eligible = reachable
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(index, is_reachable)| *is_reachable && remaining_dependency_count[*index] == 0)
-        .map(|(index, _)| scheduling_priority(NodeRef { index }, &remaining_user_count))
-        .collect::<BinaryHeap<_>>();
-    let mut scheduled = vec![false; function.nodes.len()];
-    let mut order = Vec::with_capacity(reachable_count);
-    while let Some(priority @ (_, _, Reverse(index))) = eligible.pop() {
-        if scheduled[index] {
-            continue;
-        }
-        let node_ref = NodeRef { index };
-        let current_priority = scheduling_priority(node_ref, &remaining_user_count);
-        if priority != current_priority {
-            eligible.push(current_priority);
-            continue;
-        }
-        scheduled[index] = true;
-        order.push(node_ref);
-        for operand in &dependencies[index] {
-            remaining_user_count[operand.index] -= 1;
-            if is_scalar[operand.index] && remaining_user_count[operand.index] == 1 {
-                for user in &users[operand.index] {
-                    if !scheduled[user.index] && remaining_dependency_count[user.index] == 0 {
-                        eligible.push(scheduling_priority(*user, &remaining_user_count));
-                    }
-                }
-            }
-        }
-        for user in &users[index] {
-            remaining_dependency_count[user.index] -= 1;
-            if remaining_dependency_count[user.index] == 0 {
-                eligible.push(scheduling_priority(*user, &remaining_user_count));
-            }
-        }
-    }
-    if order.len() != reachable_count {
-        return Err(CompilerError::InvalidFunction(format!(
-            "function '{}' contains a dependency cycle",
-            function.name
-        )));
-    }
-    Ok(order)
+    scheduler::schedule(body, &reachable, schedule)
 }
 
-/// Returns the estimated scalar-register pressure reduction from one node.
-fn scheduling_gain(scalars_freed: usize, scalar_results_allocated: usize) -> i128 {
-    let scalars_freed = i128::try_from(scalars_freed).unwrap_or(i128::MAX);
-    let scalar_results_allocated = i128::try_from(scalar_results_allocated).unwrap_or(i128::MAX);
-    scalars_freed.saturating_sub(scalar_results_allocated)
-}
-
+#[cfg(test)]
 /// Returns the distinct operands of `node_ref` in stable operand order.
 fn unique_operands(function: &ir::NodeGraph, node_ref: NodeRef) -> Vec<NodeRef> {
     let mut seen = HashSet::new();
@@ -3081,6 +2698,7 @@ fn unique_operands(function: &ir::NodeGraph, node_ref: NodeRef) -> Vec<NodeRef> 
         .collect()
 }
 
+#[cfg(test)]
 /// Returns whether a PIR value occupies one scalar Cranelift SSA register.
 fn scheduling_is_scalar(ty: &Type) -> Result<bool, CompilerError> {
     let layout = NativeValueLayout::from_type(ty)?;
@@ -7454,8 +7072,8 @@ fn lower_array_update(
     }
     let destination = if layout.byte_count() == 0 {
         None
-    } else if scratch_plan.in_place_array_updates.contains(&node_ref) {
-        Some(address_value_for(values, array)?)
+    } else if let Some(&source) = scratch_plan.reuse.get(&node_ref) {
+        Some(address_value_for(values, source)?)
     } else {
         let destination = materialized_destination(
             builder,

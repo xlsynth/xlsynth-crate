@@ -184,10 +184,22 @@ snapshot clears them until the next tick or settle.
 ## Scratch storage and reuse
 
 Each continuation shares one scratch buffer across calls.
-It contains distinct regions for each compiled body's temporaries and each
-call site's argument and result storage, where needed. Repeated calls share
-the callee's temporaries. The convenience method `step` creates a new
-continuation for each call.
+Each compiled body has a distinct region. Invokes and maps within a body
+share argument staging space. Call results and other local temporaries can
+reuse the same slot when their lifetimes do not overlap. The convenience
+method `step` creates a new continuation for each call.
+
+The scheduler uses one priority queue for scratch space and scalar register
+pressure. It tries to run readers of an array before an indexed update.
+When updates compete, it prefers to copy the smaller array. Among other
+ready operations, it favors those that release more scratch bytes, then
+those that free more scalar temporaries.
+
+Blocks preserve PIR effect order. Standalone functions with multiple
+potential event producers, including calls, use only the scalar priorities
+to preserve their existing event order. A final liveness pass checks
+deferred loads and other views against the actual schedule before allowing
+an update to overwrite a scratch allocation.
 
 If a tick leaves every register unchanged and the block and its callees
 have no event sites, the continuation saves the inputs. An identical drive on
