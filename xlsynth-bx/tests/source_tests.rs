@@ -1364,8 +1364,8 @@ block counter(clk) -> u8 {
     ] {
         let label = match block_backend {
             BlockBackend::Cranelift | BlockBackend::Pir => "value_ok",
-            // RTL lowering prefixes the label with the inlined call site.
-            BlockBackend::Vastly => "invoke_12_value_ok",
+            // RTL lowering qualifies the inlined call site by block instance.
+            BlockBackend::Vastly => "bx_inst_0.invoke_12_value_ok",
         };
         for active_low in [false, true] {
             let report = run_tests_with_options(
@@ -1551,7 +1551,8 @@ fn clocked_backends_replay_the_same_seeded_quickcheck_trial() -> Result<(), Stri
 
 /// Register draws follow declaration preorder, even when the parent register
 /// sorts after a child and occupies the usual replay name of the other child.
-/// Inlining the left child's assertion also occupies the first suffixed name.
+/// For proof replay, inlining the left child's assertion also occupies the
+/// first suffixed name.
 #[test]
 fn seeded_quickcheck_replays_distinct_child_state_across_backends() -> Result<(), String> {
     let source = r#"block delay(clk, x: u8) -> u8 {

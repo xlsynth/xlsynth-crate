@@ -257,7 +257,10 @@ pub fn prepare_quickcheck_proofs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{QuickCheckOptions, empty_package, run_tests_with_quickcheck};
+    use crate::{
+        BlockBackend, BxTestOptions, QuickCheckOptions, empty_package, run_tests_with_options,
+        run_tests_with_quickcheck,
+    };
     use std::num::NonZeroUsize;
     use xlsynth_pir::IrBits;
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
@@ -544,7 +547,7 @@ block store(clk, input: Op) -> Op {
     }
 
     /// The first field crosses a child port before feeding the helper's
-    /// second argument. Both proof lowering and replay must see that it is x.
+    /// second argument. Proof, replay and RTL simulation must see that it is x.
     #[test]
     fn proof_and_replay_handle_feedback_through_a_childs_helper_result() -> Result<(), String> {
         let package = Parser::new(
@@ -576,10 +579,11 @@ block monitor(clk: clock, x: bits[1], out: bits[1]) {
     tick!();
     !ok
 }"#;
+        let path = Path::new("feedback.bx");
         let suite = prepare_quickcheck_proofs(
             source,
-            Path::new("feedback.bx"),
-            package,
+            path,
+            package.clone(),
             ResetBehavior::default(),
             &ImportOptions::default(),
             true,
@@ -588,12 +592,34 @@ block monitor(clk: clock, x: bits[1], out: bits[1]) {
         assert!(holds(&proof, &[IrValue::bool(false)])?);
         let model = [IrValue::bool(true)];
         assert!(!holds(&proof, &model)?);
-        assert_eq!(
-            proof.replay(&model)?,
-            r#"feedback.bx:5:5: test 'property' at tick 1: assertion failed: quickcheck property returned false
+        let expected = r#"feedback.bx:5:5: test 'property' at tick 1: assertion failed: quickcheck property returned false
   inputs: [x=bits[1]:1]
   concrete initial registers: []
-  stimulus trace: [tick!()]"#
+  stimulus trace: [tick!()]"#;
+        assert_eq!(proof.replay(&model)?, expected);
+
+        // Seed zero drives false and then true through the same tuple port.
+        let report = run_tests_with_options(
+            source,
+            path,
+            package,
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+            BxTestOptions {
+                block_backend: BlockBackend::Vastly,
+                cross_check_backend: Some(BlockBackend::Pir),
+                quickcheck: QuickCheckOptions {
+                    seed: 0,
+                    trials: NonZeroUsize::new(2).unwrap(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            report.tests[0].failure,
+            Some(expected.replace("  inputs:", "  seed 0, trial 2\n  inputs:"))
         );
         Ok(())
     }

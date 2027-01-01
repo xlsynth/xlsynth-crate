@@ -149,17 +149,16 @@ fn compare_first_failure(
             "DSLX first failing edge: {expected_tick:?}; Vastly outcomes: {four:?}"
         ));
     }
-    // The concrete cross-check reports the primary simulator's instance
-    // path. The separate X trial runs on Vastly's flattened RTL.
-    for (backend, failure, prefix) in [
-        ("Cranelift/Vastly", &test.failure, "bx_inst_0."),
-        ("Vastly from X", &four.first_false, ""),
+    // Both concrete and X-state failures must identify the same instance.
+    for (backend, failure) in [
+        ("Cranelift/Vastly", &test.failure),
+        ("Vastly from X", &four.first_false),
     ] {
         let agrees = match (failure, expected_tick) {
             (None, None) => true,
             (Some(actual), Some(tick)) => {
                 let suffix = format!(
-                    ": test 'edges' at tick {tick}: IR assertion '{prefix}{label}' failed: assertion failed at runtime_assert.bx:{row}:{column}"
+                    ": test 'edges' at tick {tick}: IR assertion 'bx_inst_0.{label}' failed: assertion failed at runtime_assert.bx:{row}:{column}"
                 );
                 actual
                     .lines()

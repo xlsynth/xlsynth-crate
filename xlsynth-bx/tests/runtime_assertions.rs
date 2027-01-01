@@ -364,6 +364,9 @@ block pair(clk) -> (u8, u8) {
         (BlockBackend::Cranelift, None),
         (BlockBackend::Cranelift, Some(BlockBackend::Pir)),
         (BlockBackend::Pir, Some(BlockBackend::Cranelift)),
+        (BlockBackend::Vastly, None),
+        (BlockBackend::Vastly, Some(BlockBackend::Cranelift)),
+        (BlockBackend::Pir, Some(BlockBackend::Vastly)),
     ] {
         let report = run_tests_with_options(
             source,

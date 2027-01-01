@@ -535,11 +535,12 @@ This step is limited to 16,777,216 additional IR nodes per package and
 takes place before the separate RTL expansion budget applies.
 
 Inside a clocked `bx-test` harness, `tick!()` checks assertions throughout
-the DUT hierarchy. Cranelift and PIR include the instance path in block-local
-assertion labels, for example `bx_inst_0.right.overflow`. Assertions in linked
-functions keep their original labels. A check in the test procedure, whether
-written directly or called through a helper, runs when the test reaches that
-statement.
+the DUT hierarchy. All three backends include the instance path in block-local
+assertion labels, for example `bx_inst_0.right.overflow`. Cranelift and PIR keep
+the original labels of assertions in linked functions. Vastly reports the
+instance and the call site where RTL generation inlined the helper. A check
+in the test procedure, whether written directly or called through a helper,
+runs when the test reaches that statement.
 
 ### Proving inline block assertions
 
@@ -1387,7 +1388,7 @@ BX preserves the width of a let-bound value used as an iterable or seed. For a `
 
 If only the body supplies the signed type of an aggregate member, give the seed or the accumulator that type explicitly. For example, with `x: s8`, write `let q = for (_, c) in u8:0..u8:1 { [x] }([s8:-1]);`. An accumulator annotation of `(u8, s8[1])` also gives the inline seed `[0xff]` the intended signed element type.
 
-BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation unless it needs to expose [helper assertions in a block](#runtime-assertions-in-blocks). `block2sv` and the Vastly simulator unroll it during RTL preparation. Direct `block2sv` runs have no default node cap. To bound expansion, pass `--max-rtl-expansion-nodes`. Each emitted module counts once. Vastly runs in `bx-test` default to 16,777,216 additional IR nodes, including nested helper calls and each copy in the flattened circuit. Set the same flag on `bx-test` or use `BxTestOptions::max_rtl_expansion_nodes` in Rust. Use `unroll_for!` for structural replication of child blocks.
+BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation unless it needs to expose [helper assertions in a block](#runtime-assertions-in-blocks). `block2sv` and the Vastly simulator unroll it during RTL preparation. Direct `block2sv` runs have no default node cap. To bound expansion, pass `--max-rtl-expansion-nodes`. Each emitted module counts once. Vastly runs in `bx-test` default to 16,777,216 additional IR nodes, including nested helper calls and each instance Vastly elaborates. Set the same flag on `bx-test` or use `BxTestOptions::max_rtl_expansion_nodes` in Rust. Use `unroll_for!` for structural replication of child blocks.
 
 ```shell
 xlsynth-driver bx2ir checksum.bx > checksum.ir
@@ -1555,7 +1556,11 @@ settings, use `run_tests_with_options`.
 The default Cranelift backend and the PIR interpreter receive the reachable
 block hierarchy. PIR handles scheduling, and Cranelift can share compiled
 code across instances while keeping their register state separate. The
-Vastly backend flattens the hierarchy when generating its simulation module.
+Vastly backend emits SystemVerilog for the reachable modules and elaborates
+them from the named top. Each instance has its own register state and private
+assertion probes. If feedback depends on independent fields of a tuple that
+crosses a packed port, simulation codegen can inline the hierarchy to expose
+those fields before emitting RTL.
 
 To check for reads of uninitialized state, run
 `xlsynth-driver bx-test counter.bx --block-backend vastly`. Vastly simulates

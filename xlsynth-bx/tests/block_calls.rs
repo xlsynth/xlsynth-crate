@@ -2,11 +2,10 @@
 
 use xlsynth_bx::{ResetBehavior, check_module, compile, empty_package, parse_module};
 use xlsynth_codegen::{BlockCodegenOptions, emit_system_verilog};
-use xlsynth_pir::block_inline::inline_all_blocks_in_package;
 use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_package;
 use xlsynth_pir::ir::NodePayload;
 use xlsynth_pir::ir_parser::Parser;
-use xlsynth_vastly::{FixtureRunner, compile_pipeline_module};
+use xlsynth_vastly::{FixtureRunner, compile_pipeline_module_with_top};
 
 #[test]
 fn clockless_blocks_diagnose_registers_and_clocked_children_at_the_use() {
@@ -79,15 +78,14 @@ pub block pipeline(clk, en: bool, x: u8) -> (bool, u16) {
     (valid, data)
 }
 "#;
-    let mut package = compile(source, empty_package("design"), ResetBehavior::default()).unwrap();
+    let package = compile(source, empty_package("design"), ResetBehavior::default()).unwrap();
     let parent = package.get_block("pipeline").unwrap();
     assert_eq!(parent.instantiations.len(), 1);
     xlsynth::IrPackage::parse_ir(&package.to_string(), None).unwrap();
-    inline_all_blocks_in_package(&mut package).unwrap();
     let package = inline_block_invokes_in_package(package).unwrap();
     let rtl = emit_system_verilog(&package, &BlockCodegenOptions::default()).unwrap();
-    let module = compile_pipeline_module(&rtl.system_verilog).unwrap();
-    let mut runner = FixtureRunner::new(&module).unwrap();
+    let module = compile_pipeline_module_with_top(&rtl.system_verilog, "pipeline").unwrap();
+    let mut runner = FixtureRunner::from_compiled(module).unwrap();
     let ports = runner.port_bindings();
     let reset = ports.input("rst").unwrap();
     let enable = ports.input("en").unwrap();
@@ -155,15 +153,14 @@ fn shadowed_child_results_keep_both_clocked_instances() {
             (first, x)
         }
     "#;
-    let mut package = compile(source, empty_package("design"), ResetBehavior::default()).unwrap();
+    let package = compile(source, empty_package("design"), ResetBehavior::default()).unwrap();
     let instances = &package.get_block("cascade").unwrap().instantiations;
     assert_eq!(instances.len(), 2);
     assert_ne!(instances[0].name, instances[1].name);
     xlsynth::IrPackage::parse_ir(&package.to_string(), None).unwrap();
-    inline_all_blocks_in_package(&mut package).unwrap();
     let rtl = emit_system_verilog(&package, &BlockCodegenOptions::default()).unwrap();
-    let module = compile_pipeline_module(&rtl.system_verilog).unwrap();
-    let mut runner = FixtureRunner::new(&module).unwrap();
+    let module = compile_pipeline_module_with_top(&rtl.system_verilog, "cascade").unwrap();
+    let mut runner = FixtureRunner::from_compiled(module).unwrap();
     let ports = runner.port_bindings();
     let reset = ports.input("rst").unwrap();
     let data = ports.input("x").unwrap();
@@ -213,14 +210,13 @@ block delay(clk, data: u8, enable: bool) -> u8 {
         ["element_0", "element_1", "element_2", "element_3"]
     );
     let [unrolled, explicit] = ["delay_array", "explicit_array"].map(|top| {
-        // Vastly simulates one sequential module, so inline the clocked
-        // children.
-        let mut flat = package.clone();
-        flat.set_top_block(top).unwrap();
-        inline_all_blocks_in_package(&mut flat).unwrap();
-        let rtl = emit_system_verilog(&flat, &BlockCodegenOptions::default()).unwrap();
-        let module = compile_pipeline_module(&rtl.system_verilog).unwrap();
-        let mut runner = FixtureRunner::new(&module).unwrap();
+        let options = BlockCodegenOptions {
+            top: Some(top.into()),
+            ..Default::default()
+        };
+        let rtl = emit_system_verilog(&package, &options).unwrap();
+        let module = compile_pipeline_module_with_top(&rtl.system_verilog, top).unwrap();
+        let mut runner = FixtureRunner::from_compiled(module).unwrap();
         let ports = runner.port_bindings();
         let data = ports.input("data").unwrap();
         let enable = ports.input("enable").unwrap();
