@@ -4,16 +4,15 @@
 //! analysis and lowering see a write with an extra predicate operand.
 
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload, NodeRef};
-use xlsynth_pir::ir_utils::operands;
 
-use crate::in_place_analysis::update_source;
+use crate::fused_graph::update_source;
 use crate::literal_bits_as_usize;
 
 /// A write at the original result node. Only the store is conditional.
 /// The predicate and replacement producers still run unconditionally.
 #[derive(Debug)]
 pub(super) struct GuardedUpdate {
-    write: Node,
+    pub node: Node,
     pub predicate: NodeRef,
     pub when_true: bool,
 }
@@ -94,7 +93,7 @@ fn reads_written_part(graph: &NodeGraph, write: &NodePayload, read: NodeRef) -> 
 
 impl GuardedUpdate {
     /// Recognize a select around the whole update or just its replacement.
-    fn find(graph: &NodeGraph, node: &Node, shared: &[bool]) -> Option<Self> {
+    pub fn find(graph: &NodeGraph, node: &Node, shared: &[bool]) -> Option<Self> {
         // p ? update(old, i, x) : old. A separately observed update
         // must still execute even when its guard is false.
         if let Some(arms) = select_arms(node) {
@@ -104,7 +103,7 @@ impl GuardedUpdate {
                     let mut write = node.clone();
                     write.replace_payload(update.payload.clone());
                     return Some(Self {
-                        write,
+                        node: write,
                         predicate: arm.predicate,
                         when_true: arm.when_true,
                     });
@@ -129,60 +128,12 @@ impl GuardedUpdate {
                     _ => unreachable!("matched update"),
                 }
                 return Some(Self {
-                    write,
+                    node: write,
                     predicate: arm.predicate,
                     when_true: arm.when_true,
                 });
             }
         }
         None
-    }
-}
-
-/// Sparse overrides indexed by the node producing the final value.
-/// Graphs without guarded writes need no table.
-#[derive(Default, Debug)]
-pub(super) struct GuardedUpdates {
-    writes: Vec<Option<Box<GuardedUpdate>>>,
-}
-
-impl GuardedUpdates {
-    /// Build overrides once for the original live graph, before scheduling.
-    pub fn find(graph: &NodeGraph, reachable: &[bool], shared: &[bool]) -> Self {
-        let mut guards = Self::default();
-        for (i, node) in graph.nodes.iter().enumerate() {
-            if reachable[i]
-                && let Some(write) = GuardedUpdate::find(graph, node, shared)
-            {
-                if guards.writes.is_empty() {
-                    guards.writes.resize_with(graph.nodes.len(), || None);
-                }
-                guards.writes[i] = Some(Box::new(write));
-            }
-        }
-        guards
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.writes.is_empty()
-    }
-
-    pub fn get(&self, n: NodeRef) -> Option<&GuardedUpdate> {
-        self.writes.get(n.index)?.as_deref()
-    }
-
-    /// Return the operation that will actually execute at this position.
-    pub fn node<'a>(&'a self, graph: &'a NodeGraph, n: NodeRef) -> &'a Node {
-        self.get(n)
-            .map_or_else(|| graph.get_node(n), |guard| &guard.write)
-    }
-
-    /// Include the predicate in both scheduling and last-read analysis.
-    pub fn operands(&self, n: NodeRef, node: &Node) -> Vec<NodeRef> {
-        let mut args = operands(&node.payload);
-        if let Some(guard) = self.get(n) {
-            args.push(guard.predicate);
-        }
-        args
     }
 }

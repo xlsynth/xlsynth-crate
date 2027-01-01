@@ -51,7 +51,7 @@ pub(super) fn plan(
                 .fold(p.result_layout.byte_count(), |sum, layout| {
                     sum.saturating_add(layout.byte_count())
                 });
-            (p.function.name.clone(), (p.order.len(), bytes))
+            (p.graph.body.name.clone(), (p.order.len(), bytes))
         })
         .collect();
     let cycle = planned.plans.get_mut(top).expect("compiled cycle function");
@@ -59,10 +59,10 @@ pub(super) fn plan(
     let mut sites = 0;
     // Assign storage in evaluation order so the budget is deterministic.
     for &node in &cycle.order {
-        let (callee, count) = match &cycle.function.get_node(node).payload {
+        let (callee, count) = match &cycle.graph.get_node(node).payload {
             NodePayload::Invoke { to_apply, .. } => (to_apply, 1),
             NodePayload::Map { to_apply, .. } if kernels.contains(to_apply) => {
-                let Type::Array(ty) = cycle.function.get_node_ty(node) else {
+                let Type::Array(ty) = cycle.graph.body.get_node_ty(node) else {
                     continue;
                 };
                 if !(batch::LANES..=MAX_GROUPS * batch::LANES).contains(&ty.element_count) {
@@ -103,7 +103,7 @@ pub(super) fn plan(
 /// Event roots include nested calls and loops. Restrict keys and results to
 /// plain bits, so comparisons never read uninitialized aggregate padding.
 fn pure_leaf(p: &PlannedFunction<'_>) -> bool {
-    let Some(f) = p.function.as_function() else {
+    let Some(f) = p.graph.body.as_function() else {
         return false;
     };
     p.order.len() >= MIN_MAP_NODES
@@ -113,7 +113,7 @@ fn pure_leaf(p: &PlannedFunction<'_>) -> bool {
         && matches!(f.ret_ty, Type::Bits(1..))
         && f.param_nodes().all(|n| matches!(n.ty, Type::Bits(1..)))
         && p.order.iter().all(|&r| {
-            let n = f.get_node(r);
+            let n = p.graph.get_node(r);
             matches!(n.ty, Type::Bits(_)) && !is_observable_effect_root(&n.payload)
         })
 }

@@ -126,7 +126,12 @@ impl Kernels {
         }
         for (body, count) in calls {
             let callee = &planned.plans[body];
-            if !callee.function.as_function().is_some_and(is_batch_eligible) {
+            // The column emitter expects each scheduled result to use
+            // its original PIR operands.
+            let Some(function) = callee.graph.body.as_function() else {
+                continue;
+            };
+            if callee.graph.has_fusions() || !is_batch_eligible(function) {
                 continue;
             }
             let (id, mut context) = kernel(module, callee)?;
@@ -193,10 +198,10 @@ fn iter_batchable_maps<'a>(
     plan: &'a PlannedFunction<'_>,
 ) -> impl Iterator<Item = (NodeRef, &'a str, usize)> {
     plan.order.iter().filter_map(|&node| {
-        let P::Map { to_apply, .. } = &plan.function.get_node(node).payload else {
+        let P::Map { to_apply, .. } = &plan.graph.get_node(node).payload else {
             return None;
         };
-        get_batchable_map_length(plan.function.get_node_ty(node))
+        get_batchable_map_length(&plan.graph.get_node(node).ty)
             .map(|len| (node, to_apply.as_str(), len))
     })
 }

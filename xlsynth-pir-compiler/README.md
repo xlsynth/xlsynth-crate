@@ -197,6 +197,12 @@ scratch bytes. It delays a temporary guarded array write used only to
 construct an output tuple or array so other fields can be ready first.
 It then favors operations that free more scalar temporaries.
 
+Before scheduling, the compiler builds a `FusedGraph` for each body.
+A fused operation keeps the node ID of its result. Scheduling, liveness
+analysis, and code generation use its selected operands, including the
+predicate of a conditional write. Intermediate results remain scheduled
+if another operation still needs them. The original PIR stays unchanged.
+
 The compiler recognizes both a select between an update and its source
 and a select between the replacement and a read of the same location.
 For arrays and bitvectors wider than 64 bits, it can emit a conditional
