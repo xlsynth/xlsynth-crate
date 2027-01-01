@@ -197,6 +197,35 @@ preserve committed state. A new tick discards a pending settle.
 A failed tick or settle preserves the last successful outputs. Restoring a
 snapshot clears them until the next tick or settle.
 
+## Repeated function calls
+
+`CompiledFunction::new_continuation()` allocates a caller's input, result,
+scratch and event storage once. Multiple continuations can share a compiled
+function. Each starts with zero inputs and keeps its own values between calls.
+
+For a compiled function with two inputs, keep the first input fixed and vary
+the second one as follows.
+
+```rust
+let mut call = function.new_continuation();
+call.set_input(0, &constant)?;
+for value in &stimuli {
+    call.set_input(1, value)?;
+    let events = call.run()?;
+    assert!(events.assertion_failures.is_empty());
+    let result = call.result()?;
+}
+```
+
+To avoid typed conversions, use `input_buffer_mut(index)?` and
+`result_buffer()?` with the layouts returned by `param_layouts()` and
+`result_layout()`. Editing an input invalidates the previous result.
+The next run checks the unused high bits of edited native inputs.
+
+`run()` reports failures from the current call only. Use
+`new_continuation_with_options(ExecutionOptions::collect_all())` to also
+collect traces and cover counts.
+
 ## Scratch storage and reuse
 
 Each continuation shares one scratch buffer across calls.
