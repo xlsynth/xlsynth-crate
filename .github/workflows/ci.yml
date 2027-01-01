@@ -962,7 +962,7 @@ jobs:
           echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
           echo "SCCACHE_GHA_ENABLED=off" >> $GITHUB_ENV
           echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> $GITHUB_ENV
-          echo "SCCACHE_CACHE_SIZE=1G" >> $GITHUB_ENV
+          echo "SCCACHE_CACHE_SIZE=4G" >> $GITHUB_ENV
 
       - name: Restore fuzz compiler cache
         id: fuzz-cache
