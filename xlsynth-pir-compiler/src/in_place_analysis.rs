@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 use xlsynth_pir::ir::{Binop, Node, NodePayload, NodeRef, Type, Unop};
-use xlsynth_pir::ir_utils::operands;
 
+use crate::guarded_updates::GuardedUpdates;
 use crate::{
     Body, BufferRequirements, CallScratchPlan, CompilerError, NativeValueLayout,
     aliased_storage_operands, needs_materialized_destination,
@@ -52,7 +52,11 @@ pub(super) fn borrowed_operands(node: &Node) -> Vec<NodeRef> {
 /// can outlive the node producing the address, including when its result is
 /// a deferred scalar load. Propagate end positions through views backwards
 /// instead of enumerating all possible storage owners of every value.
-pub(super) fn last_reads(body: Body<'_>, order: &[NodeRef]) -> Vec<LastRead> {
+pub(super) fn last_reads(
+    body: Body<'_>,
+    order: &[NodeRef],
+    guards: &GuardedUpdates,
+) -> Vec<LastRead> {
     let mut last = vec![LastRead::default(); body.nodes.len()];
     if let Some(ret) = body.return_node() {
         // Blocks store each result immediately. A function loads its return
@@ -60,11 +64,11 @@ pub(super) fn last_reads(body: Body<'_>, order: &[NodeRef]) -> Vec<LastRead> {
         last[ret.index] = LastRead::at(order.len());
     }
     for (pos, &n) in order.iter().enumerate().rev() {
-        let node = body.get_node(n);
+        let node = guards.node(&body, n);
         let payload = &node.payload;
         last[n.index] = last[n.index].max(LastRead::at(pos));
         let preloads = matches!(payload, NodePayload::Tuple(_) | NodePayload::Array(_));
-        for arg in operands(payload) {
+        for arg in guards.operands(n, node) {
             let through_store = !preloads || !matches!(body.get_node_ty(arg), Type::Bits(0..=64));
             last[arg.index] = last[arg.index].max(LastRead { pos, through_store });
         }
@@ -119,16 +123,17 @@ pub(super) struct ReusePlan {
 pub(super) fn analyze(
     body: Body<'_>,
     order: &[NodeRef],
+    guards: &GuardedUpdates,
     calls: &HashMap<NodeRef, CallScratchPlan>,
 ) -> Result<ReusePlan, CompilerError> {
     let mut reuse = HashMap::new();
-    let mut last = last_reads(body, order);
+    let mut last = last_reads(body, order, guards);
     let mut slots = vec![None; body.nodes.len()];
     // A destructive update starts a new lifetime on the same allocation.
     // This lets a chain consume a projection without losing its true owner.
     let mut owners = vec![None; body.nodes.len()];
     for (pos, &n) in order.iter().enumerate() {
-        let node = body.get_node(n);
+        let node = guards.node(&body, n);
         let layout = NativeValueLayout::from_type(&node.ty)?;
         let bytes = layout.byte_count();
         if calls.contains_key(&n) {

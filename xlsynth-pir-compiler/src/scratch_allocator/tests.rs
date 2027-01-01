@@ -563,3 +563,264 @@ top fn f(x: bits[192] id=1, p: bits[1] id=2, start: bits[65] id=5) -> bits[192] 
     }
     Ok(())
 }
+
+/// Both whole-value and replacement selects can reuse one slot. The first
+/// write uses a dynamic index, the second an inverted guard and fixed index.
+#[test]
+fn guarded_updates_share_a_single_scratch_slot() -> Result {
+    let array = r#"package storage
+top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> bits[8][2] {
+  old: bits[8][2] = array(x, x, id=5)
+  j: bits[1] = literal(value=1, id=6)
+  v: bits[8] = not(x, id=7)
+  a: bits[8][2] = array_update(old, v, indices=[i], id=8)
+  first: bits[8][2] = sel(p, cases=[old, a], id=9)
+  b: bits[8][2] = array_update(first, i, indices=[j], id=10)
+  second: bits[8][2] = sel(q, cases=[b, first], id=11)
+  ret result: bits[8][2] = identity(second, id=12)
+}"#;
+    let bits = r#"package storage
+top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> bits[129] {
+  old: bits[129] = zero_ext(x, new_bit_count=129, id=5)
+  j: bits[6] = literal(value=63, id=6)
+  v: bits[8] = not(x, id=7)
+  a: bits[129] = bit_slice_update(old, i, v, id=8)
+  first: bits[129] = sel(p, cases=[old, a], id=9)
+  b: bits[129] = bit_slice_update(first, j, x, id=10)
+  second: bits[129] = sel(q, cases=[b, first], id=11)
+  ret result: bits[129] = identity(second, id=12)
+}"#;
+    let array_replacement = r#"package storage
+top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> bits[8][2] {
+  old: bits[8][2] = array(x, x, id=5)
+  j: bits[1] = literal(value=1, id=6)
+  v: bits[8] = not(x, id=7)
+  prior: bits[8] = array_index(old, indices=[i], id=13)
+  a: bits[8] = sel(p, cases=[prior, v], id=8)
+  first: bits[8][2] = array_update(old, a, indices=[i], id=9)
+  current: bits[8] = array_index(first, indices=[j], id=14)
+  b: bits[8] = sel(q, cases=[i, current], id=10)
+  second: bits[8][2] = array_update(first, b, indices=[j], id=11)
+  ret result: bits[8][2] = identity(second, id=12)
+}"#;
+    let bits_replacement = r#"package storage
+top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> bits[129] {
+  old: bits[129] = zero_ext(x, new_bit_count=129, id=5)
+  j: bits[6] = literal(value=63, id=6)
+  v: bits[8] = not(x, id=7)
+  prior: bits[8] = dynamic_bit_slice(old, i, width=8, id=13)
+  a: bits[8] = sel(p, cases=[prior, v], id=8)
+  first: bits[129] = bit_slice_update(old, i, a, id=9)
+  current: bits[8] = bit_slice(first, start=63, width=8, id=14)
+  b: bits[8] = sel(q, cases=[x, current], id=10)
+  second: bits[129] = bit_slice_update(first, j, b, id=11)
+  ret result: bits[129] = identity(second, id=12)
+}"#;
+    for (ir, bytes) in [
+        (array, 2),
+        (bits, 24),
+        (array_replacement, 2),
+        (bits_replacement, 24),
+    ] {
+        let pkg = Parser::new(ir)
+            .parse_and_validate_package()
+            .map_err(|e| e.to_string())?;
+        let f = pkg.get_top_fn().expect("test top");
+        let body = Body::Function(f);
+        for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
+            let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
+            let plan = &planned.plans["f"];
+            assert_eq!(planned.scratch_byte_count, bytes);
+            let mut reuse = Vec::new();
+            for &n in &plan.order {
+                let id = body.get_node(n).text_id;
+                assert!(!matches!(id, 8 | 10 | 13 | 14), "unfused node {id}");
+                assert_eq!(plan.guards.get(n).is_some(), matches!(id, 9 | 11));
+                if let Some(&source) = plan.scratch_plan.reuse.get(&n) {
+                    reuse.push((id, body.get_node(source).text_id));
+                }
+            }
+            assert_eq!(reuse, [(9, 5), (11, 9)]);
+            let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+            for i in [0, 1, 2, 62, 63, 64, 125, 128, 129, 255] {
+                for (p, q) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let args = [
+                        IrValue::make_ubits(8, 0xa5)?,
+                        IrValue::make_ubits(8, i)?,
+                        IrValue::bool(p),
+                        IrValue::bool(q),
+                    ];
+                    assert_eq!(
+                        compiler.run_ir_values(&args)?,
+                        eval_fn_in_package_value(&pkg, f, &args),
+                        "i={i}, p={p}, q={q}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An independent use needs the unconditionally updated result even when
+/// the guard is false. The select must not absorb the write.
+#[test]
+fn shared_update_survives_a_disabled_guard() -> Result {
+    let ir = r#"package storage
+top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8][2], bits[8][2]) {
+  old: bits[8][2] = array(x, x, id=3)
+  index: bits[1] = literal(value=1, id=4)
+  v: bits[8] = not(x, id=5)
+  changed: bits[8][2] = array_update(old, v, indices=[index], id=6)
+  chosen: bits[8][2] = sel(p, cases=[old, changed], id=7)
+  ret both: (bits[8][2], bits[8][2]) = tuple(chosen, changed, id=8)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let f = pkg.get_top_fn().expect("test top");
+    let body = Body::Function(f);
+    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let plan = &planned.plans["f"];
+    assert!(plan.order.iter().any(|&n| body.get_node(n).text_id == 6));
+    assert!(plan.scratch_plan.reuse.is_empty());
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    for p in [false, true] {
+        let args = [IrValue::make_ubits(8, 42)?, IrValue::bool(p)];
+        assert_eq!(
+            compiler.run_ir_values(&args)?,
+            eval_fn_in_package_value(&pkg, f, &args)
+        );
+    }
+    Ok(())
+}
+
+/// Reading another element, array or slice can change the destination even
+/// when the new data is disabled. None of those reads represents a hold.
+#[test]
+fn replacement_guard_requires_the_same_source_and_location() -> Result {
+    let ir = r#"package storage
+top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[8] id=3, j: bits[8] id=4, p: bits[1] id=5) -> (bits[8][2], bits[129]) {
+  a: bits[8][2] = array(x, y, id=6)
+  b: bits[8][2] = array(y, x, id=7)
+  ai: bits[8] = array_index(a, indices=[i], id=8)
+  v1: bits[8] = sel(p, cases=[ai, y], id=9)
+  a1: bits[8][2] = array_update(a, v1, indices=[j], id=10)
+  bi: bits[8] = array_index(b, indices=[i], id=11)
+  v2: bits[8] = sel(p, cases=[bi, x], id=12)
+  a2: bits[8][2] = array_update(a1, v2, indices=[i], id=13)
+  bits0: bits[129] = zero_ext(x, new_bit_count=129, id=14)
+  low: bits[8] = dynamic_bit_slice(bits0, i, width=8, id=15)
+  v3: bits[8] = sel(p, cases=[low, y], id=16)
+  bits1: bits[129] = bit_slice_update(bits0, j, v3, id=17)
+  byte: bits[8] = bit_slice(bits1, start=0, width=8, id=18)
+  v4: bits[8] = sel(p, cases=[byte, y], id=19)
+  one: bits[8] = literal(value=1, id=20)
+  bits2: bits[129] = bit_slice_update(bits1, one, v4, id=21)
+  ret both: (bits[8][2], bits[129]) = tuple(a2, bits2, id=22)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let f = pkg.get_top_fn().expect("test top");
+    let body = Body::Function(f);
+    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let plan = &planned.plans["f"];
+    assert!(plan.order.iter().all(|&n| plan.guards.get(n).is_none()));
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    for p in [false, true] {
+        let args = [
+            IrValue::make_ubits(8, 0xa5)?,
+            IrValue::make_ubits(8, 0x2c)?,
+            IrValue::make_ubits(8, 0)?,
+            IrValue::make_ubits(8, 1)?,
+            IrValue::bool(p),
+        ];
+        assert_eq!(
+            compiler.run_ir_values(&args)?,
+            eval_fn_in_package_value(&pkg, f, &args)
+        );
+    }
+    Ok(())
+}
+
+/// The guard can skip its hold read, but the return tuple still needs that
+/// scalar. Its deferred load keeps the underlying array live past the write.
+#[test]
+fn guarded_replacement_preserves_a_shared_read() -> Result {
+    let ir = r#"package storage
+top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8], bits[8][2]) {
+  old: bits[8][2] = array(x, x, id=3)
+  index: bits[1] = literal(value=1, id=4)
+  previous: bits[8] = array_index(old, indices=[index], id=5)
+  v: bits[8] = not(x, id=6)
+  replacement: bits[8] = sel(p, cases=[previous, v], id=7)
+  changed: bits[8][2] = array_update(old, replacement, indices=[index], id=8)
+  ret both: (bits[8], bits[8][2]) = tuple(previous, changed, id=9)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let f = pkg.get_top_fn().expect("test top");
+    let body = Body::Function(f);
+    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let plan = &planned.plans["f"];
+    assert!(plan.order.iter().any(|&n| body.get_node(n).text_id == 5));
+    assert!(plan.order.iter().any(|&n| plan.guards.get(n).is_some()));
+    assert!(plan.scratch_plan.reuse.is_empty());
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    for p in [false, true] {
+        let args = [IrValue::make_ubits(8, 42)?, IrValue::bool(p)];
+        assert_eq!(
+            compiler.run_ir_values(&args)?,
+            eval_fn_in_package_value(&pkg, f, &args)
+        );
+    }
+    Ok(())
+}
+
+/// An output has its own destination. Even a disabled or out-of-range write
+/// must initialize the entire result, including the untouched high word.
+#[test]
+fn guarded_return_initializes_the_result_buffer() -> Result {
+    let ir = r#"package storage
+top fn f(x: bits[137] id=1, i: bits[65] id=2, p: bits[1] id=3, v: bits[71] id=4) -> bits[137] {
+  changed: bits[137] = bit_slice_update(x, i, v, id=5)
+  ret result: bits[137] = sel(p, cases=[x, changed], id=6)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let f = pkg.get_top_fn().expect("test top");
+    let body = Body::Function(f);
+    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::PressureAware)?;
+    let plan = &planned.plans["f"];
+    assert!(plan.guards.get(f.ret_node_ref.unwrap()).is_some());
+    assert_eq!(planned.scratch_byte_count, 0);
+    let compiler =
+        PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::PressureAware)?;
+    for p in [true, false] {
+        for start in [
+            "0",
+            "63",
+            "64",
+            "132",
+            "136",
+            "137",
+            "0x1_0000_0000_0000_0000",
+        ] {
+            let args = [
+                IrValue::parse_typed("bits[137]:0x155_affe_f00d_1234_5678_ffff_ffff_aaaa_aaaa")?,
+                IrValue::parse_typed(&format!("bits[65]:{start}"))?,
+                IrValue::bool(p),
+                IrValue::parse_typed("bits[71]:0x7f_0123_4567_89ab_cdef")?,
+            ];
+            assert_eq!(
+                compiler.run_ir_values(&args)?,
+                eval_fn_in_package_value(&pkg, f, &args),
+                "p={p}, start={start}"
+            );
+        }
+    }
+    Ok(())
+}

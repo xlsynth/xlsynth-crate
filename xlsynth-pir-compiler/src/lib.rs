@@ -8,6 +8,7 @@ pub mod aot;
 mod batch;
 mod call_abi;
 mod function_inlining;
+mod guarded_updates;
 mod in_place_analysis;
 mod literals;
 mod memo;
@@ -39,6 +40,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataId, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+use guarded_updates::GuardedUpdates;
 use literals::LiteralPool;
 use optimize::optimize_package_for_jit;
 use target_lexicon::{OperatingSystem, Triple, Vendor};
@@ -482,6 +484,7 @@ struct PlannedFunction<'a> {
     result_layout: NativeValueLayout,
     abi: CallAbi,
     order: Vec<NodeRef>,
+    guards: GuardedUpdates,
     scratch_plan: ScratchPlan,
     event_sites: HashMap<NodeRef, u32>,
 }
@@ -1227,11 +1230,11 @@ fn plan_reachable_functions<'a>(
                 emits_events.insert(function_name);
             }
         }
-        let order = reachable_scheduled_order(function, policy)?;
+        let (order, guards) = reachable_scheduled_order(function, policy)?;
         for node_ref in &order {
             NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
         }
-        let mut scratch_plan = ScratchPlan::for_function(function, &order, &plans)?;
+        let mut scratch_plan = ScratchPlan::for_function(function, &order, &guards, &plans)?;
         scratch_byte_count = align_up(scratch_byte_count, scratch_plan.alignment)?;
         let scratch_base = scratch_byte_count;
         scratch_byte_count = scratch_byte_count
@@ -1271,6 +1274,7 @@ fn plan_reachable_functions<'a>(
             result_layout,
             abi,
             order,
+            guards,
             scratch_plan,
             event_sites,
         };
@@ -2056,6 +2060,7 @@ impl ScratchPlan {
     fn for_function(
         body: Body<'_>,
         order: &[NodeRef],
+        guards: &GuardedUpdates,
         callees: &HashMap<String, PlannedFunction<'_>>,
     ) -> Result<Self, CompilerError> {
         let function = &*body;
@@ -2202,7 +2207,7 @@ impl ScratchPlan {
                 },
             );
         }
-        let reuse_plan = in_place_analysis::analyze(body, order, &call_sites)?;
+        let reuse_plan = in_place_analysis::analyze(body, order, guards, &call_sites)?;
         let scratch_allocator::Assignment { offsets, reuse } = scratch_allocator::assign(
             order,
             reuse_plan,
@@ -2684,7 +2689,7 @@ fn append_event_metadata(
 fn reachable_scheduled_order(
     body: Body<'_>,
     schedule: NodeSchedule,
-) -> Result<Vec<NodeRef>, CompilerError> {
+) -> Result<(Vec<NodeRef>, GuardedUpdates), CompilerError> {
     let function = &*body;
     let return_node = body.return_node();
     if matches!(body, Body::Function(_)) && return_node.is_none() {
@@ -2702,7 +2707,9 @@ fn reachable_scheduled_order(
             .filter(|(_, node)| is_observable_effect_root(&node.payload))
             .map(|(index, _)| NodeRef { index }),
     );
+    let roots = stack.clone();
     let mut reachable = vec![false; function.nodes.len()];
+    let mut shared = vec![false; function.nodes.len()];
     while let Some(node_ref) = stack.pop() {
         if node_ref.index >= function.nodes.len() {
             return Err(CompilerError::InvalidFunction(format!(
@@ -2710,12 +2717,33 @@ fn reachable_scheduled_order(
                 node_ref.index
             )));
         }
-        if !reachable[node_ref.index] {
+        if reachable[node_ref.index] {
+            shared[node_ref.index] = true;
+        } else {
             reachable[node_ref.index] = true;
             stack.extend(operands(&function.get_node(node_ref).payload));
         }
     }
-    scheduler::schedule(body, &reachable, schedule)
+    // ScalarOnly preserves the original ordering of independent events.
+    let guards = if matches!(schedule, NodeSchedule::ScalarOnly) {
+        GuardedUpdates::default()
+    } else {
+        GuardedUpdates::find(function, &reachable, &shared)
+    };
+    // Recompute reachability once on the fused graph. This drops absorbed
+    // reads and selects only when no other user or result needs them.
+    if !guards.is_empty() {
+        reachable.fill(false);
+        stack.extend(roots);
+        while let Some(r) = stack.pop() {
+            if !reachable[r.index] {
+                reachable[r.index] = true;
+                stack.extend(guards.operands(r, guards.node(function, r)));
+            }
+        }
+    }
+    let order = scheduler::schedule(body, &reachable, &guards, schedule)?;
+    Ok((order, guards))
 }
 
 #[cfg(test)]
@@ -2869,7 +2897,17 @@ fn lower_function(
     let mut values = vec![None; function.nodes.len()];
 
     for node_ref in order {
-        let node = function.get_node(*node_ref);
+        let node = plan.guards.node(function, *node_ref);
+        let guard = if let Some(write) = plan.guards.get(*node_ref) {
+            let pred = scalar_value_for(builder, &mut values, write.predicate)?;
+            Some(if write.when_true {
+                pred
+            } else {
+                builder.ins().icmp_imm(IntCC::Equal, pred, 0)
+            })
+        } else {
+            None
+        };
         let layout = NativeValueLayout::from_type(&node.ty)?;
         // Give materializing operations their first destination directly.
         // A block may have several stores for this node. A function's only
@@ -3596,15 +3634,35 @@ fn lower_function(
                             scratch_plan,
                         )?
                     };
-                    lower_wide_bit_slice_update(
-                        builder,
-                        destination,
-                        input,
-                        *wide,
-                        offset,
-                        update,
-                        &update_layout,
-                    )?;
+                    if let Some(enabled) = guard {
+                        // The disabled result is the original value. Only a
+                        // separate destination needs an initial copy.
+                        if destination != input {
+                            emit_memory_copy(builder, destination, input, layout.byte_count())?;
+                        }
+                        let valid = builder.ins().band(enabled, offset.in_bounds);
+                        emit_guarded_write(builder, valid, |builder| {
+                            lower_in_place_bit_slice_update(
+                                builder,
+                                destination,
+                                *wide,
+                                offset,
+                                update,
+                                &update_layout,
+                                /* checked_start= */ true,
+                            )
+                        })?;
+                    } else {
+                        lower_wide_bit_slice_update(
+                            builder,
+                            destination,
+                            input,
+                            *wide,
+                            offset,
+                            update,
+                            &update_layout,
+                        )?;
+                    }
                     ComputedValue::Address(destination)
                 } else {
                     let scalar = require_scalar_layout(&layout)?;
@@ -3867,6 +3925,7 @@ fn lower_function(
                 output_pointer,
                 scratch_pointer,
                 scratch_plan,
+                guard,
                 *array,
                 *value,
                 indices,
@@ -5107,6 +5166,25 @@ fn load_dynamic_limb(
     Ok(builder.ins().select(valid, raw, fill))
 }
 
+/// Skip the store and any deferred loads unique to it. Do not cache
+/// branch-local values in the shared table used by subsequent operations.
+fn emit_guarded_write(
+    builder: &mut FunctionBuilder<'_>,
+    enabled: Value,
+    write: impl FnOnce(&mut FunctionBuilder<'_>) -> Result<(), CompilerError>,
+) -> Result<(), CompilerError> {
+    let active = builder.create_block();
+    let done = builder.create_block();
+    builder.ins().brif(enabled, active, &[], done, &[]);
+    builder.switch_to_block(active);
+    builder.seal_block(active);
+    write(builder)?;
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    Ok(())
+}
+
 /// Only visit the words spanned by the patch and its possible spill.
 /// Read all replacement words first because the replacement can be a view
 /// of the same scratch allocation, including a deferred scalar load.
@@ -5117,6 +5195,7 @@ fn lower_in_place_bit_slice_update(
     offset: DynamicBitOffset,
     update: ComputedValue,
     update_layout: &NativeValueLayout,
+    checked_start: bool,
 ) -> Result<(), CompilerError> {
     let width = bits_bit_count(update_layout)?.min(layout.bit_count);
     if width == 0 {
@@ -5152,20 +5231,32 @@ fn lower_in_place_bit_slice_update(
         // An out-of-range word must neither address past the allocation nor
         // modify its contents. Also preserve padding on a partial last word.
         let index = builder.ins().iadd_imm(first, i as i64);
-        let valid =
-            builder
-                .ins()
-                .icmp_imm(IntCC::UnsignedLessThan, index, layout.limb_count as i64);
-        let valid = builder.ins().band(valid, offset.in_bounds);
-        let mut write = builder.ins().select(valid, write, zero);
-        if !layout.bit_count.is_multiple_of(LIMB_BITS) {
+        // A guarded write has already checked its first word. Further
+        // words can still extend beyond the end of the value.
+        let (index, mut write) = if checked_start && i == 0 {
+            (index, write)
+        } else {
+            let valid =
+                builder
+                    .ins()
+                    .icmp_imm(IntCC::UnsignedLessThan, index, layout.limb_count as i64);
+            let valid = if checked_start {
+                valid
+            } else {
+                builder.ins().band(valid, offset.in_bounds)
+            };
+            (
+                builder.ins().select(valid, index, zero),
+                builder.ins().select(valid, write, zero),
+            )
+        };
+        if width > 1 && !layout.bit_count.is_multiple_of(LIMB_BITS) {
             let last = builder
                 .ins()
                 .icmp_imm(IntCC::Equal, index, (layout.limb_count - 1) as i64);
             let clipped = builder.ins().band_imm(write, layout.high_mask() as i64);
             write = builder.ins().select(last, clipped, write);
         }
-        let index = builder.ins().select(valid, index, zero);
         let pointer_type = builder.func.dfg.value_type(input);
         let index = if pointer_type == types::I64 {
             index
@@ -5204,6 +5295,7 @@ fn lower_wide_bit_slice_update(
             offset,
             update,
             update_layout,
+            /* checked_start= */ false,
         );
     }
     let width = bits_bit_count(update_layout)?;
@@ -7183,6 +7275,7 @@ fn lower_array_update(
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
+    guard: Option<Value>,
     array: NodeRef,
     value: NodeRef,
     indices: &[NodeRef],
@@ -7257,7 +7350,16 @@ fn lower_array_update(
         return Ok(ComputedValue::ZeroSized);
     };
     let replacement = computed_value_for(values, value)?;
-    if let Some(condition) = all_in_bounds {
+    if let Some(enabled) = guard {
+        let valid = if let Some(in_bounds) = all_in_bounds {
+            builder.ins().band(enabled, in_bounds)
+        } else {
+            enabled
+        };
+        emit_guarded_write(builder, valid, |builder| {
+            store_value_to_storage(builder, target, replacement, &target_layout)
+        })?;
+    } else if let Some(condition) = all_in_bounds {
         let original = load_value_from_storage(builder, target, &target_layout);
         write_selected_value_to_storage(
             builder,
@@ -8756,12 +8858,14 @@ fn f(a: bits[32] id=1, b: bits[32] id=2, c: bits[32] id=3, d: bits[32] id=4, e: 
             .collect::<Vec<_>>();
         let scheduled =
             reachable_scheduled_order(Body::Function(&function), NodeSchedule::PressureAware)
-                .unwrap();
+                .unwrap()
+                .0;
         assert_is_topological(&function, &scheduled);
         assert_eq!(
             scheduled,
             reachable_scheduled_order(Body::Function(&function), NodeSchedule::PressureAware)
                 .unwrap()
+                .0
         );
         assert!(
             peak_live_scalar_count(&function, &scheduled)

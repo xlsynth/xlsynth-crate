@@ -8,8 +8,9 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use xlsynth_pir::ir::{NodePayload, NodeRef, Type};
-use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
+use xlsynth_pir::ir_utils::is_observable_effect_root;
 
+use crate::guarded_updates::GuardedUpdates;
 use crate::in_place_analysis::{borrowed_operands, last_reads, update_source};
 use crate::{Body, CompilerError, NativeValueLayout, NodeSchedule, needs_materialized_destination};
 
@@ -20,6 +21,7 @@ struct Priority {
     // candidate must copy, choose the smallest copy to break the tie.
     copy_cost: Reverse<usize>,
     released_bytes: usize,
+    new_buffer: Reverse<usize>,
     scalar_gain: isize,
     scalar_operands: usize,
     position: Reverse<usize>,
@@ -43,6 +45,7 @@ struct Node {
     writers: Vec<usize>,
     readers: usize,
     copy_bytes: usize,
+    new_buffer: usize,
     released_bytes: usize,
     scalar_gain: isize,
     scalar_operands: usize,
@@ -61,6 +64,7 @@ impl Node {
                     self.copy_bytes
                 }),
                 released_bytes: self.released_bytes,
+                new_buffer: Reverse(self.new_buffer),
                 scalar_gain: self.scalar_gain,
                 scalar_operands: self.scalar_operands,
                 position: Reverse(pos),
@@ -80,6 +84,7 @@ impl Node {
 pub(super) fn schedule(
     body: Body<'_>,
     reachable: &[bool],
+    guards: &GuardedUpdates,
     schedule: NodeSchedule,
 ) -> Result<Vec<NodeRef>, CompilerError> {
     let order: Vec<_> = if matches!(schedule, NodeSchedule::ScalarOnly) {
@@ -100,17 +105,17 @@ pub(super) fn schedule(
     let mut seen = vec![usize::MAX; body.nodes.len()];
     let track_storage = !matches!(schedule, NodeSchedule::ScalarOnly)
         && order.iter().any(|&n| {
-            let node = body.get_node(n);
+            let node = guards.node(&body, n);
             matches!(node.ty, Type::Array(_)) || update_source(node).is_some()
         });
     let last = if track_storage {
-        last_reads(body, &order)
+        last_reads(body, &order, guards)
     } else {
         Vec::new()
     };
     for (pos, &n) in order.iter().enumerate() {
         positions[n.index] = pos;
-        let node = body.get_node(n);
+        let node = guards.node(&body, n);
         uses[pos].scalar = matches!(node.ty, Type::Bits(0..=64));
         if track_storage
             && matches!(node.ty, Type::Array(_))
@@ -131,6 +136,10 @@ pub(super) fn schedule(
             && let Some(source) = update_source(node)
             && !body.has_destination(n)
             && !body.has_destination(source)
+            // Delaying writes through borrowed wide views can extend many
+            // live ranges even when the underlying register cannot be reused.
+            && (!matches!(node.payload, NodePayload::BitSliceUpdate { .. })
+                || borrowed_operands(guards.node(&body, source)).is_empty())
             && last[source.index].pos < order.len()
             && !matches!(
                 body.get_node(source).payload,
@@ -147,9 +156,9 @@ pub(super) fn schedule(
 
     let mut effect = None;
     for (pos, &n) in order.iter().enumerate() {
-        let node = body.get_node(n);
+        let node = guards.node(&body, n);
         let view = track_storage && !borrowed_operands(node).is_empty();
-        for arg in operands(&node.payload) {
+        for arg in guards.operands(n, node) {
             if seen[arg.index] == pos {
                 continue;
             }
@@ -196,7 +205,21 @@ pub(super) fn schedule(
             dag[pos].scalar_gain -= 1;
         }
         if usage.count == 1 {
-            dag[usage.readers_xor].credit_last_use(usage);
+            let user = usage.readers_xor;
+            dag[user].credit_last_use(usage);
+            // A guarded write may become ready long before its sibling
+            // fields. Build it just before its sole result constructor so
+            // independent results can share a temporary array slot.
+            if usage.bytes != 0
+                && guards.get(order[pos]).is_some()
+                && body.has_destination(order[user])
+                && matches!(
+                    body.get_node(order[user]).payload,
+                    NodePayload::Tuple(_) | NodePayload::Array(_)
+                )
+            {
+                dag[pos].new_buffer = usage.bytes;
+            }
         }
     }
     let mut ready = BinaryHeap::new();
