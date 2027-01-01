@@ -811,6 +811,10 @@ fn collect_function_reads(
     Ok(result)
 }
 
+/// Bodies use the host stack. Bound active calls for both ordinary and
+/// instrumented execution, including recursion through an unknown selector.
+const MAX_ACTIVE_FUNCTIONS: u32 = 32;
+
 /// A helper sees its own locals and the enclosing module. Nested calls
 /// replace the local frame, so a caller cannot shadow a callee's free names.
 #[derive(Clone, Copy)]
@@ -819,6 +823,7 @@ pub(crate) struct EvalScope<'a> {
     locals: Option<&'a Env>,
     functions: Option<&'a BTreeMap<String, CompiledFunction>>,
     pub(crate) sizing_only: bool,
+    active_functions: u32,
 }
 
 impl<'a> EvalScope<'a> {
@@ -827,6 +832,7 @@ impl<'a> EvalScope<'a> {
             globals,
             locals: None,
             functions: None,
+            active_functions: 0,
             sizing_only: false,
         }
     }
@@ -839,6 +845,7 @@ impl<'a> EvalScope<'a> {
             globals,
             locals: None,
             functions: Some(functions),
+            active_functions: 0,
             sizing_only: false,
         }
     }
@@ -848,16 +855,6 @@ impl<'a> EvalScope<'a> {
             locals: Some(locals),
             ..self
         }
-    }
-
-    /// Both ternary arms contribute to the type. Only a selected arm
-    /// executes calls. An X/Z selector needs values from both arms.
-    pub(crate) fn ternary_arms(self, cond: LogicBit) -> (Self, Self) {
-        let arm = |inactive| Self {
-            sizing_only: self.sizing_only || inactive,
-            ..self
-        };
-        (arm(cond == LogicBit::Zero), arm(cond == LogicBit::One))
     }
 
     /// Inspect the result type without entering function bodies.
@@ -925,10 +922,19 @@ impl<'a> EvalScope<'a> {
         if self.sizing_only {
             return Ok(x_value(f.ret_width, f.ret_signedness));
         }
+        if self.active_functions >= MAX_ACTIVE_FUNCTIONS {
+            return Err(Error::Parse(format!(
+                "call to `{name}` exceeds the limit of {MAX_ACTIVE_FUNCTIONS} active functions"
+            )));
+        }
         let locals = init_function_env(f, args, |arg, width| {
             eval_arg(arg, width, coverage.as_deref_mut())
         })?;
-        self.eval_body(f, locals, coverage)
+        Self {
+            active_functions: self.active_functions + 1,
+            ..self
+        }
+        .eval_body(f, locals, coverage)
     }
 
     /// Attribute body and arm hits to the callee even for an unspanned caller.

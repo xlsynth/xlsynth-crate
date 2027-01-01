@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use xlsynth_vastly::CompiledPipelineModule;
 use xlsynth_vastly::CoverageCounters;
 use xlsynth_vastly::Env;
+use xlsynth_vastly::Error;
 use xlsynth_vastly::LogicBit;
 use xlsynth_vastly::PipelineCycle;
 use xlsynth_vastly::PipelineStimulus;
@@ -773,6 +774,31 @@ endmodule
     .unwrap();
     assert_eq!(cov.function_calls["count"], 25);
     assert_eq!(cov.line_hits[&4], 25);
+
+    // Deep finite recursion and a nonterminating X condition both return a
+    // diagnostic, including when the body is being instrumented.
+    for input in ["8'd96", "'x"] {
+        let deep = dut.replace("8'd24", input);
+        let module = compile_pipeline_module(&deep).unwrap();
+        let expected =
+            Error::Parse("call to `count` exceeds the limit of 32 active functions".into());
+        assert_eq!(
+            step_pipeline_state_with_env(&module, &Env::new(), &init).unwrap_err(),
+            expected
+        );
+        let mut cov = CoverageCounters::default();
+        assert_eq!(
+            run_pipeline_and_collect_coverage(
+                &module,
+                &stimulus,
+                &init,
+                &SourceText::new(deep),
+                &mut cov
+            )
+            .unwrap_err(),
+            expected
+        );
+    }
 }
 
 #[test]

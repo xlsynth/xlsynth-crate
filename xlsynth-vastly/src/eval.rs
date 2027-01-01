@@ -127,13 +127,14 @@ impl Operand for Expr {
 /// calls. This keeps a recursive call in an arithmetic operand from running
 /// twice per level and attributes coverage only to the final evaluation.
 fn common_operands<E: Operand>(
-    a: (&E, EvalScope<'_>),
-    b: (&E, EvalScope<'_>),
+    a: &E,
+    b: &E,
+    scope: EvalScope<'_>,
     width: Option<u32>,
     sign: Option<Signedness>,
     mut coverage: Option<&mut FunctionCoverage<'_>>,
 ) -> Result<(Value4, Value4)> {
-    let mut probe = |(expr, scope): (&E, EvalScope<'_>)| {
+    let mut probe = |expr: &E| {
         let probe_scope = if expr.takes_context() {
             scope.for_type()
         } else {
@@ -145,7 +146,7 @@ fn common_operands<E: Operand>(
     let b0 = probe(b)?;
     let width = width.unwrap_or(0).max(a0.width).max(b0.width);
     let sign = sign.unwrap_or_else(|| merged_signedness(&a0, &b0));
-    let mut finish = |(expr, scope): (&E, EvalScope<'_>), value: Value4| -> Result<Value4> {
+    let mut finish = |expr: &E, value: Value4| -> Result<Value4> {
         let value = if !scope.sizing_only && expr.takes_context() {
             expr.evaluate(scope, Some(width), Some(sign), coverage.as_deref_mut())?
         } else {
@@ -166,9 +167,24 @@ pub(crate) fn eval_conditional<E: Operand>(
     sign: Option<Signedness>,
     coverage: Option<&mut FunctionCoverage<'_>>,
 ) -> Result<Value4> {
-    let (t_scope, f_scope) = scope.ternary_arms(cond.to_bool4());
-    let (tv, fv) = common_operands((t, t_scope), (f, f_scope), width, sign, coverage)?;
-    Ok(Value4::ternary(cond, &tv, &fv))
+    let (selected, other) = match cond.to_bool4() {
+        LogicBit::One => (t, f),
+        LogicBit::Zero => (f, t),
+        LogicBit::X | LogicBit::Z => {
+            let (tv, fv) = common_operands(t, f, scope, width, sign, coverage)?;
+            return Ok(Value4::ternary(cond, &tv, &fv));
+        }
+    };
+    // Only the other arm can widen the selected expression or force it
+    // unsigned. Visit that arm for its type, then evaluate the selected arm
+    // once. A priority mux can have a long chain of selected conditionals.
+    let other = other.evaluate(scope.for_type(), width, sign, None)?;
+    let width = width.unwrap_or(0).max(other.width);
+    let sign = sign.or((other.signedness == Signedness::Unsigned).then_some(Signedness::Unsigned));
+    let result = selected.evaluate(scope, Some(width), sign, coverage)?;
+    let width = width.max(result.width);
+    let sign = sign.unwrap_or(result.signedness);
+    Ok(result.into_width_and_signedness(width, sign))
 }
 
 /// Logical negation and reductions have self-determined operands.
@@ -232,7 +248,7 @@ pub(crate) fn eval_binary<E: Operand>(
             } else {
                 (None, None)
             };
-            common_operands((lhs, scope), (rhs, scope), w, s, coverage)?
+            common_operands(lhs, rhs, scope, w, s, coverage)?
         }
     };
     Ok(eval_binary_op(op, a, b, width, sign))

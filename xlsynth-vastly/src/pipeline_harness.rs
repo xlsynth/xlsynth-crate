@@ -419,17 +419,18 @@ fn update_toggles(
     }
 }
 
-/// Register all decisions before any stimulus can skip a branch or a whole
-/// helper. Return the literal-driven signals excluded from toggle coverage.
+/// Register decisions in spanned expression trees before any branch or helper
+/// can be skipped. Exclude literal-driven signals from toggle coverage.
 fn prepare_coverage(
     m: &crate::pipeline_compile::CompiledPipelineModule,
     cov: &mut CoverageCounters,
 ) -> Result<BTreeSet<String>> {
     let missing_spans = || {
         Error::Parse(
-        "coverage requires a module compiled with spans; use compile_pipeline_module or compile_pipeline_module_with_defines"
-            .to_string(),
-    )
+            "coverage requires a module compiled with spans; use compile_pipeline_module or \
+             compile_pipeline_module_with_defines"
+                .to_string(),
+        )
     };
     let mut skip_toggles = BTreeSet::new();
     for a in &m.combo.assigns {
