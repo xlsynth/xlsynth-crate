@@ -900,6 +900,18 @@ impl PirFunctionCompiler {
                 }
             }
         }
+        self.validate_scratch(scratch, scratch_byte_count)?;
+        // SAFETY: the caller supplies storage matching the entry ABI. The
+        // checks above validate the argument count, pointers and scratch.
+        unsafe { self.run_prevalidated_entry(inputs, output, scratch, context, next) }
+    }
+
+    /// Validate the scratch allocation when it is bound to this entry.
+    fn validate_scratch(
+        &self,
+        scratch: *mut u8,
+        scratch_byte_count: usize,
+    ) -> Result<(), CompilerError> {
         if scratch_byte_count < self.scratch_byte_count {
             return Err(CompilerError::InvalidArgument(format!(
                 "scratch buffer has {scratch_byte_count} bytes, requires {}",
@@ -914,6 +926,24 @@ impl PirFunctionCompiler {
                 self.scratch_alignment
             )));
         }
+        Ok(())
+    }
+
+    /// Call an entry whose argument storage was checked at binding time.
+    ///
+    /// # Safety
+    /// Input, output, scratch and state buffers must satisfy the same size,
+    /// alignment, lifetime and aliasing requirements as run_native_entry.
+    #[inline]
+    unsafe fn run_prevalidated_entry(
+        &self,
+        inputs: &[*const u8],
+        output: *mut u8,
+        scratch: *mut u8,
+        context: &mut ExecutionContext<'_>,
+        next: Option<*mut u8>,
+    ) -> Result<(), CompilerError> {
+        debug_assert_eq!(inputs.len(), self.param_layouts.len());
         // SAFETY: the caller upholds the pointer and layout contract stated
         // above; the function was finalized with this exact ABI.
         let mut raw_context = context.raw_context();
