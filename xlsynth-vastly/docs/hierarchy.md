@@ -77,6 +77,27 @@ VCD scopes and toggle counters distinguish instances. Source coverage combines
 hits on the same definition. The pipeline harness qualifies child displays
 with the emitting instance path.
 
+Helper arguments take their width from the corresponding formal. A call
+allocates storage for its arguments, locals and result. Reads of other
+signals borrow the module snapshot, even when a caller has a local with the
+same name. Use `step_pipeline_state_with_env` for clocked logic that calls
+helpers. A standalone `CompiledSeqBlock` has no module function table.
+
+The pipeline compiler retains the original observer blocks so displays
+under the same `if` share one evaluation of its guard. The public
+`observers` list exposes individual actions for inspection. Construct
+`CompiledPipelineModule` with the compiler entry points. The private
+observer data prevents constructing the module with a struct literal.
+Only continuous assignments and single-expression helper bodies retain
+spans for ternary branch coverage. Clocked statements can still contribute
+helper call counts and source line hits.
+
+Vastly allows up to 32 active function calls and 128 nested expressions
+across their bodies. These limits bound recursive evaluation on the host
+stack and are independent of module nesting. The fixture runner
+conservatively rejects recursive combinational calls when checking top
+outputs for clock dependencies.
+
 ## Repeated registered datapaths
 
 The same release build of Vastly simulated two versions of a registered
@@ -90,40 +111,65 @@ Setup starts with SystemVerilog text in memory and ends when
 parsing without coverage spans, elaboration, lowering, scheduling and fixture
 initialization. Throughput measures complete simulated clock cycles.
 
+### Direct register writes
+
 | Lanes | Flat setup (ms) | Hierarchical setup (ms) | Flat cycles/s | Hierarchical cycles/s |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.229 | 0.285 | 34,100 | 30,832 |
-| 8 | 1.151 | 0.822 | 3,614 | 3,039 |
-| 32 | 4.297 | 2.574 | 761 | 627 |
-| 128 | 17.089 | 10.666 | 164 | 134 |
+| 1 | 0.215 | 0.268 | 41,279 | 36,786 |
+| 8 | 1.142 | 0.804 | 4,770 | 3,994 |
+| 32 | 4.284 | 2.566 | 989 | 792 |
+| 128 | 17.144 | 10.506 | 207 | 162 |
 
-At 128 lanes, hierarchical RTL took **38% less time to set up** and ran
-**18% fewer cycles per second**. At one lane, flat RTL was faster on both
+At 128 lanes, hierarchical RTL took **39% less time to set up** and ran
+**22% fewer cycles per second**. At one lane, flat RTL was faster on both
 measures.
 
-### Where Vastly spends time
-
 Vastly parses the lane definition once and elaborates a copy for each
-instance. At 128 lanes, parsing, elaboration and lowering took 8.42 ms for
-hierarchical RTL and 16.08 ms for flat RTL. Building the evaluation order
-and initializing the fixture took 2.27 ms and 1.00 ms, respectively.
+instance. At 128 lanes, parsing, elaboration and lowering took 8.22 ms for
+hierarchical RTL and 16.11 ms for flat RTL. Building the evaluation order
+and initializing the fixture took 2.28 ms and 0.99 ms, respectively.
 
 Both inputs produce a single evaluation order. The hierarchical design
 adds six typed port assignments per lane, bringing the schedule from
 1,792 to 2,560 assignments at 128 lanes. Vastly evaluates these connections
 before and after every clock edge.
 
+### One clocked helper call per lane
+
+The second version wraps each non-reset write in a 32-bit identity function,
+`accum <= pass(en ? xor_51 : accum)`. The flat module defines `pass` once for
+all lanes. In the hierarchical design, each lane instance has its own
+elaborated function.
+
+| Lanes | Flat setup (ms) | Hierarchical setup (ms) | Flat cycles/s | Hierarchical cycles/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.229 | 0.276 | 32,317 | 29,541 |
+| 8 | 1.162 | 0.834 | 3,614 | 3,087 |
+| 32 | 4.322 | 2.636 | 772 | 640 |
+| 128 | 17.416 | 10.979 | 167 | 136 |
+
+At 128 lanes, the hierarchical design ran 136.1 cycles/s with the helper and
+162.1 cycles/s with a direct write. Lowering borrows the module declaration
+table. Each call borrows the settled signals and allocates only the
+function's own variables. A call no longer copies all lanes' signal values.
+
+The 16% throughput difference measures the whole design. When the module
+contains functions, the evaluator also checks types before evaluating
+context-dependent arithmetic operands so that sizing cannot repeat a call.
+That work affects expressions outside the helper.
+
 ### Method
 
-Each input ran in 11 fresh processes per size. The inputs alternated order
-on one pinned logical CPU of a Xeon Platinum 8370C with Rust 1.102.0-nightly
-(6905905bb). We calculated medians separately for each phase and for total
-setup, so the phase medians may not add up to the median total.
+Each of the four variants ran in 11 fresh processes per size. The order
+reversed on alternate rounds. Runs used one pinned logical CPU of a Xeon
+Platinum 8370C with Rust 1.102.0-nightly (6905905bb). We calculated medians
+separately for each phase and for total setup, so the phase medians may
+not add up to the median total.
 
 After four warmup cycles, the throughput timer covered
 `max(32, 512 / lanes)` cycles, including fixture drives and result disposal.
 Outside the timer, a Rust model checked initial X values, pre-edge and
-post-edge outputs and every committed register. Both inputs produced
+post-edge outputs and every committed register. All four variants produced
 identical checksums at each size.
 
 ## Follow-up for shared execution
