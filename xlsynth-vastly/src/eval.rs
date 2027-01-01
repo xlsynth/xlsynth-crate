@@ -85,54 +85,90 @@ fn operand_with_merged_sign_ctx(
     (lhs, rhs)
 }
 
-/// Common integral type of the two value arms of a conditional expression.
-pub(crate) struct TernaryContext {
-    width: u32,
-    signedness: Signedness,
+/// The two ASTs share sizing and execution rules. Only the spanned one
+/// supplies source locations for conditional coverage.
+pub(crate) trait Operand {
+    fn evaluate(
+        &self,
+        scope: EvalScope<'_>,
+        width: Option<u32>,
+        sign: Option<Signedness>,
+        coverage: Option<&mut FunctionCoverage<'_>>,
+    ) -> Result<Value4>;
+
+    /// Whether the enclosing expression can change this operand's evaluation.
+    fn takes_context(&self) -> bool;
 }
 
-impl TernaryContext {
-    /// IEEE 1800-2023 §11.6.1 (Table 11-21) and §§11.8.1–11.8.2.
-    /// The selector is self-determined. An enclosing expression can supply
-    /// a wider or unsigned context for both arms.
-    pub(crate) fn new(
-        t: &Value4,
-        f: &Value4,
-        expected_width: Option<u32>,
-        expected_signedness: Option<Signedness>,
-    ) -> Self {
-        Self {
-            width: expected_width.unwrap_or(0).max(t.width).max(f.width),
-            signedness: expected_signedness.unwrap_or_else(|| merged_signedness(t, f)),
+impl Operand for Expr {
+    fn evaluate(
+        &self,
+        scope: EvalScope<'_>,
+        width: Option<u32>,
+        sign: Option<Signedness>,
+        coverage: Option<&mut FunctionCoverage<'_>>,
+    ) -> Result<Value4> {
+        eval_ast_inner(self, scope, width, sign, coverage)
+    }
+
+    fn takes_context(&self) -> bool {
+        match self {
+            Expr::UnbasedUnsized(_) | Expr::Ternary { .. } => true,
+            Expr::Unary { op, .. } => unary_operand_context(*op, Some(())).is_some(),
+            Expr::Binary { op, .. } => binary_takes_context(*op),
+            _ => false,
         }
     }
+}
 
-    /// Only operators with context-determined operands need another pass.
-    pub(crate) fn propagates_to_unary(&self, op: UnaryOp) -> bool {
-        unary_operand_context(op, Some(self.width)).is_some()
-    }
-
-    pub(crate) fn propagates_to_binary(&self, op: BinaryOp) -> bool {
-        let (lhs, rhs) = binary_operand_expected_widths(op, Some(self.width));
-        lhs.is_some() || rhs.is_some()
-    }
-
-    /// Propagate the common type into operations before widening their result.
-    pub(crate) fn arm(
-        &self,
-        value: Value4,
-        context_dependent: bool,
-        reevaluate: impl FnOnce(u32, Signedness) -> Result<Value4>,
-    ) -> Result<Value4> {
-        let value = if context_dependent
-            && (value.width != self.width || value.signedness != self.signedness)
-        {
-            reevaluate(self.width, self.signedness)?
+/// Give both operands their common type (IEEE 1800-2023 §§11.6.1, 11.8.1–2).
+/// Self-determined values, including function results, are reused directly.
+/// For context-dependent subtrees, first obtain the type without executing
+/// calls. This keeps a recursive call in an arithmetic operand from running
+/// twice per level and attributes coverage only to the final evaluation.
+fn common_operands<E: Operand>(
+    a: (&E, EvalScope<'_>),
+    b: (&E, EvalScope<'_>),
+    width: Option<u32>,
+    sign: Option<Signedness>,
+    mut coverage: Option<&mut FunctionCoverage<'_>>,
+) -> Result<(Value4, Value4)> {
+    let mut probe = |(expr, scope): (&E, EvalScope<'_>)| {
+        let probe_scope = if expr.takes_context() {
+            scope.for_type()
+        } else {
+            scope
+        };
+        expr.evaluate(probe_scope, width, sign, coverage.as_deref_mut())
+    };
+    let a0 = probe(a)?;
+    let b0 = probe(b)?;
+    let width = width.unwrap_or(0).max(a0.width).max(b0.width);
+    let sign = sign.unwrap_or_else(|| merged_signedness(&a0, &b0));
+    let mut finish = |(expr, scope): (&E, EvalScope<'_>), value: Value4| -> Result<Value4> {
+        let value = if !scope.sizing_only && expr.takes_context() {
+            expr.evaluate(scope, Some(width), Some(sign), coverage.as_deref_mut())?
         } else {
             value
         };
-        Ok(value.into_width_and_signedness(self.width, self.signedness))
-    }
+        Ok(value.into_width_and_signedness(width, sign))
+    };
+    Ok((finish(a, a0)?, finish(b, b0)?))
+}
+
+/// A known selector needs only the other arm's type. X/Z merges both values.
+pub(crate) fn eval_conditional<E: Operand>(
+    cond: &Value4,
+    t: &E,
+    f: &E,
+    scope: EvalScope<'_>,
+    width: Option<u32>,
+    sign: Option<Signedness>,
+    coverage: Option<&mut FunctionCoverage<'_>>,
+) -> Result<Value4> {
+    let (t_scope, f_scope) = scope.ternary_arms(cond.to_bool4());
+    let (tv, fv) = common_operands((t, t_scope), (f, f_scope), width, sign, coverage)?;
+    Ok(Value4::ternary(cond, &tv, &fv))
 }
 
 /// Logical negation and reductions have self-determined operands.
@@ -149,55 +185,57 @@ pub(crate) fn unary_operand_context<T>(op: UnaryOp, expected: Option<T>) -> Opti
     }
 }
 
-pub(crate) fn binary_operand_expected_widths(
-    op: BinaryOp,
-    expected_width: Option<u32>,
-) -> (Option<u32>, Option<u32>) {
-    match op {
-        BinaryOp::Add
-        | BinaryOp::Sub
-        | BinaryOp::Mul
-        | BinaryOp::Div
-        | BinaryOp::Mod
-        | BinaryOp::BitAnd
-        | BinaryOp::BitOr
-        | BinaryOp::BitXor => (expected_width, expected_width),
-        BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Sshr => (expected_width, None),
+/// Comparison and logical operands are independent of the result context.
+pub(crate) fn binary_takes_context(op: BinaryOp) -> bool {
+    !matches!(
+        op,
         BinaryOp::LogicalAnd
-        | BinaryOp::LogicalOr
-        | BinaryOp::Lt
-        | BinaryOp::Le
-        | BinaryOp::Gt
-        | BinaryOp::Ge => (None, None),
-        BinaryOp::Eq | BinaryOp::Neq | BinaryOp::CaseEq | BinaryOp::CaseNeq => (None, None),
-    }
+            | BinaryOp::LogicalOr
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::Eq
+            | BinaryOp::Neq
+            | BinaryOp::CaseEq
+            | BinaryOp::CaseNeq
+    )
 }
 
-pub(crate) fn binary_operand_expected_signednesses(
+/// Apply the operand contexts once for both ordinary and spanned expressions.
+pub(crate) fn eval_binary<E: Operand>(
     op: BinaryOp,
-    expected_signedness: Option<Signedness>,
-) -> (Option<Signedness>, Option<Signedness>) {
-    match op {
-        BinaryOp::Add
-        | BinaryOp::Sub
-        | BinaryOp::Mul
-        | BinaryOp::Div
-        | BinaryOp::Mod
-        | BinaryOp::BitAnd
-        | BinaryOp::BitOr
-        | BinaryOp::BitXor => (expected_signedness, expected_signedness),
-        BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Sshr => (expected_signedness, None),
-        BinaryOp::LogicalAnd
-        | BinaryOp::LogicalOr
-        | BinaryOp::Lt
-        | BinaryOp::Le
-        | BinaryOp::Gt
-        | BinaryOp::Ge
-        | BinaryOp::Eq
-        | BinaryOp::Neq
-        | BinaryOp::CaseEq
-        | BinaryOp::CaseNeq => (None, None),
-    }
+    lhs: &E,
+    rhs: &E,
+    scope: EvalScope<'_>,
+    width: Option<u32>,
+    sign: Option<Signedness>,
+    mut coverage: Option<&mut FunctionCoverage<'_>>,
+) -> Result<Value4> {
+    let (a, b) = match op {
+        BinaryOp::LogicalAnd | BinaryOp::LogicalOr => {
+            let a = lhs.evaluate(scope, None, None, coverage.as_deref_mut())?;
+            if let Some(result) = short_circuit(op, &a) {
+                return Ok(result);
+            }
+            (a, rhs.evaluate(scope, None, None, coverage)?)
+        }
+        BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Sshr => (
+            lhs.evaluate(scope, width, sign, coverage.as_deref_mut())?,
+            rhs.evaluate(scope, None, None, coverage)?,
+        ),
+        _ => {
+            // Comparisons share a type between their operands, independent
+            // of the one-bit result. Arithmetic also inherits the outer type.
+            let (w, s) = if binary_takes_context(op) {
+                (width, sign)
+            } else {
+                (None, None)
+            };
+            common_operands((lhs, scope), (rhs, scope), w, s, coverage)?
+        }
+    };
+    Ok(eval_binary_op(op, a, b, width, sign))
 }
 
 pub(crate) fn eval_unary_op(
@@ -225,7 +263,7 @@ pub(crate) fn eval_unary_op(
 }
 
 /// A decisive logical LHS suppresses calls and coverage on its RHS.
-pub(crate) fn short_circuit(op: BinaryOp, lhs: &Value4) -> Option<Value4> {
+fn short_circuit(op: BinaryOp, lhs: &Value4) -> Option<Value4> {
     let bit = match op {
         BinaryOp::LogicalAnd if lhs.to_bool4() == LogicBit::Zero => LogicBit::Zero,
         BinaryOp::LogicalOr if lhs.to_bool4() == LogicBit::One => LogicBit::One,
@@ -234,7 +272,7 @@ pub(crate) fn short_circuit(op: BinaryOp, lhs: &Value4) -> Option<Value4> {
     Some(Value4::new(1, Signedness::Unsigned, vec![bit]))
 }
 
-pub(crate) fn eval_binary_op(
+fn eval_binary_op(
     op: BinaryOp,
     lhs: Value4,
     rhs: Value4,
@@ -438,155 +476,26 @@ pub(crate) fn eval_ast_inner(
             )?;
             Ok(eval_unary_op(*op, v, expected_width, expected_signedness))
         }
-        Expr::Binary { op, lhs, rhs } => {
-            let (lhs_expected_width, rhs_expected_width) =
-                binary_operand_expected_widths(*op, expected_width);
-            let (lhs_expected_signedness, rhs_expected_signedness) =
-                binary_operand_expected_signednesses(*op, expected_signedness);
-            let a0 = eval_ast_inner(
-                lhs,
-                scope,
-                lhs_expected_width,
-                lhs_expected_signedness,
-                coverage.as_deref_mut(),
-            )?;
-            if let Some(result) = short_circuit(*op, &a0) {
-                return Ok(result);
-            }
-            let b0 = eval_ast_inner(
-                rhs,
-                scope,
-                rhs_expected_width,
-                rhs_expected_signedness,
-                coverage.as_deref_mut(),
-            )?;
-            let op_expected_width = match op {
-                BinaryOp::Add
-                | BinaryOp::Sub
-                | BinaryOp::Mul
-                | BinaryOp::Div
-                | BinaryOp::Mod
-                | BinaryOp::BitAnd
-                | BinaryOp::BitOr
-                | BinaryOp::BitXor => Some(expected_width.unwrap_or(0).max(a0.width.max(b0.width))),
-                BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge
-                | BinaryOp::Eq
-                | BinaryOp::Neq
-                | BinaryOp::CaseEq
-                | BinaryOp::CaseNeq => Some(a0.width.max(b0.width)),
-                BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Sshr => expected_width,
-                BinaryOp::LogicalAnd | BinaryOp::LogicalOr => None,
-            };
-            let op_lhs_expected_width_rhs_expected_width = match op {
-                BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge
-                | BinaryOp::Eq
-                | BinaryOp::Neq
-                | BinaryOp::CaseEq
-                | BinaryOp::CaseNeq => (op_expected_width, op_expected_width),
-                _ => binary_operand_expected_widths(*op, op_expected_width),
-            };
-            let op_expected_signedness = match op {
-                BinaryOp::Add
-                | BinaryOp::Sub
-                | BinaryOp::Mul
-                | BinaryOp::Div
-                | BinaryOp::Mod
-                | BinaryOp::BitAnd
-                | BinaryOp::BitOr
-                | BinaryOp::BitXor => {
-                    Some(expected_signedness.unwrap_or_else(|| merged_signedness(&a0, &b0)))
-                }
-                BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge
-                | BinaryOp::Eq
-                | BinaryOp::Neq
-                | BinaryOp::CaseEq
-                | BinaryOp::CaseNeq => Some(merged_signedness(&a0, &b0)),
-                BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Sshr => expected_signedness,
-                BinaryOp::LogicalAnd | BinaryOp::LogicalOr => None,
-            };
-            let op_lhs_expected_signedness_rhs_expected_signedness = match op {
-                BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge
-                | BinaryOp::Eq
-                | BinaryOp::Neq
-                | BinaryOp::CaseEq
-                | BinaryOp::CaseNeq => (op_expected_signedness, op_expected_signedness),
-                _ => binary_operand_expected_signednesses(*op, op_expected_signedness),
-            };
-            let needs_recontext = op_expected_signedness != expected_signedness
-                || op_expected_width != expected_width
-                || op_lhs_expected_width_rhs_expected_width
-                    != (lhs_expected_width, rhs_expected_width)
-                || op_lhs_expected_signedness_rhs_expected_signedness
-                    != (lhs_expected_signedness, rhs_expected_signedness);
-            let (a, b) = if needs_recontext {
-                // Type propagation revisits the same calls without recording
-                // more hits.
-                let a = eval_ast_inner(
-                    lhs,
-                    scope,
-                    op_lhs_expected_width_rhs_expected_width.0,
-                    op_lhs_expected_signedness_rhs_expected_signedness.0,
-                    None,
-                )?;
-                let b = eval_ast_inner(
-                    rhs,
-                    scope,
-                    op_lhs_expected_width_rhs_expected_width.1,
-                    op_lhs_expected_signedness_rhs_expected_signedness.1,
-                    None,
-                )?;
-                (a, b)
-            } else {
-                (a0, b0)
-            };
-            Ok(eval_binary_op(
-                *op,
-                a,
-                b,
-                op_expected_width,
-                op_expected_signedness,
-            ))
-        }
+        Expr::Binary { op, lhs, rhs } => eval_binary(
+            *op,
+            lhs.as_ref(),
+            rhs.as_ref(),
+            scope,
+            expected_width,
+            expected_signedness,
+            coverage,
+        ),
         Expr::Ternary { cond, t, f } => {
             let c = scope.eval(cond, None, coverage.as_deref_mut())?;
-            let (t_scope, f_scope) = scope.ternary_arms(c.to_bool4());
-            let tv0 = eval_ast_inner(
-                t,
-                t_scope,
+            eval_conditional(
+                &c,
+                t.as_ref(),
+                f.as_ref(),
+                scope,
                 expected_width,
                 expected_signedness,
-                coverage.as_deref_mut(),
-            )?;
-            let fv0 = eval_ast_inner(f, f_scope, expected_width, expected_signedness, coverage)?;
-            let ctx = TernaryContext::new(&tv0, &fv0, expected_width, expected_signedness);
-            let arm = |scope: EvalScope<'_>, expr: &Expr, value| {
-                let propagate = match expr {
-                    Expr::UnbasedUnsized(_) | Expr::Ternary { .. } => true,
-                    Expr::Unary { op, .. } => ctx.propagates_to_unary(*op),
-                    Expr::Binary { op, .. } => ctx.propagates_to_binary(*op),
-                    _ => false,
-                };
-                ctx.arm(value, propagate, |width, sign| {
-                    eval_ast_inner(expr, scope, Some(width), Some(sign), None)
-                })
-            };
-            Ok(Value4::ternary(
-                &c,
-                &arm(t_scope, t, tv0)?,
-                &arm(f_scope, f, fv0)?,
-            ))
+                coverage,
+            )
         }
     }
 }

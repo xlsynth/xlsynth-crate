@@ -738,3 +738,59 @@ endmodule
         assert_eq!(cov.line_hits[&line], 1);
     }
 }
+
+#[test]
+fn recursive_arithmetic_helper_evaluates_one_call_per_level() {
+    let dut = r#"module m(input logic clk, output logic [7:0] q);
+  function automatic logic [7:0] count(input logic [7:0] n);
+    begin
+      count = n ? count(n - 8'd1) + 8'd1 : 8'd0;
+    end
+  endfunction
+  always_ff @(posedge clk) q <= count(8'd24);
+endmodule
+"#;
+    // Re-executing the call to size the addition would take over 16 million
+    // invocations instead of the 25 requested by this edge.
+    let module = compile_pipeline_module(dut).unwrap();
+    let init = module.initial_state_x();
+    let next = step_pipeline_state_with_env(&module, &Env::new(), &init).unwrap();
+    assert_eq!(next["q"].to_bit_string_msb_first(), "00011000");
+    let stimulus = PipelineStimulus {
+        half_period: 1,
+        cycles: vec![PipelineCycle {
+            inputs: BTreeMap::new(),
+        }],
+    };
+    let mut cov = CoverageCounters::default();
+    run_pipeline_and_collect_coverage(
+        &module,
+        &stimulus,
+        &init,
+        &SourceText::new(dut.to_owned()),
+        &mut cov,
+    )
+    .unwrap();
+    assert_eq!(cov.function_calls["count"], 25);
+    assert_eq!(cov.line_hits[&4], 25);
+}
+
+#[test]
+fn continuous_write_selector_calls_use_the_module_scope() {
+    let dut = r#"module m(input logic clk, output wire [3:0] y);
+  function automatic logic [1:0] idx(input logic [1:0] n);
+    begin
+      idx = n;
+    end
+  endfunction
+  assign y[idx('1)] = 1'b1;
+endmodule
+"#;
+    let module = compile_pipeline_module(dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let source = SourceText::new(dut.to_owned());
+    let mut cov = CoverageCounters::default();
+    let outputs = eval_step_and_compare(&module, &plan, &BTreeMap::new(), "0", &source, &mut cov);
+    assert_eq!(outputs["y"], "1xxx");
+    assert_eq!(cov.function_calls["idx"], 1);
+}

@@ -11,13 +11,10 @@ use crate::Result;
 use crate::Value4;
 use crate::ast::Expr;
 use crate::combo_eval::{EvalScope, FunctionCoverage};
+use crate::combo_eval::{WriteSelection, select_write};
 use crate::compiled_module::CompiledFunction;
 use crate::compiled_module::CompiledSeqBlock;
-use crate::compiled_module::DeclInfo;
 use crate::compiled_module::State;
-use crate::eval::slice_bounds;
-use crate::packed::packed_index_selection;
-use crate::packed::packed_index_selection_if_in_bounds;
 use crate::sv_ast::Lhs;
 use crate::sv_ast::Stmt;
 
@@ -163,67 +160,6 @@ fn ensure_pending<'a>(
         })
 }
 
-/// An invalid destination can still give the RHS a width. Only unknown or
-/// reversed slice bounds leave the width undetermined.
-enum NbaSelection {
-    Bits { offset: u32, width: u32 },
-    OutOfBounds(Option<u32>),
-    Unknown(Option<u32>),
-}
-
-/// Evaluate every selector once against the original register snapshot.
-fn select_nba(
-    lhs: &Lhs,
-    info: &DeclInfo,
-    scope: EvalScope<'_>,
-    mut coverage: Option<&mut FunctionCoverage<'_>>,
-) -> Result<NbaSelection> {
-    Ok(match lhs {
-        Lhs::Ident(_) => NbaSelection::Bits {
-            offset: 0,
-            width: info.width,
-        },
-        Lhs::Index { .. } | Lhs::PackedIndex { .. } => {
-            let mut indices = Vec::new();
-            let mut unknown = false;
-            for index in lhs.selectors() {
-                let value = scope.eval(index, None, coverage.as_deref_mut())?;
-                let index = value.to_u32_saturating_if_known();
-                unknown |= index.is_none();
-                indices.push(index.unwrap_or_default());
-            }
-            if !unknown
-                && let Some((offset, width)) = packed_index_selection_if_in_bounds(info, &indices)?
-            {
-                NbaSelection::Bits { offset, width }
-            } else {
-                // The number of consumed dimensions determines the element
-                // width even when no element can be addressed.
-                indices.fill(0);
-                let (_, width) = packed_index_selection(info, &indices)?;
-                if unknown {
-                    NbaSelection::Unknown(Some(width))
-                } else {
-                    NbaSelection::OutOfBounds(Some(width))
-                }
-            }
-        }
-        Lhs::Slice { msb, lsb, .. } => {
-            let hi = scope.eval(msb, None, coverage.as_deref_mut())?;
-            let lo = scope.eval(lsb, None, coverage)?;
-            match slice_bounds(&hi, &lo)? {
-                None => NbaSelection::Unknown(None),
-                Some((hi, lo)) if hi < lo => NbaSelection::OutOfBounds(None),
-                Some((hi, lo)) if lo >= info.width => NbaSelection::OutOfBounds(Some(hi - lo + 1)),
-                Some((hi, lo)) => NbaSelection::Bits {
-                    offset: lo,
-                    width: hi - lo + 1,
-                },
-            }
-        }
-    })
-}
-
 /// Every executed assignment evaluates its RHS, even if the selected bits
 /// cannot be written. Only the pending write depends on the destination.
 fn apply_nba(
@@ -239,16 +175,12 @@ fn apply_nba(
         .decls
         .get(base)
         .ok_or_else(|| Error::Parse(format!("no decl for {base}")))?;
-    let selection = select_nba(lhs, info, scope, coverage.as_deref_mut())?;
-    let width = match selection {
-        NbaSelection::Bits { width, .. } => Some(width),
-        NbaSelection::OutOfBounds(width) | NbaSelection::Unknown(width) => width,
-    };
-    let value = scope.eval(rhs, width, coverage)?;
+    let selection = select_write(lhs, info, scope, coverage.as_deref_mut())?;
+    let value = scope.eval(rhs, selection.width(), coverage)?;
     let (offset, width) = match selection {
-        NbaSelection::Bits { offset, width } => (offset, width),
-        NbaSelection::OutOfBounds(_) => return Ok(()),
-        NbaSelection::Unknown(_) => {
+        WriteSelection::Bits { offset, width } => (offset, width),
+        WriteSelection::OutOfBounds(_) => return Ok(()),
+        WriteSelection::Unknown(_) => {
             // Vastly conservatively clobbers the register on an unknown index.
             ensure_pending(pending, base, info.width)
                 .bits

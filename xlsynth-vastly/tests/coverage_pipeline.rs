@@ -103,6 +103,43 @@ fn collects_line_ternary_and_toggle_coverage() {
 }
 
 #[test]
+fn clocked_helper_ternary_totals_are_independent_of_reached_branches() {
+    let dut = r#"module m(input logic clk, input logic [2:0] ctrl, output logic q);
+  function automatic logic pick(input logic [1:0] s);
+    begin
+      pick = s[1] ? (s[0] ? 1'b1 : 1'b0) : 1'b0;
+    end
+  endfunction
+  always_ff @(posedge clk) begin
+    if (ctrl[2]) q <= pick(ctrl[1:0]);
+  end
+endmodule
+"#;
+    let cm = compile_pipeline_module(dut).unwrap();
+    let src = SourceText::new(dut.to_owned());
+    let init = cm.initial_state_x();
+    let mut cov = CoverageCounters::default();
+
+    // Accumulate separate runs. In source order the outer decision precedes
+    // the inner one, even before the first call to pick.
+    for (ctrl, expected) in [("000", [0, 0]), ("100", [1, 0]), ("111", [2, 1])] {
+        let stimulus = PipelineStimulus {
+            half_period: 1,
+            cycles: vec![PipelineCycle {
+                inputs: BTreeMap::from([("ctrl".into(), vbits(3, Signedness::Unsigned, ctrl))]),
+            }],
+        };
+        run_pipeline_and_collect_coverage(&cm, &stimulus, &init, &src, &mut cov).unwrap();
+        let hits: Vec<_> = cov
+            .ternary_branches
+            .values()
+            .map(|c| c.t_taken + c.f_taken + c.cond_unknown)
+            .collect();
+        assert_eq!(hits, expected, "ctrl={ctrl}");
+    }
+}
+
+#[test]
 fn pipeline_vcd_rejects_zero_half_period() {
     let dut = concat!(
         "module m(\n",

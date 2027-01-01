@@ -22,16 +22,12 @@ use crate::combo_compile::CasezPattern;
 use crate::combo_compile::CompiledComboModule;
 use crate::combo_compile::CompiledFunction;
 use crate::combo_compile::CompiledFunctionBody;
-use crate::eval::TernaryContext;
-use crate::eval::binary_operand_expected_signednesses;
-use crate::eval::binary_operand_expected_widths;
-use crate::eval::eval_binary_op;
+use crate::compiled_module::DeclInfo;
 use crate::eval::eval_unary_op;
-use crate::eval::merged_signedness;
 use crate::eval::replication_count_to_u32;
-use crate::eval::short_circuit;
 use crate::eval::slice_bounds;
 use crate::eval::unary_operand_context;
+use crate::eval::{Operand, binary_takes_context, eval_binary, eval_conditional};
 use crate::eval::{eval_ast, eval_ast_inner};
 use crate::packed::packed_index_selection;
 use crate::packed::packed_index_selection_if_in_bounds;
@@ -268,9 +264,10 @@ fn eval_combo_assigns(m: &CompiledComboModule, plan: &ComboEvalPlan, env: &mut E
             .decls
             .get(lhs_base)
             .ok_or_else(|| Error::Parse(format!("no decl for assign lhs `{lhs_base}`")))?;
-        let expected_width = lhs_expected_write_width(&a.lhs, info)?;
-        let rhs_v = EvalScope::module(env, &m.functions).eval(&a.rhs, expected_width, None)?;
-        apply_lhs_to_env(&a.lhs, &rhs_v, env, info)?;
+        let scope = EvalScope::module(env, &m.functions);
+        let selection = select_write(&a.lhs, info, scope, None)?;
+        let rhs = scope.eval(&a.rhs, selection.width(), None)?;
+        apply_write(lhs_base, info, selection, rhs, env);
     }
     Ok(())
 }
@@ -305,21 +302,21 @@ pub fn eval_combo_seeded_with_coverage(
             .decls
             .get(lhs_base)
             .ok_or_else(|| Error::Parse(format!("no decl for assign lhs `{lhs_base}`")))?;
-        let expected_width = lhs_expected_write_width(&a.lhs, info)?;
         let rhs_spanned = a
             .rhs_spanned
             .as_ref()
             .expect("coverage evaluation requires spanned assign expressions");
         let scope = EvalScope::module(&env, &m.functions);
         let mut coverage = FunctionCoverage { cov, src, fn_meta };
-        let rhs_v = eval_spanned(
+        let selection = select_write(&a.lhs, info, scope, Some(&mut coverage))?;
+        let rhs = eval_spanned(
             rhs_spanned,
             scope,
-            expected_width,
+            selection.width(),
             None,
             Some(&mut coverage),
         )?;
-        apply_lhs_to_env(&a.lhs, &rhs_v, &mut env, info)?;
+        apply_write(lhs_base, info, selection, rhs, &mut env);
     }
     Ok(into_signal_values(m, env))
 }
@@ -329,6 +326,27 @@ pub(crate) struct FunctionCoverage<'a> {
     pub(crate) cov: &'a mut CoverageCounters,
     pub(crate) src: &'a SourceText,
     pub(crate) fn_meta: &'a BTreeMap<String, FunctionMeta>,
+}
+
+impl Operand for SpannedExpr {
+    fn evaluate(
+        &self,
+        scope: EvalScope<'_>,
+        width: Option<u32>,
+        sign: Option<Signedness>,
+        coverage: Option<&mut FunctionCoverage<'_>>,
+    ) -> Result<Value4> {
+        eval_spanned(self, scope, width, sign, coverage)
+    }
+
+    fn takes_context(&self) -> bool {
+        match &self.kind {
+            SpannedExprKind::UnbasedUnsized(_) | SpannedExprKind::Ternary { .. } => true,
+            SpannedExprKind::Unary { op, .. } => unary_operand_context(*op, Some(())).is_some(),
+            SpannedExprKind::Binary { op, .. } => binary_takes_context(*op),
+            _ => false,
+        }
+    }
 }
 
 /// Evaluate an expression with source locations for branch coverage.
@@ -452,131 +470,15 @@ fn eval_spanned(
             )?;
             Ok(eval_unary_op(*op, v, expected_width, expected_signedness))
         }
-        SpannedExprKind::Binary { op, lhs, rhs } => {
-            let (lhs_expected_width, rhs_expected_width) =
-                binary_operand_expected_widths(*op, expected_width);
-            let (lhs_expected_signedness, rhs_expected_signedness) =
-                binary_operand_expected_signednesses(*op, expected_signedness);
-            let a0 = eval_spanned(
-                lhs,
-                scope,
-                lhs_expected_width,
-                lhs_expected_signedness,
-                coverage.as_deref_mut(),
-            )?;
-            if let Some(result) = short_circuit(*op, &a0) {
-                return Ok(result);
-            }
-            let b0 = eval_spanned(
-                rhs,
-                scope,
-                rhs_expected_width,
-                rhs_expected_signedness,
-                coverage.as_deref_mut(),
-            )?;
-            let op_expected_width = match op {
-                crate::ast::BinaryOp::Add
-                | crate::ast::BinaryOp::Sub
-                | crate::ast::BinaryOp::Mul
-                | crate::ast::BinaryOp::Div
-                | crate::ast::BinaryOp::Mod
-                | crate::ast::BinaryOp::BitAnd
-                | crate::ast::BinaryOp::BitOr
-                | crate::ast::BinaryOp::BitXor => {
-                    Some(expected_width.unwrap_or(0).max(a0.width.max(b0.width)))
-                }
-                crate::ast::BinaryOp::Lt
-                | crate::ast::BinaryOp::Le
-                | crate::ast::BinaryOp::Gt
-                | crate::ast::BinaryOp::Ge
-                | crate::ast::BinaryOp::Eq
-                | crate::ast::BinaryOp::Neq
-                | crate::ast::BinaryOp::CaseEq
-                | crate::ast::BinaryOp::CaseNeq => Some(a0.width.max(b0.width)),
-                crate::ast::BinaryOp::Shl
-                | crate::ast::BinaryOp::Shr
-                | crate::ast::BinaryOp::Sshr => expected_width,
-                crate::ast::BinaryOp::LogicalAnd | crate::ast::BinaryOp::LogicalOr => None,
-            };
-            let op_lhs_expected_width_rhs_expected_width = match op {
-                crate::ast::BinaryOp::Lt
-                | crate::ast::BinaryOp::Le
-                | crate::ast::BinaryOp::Gt
-                | crate::ast::BinaryOp::Ge
-                | crate::ast::BinaryOp::Eq
-                | crate::ast::BinaryOp::Neq
-                | crate::ast::BinaryOp::CaseEq
-                | crate::ast::BinaryOp::CaseNeq => (op_expected_width, op_expected_width),
-                _ => binary_operand_expected_widths(*op, op_expected_width),
-            };
-            let op_expected_signedness = match op {
-                crate::ast::BinaryOp::Add
-                | crate::ast::BinaryOp::Sub
-                | crate::ast::BinaryOp::Mul
-                | crate::ast::BinaryOp::Div
-                | crate::ast::BinaryOp::Mod
-                | crate::ast::BinaryOp::BitAnd
-                | crate::ast::BinaryOp::BitOr
-                | crate::ast::BinaryOp::BitXor => {
-                    Some(expected_signedness.unwrap_or_else(|| merged_signedness(&a0, &b0)))
-                }
-                crate::ast::BinaryOp::Lt
-                | crate::ast::BinaryOp::Le
-                | crate::ast::BinaryOp::Gt
-                | crate::ast::BinaryOp::Ge
-                | crate::ast::BinaryOp::Eq
-                | crate::ast::BinaryOp::Neq
-                | crate::ast::BinaryOp::CaseEq
-                | crate::ast::BinaryOp::CaseNeq => Some(merged_signedness(&a0, &b0)),
-                crate::ast::BinaryOp::Shl
-                | crate::ast::BinaryOp::Shr
-                | crate::ast::BinaryOp::Sshr => expected_signedness,
-                crate::ast::BinaryOp::LogicalAnd | crate::ast::BinaryOp::LogicalOr => None,
-            };
-            let op_lhs_expected_signedness_rhs_expected_signedness = match op {
-                crate::ast::BinaryOp::Lt
-                | crate::ast::BinaryOp::Le
-                | crate::ast::BinaryOp::Gt
-                | crate::ast::BinaryOp::Ge
-                | crate::ast::BinaryOp::Eq
-                | crate::ast::BinaryOp::Neq
-                | crate::ast::BinaryOp::CaseEq
-                | crate::ast::BinaryOp::CaseNeq => (op_expected_signedness, op_expected_signedness),
-                _ => binary_operand_expected_signednesses(*op, op_expected_signedness),
-            };
-            let needs_recontext = op_expected_signedness != expected_signedness
-                || op_expected_width != expected_width
-                || op_lhs_expected_width_rhs_expected_width
-                    != (lhs_expected_width, rhs_expected_width)
-                || op_lhs_expected_signedness_rhs_expected_signedness
-                    != (lhs_expected_signedness, rhs_expected_signedness);
-            let (a, b) = if needs_recontext {
-                let a = eval_spanned(
-                    lhs,
-                    scope,
-                    op_lhs_expected_width_rhs_expected_width.0,
-                    op_lhs_expected_signedness_rhs_expected_signedness.0,
-                    None,
-                )?;
-                let b = eval_spanned(
-                    rhs,
-                    scope,
-                    op_lhs_expected_width_rhs_expected_width.1,
-                    op_lhs_expected_signedness_rhs_expected_signedness.1,
-                    None,
-                )?;
-                (a, b)
-            } else {
-                (a0, b0)
-            };
-            Ok(eval_binary_op(
-                *op,
-                a,
-                b,
-                op_expected_width,
-                op_expected_signedness,
-            ))
-        }
+        SpannedExprKind::Binary { op, lhs, rhs } => eval_binary(
+            *op,
+            lhs.as_ref(),
+            rhs.as_ref(),
+            scope,
+            expected_width,
+            expected_signedness,
+            coverage,
+        ),
         SpannedExprKind::Ternary { cond, t, f } => {
             let c = eval_spanned(cond, scope, None, None, coverage.as_deref_mut())?;
             if let Some(ctx) = coverage.as_deref_mut() {
@@ -587,34 +489,15 @@ fn eval_spanned(
                     c.to_bool4(),
                 );
             }
-            let (t_scope, f_scope) = scope.ternary_arms(c.to_bool4());
-            let tv0 = eval_spanned(
-                t,
-                t_scope,
+            eval_conditional(
+                &c,
+                t.as_ref(),
+                f.as_ref(),
+                scope,
                 expected_width,
                 expected_signedness,
-                coverage.as_deref_mut(),
-            )?;
-            let fv0 = eval_spanned(f, f_scope, expected_width, expected_signedness, coverage)?;
-            let ctx = TernaryContext::new(&tv0, &fv0, expected_width, expected_signedness);
-            let arm = |scope: EvalScope<'_>, expr: &SpannedExpr, value| {
-                let propagate = match &expr.kind {
-                    SpannedExprKind::UnbasedUnsized(_) | SpannedExprKind::Ternary { .. } => true,
-                    SpannedExprKind::Unary { op, .. } => ctx.propagates_to_unary(*op),
-                    SpannedExprKind::Binary { op, .. } => ctx.propagates_to_binary(*op),
-                    _ => false,
-                };
-                ctx.arm(value, propagate, |width, sign| {
-                    // A second pass for type propagation must not count
-                    // another hit.
-                    eval_spanned(expr, scope, Some(width), Some(sign), None)
-                })
-            };
-            Ok(Value4::ternary(
-                &c,
-                &arm(t_scope, t, tv0)?,
-                &arm(f_scope, f, fv0)?,
-            ))
+                coverage,
+            )
         }
     }
 }
@@ -641,113 +524,103 @@ fn coerce_to_declinfo(v: &Value4, info: &crate::compiled_module::DeclInfo) -> Va
     )
 }
 
-fn lhs_expected_write_width(
+/// An invalid destination can still give the RHS a width. Only unknown or
+/// reversed slice bounds leave the width undetermined.
+pub(crate) enum WriteSelection {
+    Bits { offset: u32, width: u32 },
+    OutOfBounds(Option<u32>),
+    Unknown(Option<u32>),
+}
+
+impl WriteSelection {
+    pub(crate) fn width(&self) -> Option<u32> {
+        match *self {
+            Self::Bits { width, .. } => Some(width),
+            Self::OutOfBounds(width) | Self::Unknown(width) => width,
+        }
+    }
+}
+
+/// Evaluate every selector once, before evaluating the RHS or updating any
+/// bits.
+pub(crate) fn select_write(
     lhs: &Lhs,
-    info: &crate::compiled_module::DeclInfo,
-) -> Result<Option<u32>> {
-    match lhs {
-        Lhs::Ident(_) => Ok(Some(info.width)),
-        Lhs::Index { .. } => {
-            let (_offset, width) = packed_index_selection(info, &[0])?;
-            Ok(Some(width))
-        }
-        Lhs::PackedIndex { indices, .. } => {
-            let zeros = vec![0; indices.len()];
-            let (_offset, width) = packed_index_selection(info, &zeros)?;
-            Ok(Some(width))
-        }
-        Lhs::Slice { .. } => Ok(None),
-    }
-}
-
-fn apply_lhs_to_env(
-    lhs: &Lhs,
-    rhs: &Value4,
-    env: &mut Env,
-    info: &crate::compiled_module::DeclInfo,
-) -> Result<()> {
-    match lhs {
-        Lhs::Ident(base) => {
-            env.insert(base.clone(), coerce_to_declinfo(rhs, info));
-            Ok(())
-        }
-        Lhs::Index { base, index } => {
-            let index_v = eval_ast(index, env, None)?;
-            let Some(index_u) = index_v.to_u32_saturating_if_known() else {
-                clobber_lhs_base_to_x(base, info, env);
-                return Ok(());
-            };
-            let Some((offset, width)) = packed_index_selection_if_in_bounds(info, &[index_u])?
-            else {
-                // Out-of-bounds indexed write is a no-op.
-                return Ok(());
-            };
-            write_partial_lhs(base, info, rhs, offset, width, env);
-            Ok(())
-        }
-        Lhs::PackedIndex { base, indices } => {
-            let mut index_values: Vec<u32> = Vec::with_capacity(indices.len());
-            for index in indices {
-                let index_v = eval_ast(index, env, None)?;
-                let Some(index_u) = index_v.to_u32_saturating_if_known() else {
-                    clobber_lhs_base_to_x(base, info, env);
-                    return Ok(());
-                };
-                index_values.push(index_u);
+    info: &DeclInfo,
+    scope: EvalScope<'_>,
+    mut coverage: Option<&mut FunctionCoverage<'_>>,
+) -> Result<WriteSelection> {
+    Ok(match lhs {
+        Lhs::Ident(_) => WriteSelection::Bits {
+            offset: 0,
+            width: info.width,
+        },
+        Lhs::Index { .. } | Lhs::PackedIndex { .. } => {
+            let mut indices = Vec::new();
+            let mut unknown = false;
+            for index in lhs.selectors() {
+                let value = scope.eval(index, None, coverage.as_deref_mut())?;
+                let index = value.to_u32_saturating_if_known();
+                unknown |= index.is_none();
+                indices.push(index.unwrap_or_default());
             }
-            let Some((offset, width)) = packed_index_selection_if_in_bounds(info, &index_values)?
-            else {
-                // Out-of-bounds indexed write is a no-op.
-                return Ok(());
-            };
-            write_partial_lhs(base, info, rhs, offset, width, env);
-            Ok(())
-        }
-        Lhs::Slice { base, msb, lsb, .. } => {
-            let msb_v = eval_ast(msb, env, None)?;
-            let lsb_v = eval_ast(lsb, env, None)?;
-            let Some((msb_u, lsb_u)) = slice_bounds(&msb_v, &lsb_v)? else {
-                clobber_lhs_base_to_x(base, info, env);
-                return Ok(());
-            };
-            if msb_u < lsb_u {
-                return Ok(());
+            if !unknown
+                && let Some((offset, width)) = packed_index_selection_if_in_bounds(info, &indices)?
+            {
+                WriteSelection::Bits { offset, width }
+            } else {
+                // The number of consumed dimensions determines the element
+                // width even when no element can be addressed.
+                indices.fill(0);
+                let (_, width) = packed_index_selection(info, &indices)?;
+                if unknown {
+                    WriteSelection::Unknown(Some(width))
+                } else {
+                    WriteSelection::OutOfBounds(Some(width))
+                }
             }
-            let width = msb_u - lsb_u + 1;
-            write_partial_lhs(base, info, rhs, lsb_u, width, env);
-            Ok(())
         }
-    }
+        Lhs::Slice { msb, lsb, .. } => {
+            let hi = scope.eval(msb, None, coverage.as_deref_mut())?;
+            let lo = scope.eval(lsb, None, coverage)?;
+            match slice_bounds(&hi, &lo)? {
+                None => WriteSelection::Unknown(None),
+                Some((hi, lo)) if hi < lo => WriteSelection::OutOfBounds(None),
+                Some((hi, lo)) if lo >= info.width => {
+                    WriteSelection::OutOfBounds(Some(hi - lo + 1))
+                }
+                Some((hi, lo)) => WriteSelection::Bits {
+                    offset: lo,
+                    width: hi - lo + 1,
+                },
+            }
+        }
+    })
 }
 
-fn write_partial_lhs(
-    base: &str,
-    info: &crate::compiled_module::DeclInfo,
-    rhs: &Value4,
-    offset: u32,
-    width: u32,
-    env: &mut Env,
-) {
-    let current = env
-        .get(base)
-        .cloned()
-        .unwrap_or_else(|| x_value(info.width, info.signedness));
-    let mut bits = current.resize(info.width).bits_lsb_first().to_vec();
-    let rhs_bits = rhs.resize(width);
-    for i in 0..width {
-        let dst = offset + i;
-        if dst < info.width {
-            bits[dst as usize] = rhs_bits.bits_lsb_first()[i as usize];
+/// Publish a continuous assignment immediately so later assignments see it.
+fn apply_write(base: &str, info: &DeclInfo, selection: WriteSelection, rhs: Value4, env: &mut Env) {
+    let value = match selection {
+        WriteSelection::Bits { offset: 0, width } if width == info.width => {
+            rhs.into_width(width).into_signedness(info.signedness)
         }
-    }
-    env.insert(
-        base.to_string(),
-        Value4::new(info.width, info.signedness, bits),
-    );
-}
-
-fn clobber_lhs_base_to_x(base: &str, info: &crate::compiled_module::DeclInfo, env: &mut Env) {
-    env.insert(base.to_string(), x_value(info.width, info.signedness));
+        WriteSelection::Bits { offset, width } => {
+            let current = env
+                .get(base)
+                .expect("declared signals are initialized before settling");
+            let mut bits = current.bits_lsb_first().to_vec();
+            for (dest, bit) in bits
+                .iter_mut()
+                .skip(offset as usize)
+                .zip(rhs.into_width(width).bits_lsb_first())
+            {
+                *dest = *bit;
+            }
+            Value4::new(info.width, info.signedness, bits)
+        }
+        WriteSelection::Unknown(_) => x_value(info.width, info.signedness),
+        WriteSelection::OutOfBounds(_) => return,
+    };
+    env.insert(base.to_owned(), value);
 }
 
 fn static_written_bits(
@@ -985,6 +858,14 @@ impl<'a> EvalScope<'a> {
             ..self
         };
         (arm(cond == LogicBit::Zero), arm(cond == LogicBit::One))
+    }
+
+    /// Inspect the result type without entering function bodies.
+    pub(crate) fn for_type(self) -> Self {
+        Self {
+            sizing_only: true,
+            ..self
+        }
     }
 
     /// Widths, repetition counts and slice bounds require a constant value

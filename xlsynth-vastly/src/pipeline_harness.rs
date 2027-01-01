@@ -14,11 +14,12 @@ use crate::Result;
 use crate::Signedness;
 use crate::SourceText;
 use crate::Value4;
+use crate::ast_spanned::SpannedExprKind;
 use crate::combo_eval::eval_combo_seeded;
 use crate::combo_eval::eval_combo_seeded_with_coverage;
 use crate::combo_eval::plan_combo_eval;
 use crate::combo_eval::{EvalScope, FunctionCoverage};
-use crate::compiled_module::State;
+use crate::compiled_module::{CompiledFunctionBody, State};
 use crate::vcd_writer::VcdWriter;
 use std::io::Write;
 
@@ -155,7 +156,7 @@ pub fn run_pipeline_and_collect_coverage(
         return Err(Error::Parse("no cycles provided".to_string()));
     }
     let plan = plan_combo_eval(&m.combo)?;
-    let skip_toggle_names = literal_assigned_names(m)?;
+    let skip_toggle_names = prepare_coverage(m, cov)?;
     cov.top = Some(m.module_name.clone());
     let mut state = initial_state.clone();
     let mut last_values: BTreeMap<String, Value4> = BTreeMap::new();
@@ -418,29 +419,36 @@ fn update_toggles(
     }
 }
 
-fn literal_assigned_names(
+/// Register all decisions before any stimulus can skip a branch or a whole
+/// helper. Return the literal-driven signals excluded from toggle coverage.
+fn prepare_coverage(
     m: &crate::pipeline_compile::CompiledPipelineModule,
+    cov: &mut CoverageCounters,
 ) -> Result<BTreeSet<String>> {
-    let mut s: BTreeSet<String> = BTreeSet::new();
+    let missing_spans = || {
+        Error::Parse(
+        "coverage requires a module compiled with spans; use compile_pipeline_module or compile_pipeline_module_with_defines"
+            .to_string(),
+    )
+    };
+    let mut skip_toggles = BTreeSet::new();
     for a in &m.combo.assigns {
-        let rhs_spanned = a.rhs_spanned.as_ref().ok_or_else(|| {
-            Error::Parse(
-                "coverage requires a module compiled with spans; use compile_pipeline_module or compile_pipeline_module_with_defines"
-                    .to_string(),
-            )
-        })?;
-        match &rhs_spanned.kind {
-            crate::ast_spanned::SpannedExprKind::Literal(_) => {
-                s.insert(a.lhs_base().to_string());
-            }
-            crate::ast_spanned::SpannedExprKind::UnsizedNumber(_) => {
-                s.insert(a.lhs_base().to_string());
-            }
-            crate::ast_spanned::SpannedExprKind::UnbasedUnsized(_) => {
-                s.insert(a.lhs_base().to_string());
-            }
-            _ => {}
+        let rhs = a.rhs_spanned.as_ref().ok_or_else(missing_spans)?;
+        cov.register_ternaries_from_spanned_expr(rhs);
+        if matches!(
+            rhs.kind,
+            SpannedExprKind::Literal(_)
+                | SpannedExprKind::UnsizedNumber(_)
+                | SpannedExprKind::UnbasedUnsized(_)
+        ) {
+            skip_toggles.insert(a.lhs_base().to_string());
         }
     }
-    Ok(s)
+    for function in m.combo.functions.values() {
+        if let CompiledFunctionBody::Expr { expr_spanned, .. } = &function.body {
+            let expr = expr_spanned.as_ref().ok_or_else(missing_spans)?;
+            cov.register_ternaries_from_spanned_expr(expr);
+        }
+    }
+    Ok(skip_toggles)
 }
