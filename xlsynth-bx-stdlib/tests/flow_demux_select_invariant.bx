@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_demux_select_block::br_flow_demux_select;
+use flow_demux_select_contract::{decode, model};
+use flow_demux_select_unstable_block::br_flow_demux_select_unstable;
+use mux_bin::select_width;
+
+// All inputs may change under backpressure. Only the live demux can
+// withdraw an offer from a stalled consumer when select changes.
+block check<N: u32>
+    (clk, select: bits[select_width(N)], valid: bool, data: u8, ready: bits[N]) -> bool {
+    let live = br_flow_demux_select_unstable<N, 8>(select, valid, data, ready);
+    let fwd = br_flow_demux_select<N, 8>(select, valid, data, ready);
+    let lane = decode<N>(select);
+    let broadcast = for (i, ok): (u32, bool) in 0..N {
+        ok && live.pop_data_unstable[i] == data
+    }(true);
+    let live_ok = broadcast && live.push_ready == ((lane & ready) != 0) &&
+                  live.pop_valid_unstable == (if valid { lane } else { bits[N]:0 });
+
+    // Sample even invalid heads so holds and enabled writes are checked
+    // from the first reset edge. Reset clears only the occupancy bits.
+    reg occupied: bits[N] = 0;
+    reg heads: u8[N];
+    let (space, next) = model<N, 8>(fwd.pop_valid, fwd.pop_data, lane, valid, data, ready);
+    occupied := next.valid;
+    heads := next.data;
+    live_ok && fwd.push_ready == space && fwd.pop_valid == occupied && fwd.pop_data == heads
+}
+
+#[invariant]
+block single_lane(clk, rst, select: u1, valid: bool, data: u8, ready: bool) -> bool {
+    let ok = check<1>(select, valid, data, ready);
+    ok
+}
+
+#[invariant]
+block three_lanes(clk, rst, select: u2, valid: bool, data: u8, ready: u3) -> bool {
+    let ok = check<3>(select, valid, data, ready);
+    ok
+}
+
+#[invariant]
+block four_lanes(clk, rst, select: u2, valid: bool, data: u8, ready: u4) -> bool {
+    let ok = check<4>(select, valid, data, ready);
+    ok
+}

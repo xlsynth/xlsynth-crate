@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_demux_select_block::br_flow_demux_select;
+use flow_demux_select_unstable_block::br_flow_demux_select_unstable;
+
+#[test]
+block independent_stalls_and_refill() {
+    reg select: u2;
+    reg valid: bool;
+    reg data: u8;
+    reg ready: u3;
+    let live = br_flow_demux_select_unstable<3, 8>(select, valid, data, ready);
+    let fwd = br_flow_demux_select<3, 8>(select, valid, data, ready);
+    let offer = (live.push_ready, live.pop_valid_unstable, live.pop_data_unstable);
+    let heads = (fwd.push_ready, fwd.pop_valid, fwd.pop_data);
+    tick!(rst: true);
+
+    // Deliberately change select during a live stall to show why the
+    // unbuffered outputs are unstable. Each empty register can accept.
+    select := 2;
+    valid := true;
+    data := 0xc2;
+    ready := 0;
+    assert_eq(offer, (false, 0b100, [0xc2, 0xc2, 0xc2]));
+    assert_eq((fwd.push_ready, fwd.pop_valid), (true, 0));
+    tick!();
+    select := 0;
+    assert_eq(offer, (false, 0b001, [0xc2, 0xc2, 0xc2]));
+    data := 0xa0;
+    assert_eq(offer, (false, 0b001, [0xa0, 0xa0, 0xa0]));
+    assert_eq((fwd.push_ready, fwd.pop_valid, fwd.pop_data[2]), (true, 0b100, 0xc2));
+    tick!();
+    select := 1;
+    data := 0xb1;
+    assert_eq((fwd.push_ready, fwd.pop_valid), (true, 0b101));
+    tick!();
+
+    // Popping lane one cannot unblock a push to zero. Then pop both
+    // remaining heads and replace zero on the same edge.
+    select := 0;
+    data := 0xd0;
+    ready := 0b010;
+    assert_eq(heads, (false, 0b111, [0xa0, 0xb1, 0xc2]));
+    tick!();
+    ready := 0b101;
+    assert_eq(offer, (true, 0b001, [0xd0, 0xd0, 0xd0]));
+    assert_eq(heads, (true, 0b101, [0xa0, 0xb1, 0xc2]));
+    tick!();
+    valid := false;
+    data := 0xee;
+    assert_eq(offer, (true, 0, [0xee, 0xee, 0xee]));
+    assert_eq(heads, (true, 0b001, [0xd0, 0xb1, 0xc2]));
+}
+
+#[test]
+block singleton_ignores_select_and_resets_only_valid() {
+    reg data: bool;
+    let live = br_flow_demux_select_unstable(true, true, data, true);
+    let fwd = br_flow_demux_select(true, true, data, true);
+    tick!(rst: true);
+    data := false;
+    assert_eq((fwd.push_ready, fwd.pop_valid), (true, false));
+    tick!();
+    data := true;
+    let offer = (live.push_ready, live.pop_valid_unstable, live.pop_data_unstable);
+    assert_eq(offer, (true, true, [true]));
+    assert_eq((fwd.push_ready, fwd.pop_valid, fwd.pop_data), (true, true, [false]));
+    tick!(rst: true);
+    assert_eq((fwd.push_ready, fwd.pop_valid, fwd.pop_data), (true, false, [true]));
+}
+
+// Outside Bedrock's valid-select contract, BX broadcasts the data but
+// offers it nowhere. A previously accepted word can still drain.
+#[test]
+block spare_selector() {
+    reg select: u2;
+    let live = br_flow_demux_select_unstable<3, 8>(select, true, 0xb1, 0b111);
+    let fwd = br_flow_demux_select<3, 8>(select, true, 0xb1, 0b111);
+    tick!(rst: true);
+    select := 1;
+    tick!();
+    select := 3;
+    assert_eq((live.push_ready, live.pop_valid_unstable), (false, 0));
+    assert_eq(live.pop_data_unstable, [0xb1, 0xb1, 0xb1]);
+    assert_eq((fwd.push_ready, fwd.pop_valid, fwd.pop_data[1]), (false, 0b010, 0xb1));
+    tick!();
+    assert_eq((fwd.push_ready, fwd.pop_valid), (false, 0));
+}

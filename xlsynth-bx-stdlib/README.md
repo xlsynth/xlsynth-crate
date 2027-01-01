@@ -35,6 +35,11 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_flow_serializer`](modules/flow_serializer_block.bx) — Sends a wide word one narrow slice at a time, skipping unused final slices.
 - [`br_flow_deserializer`](modules/flow_deserializer_block.bx) — Assembles narrow slices into a wide word, completing early at packet end.
 
+### [Flow demultiplexers](BEDROCK.md#flow-demultiplexers)
+
+- [`br_flow_demux_select_unstable`](modules/flow_demux_select_unstable_block.bx) — Broadcasts data and routes valid to the selected output without buffering.
+- [`br_flow_demux_select`](modules/flow_demux_select_block.bx) — Buffers one word per destination so outputs can stall and drain independently.
+
 ### [Flow multiplexers](BEDROCK.md#flow-multiplexers)
 
 - [`br_flow_mux_select_unstable`](modules/flow_mux_select_unstable_block.bx) — Routes the lane named by a binary selector without buffering.
