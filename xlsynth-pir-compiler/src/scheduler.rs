@@ -34,6 +34,7 @@ struct Uses {
     count: usize,
     readers_xor: usize,
     scalar: bool,
+    borrows_storage: bool,
     bytes: usize,
 }
 
@@ -105,6 +106,9 @@ pub(super) fn schedule(
         positions[n.index] = pos;
         let node = graph.get_node(n);
         uses[pos].scalar = matches!(node.ty, Type::Bits(0..=64));
+        // The initial order is topological. Inspect each view once even if
+        // many updates read the same select with a large list of arms.
+        uses[pos].borrows_storage = track_storage && !borrowed_operands(node).is_empty();
         if track_storage
             && matches!(node.ty, Type::Array(_))
             && last[n.index].pos < order.len()
@@ -127,7 +131,7 @@ pub(super) fn schedule(
             // Delaying writes through borrowed wide views can extend many
             // live ranges even when the underlying register cannot be reused.
             && (!matches!(node.payload, NodePayload::BitSliceUpdate { .. })
-                || borrowed_operands(graph.get_node(source)).is_empty())
+                || !uses[positions[source.index]].borrows_storage)
             && last[source.index].pos < order.len()
             && !matches!(
                 graph.get_node(source).payload,
@@ -145,7 +149,7 @@ pub(super) fn schedule(
     let mut effect = None;
     for (pos, &n) in order.iter().enumerate() {
         let node = graph.get_node(n);
-        let view = track_storage && !borrowed_operands(node).is_empty();
+        let view = uses[pos].borrows_storage;
         for arg in graph.operands(n) {
             if seen[arg.index] == pos {
                 continue;
