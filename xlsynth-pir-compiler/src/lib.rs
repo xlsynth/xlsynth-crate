@@ -71,19 +71,6 @@ enum NativeEntrypoint {
     Cycle(CycleEntrypoint),
 }
 
-/// Selects the order in which native code evaluates PIR nodes in the entry
-/// function and its callees.
-#[derive(Clone, Copy)]
-enum NodeSchedule {
-    /// Use scratch and scalar pressure to prioritize ready operations.
-    PressureAware,
-    /// Preserve scalar scheduling priorities for standalone functions whose
-    /// independent events must stay in their previous relative order.
-    ScalarOnly,
-    /// Block entry with continuation-owned memoization and PIR effect order.
-    Interpreter,
-}
-
 /// Describes the native scalar carrier used for one bits-typed PIR value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScalarLayout {
@@ -565,7 +552,7 @@ impl PirFunctionCompiler {
     /// Compiles the reachable portion of a PIR function into native host code.
     pub fn compile(function: &ir::Fn) -> Result<Self, CompilerError> {
         verify_standalone_function(function)?;
-        Self::compile_functions(None, function, NodeSchedule::PressureAware)
+        Self::compile_functions(None, function)
     }
 
     /// Compiles a package's selected top function and its referenced callees.
@@ -588,7 +575,7 @@ impl PirFunctionCompiler {
                 "package has no function named '{function_name}'"
             ))
         })?;
-        Self::compile_functions(Some(package), function, NodeSchedule::PressureAware)
+        Self::compile_functions(Some(package), function)
     }
 
     /// Declares runtime symbols and reachable functions for host JIT lowering.
@@ -646,28 +633,23 @@ impl PirFunctionCompiler {
     fn compile_functions(
         package: Option<&ir::Package>,
         top: &ir::Fn,
-        schedule: NodeSchedule,
     ) -> Result<Self, CompilerError> {
         let prepared = optimize_package_for_jit(package, top)?;
         let top = prepared.get_top_fn().expect("prepared entry");
-        Self::compile_body(Some(&prepared), Body::Function(top), schedule)
+        Self::compile_body(Some(&prepared), Body::Function(top))
     }
 
     /// Share machine-code generation across PIR functions and direct block
     /// graphs.
-    fn compile_body(
-        package: Option<&ir::Package>,
-        top: Body<'_>,
-        schedule: NodeSchedule,
-    ) -> Result<Self, CompilerError> {
-        let mut planned = plan_reachable_functions(package, top, schedule)?;
+    fn compile_body(package: Option<&ir::Package>, top: Body<'_>) -> Result<Self, CompilerError> {
+        let mut planned = plan_reachable_functions(package, top)?;
         let (module, function_ids) = Self::jit_module(&planned, top)?;
         let mut code = JitCode(Some(module));
         let module = code.0.as_mut().unwrap();
         let batches = batch::Kernels::new(module, &planned, None)?;
         // A block continuation owns zeroed storage across ticks. Public
         // function entrypoints accept arbitrary caller-supplied scratch.
-        let memoized_sites = if batch::SUPPORTED && matches!(schedule, NodeSchedule::Interpreter) {
+        let memoized_sites = if batch::SUPPORTED && matches!(top, Body::Block(_)) {
             memo::plan(&mut planned, &top.name, &batches)
         } else {
             0
@@ -989,6 +971,8 @@ impl PirFunctionCompiler {
     }
 
     /// Runs dynamic PIR values and returns the value plus observable events.
+    /// Token and data dependencies order events. Independent events may
+    /// appear in any order.
     pub fn run_ir_values_with_events(
         &self,
         args: &[IrValue],
@@ -1182,7 +1166,6 @@ fn reachable_call_graph(
 fn plan_reachable_functions<'a>(
     package: Option<&'a ir::Package>,
     top: Body<'a>,
-    schedule: NodeSchedule,
 ) -> Result<PlannedFunctions<'a>, CompilerError> {
     let CallGraph {
         postorder: function_names,
@@ -1193,30 +1176,11 @@ fn plan_reachable_functions<'a>(
     let mut plans = HashMap::new();
     let mut metadata = CompiledFunctionMetadata::default();
     let mut block_sites = HashMap::new();
-    let mut emits_events = HashSet::<&str>::new();
     for function_name in &function_names {
         let function = resolve_function(package, top, function_name)?;
         let param_layouts = function.param_layouts()?;
         let result_layout = function.result_layout()?;
-        // Block compilation fixes effect order to PIR order. Standalone
-        // functions historically use the scalar-pressure scheduler's order.
-        // Avoid changing their relative event order without a second schedule.
-        let mut policy = schedule;
-        if matches!(schedule, NodeSchedule::PressureAware) {
-            let mut effects = function.nodes.iter().filter(|n| {
-                n.payload.is_side_effecting()
-                    || n.payload
-                        .callee_name()
-                        .is_some_and(|name| emits_events.contains(name))
-            });
-            if effects.next().is_some() {
-                if effects.next().is_some() {
-                    policy = NodeSchedule::ScalarOnly;
-                }
-                emits_events.insert(function_name);
-            }
-        }
-        let (order, graph) = reachable_scheduled_order(function, policy)?;
+        let (order, graph) = reachable_scheduled_order(function)?;
         for node_ref in &order {
             NativeValueLayout::from_type(graph.op(*node_ref).ty())?;
         }
@@ -1353,9 +1317,8 @@ fn capture_prepared_clif(
     package: Option<&ir::Package>,
     top: &ir::Fn,
 ) -> Result<PackageClif, CompilerError> {
-    let schedule = NodeSchedule::PressureAware;
     let top = Body::Function(top);
-    let planned = plan_reachable_functions(package, top, schedule)?;
+    let planned = plan_reachable_functions(package, top)?;
     let (mut module, ids) = PirFunctionCompiler::jit_module(&planned, top)?;
     let mut functions = BTreeMap::new();
     let batches = batch::Kernels::new(&mut module, &planned, Some(&mut functions))?;
@@ -1448,11 +1411,7 @@ pub fn compile_aot_package(
         planned_entrypoints.push(PlannedAotEntrypoint {
             top_name: function.name.clone(),
             entrypoint_symbol: entrypoint.entrypoint_symbol.to_string(),
-            planned: plan_reachable_functions(
-                Some(entrypoint.package),
-                Body::Function(function),
-                NodeSchedule::PressureAware,
-            )?,
+            planned: plan_reachable_functions(Some(entrypoint.package), Body::Function(function))?,
         });
     }
 
@@ -1609,8 +1568,7 @@ fn compile_reachable_aot(
             "AOT entrypoint symbol must not be empty".into(),
         ));
     }
-    let planned =
-        plan_reachable_functions(package, Body::Function(top), NodeSchedule::PressureAware)?;
+    let planned = plan_reachable_functions(package, Body::Function(top))?;
     let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
         CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
     })?;
@@ -2620,10 +2578,9 @@ fn append_event_metadata(
 /// Schedule the same selected operations that allocation and emission see.
 fn reachable_scheduled_order<'a>(
     body: Body<'a>,
-    schedule: NodeSchedule,
 ) -> Result<(Vec<NodeRef>, FusedGraph<'a>), CompilerError> {
-    let (graph, initial) = FusedGraph::build(body, schedule)?;
-    let order = scheduler::schedule(&graph, initial, schedule)?;
+    let (graph, initial) = FusedGraph::build(body)?;
+    let order = scheduler::schedule(&graph, initial)?;
     Ok((order, graph))
 }
 
@@ -8695,14 +8652,13 @@ fn f(a: bits[32] id=1, b: bits[32] id=2, c: bits[32] id=3, d: bits[32] id=4, e: 
             .into_iter()
             .filter(|node_ref| node_ref.index != 0)
             .collect::<Vec<_>>();
-        let scheduled =
-            reachable_scheduled_order(Body::Function(&function), NodeSchedule::PressureAware)
-                .unwrap()
-                .0;
+        let scheduled = reachable_scheduled_order(Body::Function(&function))
+            .unwrap()
+            .0;
         assert_is_topological(&function, &scheduled);
         assert_eq!(
             scheduled,
-            reachable_scheduled_order(Body::Function(&function), NodeSchedule::PressureAware)
+            reachable_scheduled_order(Body::Function(&function))
                 .unwrap()
                 .0
         );

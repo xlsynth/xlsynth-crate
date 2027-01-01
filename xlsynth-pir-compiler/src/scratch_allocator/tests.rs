@@ -9,7 +9,7 @@ use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::ir_parser::Parser;
 
 use crate::fused_graph::FusedOp;
-use crate::{Body, NodeSchedule, PirFunctionCompiler, plan_reachable_functions};
+use crate::{Body, PirFunctionCompiler, plan_reachable_functions};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -31,7 +31,7 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
     let plan = &planned.plans["f"];
     let ids: Vec<_> = plan
         .order
@@ -46,7 +46,7 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
     assert!(old_read < update);
     assert_eq!(plan.scratch_plan.reuse.len(), 2);
     assert_eq!(planned.scratch_byte_count, 2);
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     assert_eq!(compiler.run_u64(&[42, 7, 0])?, 255);
     assert_eq!(compiler.run_u64(&[42, 7, 1])?, (!7u8 ^ 42) as u64);
     Ok(())
@@ -68,17 +68,17 @@ top fn f(x: bits[1] id=1, y: bits[1] id=2, i: bits[1] id=3) -> bits[1] {
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
     assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
     assert_eq!(planned.scratch_byte_count, 4);
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     assert_eq!(compiler.run_u64(&[1, 0, 1])?, 1);
     Ok(())
 }
 
 /// The map makes dup a pointer-table call target. All three invokes can share
-/// argument staging. A and B have disjoint lifetimes, but the read from B
-/// is deferred past C, so those results need different buffers.
+/// argument staging. Both B and C depend on Y, so either can reuse A's
+/// storage. The update needs both results live at the same time.
 #[test]
 fn pointer_table_calls_share_arguments_and_only_dead_results() -> Result {
     let ir = r#"package storage
@@ -91,15 +91,16 @@ top fn f(x: bits[8] id=3, i: bits[1] id=4) -> bits[8][2][2] {
   y: bits[8] = not(first, id=7)
   b: bits[8][2] = invoke(y, to_apply=dup, id=8)
   deferred: bits[8] = array_index(b, indices=[i], id=9)
-  c: bits[8][2] = invoke(x, to_apply=dup, id=10)
-  d: bits[8][2] = array_update(c, deferred, indices=[i], id=11)
-  ret pairs: bits[8][2][2] = map(d, to_apply=dup, id=12)
+  z: bits[8] = not(y, id=10)
+  c: bits[8][2] = invoke(z, to_apply=dup, id=11)
+  d: bits[8][2] = array_update(c, deferred, indices=[i], id=12)
+  ret pairs: bits[8][2][2] = map(d, to_apply=dup, id=13)
 }"#;
     let pkg = Parser::new(ir)
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
     let plan = &planned.plans["f"];
     let calls: Vec<_> = plan
         .order
@@ -116,7 +117,7 @@ top fn f(x: bits[8] id=3, i: bits[1] id=4) -> bits[8][2][2] {
     assert_eq!(calls[0].output_offset, calls[1].output_offset);
     assert_ne!(calls[1].output_offset, calls[2].output_offset);
     assert_eq!(plan.scratch_plan.reuse.len(), 1);
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     assert_eq!(
         compiler.run_ir_values(&[IrValue::make_ubits(8, 42)?, IrValue::bool(true)])?,
         IrValue::parse_typed("[[bits[8]:42, bits[8]:42], [bits[8]:213, bits[8]:213]]")?
@@ -146,19 +147,17 @@ top fn f(x: bits[2] id=1, y: bits[2] id=2, i: bits[1] id=3) -> bits[2] {
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
-        let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
-        let plan = &planned.plans["f"];
-        let updates: Vec<_> = plan
-            .order
-            .iter()
-            .filter(|n| plan.scratch_plan.reuse.contains_key(n))
-            .map(|&n| body.get_node(n).text_id)
-            .collect();
-        assert_eq!(updates, [6]);
-        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
-        assert_eq!(compiler.run_u64(&[0, 1, 0])?, 1);
-    }
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
+    let plan = &planned.plans["f"];
+    let updates: Vec<_> = plan
+        .order
+        .iter()
+        .filter(|n| plan.scratch_plan.reuse.contains_key(n))
+        .map(|&n| body.get_node(n).text_id)
+        .collect();
+    assert_eq!(updates, [6]);
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
+    assert_eq!(compiler.run_u64(&[0, 1, 0])?, 1);
     Ok(())
 }
 
@@ -182,10 +181,10 @@ top fn f(a: bits[8][2] id=1, b: bits[8][2] id=2, i: bits[1] id=3) -> bits[8] {
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
     assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
     assert_eq!(planned.scratch_byte_count, 8);
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     assert_eq!(
         compiler.run_ir_values(&[
             IrValue::parse_typed("[bits[8]:17, bits[8]:29]")?,
@@ -212,9 +211,9 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> (bits[8], bits[8]
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
     assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     assert_eq!(
         compiler.run_ir_values(&[
             IrValue::make_ubits(8, 17)?,
@@ -243,33 +242,70 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     assert_eq!(compiler.scratch_byte_count(), 2);
     assert_eq!(compiler.run_u64(&[42, 17, 1])?, 42 ^ 17);
     Ok(())
 }
 
-/// The two independent traces share a token, so data dependencies alone
-/// would allow their reversal. The effect edge must defeat the preference
-/// for reading the old array before updating it.
+/// A priority select borrows the chosen arm, but reads the wide selector
+/// immediately. The selector can be updated while the chosen arm is live.
 #[test]
-fn effect_order_wins_over_scratch_reuse() -> Result {
+fn priority_select_releases_the_selector_before_the_selected_value() -> Result {
+    let cases = ["a"; 65].join(", ");
+    let ir = format!(
+        r#"package storage
+top fn f(x: bits[58] id=1, a: bits[65] id=2, b: bits[65] id=3, i: bits[6] id=4, v: bits[1] id=5) -> (bits[65], bits[65]) {{
+  mask: bits[65] = concat(x, i, v, id=6)
+  selected: bits[65] = priority_sel(mask, cases=[{cases}], default=b, id=7)
+  updated: bits[65] = bit_slice_update(mask, i, v, id=8)
+  inverted: bits[65] = not(selected, id=9)
+  ret result: (bits[65], bits[65]) = tuple(updated, inverted, id=10)
+}}"#
+    );
+    let pkg = Parser::new(&ir)
+        .parse_and_verify_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
+    let plan = &planned.plans["f"];
+    let ids: Vec<_> = plan
+        .order
+        .iter()
+        .map(|&n| body.get_node(n).text_id)
+        .filter(|id| (7..=9).contains(id))
+        .collect();
+    assert_eq!(ids, [7, 8, 9]);
+    assert_eq!(plan.scratch_plan.reuse.len(), 1);
+    Ok(())
+}
+
+/// Both traces consume the same token. The scheduler can read the previous
+/// value first, allowing the conditional write to reuse the array.
+#[test]
+fn independent_traces_allow_conditional_in_place_updates() -> Result {
     let ir = r#"package storage
 top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
   t: token = after_all(id=4)
   a: bits[8][2] = array(x, y, id=5)
   changed: bits[8][2] = array_update(a, x, indices=[i], id=6)
-  current: bits[8] = array_index(changed, indices=[i], id=7)
-  first: token = trace(t, i, format="current={:u}", data_operands=[current], verbosity=0, id=8)
-  previous: bits[8] = array_index(a, indices=[i], id=9)
-  second: token = trace(t, i, format="previous={:u}", data_operands=[previous], verbosity=0, id=10)
-  ret result: bits[8] = identity(x, id=11)
+  selected: bits[8][2] = sel(i, cases=[a, changed], id=7)
+  current: bits[8] = array_index(selected, indices=[i], id=8)
+  first: token = trace(t, i, format="current={:u}", data_operands=[current], verbosity=0, id=9)
+  previous: bits[8] = array_index(a, indices=[i], id=10)
+  second: token = trace(t, i, format="previous={:u}", data_operands=[previous], verbosity=0, id=11)
+  ret result: bits[8] = identity(x, id=12)
 }"#;
     let pkg = Parser::new(ir)
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
+    let plan = &planned.plans["f"];
+    assert!(plan.graph.has_fusions());
+    assert_eq!(plan.scratch_plan.reuse.len(), 1);
+    assert_eq!(plan.scratch_plan.offsets.len(), 1);
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     let result = compiler.run_ir_values_with_events(
         &[
             IrValue::make_ubits(8, 42)?,
@@ -278,12 +314,13 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
         ],
         crate::ExecutionOptions::collect_all(),
     )?;
-    let messages: Vec<_> = result
+    let mut messages: Vec<_> = result
         .events
         .trace_messages
         .iter()
         .map(|t| t.message.as_str())
         .collect();
+    messages.sort_unstable();
     assert_eq!(messages, ["current=42", "previous=17"]);
     Ok(())
 }
@@ -309,28 +346,26 @@ top fn f(large: bits[2][4] id=1, x: bits[2] id=2, y: bits[2] id=3, i: bits[1] id
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
-        let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
-        let plan = &planned.plans["f"];
-        let reused: Vec<_> = plan
-            .order
-            .iter()
-            .filter(|n| plan.scratch_plan.reuse.contains_key(n))
-            .map(|&n| body.get_node(n).text_id)
-            .collect();
-        assert_eq!(reused, [7]);
-        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
-        for (x, y, i, expected) in [(0, 1, false, 2), (1, 1, true, 3)] {
-            assert_eq!(
-                compiler.run_ir_values(&[
-                    IrValue::parse_typed("[bits[2]:3, bits[2]:2, bits[2]:1, bits[2]:0]")?,
-                    IrValue::make_ubits(2, x)?,
-                    IrValue::make_ubits(2, y)?,
-                    IrValue::bool(i),
-                ])?,
-                IrValue::make_ubits(2, expected)?
-            );
-        }
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
+    let plan = &planned.plans["f"];
+    let reused: Vec<_> = plan
+        .order
+        .iter()
+        .filter(|n| plan.scratch_plan.reuse.contains_key(n))
+        .map(|&n| body.get_node(n).text_id)
+        .collect();
+    assert_eq!(reused, [7]);
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
+    for (x, y, i, expected) in [(0, 1, false, 2), (1, 1, true, 3)] {
+        assert_eq!(
+            compiler.run_ir_values(&[
+                IrValue::parse_typed("[bits[2]:3, bits[2]:2, bits[2]:1, bits[2]:0]")?,
+                IrValue::make_ubits(2, x)?,
+                IrValue::make_ubits(2, y)?,
+                IrValue::bool(i),
+            ])?,
+            IrValue::make_ubits(2, expected)?
+        );
     }
     Ok(())
 }
@@ -352,13 +387,11 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
-        let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
-        assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
-        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
-        assert_eq!(compiler.run_u64(&[42, 17, 0])?, 17 ^ 84);
-        assert_eq!(compiler.run_u64(&[42, 17, 1])?, 17 ^ 34);
-    }
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
+    assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
+    assert_eq!(compiler.run_u64(&[42, 17, 0])?, 17 ^ 84);
+    assert_eq!(compiler.run_u64(&[42, 17, 1])?, 17 ^ 34);
     Ok(())
 }
 
@@ -385,32 +418,29 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
-        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
-        let result = compiler.run_ir_values_with_events(
-            &[
-                IrValue::make_ubits(8, 42)?,
-                IrValue::make_ubits(8, 17)?,
-                IrValue::bool(true),
-            ],
-            crate::ExecutionOptions::collect_all(),
-        )?;
-        let messages: Vec<_> = result
-            .events
-            .trace_messages
-            .iter()
-            .map(|t| t.message.as_str())
-            .collect();
-        assert_eq!(messages, ["current=17", "previous=42"]);
-    }
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
+    let result = compiler.run_ir_values_with_events(
+        &[
+            IrValue::make_ubits(8, 42)?,
+            IrValue::make_ubits(8, 17)?,
+            IrValue::bool(true),
+        ],
+        crate::ExecutionOptions::collect_all(),
+    )?;
+    let messages: Vec<_> = result
+        .events
+        .trace_messages
+        .iter()
+        .map(|t| t.message.as_str())
+        .collect();
+    assert_eq!(messages, ["current=17", "previous=42"]);
     Ok(())
 }
 
-/// Both events become ready when i is scheduled. The scalar policy favors
-/// the outer trace over producing a scalar return. A scratch-release bonus
-/// would run the nested trace first because the call consumes the array.
+/// The outer trace needs the result of the transitive call, so the inner
+/// trace must execute first even though the two events use separate tokens.
 #[test]
-fn transitive_invoke_preserves_pressure_aware_event_order() -> Result {
+fn transitive_invoke_preserves_data_dependent_trace_order() -> Result {
     let ir = r#"package storage
 fn leaf(a: bits[8][2] id=1, i: bits[1] id=2) -> bits[8] {
   t: token = after_all(id=3)
@@ -424,15 +454,15 @@ fn middle(a: bits[8][2] id=7, i: bits[1] id=8) -> bits[8] {
 top fn f(x: bits[8] id=10, i: bits[1] id=11) -> bits[8] {
   t: token = after_all(id=12)
   a: bits[8][2] = array(x, x, id=13)
-  event: token = trace(t, i, format="outer={:u}", data_operands=[i], verbosity=0, id=14)
-  ret result: bits[8] = invoke(a, i, to_apply=middle, id=15)
+  v: bits[8] = invoke(a, i, to_apply=middle, id=14)
+  event: token = trace(t, i, format="outer={:u}", data_operands=[v], verbosity=0, id=15)
+  ret result: bits[8] = identity(v, id=16)
 }"#;
     let pkg = Parser::new(ir)
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
-    let compiler =
-        PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::PressureAware)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     let result = compiler.run_ir_values_with_events(
         &[IrValue::make_ubits(8, 42)?, IrValue::bool(true)],
         crate::ExecutionOptions::collect_all(),
@@ -443,7 +473,7 @@ top fn f(x: bits[8] id=10, i: bits[1] id=11) -> bits[8] {
         .iter()
         .map(|t| t.message.as_str())
         .collect();
-    assert_eq!(messages, ["outer=1", "inner=42"]);
+    assert_eq!(messages, ["inner=42", "outer=42"]);
     Ok(())
 }
 
@@ -465,30 +495,28 @@ top fn f(x: bits[129] id=1, i: bits[8] id=2, v: bits[8] id=3) -> bits[129] {
         .map_err(|e| e.to_string())?;
     let f = pkg.get_top_fn().expect("test top");
     let body = Body::Function(f);
-    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
-        let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
-        let plan = &planned.plans["f"];
-        let reused: Vec<_> = plan
-            .order
-            .iter()
-            .filter(|n| plan.scratch_plan.reuse.contains_key(n))
-            .map(|&n| body.get_node(n).text_id)
-            .collect();
-        assert_eq!(reused, [7, 8]);
-        assert_eq!(planned.scratch_byte_count, 24);
-        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
-        for start in [0, 62, 64, 127, 129, 255] {
-            let args = [
-                IrValue::parse_typed("bits[129]:0x1_1234_5678_9abc_def0_fedc_ba98_7654_3210")?,
-                IrValue::make_ubits(8, start)?,
-                IrValue::make_ubits(8, 0x5a)?,
-            ];
-            assert_eq!(
-                compiler.run_ir_values(&args)?,
-                eval_fn_in_package_value(&pkg, f, &args),
-                "start={start}"
-            );
-        }
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
+    let plan = &planned.plans["f"];
+    let reused: Vec<_> = plan
+        .order
+        .iter()
+        .filter(|n| plan.scratch_plan.reuse.contains_key(n))
+        .map(|&n| body.get_node(n).text_id)
+        .collect();
+    assert_eq!(reused, [7, 8]);
+    assert_eq!(planned.scratch_byte_count, 24);
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
+    for start in [0, 62, 64, 127, 129, 255] {
+        let args = [
+            IrValue::parse_typed("bits[129]:0x1_1234_5678_9abc_def0_fedc_ba98_7654_3210")?,
+            IrValue::make_ubits(8, start)?,
+            IrValue::make_ubits(8, 0x5a)?,
+        ];
+        assert_eq!(
+            compiler.run_ir_values(&args)?,
+            eval_fn_in_package_value(&pkg, f, &args),
+            "start={start}"
+        );
     }
     Ok(())
 }
@@ -508,9 +536,9 @@ top fn f(x: bits[64] id=1) -> (bits[128], bits[128]) {
         .map_err(|e| e.to_string())?;
     let f = pkg.get_top_fn().expect("test top");
     let body = Body::Function(f);
-    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
     assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     let args = [IrValue::make_ubits(64, 42)?];
     assert_eq!(
         compiler.run_ir_values(&args)?,
@@ -535,9 +563,9 @@ top fn f(x: bits[192] id=1, p: bits[1] id=2, start: bits[65] id=5) -> bits[192] 
         .map_err(|e| e.to_string())?;
     let f = pkg.get_top_fn().expect("test top");
     let body = Body::Function(f);
-    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
     assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     for p in [false, true] {
         for start in [
             "0",
@@ -628,55 +656,53 @@ top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> 
             .map_err(|e| e.to_string())?;
         let f = pkg.get_top_fn().expect("test top");
         let body = Body::Function(f);
-        for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
-            let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
-            let plan = &planned.plans["f"];
-            assert_eq!(planned.scratch_byte_count, bytes);
-            let mut reuse = Vec::new();
-            let mut scheduled = std::collections::HashSet::new();
-            for &n in &plan.order {
-                let id = body.get_node(n).text_id;
-                assert!(!matches!(id, 8 | 10 | 13 | 14), "unfused node {id}");
-                let op = plan.graph.op(n);
-                assert_eq!(
-                    matches!(op, FusedOp::ConditionalUpdate(_)),
-                    matches!(id, 9 | 11)
-                );
-                // Every effective operand, including the predicate, must
-                // precede its user. Neither spelling needs the hold read.
-                let args = op.operands();
-                for arg in &args {
-                    assert!(scheduled.contains(arg), "missing dependency for {id}");
-                }
-                scheduled.insert(n);
-                if id == 9 {
-                    let mut ids: Vec<_> = args.iter().map(|&r| body.get_node(r).text_id).collect();
-                    ids.sort_unstable();
-                    assert_eq!(ids, [2, 3, 5, 7]);
-                }
-                if let Some(&source) = plan.scratch_plan.reuse.get(&n) {
-                    assert_eq!(op.in_place_update_operand(), Some(source));
-                    assert!(op.needs_destination_buffer());
-                    assert!(op.borrowed_operands().is_empty());
-                    reuse.push((id, body.get_node(source).text_id));
-                }
+        let planned = plan_reachable_functions(Some(&pkg), body)?;
+        let plan = &planned.plans["f"];
+        assert_eq!(planned.scratch_byte_count, bytes);
+        let mut reuse = Vec::new();
+        let mut scheduled = std::collections::HashSet::new();
+        for &n in &plan.order {
+            let id = body.get_node(n).text_id;
+            assert!(!matches!(id, 8 | 10 | 13 | 14), "unfused node {id}");
+            let op = plan.graph.op(n);
+            assert_eq!(
+                matches!(op, FusedOp::ConditionalUpdate(_)),
+                matches!(id, 9 | 11)
+            );
+            // Every effective operand, including the predicate, must
+            // precede its user. Neither spelling needs the hold read.
+            let args = op.operands();
+            for arg in &args {
+                assert!(scheduled.contains(arg), "missing dependency for {id}");
             }
-            assert_eq!(reuse, [(9, 5), (11, 9)]);
-            let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
-            for i in [0, 1, 2, 62, 63, 64, 125, 128, 129, 255] {
-                for (p, q) in [(false, false), (false, true), (true, false), (true, true)] {
-                    let args = [
-                        IrValue::make_ubits(8, 0xa5)?,
-                        IrValue::make_ubits(8, i)?,
-                        IrValue::bool(p),
-                        IrValue::bool(q),
-                    ];
-                    assert_eq!(
-                        compiler.run_ir_values(&args)?,
-                        eval_fn_in_package_value(&pkg, f, &args),
-                        "i={i}, p={p}, q={q}"
-                    );
-                }
+            scheduled.insert(n);
+            if id == 9 {
+                let mut ids: Vec<_> = args.iter().map(|&r| body.get_node(r).text_id).collect();
+                ids.sort_unstable();
+                assert_eq!(ids, [2, 3, 5, 7]);
+            }
+            if let Some(&source) = plan.scratch_plan.reuse.get(&n) {
+                assert_eq!(op.in_place_update_operand(), Some(source));
+                assert!(op.needs_destination_buffer());
+                assert!(op.borrowed_operands().is_empty());
+                reuse.push((id, body.get_node(source).text_id));
+            }
+        }
+        assert_eq!(reuse, [(9, 5), (11, 9)]);
+        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
+        for i in [0, 1, 2, 62, 63, 64, 125, 128, 129, 255] {
+            for (p, q) in [(false, false), (false, true), (true, false), (true, true)] {
+                let args = [
+                    IrValue::make_ubits(8, 0xa5)?,
+                    IrValue::make_ubits(8, i)?,
+                    IrValue::bool(p),
+                    IrValue::bool(q),
+                ];
+                assert_eq!(
+                    compiler.run_ir_values(&args)?,
+                    eval_fn_in_package_value(&pkg, f, &args),
+                    "i={i}, p={p}, q={q}"
+                );
             }
         }
     }
@@ -705,15 +731,14 @@ top fn f(x: bits[1] id=5, p: bits[1] id=6) -> bits[1][2] {
         .map_err(|e| e.to_string())?;
     let f = pkg.get_top_fn().expect("test top");
     let body = Body::Function(f);
-    let schedule = NodeSchedule::PressureAware;
-    let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
     let graph = &planned.plans["f"].graph;
     let FusedOp::ConditionalUpdate(write) = graph.op(f.ret_node_ref.unwrap()) else {
         panic!("expected conditional array update");
     };
     assert_eq!(write.predicate, f.params[1]);
     assert!(write.when_true);
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     for p in [false, true] {
         let args = [IrValue::bool(false), IrValue::bool(p)];
         let result =
@@ -744,12 +769,12 @@ top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8][2], bits[8][2]) {
         .map_err(|e| e.to_string())?;
     let f = pkg.get_top_fn().expect("test top");
     let body = Body::Function(f);
-    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
     let plan = &planned.plans["f"];
     assert!(plan.order.iter().any(|&n| body.get_node(n).text_id == 6));
     assert!(!plan.graph.has_fusions());
     assert!(plan.scratch_plan.reuse.is_empty());
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     for p in [false, true] {
         let args = [IrValue::make_ubits(8, 42)?, IrValue::bool(p)];
         assert_eq!(
@@ -789,10 +814,10 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[8] id=3, j: bits[8] id=4, p: 
         .map_err(|e| e.to_string())?;
     let f = pkg.get_top_fn().expect("test top");
     let body = Body::Function(f);
-    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
     let plan = &planned.plans["f"];
     assert!(!plan.graph.has_fusions());
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     for p in [false, true] {
         let args = [
             IrValue::make_ubits(8, 0xa5)?,
@@ -828,7 +853,7 @@ top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8], bits[8][2]) {
         .map_err(|e| e.to_string())?;
     let f = pkg.get_top_fn().expect("test top");
     let body = Body::Function(f);
-    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
     let plan = &planned.plans["f"];
     let result = plan.graph.op(f.ret_node_ref.unwrap());
     let operands = result.operands();
@@ -843,7 +868,7 @@ top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8], bits[8][2]) {
     assert!(result.reads_operand_before_writing_destination(previous));
     assert!(!result.reads_operand_before_writing_destination(changed));
     assert!(plan.scratch_plan.reuse.is_empty());
-    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     for p in [false, true] {
         let args = [IrValue::make_ubits(8, 42)?, IrValue::bool(p)];
         assert_eq!(
@@ -880,15 +905,14 @@ top fn f(old: bits[129] id=1, i: bits[8] id=2, p: bits[1] id=3, v: bits[1] id=4)
         let optimized = crate::optimize_package_for_jit(Some(&pkg), f)?;
         let top = optimized.get_top_fn().expect("optimized top");
         let body = Body::Function(top);
-        let schedule = NodeSchedule::PressureAware;
-        let planned = plan_reachable_functions(Some(&optimized), body, schedule)?;
+        let planned = plan_reachable_functions(Some(&optimized), body)?;
         let graph = &planned.plans["f"].graph;
         let FusedOp::ConditionalUpdate(write) = graph.op(top.ret_node_ref.unwrap()) else {
             panic!("expected conditional bit-slice update for {select}");
         };
         assert_eq!(write.predicate, top.params[2], "{select}");
         assert_eq!(write.when_true, when_true, "{select}");
-        let compiler = PirFunctionCompiler::compile_body(Some(&optimized), body, schedule)?;
+        let compiler = PirFunctionCompiler::compile_body(Some(&optimized), body)?;
         for i in [63, 64, 128, 129] {
             for p in [false, true] {
                 let args = [
@@ -922,15 +946,14 @@ top fn f(x: bits[137] id=1, i: bits[65] id=2, p: bits[1] id=3, v: bits[71] id=4)
         .map_err(|e| e.to_string())?;
     let f = pkg.get_top_fn().expect("test top");
     let body = Body::Function(f);
-    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::PressureAware)?;
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
     let plan = &planned.plans["f"];
     assert!(matches!(
         plan.graph.op(f.ret_node_ref.unwrap()),
         FusedOp::ConditionalUpdate(_)
     ));
     assert_eq!(planned.scratch_byte_count, 0);
-    let compiler =
-        PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::PressureAware)?;
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     for p in [true, false] {
         for start in [
             "0",
@@ -975,22 +998,20 @@ top fn f(x: bits[8] id=1, i: bits[1] id=2, y: bits[8] id=3) -> (bits[8][2], bits
         .map_err(|e| e.to_string())?;
     let f = pkg.get_top_fn().expect("test top");
     let body = Body::Function(f);
-    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
-        let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
-        assert!(!planned.plans["f"].graph.has_fusions());
-        assert_eq!(planned.scratch_byte_count, 2);
-        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
-        for i in [false, true] {
-            let args = [
-                IrValue::make_ubits(8, 17)?,
-                IrValue::bool(i),
-                IrValue::make_ubits(8, 29)?,
-            ];
-            assert_eq!(
-                compiler.run_ir_values(&args)?,
-                eval_fn_in_package_value(&pkg, f, &args)
-            );
-        }
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
+    assert!(!planned.plans["f"].graph.has_fusions());
+    assert_eq!(planned.scratch_byte_count, 2);
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
+    for i in [false, true] {
+        let args = [
+            IrValue::make_ubits(8, 17)?,
+            IrValue::bool(i),
+            IrValue::make_ubits(8, 29)?,
+        ];
+        assert_eq!(
+            compiler.run_ir_values(&args)?,
+            eval_fn_in_package_value(&pkg, f, &args)
+        );
     }
     Ok(())
 }

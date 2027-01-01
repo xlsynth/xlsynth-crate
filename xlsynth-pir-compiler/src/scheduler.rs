@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! One list scheduler for scalar pressure, scratch space and in-place writes.
-//! Only data and effect dependencies are mandatory. Liveness is proved again
+//! Only data and token dependencies are mandatory. Liveness is proved again
 //! against the final schedule before any storage may be overwritten.
 
 use std::cmp::Reverse;
@@ -11,7 +11,7 @@ use xlsynth_pir::ir::{NodeRef, Type};
 
 use crate::fused_graph::FusedGraph;
 use crate::in_place_analysis::last_reads;
-use crate::{CompilerError, NativeValueLayout, NodeSchedule};
+use crate::{CompilerError, NativeValueLayout};
 
 /// Max-heap priority among nodes whose hard dependencies have been met.
 #[derive(Clone, Copy, PartialEq, Eq, Ord, PartialOrd)]
@@ -84,18 +84,16 @@ impl Node {
 pub(super) fn schedule(
     graph: &FusedGraph<'_>,
     order: Vec<NodeRef>,
-    schedule: NodeSchedule,
 ) -> Result<Vec<NodeRef>, CompilerError> {
     let mut writer = vec![None; graph.len()];
     let mut dag: Vec<_> = order.iter().map(|_| Node::default()).collect();
     let mut uses: Vec<_> = order.iter().map(|_| Uses::default()).collect();
     let mut positions = vec![0; graph.len()];
     let mut seen = vec![usize::MAX; graph.len()];
-    let track_storage = !matches!(schedule, NodeSchedule::ScalarOnly)
-        && order.iter().any(|&n| {
-            let op = graph.op(n);
-            matches!(op.ty(), Type::Array(_)) || op.in_place_update_operand().is_some()
-        });
+    let track_storage = order.iter().any(|&n| {
+        let op = graph.op(n);
+        matches!(op.ty(), Type::Array(_)) || op.in_place_update_operand().is_some()
+    });
     let last = if track_storage {
         last_reads(graph, &order)
     } else {
@@ -132,11 +130,21 @@ pub(super) fn schedule(
         }
     }
 
-    let mut effect = None;
     for (pos, &n) in order.iter().enumerate() {
         let op = graph.op(n);
-        let view = uses[pos].borrows_storage;
-        for arg in op.operands() {
+        // Visit borrowed operands first. A select consumes its selector
+        // immediately unless the same value also supplies an arm. The
+        // existing deduplication keeps this linear in the number of edges.
+        let borrowed = if uses[pos].borrows_storage {
+            op.borrowed_operands()
+        } else {
+            Vec::new()
+        };
+        let edges = borrowed
+            .into_iter()
+            .map(|arg| (arg, true))
+            .chain(op.operands().into_iter().map(|arg| (arg, false)));
+        for (arg, borrowed) in edges {
             if seen[arg.index] == pos {
                 continue;
             }
@@ -148,12 +156,12 @@ pub(super) fn schedule(
             dag[pos].scalar_operands += usize::from(usage.scalar);
             // A deferred load may happen later than the view itself. A new
             // order can change its last consumer, so this is only a hint.
-            let reader = if view && matches!(graph.op(arg).ty(), Type::Array(_) | Type::Bits(65..))
-            {
-                last[n.index].pos
-            } else {
-                pos
-            };
+            let reader =
+                if borrowed && matches!(graph.op(arg).ty(), Type::Array(_) | Type::Bits(65..)) {
+                    last[n.index].pos
+                } else {
+                    pos
+                };
             if reader >= order.len() {
                 continue;
             }
@@ -169,13 +177,6 @@ pub(super) fn schedule(
                 dag[reader].writers.push(w);
                 dag[w].readers += 1;
             }
-        }
-        if matches!(schedule, NodeSchedule::Interpreter)
-            && op.is_side_effecting()
-            && let Some(prev) = effect.replace(pos)
-        {
-            dag[prev].successors.push(pos);
-            dag[pos].predecessors += 1;
         }
     }
     for (pos, usage) in uses.iter().enumerate() {

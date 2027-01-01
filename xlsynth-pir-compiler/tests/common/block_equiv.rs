@@ -16,8 +16,8 @@ use xlsynth_pir::random_inputs::generate_mixed_values_with_rng;
 use xlsynth_pir::{BlockBuilder, IrValue};
 use xlsynth_pir_compiler::block::{BlockContinuation, CompiledBlock, CompiledBlockError};
 
-/// Independent instances can emit in different orders in a flat schedule and
-/// in shared block calls. Keep every occurrence, including zero-hit sites.
+/// The JIT may reorder independent events even within a single block.
+/// Keep every occurrence, including zero-hit sites.
 /// Directed tests separately pin the order of token-dependent traces.
 fn sort_events(traces: &mut [TraceMessage], covers: &mut [BlockCoverCount]) {
     traces.sort_unstable_by(|a, b| (&a.message, a.verbosity).cmp(&(&b.message, b.verbosity)));
@@ -39,15 +39,12 @@ fn sorted_failure(failure: &BlockRuntimeFailure) -> BlockRuntimeFailure {
 pub fn check_error(
     expected: &BlockEvalError,
     actual: &CompiledBlockError,
-    hierarchical: bool,
     context: impl std::fmt::Display,
 ) {
     let CompiledBlockError::Evaluation(actual) = actual else {
         panic!("expected an evaluation failure: {actual:?}\n{context}");
     };
-    if hierarchical
-        && let (BlockEvalError::Runtime(a), BlockEvalError::Runtime(b)) = (actual, expected)
-    {
+    if let (BlockEvalError::Runtime(a), BlockEvalError::Runtime(b)) = (actual, expected) {
         assert_eq!(sorted_failure(a), sorted_failure(b), "{context}");
     } else {
         assert_eq!(actual, expected, "{context}");
@@ -92,7 +89,6 @@ pub fn compare_block(
     assert_eq!(compiled.inputs(), interpreter.inputs(), "{package}");
     assert_eq!(compiled.outputs(), interpreter.outputs(), "{package}");
     assert_eq!(compiled.registers(), interpreter.registers(), "{package}");
-    let hierarchical = !package.get_block(top).unwrap().instantiations.is_empty();
     let mut oracle_state = interpreter.initial_state(init.clone()).unwrap();
     let mut compiled_state = compiled.initial_state(init.clone()).unwrap();
     let mut instance = compiled.new_continuation(init.clone()).unwrap();
@@ -133,10 +129,8 @@ pub fn compare_block(
                 assert_eq!(typed.outputs, expected.outputs, "{context}");
                 assert_eq!(events.trace_messages, typed.trace_messages, "{context}");
                 assert_eq!(events.cover_counts, typed.cover_counts, "{context}");
-                if hierarchical {
-                    sort_events(&mut expected.trace_messages, &mut expected.cover_counts);
-                    sort_events(&mut typed.trace_messages, &mut typed.cover_counts);
-                }
+                sort_events(&mut expected.trace_messages, &mut expected.cover_counts);
+                sort_events(&mut typed.trace_messages, &mut typed.cover_counts);
                 assert_eq!(typed.trace_messages, expected.trace_messages, "{context}");
                 assert_eq!(typed.cover_counts, expected.cover_counts, "{context}");
                 last_outputs = Some(expected.outputs);
@@ -144,8 +138,8 @@ pub fn compare_block(
                 oracle_state = expected.next_state;
             }
             (Err(error), Err(typed), Err(prepared)) if expected_error(&error) => {
-                check_error(&error, &typed, hierarchical, context);
-                check_error(&error, &prepared, hierarchical, context);
+                check_error(&error, &typed, context);
+                check_error(&error, &prepared, context);
             }
             (oracle, typed, prepared) => panic!(
                 "unexpected cycle result: interpreter={oracle:?}, step={typed:?}, tick={prepared:?}\n{context}"

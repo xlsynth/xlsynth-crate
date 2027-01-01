@@ -165,10 +165,11 @@ Ordinary functions use fixed event IDs. Their coverage counts accumulate
 across all callers, map elements and loop iterations. A block that only
 calls a tracing function needs the execution context alone.
 
-Events in the same tick follow token and data dependencies. Independent
-events may be reported in a different order from the flat interpreter.
-Each execution still reports every triggered trace and assertion failure,
-subject to the caller's collection and masking options.
+Within a function call or a block tick, events follow token and data
+dependencies. Independent events may appear in any order, including
+multiple assertion failures. Each execution still reports every triggered
+trace and assertion failure, subject to the caller's collection and
+masking options.
 
 By default, assertions are checked even on reset edges. Call
 `tick_without_assertions(&inputs)` on an edge where the testbench masks
@@ -213,10 +214,9 @@ store preserves the old value. A separate destination still needs a copy
 of the source. Other uses of the old data remain live, and the guard
 does not suppress effects in the computation of the replacement.
 
-Blocks preserve PIR effect order. Standalone functions with multiple
-potential event producers, including calls, use only the scalar priorities
-to preserve their existing event order. A final liveness pass checks
-deferred loads and other views against the actual schedule before allowing
+Functions and blocks use the same scheduler. Independent events leave
+fusion and scratch reuse enabled. A final liveness pass checks deferred
+loads and other views against the actual schedule before allowing
 an update to overwrite a scratch allocation. For an in-place bit-slice
 update, the JIT loads the replacement before writing any words so the
 replacement can refer to the original value. The number of words touched

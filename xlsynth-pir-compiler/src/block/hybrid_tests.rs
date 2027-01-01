@@ -14,7 +14,7 @@ use crate::call_abi::{
     ArgumentId, CallAbi, InputBuffer, InputLocation, InputSource, NativeArgument,
     OutputDestination, OutputLocation, RegisterStorage,
 };
-use crate::{Body, NativeValueLayout, NodeSchedule, plan_reachable_functions};
+use crate::{Body, NativeValueLayout, plan_reachable_functions};
 
 /// Both state pointers travel directly, regardless of register count.
 #[test]
@@ -57,11 +57,7 @@ top block dut(clk: clock, x: bits[1]) {
         assert_eq!(compilation.retained.len(), 1);
         let mut inspect = BlockCompilation::prepare(&package, "dut")?;
         let top = inspect.lower_blocks()?.top;
-        let mut planned = plan_reachable_functions(
-            Some(&inspect.package),
-            Body::Block(&top),
-            NodeSchedule::Interpreter,
-        )?;
+        let mut planned = plan_reachable_functions(Some(&inspect.package), Body::Block(&top))?;
         let entry = &planned.plans["dut"].abi;
         let CallAbi::Block(root) = entry else {
             panic!("expected block entry")
@@ -355,11 +351,7 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
     assert_eq!(compilation.retained.len(), 2);
     let mut inspect = BlockCompilation::prepare(&package, "dut")?;
     let top = inspect.lower_blocks()?.top;
-    let mut planned = plan_reachable_functions(
-        Some(&inspect.package),
-        Body::Block(&top),
-        NodeSchedule::Interpreter,
-    )?;
+    let mut planned = plan_reachable_functions(Some(&inspect.package), Body::Block(&top))?;
     for (name, output_count) in [("leaf", 2), ("pair", 1)] {
         let CallAbi::Block(abi) = &planned.plans[name].abi else {
             panic!("expected retained block")

@@ -61,7 +61,7 @@ shift guard and narrowing a shift count before the bounds check.
   The result contains sampled outputs and all next registers, including
   reset and load-enable selection. The proof trusts this projection and
   validates the standalone function's pressure-aware lowering. The native
-  block JIT uses a different projection and interpreter-order schedule.
+  block JIT uses a different projection.
   Its lowering, step/tick wrappers and state commit are outside this proof,
   as are event delivery, asynchronous reset, Cranelift optimization and
   machine code.
@@ -253,8 +253,8 @@ Generated packages may map unary functions over aggregate elements and use
 aggregate-valued `counted_for` carries.
 Generated array operations also exercise `assumed_in_bounds=true`. Out-of-range
 reads must still clamp and out-of-range updates must leave the array unchanged.
-Observable event results are compared as unordered multisets because independent
-event nodes are not semantically ordered unless their token dependencies require it.
+The fuzzer compares event results as multisets. Directed tests check ordering
+required by token and data dependencies.
 Each compiled graph is exercised with 32 reproducible argument sets from the
 [shared mixed-vector sampler](../../FUZZ.md#shared-concrete-input-sampling).
 
@@ -360,8 +360,8 @@ that shared code preserves per-instance diagnostics and register updates.
 Each package is compiled once. The PIR interpreter, `CompiledBlock::step`, and
 a persistent `BlockContinuation::tick` advance independently. The target
 compares pre-edge outputs, committed registers, traces, and coverage on every
-cycle. For hierarchies it allows independent instances to emit events in
-different orders while preserving multiplicity. It also checks that settling
+cycle. Independent events may occur in any order within or across instances,
+but their multiplicity must match. The target also checks that settling
 between edges produces the expected outputs without changing registers.
 Failed assertions must produce the same diagnostics and leave the last
 outputs and register state intact. This catches

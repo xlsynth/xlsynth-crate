@@ -8,7 +8,7 @@ use xlsynth_pir::ir::{self, Binop, Node, NodePayload, NodeRef, Type, Unop};
 use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
 
 use crate::conditional_updates::{ConditionalUpdate, update_operands};
-use crate::{Body, CompilerError, NodeSchedule, block};
+use crate::{Body, CompilerError, block};
 
 /// A borrowed operation at a PIR result ID. Only a fused write changes the
 /// original operands. All operations preserve the result type at that ID.
@@ -183,10 +183,7 @@ pub(super) struct FusedGraph<'a> {
 impl<'a> FusedGraph<'a> {
     /// Select operations and return the live results in initial evaluation
     /// order.
-    pub fn build(
-        body: Body<'a>,
-        schedule: NodeSchedule,
-    ) -> Result<(Self, Vec<NodeRef>), CompilerError> {
+    pub fn build(body: Body<'a>) -> Result<(Self, Vec<NodeRef>), CompilerError> {
         if matches!(body, Body::Function(_)) && body.return_node().is_none() {
             return Err(CompilerError::InvalidFunction(format!(
                 "function '{}' has no return node",
@@ -220,19 +217,15 @@ impl<'a> FusedGraph<'a> {
             }
         }
 
-        // ScalarOnly preserves the original ordering of independent events.
-        let scalar_only = matches!(schedule, NodeSchedule::ScalarOnly);
         let mut writes = Vec::new();
-        if !scalar_only {
-            for (i, node) in pir.nodes.iter().enumerate() {
-                if reachable[i]
-                    && let Some(write) = ConditionalUpdate::find(pir, node, &shared)
-                {
-                    if writes.is_empty() {
-                        writes.resize_with(pir.nodes.len(), || None);
-                    }
-                    writes[i] = Some(Box::new(write));
+        for (i, node) in pir.nodes.iter().enumerate() {
+            if reachable[i]
+                && let Some(write) = ConditionalUpdate::find(pir, node, &shared)
+            {
+                if writes.is_empty() {
+                    writes.resize_with(pir.nodes.len(), || None);
                 }
+                writes[i] = Some(Box::new(write));
             }
         }
         let graph = Self { body, writes };
@@ -246,17 +239,9 @@ impl<'a> FusedGraph<'a> {
                 }
             }
         }
-        let order = if scalar_only {
-            reachable
-                .iter()
-                .enumerate()
-                .filter_map(|(index, &live)| live.then_some(NodeRef { index }))
-                .collect()
-        } else {
-            xlsynth_pir::ir_eval::evaluation_order(pir)
-                .filter(|n| reachable[n.index])
-                .collect()
-        };
+        let order = xlsynth_pir::ir_eval::evaluation_order(pir)
+            .filter(|n| reachable[n.index])
+            .collect();
         Ok((graph, order))
     }
 
