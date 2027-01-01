@@ -1131,6 +1131,24 @@ impl<'metadata> ExecutionContext<'metadata> {
         }
     }
 
+    /// Whether any events have been recorded since the last
+    /// clear. A cover with a false predicate still produces a zero-count event.
+    #[inline]
+    pub fn has_events(&self) -> bool {
+        let state = &self.state;
+        !state.assertion_failures.is_empty()
+            || !state.assumption_failures.is_empty()
+            || !state.trace_messages.is_empty()
+            || match &state.cover_order {
+                // Block contexts already track the encountered sites in order.
+                Some(order) => !order.is_empty(),
+                None => state
+                    .event_counts
+                    .as_ref()
+                    .is_some_and(|counts| counts.iter().any(Option::is_some)),
+            }
+    }
+
     /// Resolves all currently recorded events into ordinary Rust values.
     pub fn result(&self) -> ExecutionResult {
         let metadata = self.metadata();
@@ -2526,6 +2544,43 @@ mod tests {
                     operand_layouts: Vec::new(),
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn each_recorded_event_prevents_the_empty_fast_path() {
+        let metadata = metadata();
+        let options = ExecutionOptions::collect_all();
+        for mut context in [
+            ExecutionContext::new_with_options(&metadata, options),
+            ExecutionContext::new_in_execution_order(&metadata, options),
+        ] {
+            assert!(!context.has_events());
+            let scalar = 7u8;
+            let array = [2u8, 3u8];
+            let operands = [
+                ptr::from_ref(&scalar).cast::<u8>(),
+                ptr::from_ref(&array).cast::<u8>(),
+            ];
+            // SAFETY: The metadata and trace operands outlive the callbacks.
+            // Borrow the context afresh for each call.
+            unsafe {
+                xlsynth_pir_record_cover_predicate(&mut context.raw_context(), 0, 0);
+                assert!(context.has_events());
+                context.clear();
+                assert!(!context.has_events());
+                xlsynth_pir_record_assert(&mut context.raw_context(), 1);
+                assert!(context.has_events());
+                context.clear();
+                xlsynth_pir_record_trace(&mut context.raw_context(), 2, operands.as_ptr());
+                assert!(context.has_events());
+                context.clear();
+                xlsynth_pir_record_assumption_failure(&mut context.raw_context(), 3);
+                assert!(context.has_events());
+                context.clear_with_options(ExecutionOptions::NO_EVENTS);
+                xlsynth_pir_record_cover_predicate(&mut context.raw_context(), 0, 1);
+                assert!(!context.has_events());
+            }
         }
     }
 

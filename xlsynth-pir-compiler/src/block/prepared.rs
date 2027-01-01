@@ -163,6 +163,15 @@ impl CompiledBlock {
         let mut continuation = self.native_continuation(state, options)?;
         let inputs = &self.compiler.param_layouts()[..self.inputs().len()];
         continuation.inputs = inputs.iter().map(NativeValueStorage::zeroed).collect();
+        // Each staging buffer owns a fixed allocation for this continuation.
+        // Bind once and use that same pointer for all subsequent writes.
+        for (slot, storage) in continuation
+            .pointers
+            .iter_mut()
+            .zip(&mut continuation.inputs)
+        {
+            *slot = storage.as_mut_ptr();
+        }
         Ok(continuation)
     }
 
@@ -198,6 +207,23 @@ impl CompiledBlock {
                 CompilerError::InvalidFunction("invalid native output layout".into()).into(),
             );
         };
+        let mut scratch = vec![0u64; compiler.scratch_byte_count().div_ceil(size_of::<u64>())];
+        compiler.validate_scratch(
+            scratch.as_mut_ptr().cast(),
+            scratch.len() * size_of::<u64>(),
+        )?;
+        let arity = self.inputs().len()
+            + usize::from(self.storage.has_ram)
+            + usize::from(matches!(
+                compiler.entrypoint,
+                crate::NativeEntrypoint::Cycle(_)
+            ));
+        if compiler.param_layouts().len() != arity {
+            return Err(CompilerError::InvalidFunction(
+                "inconsistent block parameter count".into(),
+            )
+            .into());
+        }
         Ok(BlockContinuation {
             block: self,
             inputs: Vec::new(),
@@ -208,7 +234,7 @@ impl CompiledBlock {
             samples: NativeValueStorage::zeroed(compiler.result_layout()),
             last_samples: NativeValueStorage::zeroed(compiler.result_layout()),
             fields,
-            scratch: vec![0; compiler.scratch_byte_count().div_ceil(size_of::<u64>())],
+            scratch,
             pointers: vec![ptr::null(); compiler.param_layouts().len()],
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
             has_outputs: false,
@@ -350,12 +376,11 @@ impl BlockContinuation<'_> {
             // and the port validation checks the complete PIR type.
             unsafe {
                 write_ir_value_to_native(
-                    self.inputs[index].as_mut_ptr(),
+                    self.pointers[index].cast_mut(),
                     &compiler.param_layouts()[index],
                     value,
                 )?;
             }
-            self.pointers[index] = self.inputs[index].as_ptr();
         }
         // SAFETY: all input pointers refer to the validated storage above.
         unsafe { self.evaluate_native() }
@@ -378,17 +403,18 @@ impl BlockContinuation<'_> {
             *current = self.registers.current.as_ptr();
             self.next.as_mut_ptr()
         });
-        self.context.clear();
+        if !compiler.metadata().event_sites.is_empty() && self.context.has_events() {
+            self.context.clear();
+        }
         // SAFETY: argument storage matches the input/register layouts, sample
         // storage matches output and control layouts, and next has the same
         // size and alignment as current. All four allocations and the u64
         // scratch slab are disjoint and live for the entire call.
         unsafe {
-            compiler.run_native_entry(
+            compiler.run_prevalidated_entry(
                 &self.pointers,
                 self.samples.as_mut_ptr(),
                 self.scratch.as_mut_ptr().cast(),
-                self.scratch.len() * size_of::<u64>(),
                 &mut self.context,
                 next,
             )?;
@@ -436,11 +462,17 @@ impl BlockContinuation<'_> {
         // A settle publishes its samples before the edge. A tick keeps them
         // private until the edge succeeds, preserving outputs on failure.
         let published = mem::take(&mut self.settled);
-        let mut result = self.context.result();
-        if !check_assertions {
-            result.assertion_failures.clear();
-        }
-        let events = self.block.decode_events(result)?;
+        let events = if self.block.compiler.metadata().event_sites.is_empty()
+            || !self.context.has_events()
+        {
+            BlockCycleEvents::default()
+        } else {
+            let mut result = self.context.result();
+            if !check_assertions {
+                result.assertion_failures.clear();
+            }
+            self.block.decode_events(result)?
+        };
         let storage = &self.block.storage;
         let samples = Samples {
             storage: if published {
