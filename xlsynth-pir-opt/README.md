@@ -59,6 +59,7 @@ Both optimizer entrypoints take a final `&mut dyn AugOptCostEvaluator`. The
   `estimate_function(&mut self, f: &xlsynth_pir::ir::Fn) -> Result<IrCost, String>`.
   Priority-result fusion and low-bit nonzero simplification compare complete
   functions to account for sharing and loads outside the rewritten expression.
+  Sum equality instead passes a small function that holds only the comparison.
   An error keeps the original function.
 
 The [g8r evaluator](../xlsynth-g8r/src/ir_cost.rs) uses reachable AND count

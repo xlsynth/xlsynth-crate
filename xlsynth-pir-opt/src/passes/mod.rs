@@ -27,6 +27,7 @@ mod priority_select_simplification;
 mod select_sinking;
 pub mod simplify;
 pub mod split_adder;
+pub mod sum_equality;
 
 /// Rebuild a dependency-ordered graph once for a batch of insertions. The
 /// callback sees the original index and a node with already-remapped inputs.
