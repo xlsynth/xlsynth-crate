@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use delay_skew_block::br_delay_skew;
+
+struct Observed { announced: bool, due: bool, word: u40 }
+
+// The proof takes one edge to obtain the previous announcement. Neither
+// register resets: even on that edge, a valid input must deliver its word.
+// Initializing the monitor to false would hide the first delivery.
+pub block announced_word(clk, rst, valid: bool, data: u40) -> Observed {
+    let ports = br_delay_skew(valid, data);
+    reg prior: bool;
+    prior := ports.out_valid_next;
+    Observed { announced: ports.out_valid_next, due: prior, word: ports.out }
+}
+
+prove_validity!(announced_word, {
+    data when valid,
+    out.word when out.due,
+});

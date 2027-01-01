@@ -540,6 +540,12 @@ A synchronous reset edge fills every registered tap of `br_delay` with `INIT_VAL
 
 The [DSLX contract](tests/delay_shift_reg_contract.x) checks the source of each word from arbitrary state. The [BX invariants](tests/delay_shift_reg_invariant.bx) check both outputs across all control combinations and repeated resets. For the default, three-byte and 195-bit cases, they prove the blocks agree after synchronous reset when `initial_value` is tied to `INIT_VALUE`. The [clocked test](tests/delay_shift_reg_test.bx) walks through the byte example.
 
+### One-cycle valid lead
+
+[`br_delay_skew<W>`](modules/delay_skew_block.bx) drives `out_valid_next` directly from `in_valid`. A high announcement qualifies **next cycle’s** `out`, not the word currently on the port. The rising edge captures `in` when valid and holds the previous word otherwise. There is no reset. Ignore `out` until the first valid capture. BX infers the positive width from `in` and omits [Bedrock’s](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/delay/rtl/br_delay_skew.sv) simulation-only `EnableAssertFinalNotValid` parameter.
+
+The inline invariants check the live announcement from power-up and the capture or hold on every edge. The [two-copy proof](tests/delay_skew_validity.bx) compares both announcements and every delivered word while letting idle input data differ.
+
 ### Delay lines with valid bits
 
 In `br_delay_valid`, tap zero is the live input. Output word `j`, starting at bit `j * W`, is observable when `out_valid_stages[j]` is high. For registered tap `j >= 1`, the corresponding state guard is `state.valid[j - 1]`. Reset clears those registered guards. With `FIRST_STAGE_UNGATED`, stage one can capture an unknown word while `in_valid = 0`. Its guard is low for that word, and a later valid word arrives with its own payload. [Delay transition](modules/delay_valid.x)

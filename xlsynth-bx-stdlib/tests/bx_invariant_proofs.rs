@@ -364,6 +364,24 @@ fn delay_shift_reg_tracks_loads_and_shifts() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn delay_skew_announces_then_captures_or_holds() -> Result<(), Box<dyn Error>> {
+    prove_invariants_at_path(
+        xlsynth_bx_stdlib::delay_skew_block_path(),
+        &["live_from_power_up", "capture_or_hold"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn delay_skew_ignores_idle_data() -> Result<(), Box<dyn Error>> {
+    prove_validity(
+        "delay_skew_validity",
+        &["announced_word"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn delay_valid_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "delay_valid_invariant",
