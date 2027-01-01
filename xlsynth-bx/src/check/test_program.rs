@@ -181,6 +181,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 ports.site_order = site_order(crate::ast::test_runtime_roots(&test.statements));
             }
         }
+        self.test_harness = true;
         let body =
             TestBody::Procedure(self.test_steps(test, &test.statements, &mut ports, true)?);
         let result = Type::Tuple(

@@ -536,7 +536,8 @@ takes place before the separate RTL expansion budget applies.
 
 Inside a clocked `bx-test` harness, `tick!()` checks assertions throughout
 the DUT hierarchy. Cranelift and PIR include the instance path in block-local
-assertion labels, for example `bx_inst_0.right.overflow`. Assertions in linked
+assertion labels, for example `bx_inst_0.counter__1.overflow`. The harness
+keeps its `bx_inst_N` names for direct DUT calls. Assertions in linked
 functions keep their original labels. A check in the test procedure, whether
 written directly or called through a helper, runs when the test reaches that
 statement.
@@ -572,10 +573,11 @@ With `--top`, add `--assertions count_in_range` to check one label. For a
 subset, use a comma-separated list such as
 `--assertions hold_drives_grant,held_masks_priority_update` on the grant holder
 below. Each label selects every matching instance, including child blocks.
-Use the source label (`selected`) even when replay identifies an instance as
-`b__selected`. Empty or unknown labels are errors. Unselected assertions are neither checked
-nor assumed during induction. Omitting the flag checks all assertions, including
-unlabeled assertions in linked IR.
+Use the source label (`selected`) even when replay reports
+`child__1__selected` for the second instance of `child`. Empty or unknown
+labels are errors. Unselected assertions are neither checked nor assumed
+during induction. Omitting the flag checks all assertions, including unlabeled
+assertions in linked IR.
 
 The prover checks the assertions together using fresh legal inputs each cycle.
 It samples pre-edge values, respects statement guards, and skips assertions
@@ -1962,6 +1964,11 @@ accepted transactions and check the head through stalls as in the
 
 Use `parse_module` to inspect BX syntax without reading imports. For a source file with library imports, `parse_module_with_options` uses the exported declarations to distinguish multi-callback template calls from comma-separated comparisons. It also resolves whether the qualifier in `head::from_bits(x)` or `map(xs, head::to_bits)` denotes a directly imported type or a module exporting a function. Pass the parsed module and the same search paths to `check_module_with_options` to inspect its checked declarations. The checker resolves BX and DSLX module imports and accepts signatures for prelinked externs. Pass the checked result to `lower_module`, or use `compile` for all three stages. Supply a PIR package containing your externs, or `empty_package("design")` when all calls use local definitions or imports.
 
+In the checked Rust representation, `CheckedStmtKind::Connect` and
+`TypedExprKind::InstanceOutput` identify a child by a zero-based index.
+To look up its hardware name, collect the `CheckedStmtKind::Inst` names
+from the enclosing block in declaration order and index that list.
+
 For tools that need source ranges or documentation comments, use
 `parse_module_with_locations`. It returns the module in `value` and a token
 index in `locations`. See [Source locations and AST identity](docs/DESIGN.md#source-locations-and-ast-identity).
@@ -2521,13 +2528,13 @@ block stage<PIPE: bool>(clk, x: u8) -> u8 {
 }
 ```
 
-`stage<true>` contains one `pipe_reg` instance named `y`.
+`stage<true>` contains one instance named `pipe_reg` and binds its output to `y`.
 `stage<false>` wires `x` directly to its output and contains no child or mux.
 The `allow` attribute permits a design that uses only this bypass specialization
 under the default warnings-as-errors setting.
 
 Use `const match` to choose among several implementations. Here the
-specialization `stage_by_mode<1>` instantiates one `pipe_reg` named `y`.
+specialization `stage_by_mode<1>` instantiates one `pipe_reg`.
 Mode zero forwards the input directly. Other modes instantiate
 `invert_reg`, a child with the same signature.
 
@@ -2575,9 +2582,17 @@ Use the same call syntax for a BX block. By default, the child may be declared l
 
 ### Naming a child instance
 
+By default, BX names hardware instances after the called block. The `let`
+binding names the result in BX. Within a parent, one implicitly named call
+to `delay` produces `delay`. Two produce `delay__0` and `delay__1` in
+elaboration order. Calls in unrolled loops and calls to different
+specializations of `delay` share this numbering. BX skips names reserved
+by ports, registers, assertion labels and other instances, including
+explicitly named ones. If `delay` itself is unavailable, even a single
+call gets the first available numbered name.
+
 Use `#[instance_name("left")]` on a `let` that directly instantiates a block
-to choose the instance name in Block IR and generated SystemVerilog. The
-`let` binding names the result in BX and may differ from the hardware name.
+to choose the instance name in Block IR and generated SystemVerilog.
 Destructured bindings also accept the attribute.
 
 ```text
@@ -2595,14 +2610,17 @@ pub block pair(clk, x: u8, y: u8) -> (u8, u8) {
 }
 ```
 
-The two hardware instances are `left` and `b`. Renaming `a` preserves
-`left`. The attribute takes a literal identifier matching
+The two hardware instances are `left` and `delay`. Renaming either binding
+preserves both names. If an existing hierarchy path depends on the old
+binding-based name `b`, add `#[instance_name("b")]` to the second `let`.
+
+The attribute takes a literal identifier matching
 `[A-Za-z_][A-Za-z0-9_]*`. String interpolation and reserved XLS IR and
 SystemVerilog names are unsupported. Explicit names must be unique within
 the entire declaring block, including nested scopes. The hardware name
 must be distinct from ports, registers, assertion labels and other
-instances, including implicitly named instances. An ordinary value binding
-or deferred wire can share the instance name.
+explicitly named instances. An ordinary value binding or deferred wire can
+share the instance name.
 
 Inside `unroll_map!` and `unroll_for!`, put the attribute on the `let`
 in the loop body. BX appends a zero-based iteration ordinal for each
@@ -2636,7 +2654,7 @@ An optional `scope` names a concrete block exactly as printed in PIR.
 Each path component must match an explicit `#[instance_name("...")]`
 attribute in BX.
 In the example above, `left` selects the first block instantiation.
-Neither the result binding `a` nor the implicit hardware name `b` is
+Neither the result binding `a` nor the implicit hardware name `delay` is
 selectable.
 
 The [RGB pipeline example](../xlsynth-driver/tests/ir_block_hoist_cli.rs) in
@@ -3091,8 +3109,8 @@ pub block delay_array(clk, enables: bool[4], xs: u8[4]) -> u8[4] {
 }
 ```
 
-This block elaborates four independently enabled instances named `element_0`
-through `element_3`. Nested loops append one iteration ordinal per level.
+This block elaborates four independently enabled instances named `delay__0`
+through `delay__3`. Nested loops continue the same numbering sequence.
 To visit a rectangular grid with one loop, supply an array of coordinate
 pairs. The example library's `product<ROWS, COLS>()` function returns those
 pairs in row-major order. [grid.bx](examples/grid.bx)

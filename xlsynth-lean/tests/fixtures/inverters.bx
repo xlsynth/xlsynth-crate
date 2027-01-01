@@ -8,6 +8,7 @@ block Inverters(clk, a: bool, b: bool) -> Wires {
 
 pub block Parent(clk, q: bool) -> bool {
     let b: bool;
+    #[instance_name("gates")]
     let gates = Inverters(q, b);
     b = gates.y;
     gates.z

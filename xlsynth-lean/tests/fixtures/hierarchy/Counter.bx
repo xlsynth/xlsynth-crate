@@ -2,6 +2,7 @@
 
 block Counter(clk, stop: bool) -> bool {
     let next_count: bool;
+    #[instance_name("count")]
     let count = Reg(!stop, next_count);
     next_count = !count;
     count

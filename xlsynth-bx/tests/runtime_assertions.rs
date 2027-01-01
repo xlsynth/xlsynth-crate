@@ -381,10 +381,42 @@ block pair(clk) -> (u8, u8) {
         assert_eq!(
             report.tests[0].failure.as_deref(),
             Some(
-                "shared.bx:22:5: test 'counters' at tick 4: IR assertion 'bx_inst_0.right.overflow' failed: assertion failed at shared.bx:5:5"
+                "shared.bx:22:5: test 'counters' at tick 4: IR assertion 'bx_inst_0.counter__1.overflow' failed: assertion failed at shared.bx:5:5"
             ),
             "{block_backend:?} vs {cross_check_backend:?}"
         );
     }
+    Ok(())
+}
+
+/// Argument checking can emit a temporary let before the DUT instantiation.
+#[test]
+fn generic_dut_path_is_stable_when_its_argument_calls_an_asserting_helper() -> Result<(), String> {
+    let source = r#"block dut<T>(clk, x: T) -> T {
+    reg q: T;
+    q := x;
+    assert!(false, "sample");
+    q
+}
+fn checked(x: u8) -> u8 { assert!(true, "ok"); x }
+#[test] block check() {
+    let value = dut(checked(u8:1));
+    tick!();
+}"#;
+    let report = run_tests_with_options(
+        source,
+        Path::new("generic.bx"),
+        empty_package("generic"),
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+        BxTestOptions::default(),
+    )?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "generic.bx:10:5: test 'check' at tick 0: IR assertion 'bx_inst_0.sample' failed: assertion failed at generic.bx:4:5"
+        )
+    );
     Ok(())
 }

@@ -418,7 +418,8 @@ pub enum CheckedStmtKind {
         body: Vec<CheckedStmt>,
     },
     Connect {
-        instance: String,
+        /// Index among the enclosing block's `Inst` declarations, in order.
+        instance: usize,
         port: String,
         value: TypedExpr,
         span: Option<SourceSpan>,
@@ -664,7 +665,8 @@ pub enum TypedExprKind {
         arms: Vec<TypedMatchArm>,
     },
     InstanceOutput {
-        instance: String,
+        /// Index among the enclosing block's `Inst` declarations, in order.
+        instance: usize,
         port: String,
     },
 }

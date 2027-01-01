@@ -385,15 +385,15 @@ fn structural_match_wires_the_first_matching_child_or_bypasses_it() -> Result<()
         };
         assert_eq!(
             (child.name.as_str(), child.block.as_str()),
-            ("result", expected)
+            (expected, expected)
         );
         assert!(stage.nodes.iter().any(|node| matches!(
             &node.payload, NodePayload::InstantiationInput { instantiation, port_name, arg }
-            if instantiation == "result" && port_name == "x" && *arg == input
+            if instantiation == expected && port_name == "x" && *arg == input
         )));
         assert!(matches!(
             &stage.get_node(output).payload, NodePayload::InstantiationOutput { instantiation, port_name }
-            if instantiation == "result" && port_name == "out"
+            if instantiation == expected && port_name == "out"
         ));
     }
     Ok(())
@@ -553,7 +553,10 @@ fn structural_unrolls_instantiate_only_matching_iterations() -> Result<(), Strin
             .collect::<Vec<_>>(),
         ["delay", "split", "delay", "delay"]
     );
-    assert_eq!(children[0].name, "lane_1");
+    assert_eq!(
+        children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["delay__0", "split", "delay__1", "delay__2"]
+    );
     Ok(())
 }
 

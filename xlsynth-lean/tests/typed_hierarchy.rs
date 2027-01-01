@@ -62,24 +62,29 @@ block Saved(clk, x: Packet) -> u8 {
 /// their widths, public model names and instance states are distinct.
 #[test]
 fn separately_selectable_specializations() -> Result<()> {
-    let source = r#"
-block Delay<T>(clk, src: T) -> T { reg old: T; old := src; old }
-block Pair(clk, a: u8, b: bool) -> (u8, bool) {
-    let wide = Delay(a);
-    let flag = Delay(b);
+    // Keep the state fields stable when the two calls change order.
+    let wide = r#"#[instance_name("wide")] let wide = Delay(a);"#;
+    let flag = r#"#[instance_name("flag")] let flag = Delay(b);"#;
+    let compile = |parent: &str, first: &str, second: &str| {
+        let source = format!(
+            r#"
+block Delay<T>(clk, src: T) -> T {{ reg old: T; old := src; old }}
+block {parent}(clk, a: u8, b: bool) -> (u8, bool) {{
+    {first}
+    {second}
     (wide, flag)
-}
-"#;
-    let compile = |text: &str| {
+}}
+"#
+        );
         compile_bx(
             "delays",
-            text,
+            &source,
             empty_package("delays"),
             Default::default(),
             &Default::default(),
         )
     };
-    let bx = compile(source)?;
+    let bx = compile("Pair", wide, flag)?;
     let parent = bx.package().get_block("Pair").unwrap();
     assert_eq!(parent.instantiations.len(), 2);
     let dir = tempfile::tempdir()?;
@@ -92,10 +97,7 @@ block Pair(clk, a: u8, b: bool) -> (u8, bool) {
     check_import(dir.path(), &pair, "Pair")?;
     // Reversing the acquisition order changes BX's numbered symbols.
     // Use the original names so both exports import the exact same models.
-    let other = compile(&source.replace("block Pair", "block Second").replace(
-        "let wide = Delay(a);\n    let flag = Delay(b);",
-        "let flag = Delay(b);\n    let wide = Delay(a);",
-    ))?;
+    let other = compile("Second", flag, wide)?;
     let second = other.package().get_block("Second").unwrap();
     let names = second
         .instantiations
@@ -173,10 +175,12 @@ theorem saved_write (q : State) (x : Input) : (step q x).old = x.src := rfl
         r#"
 use storage;
 block Middle(clk, src: storage::Packet) -> u8 {
+    #[instance_name("first")]
     let first = storage::Saved(src);
     first
 }
 block Parent(clk, src: storage::Packet) -> u8 {
+    #[instance_name("mid")]
     let mid = Middle(src);
     mid
 }
@@ -536,7 +540,12 @@ theorem reg_load (q : State) (x : Input) : (step q x).out = x.d := rfl
     let parent = export(
         root,
         "design",
-        "use cell; pub block Top(clk, src: bool) -> bool { let r = cell::Reg(src); r }",
+        r#"use cell;
+pub block Top(clk, src: bool) -> bool {
+    #[instance_name("r")]
+    let r = cell::Reg(src);
+    r
+}"#,
         "Top",
     )?;
     let client = root.join("Client.lean");

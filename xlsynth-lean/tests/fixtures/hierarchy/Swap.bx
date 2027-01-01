@@ -2,7 +2,9 @@
 
 block Swap(clk, left_en: bool, right_en: bool) -> (bool, bool) {
     let next_left: bool;
+    #[instance_name("left")]
     let left = Reg(left_en, next_left);
+    #[instance_name("right")]
     let right = Reg(right_en, left);
     next_left = right;
     (left, right)

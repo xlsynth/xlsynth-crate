@@ -217,10 +217,10 @@ hoists {
     )?;
     let out = root.join("out");
     assert_eq!(fs::read(root.join("combine.ir"))?, original);
-    // Ordinary code generation uses the requested hardware names even when
-    // the BX result bindings have different names.
+    // Code generation preserves explicit names and uses the callee name
+    // for the one implicitly named delay.
     let sv = String::from_utf8(run(root, &["block2sv", "combine.ir"])?)?;
-    for name in ["lhs", "rhs", "first_delay", "previous"] {
+    for name in ["lhs", "rhs", "first_delay", "delay"] {
         assert!(sv.contains(&format!(" {name} (")), "{sv}");
     }
     let manifest: serde_json::Value =
@@ -334,7 +334,7 @@ fn source_paths_select_all_iterations_under_one_channel() -> anyhow::Result<()> 
                 .collect();
             match channel.name.as_str() {
                 "red" => assert_eq!(retained, ["complement"]),
-                "blue" | "green" => assert_eq!(retained, ["bias", "complement"]),
+                "blue" | "channel" => assert_eq!(retained, ["bias", "complement"]),
                 name => panic!("unexpected channel {name}"),
             }
         }
@@ -633,7 +633,8 @@ fn source_paths_require_explicit_names_at_every_step() -> anyhow::Result<()> {
         &["red", "step", "adjusted"][..],
         &["red", "step_0", "bias"],
         &["green"],
-        &["green", "step", "bias"],
+        &["channel"],
+        &["channel", "step", "bias"],
         &["red", "", "bias"],
     ] {
         let spec = format!(r#"hoists {{ target {{ path: {path:?} }} }}"#);

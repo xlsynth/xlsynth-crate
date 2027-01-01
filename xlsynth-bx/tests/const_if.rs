@@ -505,11 +505,11 @@ fn generic_feedback_through_registered_output_has_no_combinational_cycle() -> Re
   --> <bx>:10:5
    |
  9 |     let current = stage<{flag}>(valid, feedback);
-   |     {underline} `current.out` depends on `current.data`
+   |     {underline} `stage__0.out` depends on `stage__0.data`
 10 |     feedback = current + increment;
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ driver of `feedback`
    |
-   = note: dependency cycle: current.out -> current.data -> feedback -> current.out"#
+   = note: dependency cycle: stage__0.out -> stage__0.data -> feedback -> stage__0.out"#
         );
         assert_eq!(compile_design(&cyclic_source).unwrap_err(), expected);
     }
@@ -588,14 +588,14 @@ pub block lanes(clk, x: u8) -> (u8, u8, u8) {
         };
         assert_eq!(
             (child.name.as_str(), child.block.as_str()),
-            ("y", expected_child)
+            (expected_child, expected_child)
         );
         assert!(stage.nodes.iter().any(|node| matches!(
             &node.payload, NodePayload::InstantiationInput { instantiation, port_name, arg }
-            if instantiation == "y" && port_name == "x" && *arg == x)));
+            if instantiation == expected_child && port_name == "x" && *arg == x)));
         assert!(matches!(
             &stage.get_node(output).payload, NodePayload::InstantiationOutput { instantiation, port_name }
-            if instantiation == "y" && port_name == "out"));
+            if instantiation == expected_child && port_name == "out"));
     }
     Ok(())
 }
@@ -620,9 +620,7 @@ pub block pipeline(clk, x: u8) -> u8 {{
             return Err(format!("expected one selected iteration for '{binding}'"));
         };
         assert_eq!(child.block, "sample");
-        if binding == "next" {
-            assert_eq!(child.name, "next_1");
-        }
+        assert_eq!(child.name, "sample");
     }
     Ok(())
 }
