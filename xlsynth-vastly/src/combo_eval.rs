@@ -357,6 +357,7 @@ fn eval_spanned(
     expected_signedness: Option<Signedness>,
     mut coverage: Option<&mut FunctionCoverage<'_>>,
 ) -> Result<Value4> {
+    let scope = scope.enter_expression()?;
     if scope.sizing_only {
         coverage = None;
     }
@@ -814,6 +815,8 @@ fn collect_function_reads(
 /// Bodies use the host stack. Bound active calls for both ordinary and
 /// instrumented execution, including recursion through an unknown selector.
 const MAX_ACTIVE_FUNCTIONS: u32 = 32;
+// A recursive call can also retain many operators from each calling body.
+const MAX_HELPER_EXPRESSIONS: u32 = 128;
 
 /// A helper sees its own locals and the enclosing module. Nested calls
 /// replace the local frame, so a caller cannot shadow a callee's free names.
@@ -824,6 +827,7 @@ pub(crate) struct EvalScope<'a> {
     functions: Option<&'a BTreeMap<String, CompiledFunction>>,
     pub(crate) sizing_only: bool,
     active_functions: u32,
+    helper_expressions: u32,
 }
 
 impl<'a> EvalScope<'a> {
@@ -833,6 +837,7 @@ impl<'a> EvalScope<'a> {
             locals: None,
             functions: None,
             active_functions: 0,
+            helper_expressions: 0,
             sizing_only: false,
         }
     }
@@ -846,6 +851,7 @@ impl<'a> EvalScope<'a> {
             locals: None,
             functions: Some(functions),
             active_functions: 0,
+            helper_expressions: 0,
             sizing_only: false,
         }
     }
@@ -855,6 +861,25 @@ impl<'a> EvalScope<'a> {
             locals: Some(locals),
             ..self
         }
+    }
+
+    /// Track the full expression path across helper bodies. Sibling
+    /// expressions reuse the parent scope and do not consume this budget.
+    pub(crate) fn enter_expression(mut self) -> Result<Self> {
+        if self.active_functions != 0 {
+            if self.helper_expressions >= MAX_HELPER_EXPRESSIONS {
+                return Err(Error::Parse(format!(
+                    "function evaluation exceeds the limit of {MAX_HELPER_EXPRESSIONS} nested expressions"
+                )));
+            }
+            self.helper_expressions += 1;
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn has_functions(self) -> bool {
+        self.functions
+            .is_some_and(|functions| !functions.is_empty())
     }
 
     /// Inspect the result type without entering function bodies.

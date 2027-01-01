@@ -134,8 +134,12 @@ fn common_operands<E: Operand>(
     sign: Option<Signedness>,
     mut coverage: Option<&mut FunctionCoverage<'_>>,
 ) -> Result<(Value4, Value4)> {
+    // In a module with no helpers the first pass can compute real values.
+    // Reuse them when the other operand supplies no new context, especially
+    // in long chains of conditional expressions with X selectors.
+    let defer_calls = scope.has_functions();
     let mut probe = |expr: &E| {
-        let probe_scope = if expr.takes_context() {
+        let probe_scope = if defer_calls && expr.takes_context() {
             scope.for_type()
         } else {
             scope
@@ -147,8 +151,15 @@ fn common_operands<E: Operand>(
     let width = width.unwrap_or(0).max(a0.width).max(b0.width);
     let sign = sign.unwrap_or_else(|| merged_signedness(&a0, &b0));
     let mut finish = |expr: &E, value: Value4| -> Result<Value4> {
-        let value = if !scope.sizing_only && expr.takes_context() {
-            expr.evaluate(scope, Some(width), Some(sign), coverage.as_deref_mut())?
+        let needs_context = value.width != width || value.signedness != sign;
+        let value = if !scope.sizing_only && expr.takes_context() && (defer_calls || needs_context)
+        {
+            let hits = if defer_calls {
+                coverage.as_deref_mut()
+            } else {
+                None
+            };
+            expr.evaluate(scope, Some(width), Some(sign), hits)?
         } else {
             value
         };
@@ -370,6 +381,7 @@ pub(crate) fn eval_ast_inner(
     expected_signedness: Option<Signedness>,
     mut coverage: Option<&mut FunctionCoverage<'_>>,
 ) -> Result<Value4> {
+    let scope = scope.enter_expression()?;
     if scope.sizing_only {
         coverage = None;
     }

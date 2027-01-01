@@ -799,6 +799,30 @@ endmodule
             expected
         );
     }
+
+    // A nested mux holds several expression frames open across each call.
+    let nested = dut.replace(
+        "count = n ?",
+        "count = 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : n ?",
+    );
+    let module = compile_pipeline_module(&nested).unwrap();
+    let expected =
+        Error::Parse("function evaluation exceeds the limit of 128 nested expressions".into());
+    assert_eq!(
+        step_pipeline_state_with_env(&module, &Env::new(), &init).unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        run_pipeline_and_collect_coverage(
+            &module,
+            &stimulus,
+            &init,
+            &SourceText::new(nested),
+            &mut CoverageCounters::default()
+        )
+        .unwrap_err(),
+        expected
+    );
 }
 
 #[test]
