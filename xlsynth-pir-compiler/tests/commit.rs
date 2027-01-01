@@ -81,22 +81,44 @@ top block dut(clk: clock, rst_n: bits[1], en: bits[3], out: bits[1]) {
     let block = CompiledBlock::compile(&package, "dut")?;
     let mut split = block.new_continuation(RegisterInit::AllZeros)?;
     let mut tick = block.new_continuation(RegisterInit::AllZeros)?;
-    let reset = [IrValue::bool(false), IrValue::make_ubits(3, 7)?];
-    split.settle(&reset)?;
-    split.commit()?;
-    tick.tick(&reset)?;
-    for (mask, pair) in [(0b110, (9, 10)), (0b101, (8, 10)), (0b111, (8, 9))] {
-        let inputs = [IrValue::bool(true), IrValue::make_ubits(3, mask)?];
+    for mask in 0u64..8 {
+        let enables = IrValue::make_ubits(3, mask)?;
+        let reset = [IrValue::bool(false), enables.clone()];
+        split.settle(&reset)?;
+        split.commit()?;
+        tick.tick(&reset)?;
+        assert_eq!(split.snapshot()?.values(), &[IrValue::bool(true)]);
+        assert_eq!(tick.snapshot()?.values(), split.snapshot()?.values());
+
+        let inputs = [IrValue::bool(true), enables];
         split.settle(&inputs)?;
         assert_eq!(split.output(0)?, IrValue::bool(true));
+        let pair = match mask {
+            0b011 | 0b111 => Some((8, 9)),
+            0b101 => Some((8, 10)),
+            0b110 => Some((9, 10)),
+            _ => None,
+        };
         for result in [split.commit(), tick.tick(&inputs)] {
-            assert!(matches!(
-                result,
-                Err(CompiledBlockError::Evaluation(BlockEvalError::ConflictingWrites {
-                    register, first, second,
-                })) if register == "r" && (first, second) == pair
-            ));
+            if let Some(pair) = pair {
+                assert!(
+                    matches!(
+                        result,
+                        Err(CompiledBlockError::Evaluation(BlockEvalError::ConflictingWrites {
+                            register, first, second,
+                        })) if register == "r" && (first, second) == pair
+                    ),
+                    "mask {mask:03b}"
+                );
+            } else {
+                result?;
+            }
         }
+        // Only a single enabled writer toggles r. Holds and failed edges leave
+        // it set.
+        let expected = [IrValue::bool(mask.count_ones() != 1)];
+        assert_eq!(split.snapshot()?.values(), &expected, "mask {mask:03b}");
+        assert_eq!(tick.snapshot()?.values(), &expected, "mask {mask:03b}");
     }
     // A successful edge after conflicts must not inherit a stale diagnostic.
     let valid = [IrValue::bool(true), IrValue::make_ubits(3, 4)?];
@@ -167,6 +189,13 @@ top block dut(clk: clock, d: bits[1], en: bits[1], out: bits[1]) {
     assert!(matches!(&edge.trace_messages[..], [tr] if tr.message=="d=1"));
     assert_eq!(dut.snapshot().unwrap().values(), &high[..1]);
     assert_eq!(dut.output(0).unwrap(), high[0]);
+    // An unchanged register and identical inputs must not suppress events
+    // when a block has both conflict checks and observable effects.
+    for _ in 0..2 {
+        let events = dut.tick(&high).unwrap();
+        assert!(matches!(&events.cover_counts[..], [hit] if hit.count == 1));
+        assert!(matches!(&events.trace_messages[..], [tr] if tr.message == "d=1"));
+    }
     dut.settle(&high).unwrap();
     assert_eq!(dut.output(0).unwrap(), low[0]);
     dut.settle(&low).unwrap();

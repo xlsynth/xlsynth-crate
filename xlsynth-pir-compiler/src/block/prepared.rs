@@ -113,7 +113,7 @@ impl Registers {
                 .map(NativeValueStorage::zeroed)
                 .unwrap_or_else(|| NativeValueStorage { words: Vec::new() })
         };
-        let mut ram = if block.storage.has_ram {
+        let mut ram = if block.storage.has_deferred_ram() {
             allocate()
         } else {
             NativeValueStorage { words: Vec::new() }
@@ -185,12 +185,10 @@ impl CompiledBlock {
         let updates = self.plan.register_updates();
         let resets = self
             .storage
-            .checked
+            .deferred_ram_registers
             .iter()
             .map(|&reg| {
-                if self.storage.ram[reg]
-                    && let Some((_, _, value)) = &updates[reg].reset
-                {
+                if let Some((_, _, value)) = &updates[reg].reset {
                     NativeValueStorage::from_ir_value(&self.storage.fields[reg].layout, value)
                         .map(Some)
                 } else {
@@ -213,7 +211,7 @@ impl CompiledBlock {
             scratch.len() * size_of::<u64>(),
         )?;
         let arity = self.inputs().len()
-            + usize::from(self.storage.has_ram)
+            + usize::from(self.storage.has_deferred_ram())
             + usize::from(matches!(
                 compiler.entrypoint,
                 crate::NativeEntrypoint::Cycle(_)
@@ -229,7 +227,7 @@ impl CompiledBlock {
             inputs: Vec::new(),
             registers,
             next,
-            sources: vec![BlockRegisterSource::Hold; self.storage.checked.len()],
+            sources: vec![BlockRegisterSource::Hold; self.storage.deferred_ram_registers.len()],
             resets,
             samples: NativeValueStorage::zeroed(compiler.result_layout()),
             last_samples: NativeValueStorage::zeroed(compiler.result_layout()),
@@ -396,7 +394,7 @@ impl BlockContinuation<'_> {
         // A successful tick swaps current and next. Restore can replace
         // both input allocations, so always refresh their base addresses.
         let mut state_args = self.pointers[self.block.inputs().len()..].iter_mut();
-        if self.block.storage.has_ram {
+        if self.block.storage.has_deferred_ram() {
             *state_args.next().expect("RAM parameter") = self.registers.ram.as_ptr();
         }
         let next = state_args.next().map(|current| {
@@ -480,7 +478,7 @@ impl BlockContinuation<'_> {
         };
         // All conflicts were checked in generated code. Only deferred RAMs
         // still need their source selected in Rust.
-        for (&reg, source) in storage.checked.iter().zip(&mut self.sources) {
+        for (&reg, source) in storage.deferred_ram_registers.iter().zip(&mut self.sources) {
             *source = self
                 .block
                 .plan
@@ -491,13 +489,10 @@ impl BlockContinuation<'_> {
         // padding can at most prevent an idle cache hit. RAM is excluded so
         // testing for idle never scans the contents of a projected memory.
         let mut unchanged = !published
-            && self.block.compiler.metadata().event_sites.is_empty()
+            && self.block.can_cache_idle_ticks
             && self.registers.current.words == self.next.words;
         let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut self.registers.ram.words);
-        for (i, &reg) in storage.checked.iter().enumerate() {
-            if !storage.ram[reg] {
-                continue;
-            }
+        for (i, &reg) in storage.deferred_ram_registers.iter().enumerate() {
             let field = &storage.fields[reg];
             let dest = &mut bytes[field.offset..field.offset + field.layout.byte_count()];
             match self.sources[i] {
@@ -596,6 +591,43 @@ impl BlockContinuation<'_> {
         self.registers = Registers::from_block_state(state, self.block)?;
         self.idle_inputs = None;
         self.has_outputs = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use xlsynth_pir::IrValue;
+    use xlsynth_pir::block_eval::{BlockEvalError, RegisterInit, test_fixtures};
+    use xlsynth_pir::ir_parser::Parser;
+
+    use super::{CompiledBlock, CompiledBlockError};
+
+    #[test]
+    fn idle_ticks_with_write_conflict_checks_are_cached() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let package = Parser::new(test_fixtures::EXCLUSIVE_WRITES).parse_and_validate_package()?;
+        let block = CompiledBlock::compile(&package, "dual")?;
+        let mut sim = block.new_continuation(RegisterInit::AllZeros)?;
+        let hold = [false, false, false].map(IrValue::bool);
+        sim.tick(&hold)?;
+        assert_eq!(sim.idle_inputs.as_deref(), Some(hold.as_slice()));
+        sim.tick(&hold)?;
+
+        let conflict = [false, true, true].map(IrValue::bool);
+        assert!(matches!(
+            sim.tick(&conflict),
+            Err(CompiledBlockError::Evaluation(
+                BlockEvalError::ConflictingWrites {
+                    first: 7,
+                    second: 8,
+                    ..
+                }
+            ))
+        ));
+        sim.tick(&[false, true, false].map(IrValue::bool))?;
+        assert!(sim.idle_inputs.is_none());
+        assert_eq!(sim.snapshot()?.values(), &[IrValue::make_ubits(8, 1)?]);
         Ok(())
     }
 }
