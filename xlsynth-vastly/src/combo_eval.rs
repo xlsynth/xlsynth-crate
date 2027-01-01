@@ -371,7 +371,7 @@ pub(crate) fn select_write(
             let mut unknown = false;
             for index in lhs.selectors() {
                 let value = scope.eval(index, None, coverage.as_deref_mut())?;
-                let index = value.to_u32_saturating_if_known();
+                let index = value.to_zero_based_index();
                 unknown |= index.is_none();
                 indices.push(index.unwrap_or_default());
             }
@@ -443,7 +443,7 @@ fn static_written_bits(
     match lhs {
         Lhs::Ident(_) => Ok((0..info.width).collect()),
         Lhs::Index { index, .. } => {
-            let Some(index_u) = eval_static_u32(index, consts)? else {
+            let Some(index_u) = eval_static_index(index, consts)? else {
                 return Err(Error::Parse(
                     "index expression is not statically known".to_string(),
                 ));
@@ -460,7 +460,7 @@ fn static_written_bits(
         Lhs::PackedIndex { indices, .. } => {
             let mut values: Vec<u32> = Vec::with_capacity(indices.len());
             for index in indices {
-                let Some(index_u) = eval_static_u32(index, consts)? else {
+                let Some(index_u) = eval_static_index(index, consts)? else {
                     return Err(Error::Parse(
                         "packed index expression is not statically known".to_string(),
                     ));
@@ -493,9 +493,9 @@ fn static_written_bits(
     }
 }
 
-fn eval_static_u32(expr: &Expr, consts: &Env) -> Result<Option<u32>> {
+fn eval_static_index(expr: &Expr, consts: &Env) -> Result<Option<u32>> {
     match eval_ast(expr, consts, None) {
-        Ok(value) => Ok(value.to_u32_saturating_if_known()),
+        Ok(value) => Ok(value.to_zero_based_index()),
         Err(_) => Ok(None),
     }
 }

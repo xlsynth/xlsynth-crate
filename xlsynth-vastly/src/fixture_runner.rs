@@ -18,6 +18,7 @@ use crate::ast::Expr;
 use crate::compiled_module::CompiledFunction;
 use crate::compiled_module::CompiledFunctionBody;
 use crate::eval_combo_seeded;
+use crate::packed::PACKED_SELECT;
 use crate::packed::packed_index_selection_if_in_bounds;
 use crate::plan_combo_eval;
 use crate::step_pipeline_state_with_env;
@@ -748,7 +749,7 @@ impl ClockDependencyAnalyzer<'_> {
                         return Ok(true);
                     }
                 }
-                if name == "$signed" || name == "$unsigned" {
+                if matches!(name.as_str(), "$signed" | "$unsigned" | PACKED_SELECT) {
                     return Ok(false);
                 }
                 self.function_depends_on_clock(name)

@@ -17,6 +17,7 @@ use crate::ast::UnaryOp;
 use crate::ast_spanned::{SpannedExpr, SpannedExprKind};
 use crate::combo_eval::{EvalScope, FunctionCoverage};
 use crate::compiled_module::CompiledFunction;
+use crate::packed::PACKED_SELECT;
 use crate::parser::parse_expr;
 use crate::sv_ast::Span;
 use crate::value::LogicBit;
@@ -408,7 +409,7 @@ enum Work<'a, E> {
     Repeat(u32),
     CastWidth(&'a E, Context),
     Resize(u32),
-    Index,
+    Index(u32),
     Slice(Option<u32>),
     IndexedSlice(bool),
 }
@@ -499,6 +500,11 @@ impl<'a, E: Expression> Evaluator<'a, E> {
                 self.work.push(Work::Sign(sign));
                 self.work.push(Work::Eval(arg, independent));
             }
+            Node::Call(PACKED_SELECT, [expr, index, width]) => {
+                self.work.push(Work::Index(packed_element_width(width)?));
+                self.work.push(Work::Eval(index, independent));
+                self.work.push(Work::Eval(expr, independent));
+            }
             Node::Call(name, args) => {
                 let f = self.scope.resolve(name, args.len())?;
                 self.work.push(Work::Call(f, ctx.mode));
@@ -527,7 +533,7 @@ impl<'a, E: Expression> Evaluator<'a, E> {
                 self.work.push(Work::Dimension(width, independent));
             }
             Node::Index { expr, index } => {
-                self.work.push(Work::Index);
+                self.work.push(Work::Index(1));
                 self.work.push(Work::Eval(index, independent));
                 self.work.push(Work::Eval(expr, independent));
             }
@@ -609,6 +615,9 @@ impl<'a, E: Expression> Evaluator<'a, E> {
             Node::Ident(name) => ExprType::of(self.scope.read(name)?),
             Node::Literal(v) => ExprType::of(v),
             Node::Fill(_) | Node::Index { .. } => ExprType::unsigned(1),
+            Node::Call(PACKED_SELECT, [_, _, width]) => {
+                ExprType::unsigned(packed_element_width(width)?)
+            }
             Node::Call(name @ ("$signed" | "$unsigned"), args) => {
                 let (arg, sign) = sign_cast(name, args)?;
                 self.work.push(Work::FinishType(TypeOp::Sign(sign)));
@@ -894,12 +903,15 @@ impl<'a, E: Expression> Evaluator<'a, E> {
                 return Ok(());
             }
             Work::Resize(width) => self.pop().into_width(width),
-            Work::Index => {
+            Work::Index(width) => {
                 let index = self.pop();
                 let v = self.pop();
-                match index.to_u32_saturating_if_known() {
-                    Some(i) => v.index(i),
-                    None => unknown(1),
+                match index
+                    .to_zero_based_index()
+                    .and_then(|i| i.checked_mul(width))
+                {
+                    Some(i) => v.indexed_slice(i, width, true),
+                    None => unknown(width),
                 }
             }
             Work::Slice(width) => {
@@ -924,6 +936,16 @@ impl<'a, E: Expression> Evaluator<'a, E> {
         self.values.push(result);
         Ok(())
     }
+}
+
+/// Lowering stores the element width as a constant in both expression trees.
+fn packed_element_width(width: &impl Expression) -> Result<u32> {
+    if let Node::Literal(value) = width.node()
+        && let Some(width) = value.to_u32_if_known()
+    {
+        return Ok(width);
+    }
+    Err(Error::Parse("invalid packed element width".into()))
 }
 
 fn unknown(width: u32) -> Value4 {

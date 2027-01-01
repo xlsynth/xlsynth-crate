@@ -543,6 +543,74 @@ endmodule
 }
 
 #[test]
+fn packed_bit_and_element_reads_use_the_subscripts_own_signedness() {
+    let dut = r#"module m(input logic clk, input logic [3:0][3:0] d,
+    input logic signed [1:0] i, output wire b, output wire ub,
+    output wire [3:0] word, output wire [3:0] uword);
+  assign b = d[0][i];
+  assign ub = d[0][$unsigned(i)];
+  assign word = d[i];
+  assign uword = d[$unsigned(i)];
+endmodule
+"#;
+    let module = compile_pipeline_module(dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let source = SourceText::new(dut.to_owned());
+    // IEEE 1800-2023 §§7.4.5, 11.5.1 and 11.8.1. The same bits can
+    // address element 3 as unsigned or fall outside [3:0] as signed -1.
+    for (i, bit, unsigned_bit, word, unsigned_word) in [
+        ("00", "1", "1", "1001", "1001"),
+        ("01", "0", "0", "0011", "0011"),
+        ("10", "x", "0", "xxxx", "1100"),
+        ("11", "x", "1", "xxxx", "1010"),
+        ("0x", "x", "x", "xxxx", "xxxx"),
+        ("z1", "x", "x", "xxxx", "xxxx"),
+    ] {
+        let inputs = BTreeMap::from([
+            (
+                "d".into(),
+                vbits(16, Signedness::Unsigned, "1010110000111001"),
+            ),
+            ("i".into(), vbits(2, Signedness::Signed, i)),
+        ]);
+        let mut cov = CoverageCounters::default();
+        let out = eval_step_and_compare(&module, &plan, &inputs, "0", &source, &mut cov);
+        assert_eq!(
+            [&out["b"], &out["ub"], &out["word"], &out["uword"]],
+            [bit, unsigned_bit, word, unsigned_word],
+            "i={i}"
+        );
+    }
+}
+
+#[test]
+fn signed_unpacked_elements_keep_their_sign_as_subscripts() {
+    // IEEE 1800-2023 §§7.4.6 and 11.8.1. An unpacked element inherits
+    // signedness, while a packed bit-select on that element is unsigned.
+    let dut = r#"module m(input logic clk, input logic [1:0][3:0] d,
+    input logic signed [1:0] cols [0:0], input logic signed rows [0:0],
+    output wire b, output wire [3:0] word, output wire [3:0] by_bit);
+  assign b = d[0][cols[0]];
+  assign word = d[rows[0]];
+  assign by_bit = d[cols[0][0]];
+endmodule
+"#;
+    let module = compile_pipeline_module(dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let source = SourceText::new(dut.to_owned());
+    let inputs = BTreeMap::from([
+        ("d".into(), vbits(8, Signedness::Unsigned, "10101111")),
+        ("cols".into(), vbits(2, Signedness::Signed, "11")),
+        ("rows".into(), vbits(1, Signedness::Signed, "1")),
+    ]);
+    let mut cov = CoverageCounters::default();
+    let out = eval_step_and_compare(&module, &plan, &inputs, "0", &source, &mut cov);
+    assert_eq!(out["b"], "x");
+    assert_eq!(out["word"], "xxxx");
+    assert_eq!(out["by_bit"], "1010");
+}
+
+#[test]
 fn function_expr_ternary_unbased_unsized_rhs_matrix_tracks_outputs_and_counts() {
     let lhs_decls = ["logic [3:0]", "logic signed [3:0]"];
     let known_cases = [

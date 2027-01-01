@@ -19,6 +19,11 @@ use crate::sv_ast::Lhs;
 use crate::sv_ast::Span;
 use crate::sv_ast::Stmt;
 
+/// Internal call (array, subscript, element width). Its name cannot occur
+/// in source. Keep the original subscript intact until evaluation so its
+/// signedness survives lowering (IEEE 1800-2023 §§11.5.1 and 11.8.1).
+pub(crate) const PACKED_SELECT: &str = "$<packed-select>";
+
 fn dims_width(dims: &[u32]) -> Result<u32> {
     dims.iter().try_fold(1u32, |acc, dim| {
         acc.checked_mul(*dim)
@@ -207,17 +212,47 @@ fn spanned_index_chain(mut expr: &SpannedExpr) -> Option<(&str, usize)> {
     }
 }
 
-/// Return the number of bits selected by the last subscript. A single
-/// bit already uses the evaluator's ordinary index operation.
-fn element_width(name: &str, depth: usize, decls: &dyn DeclLookup) -> Result<u32> {
+/// Result type for selections that need more than an unsigned bit read.
+struct ElementSelect {
+    width: u32,
+    signed: bool,
+}
+
+impl ElementSelect {
+    /// Preserve signed unpacked elements even when used as subscripts.
+    fn lower<T>(
+        self,
+        array: T,
+        index: T,
+        literal: impl FnOnce(u32) -> T,
+        call: impl Fn(&str, Vec<T>) -> T,
+    ) -> T {
+        let element = call(PACKED_SELECT, vec![array, index, literal(self.width)]);
+        if self.signed {
+            call("$signed", vec![element])
+        } else {
+            element
+        }
+    }
+}
+
+/// The last unpacked subscript yields the declared element type. Further
+/// packed selections are unsigned (IEEE 1800-2023 §§7.4.6 and 11.8.1).
+fn element_select(
+    name: &str,
+    depth: usize,
+    decls: &dyn DeclLookup,
+) -> Result<Option<ElementSelect>> {
     let Some(info) = decls.get(name) else {
-        return Ok(1);
+        return Ok(None);
     };
     let dims = selection_dims(info);
     if depth > dims.len() {
         return Err(Error::Parse(format!("too many indices for `{name}`")));
     }
-    remaining_width_after(&dims, depth)
+    let width = remaining_width_after(&dims, depth)?;
+    let signed = depth == info.unpacked_dims.len() && info.signedness == Signedness::Signed;
+    Ok((width > 1 || signed).then_some(ElementSelect { width, signed }))
 }
 
 /// Lower one dimension at a time (IEEE 1800-2023 §§7.4.5 and 11.5.1).
@@ -238,16 +273,14 @@ pub(crate) fn rewrite_packed_expr(mut expr: Expr, decls: &dyn DeclLookup) -> Res
             }
         } else if let Expr::Index { expr, index } = node
             && let Some((name, depth)) = index_chain(expr)
+            && let Some(select) = element_select(name, depth + 1, decls)?
         {
-            let width = element_width(name, depth + 1, decls)?;
-            if width > 1 {
-                *node = Expr::IndexedSlice {
-                    expr: Box::new(expr.take()),
-                    base: Box::new(mul_expr(index.take(), width)),
-                    width: Box::new(literal_u32(width)),
-                    upward: true,
-                };
-            }
+            *node = select.lower(expr.take(), index.take(), literal_u32, |name, args| {
+                Expr::Call {
+                    name: name.into(),
+                    args,
+                }
+            });
         }
         Ok(())
     })?;
@@ -277,16 +310,20 @@ pub(crate) fn rewrite_packed_spanned_expr(
             }
         } else if let SpannedExprKind::Index { expr, index } = &mut node.kind
             && let Some((name, depth)) = spanned_index_chain(expr)
+            && let Some(select) = element_select(name, depth + 1, decls)?
         {
-            let width = element_width(name, depth + 1, decls)?;
-            if width > 1 {
-                node.kind = SpannedExprKind::IndexedSlice {
-                    expr: Box::new(expr.take()),
-                    base: Box::new(mul_expr_spanned(index.take(), width, span)),
-                    width: Box::new(literal_u32_spanned(width, span)),
-                    upward: true,
-                };
-            }
+            *node = select.lower(
+                expr.take(),
+                index.take(),
+                |width| literal_u32_spanned(width, span),
+                |name, args| SpannedExpr {
+                    span,
+                    kind: SpannedExprKind::Call {
+                        name: name.into(),
+                        args,
+                    },
+                },
+            );
         }
         Ok(())
     })?;

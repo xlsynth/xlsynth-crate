@@ -1167,6 +1167,23 @@ endmodule
 }
 
 #[test]
+fn negative_subscripts_do_not_write_the_corresponding_unsigned_bit_or_element() {
+    let rtl = r#"module writes(output wire [1:0][3:0] d);
+  assign d[1'b1] = 4'ha;
+  assign d[1'sb1] = 4'h0;
+  assign d[0][2'b11] = 1'b1;
+  assign d[0][2'sb11] = 1'b0;
+  assign d[0][2:0] = 3'b011;
+endmodule"#;
+    let module = compile_combo_module(rtl).unwrap();
+    // The invalid selects drive no bits, so they cannot overlap the
+    // unsigned selects during planning or overwrite them during evaluation.
+    let plan = plan_combo_eval(&module).unwrap();
+    let out = eval_combo(&module, &plan, &BTreeMap::new()).unwrap();
+    assert_eq!(out["d"].to_bit_string_msb_first(), "10101011");
+}
+
+#[test]
 fn oob_rhs_index_read_returns_x_for_bitvector() {
     let dut = r#"
 module oob_rhs_bitvector(
