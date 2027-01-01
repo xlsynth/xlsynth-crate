@@ -8,7 +8,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::IrValue;
-use crate::block_inline::collect_block_hierarchy;
+use crate::block_inline::{collect_block_hierarchy, qualified_assertion_label, qualified_path};
 use crate::ir::{
     Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
 };
@@ -186,17 +186,6 @@ impl Instance<'_> {
     }
 }
 
-/// Escaping each segment lets state files distinguish a literal dot from a
-/// hierarchy separator.
-fn qualified(path: &str, segment: &str) -> String {
-    let segment = segment.replace('$', "$$").replace('.', "$d");
-    if path.is_empty() {
-        segment
-    } else {
-        format!("{path}.{segment}")
-    }
-}
-
 /// Enumerates reachable instances in declaration preorder, allocating
 /// independent register slots. External blocks elaborate their behavioral
 /// model.
@@ -249,7 +238,7 @@ fn elaborate<'a>(
         }
         let clock = block.clock_port_name();
         for inst in block.instantiations.iter().rev() {
-            let child_path = qualified(&path, &inst.name);
+            let child_path = qualified_path(&path, &inst.name);
             let model = inst.referenced_block().ok_or_else(|| {
                 format!(
                     "unsupported extern instance '{child_path}' in block '{}'",
@@ -410,23 +399,12 @@ impl BlockEvalGraphBuilder<'_, '_> {
                 activate,
                 message,
                 label,
-            } => {
-                let site = if label.is_empty() {
-                    format!("node {}", node.text_id)
-                } else {
-                    label.clone()
-                };
-                Ok(NodePayload::Assert {
-                    token: inst.projected(*token),
-                    activate: inst.projected(*activate),
-                    message: message.clone(),
-                    label: if inst.path.is_empty() {
-                        site
-                    } else {
-                        format!("{}.{site}", inst.path)
-                    },
-                })
-            }
+            } => Ok(NodePayload::Assert {
+                token: inst.projected(*token),
+                activate: inst.projected(*activate),
+                message: message.clone(),
+                label: qualified_assertion_label(&inst.path, label, node.text_id),
+            }),
             payload => Ok(remap_payload_with(payload, |(_, dep)| inst.projected(dep))),
         }
     }
@@ -581,7 +559,7 @@ fn try_build_block_eval_graph<G: CycleBody>(
             }));
         } else {
             registers.extend(inst.block.registers.iter().map(|reg| BlockEvalField {
-                name: qualified(&inst.path, &reg.name),
+                name: qualified_path(&inst.path, &reg.name),
                 ty: reg.ty.clone(),
             }));
         }

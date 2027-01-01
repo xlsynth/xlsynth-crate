@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use xlsynth::vast_helpers::{RegisterDefinition, RegisterScope, Reset};
+use xlsynth_pir::block_cycles::schedule_for_packed_ports;
 use xlsynth_pir::block_inline::{
     HierarchySchedule, extract_modeled_block_hierarchy, inline_all_blocks_with_scheduling,
 };
@@ -28,7 +29,10 @@ use xlsynth_vast::{
 };
 
 use crate::stages::{ChildTimings, Stage, reconstruct_stages};
-use crate::{BlockCodegenError, BlockCodegenOptions, BlockCodegenOutput, Layout, SignalSource};
+use crate::{
+    AssertionProbe, BlockCodegenError, BlockCodegenOptions, BlockCodegenOutput, Layout,
+    ModuleSimulationSignals, SignalSource,
+};
 
 /// Holds a packed SystemVerilog value and its expression-inlining information.
 #[derive(Clone, Copy, Debug)]
@@ -150,6 +154,13 @@ pub(crate) struct BlockEmitter<'a, 'file> {
     pub(crate) current_stage: Option<usize>,
     /// Connections indexed by instance, then by child port.
     pub(crate) instance_connections: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+/// Selects which allocated signal names to retain after emitting each module.
+pub(crate) enum SignalNames<'a> {
+    None,
+    TopRegisters(&'a mut BTreeMap<String, String>),
+    Simulation(&'a mut BTreeMap<String, ModuleSimulationSignals>),
 }
 
 /// Use the same port set for alias allocation and declaration validation.
@@ -345,7 +356,7 @@ impl<'a> RtlAliases<'a> {
 pub(crate) fn emit_package(
     package: &Package,
     options: &BlockCodegenOptions,
-    mut top_register_names: Option<&mut BTreeMap<String, String>>,
+    mut signal_names: SignalNames<'_>,
     source_map: Option<&mut crate::SourceMap>,
 ) -> Result<BlockCodegenOutput, BlockCodegenError> {
     let mut source_map = source_map.map(|map| (SourceIndex::new(&map.sources), &mut map.signals));
@@ -419,16 +430,29 @@ pub(crate) fn emit_package(
         {
             emitter.record_sources(module_name, index, signals, sources);
         }
-        if block.name == top
-            && let Some(names) = top_register_names.take()
-        {
-            names.extend(
-                emitter
-                    .register_refs
-                    .into_iter()
-                    .map(|(name, signal)| (name, emitter.file.logic_ref_name(signal))),
-            );
-        }
+        let registers: &mut BTreeMap<_, _> = match &mut signal_names {
+            SignalNames::TopRegisters(names) if block.name == top => names,
+            SignalNames::Simulation(modules) => {
+                let signals = modules.entry(block.name.clone()).or_default();
+                signals.instance_names = block
+                    .instantiations
+                    .iter()
+                    .map(|instance| {
+                        let rtl_name = aliases.instance(&block.name, &instance.name);
+                        (instance.name.clone(), rtl_name.to_owned())
+                    })
+                    .collect();
+                signals.assertion_probes = emitter.emit_assertion_probes()?;
+                &mut signals.register_names
+            }
+            SignalNames::None | SignalNames::TopRegisters(_) => continue,
+        };
+        registers.extend(
+            emitter
+                .register_refs
+                .into_iter()
+                .map(|(name, signal)| (name, emitter.file.logic_ref_name(signal))),
+        );
     }
 
     Ok(BlockCodegenOutput {
@@ -651,16 +675,52 @@ pub fn flatten_block_for_codegen_with_limit(
     Ok(expanded)
 }
 
+/// Prepare a hierarchy from [`extract_modeled_block_hierarchy`] for a simulator
+/// that elaborates one copy per instance and schedules whole RTL signals.
+/// Expand calls once per definition. When unrolling maps or counted loops,
+/// charge the node budget for every elaborated instance.
+///
+/// Feedback across a packed tuple port may require inlining the whole
+/// hierarchy. In that case, child resets must connect directly to parent
+/// inputs and agree on the reset port, polarity and timing after inlining.
+/// This preparation handles tuple fields only. It does not resolve feedback
+/// through independent bit ranges of a single signal.
+pub fn prepare_block_for_simulation(
+    mut hierarchy: Package,
+    max_added_nodes: usize,
+) -> Result<Package, BlockCodegenError> {
+    for member in &mut hierarchy.members {
+        let PackageMember::Block(block) = member else {
+            continue;
+        };
+        block
+            .reject_inouts("RTL simulation")
+            .map_err(BlockCodegenError::InvalidBlock)?;
+        for instance in &mut block.instantiations {
+            if matches!(
+                instance.kind,
+                InstantiationKind::BehavioralExternBlock { .. }
+            ) {
+                // Simulate the linked model, including any state in its
+                // children.
+                instance.kind = InstantiationKind::Block;
+            }
+        }
+    }
+    let expanded = prepare_calls_for_codegen(hierarchy, None, true, max_added_nodes)?;
+    schedule_for_packed_ports(expanded).map_err(BlockCodegenError::InvalidBlock)
+}
+
 /// Charges each expanded definition for the copies it contributes to the RTL.
 fn prepare_calls_for_codegen(
     package: Package,
     explicit_top: Option<&str>,
-    flatten_instances: bool,
+    charge_per_instance: bool,
     max_added_nodes: usize,
 ) -> Result<Package, BlockCodegenError> {
     let top = select_top(&package, explicit_top)?;
     let blocks = blocks_in_dependency_order(&package, top)?;
-    let copies = if flatten_instances {
+    let copies = if charge_per_instance {
         let mut copies = BTreeMap::from([(top, 1usize)]);
         // Visit parents first so each child inherits the full multiplicity of
         // every enclosing instance. Saturation still exceeds the node budget.
@@ -871,6 +931,34 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         self.emit_outputs()?;
         self.emit_instantiations()?;
         Ok(())
+    }
+
+    /// Allocate probes last so they never displace ordinary RTL signals.
+    /// Walk the original node order, independent of emission or stage order.
+    fn emit_assertion_probes(&mut self) -> Result<Vec<AssertionProbe>, BlockCodegenError> {
+        let mut probes = Vec::new();
+        for (index, node) in self.block.nodes.iter().enumerate() {
+            let NodePayload::Assert { activate, .. } = &node.payload else {
+                continue;
+            };
+            let predicate = self.required_value(*activate)?.expr;
+            let name = self.unique_name(&format!("__assert_probe_{}", probes.len()));
+            let ty = self.bits_type(1)?;
+            let wire = self.file.add_wire(self.module, &name, &ty)?;
+            let assignment = self
+                .file
+                .make_continuous_assignment(&wire.to_expr(), &predicate);
+            self.file
+                .add_member_continuous_assignment(self.module, assignment);
+            probes.push(AssertionProbe {
+                node: NodeRef { index },
+                signal: name,
+            });
+        }
+        if !probes.is_empty() && self.options.layout == Layout::None {
+            self.file.hoist_module_declarations(self.module, 0);
+        }
+        Ok(probes)
     }
 
     /// Record a declaration or side effect when it is actually emitted. Inline

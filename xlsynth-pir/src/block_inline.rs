@@ -244,23 +244,55 @@ pub fn inline_all_blocks_with_scheduling(
 ) -> Result<(), String> {
     let schedule: fn(&mut Block, usize) -> Result<(), String> = match schedule {
         HierarchySchedule::WholeValues => |block, _| block.compact_and_toposort(),
-        HierarchySchedule::TupleFields => |block, mut max_text_id| {
-            schedule_with_tuple_fields(block, Block::compact_and_toposort, || {
-                allocate_node_id(&mut max_text_id)
-            })
-        },
+        HierarchySchedule::TupleFields => schedule_fields,
     };
     inline_and_schedule_blocks(pkg, schedule)
 }
 
-/// Restore operand order after one instance substitution. The second
-/// argument is the largest text ID already in use across the package.
-type ScheduleBlock<'a> = &'a mut dyn FnMut(&mut Block, usize) -> Result<(), String>;
+/// Project independent tuple fields when wiring a child into its parent.
+fn schedule_fields(block: &mut Block, mut max_text_id: usize) -> Result<(), String> {
+    schedule_with_tuple_fields(block, Block::compact_and_toposort, || {
+        allocate_node_id(&mut max_text_id)
+    })
+}
+
+/// Restore operand order and retain the original assertion sites for
+/// simulation.
+pub(crate) fn inline_for_packed_ports(pkg: &mut ir::Package) -> Result<(), String> {
+    inline_with_options(
+        pkg,
+        InlineOptions {
+            schedule: &mut schedule_fields,
+            qualify_assertions: true,
+        },
+    )
+}
+
+/// Per-substitution policies for scheduling and identifying assertion sites.
+struct InlineOptions<'a> {
+    /// The second argument is the largest text ID in the package.
+    schedule: &'a mut dyn FnMut(&mut Block, usize) -> Result<(), String>,
+    qualify_assertions: bool,
+}
 
 /// Share hierarchy substitution with passes that provide their own scheduler.
 pub(crate) fn inline_and_schedule_blocks(
     pkg: &mut ir::Package,
     mut schedule: impl FnMut(&mut Block, usize) -> Result<(), String>,
+) -> Result<(), String> {
+    inline_with_options(
+        pkg,
+        InlineOptions {
+            schedule: &mut schedule,
+            qualify_assertions: false,
+        },
+    )
+}
+
+/// Substitute leaves until only the selected top remains.
+fn inline_with_options(
+    pkg: &mut ir::Package,
+    mut options: InlineOptions<'_>,
 ) -> Result<(), String> {
     reject_reachable_opaque_extern_blocks(pkg, pkg.get_top_block().map(|top| top.name.as_str()))?;
     if let Some(top) = pkg.get_top_block() {
@@ -311,7 +343,7 @@ pub(crate) fn inline_and_schedule_blocks(
                 continue;
             }
             has_instantiations = true;
-            let inlined = inline_block_instantiations(pkg, &mut block, &mut schedule)?;
+            let inlined = inline_block_instantiations(pkg, &mut block, &mut options)?;
             if inlined {
                 pkg.replace_block(&name, block)?;
                 progress = true;
@@ -328,6 +360,31 @@ pub(crate) fn inline_and_schedule_blocks(
     }
     prune_to_single_top_block(pkg)?;
     Ok(())
+}
+
+/// Escaping each segment lets state files distinguish a literal dot from a
+/// hierarchy separator.
+pub fn qualified_path(path: &str, segment: &str) -> String {
+    let segment = segment.replace('$', "$$").replace('.', "$d");
+    if path.is_empty() {
+        segment
+    } else {
+        format!("{path}.{segment}")
+    }
+}
+
+/// Format the original assertion site even when simulation changes its node ID.
+pub fn qualified_assertion_label(path: &str, label: &str, node_id: usize) -> String {
+    let site = if label.is_empty() {
+        format!("node {node_id}")
+    } else {
+        label.to_owned()
+    };
+    if path.is_empty() {
+        site
+    } else {
+        format!("{path}.{site}")
+    }
 }
 
 /// Return logical registers for a verified hierarchy from
@@ -423,7 +480,7 @@ fn fixed_names(block: &Block) -> HashMap<String, usize> {
 fn inline_block_instantiations(
     pkg: &ir::Package,
     block: &mut Block,
-    schedule: ScheduleBlock<'_>,
+    options: &mut InlineOptions<'_>,
 ) -> Result<bool, String> {
     let mut inlined_any = false;
     let mut names = fixed_names(block);
@@ -462,7 +519,7 @@ fn inline_block_instantiations(
                 &callee,
                 package_max_id,
                 &mut names,
-                schedule,
+                options,
             )?;
             did_inline = true;
             inlined_any = true;
@@ -481,7 +538,7 @@ fn inline_single_instantiation(
     callee: &Block,
     package_max_id: usize,
     names: &mut HashMap<String, usize>,
-    schedule: ScheduleBlock<'_>,
+    options: &mut InlineOptions<'_>,
 ) -> Result<(), String> {
     let input_map = collect_instantiation_inputs(caller, inst_name)?;
     let output_map = collect_callee_outputs(callee)?;
@@ -574,7 +631,15 @@ fn inline_single_instantiation(
                         })
                     });
                 let mut new_payload = rewrite_register_payload(new_payload, &register_name_map);
-                if let NodePayload::Assert { label, .. } | NodePayload::Cover { label, .. } =
+                if options.qualify_assertions
+                    && let NodePayload::Assert { label, .. } = &mut new_payload
+                {
+                    *label = qualified_assertion_label(
+                        &qualified_path("", inst_name),
+                        label,
+                        node.text_id,
+                    );
+                } else if let NodePayload::Assert { label, .. } | NodePayload::Cover { label, .. } =
                     &mut new_payload
                     && !label.is_empty()
                 {
@@ -658,7 +723,8 @@ fn inline_single_instantiation(
     caller.instantiations.retain(|inst| inst.name != inst_name);
     caller.reset = reset;
 
-    schedule(caller, max_text_id).map_err(|e| format!("block_inline: compaction failed: {e}"))?;
+    (options.schedule)(caller, max_text_id)
+        .map_err(|e| format!("block_inline: compaction failed: {e}"))?;
     Ok(())
 }
 
