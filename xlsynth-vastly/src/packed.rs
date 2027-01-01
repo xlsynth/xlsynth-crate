@@ -19,6 +19,11 @@ use crate::sv_ast::Lhs;
 use crate::sv_ast::Span;
 use crate::sv_ast::Stmt;
 
+/// Internal call (array, subscript, element width). Its name cannot occur
+/// in source. Keep the original subscript intact until evaluation so its
+/// signedness survives lowering (IEEE 1800-2023 §§11.5.1 and 11.8.1).
+pub(crate) const PACKED_SELECT: &str = "$<packed-select>";
+
 fn dims_width(dims: &[u32]) -> Result<u32> {
     dims.iter().try_fold(1u32, |acc, dim| {
         acc.checked_mul(*dim)
@@ -76,30 +81,6 @@ fn scale_slice<T>(
         return (msb, lsb);
     }
     (add(mul(msb, stride), stride - 1), mul(lsb, stride))
-}
-
-/// The outermost index is popped off the syntax tree first, so consume the
-/// collected subscripts in reverse to pair them with declaration dimensions.
-fn build_linear_index<T, FMul, FAdd>(
-    indices: Vec<T>,
-    packed_dims: &[u32],
-    mut mul: FMul,
-    mut add: FAdd,
-) -> Result<T>
-where
-    FMul: FnMut(T, u32) -> T,
-    FAdd: FnMut(T, T) -> T,
-{
-    let mut acc: Option<T> = None;
-    for (dim_index, index) in indices.into_iter().rev().enumerate() {
-        let stride = stride_after(packed_dims, dim_index)?;
-        let term = mul(index, stride);
-        acc = Some(match acc {
-            Some(prev) => add(prev, term),
-            None => term,
-        });
-    }
-    acc.ok_or_else(|| Error::Parse("internal: empty packed index chain".to_string()))
 }
 
 fn checked_packed_offset(dims: &[u32], indices: &[u32]) -> Result<u32> {
@@ -164,37 +145,25 @@ fn literal_u32_spanned(value: u32, span: Span) -> SpannedExpr {
 /// Evaluate the subscript at its own width, then reserve enough high bits for
 /// the stride so an oversized index cannot wrap back into the array.
 fn mul_expr(index: Expr, factor: u32) -> Expr {
-    if factor == 1 {
-        Expr::Concat(vec![index])
-    } else {
-        Expr::Binary {
-            op: BinaryOp::Mul,
-            lhs: Box::new(Expr::Concat(vec![literal_u32(0), index])),
-            rhs: Box::new(literal_u32(factor)),
-        }
+    Expr::Binary {
+        op: BinaryOp::Mul,
+        lhs: Box::new(Expr::Concat(vec![literal_u32(0), index])),
+        rhs: Box::new(literal_u32(factor)),
     }
 }
 
 fn mul_expr_spanned(index: SpannedExpr, factor: u32, span: Span) -> SpannedExpr {
     let lhs = SpannedExpr {
         span: index.span,
-        kind: SpannedExprKind::Concat(if factor == 1 {
-            vec![index]
-        } else {
-            vec![literal_u32_spanned(0, span), index]
-        }),
+        kind: SpannedExprKind::Concat(vec![literal_u32_spanned(0, span), index]),
     };
-    if factor == 1 {
-        lhs
-    } else {
-        SpannedExpr {
-            span,
-            kind: SpannedExprKind::Binary {
-                op: BinaryOp::Mul,
-                lhs: Box::new(lhs),
-                rhs: Box::new(literal_u32_spanned(factor, span)),
-            },
-        }
+    SpannedExpr {
+        span,
+        kind: SpannedExprKind::Binary {
+            op: BinaryOp::Mul,
+            lhs: Box::new(lhs),
+            rhs: Box::new(literal_u32_spanned(factor, span)),
+        },
     }
 }
 
@@ -243,14 +212,37 @@ fn spanned_index_chain(mut expr: &SpannedExpr) -> Option<(&str, usize)> {
     }
 }
 
-/// Dimensions needed to turn a chain of array selections into one flat access.
-struct IndexLayout {
-    dims: Vec<u32>,
-    remaining_width: u32,
+/// Result type for selections that need more than an unsigned bit read.
+struct ElementSelect {
+    width: u32,
+    signed: bool,
 }
 
-/// Leave unknown identifiers and single bit-vector subscripts untouched.
-fn index_layout(name: &str, depth: usize, decls: &dyn DeclLookup) -> Result<Option<IndexLayout>> {
+impl ElementSelect {
+    /// Preserve signed unpacked elements even when used as subscripts.
+    fn lower<T>(
+        self,
+        array: T,
+        index: T,
+        literal: impl FnOnce(u32) -> T,
+        call: impl Fn(&str, Vec<T>) -> T,
+    ) -> T {
+        let element = call(PACKED_SELECT, vec![array, index, literal(self.width)]);
+        if self.signed {
+            call("$signed", vec![element])
+        } else {
+            element
+        }
+    }
+}
+
+/// The last unpacked subscript yields the declared element type. Further
+/// packed selections are unsigned (IEEE 1800-2023 §§7.4.6 and 11.8.1).
+fn element_select(
+    name: &str,
+    depth: usize,
+    decls: &dyn DeclLookup,
+) -> Result<Option<ElementSelect>> {
     let Some(info) = decls.get(name) else {
         return Ok(None);
     };
@@ -258,18 +250,15 @@ fn index_layout(name: &str, depth: usize, decls: &dyn DeclLookup) -> Result<Opti
     if depth > dims.len() {
         return Err(Error::Parse(format!("too many indices for `{name}`")));
     }
-    let remaining_width = remaining_width_after(&dims, depth)?;
-    if depth == 1 && remaining_width == 1 {
-        return Ok(None);
-    }
-    Ok(Some(IndexLayout {
-        dims,
-        remaining_width,
-    }))
+    let width = remaining_width_after(&dims, depth)?;
+    let signed = depth == info.unpacked_dims.len() && info.signedness == Signedness::Signed;
+    Ok((width > 1 || signed).then_some(ElementSelect { width, signed }))
 }
 
-/// Lower a whole selection before visiting its subscripts. This preserves the
-/// original dimension depth for slices and avoids cloning subscript trees.
+/// Lower one dimension at a time (IEEE 1800-2023 §§7.4.5 and 11.5.1).
+/// For `d[0][i]`, select row zero first so `i` cannot reach the next row.
+/// The pre-order visitor sees the original dimensions before lowering the
+/// operand of each selection.
 pub(crate) fn rewrite_packed_expr(mut expr: Expr, decls: &dyn DeclLookup) -> Result<Expr> {
     expr.try_visit_mut(|node| -> Result<()> {
         if let Expr::Slice { expr, msb, lsb } = node
@@ -282,37 +271,23 @@ pub(crate) fn rewrite_packed_expr(mut expr: Expr, decls: &dyn DeclLookup) -> Res
                     add_expr(a, literal_u32(n))
                 });
             }
-        } else if matches!(node, Expr::Index { .. })
-            && let Some((name, depth)) = index_chain(node)
-            && let Some(layout) = index_layout(name, depth, decls)?
+        } else if let Expr::Index { expr, index } = node
+            && let Some((name, depth)) = index_chain(expr)
+            && let Some(select) = element_select(name, depth + 1, decls)?
         {
-            let mut base = node.take();
-            let mut indices = Vec::with_capacity(depth);
-            while let Expr::Index { expr, index } = base {
-                indices.push(*index);
-                base = *expr;
-            }
-            let linear_index = build_linear_index(indices, &layout.dims, mul_expr, add_expr)?;
-            *node = if layout.remaining_width == 1 {
-                Expr::Index {
-                    expr: Box::new(base),
-                    index: Box::new(linear_index),
+            *node = select.lower(expr.take(), index.take(), literal_u32, |name, args| {
+                Expr::Call {
+                    name: name.into(),
+                    args,
                 }
-            } else {
-                Expr::IndexedSlice {
-                    expr: Box::new(base),
-                    base: Box::new(linear_index),
-                    width: Box::new(literal_u32(layout.remaining_width)),
-                    upward: true,
-                }
-            };
+            });
         }
         Ok(())
     })?;
     Ok(expr)
 }
 
-/// Flatten selections in the coverage tree, retaining each subscript's span.
+/// Keep the same dimension boundaries and subscript spans during coverage.
 pub(crate) fn rewrite_packed_spanned_expr(
     mut expr: SpannedExpr,
     decls: &dyn DeclLookup,
@@ -333,35 +308,22 @@ pub(crate) fn rewrite_packed_spanned_expr(
                     |a, n| add_expr_spanned(a, literal_u32_spanned(n, span), span),
                 );
             }
-        } else if matches!(node.kind, SpannedExprKind::Index { .. })
-            && let Some((name, depth)) = spanned_index_chain(node)
-            && let Some(layout) = index_layout(name, depth, decls)?
+        } else if let SpannedExprKind::Index { expr, index } = &mut node.kind
+            && let Some((name, depth)) = spanned_index_chain(expr)
+            && let Some(select) = element_select(name, depth + 1, decls)?
         {
-            let mut base = node.take();
-            let mut indices = Vec::with_capacity(depth);
-            while let SpannedExprKind::Index { expr, index } = base.kind {
-                indices.push(*index);
-                base = *expr;
-            }
-            let linear_index = build_linear_index(
-                indices,
-                &layout.dims,
-                |index, stride| mul_expr_spanned(index, stride, span),
-                |lhs, rhs| add_expr_spanned(lhs, rhs, span),
-            )?;
-            node.kind = if layout.remaining_width == 1 {
-                SpannedExprKind::Index {
-                    expr: Box::new(base),
-                    index: Box::new(linear_index),
-                }
-            } else {
-                SpannedExprKind::IndexedSlice {
-                    expr: Box::new(base),
-                    base: Box::new(linear_index),
-                    width: Box::new(literal_u32_spanned(layout.remaining_width, span)),
-                    upward: true,
-                }
-            };
+            *node = select.lower(
+                expr.take(),
+                index.take(),
+                |width| literal_u32_spanned(width, span),
+                |name, args| SpannedExpr {
+                    span,
+                    kind: SpannedExprKind::Call {
+                        name: name.into(),
+                        args,
+                    },
+                },
+            );
         }
         Ok(())
     })?;
@@ -370,7 +332,7 @@ pub(crate) fn rewrite_packed_spanned_expr(
 
 pub fn rewrite_packed_lhs(lhs: Lhs, decls: &BTreeMap<String, DeclInfo>) -> Result<Lhs> {
     match lhs {
-        Lhs::Ident(_) => Ok(lhs),
+        Lhs::Ident(_) | Lhs::OutOfBounds { .. } => Ok(lhs),
         Lhs::Index { base, index } => Ok(Lhs::Index {
             base,
             index: rewrite_packed_expr(index, decls)?,
@@ -401,8 +363,13 @@ pub fn rewrite_packed_lhs(lhs: Lhs, decls: &BTreeMap<String, DeclInfo>) -> Resul
                     |a, n| add_expr(a, literal_u32(n)),
                 )
             } else {
-                // Check each endpoint in its own dimension before flattening,
-                // so an invalid write cannot spill into an adjacent row.
+                // An invalid prefix selects no bits (IEEE 1800-2023 §§7.4.5
+                // and 11.5.1). Use row zero only to validate the endpoints
+                // and determine the RHS width in that case.
+                let in_bounds = packed_index_selection_if_in_bounds(info, &indices)?.is_some();
+                if !in_bounds {
+                    indices.fill(0);
+                }
                 let mut endpoint = |bound: &Expr| {
                     let index = eval_ast(bound, &crate::Env::new(), None)?
                         .to_u32_if_known()
@@ -416,7 +383,14 @@ pub fn rewrite_packed_lhs(lhs: Lhs, decls: &BTreeMap<String, DeclInfo>) -> Resul
                 };
                 let (hi, width) = endpoint(&msb)?;
                 let (lo, _) = endpoint(&lsb)?;
-                (literal_u32(hi + width - 1), literal_u32(lo))
+                let hi = hi + width - 1;
+                if !in_bounds {
+                    return Ok(Lhs::OutOfBounds {
+                        base,
+                        width: hi.checked_sub(lo).map(|n| n + 1),
+                    });
+                }
+                (literal_u32(hi), literal_u32(lo))
             };
             Ok(Lhs::Slice {
                 base,

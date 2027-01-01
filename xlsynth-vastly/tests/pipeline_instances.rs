@@ -498,6 +498,100 @@ endmodule
 }
 
 #[test]
+fn clocked_child_cannot_read_past_the_end_of_a_packed_row() {
+    let rtl = r#"module parent(input wire clk, input wire [2:0] i, output wire q);
+  leaf u(.clk(clk), .d(8'h10), .i(i), .q(q));
+endmodule
+module leaf(input wire clk, input wire [1:0][3:0] d, input wire [2:0] i, output logic q);
+  always_ff @(posedge clk) q <= d[0][i];
+endmodule
+"#;
+    let module = compile_pipeline_module_with_top(rtl, "parent").unwrap();
+    let mut runner = FixtureRunner::from_compiled(module).unwrap();
+    let i = runner.port_bindings().input("i").unwrap();
+    for (index, expected) in [(3, "0"), (4, "x"), (0, "0")] {
+        let edge = runner
+            .step_cycle_with_drive(&mut [], |drive| drive.set_u64(&i, index))
+            .unwrap();
+        assert_eq!(edge.outputs["q"].to_bit_string_msb_first(), expected);
+    }
+}
+
+#[test]
+fn clocked_part_select_write_respects_the_prefix_signedness() {
+    // IEEE 1800-2023 §§7.4.5, 11.5.1 and 11.8.1. Only the unsigned
+    // one-bit prefix addresses the high nibble.
+    let rtl = r#"module parent(input wire clk, input wire use_signed, output wire [7:0] q);
+  leaf u(.clk(clk), .use_signed(use_signed), .q(q));
+endmodule
+module leaf(input wire clk, input wire use_signed, output logic [1:0][3:0] q);
+  always_ff @(posedge clk) begin
+    q <= 8'h00;
+    if (use_signed) q[1'sb1][2:1] <= 2'b11;
+    else q[1'b1][2:1] <= 2'b11;
+  end
+endmodule
+"#;
+    let module = compile_pipeline_module_with_top(rtl, "parent").unwrap();
+    let mut runner = FixtureRunner::from_compiled(module).unwrap();
+    let select = runner.port_bindings().input("use_signed").unwrap();
+    for (signed, expected) in [(0, 0x60), (1, 0x00)] {
+        let edge = runner
+            .step_cycle_with_drive(&mut [], |drive| drive.set_u64(&select, signed))
+            .unwrap();
+        assert_eq!(edge.outputs["q"].to_u64_if_known(), Some(expected));
+    }
+}
+
+#[test]
+fn invalid_clocked_part_select_preserves_standalone_register_state() {
+    let rtl = r#"module m(input wire clk, output logic [1:0][3:0] q);
+  always_ff @(posedge clk) q[1'sb1][2:1] <= q[0][2:1];
+endmodule"#;
+    let module = compile_pipeline_module_with_top(rtl, "m").unwrap();
+    let block = &module.seqs[0];
+    let mut state = block.initial_state_x();
+    assert_eq!(block.step(&Env::new(), &state).unwrap(), state);
+    state.insert("q".into(), Value4::from_u64(8, Signedness::Unsigned, 0x06));
+    assert_eq!(block.step(&Env::new(), &state).unwrap(), state);
+}
+
+#[test]
+fn invalid_part_select_writes_do_not_hide_toggles_or_add_clock_dependencies() {
+    let rtl = r#"module m(input wire clk, input wire [7:0] a, output wire [1:0][3:0] d);
+  assign d = a;
+  assign d[1'sb1][2:1] = 2'b00;
+  assign d[1'sb1][3:2] = {clk, clk};
+endmodule"#;
+    let module = compile_pipeline_module_with_top(rtl, "m").unwrap();
+    let mut runner = FixtureRunner::new(&module).unwrap();
+    let a = runner.port_bindings().input("a").unwrap();
+    let mut stimulus = PipelineStimulus {
+        half_period: 1,
+        cycles: Vec::new(),
+    };
+    for value in [0, 0xff] {
+        let edge = runner
+            .step_cycle_with_drive(&mut [], |drive| drive.set_u64(&a, value))
+            .unwrap();
+        assert_eq!(edge.outputs["d"].to_u64_if_known(), Some(value));
+        stimulus.cycles.push(PipelineCycle {
+            inputs: edge.inputs,
+        });
+    }
+    let mut cov = CoverageCounters::default();
+    run_pipeline_and_collect_coverage(
+        &module,
+        &stimulus,
+        &State::new(),
+        &SourceText::new(rtl.into()),
+        &mut cov,
+    )
+    .unwrap();
+    assert_eq!(cov.toggle_counts["d"], [1; 8]);
+}
+
+#[test]
 fn clocked_casez_uses_one_width_for_selector_and_all_patterns() {
     let rtl = r#"module parent(input wire clk, input wire [1:0] d, output wire q, output wire carry);
   leaf u(.clk(clk), .d(d), .q(q), .carry(carry));

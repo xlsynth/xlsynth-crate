@@ -238,7 +238,7 @@ fn substitute_spanned_expr(expr: &SpannedExpr, substs: &BTreeMap<String, u32>) -
 
 fn substitute_lhs(lhs: &Lhs, substs: &BTreeMap<String, u32>) -> Lhs {
     match lhs {
-        Lhs::Ident(name) => Lhs::Ident(name.clone()),
+        Lhs::Ident(_) | Lhs::OutOfBounds { .. } => lhs.clone(),
         Lhs::Index { base, index } => Lhs::Index {
             base: base.clone(),
             index: substitute_expr(index, substs),

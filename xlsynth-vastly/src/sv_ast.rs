@@ -208,23 +208,37 @@ pub enum Lhs {
         msb: VExpr,
         lsb: VExpr,
     },
+    /// A statically invalid selection still provides a context for the RHS.
+    OutOfBounds {
+        base: String,
+        width: Option<u32>,
+    },
 }
 
 impl Lhs {
-    /// The signal written by a whole or partial assignment.
+    /// The signal named on the left-hand side, even for an invalid select.
     pub(crate) fn base(&self) -> &str {
         match self {
             Self::Ident(base)
             | Self::Index { base, .. }
             | Self::PackedIndex { base, .. }
-            | Self::Slice { base, .. } => base,
+            | Self::Slice { base, .. }
+            | Self::OutOfBounds { base, .. } => base,
+        }
+    }
+
+    /// A statically out-of-bounds write evaluates its RHS but drives no signal.
+    pub(crate) fn driven_base(&self) -> Option<&str> {
+        match self {
+            Self::OutOfBounds { .. } => None,
+            _ => Some(self.base()),
         }
     }
 
     /// Expressions read to select the destination of a partial write.
     pub(crate) fn selectors(&self) -> impl Iterator<Item = &VExpr> {
         let (indices, last): (&[VExpr], _) = match self {
-            Self::Ident(_) => (&[], None),
+            Self::Ident(_) | Self::OutOfBounds { .. } => (&[], None),
             Self::Index { index, .. } => (std::slice::from_ref(index), None),
             Self::PackedIndex { indices, .. } => (indices, None),
             Self::Slice { msb, lsb, .. } => (std::slice::from_ref(msb), Some(lsb)),

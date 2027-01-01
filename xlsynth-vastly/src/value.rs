@@ -138,6 +138,15 @@ impl Value4 {
         Some(known_u32_saturating(self))
     }
 
+    /// A signed negative subscript is outside every zero-based dimension.
+    /// Keep known out-of-bounds addresses distinct from X/Z for writes.
+    pub(crate) fn to_zero_based_index(&self) -> Option<u32> {
+        if self.signedness == Signedness::Signed && self.bits.last() == Some(&LogicBit::One) {
+            return self.is_all_known_01().then_some(u32::MAX);
+        }
+        self.to_u32_saturating_if_known()
+    }
+
     pub(crate) fn to_u32_if_known(&self) -> Option<u32> {
         if !self.is_all_known_01() {
             return None;
