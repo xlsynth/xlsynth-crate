@@ -78,30 +78,6 @@ fn scale_slice<T>(
     (add(mul(msb, stride), stride - 1), mul(lsb, stride))
 }
 
-/// The outermost index is popped off the syntax tree first, so consume the
-/// collected subscripts in reverse to pair them with declaration dimensions.
-fn build_linear_index<T, FMul, FAdd>(
-    indices: Vec<T>,
-    packed_dims: &[u32],
-    mut mul: FMul,
-    mut add: FAdd,
-) -> Result<T>
-where
-    FMul: FnMut(T, u32) -> T,
-    FAdd: FnMut(T, T) -> T,
-{
-    let mut acc: Option<T> = None;
-    for (dim_index, index) in indices.into_iter().rev().enumerate() {
-        let stride = stride_after(packed_dims, dim_index)?;
-        let term = mul(index, stride);
-        acc = Some(match acc {
-            Some(prev) => add(prev, term),
-            None => term,
-        });
-    }
-    acc.ok_or_else(|| Error::Parse("internal: empty packed index chain".to_string()))
-}
-
 fn checked_packed_offset(dims: &[u32], indices: &[u32]) -> Result<u32> {
     let mut offset = 0u32;
     for (dim_index, index) in indices.iter().copied().enumerate() {
@@ -164,37 +140,25 @@ fn literal_u32_spanned(value: u32, span: Span) -> SpannedExpr {
 /// Evaluate the subscript at its own width, then reserve enough high bits for
 /// the stride so an oversized index cannot wrap back into the array.
 fn mul_expr(index: Expr, factor: u32) -> Expr {
-    if factor == 1 {
-        Expr::Concat(vec![index])
-    } else {
-        Expr::Binary {
-            op: BinaryOp::Mul,
-            lhs: Box::new(Expr::Concat(vec![literal_u32(0), index])),
-            rhs: Box::new(literal_u32(factor)),
-        }
+    Expr::Binary {
+        op: BinaryOp::Mul,
+        lhs: Box::new(Expr::Concat(vec![literal_u32(0), index])),
+        rhs: Box::new(literal_u32(factor)),
     }
 }
 
 fn mul_expr_spanned(index: SpannedExpr, factor: u32, span: Span) -> SpannedExpr {
     let lhs = SpannedExpr {
         span: index.span,
-        kind: SpannedExprKind::Concat(if factor == 1 {
-            vec![index]
-        } else {
-            vec![literal_u32_spanned(0, span), index]
-        }),
+        kind: SpannedExprKind::Concat(vec![literal_u32_spanned(0, span), index]),
     };
-    if factor == 1 {
-        lhs
-    } else {
-        SpannedExpr {
-            span,
-            kind: SpannedExprKind::Binary {
-                op: BinaryOp::Mul,
-                lhs: Box::new(lhs),
-                rhs: Box::new(literal_u32_spanned(factor, span)),
-            },
-        }
+    SpannedExpr {
+        span,
+        kind: SpannedExprKind::Binary {
+            op: BinaryOp::Mul,
+            lhs: Box::new(lhs),
+            rhs: Box::new(literal_u32_spanned(factor, span)),
+        },
     }
 }
 
@@ -243,33 +207,23 @@ fn spanned_index_chain(mut expr: &SpannedExpr) -> Option<(&str, usize)> {
     }
 }
 
-/// Dimensions needed to turn a chain of array selections into one flat access.
-struct IndexLayout {
-    dims: Vec<u32>,
-    remaining_width: u32,
-}
-
-/// Leave unknown identifiers and single bit-vector subscripts untouched.
-fn index_layout(name: &str, depth: usize, decls: &dyn DeclLookup) -> Result<Option<IndexLayout>> {
+/// Return the number of bits selected by the last subscript. A single
+/// bit already uses the evaluator's ordinary index operation.
+fn element_width(name: &str, depth: usize, decls: &dyn DeclLookup) -> Result<u32> {
     let Some(info) = decls.get(name) else {
-        return Ok(None);
+        return Ok(1);
     };
     let dims = selection_dims(info);
     if depth > dims.len() {
         return Err(Error::Parse(format!("too many indices for `{name}`")));
     }
-    let remaining_width = remaining_width_after(&dims, depth)?;
-    if depth == 1 && remaining_width == 1 {
-        return Ok(None);
-    }
-    Ok(Some(IndexLayout {
-        dims,
-        remaining_width,
-    }))
+    remaining_width_after(&dims, depth)
 }
 
-/// Lower a whole selection before visiting its subscripts. This preserves the
-/// original dimension depth for slices and avoids cloning subscript trees.
+/// Lower one dimension at a time (IEEE 1800-2023 §§7.4.5 and 11.5.1).
+/// For `d[0][i]`, select row zero first so `i` cannot reach the next row.
+/// The pre-order visitor sees the original dimensions before lowering the
+/// operand of each selection.
 pub(crate) fn rewrite_packed_expr(mut expr: Expr, decls: &dyn DeclLookup) -> Result<Expr> {
     expr.try_visit_mut(|node| -> Result<()> {
         if let Expr::Slice { expr, msb, lsb } = node
@@ -282,37 +236,25 @@ pub(crate) fn rewrite_packed_expr(mut expr: Expr, decls: &dyn DeclLookup) -> Res
                     add_expr(a, literal_u32(n))
                 });
             }
-        } else if matches!(node, Expr::Index { .. })
-            && let Some((name, depth)) = index_chain(node)
-            && let Some(layout) = index_layout(name, depth, decls)?
+        } else if let Expr::Index { expr, index } = node
+            && let Some((name, depth)) = index_chain(expr)
         {
-            let mut base = node.take();
-            let mut indices = Vec::with_capacity(depth);
-            while let Expr::Index { expr, index } = base {
-                indices.push(*index);
-                base = *expr;
-            }
-            let linear_index = build_linear_index(indices, &layout.dims, mul_expr, add_expr)?;
-            *node = if layout.remaining_width == 1 {
-                Expr::Index {
-                    expr: Box::new(base),
-                    index: Box::new(linear_index),
-                }
-            } else {
-                Expr::IndexedSlice {
-                    expr: Box::new(base),
-                    base: Box::new(linear_index),
-                    width: Box::new(literal_u32(layout.remaining_width)),
+            let width = element_width(name, depth + 1, decls)?;
+            if width > 1 {
+                *node = Expr::IndexedSlice {
+                    expr: Box::new(expr.take()),
+                    base: Box::new(mul_expr(index.take(), width)),
+                    width: Box::new(literal_u32(width)),
                     upward: true,
-                }
-            };
+                };
+            }
         }
         Ok(())
     })?;
     Ok(expr)
 }
 
-/// Flatten selections in the coverage tree, retaining each subscript's span.
+/// Keep the same dimension boundaries and subscript spans during coverage.
 pub(crate) fn rewrite_packed_spanned_expr(
     mut expr: SpannedExpr,
     decls: &dyn DeclLookup,
@@ -333,35 +275,18 @@ pub(crate) fn rewrite_packed_spanned_expr(
                     |a, n| add_expr_spanned(a, literal_u32_spanned(n, span), span),
                 );
             }
-        } else if matches!(node.kind, SpannedExprKind::Index { .. })
-            && let Some((name, depth)) = spanned_index_chain(node)
-            && let Some(layout) = index_layout(name, depth, decls)?
+        } else if let SpannedExprKind::Index { expr, index } = &mut node.kind
+            && let Some((name, depth)) = spanned_index_chain(expr)
         {
-            let mut base = node.take();
-            let mut indices = Vec::with_capacity(depth);
-            while let SpannedExprKind::Index { expr, index } = base.kind {
-                indices.push(*index);
-                base = *expr;
-            }
-            let linear_index = build_linear_index(
-                indices,
-                &layout.dims,
-                |index, stride| mul_expr_spanned(index, stride, span),
-                |lhs, rhs| add_expr_spanned(lhs, rhs, span),
-            )?;
-            node.kind = if layout.remaining_width == 1 {
-                SpannedExprKind::Index {
-                    expr: Box::new(base),
-                    index: Box::new(linear_index),
-                }
-            } else {
-                SpannedExprKind::IndexedSlice {
-                    expr: Box::new(base),
-                    base: Box::new(linear_index),
-                    width: Box::new(literal_u32_spanned(layout.remaining_width, span)),
+            let width = element_width(name, depth + 1, decls)?;
+            if width > 1 {
+                node.kind = SpannedExprKind::IndexedSlice {
+                    expr: Box::new(expr.take()),
+                    base: Box::new(mul_expr_spanned(index.take(), width, span)),
+                    width: Box::new(literal_u32_spanned(width, span)),
                     upward: true,
-                }
-            };
+                };
+            }
         }
         Ok(())
     })?;

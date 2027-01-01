@@ -500,6 +500,49 @@ fn function_expr_packed_index_matches_plain_eval_in_coverage_mode() {
 }
 
 #[test]
+fn packed_reads_check_each_subscript_before_selecting_a_bit_or_word() {
+    let dut = r#"module m(input logic clk, input logic [1:0][3:0] d,
+    input logic [1:0][1:0][1:0] words, input logic [2:0] i,
+    output wire b, output wire [1:0] word, output wire nested);
+  function automatic logic [2:0] column(input logic [2:0] n);
+    begin
+      column = n;
+    end
+  endfunction
+  assign b = d[0][column(i)];
+  assign word = words[0][i];
+  assign nested = words[0][i][0];
+endmodule
+"#;
+    let module = compile_pipeline_module(dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let source = SourceText::new(dut.to_owned());
+    // IEEE 1800-2023 §§7.4.5 and 11.5.1. An invalid inner subscript
+    // cannot read the next row, even if the flat offset is in bounds.
+    for (index, bit, word, nested) in [
+        ("000", "0", "01", "1"),
+        ("001", "0", "10", "0"),
+        ("010", "0", "xx", "x"),
+        ("011", "1", "xx", "x"),
+        ("100", "x", "xx", "x"),
+        ("00x", "x", "xx", "x"),
+        ("0z0", "x", "xx", "x"),
+    ] {
+        let inputs = BTreeMap::from([
+            ("d".into(), vbits(8, Signedness::Unsigned, "00011000")),
+            ("words".into(), vbits(8, Signedness::Unsigned, "11111001")),
+            ("i".into(), vbits(3, Signedness::Unsigned, index)),
+        ]);
+        let mut cov = CoverageCounters::default();
+        let out = eval_step_and_compare(&module, &plan, &inputs, "0", &source, &mut cov);
+        assert_eq!(out["b"], bit, "i={index}");
+        assert_eq!(out["word"], word, "i={index}");
+        assert_eq!(out["nested"], nested, "i={index}");
+        assert_eq!(cov.function_calls["column"], 1);
+    }
+}
+
+#[test]
 fn function_expr_ternary_unbased_unsized_rhs_matrix_tracks_outputs_and_counts() {
     let lhs_decls = ["logic [3:0]", "logic signed [3:0]"];
     let known_cases = [

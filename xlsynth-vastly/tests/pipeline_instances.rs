@@ -498,6 +498,26 @@ endmodule
 }
 
 #[test]
+fn clocked_child_cannot_read_past_the_end_of_a_packed_row() {
+    let rtl = r#"module parent(input wire clk, input wire [2:0] i, output wire q);
+  leaf u(.clk(clk), .d(8'h10), .i(i), .q(q));
+endmodule
+module leaf(input wire clk, input wire [1:0][3:0] d, input wire [2:0] i, output logic q);
+  always_ff @(posedge clk) q <= d[0][i];
+endmodule
+"#;
+    let module = compile_pipeline_module_with_top(rtl, "parent").unwrap();
+    let mut runner = FixtureRunner::from_compiled(module).unwrap();
+    let i = runner.port_bindings().input("i").unwrap();
+    for (index, expected) in [(3, "0"), (4, "x"), (0, "0")] {
+        let edge = runner
+            .step_cycle_with_drive(&mut [], |drive| drive.set_u64(&i, index))
+            .unwrap();
+        assert_eq!(edge.outputs["q"].to_bit_string_msb_first(), expected);
+    }
+}
+
+#[test]
 fn clocked_casez_uses_one_width_for_selector_and_all_patterns() {
     let rtl = r#"module parent(input wire clk, input wire [1:0] d, output wire q, output wire carry);
   leaf u(.clk(clk), .d(d), .q(q), .carry(carry));
