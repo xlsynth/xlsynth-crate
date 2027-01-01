@@ -140,6 +140,11 @@ fn delay_shift_reg_shifts_the_new_load() -> Result<(), Box<dyn std::error::Error
 }
 
 #[test]
+fn delay_skew_clocked_announcements() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests_at_path(xlsynth_bx_stdlib::delay_skew_block_path())
+}
+
+#[test]
 fn delay_valid_nr_clocked_bubbles() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests_at_path(xlsynth_bx_stdlib::delay_valid_nr_block_path())
 }

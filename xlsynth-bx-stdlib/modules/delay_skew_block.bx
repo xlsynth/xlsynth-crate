@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub struct Output<W: u32> {
+    out_valid_next: bool,
+    out: bits[W],
+}
+
+// The announcement is live. Its payload arrives one rising edge later.
+// Before the first valid edge, the payload register is uninitialized.
+pub block br_delay_skew<W: u32>(clk, in_valid: bool, in: bits[W]) -> Output<W> {
+    const_assert!(W >= 1);
+    reg data: bits[W];
+    if in_valid {
+        data := in;
+    }
+    let ports = Output<W> { out_valid_next: in_valid, out: data };
+    assert!(ports.out_valid_next == in_valid, "valid_follows_input");
+    ports
+}
+
+#[test]
+block consecutive_words_then_bubbles() {
+    reg valid: bool;
+    reg data: u8;
+    let ports = br_delay_skew(valid, data);
+
+    valid := true;
+    data := u8:0x12;
+    assert_eq(ports.out_valid_next, true);
+    tick!();
+    data := u8:0x34;
+    assert_eq(ports.out_valid_next, true);
+    assert_eq(ports.out, u8:0x12);
+    tick!();
+
+    // A low announcement does not invalidate the word just delivered.
+    valid := false;
+    data := u8:0x56;
+    assert_eq(ports.out_valid_next, false);
+    assert_eq(ports.out, u8:0x34);
+    tick!();
+    data := u8:0x78;
+    tick!();
+    valid := true;
+    assert_eq(ports.out_valid_next, true);
+    assert_eq(ports.out, u8:0x34);
+    tick!();
+    assert_eq(ports.out, u8:0x78);
+}
+
+#[invariant]
+block live_from_power_up(clk, valid: bool, data: u1) -> bool {
+    let ports = br_delay_skew(valid, data);
+    ports.out_valid_next == valid
+}
+
+// Only the checker takes an initial edge. Neither register resets, so that
+// first edge must also capture a valid word or hold the arbitrary old word.
+#[invariant]
+block capture_or_hold(clk, rst, valid: bool, data: u40) -> bool {
+    let ports = br_delay_skew(valid, data);
+    reg expected: u40;
+    expected := if valid { data } else { ports.out };
+    ports.out == expected && ports.out_valid_next == valid
+}
