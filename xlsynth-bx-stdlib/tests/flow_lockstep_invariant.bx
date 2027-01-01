@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_fork_lockstep_block::br_flow_fork_lockstep;
+use flow_join_lockstep_block::br_flow_join_lockstep;
+
+#[invariant]
+block single_lane(clk, valid: bool, ready: bool) -> bool {
+    let fork = br_flow_fork_lockstep(valid, ready);
+    let join = br_flow_join_lockstep(valid, ready);
+    fork.push_ready == ready && fork.pop_valid == valid &&
+    join.push_ready == ready && join.pop_valid == valid
+}
+
+// Connect the fork directly to the join. Every intermediate lane must see
+// the endpoint handshake, including valid during stalls and ready while idle.
+block roundtrip<N: u32>(clk, valid: bool, ready: bool) -> bool {
+    let link_ready: bits[N];
+    let fork = br_flow_fork_lockstep<N>(valid, link_ready);
+    let join = br_flow_join_lockstep<N>(fork.pop_valid, ready);
+    link_ready = join.push_ready;
+    for (i, ok): (u32, bool) in 0..N {
+        ok && fork.pop_valid[i+:u1] == valid && link_ready[i+:u1] == ready
+    }(fork.push_ready == ready && join.pop_valid == valid)
+}
+
+#[invariant]
+block three_lanes(clk, valid: bool, ready: bool) -> bool {
+    let ok = roundtrip<3>(valid, ready);
+    ok
+}
+
+#[invariant]
+block eight_lanes(clk, valid: bool, ready: bool) -> bool {
+    let ok = roundtrip<8>(valid, ready);
+    ok
+}

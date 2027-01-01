@@ -196,6 +196,14 @@ fn flow_fork_quickchecks_prove() {
 }
 
 #[test]
+fn flow_fork_lockstep_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_bx_stdlib::flow_fork_lockstep_path(),
+        &[xlsynth_bx_stdlib::modules_dir()],
+    );
+}
+
+#[test]
 fn flow_fork_select_multihot_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_bx_stdlib::flow_fork_select_multihot_path(),
@@ -362,6 +370,14 @@ fn weighted_flow_mux_handshake_and_arbitration_prove() {
 fn flow_join_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_bx_stdlib::flow_join_path(),
+        &[xlsynth_bx_stdlib::modules_dir()],
+    );
+}
+
+#[test]
+fn flow_join_lockstep_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_bx_stdlib::flow_join_lockstep_path(),
         &[xlsynth_bx_stdlib::modules_dir()],
     );
 }

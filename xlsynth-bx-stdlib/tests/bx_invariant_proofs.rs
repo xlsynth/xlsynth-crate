@@ -238,6 +238,15 @@ fn credit_receiver_conserves_credits_and_forwards_all_flows() -> Result<(), Box<
 }
 
 #[test]
+fn flow_lockstep_fork_and_join_preserve_the_handshake() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_lockstep_invariant",
+        &["single_lane", "three_lanes", "eight_lanes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn flow_fork_select_multihot_pending_delivers_exactly_once() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "flow_fork_select_multihot_pending_invariant",

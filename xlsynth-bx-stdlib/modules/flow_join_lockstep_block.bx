@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_join_lockstep;
+
+// Broadcast ready even while idle. The caller must keep all push_valid
+// bits equal. Bedrock uses clock and reset only for assertions.
+#[allow(combinational_block)]
+pub block br_flow_join_lockstep<N: u32 = {1}>
+    (clk, push_valid: bits[N], pop_ready: bool) -> flow_join_lockstep::Output<N> {
+    flow_join_lockstep::flow_join_lockstep<N>(push_valid, pop_ready)
+}

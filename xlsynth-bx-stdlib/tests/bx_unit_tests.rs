@@ -64,6 +64,11 @@ fn multi_xfer_reg_fwd_preserves_partial_batches() -> Result<(), Box<dyn std::err
 }
 
 #[test]
+fn flow_lockstep_handshakes() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests("flow_lockstep_test")
+}
+
+#[test]
 fn flow_fork_select_multihot_pending_handshakes() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests("flow_fork_select_multihot_pending_test")
 }

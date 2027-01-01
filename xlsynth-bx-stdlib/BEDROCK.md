@@ -2,7 +2,7 @@
 
 Use the [component catalog](README.md) to find a block or function. This guide describes how the ports behave, what callers must guarantee and which properties the [tests](tests) check. Some ports cover only a subset of the RTL parameters. The [FIFO staging buffer](#fifo-staging-buffer) intentionally differs from Bedrock to preserve word order.
 
-- [Arbitration](#arbitration) · [Flow registers and buffers](#flow-registers-and-buffers) · [Flow width conversion](#flow-width-conversion) · [Flow demultiplexers](#flow-demultiplexers) · [Flow multiplexers](#flow-multiplexers) · [Flow crossbars](#flow-crossbars) · [Credits](#credits)
+- [Arbitration](#arbitration) · [Flow registers and buffers](#flow-registers-and-buffers) · [Flow width conversion](#flow-width-conversion) · [Lockstep forks and joins](#lockstep-forks-and-joins) · [Flow demultiplexers](#flow-demultiplexers) · [Flow multiplexers](#flow-multiplexers) · [Flow crossbars](#flow-crossbars) · [Credits](#credits)
 - [FIFOs](#fifos) · [RAM](#ram) · [CSR routing](#csr-routing) · [CSR memory interface](#csr-memory-interface) · [Trackers](#trackers)
 - [Counters and delays](#counters-and-delays) · [Error detection and correction](#error-detection-and-correction) · [Combinational DSLX ports](#combinational-dslx-ports)
 - [Four-state RTL comparisons](#comparing-dslx-routines-with-four-state-rtl) · [Migrating reset-taking DSLX calls](#migrating-reset-taking-dslx-calls)
@@ -141,6 +141,15 @@ On a packet's final word, `push_last_dont_care_count` tells the serializer to sk
 The [DSLX contracts](tests/flow_serdes_contract.x) and [BX invariants](tests/flow_serdes_invariant.bx) check each direction independently. The [round-trip proof](tests/flow_serdes_roundtrip.bx) connects the blocks directly with matching widths and order. Both BX proofs cover ratios 1, 3 and 4 in both orders. Under arbitrary downstream stalls, the two wide handshakes coincide and the reconstructed word preserves every meaningful bit, metadata and packet boundary.
 
 **Idle ready is different on the two sides.** The serializer computes `push_ready` from the slice index, downstream readiness, `push_last` and the count, even when `push_valid` is low. The [`prove_validity!` checks](tests/flow_serdes_validity.bx) let all idle payload fields vary and compare serializer readiness only on valid offers. With last and count held equal, even idle readiness is independent of data and metadata. Deserializer readiness agrees unconditionally after reset.
+
+## Lockstep forks and joins
+
+**The caller guarantees lockstep.** These blocks route handshake signals without storing state or carrying data. Use the [ordinary fork or join](#forks-joins-and-valves) when the lanes can disagree. The lane count `N` must be positive and defaults to one.
+
+- [`br_flow_fork_lockstep<N>`](modules/flow_fork_lockstep_block.bx) requires all `pop_ready` bits to agree every cycle. The [fork](modules/flow_fork_lockstep.x) returns `pop_ready[0]` as `push_ready` and broadcasts `push_valid` to every consumer, even when all are stalled.
+- [`br_flow_join_lockstep<N>`](modules/flow_join_lockstep_block.bx) requires all `push_valid` bits to agree every cycle. The [join](modules/flow_join_lockstep.x) forwards `push_valid[0]` as `pop_valid` and broadcasts `pop_ready` to every producer, even when all are idle.
+
+The [round-trip proof](tests/flow_lockstep_invariant.bx) connects a fork directly to a join and checks the handshake at both ends and on every intermediate lane. One [clocked example](tests/flow_lockstep_test.bx) deliberately breaks lockstep: with `push_valid` high and `pop_ready = 0b001`, the fork reports acceptance even though only lane zero transfers. Bedrock uses clock and reset only for assertions. BX does not check lane agreement at runtime.
 
 ## Flow demultiplexers
 

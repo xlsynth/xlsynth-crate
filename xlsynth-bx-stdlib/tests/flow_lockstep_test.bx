@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_fork_lockstep_block::br_flow_fork_lockstep;
+use flow_join_lockstep_block::br_flow_join_lockstep;
+
+block link(clk, valid: bool, ready: bool) -> ((bool, bool), (u3, u3)) {
+    let link_ready: u3;
+    let fork = br_flow_fork_lockstep<3>(valid, link_ready);
+    let join = br_flow_join_lockstep<3>(fork.pop_valid, ready);
+    link_ready = join.push_ready;
+    ((fork.push_ready, join.pop_valid), (fork.pop_valid, link_ready))
+}
+
+#[test]
+block stall_transfer_and_idle() {
+    reg valid: bool;
+    reg ready: bool;
+    let (endpoints, lanes) = link(valid, ready);
+
+    valid := true;
+    ready := false;
+    assert_eq(endpoints, (false, true));
+    assert_eq(lanes, (0b111, 0b000));
+    tick!();
+
+    ready := true;
+    assert_eq(endpoints, (true, true));
+    assert_eq(lanes, (0b111, 0b111));
+    tick!();
+
+    valid := false;
+    assert_eq(endpoints, (true, false));
+    assert_eq(lanes, (0b000, 0b111));
+}
+
+// Deliberately violate the caller contract to check which wire the RTL uses.
+#[test]
+block lane_zero_not_all_or_any() {
+    reg lanes: u3;
+    let fork = br_flow_fork_lockstep<3>(true, lanes);
+    let join = br_flow_join_lockstep<3>(lanes, true);
+    lanes := 0b001;
+    assert_eq((fork.push_ready, fork.pop_valid), (true, 0b111));
+    assert_eq((join.push_ready, join.pop_valid), (0b111, true));
+    tick!();
+    lanes := 0b110;
+    assert_eq((fork.push_ready, fork.pop_valid), (false, 0b111));
+    assert_eq((join.push_ready, join.pop_valid), (0b111, false));
+}
