@@ -8,6 +8,7 @@ pub mod aot;
 mod batch;
 mod call_abi;
 mod function_inlining;
+mod fused_graph;
 mod guarded_updates;
 mod in_place_analysis;
 mod literals;
@@ -40,13 +41,14 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataId, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use guarded_updates::GuardedUpdates;
+use fused_graph::{FusedGraph, FusedOp};
 use literals::LiteralPool;
 use optimize::optimize_package_for_jit;
 use target_lexicon::{OperatingSystem, Triple, Vendor};
 use thiserror::Error;
 use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
-use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
+#[cfg(test)]
+use xlsynth_pir::ir_utils::operands;
 use xlsynth_pir::{IrBits, IrValue};
 pub use xlsynth_pir_compiler_runtime::{
     AssertionFailure, AssumptionFailure, AssumptionFailureKind, CompiledEntrypoint,
@@ -479,12 +481,11 @@ impl<'a> Body<'a> {
 
 /// Per-function lowering work prepared before native code emission.
 struct PlannedFunction<'a> {
-    function: Body<'a>,
+    graph: FusedGraph<'a>,
     param_layouts: Vec<NativeValueLayout>,
     result_layout: NativeValueLayout,
     abi: CallAbi,
     order: Vec<NodeRef>,
-    guards: GuardedUpdates,
     scratch_plan: ScratchPlan,
     event_sites: HashMap<NodeRef, u32>,
 }
@@ -1200,11 +1201,11 @@ fn plan_reachable_functions<'a>(
                 emits_events.insert(function_name);
             }
         }
-        let (order, guards) = reachable_scheduled_order(function, policy)?;
+        let (order, graph) = reachable_scheduled_order(function, policy)?;
         for node_ref in &order {
-            NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
+            NativeValueLayout::from_type(&graph.get_node(*node_ref).ty)?;
         }
-        let mut scratch_plan = ScratchPlan::for_function(function, &order, &guards, &plans)?;
+        let mut scratch_plan = ScratchPlan::for_function(&graph, &order, &plans)?;
         scratch_byte_count = align_up(scratch_byte_count, scratch_plan.alignment)?;
         let scratch_base = scratch_byte_count;
         scratch_byte_count = scratch_byte_count
@@ -1239,12 +1240,11 @@ fn plan_reachable_functions<'a>(
             CompilerError::Backend(format!("invalid call ABI for {function_name}: {reason}"))
         })?;
         let plan = PlannedFunction {
-            function,
+            graph,
             param_layouts,
             result_layout,
             abi,
             order,
-            guards,
             scratch_plan,
             event_sites,
         };
@@ -2028,28 +2028,26 @@ struct TraceScratchPlan {
 impl ScratchPlan {
     /// Assigns reusable native scratch slots for materialized intermediates.
     fn for_function(
-        body: Body<'_>,
+        graph: &FusedGraph<'_>,
         order: &[NodeRef],
-        guards: &GuardedUpdates,
         callees: &HashMap<String, PlannedFunction<'_>>,
     ) -> Result<Self, CompilerError> {
-        let function = &*body;
         let mut byte_count = 0;
         let mut alignment = 1;
         let (gate_zero_offset, gate_zero_byte_count) =
-            reserve_gate_zero_storage(function, order, &mut byte_count, &mut alignment)?;
+            reserve_gate_zero_storage(graph, order, &mut byte_count, &mut alignment)?;
         let mut call_sites = HashMap::new();
         let mut counted_for_sites = HashMap::new();
         let mut trace_sites = HashMap::new();
         let mut runtime_scalar_offsets = HashMap::new();
         let mut runtime_temporary_offsets = [None; 2];
         for node_ref in order {
-            let NodePayload::Trace { operands, .. } = &function.get_node(*node_ref).payload else {
+            let NodePayload::Trace { operands, .. } = &graph.get_node(*node_ref).payload else {
                 continue;
             };
             let mut scalar_operand_offsets = Vec::with_capacity(operands.len());
             for operand in operands {
-                let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
+                let layout = NativeValueLayout::from_type(&graph.get_node(*operand).ty)?;
                 if matches!(layout, NativeValueLayout::Scalar(_)) {
                     byte_count = align_up(byte_count, layout.alignment())?;
                     scalar_operand_offsets.push(Some(byte_count));
@@ -2078,10 +2076,10 @@ impl ScratchPlan {
                 },
             );
         }
-        if function_uses_runtime_bits_callback(function, order)? {
+        if function_uses_runtime_bits_callback(graph, order)? {
             for node_ref in order {
                 let NativeValueLayout::Scalar(_) =
-                    NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?
+                    NativeValueLayout::from_type(&graph.get_node(*node_ref).ty)?
                 else {
                     continue;
                 };
@@ -2111,7 +2109,7 @@ impl ScratchPlan {
         // intermediates below. Memo entries live outside all temporaries.
         let arg_base = byte_count;
         for node_ref in order {
-            let operands = match &function.get_node(*node_ref).payload {
+            let operands = match &graph.get_node(*node_ref).payload {
                 NodePayload::Invoke { operands, to_apply } => {
                     let abi = &callees[to_apply].abi;
                     if !abi.native().uses_pointer_table() {
@@ -2132,7 +2130,7 @@ impl ScratchPlan {
             let mut arg_end = arg_base;
             let mut scalar_operand_offsets = Vec::with_capacity(operands.len());
             for operand in operands {
-                let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
+                let layout = NativeValueLayout::from_type(&graph.get_node(*operand).ty)?;
                 let offset =
                     if matches!(layout, NativeValueLayout::Scalar(_)) && layout.byte_count() != 0 {
                         Some(reserve_scratch_region(
@@ -2177,7 +2175,7 @@ impl ScratchPlan {
                 },
             );
         }
-        let reuse_plan = in_place_analysis::analyze(body, order, guards, &call_sites)?;
+        let reuse_plan = in_place_analysis::analyze(graph, order, &call_sites)?;
         let scratch_allocator::Assignment { offsets, reuse } = scratch_allocator::assign(
             order,
             reuse_plan,
@@ -2190,7 +2188,7 @@ impl ScratchPlan {
                 body,
                 invariant_args,
                 ..
-            } = &function.get_node(*node_ref).payload
+            } = &graph.get_node(*node_ref).payload
             else {
                 continue;
             };
@@ -2210,7 +2208,7 @@ impl ScratchPlan {
                     "counted_for induction scratch size overflow",
                 )?)
             };
-            let result_layout = NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
+            let result_layout = NativeValueLayout::from_type(&graph.get_node(*node_ref).ty)?;
             let carry_offset = if result_layout.byte_count() == 0 {
                 None
             } else {
@@ -2224,7 +2222,7 @@ impl ScratchPlan {
             };
             let mut scalar_operand_offsets = Vec::with_capacity(invariant_args.len());
             for operand in invariant_args {
-                let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
+                let layout = NativeValueLayout::from_type(&graph.get_node(*operand).ty)?;
                 let offset =
                     if matches!(layout, NativeValueLayout::Scalar(_)) && layout.byte_count() != 0 {
                         Some(reserve_scratch_region(
@@ -2396,7 +2394,7 @@ fn aliased_storage_operands(payload: &NodePayload) -> Vec<NodeRef> {
 
 /// Reserves one shared zero buffer used by memory-backed gate views.
 fn reserve_gate_zero_storage(
-    function: &ir::NodeGraph,
+    graph: &FusedGraph<'_>,
     order: &[NodeRef],
     byte_count: &mut usize,
     alignment: &mut usize,
@@ -2404,7 +2402,7 @@ fn reserve_gate_zero_storage(
     let mut gate_zero_byte_count = 0usize;
     let mut gate_zero_alignment = 1usize;
     for node_ref in order {
-        let node = function.get_node(*node_ref);
+        let node = graph.get_node(*node_ref);
         if !matches!(node.payload, NodePayload::Binop(Binop::Gate, _, _)) {
             continue;
         }
@@ -2655,65 +2653,14 @@ fn append_event_metadata(
     Ok(site_ids)
 }
 
-/// Follow function returns or block stores, plus effects in either body.
-fn reachable_scheduled_order(
-    body: Body<'_>,
+/// Schedule the same selected operations that allocation and emission see.
+fn reachable_scheduled_order<'a>(
+    body: Body<'a>,
     schedule: NodeSchedule,
-) -> Result<(Vec<NodeRef>, GuardedUpdates), CompilerError> {
-    let function = &*body;
-    let return_node = body.return_node();
-    if matches!(body, Body::Function(_)) && return_node.is_none() {
-        return Err(CompilerError::InvalidFunction(format!(
-            "function '{}' has no return node",
-            function.name
-        )));
-    }
-    let mut stack: Vec<_> = body.roots().collect();
-    stack.extend(
-        function
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| is_observable_effect_root(&node.payload))
-            .map(|(index, _)| NodeRef { index }),
-    );
-    let roots = stack.clone();
-    let mut reachable = vec![false; function.nodes.len()];
-    let mut shared = vec![false; function.nodes.len()];
-    while let Some(node_ref) = stack.pop() {
-        if node_ref.index >= function.nodes.len() {
-            return Err(CompilerError::InvalidFunction(format!(
-                "node reference {} is out of bounds",
-                node_ref.index
-            )));
-        }
-        if reachable[node_ref.index] {
-            shared[node_ref.index] = true;
-        } else {
-            reachable[node_ref.index] = true;
-            stack.extend(operands(&function.get_node(node_ref).payload));
-        }
-    }
-    // ScalarOnly preserves the original ordering of independent events.
-    let guards = if matches!(schedule, NodeSchedule::ScalarOnly) {
-        GuardedUpdates::default()
-    } else {
-        GuardedUpdates::find(function, &reachable, &shared)
-    };
-    // Recompute reachability once on the fused graph. This drops absorbed
-    // reads and selects only when no other user or result needs them.
-    if !guards.is_empty() {
-        reachable.fill(false);
-        stack.extend(roots);
-        while let Some(r) = stack.pop() {
-            if !reachable[r.index] {
-                reachable[r.index] = true;
-                stack.extend(guards.operands(r, guards.node(function, r)));
-            }
-        }
-    }
-    let order = scheduler::schedule(body, &reachable, &guards, schedule)?;
-    Ok((order, guards))
+) -> Result<(Vec<NodeRef>, FusedGraph<'a>), CompilerError> {
+    let (graph, initial) = FusedGraph::build(body, schedule)?;
+    let order = scheduler::schedule(&graph, initial, schedule)?;
+    Ok((order, graph))
 }
 
 #[cfg(test)]
@@ -2823,7 +2770,7 @@ fn lower_function(
     literals: &mut LiteralPool,
     builder: &mut FunctionBuilder<'_>,
 ) -> Result<(), CompilerError> {
-    let body = plan.function;
+    let body = plan.graph.body;
     let order = &plan.order;
     let scratch_plan = &plan.scratch_plan;
     let event_sites = &plan.event_sites;
@@ -2867,16 +2814,19 @@ fn lower_function(
     let mut values = vec![None; function.nodes.len()];
 
     for node_ref in order {
-        let node = plan.guards.node(function, *node_ref);
-        let guard = if let Some(write) = plan.guards.get(*node_ref) {
-            let pred = scalar_value_for(builder, &mut values, write.predicate)?;
-            Some(if write.when_true {
-                pred
-            } else {
-                builder.ins().icmp_imm(IntCC::Equal, pred, 0)
-            })
-        } else {
-            None
+        // Both write forms use the ordinary array or bit-slice emitter.
+        // Only the memory update is conditional.
+        let (node, guard) = match plan.graph.op(*node_ref) {
+            FusedOp::Pir => (function.get_node(*node_ref), None),
+            FusedOp::GuardedUpdate(write) => {
+                let pred = scalar_value_for(builder, &mut values, write.predicate)?;
+                let enabled = if write.when_true {
+                    pred
+                } else {
+                    builder.ins().icmp_imm(IntCC::Equal, pred, 0)
+                };
+                (&write.node, Some(enabled))
+            }
         };
         let layout = NativeValueLayout::from_type(&node.ty)?;
         // Give materializing operations their first destination directly.
@@ -4578,11 +4528,11 @@ fn use_limb_multiply(function: &ir::NodeGraph, node: &ir::Node) -> bool {
 
 /// Returns whether lowering needs scratch storage for a runtime bits callback.
 fn function_uses_runtime_bits_callback(
-    function: &ir::NodeGraph,
+    graph: &FusedGraph<'_>,
     order: &[NodeRef],
 ) -> Result<bool, CompilerError> {
     for node_ref in order {
-        let node = function.get_node(*node_ref);
+        let node = graph.get_node(*node_ref);
         let may_call_runtime = matches!(
             &node.payload,
             NodePayload::Binop(
@@ -4598,15 +4548,15 @@ fn function_uses_runtime_bits_callback(
                 _
             )
         );
-        if !may_call_runtime || use_limb_multiply(function, node) {
+        if !may_call_runtime || use_limb_multiply(&graph.body, node) {
             continue;
         }
         let result_layout = NativeValueLayout::from_type(&node.ty)?;
         if layout_contains_wide_bits(&result_layout) {
             return Ok(true);
         }
-        for operand in operands(&node.payload) {
-            let operand_layout = NativeValueLayout::from_type(&function.get_node(operand).ty)?;
+        for operand in graph.operands(*node_ref) {
+            let operand_layout = NativeValueLayout::from_type(&graph.get_node(operand).ty)?;
             if layout_contains_wide_bits(&operand_layout) {
                 return Ok(true);
             }

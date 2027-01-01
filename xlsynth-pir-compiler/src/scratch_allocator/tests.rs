@@ -632,10 +632,23 @@ top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> 
             let plan = &planned.plans["f"];
             assert_eq!(planned.scratch_byte_count, bytes);
             let mut reuse = Vec::new();
+            let mut scheduled = std::collections::HashSet::new();
             for &n in &plan.order {
                 let id = body.get_node(n).text_id;
                 assert!(!matches!(id, 8 | 10 | 13 | 14), "unfused node {id}");
-                assert_eq!(plan.guards.get(n).is_some(), matches!(id, 9 | 11));
+                assert_eq!(plan.graph.op(n).is_fused(), matches!(id, 9 | 11));
+                // Every effective operand, including the predicate, must
+                // precede its user. Neither spelling needs the hold read.
+                let args = plan.graph.operands(n);
+                for arg in &args {
+                    assert!(scheduled.contains(arg), "missing dependency for {id}");
+                }
+                scheduled.insert(n);
+                if id == 9 {
+                    let mut ids: Vec<_> = args.iter().map(|&r| body.get_node(r).text_id).collect();
+                    ids.sort_unstable();
+                    assert_eq!(ids, [2, 3, 5, 7]);
+                }
                 if let Some(&source) = plan.scratch_plan.reuse.get(&n) {
                     reuse.push((id, body.get_node(source).text_id));
                 }
@@ -683,6 +696,7 @@ top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8][2], bits[8][2]) {
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     let plan = &planned.plans["f"];
     assert!(plan.order.iter().any(|&n| body.get_node(n).text_id == 6));
+    assert!(!plan.graph.has_fusions());
     assert!(plan.scratch_plan.reuse.is_empty());
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
     for p in [false, true] {
@@ -726,7 +740,7 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[8] id=3, j: bits[8] id=4, p: 
     let body = Body::Function(f);
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     let plan = &planned.plans["f"];
-    assert!(plan.order.iter().all(|&n| plan.guards.get(n).is_none()));
+    assert!(plan.order.iter().all(|&n| !plan.graph.op(n).is_fused()));
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
     for p in [false, true] {
         let args = [
@@ -766,7 +780,7 @@ top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8], bits[8][2]) {
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     let plan = &planned.plans["f"];
     assert!(plan.order.iter().any(|&n| body.get_node(n).text_id == 5));
-    assert!(plan.order.iter().any(|&n| plan.guards.get(n).is_some()));
+    assert!(plan.order.iter().any(|&n| plan.graph.op(n).is_fused()));
     assert!(plan.scratch_plan.reuse.is_empty());
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
     for p in [false, true] {
@@ -795,7 +809,7 @@ top fn f(x: bits[137] id=1, i: bits[65] id=2, p: bits[1] id=3, v: bits[71] id=4)
     let body = Body::Function(f);
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::PressureAware)?;
     let plan = &planned.plans["f"];
-    assert!(plan.guards.get(f.ret_node_ref.unwrap()).is_some());
+    assert!(plan.graph.op(f.ret_node_ref.unwrap()).is_fused());
     assert_eq!(planned.scratch_byte_count, 0);
     let compiler =
         PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::PressureAware)?;
