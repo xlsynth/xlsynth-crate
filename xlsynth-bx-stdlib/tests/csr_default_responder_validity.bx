@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use csr_default_responder_block::{Output, br_csr_default_responder};
+
+// An idle request's fields may change independently. Observe all response
+// bits, including idle read data and any response to the preceding request.
+pub block idle_request(clk, valid: bool, write: bool, addr: u16, data: u64, strb: u8,
+                       privileged: bool, secure: bool, abort: bool) -> Output<64> {
+    let response = br_csr_default_responder<16, 64>(
+        valid, write, addr, data, strb, privileged, secure, abort);
+    response
+}
+
+prove_validity!(idle_request, {
+    write when valid,
+    addr when valid,
+    data when valid,
+    strb when valid,
+    privileged when valid,
+    secure when valid,
+    abort when valid,
+});

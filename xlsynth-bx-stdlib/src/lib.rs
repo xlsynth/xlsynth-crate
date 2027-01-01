@@ -85,6 +85,7 @@ library_sources! {
     "credit_receiver_block.bx" => CREDIT_RECEIVER_BLOCK_BX, credit_receiver_block_path;
     "credit_sender.x" => CREDIT_SENDER_DSLX, credit_sender_path;
     "credit_sender_block.bx" => CREDIT_SENDER_BLOCK_BX, credit_sender_block_path;
+    "csr_default_responder_block.bx" => CSR_DEFAULT_RESPONDER_BLOCK_BX, csr_default_responder_block_path;
     "csr_demux.x" => CSR_DEMUX_DSLX, csr_demux_path;
     "csr_demux_block.bx" => CSR_DEMUX_BLOCK_BX, csr_demux_block_path;
     "csr_mem_interface.x" => CSR_MEM_INTERFACE_DSLX, csr_mem_interface_path;

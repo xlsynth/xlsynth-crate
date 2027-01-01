@@ -16,6 +16,24 @@ use xlsynth_bx::{
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 
 #[test]
+fn csr_default_responder_tracks_requests_across_reset() -> Result<(), Box<dyn Error>> {
+    prove_invariants_at_path(
+        xlsynth_bx_stdlib::csr_default_responder_block_path(),
+        &["response_history"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn csr_default_responder_ignores_idle_request_fields() -> Result<(), Box<dyn Error>> {
+    prove_validity(
+        "csr_default_responder_validity",
+        &["idle_request"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn csr_demux_conserves_transactions_across_retimed_paths() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "csr_demux_invariant",

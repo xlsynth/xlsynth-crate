@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub struct Output<C: u32> {
+    resp_valid: bool,
+    resp_rdata: bits[C],
+    resp_slverr: bool,
+    resp_decerr: bool,
+}
+
+// Default SCB target for unmapped addresses. Only req_valid is sampled:
+// even an abort cannot withdraw a pending response. Synchronous reset
+// clears the register at the edge, not the currently visible response.
+pub block br_csr_default_responder<A: u32 = {1}, C: u32 = {32}>
+    (clk, req_valid: bool, req_write: bool, req_addr: bits[A], req_wdata: bits[C],
+     req_wstrb: bits[C / 8], req_privileged: bool, req_secure: bool, req_abort: bool) -> Output<C> {
+    const_assert!(A >= 1 && (C == 32 || C == 64));
+    reg valid: bool = false;
+    valid := req_valid;
+
+    let response = Output<C> {
+        resp_valid: valid,
+        resp_rdata: 0,
+        resp_slverr: false,
+        resp_decerr: valid,
+    };
+    assert!(response.resp_valid == response.resp_decerr, "decode_error_iff_valid");
+    assert!(!response.resp_slverr && response.resp_rdata == 0, "no_slave_error_or_data");
+    response
+}
+
+// Compare every output, even when idle or on a new reset. Vary every
+// request field freely, including abort, independently of request validity.
+#[invariant]
+block response_history(clk, rst, request: bool, write: bool, addr: u16, data: u64, strb: u8,
+                       privileged: bool, secure: bool, abort: bool) -> bool {
+    reg expected: bool;
+    expected := request && !rst;
+    let narrow = br_csr_default_responder(
+        request, write, addr as u1, data as u32, strb as u4, privileged, secure, abort);
+    let wide = br_csr_default_responder<16, 64>(
+        request, write, addr, data, strb, privileged, secure, abort);
+    narrow.resp_valid == expected && narrow.resp_decerr == expected &&
+    !narrow.resp_slverr && narrow.resp_rdata == 0 &&
+    wide.resp_valid == expected && wide.resp_decerr == expected &&
+    !wide.resp_slverr && wide.resp_rdata == 0
+}
+
+#[test]
+block abort_does_not_cancel_a_decode_error() {
+    reg request: bool;
+    reg abort: bool;
+    let response = br_csr_default_responder(request, false, 0, 0, 0, false, false, abort);
+    tick!(rst: true);
+    request := true;
+    abort := false;
+    assert_eq(response.resp_valid, false);
+    tick!();
+    request := false;
+    abort := true;
+    assert_eq((response.resp_valid, response.resp_decerr, response.resp_slverr, response.resp_rdata),
+              (true, true, false, u32:0));
+    tick!();
+    assert_eq((response.resp_valid, response.resp_decerr), (false, false));
+}
