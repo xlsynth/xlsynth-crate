@@ -1,26 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Prepare the flat RTL fixture and bind its physical signals to BX test state.
+//! Bind BX test state and assertions to the signals of each RTL instance.
 
 use std::collections::BTreeMap;
 
 use xlsynth_codegen::{
-    BlockCodegenOptions, emit_system_verilog_with_register_names,
-    flatten_block_for_codegen_with_limit,
+    BlockCodegenOptions, ModuleSimulationSignals, emit_system_verilog_for_simulation,
+    prepare_block_for_simulation,
 };
 use xlsynth_pir::IrValue;
-use xlsynth_pir::ir::{self, Block, NaryOp, Node, NodePayload, NodeRef, Package, Type};
-use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
+use xlsynth_pir::block_inline::{
+    extract_modeled_block_hierarchy, hierarchy_registers, qualified_assertion_label, qualified_path,
+};
+use xlsynth_pir::ir::{self, NodePayload, Package, PackageMember, Type};
 use xlsynth_pir::ir_value_utils::{
     flatten_ir_value_to_lsb0_bits_for_type, ir_value_from_lsb0_bits_with_layout,
 };
 use xlsynth_vastly::{
     DriveContext, FixtureRunner, InputPortHandle, LogicBit, Signedness, Value4,
-    compile_pipeline_module_without_spans,
+    compile_pipeline_module_with_top_without_spans,
 };
 
 use super::trial_hierarchy::check_layout;
 use super::{ExecutionError, ir_assertion_diagnostic};
+use crate::lower::block_assertions::bypass_assertion_traces;
 
 /// One typed stimulus input and its current drive. Zero-width inputs have no
 /// corresponding RTL port.
@@ -29,18 +32,17 @@ struct Input {
     drive: Option<(InputPortHandle, Value4)>,
 }
 
-/// Connects a flattened PIR register to its packed RTL signal. A zero-width
+/// Connects a logical PIR register to its packed RTL signal. A zero-width
 /// register participates in the IR state without requiring an RTL signal.
 struct Register {
     ty: Type,
     rtl_name: Option<String>,
 }
 
-/// A simulation-only output packing each assertion predicate into one bit.
-struct AssertionProbes {
-    port: String,
-    /// Failure message for each bit, starting at bit zero.
-    diagnostics: Vec<String>,
+/// One instance's predicate sampled just before the active edge.
+struct AssertionProbe {
+    signal: String,
+    diagnostic: String,
 }
 
 /// A settled output or the four-state diagnostic for an unknown observation.
@@ -57,7 +59,7 @@ pub(super) struct Simulation {
     inputs: BTreeMap<String, Input>,
     registers: BTreeMap<String, Register>,
     outputs: Vec<(String, Type)>,
-    assertion_probes: Option<AssertionProbes>,
+    assertion_probes: Vec<AssertionProbe>,
     /// Physical reset port and its inactive level, if the block declares one.
     reset: Option<(String, bool)>,
     settled: Option<BTreeMap<String, Value4>>,
@@ -69,32 +71,30 @@ impl Simulation {
         top: &str,
         max_added_nodes: usize,
     ) -> Result<Self, String> {
-        Self::compile_rtl(package, top, max_added_nodes, None)
+        let hierarchy = extract_modeled_block_hierarchy(package, top)?;
+        let package =
+            prepare_block_for_simulation(hierarchy, max_added_nodes).map_err(|e| e.to_string())?;
+        // Check the expansion budget before allocating state for every
+        // instance.
+        let registers = hierarchy_registers(&package)?;
+        Self::from_prepared(package, &registers)
     }
 
-    /// Use the same RTL lowering for concrete and X runs. The physical
-    /// register names can depend on labels introduced by RTL call expansion.
+    /// Use the same physical register bindings for concrete and X trials.
     pub(super) fn for_trials(
-        package: &Package,
-        top: &str,
+        hierarchy: Package,
         max_added_nodes: usize,
         registers: &[ir::Register],
     ) -> Result<Self, String> {
-        Self::compile_rtl(package, top, max_added_nodes, Some(registers))
+        let package =
+            prepare_block_for_simulation(hierarchy, max_added_nodes).map_err(|e| e.to_string())?;
+        Self::from_prepared(package, registers)
     }
 
-    /// Only the RTL backend needs a single module with loops and calls
-    /// expanded.
-    fn compile_rtl(
-        package: &Package,
-        top: &str,
-        max_added_nodes: usize,
-        registers: Option<&[ir::Register]>,
-    ) -> Result<Self, String> {
-        let mut package = flatten_block_for_codegen_with_limit(package, top, max_added_nodes)
-            .map_err(|e| e.to_string())?;
-        let max_id = package_max_emitted_node_id(&package);
-        let block = package.get_block_mut(top).ok_or("missing test block")?;
+    /// Compile the named top and bind its elaborated state to the trial layout.
+    fn from_prepared(mut package: Package, registers: &[ir::Register]) -> Result<Self, String> {
+        prepare_simulation_nodes(&mut package)?;
+        let block = package.get_top_block().ok_or("missing test block")?;
         let outputs = block
             .output_ports()
             .map(|port| {
@@ -104,36 +104,8 @@ impl Simulation {
                 )
             })
             .collect();
-        // RTL emission can omit clamping for marked accesses. Ask for ordinary
-        // array semantics in the expanded simulation block only.
-        for node in &mut block.nodes {
-            if let NodePayload::ArrayIndex {
-                assumed_in_bounds, ..
-            }
-            | NodePayload::ArrayUpdate {
-                assumed_in_bounds, ..
-            } = &mut node.payload
-            {
-                *assumed_in_bounds = false;
-            }
-        }
-        let assertion_probes = add_assertion_probes(block, max_id)?;
-        let block = package.get_block(top).ok_or("missing inlined test block")?;
         let reset = block.reset.as_ref();
-        if reset.is_some_and(|r| r.asynchronous)
-            && block.nodes.iter().any(|node| {
-                matches!(node.payload, NodePayload::RegisterWrite { arg, reset: Some(_), .. }
-                    if block.get_node_ty(arg).bit_count() != 0)
-            })
-        {
-            return Err("BX test simulation does not support asynchronous reset".to_owned());
-        }
-        // RTL simulation allocates storage for internal signals as well as
-        // the inputs the test drives and the outputs it samples.
-        for node in &block.nodes {
-            crate::typed::check_value_materialization(&node.ty)?;
-        }
-        let rtl = emit_system_verilog_with_register_names(
+        let rtl = emit_system_verilog_for_simulation(
             &package,
             &BlockCodegenOptions {
                 emit_sv_types: false,
@@ -142,9 +114,10 @@ impl Simulation {
             },
         )
         .map_err(|e| e.to_string())?;
-        let module = compile_pipeline_module_without_spans(&rtl.system_verilog)
-            .map_err(|e| format!("could not compile test RTL: {e:?}"))?;
-        let runner = FixtureRunner::new(&module).map_err(|e| format!("{e:?}"))?;
+        let module =
+            compile_pipeline_module_with_top_without_spans(&rtl.system_verilog, &block.name)
+                .map_err(|e| format!("could not compile test RTL: {e:?}"))?;
+        let runner = FixtureRunner::from_compiled(module).map_err(|e| format!("{e:?}"))?;
         let mut inputs = BTreeMap::new();
         for port in block.input_ports() {
             let name = block.port_name(port);
@@ -177,36 +150,13 @@ impl Simulation {
                 },
             );
         }
-        let mut rtl_names = rtl.top_register_names;
-        let logical = registers.unwrap_or(&block.registers);
-        check_layout(logical, block.registers.iter().map(|r| &r.ty))?;
-        let registers = block
-            .registers
-            .iter()
-            .zip(logical)
-            .map(|(reg, slot)| {
-                let rtl_name = rtl_names.remove(&reg.name);
-                if reg.ty.bit_count() != 0 && rtl_name.is_none() {
-                    return Err(format!(
-                        "test RTL has no signal for register '{}'",
-                        reg.name
-                    ));
-                }
-                Ok((
-                    slot.name.clone(),
-                    Register {
-                        ty: reg.ty.clone(),
-                        rtl_name,
-                    },
-                ))
-            })
-            .collect::<Result<_, String>>()?;
+        let bindings = SimulationBindings::resolve(&package, &rtl.modules, registers)?;
         Ok(Self {
             runner,
             inputs,
-            registers,
+            registers: bindings.registers,
             outputs,
-            assertion_probes,
+            assertion_probes: bindings.assertion_probes,
             reset: reset.map(|r| (block.port_name(r.port).to_owned(), r.active_low)),
             settled: None,
         })
@@ -288,21 +238,17 @@ impl Simulation {
             .step_cycle_with_drive(&mut [], |ctx| apply_drives(&self.inputs, ctx))
             .map_err(|e| format!("test clock edge failed: {e:?}"))?;
         self.settled = Some(edge.outputs);
-        if let Some(probes) = &self.assertion_probes
-            && self.reset.as_ref().is_none_or(|(port, inactive)| {
-                edge.inputs[port].to_u64_if_known() == Some(u64::from(*inactive))
-            })
-        {
-            let values = edge
-                .pre_outputs
-                .get(&probes.port)
-                .ok_or_else(|| format!("test RTL has no assertion probe '{}'", probes.port))?;
-            if let Some(index) = values
-                .bits_lsb_first()
-                .iter()
-                .position(|bit| *bit == LogicBit::Zero)
-            {
-                return Err(ExecutionError::Assertion(probes.diagnostics[index].clone()));
+        if self.reset.as_ref().is_none_or(|(port, inactive)| {
+            edge.inputs[port].to_u64_if_known() == Some(u64::from(*inactive))
+        }) {
+            for probe in &self.assertion_probes {
+                let value = edge
+                    .pre_outputs
+                    .get(&probe.signal)
+                    .ok_or_else(|| format!("test RTL has no assertion probe '{}'", probe.signal))?;
+                if value.bit(0) == LogicBit::Zero {
+                    return Err(ExecutionError::Assertion(probe.diagnostic.clone()));
+                }
             }
         }
         Ok(())
@@ -396,51 +342,121 @@ impl super::backends::ConcreteCircuit for Simulation {
     }
 }
 
-/// Exposes assertion predicates on the private simulation module. Vastly
-/// samples these just before ticking, as the emitted SystemVerilog does.
-fn add_assertion_probes(
-    block: &mut Block,
-    max_id: usize,
-) -> Result<Option<AssertionProbes>, String> {
-    let (mut predicates, diagnostics): (Vec<_>, Vec<_>) = block
-        .nodes
-        .iter()
-        .filter_map(|node| match &node.payload {
-            NodePayload::Assert {
-                activate,
-                label,
-                message,
-                ..
-            } => Some((*activate, ir_assertion_diagnostic(label, message))),
-            _ => None,
-        })
-        .unzip();
-    if predicates.is_empty() {
-        return Ok(None);
+/// Apply the test runner's reset, size and array semantics to every emitted
+/// definition, including linked models and expanded helper bodies.
+fn prepare_simulation_nodes(package: &mut Package) -> Result<(), String> {
+    for member in &mut package.members {
+        let PackageMember::Block(block) = member else {
+            continue;
+        };
+        if block.reset.as_ref().is_some_and(|r| r.asynchronous)
+            && block.nodes.iter().any(|node| {
+                matches!(node.payload, NodePayload::RegisterWrite { arg, reset: Some(_), .. }
+                    if block.get_node_ty(arg).bit_count() != 0)
+            })
+        {
+            return Err("BX test simulation does not support asynchronous reset".to_owned());
+        }
+        // FixtureRunner observes assertion predicates and does not consume
+        // displays. A clockless linked child would emit an unsupported always
+        // @(*).
+        if block.clock_port_name().is_none() {
+            bypass_assertion_traces(block);
+        }
+        for node in &mut block.nodes {
+            crate::typed::check_value_materialization(&node.ty)?;
+            // Simulation must clamp even when production RTL omits the check.
+            if let NodePayload::ArrayIndex {
+                assumed_in_bounds, ..
+            }
+            | NodePayload::ArrayUpdate {
+                assumed_in_bounds, ..
+            } = &mut node.payload
+            {
+                *assumed_in_bounds = false;
+            }
+        }
     }
+    Ok(())
+}
 
-    let occupied = block.occupied_names();
-    let port = (0usize..)
-        .map(|i| format!("__bx_assert_probe_{i}"))
-        .find(|name| !occupied.contains(name))
-        .ok_or("no available probe name")?;
-    // Concat takes its most significant input first. Bit zero reports the
-    // first assertion in source graph order.
-    predicates.reverse();
-    let packed = NodeRef {
-        index: block.nodes.len(),
-    };
-    block.nodes.push(Node {
-        text_id: max_id
-            .checked_add(1)
-            .ok_or("assertion probe node IDs overflow usize")?,
-        name: None,
-        ty: Type::Bits(predicates.len()),
-        payload: NodePayload::Nary(NaryOp::Concat, predicates),
-        pos: None,
-    });
-    block.add_output_port(&port, packed)?;
-    Ok(Some(AssertionProbes { port, diagnostics }))
+/// Maps the stable replay namespace and diagnostics to elaborated RTL names.
+struct SimulationBindings {
+    registers: BTreeMap<String, Register>,
+    assertion_probes: Vec<AssertionProbe>,
+}
+
+impl SimulationBindings {
+    /// Visit local declarations before children, matching PIR register order.
+    /// RTL renaming and logical witness name disambiguation are independent.
+    fn resolve(
+        package: &Package,
+        modules: &BTreeMap<String, ModuleSimulationSignals>,
+        logical: &[ir::Register],
+    ) -> Result<Self, String> {
+        let blocks: BTreeMap<_, _> = package
+            .members
+            .iter()
+            .filter_map(|member| match member {
+                PackageMember::Block(block) => Some((block.name.as_str(), block)),
+                PackageMember::Function(_) => None,
+            })
+            .collect();
+        let top = package.get_top_block().ok_or("missing simulation top")?;
+        let mut pending = vec![(String::new(), String::new(), top)];
+        let mut physical = Vec::with_capacity(logical.len());
+        let mut assertion_probes = Vec::new();
+        while let Some((path, prefix, block)) = pending.pop() {
+            let names = modules
+                .get(&block.name)
+                .ok_or_else(|| format!("missing simulation signals for block '{}'", block.name))?;
+            for reg in &block.registers {
+                let rtl_name = names
+                    .register_names
+                    .get(&reg.name)
+                    .map(|name| format!("{prefix}{name}"));
+                if reg.ty.bit_count() != 0 && rtl_name.is_none() {
+                    return Err(format!(
+                        "test RTL has no signal for register '{prefix}{}'",
+                        reg.name
+                    ));
+                }
+                physical.push(Register {
+                    ty: reg.ty.clone(),
+                    rtl_name,
+                });
+            }
+            for probe in &names.assertion_probes {
+                let node = block.get_node(probe.node);
+                let NodePayload::Assert { label, message, .. } = &node.payload else {
+                    return Err(format!("invalid assertion probe '{}'", probe.signal));
+                };
+                let label = qualified_assertion_label(&path, label, node.text_id);
+                assertion_probes.push(AssertionProbe {
+                    signal: format!("{prefix}{}", probe.signal),
+                    diagnostic: ir_assertion_diagnostic(&label, message),
+                });
+            }
+            for child in block.instantiations.iter().rev() {
+                let instance = &names.instance_names[&child.name];
+                pending.push((
+                    qualified_path(&path, &child.name),
+                    format!("{prefix}{instance}."),
+                    blocks[child.block.as_str()],
+                ));
+            }
+        }
+        check_layout(logical, physical.iter().map(|reg| &reg.ty))?;
+        let registers = logical
+            .iter()
+            .zip(physical)
+            .map(|(slot, reg)| (slot.name.clone(), reg))
+            .collect();
+        Ok(Self {
+            registers,
+            assertion_probes,
+        })
+    }
 }
 
 /// Packs tuple tails and array heads into the least significant RTL bits.
@@ -471,8 +487,8 @@ mod tests {
     use std::path::Path;
 
     use xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES;
-    use xlsynth_pir::block_inline::flatten_block_hierarchy;
-    use xlsynth_pir::ir_parser::parse_xls_ir_package;
+    use xlsynth_pir::block_eval::test_fixtures;
+    use xlsynth_pir::ir_parser::{Parser, parse_xls_ir_package};
 
     use super::*;
     use crate::{ImportOptions, ResetBehavior, compile, empty_package, run_tests};
@@ -492,17 +508,17 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
 "#;
 
     #[test]
-    fn assertion_probe_checks_each_bit_before_the_edge() -> Result<(), ExecutionError> {
-        let source = r#"pub block sample(clk, __bx_assert_probe_0: bool, good: bool) -> bool {
+    fn assertions_sample_private_predicates_before_the_edge() -> Result<(), ExecutionError> {
+        let source = r#"pub block sample(clk, __assert_probe_0: bool, good: bool) -> bool {
             reg q: bool;
-            q := __bx_assert_probe_0;
+            q := __assert_probe_0;
             assert!(q, "first");
             assert!(good, "second");
             q
         }"#;
         let package = compile(source, empty_package("sample"), ResetBehavior::default())?;
         let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
-        sim.drive("__bx_assert_probe_0", &IrValue::bool(false))?;
+        sim.drive("__assert_probe_0", &IrValue::bool(false))?;
         sim.drive("good", &IrValue::bool(false))?;
         // q is X before this first edge, but the second assertion is false.
         assert_eq!(
@@ -511,7 +527,7 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
                 "IR assertion 'second' failed: assertion failed at 5:13".into()
             ))
         );
-        sim.drive("__bx_assert_probe_0", &IrValue::bool(true))?;
+        sim.drive("__assert_probe_0", &IrValue::bool(true))?;
         sim.drive("good", &IrValue::bool(true))?;
         // q will become true at this edge, but the sampled value is false.
         assert_eq!(
@@ -595,8 +611,9 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
     #[test]
     fn trials_restart_aggregate_registers_drives_and_observations() -> Result<(), ExecutionError> {
         let package = compile(SOURCE, empty_package("sample"), ResetBehavior::default())?;
-        let flat = flatten_block_hierarchy(&package, "sample")?;
-        let register = &flat.get_block("sample").unwrap().registers[0];
+        let hierarchy = extract_modeled_block_hierarchy(&package, "sample")?;
+        let registers = hierarchy_registers(&hierarchy)?;
+        let register = &registers[0];
         let value =
             IrValue::parse_typed("(bits[80]:0xabcdef12345678012345, [bits[4]:2, bits[4]:7], ())")
                 .map_err(|e| e.to_string())?;
@@ -668,8 +685,88 @@ top block sample(clk: clock, data: bits[8], u0__r: bits[8], parent_q: bits[8]) {
         ]);
         let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         sim.reset_trial(Some(&state))?;
+        // The logical name collides with the parent's register. The RTL
+        // signal stays inside u0 and is addressed through Vastly's hierarchy.
+        assert_eq!(sim.registers["u0__r__1"].rtl_name.as_deref(), Some("u0.r"));
+        assert_eq!(
+            sim.runner.register_value("u0.r").unwrap().to_u64_if_known(),
+            Some(0xa1)
+        );
         assert_eq!(sim.output(0)?, child);
         assert_eq!(sim.output(1)?, parent);
+        Ok(())
+    }
+
+    #[test]
+    fn tuple_feedback_preserves_the_original_assertion_path() -> Result<(), ExecutionError> {
+        // Driving d from x is acyclic. The two connections differ only in
+        // which side of the module boundary extracts the first tuple field.
+        let ir = r#"package feedback
+block leaf(x: bits[1], d: bits[1], both: (bits[1], bits[1]), first: bits[1]) {
+  x: bits[1] = input_port(name=x, id=1)
+  d: bits[1] = input_port(name=d, id=2)
+  value: (bits[1], bits[1]) = tuple(x, d, id=3)
+  item: bits[1] = tuple_index(value, index=0, id=4)
+  both: () = output_port(value, name=both, id=5)
+  first: () = output_port(item, name=first, id=6)
+  start: token = after_all(id=7)
+  observed: token = trace(start, x, format="x={}", data_operands=[x], verbosity=0, id=8)
+  checked: token = assert(observed, x, message="expected x", label="ok", id=9)
+}
+top block sample(clk: clock, x: bits[1], y: bits[1]) {
+  instantiation output(block=leaf, kind=block)
+  x: bits[1] = input_port(name=x, id=10)
+  drive: () = instantiation_input(x, instantiation=output, port_name=x, id=11)
+  pair: (bits[1], bits[1]) = instantiation_output(instantiation=output, port_name=both, id=12)
+  local: bits[1] = instantiation_output(instantiation=output, port_name=first, id=13)
+  across: bits[1] = tuple_index(pair, index=0, id=14)
+  feedback: () = instantiation_input(local, instantiation=output, port_name=d, id=15)
+  y: () = output_port(across, name=y, id=16)
+}"#;
+        for connection in ["local", "across"] {
+            let source = ir.replace("input(local,", &format!("input({connection},"));
+            let package = Parser::new(&source)
+                .parse_and_verify_package()
+                .map_err(|e| e.to_string())?;
+            let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+            if connection == "local" {
+                // The aliased child still has a private, hierarchical probe.
+                assert!(sim.assertion_probes[0].signal.contains('.'));
+            }
+            sim.drive("x", &IrValue::bool(true))?;
+            sim.tick()?;
+            assert_eq!(sim.output(0)?, IrValue::bool(true));
+            sim.drive("x", &IrValue::bool(false))?;
+            assert_eq!(
+                sim.tick(),
+                Err(ExecutionError::Assertion(
+                    "IR assertion 'output.ok' failed: expected x".to_owned()
+                ))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_model_remains_a_clocked_instance() -> Result<(), ExecutionError> {
+        let package = Parser::new(test_fixtures::MODELED_EXTERNAL)
+            .parse_and_verify_package()
+            .map_err(|e| e.to_string())?;
+        let mut sim = Simulation::new(&package, "top", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+        sim.drive("reset_n", &IrValue::bool(false))?;
+        let data = IrValue::make_ubits(8, 17).map_err(|e| e.to_string())?;
+        sim.drive("data", &data)?;
+        sim.tick()?;
+        assert_eq!(
+            sim.runner
+                .register_value("delay.saved")
+                .unwrap()
+                .to_u64_if_known(),
+            Some(42)
+        );
+        sim.drive("reset_n", &IrValue::bool(true))?;
+        sim.tick()?;
+        assert_eq!(sim.output(0)?, data);
         Ok(())
     }
 
@@ -820,7 +917,7 @@ top block harness(clk: clock) {
 "#,
         )
         .map_err(|e| e.to_string())?;
-        // The flat circuit contains four copies of the leaf. Each needs four
+        // Vastly elaborates four copies of the leaf. Each needs four
         // nodes for its two induction literals and two body invokes.
         assert_eq!(
             Simulation::new(&package, "harness", 15).err().as_deref(),

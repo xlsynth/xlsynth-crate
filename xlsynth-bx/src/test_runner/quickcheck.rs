@@ -763,10 +763,9 @@ block monitor(clk: clock, i: bits[8], later: bits[8], out: bits[1]) {
                     .and_then(|s| s.strip_suffix("' failed: bad word"))
                     .unwrap_or_else(|| panic!("{message}"));
                 if block_backend == BlockBackend::Vastly {
-                    // RTL prefixes the label with a call ID that depends on
-                    // the reset logic in the flattened hierarchy.
+                    // RTL identifies the child and the inlined call site.
                     let id = label
-                        .strip_prefix("invoke_")
+                        .strip_prefix("bx_inst_0.invoke_")
                         .and_then(|s| s.strip_suffix("_word_ok"));
                     assert!(id.is_some_and(|n| n.parse::<u64>().is_ok()), "{message}");
                 } else {

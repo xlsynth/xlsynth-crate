@@ -113,8 +113,7 @@ impl<'a> Concrete<'a> {
                     Ok(Box::new(PirCircuit::new(package, block, registers)?))
                 }
                 (BlockBackend::Vastly, _) => Ok(Box::new(Simulation::for_trials(
-                    package,
-                    &block.name,
+                    package.clone(),
                     options.max_rtl_expansion_nodes,
                     registers,
                 )?)),
