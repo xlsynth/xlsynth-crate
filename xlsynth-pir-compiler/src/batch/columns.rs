@@ -61,7 +61,7 @@ pub(super) fn emit(
     input: Value,
     output: Value,
 ) {
-    let f = callee.graph.body.as_function().expect("eligible map body");
+    let f = callee.graph.unfused_function().expect("eligible map body");
     let mut values: HashMap<NodeRef, Word> = HashMap::new();
     // Broadcast one PIR bit to every lane. A one in all 64 calls is
     // the all-ones mask, so it also supplies the +1 in two's complement.

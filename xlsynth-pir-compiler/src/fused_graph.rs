@@ -4,41 +4,28 @@
 //! fused operation occupies the node ID of its result. Its inputs are
 //! ancestors of that result, so PIR order is still a valid initial order.
 
-use xlsynth_pir::ir::{Node, NodePayload, NodeRef, Type};
+use xlsynth_pir::ir::{self, Node, NodeRef, Type};
 use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
 
-use crate::guarded_updates::GuardedUpdate;
-use crate::{Body, CompilerError, NodeSchedule};
+use crate::guarded_updates::{GuardedUpdate, update_operands};
+use crate::{Body, CompilerError, NodeSchedule, block};
 
 /// The operation scheduled and emitted at one PIR result. An ordinary
 /// operation uses the original PIR node at the same index.
-pub(super) enum FusedOp {
+enum FusedOp {
     Pir,
     GuardedUpdate(Box<GuardedUpdate>),
 }
 
-impl FusedOp {
-    pub fn is_fused(&self) -> bool {
-        !matches!(self, Self::Pir)
-    }
-}
-
-/// Only indexed array updates and memory-backed bit slices can consume
-/// their input allocation. The final schedule determines whether it is dead.
+/// An update can consume its source allocation if the schedule makes it dead.
 pub(super) fn update_source(node: &Node) -> Option<NodeRef> {
-    match &node.payload {
-        NodePayload::ArrayUpdate { array, indices, .. } if !indices.is_empty() => Some(*array),
-        NodePayload::BitSliceUpdate { arg, .. } if matches!(node.ty, Type::Bits(65..)) => {
-            Some(*arg)
-        }
-        _ => None,
-    }
+    update_operands(node).map(|(source, _)| source)
 }
 
 /// Shared view of a body used from scheduling through emission. The
 /// original body still supplies the signature, result stores and effects.
 pub(super) struct FusedGraph<'a> {
-    pub body: Body<'a>,
+    body: Body<'a>,
     // Allocate the table only when a match changes the graph. The Pir
     // variant requires no extra pointer to the original node.
     ops: Vec<FusedOp>,
@@ -132,7 +119,57 @@ impl<'a> FusedGraph<'a> {
         !self.ops.is_empty()
     }
 
-    pub fn op(&self, n: NodeRef) -> &FusedOp {
+    pub fn name(&self) -> &str {
+        &self.body.name
+    }
+
+    pub fn params(&self) -> &[NodeRef] {
+        self.body.params()
+    }
+
+    pub fn return_node(&self) -> Option<NodeRef> {
+        self.body.return_node()
+    }
+
+    pub fn is_ffi_function(&self) -> bool {
+        self.body
+            .as_function()
+            .is_some_and(|f| f.ffi_proto().is_some())
+    }
+
+    /// The bit-sliced map kernel requires a function with unchanged operands.
+    pub fn unfused_function(&self) -> Option<&'a ir::Fn> {
+        if self.has_fusions() {
+            None
+        } else {
+            self.body.as_function()
+        }
+    }
+
+    /// Block-specific metadata for event sites and result placement.
+    pub fn block(&self) -> Option<&'a block::LoweredBlock> {
+        match self.body {
+            Body::Block(b) => Some(b),
+            Body::Function(_) => None,
+        }
+    }
+
+    /// A result producer may supply several ports and register writes.
+    pub fn stores(&self, n: NodeRef) -> &[block::Store] {
+        self.block()
+            .and_then(|b| b.stores.get(&n))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub fn has_destination(&self, n: NodeRef) -> bool {
+        match self.body {
+            Body::Function(f) => f.ret_node_ref == Some(n),
+            Body::Block(b) => b.stores.contains_key(&n),
+        }
+    }
+
+    fn op(&self, n: NodeRef) -> &FusedOp {
         self.ops.get(n.index).unwrap_or(&FusedOp::Pir)
     }
 
@@ -144,16 +181,25 @@ impl<'a> FusedGraph<'a> {
         }
     }
 
+    pub fn get_node_ty(&self, n: NodeRef) -> &Type {
+        &self.get_node(n).ty
+    }
+
+    /// The predicate and the polarity that enables the operation, if guarded.
+    pub fn guard(&self, n: NodeRef) -> Option<(NodeRef, bool)> {
+        match self.op(n) {
+            FusedOp::Pir => None,
+            FusedOp::GuardedUpdate(write) => Some((write.predicate, write.when_true)),
+        }
+    }
+
     /// Include every dependency of the selected operation, preserving
     /// duplicates.
     pub fn operands(&self, n: NodeRef) -> Vec<NodeRef> {
-        match self.op(n) {
-            FusedOp::Pir => operands(&self.body.get_node(n).payload),
-            FusedOp::GuardedUpdate(write) => {
-                let mut args = operands(&write.node.payload);
-                args.push(write.predicate);
-                args
-            }
+        let mut args = operands(&self.get_node(n).payload);
+        if let Some((predicate, _)) = self.guard(n) {
+            args.push(predicate);
         }
+        args
     }
 }

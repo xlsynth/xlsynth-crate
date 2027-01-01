@@ -3,9 +3,8 @@
 //! Recognize conditional writes without changing PIR. The scheduler, lifetime
 //! analysis and lowering see a write with an extra predicate operand.
 
-use xlsynth_pir::ir::{Node, NodeGraph, NodePayload, NodeRef};
+use xlsynth_pir::ir::{Node, NodeGraph, NodePayload, NodeRef, Type};
 
-use crate::fused_graph::update_source;
 use crate::literal_bits_as_usize;
 
 /// A write at the original result node. Only the store is conditional.
@@ -15,6 +14,37 @@ pub(super) struct GuardedUpdate {
     pub node: Node,
     pub predicate: NodeRef,
     pub when_true: bool,
+}
+
+/// Return the source and replacement of a write to part of a buffer.
+/// Empty-index updates replace the whole array, and scalar slices use SSA.
+pub(super) fn update_operands(node: &Node) -> Option<(NodeRef, NodeRef)> {
+    match &node.payload {
+        NodePayload::ArrayUpdate {
+            array,
+            value,
+            indices,
+            ..
+        } if !indices.is_empty() => Some((*array, *value)),
+        NodePayload::BitSliceUpdate {
+            arg, update_value, ..
+        } if matches!(node.ty, Type::Bits(65..)) => Some((*arg, *update_value)),
+        _ => None,
+    }
+}
+
+/// Change only the replacement, even when the same node supplies an index.
+fn with_replacement(node: &Node, replacement: NodeRef) -> Node {
+    let mut write = node.clone();
+    match &mut write.payload {
+        NodePayload::ArrayUpdate { value, .. }
+        | NodePayload::BitSliceUpdate {
+            update_value: value,
+            ..
+        } => *value = replacement,
+        _ => unreachable!("matched update"),
+    }
+    write
 }
 
 /// Interpret one select arm as a write and the other as a hold.
@@ -99,7 +129,10 @@ impl GuardedUpdate {
         if let Some(arms) = select_arms(node) {
             for arm in arms {
                 let update = graph.get_node(arm.changed);
-                if !shared[arm.changed.index] && update_source(update) == Some(arm.held) {
+                if !shared[arm.changed.index]
+                    && let Some((source, _)) = update_operands(update)
+                    && source == arm.held
+                {
                     let mut write = node.clone();
                     write.replace_payload(update.payload.clone());
                     return Some(Self {
@@ -113,22 +146,11 @@ impl GuardedUpdate {
         }
         // update(old, i, p ? x : old[i]). The original read and select
         // remain available to any other users in the graph.
-        update_source(node)?;
-        let replacement = match &node.payload {
-            NodePayload::ArrayUpdate { value, .. } => *value,
-            NodePayload::BitSliceUpdate { update_value, .. } => *update_value,
-            _ => return None,
-        };
+        let (_, replacement) = update_operands(node)?;
         for arm in select_arms(graph.get_node(replacement))? {
             if reads_written_part(graph, &node.payload, arm.held) {
-                let mut write = node.clone();
-                match &mut write.payload {
-                    NodePayload::ArrayUpdate { value, .. } => *value = arm.changed,
-                    NodePayload::BitSliceUpdate { update_value, .. } => *update_value = arm.changed,
-                    _ => unreachable!("matched update"),
-                }
                 return Some(Self {
-                    node: write,
+                    node: with_replacement(node, arm.changed),
                     predicate: arm.predicate,
                     when_true: arm.when_true,
                 });

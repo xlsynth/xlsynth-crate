@@ -41,7 +41,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataId, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use fused_graph::{FusedGraph, FusedOp};
+use fused_graph::FusedGraph;
 use literals::LiteralPool;
 use optimize::optimize_package_for_jit;
 use target_lexicon::{OperatingSystem, Triple, Vendor};
@@ -420,14 +420,6 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// A result producer may supply several ports and register writes.
-    fn stores(self, node: NodeRef) -> &'a [block::Store] {
-        match self {
-            Self::Function(_) => &[],
-            Self::Block(b) => b.stores.get(&node).map(Vec::as_slice).unwrap_or_default(),
-        }
-    }
-
     fn return_node(self) -> Option<NodeRef> {
         self.as_function().and_then(|f| f.ret_node_ref)
     }
@@ -445,13 +437,6 @@ impl<'a> Body<'a> {
         self.return_node()
             .into_iter()
             .chain(fields.iter().chain(next).copied())
-    }
-
-    fn has_destination(self, n: NodeRef) -> bool {
-        match self {
-            Self::Function(f) => f.ret_node_ref == Some(n),
-            Self::Block(c) => c.stores.contains_key(&n),
-        }
     }
 
     fn params(self) -> &'a [NodeRef] {
@@ -1215,9 +1200,9 @@ fn plan_reachable_functions<'a>(
             })?;
         scratch_alignment = scratch_alignment.max(scratch_plan.alignment);
         scratch_plan.rebase_offsets(scratch_base)?;
-        let event_sites = append_event_metadata(function, &order, &mut metadata, &mut block_sites)?;
+        let event_sites = append_event_metadata(&graph, &order, &mut metadata, &mut block_sites)?;
         let builder = CallAbiBuilder {
-            body: function,
+            graph: &graph,
             params: &param_layouts,
             result: &result_layout,
             scratch: BufferRequirements {
@@ -2569,7 +2554,7 @@ fn literal_bits_as_usize(value: &IrValue) -> Option<usize> {
 /// Returns whether an index node is provably below an array dimension from its
 /// literal value or its bits type.
 fn bits_node_is_statically_less_than(
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node_ref: NodeRef,
     upper_bound: usize,
 ) -> bool {
@@ -2587,7 +2572,7 @@ fn bits_node_is_statically_less_than(
 }
 
 fn append_event_metadata(
-    function: Body<'_>,
+    function: &FusedGraph<'_>,
     order: &[NodeRef],
     metadata: &mut CompiledFunctionMetadata,
     block_sites: &mut HashMap<usize, EventSiteMetadata>,
@@ -2637,7 +2622,7 @@ fn append_event_metadata(
             _ => None,
         };
         if let Some(site) = site {
-            if let Body::Block(block) = function
+            if let Some(block) = function.block()
                 && !block.events.offsets.is_empty()
             {
                 site_ids.insert(*node_ref, block.events.offsets[&node.text_id]);
@@ -2770,11 +2755,10 @@ fn lower_function(
     literals: &mut LiteralPool,
     builder: &mut FunctionBuilder<'_>,
 ) -> Result<(), CompilerError> {
-    let body = plan.graph.body;
+    let function = &plan.graph;
     let order = &plan.order;
     let scratch_plan = &plan.scratch_plan;
     let event_sites = &plan.event_sites;
-    let function = &*body;
     let config = module.target_config();
     let pointer_type = config.pointer_type();
     let entry = builder.create_block();
@@ -2789,8 +2773,8 @@ fn lower_function(
         next_state,
         event_base,
     } = EntryBuffers::bind(builder, entry, plan.abi.native(), pointer_type);
-    let event_base = match body {
-        Body::Block(b) if !b.events.sites.is_empty() => {
+    let event_base = match function.block() {
+        Some(b) if !b.events.sites.is_empty() => {
             let first = planned.metadata.event_sites.len() - b.events.sites.len();
             Some(builder.ins().iconst(types::I32, first as i64))
         }
@@ -2804,35 +2788,34 @@ fn lower_function(
             scratch_plan.gate_zero_byte_count,
         )?;
     }
-    let parameter_indices = body
+    let parameter_indices = function
         .params()
         .iter()
         .copied()
         .enumerate()
         .map(|(index, parameter)| (parameter, index))
         .collect::<HashMap<_, _>>();
-    let mut values = vec![None; function.nodes.len()];
+    let mut values = vec![None; function.len()];
 
     for node_ref in order {
         // Both write forms use the ordinary array or bit-slice emitter.
         // Only the memory update is conditional.
-        let (node, guard) = match plan.graph.op(*node_ref) {
-            FusedOp::Pir => (function.get_node(*node_ref), None),
-            FusedOp::GuardedUpdate(write) => {
-                let pred = scalar_value_for(builder, &mut values, write.predicate)?;
-                let enabled = if write.when_true {
-                    pred
-                } else {
-                    builder.ins().icmp_imm(IntCC::Equal, pred, 0)
-                };
-                (&write.node, Some(enabled))
-            }
+        let node = function.get_node(*node_ref);
+        let guard = if let Some((predicate, when_true)) = function.guard(*node_ref) {
+            let pred = scalar_value_for(builder, &mut values, predicate)?;
+            Some(if when_true {
+                pred
+            } else {
+                builder.ins().icmp_imm(IntCC::Equal, pred, 0)
+            })
+        } else {
+            None
         };
         let layout = NativeValueLayout::from_type(&node.ty)?;
         // Give materializing operations their first destination directly.
         // A block may have several stores for this node. A function's only
         // destination is its ordinary return value.
-        let stores = body.stores(*node_ref);
+        let stores = function.stores(*node_ref);
         let result_base = output_pointer;
         let destination = |builder: &mut FunctionBuilder<'_>, store: block::Store| {
             plan.abi.store_address(builder, entry, store, result_base)
@@ -2840,7 +2823,7 @@ fn lower_function(
         let output_pointer = stores
             .first()
             .map_or(result_base, |&store| destination(builder, store));
-        let return_node = body.has_destination(*node_ref).then_some(*node_ref);
+        let return_node = function.has_destination(*node_ref).then_some(*node_ref);
         let node_destination = |builder: &mut FunctionBuilder<'_>| {
             materialized_destination(
                 builder,
@@ -2943,11 +2926,11 @@ fn lower_function(
             NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
                 let callee = &planned.plans[to_apply];
                 let child_next = if callee.abi.native().takes_next_state() {
-                    let Body::Block(_) = body else {
+                    if function.block().is_none() {
                         return Err(CompilerError::InvalidFunction(
                             "only blocks can call stateful blocks".into(),
                         ));
-                    };
+                    }
                     let NodePayload::Invoke { operands, .. } = &node.payload else {
                         return Err(CompilerError::InvalidFunction(
                             "cannot map a stateful block".into(),
@@ -2972,7 +2955,7 @@ fn lower_function(
                     None
                 };
                 let child_base = if callee.abi.native().takes_event_base() {
-                    let Body::Block(caller) = body else {
+                    let Some(caller) = function.block() else {
                         return Err(CompilerError::InvalidFunction(
                             "only blocks may call blocks".into(),
                         ));
@@ -3982,7 +3965,7 @@ fn lower_function(
         values[node_ref.index] = Some(value);
     }
 
-    if let Some(ret) = body.return_node()
+    if let Some(ret) = function.return_node()
         && !direct_results
         && plan.result_layout.byte_count() != 0
     {
@@ -3994,14 +3977,12 @@ fn lower_function(
     }
     let mut results = Vec::with_capacity(plan.abi.native().returns.len());
     for result in &plan.abi.native().returns {
-        let source = match (body, result.destination) {
-            (Body::Function(f), OutputDestination::FunctionResult) => {
-                f.ret_node_ref.expect("function with scalar return")
+        let source = match (function.block(), result.destination) {
+            (None, OutputDestination::FunctionResult) => {
+                function.return_node().expect("function with scalar return")
             }
-            (Body::Block(b), OutputDestination::OutputPort(i)) => b.graph.results[i],
-            (Body::Block(b), OutputDestination::WriteSample(i)) => {
-                b.graph.results[b.output_count + i]
-            }
+            (Some(b), OutputDestination::OutputPort(i)) => b.graph.results[i],
+            (Some(b), OutputDestination::WriteSample(i)) => b.graph.results[b.output_count + i],
             _ => unreachable!("native return must belong to its body"),
         };
         results.push(scalar_value_for(builder, &mut values, source)?);
@@ -4015,7 +3996,7 @@ fn lower_function(
 fn lower_call(
     abi: &NativeCallAbi,
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node_ref: NodeRef,
     to_apply: &str,
     kernel: Option<&batch::Kernel>,
@@ -4201,7 +4182,7 @@ fn lower_call(
 #[allow(clippy::too_many_arguments)]
 fn lower_counted_for(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node_ref: NodeRef,
     init: NodeRef,
     trip_count: usize,
@@ -4434,7 +4415,7 @@ fn emit_conditional_trace_call(
 #[allow(clippy::too_many_arguments)]
 fn lower_trace_operand_pointers(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     trace_node: NodeRef,
     operands: &[NodeRef],
     values: &[Option<ComputedValue>],
@@ -4515,7 +4496,7 @@ fn layout_contains_wide_bits(layout: &NativeValueLayout) -> bool {
 
 /// Keep scalar multiplies on the scalar path. When a wide value is
 /// involved, emit at most two result limbs directly, even for wider inputs.
-fn use_limb_multiply(function: &ir::NodeGraph, node: &ir::Node) -> bool {
+fn use_limb_multiply(function: &FusedGraph<'_>, node: &ir::Node) -> bool {
     let NodePayload::Binop(Binop::Umul | Binop::Smul, lhs, rhs) = node.payload else {
         return false;
     };
@@ -4548,7 +4529,7 @@ fn function_uses_runtime_bits_callback(
                 _
             )
         );
-        if !may_call_runtime || use_limb_multiply(&graph.body, node) {
+        if !may_call_runtime || use_limb_multiply(graph, node) {
             continue;
         }
         let result_layout = NativeValueLayout::from_type(&node.ty)?;
@@ -4686,7 +4667,7 @@ fn load_runtime_bits_result(
 #[allow(clippy::too_many_arguments)]
 fn lower_runtime_wide_binop(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node_ref: NodeRef,
     return_node: Option<NodeRef>,
     output_pointer: Value,
@@ -4749,7 +4730,7 @@ fn lower_runtime_wide_binop(
 #[allow(clippy::too_many_arguments)]
 fn lower_runtime_wide_mulp(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     destination: Value,
     op: Binop,
     lhs: NodeRef,
@@ -5776,7 +5757,7 @@ fn lower_wide_comparison(
 /// Assemble each concat limb from low to high in SSA, storing it only once.
 fn lower_wide_concat(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     destination: Value,
     args: &[NodeRef],
     values: &[Option<ComputedValue>],
@@ -5840,7 +5821,7 @@ fn lower_wide_concat(
 
 fn lower_wide_ext_nary_add(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     destination: Value,
     terms: &[ir::ExtNaryAddTerm],
     values: &[Option<ComputedValue>],
@@ -5900,7 +5881,7 @@ fn lower_wide_ext_nary_add(
 
 fn lower_mixed_ext_nary_add(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     terms: &[ir::ExtNaryAddTerm],
     values: &mut [Option<ComputedValue>],
     result_layout: ScalarLayout,
@@ -5945,7 +5926,7 @@ fn lower_mixed_ext_nary_add(
 
 fn lower_nary(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     op: NaryOp,
     args: &[NodeRef],
@@ -5995,7 +5976,7 @@ fn comparison(op: Binop) -> Option<IntCC> {
 
 fn lower_binop(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     op: Binop,
     lhs: NodeRef,
@@ -6162,7 +6143,7 @@ fn lower_divmod(
 /// Lowers a scalar concatenation into extension, shifting, and or-ing.
 fn lower_concat(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     args: &[NodeRef],
     values: &mut [Option<ComputedValue>],
@@ -6552,7 +6533,7 @@ fn lower_ext_mask_low(
 /// Lowers signed/unsigned and optionally negated terms into a modular sum.
 fn lower_ext_nary_add(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     terms: &[ir::ExtNaryAddTerm],
     values: &mut [Option<ComputedValue>],
     result_layout: ScalarLayout,
@@ -6582,7 +6563,7 @@ fn lower_ext_nary_add(
 #[allow(clippy::too_many_arguments)]
 fn lower_mulp(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     destination: Value,
     op: Binop,
     lhs: NodeRef,
@@ -6665,7 +6646,7 @@ fn mulp_offset_for_llvm_jit(result_width: usize) -> u64 {
 /// an address into a nested array value.
 fn lower_array_index(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     array: NodeRef,
     indices: &[NodeRef],
@@ -6745,7 +6726,7 @@ fn lower_array_index(
 /// Builds a scalar array-index recipe whose address calculation is emitted
 /// only when the selected scalar is consumed.
 fn deferred_scalar_array_index(
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     array: NodeRef,
     indices: &[NodeRef],
@@ -6977,7 +6958,7 @@ fn lower_tuple_index(
 
 fn lower_array_concat(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     destination: Value,
     args: &[NodeRef],
     values: &[Option<ComputedValue>],
@@ -7119,7 +7100,7 @@ fn copy_array_elements(
 #[allow(clippy::too_many_arguments)]
 fn lower_array_slice(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     destination: Value,
     array: NodeRef,
     start: NodeRef,
@@ -7188,7 +7169,7 @@ fn lower_array_slice(
 #[allow(clippy::too_many_arguments)]
 fn lower_array_update(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     node_ref: NodeRef,
     return_node: Option<NodeRef>,
@@ -7321,7 +7302,7 @@ fn lower_gate(
 #[allow(clippy::too_many_arguments)]
 fn lower_sel(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
     selector: NodeRef,
@@ -7402,7 +7383,7 @@ fn lower_sel(
 #[allow(clippy::too_many_arguments)]
 fn lower_priority_sel(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -7442,7 +7423,7 @@ fn lower_priority_sel(
 #[allow(clippy::too_many_arguments)]
 fn lower_one_hot_sel(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     node_ref: NodeRef,
     return_node: Option<NodeRef>,
