@@ -13,8 +13,8 @@ use crate::{Body, PirFunctionCompiler, plan_reachable_functions};
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
-/// The original order writes twice, then reads old. The deferred load must
-/// run through its consuming operation before the first destructive write.
+/// Read the old scalar before the first destructive update. Its subsequent
+/// users can run on either side of the write.
 #[test]
 fn independent_reader_moves_before_an_update_chain() -> Result {
     let ir = r#"package storage
@@ -40,7 +40,7 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
         .collect();
     let old_read = ids
         .iter()
-        .position(|&id| id == 8)
+        .position(|&id| id == 7)
         .ok_or("missing old read")?;
     let update = ids.iter().position(|&id| id == 5).ok_or("missing update")?;
     assert!(old_read < update);
@@ -77,8 +77,8 @@ top fn f(x: bits[1] id=1, y: bits[1] id=2, i: bits[1] id=3) -> bits[1] {
 }
 
 /// The map makes dup a pointer-table call target. All three invokes can share
-/// argument staging. Both B and C depend on Y, so either can reuse A's
-/// storage. The update needs both results live at the same time.
+/// argument staging and a result slot because indexing immediately reads
+/// each preceding result into a scalar.
 #[test]
 fn pointer_table_calls_share_arguments_and_only_dead_results() -> Result {
     let ir = r#"package storage
@@ -90,10 +90,10 @@ top fn f(x: bits[8] id=3, i: bits[1] id=4) -> bits[8][2][2] {
   first: bits[8] = array_index(a, indices=[i], id=6)
   y: bits[8] = not(first, id=7)
   b: bits[8][2] = invoke(y, to_apply=dup, id=8)
-  deferred: bits[8] = array_index(b, indices=[i], id=9)
-  z: bits[8] = not(y, id=10)
+  second: bits[8] = array_index(b, indices=[i], id=9)
+  z: bits[8] = not(second, id=10)
   c: bits[8][2] = invoke(z, to_apply=dup, id=11)
-  d: bits[8][2] = array_update(c, deferred, indices=[i], id=12)
+  d: bits[8][2] = array_update(c, second, indices=[i], id=12)
   ret pairs: bits[8][2][2] = map(d, to_apply=dup, id=13)
 }"#;
     let pkg = Parser::new(ir)
@@ -115,7 +115,7 @@ top fn f(x: bits[8] id=3, i: bits[1] id=4) -> bits[8][2][2] {
         assert_eq!(call.scalar_operand_offsets, calls[0].scalar_operand_offsets);
     }
     assert_eq!(calls[0].output_offset, calls[1].output_offset);
-    assert_ne!(calls[1].output_offset, calls[2].output_offset);
+    assert_eq!(calls[1].output_offset, calls[2].output_offset);
     assert_eq!(plan.scratch_plan.reuse.len(), 1);
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     assert_eq!(
@@ -196,10 +196,10 @@ top fn f(a: bits[8][2] id=1, b: bits[8][2] id=2, i: bits[1] id=3) -> bits[8] {
     Ok(())
 }
 
-/// The tuple preloads its scalar operand before writing the destination.
-/// The preceding update still cannot mutate that operand's backing array.
+/// The tuple consumes an independent scalar. Its source array can be
+/// updated in place as soon as the scalar has been loaded.
 #[test]
-fn last_scalar_preload_blocks_the_preceding_update() -> Result {
+fn scalar_read_allows_update_before_tuple_construction() -> Result {
     let ir = r#"package storage
 top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> (bits[8], bits[8][2]) {
   a: bits[8][2] = array(x, y, id=4)
@@ -212,7 +212,7 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> (bits[8], bits[8]
         .map_err(|e| e.to_string())?;
     let body = Body::Function(pkg.get_top_fn().expect("test top"));
     let planned = plan_reachable_functions(Some(&pkg), body)?;
-    assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
+    assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     assert_eq!(
         compiler.run_ir_values(&[
@@ -225,8 +225,7 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> (bits[8], bits[8]
     Ok(())
 }
 
-/// A scalar select loads its arm before the update. Reusing the old array
-/// is safe even if the selected scalar remains live through the update.
+/// A scalar arm of a select can outlive the array it was read from.
 #[test]
 fn scalar_select_finishes_reading_its_array() -> Result {
     let ir = r#"package storage
@@ -370,8 +369,7 @@ top fn f(large: bits[2][4] id=1, x: bits[2] id=2, y: bits[2] id=3, i: bits[1] id
     Ok(())
 }
 
-/// Both input edges of add consume the same deferred read. Scheduling add
-/// must release the update once and preserve the original scalar.
+/// Both input edges of add consume the same scalar after the array read.
 #[test]
 fn duplicate_operands_release_the_last_read() -> Result {
     let ir = r#"package storage
@@ -395,10 +393,9 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
     Ok(())
 }
 
-/// The deferred lookup uses an index borrowed from another array. Writing
-/// the new index before the first trace must preserve the second trace's key.
+/// Updating the index array must preserve the value used by the second trace.
 #[test]
-fn deferred_index_survives_ordered_traces() -> Result {
+fn scalar_index_survives_ordered_traces() -> Result {
     let ir = r#"package storage
 top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[1] id=3) -> bits[8] {
   t: token = after_all(id=4)
@@ -474,6 +471,91 @@ top fn f(x: bits[8] id=10, i: bits[1] id=11) -> bits[8] {
         .map(|t| t.message.as_str())
         .collect();
     assert_eq!(messages, ["inner=42", "outer=42"]);
+    Ok(())
+}
+
+/// The second subscript can release j, so it runs before the first. Both
+/// read the old row even when the original last reader ran first.
+#[test]
+fn borrowed_row_waits_for_both_readers() -> Result {
+    let ir = r#"package storage
+top fn f(a: bits[8][2] id=1, b: bits[8][2] id=2, j: bits[1] id=3, i: bits[1] id=4) -> bits[8] {
+  old: bits[8][2][2] = array(a, b, id=5)
+  row: bits[8][2] = array_index(old, indices=[i], id=6)
+  first: bits[8] = array_index(row, indices=[i], id=7)
+  second: bits[8] = array_index(row, indices=[j], id=8)
+  changed: bits[8][2][2] = array_update(old, a, indices=[i], id=9)
+  current: bits[8] = array_index(changed, indices=[i, i], id=10)
+  ret result: bits[8] = xor(first, second, current, id=11)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
+    let plan = &planned.plans["f"];
+    let ids = plan
+        .order
+        .iter()
+        .map(|&n| body.get_node(n).text_id)
+        .collect::<Vec<_>>();
+    assert_eq!(planned.scratch_byte_count, 4, "{ids:?}");
+    assert_eq!(plan.scratch_plan.reuse.len(), 1);
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
+    assert_eq!(
+        compiler.run_ir_values(&[
+            IrValue::parse_typed("[bits[8]:17, bits[8]:29]")?,
+            IrValue::parse_typed("[bits[8]:41, bits[8]:53]")?,
+            IrValue::bool(false),
+            IrValue::bool(true),
+        ])?,
+        IrValue::make_ubits(8, 53 ^ 41 ^ 29)?
+    );
+    Ok(())
+}
+
+/// A nested select can borrow either matrix. Both updates must wait until
+/// the selected row's final read, even though a occurs on two paths.
+#[test]
+fn nested_select_releases_each_source_after_its_last_reader() -> Result {
+    let ir = r#"package storage
+top fn f(x: bits[8][2] id=1, y: bits[8][2] id=2, j: bits[1] id=3, i: bits[1] id=4, p: bits[1] id=5, q: bits[1] id=6) -> bits[8] {
+  a: bits[8][2][2] = array(x, y, id=7)
+  b: bits[8][2][2] = array(y, x, id=8)
+  pick: bits[8][2][2] = sel(p, cases=[a, b], id=9)
+  selected: bits[8][2][2] = sel(q, cases=[pick, a], id=10)
+  row: bits[8][2] = array_index(selected, indices=[i], id=11)
+  first: bits[8] = array_index(row, indices=[i], id=12)
+  second: bits[8] = array_index(row, indices=[j], id=13)
+  a_next: bits[8][2][2] = array_update(a, x, indices=[i], id=14)
+  b_next: bits[8][2][2] = array_update(b, y, indices=[i], id=15)
+  from_a: bits[8] = array_index(a_next, indices=[i, i], id=16)
+  from_b: bits[8] = array_index(b_next, indices=[i, i], id=17)
+  ret result: bits[8] = xor(first, second, from_a, from_b, id=18)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
+    let plan = &planned.plans["f"];
+    assert_eq!(plan.scratch_plan.reuse.len(), 2);
+    assert_eq!(planned.scratch_byte_count, 8);
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
+    for (p, q) in [(false, false), (true, false), (true, true)] {
+        let before = if p && !q { 17 ^ 29 } else { 41 ^ 53 };
+        assert_eq!(
+            compiler.run_ir_values(&[
+                IrValue::parse_typed("[bits[8]:17, bits[8]:29]")?,
+                IrValue::parse_typed("[bits[8]:41, bits[8]:53]")?,
+                IrValue::bool(false),
+                IrValue::bool(true),
+                IrValue::bool(p),
+                IrValue::bool(q),
+            ])?,
+            IrValue::make_ubits(8, before ^ 29 ^ 53)?
+        );
+    }
     Ok(())
 }
 
@@ -834,8 +916,8 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[8] id=3, j: bits[8] id=4, p: 
     Ok(())
 }
 
-/// The guard can skip its hold read, but the return tuple still needs that
-/// scalar. Its deferred load keeps the underlying array live past the write.
+/// The return tuple still needs the hold read after guard fusion. Reading
+/// it before the update lets the write reuse the array in place.
 #[test]
 fn guarded_replacement_preserves_a_shared_read() -> Result {
     let ir = r#"package storage
@@ -865,9 +947,8 @@ top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8], bits[8][2]) {
         plan.graph.op(changed),
         FusedOp::ConditionalUpdate(_)
     ));
-    assert!(result.reads_operand_before_writing_destination(previous));
-    assert!(!result.reads_operand_before_writing_destination(changed));
-    assert!(plan.scratch_plan.reuse.is_empty());
+    assert!(plan.graph.op(previous).borrowed_operands().is_empty());
+    assert!(plan.scratch_plan.reuse.contains_key(&changed));
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
     for p in [false, true] {
         let args = [IrValue::make_ubits(8, 42)?, IrValue::bool(p)];
@@ -980,8 +1061,8 @@ top fn f(x: bits[137] id=1, i: bits[65] id=2, p: bits[1] id=3, v: bits[71] id=4)
     Ok(())
 }
 
-/// Delay an unguarded update until its sibling field has consumed the
-/// deferred load from its temporary row. Both arrays can share a slot.
+/// Delay an unguarded update until its sibling field has read the scalar
+/// from its temporary row. Both arrays can share a slot.
 #[test]
 fn output_row_waits_for_a_temporary_row_to_die() -> Result {
     let ir = r#"package storage

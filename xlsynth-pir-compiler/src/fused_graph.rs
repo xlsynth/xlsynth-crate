@@ -4,6 +4,8 @@
 //! fused operation occupies the node ID of its result. Its inputs are
 //! ancestors of that result, so PIR order is still a valid initial order.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use xlsynth_pir::ir::{self, Binop, Node, NodePayload, NodeRef, Type, Unop};
 use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
 
@@ -14,10 +16,7 @@ use crate::{Body, CompilerError, block};
 /// original operands. All operations preserve the result type at that ID.
 #[derive(Clone, Copy)]
 pub(super) enum FusedOp<'a> {
-    Pir {
-        node: &'a Node,
-        graph: &'a ir::NodeGraph,
-    },
+    Pir { node: &'a Node },
     ConditionalUpdate(&'a ConditionalUpdate),
 }
 
@@ -71,24 +70,12 @@ impl<'a> FusedOp<'a> {
         )
     }
 
-    /// Constructors load scalar views before their first store. A deferred
-    /// read can release its backing slot for this very destination.
-    pub fn reads_operand_before_writing_destination(&self, operand: NodeRef) -> bool {
-        let Self::Pir { graph, .. } = self else {
-            return false;
-        };
-        self.is_aggregate_constructor() && matches!(graph.get_node_ty(operand), Type::Bits(0..=64))
-    }
-
     /// Operands whose storage must remain live for as long as the result.
     pub fn borrowed_operands(&self) -> Vec<NodeRef> {
         match &self.node().payload {
-            NodePayload::ArrayIndex { array, indices, .. } => {
-                // A deferred scalar read retains the index computation too.
-                let mut args = vec![*array];
-                args.extend(indices.iter().copied());
-                args
-            }
+            // Scalar projections are loaded into SSA at their scheduled node.
+            _ if matches!(self.ty(), Type::Bits(0..=64)) => Vec::new(),
+            NodePayload::ArrayIndex { array, .. } => vec![*array],
             NodePayload::TupleIndex { tuple, .. } => vec![*tuple],
             NodePayload::CountedFor {
                 init,
@@ -96,9 +83,6 @@ impl<'a> FusedOp<'a> {
                 ..
             } => vec![*init],
             NodePayload::ArrayUpdate { value, indices, .. } if indices.is_empty() => vec![*value],
-            // Scalar identities, gates and selects consume their inputs
-            // immediately.
-            _ if matches!(self.ty(), Type::Bits(0..=64)) => Vec::new(),
             NodePayload::Unop(Unop::Identity, arg) => vec![*arg],
             NodePayload::Binop(Binop::Gate, _, gated) => vec![*gated],
             NodePayload::Sel { cases, default, .. }
@@ -117,8 +101,6 @@ impl<'a> FusedOp<'a> {
         match &self.node().payload {
             // A disabled gate may also point to shared zero storage.
             NodePayload::Binop(Binop::Gate, _, _) => Vec::new(),
-            // Indices affect the address but never own the storage.
-            NodePayload::ArrayIndex { array, .. } => vec![*array],
             _ => self.borrowed_operands(),
         }
     }
@@ -172,12 +154,27 @@ impl<'a> FusedOp<'a> {
     }
 }
 
+/// A block is scheduled before packing register banks. Keep the selected
+/// operations and order together so lowering uses exactly that schedule.
+pub(super) struct BlockSchedule {
+    pub order: Vec<NodeRef>,
+    writes: Arc<[Option<Box<ConditionalUpdate>>]>,
+    pub last_reads: Vec<usize>,
+    pub reuse: HashMap<NodeRef, NodeRef>,
+    /// Whole replacements (including resets) select a different address.
+    pub replacements: HashMap<NodeRef, NodeRef>,
+}
+
 /// Shared view of a body used from scheduling through emission. The
 /// original body still supplies the signature, result stores and effects.
 pub(super) struct FusedGraph<'a> {
     body: Body<'a>,
     // No per-node storage is needed until the first fusion.
-    writes: Vec<Option<Box<ConditionalUpdate>>>,
+    writes: Arc<[Option<Box<ConditionalUpdate>>]>,
+    pub candidates: HashSet<NodeRef>,
+    /// Unshared register inputs can be initialized from a reset image
+    /// before an update without destroying any other reader's data.
+    unshared_registers: HashSet<NodeRef>,
 }
 
 impl<'a> FusedGraph<'a> {
@@ -228,7 +225,20 @@ impl<'a> FusedGraph<'a> {
                 writes[i] = Some(Box::new(write));
             }
         }
-        let graph = Self { body, writes };
+        let unshared_registers = match body {
+            Body::Block(b) => b.graph.params[b.input_count..]
+                .iter()
+                .copied()
+                .filter(|n| !shared[n.index])
+                .collect(),
+            Body::Function(_) => HashSet::new(),
+        };
+        let graph = Self {
+            unshared_registers,
+            body,
+            writes: writes.into(),
+            candidates: HashSet::new(),
+        };
         // Only drop absorbed intermediate values if every use disappeared.
         if graph.has_fusions() {
             reachable.fill(false);
@@ -243,6 +253,67 @@ impl<'a> FusedGraph<'a> {
             .filter(|n| reachable[n.index])
             .collect();
         Ok((graph, order))
+    }
+
+    /// Save the graph selection without retaining references to the block.
+    pub fn finish_schedule(self, order: Vec<NodeRef>, last_reads: Vec<usize>) -> BlockSchedule {
+        BlockSchedule {
+            order,
+            writes: self.writes,
+            last_reads,
+            reuse: HashMap::new(),
+            replacements: HashMap::new(),
+        }
+    }
+
+    pub fn scheduled(block: &'a block::LoweredBlock, schedule: &BlockSchedule) -> Self {
+        Self {
+            body: Body::Block(block),
+            unshared_registers: HashSet::new(),
+            writes: schedule.writes.clone(),
+            candidates: HashSet::new(),
+        }
+    }
+
+    pub fn is_register_candidate(&self, n: NodeRef) -> bool {
+        self.candidates.contains(&n)
+    }
+
+    /// Both a direct read and an exclusive reset supply the backing bank
+    /// for the first partial write. Its readers should retire first.
+    pub fn register_origin(&self, n: NodeRef) -> Option<NodeRef> {
+        if self.candidates.is_empty() {
+            None
+        } else if self.is_register_candidate(n) {
+            Some(n)
+        } else {
+            self.reset_source(n)
+        }
+    }
+
+    /// Recognize the start of an update chain on a conditionally reset bank.
+    /// Only the selected register can be overwritten, never the literal.
+    pub fn reset_source(&self, n: NodeRef) -> Option<NodeRef> {
+        let FusedOp::Pir { node, .. } = self.op(n) else {
+            return None;
+        };
+        let NodePayload::Sel {
+            cases,
+            default: None,
+            ..
+        } = &node.payload
+        else {
+            return None;
+        };
+        let &[a, b] = cases.as_slice() else {
+            return None;
+        };
+        [(a, b), (b, a)].into_iter().find_map(|(old, image)| {
+            (self.unshared_registers.contains(&old)
+                && self.is_register_candidate(old)
+                && matches!(self.body.get_node(image).payload, NodePayload::Literal(_)))
+            .then_some(old)
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -263,10 +334,6 @@ impl<'a> FusedGraph<'a> {
 
     pub fn return_node(&self) -> Option<NodeRef> {
         self.body.return_node()
-    }
-
-    pub fn write_controls(&self) -> impl Iterator<Item = NodeRef> + 'a {
-        self.body.write_controls()
     }
 
     pub fn is_ffi_function(&self) -> bool {
@@ -313,7 +380,6 @@ impl<'a> FusedGraph<'a> {
             Some(Some(write)) => FusedOp::ConditionalUpdate(write),
             _ => FusedOp::Pir {
                 node: self.body.get_node(n),
-                graph: &self.body,
             },
         }
     }

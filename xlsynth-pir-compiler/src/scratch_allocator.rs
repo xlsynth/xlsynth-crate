@@ -10,7 +10,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use xlsynth_pir::ir::NodeRef;
 
-use crate::in_place_analysis::{LastRead, ReusePlan};
+use crate::in_place_analysis::ReusePlan;
 use crate::{CallScratchPlan, CompilerError, reserve_scratch_region};
 
 /// Non-overlapping intervals can reuse a slot. Active slots expire in
@@ -18,7 +18,7 @@ use crate::{CallScratchPlan, CompilerError, reserve_scratch_region};
 /// then offset so best-fit lookup never scans the entire live set.
 #[derive(Default)]
 struct Slots {
-    active: BinaryHeap<Reverse<(LastRead, usize, usize)>>,
+    active: BinaryHeap<Reverse<(usize, usize, usize)>>,
     free: BTreeMap<u32, BTreeSet<(usize, usize)>>,
 }
 
@@ -26,7 +26,7 @@ impl Slots {
     /// Retire dead slots, then take the smallest suitable one, if any.
     fn take(&mut self, pos: usize, size: usize, align: usize) -> Option<(usize, usize)> {
         while let Some(&Reverse((end, capacity, offset))) = self.active.peek() {
-            if end >= LastRead::at(pos) {
+            if end >= pos {
                 break;
             }
             self.active.pop();

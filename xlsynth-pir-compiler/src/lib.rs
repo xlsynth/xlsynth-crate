@@ -683,7 +683,7 @@ impl PirFunctionCompiler {
         let entrypoint_ptr = module.get_finalized_function(function_id);
         // SAFETY: the entry ABI determines both the declaration and the
         // four- or five-pointer C signature for this finalized symbol.
-        let entrypoint = if top_plan.abi.native().takes_next_state() {
+        let entrypoint = if top_plan.abi.native().next_state().is_some() {
             NativeEntrypoint::Cycle(unsafe {
                 std::mem::transmute::<*const u8, CycleEntrypoint>(entrypoint_ptr)
             })
@@ -848,8 +848,13 @@ impl PirFunctionCompiler {
         unsafe { self.run_native_entry(inputs, output, scratch, scratch_byte_count, context, None) }
     }
 
-    /// The caller additionally supplies a disjoint, writable next buffer of
-    /// the last parameter's layout for a stateful cycle.
+    /// # Safety
+    ///
+    /// The pointer contract of `run_native_with_scratch` applies. A stateful
+    /// block also needs a disjoint writable next buffer matching the last
+    /// parameter's layout. If it has an in-place bank, the preceding table
+    /// entry must point to exclusively writable storage, disjoint from every
+    /// other argument for the duration of the call.
     unsafe fn run_native_entry(
         &self,
         inputs: &[*const u8],
@@ -2431,12 +2436,6 @@ enum ComputedValue {
     BlockResults(cranelift_codegen::ir::Inst),
     /// Bits above the PIR width in the CLIF integer are always zero.
     Scalar(Value),
-    ScalarAddress {
-        pointer: Value,
-        offset: usize,
-        layout: ScalarLayout,
-    },
-    ScalarArrayIndex(Box<DeferredScalarArrayIndex>),
     Address(Value),
     ZeroSizedBits,
     ZeroSized,
@@ -2448,22 +2447,6 @@ fn zero_sized_computed_value(layout: &NativeValueLayout) -> ComputedValue {
         NativeValueLayout::Scalar(scalar) if scalar.bit_count == 0 => ComputedValue::ZeroSizedBits,
         _ => ComputedValue::ZeroSized,
     }
-}
-
-#[derive(Clone)]
-struct DeferredScalarArrayIndex {
-    array_pointer: Value,
-    dimensions: Vec<DeferredArrayIndexDimension>,
-    layout: ScalarLayout,
-}
-
-#[derive(Clone)]
-struct DeferredArrayIndexDimension {
-    index: ComputedValue,
-    index_layout: NativeValueLayout,
-    element_count: usize,
-    element_byte_count: usize,
-    statically_in_bounds: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2621,6 +2604,11 @@ fn append_event_metadata(
 fn reachable_scheduled_order<'a>(
     body: Body<'a>,
 ) -> Result<(Vec<NodeRef>, FusedGraph<'a>), CompilerError> {
+    if let Body::Block(block) = body
+        && let Some(saved) = &block.schedule
+    {
+        return Ok((saved.order.clone(), FusedGraph::scheduled(block, saved)));
+    }
     let (graph, initial) = FusedGraph::build(body)?;
     let order = scheduler::schedule(&graph, initial)?;
     Ok((order, graph))
@@ -2786,7 +2774,6 @@ fn lower_function(
         .map(|(index, parameter)| (parameter, index))
         .collect::<HashMap<_, _>>();
     let mut values = vec![None; function.len()];
-    let write_controls: HashSet<_> = function.write_controls().collect();
 
     for node_ref in order {
         // Both write forms use the ordinary array or bit-slice emitter.
@@ -2917,34 +2904,39 @@ fn lower_function(
             }
             NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
                 let callee = &planned.plans[to_apply];
-                let child_next = if callee.abi.native().takes_next_state() {
-                    if function.block().is_none() {
-                        return Err(CompilerError::InvalidFunction(
-                            "only blocks can call stateful blocks".into(),
-                        ));
+                let child_next = match callee.abi.native().next_state() {
+                    None => None,
+                    // An all-in-place child has no ordinary parent field.
+                    Some(bank) if bank.requirements.byte_count == 0 => {
+                        Some(builder.ins().iconst(pointer_type, 0))
                     }
-                    let NodePayload::Invoke { operands, .. } = &node.payload else {
-                        return Err(CompilerError::InvalidFunction(
-                            "cannot map a stateful block".into(),
-                        ));
-                    };
-                    // The last operand is a direct view into the current
-                    // buffer. Both buffers have exactly the same hierarchy
-                    // layout.
-                    let src = operands
-                        .last()
-                        .and_then(|r| parameter_indices.get(r))
-                        .ok_or_else(|| {
-                            CompilerError::InvalidFunction("missing child state".into())
-                        })?;
-                    let (_, offset) = plan.abi.source(*src);
-                    Some(pointer_at_offset(
-                        builder,
-                        next_state.expect("stateful caller"),
-                        offset,
-                    ))
-                } else {
-                    None
+                    Some(_) => {
+                        if function.block().is_none() {
+                            return Err(CompilerError::InvalidFunction(
+                                "only blocks can call stateful blocks".into(),
+                            ));
+                        }
+                        let NodePayload::Invoke { operands, .. } = &node.payload else {
+                            return Err(CompilerError::InvalidFunction(
+                                "cannot map a stateful block".into(),
+                            ));
+                        };
+                        // The last operand is a direct view into the current
+                        // buffer. Both buffers have exactly the same hierarchy
+                        // layout.
+                        let src = operands
+                            .last()
+                            .and_then(|r| parameter_indices.get(r))
+                            .ok_or_else(|| {
+                                CompilerError::InvalidFunction("missing child state".into())
+                            })?;
+                        let (_, offset) = plan.abi.source(*src);
+                        Some(pointer_at_offset(
+                            builder,
+                            next_state.expect("stateful caller"),
+                            offset,
+                        ))
+                    }
                 };
                 let child_base = if callee.abi.native().takes_event_base() {
                     let Some(caller) = function.block() else {
@@ -3945,17 +3937,29 @@ fn lower_function(
             }
             _ => return Err(unsupported_node(node)),
         };
-        // Conflict checks run after the body. Capture deferred scalar reads
-        // now, while their underlying aggregate storage is still live.
-        if write_controls.contains(node_ref) {
-            value = ComputedValue::Scalar(materialize_scalar(builder, value)?);
+        // A register can be conditionally initialized before its first
+        // update or reset after its last. Redirect all later uses to the
+        // register itself, keeping the selected literal or input immutable.
+        if let Some(&old) = function
+            .block()
+            .and_then(|b| b.schedule.as_ref())
+            .and_then(|s| s.replacements.get(node_ref))
+        {
+            let dest = address_value_for(&values, old)?;
+            let ComputedValue::Address(src) = value else {
+                unreachable!("whole replacement must be memory backed")
+            };
+            let changed = builder.ins().icmp(IntCC::NotEqual, src, dest);
+            emit_guarded_write(builder, Some(changed), |builder| {
+                emit_memory_copy(builder, dest, src, layout.byte_count())
+            })?;
+            value = ComputedValue::Address(dest);
         }
         // Store before releasing the producer or its backing storage. For
         // direct aggregate producers the first field is already populated.
         for (i, &store) in stores.iter().enumerate() {
             if direct_results && matches!(store, block::Store::Result(_)) {
-                // Capture a deferred load while its backing scratch is live.
-                value = ComputedValue::Scalar(materialize_scalar(builder, value)?);
+                // Direct scalar results are already SSA values.
                 continue;
             }
             let dest = if i == 0 {
@@ -4015,7 +4019,6 @@ fn lower_function(
                 function.return_node().expect("function with scalar return")
             }
             (Some(b), OutputDestination::OutputPort(i)) => b.graph.results[i],
-            (Some(b), OutputDestination::WriteSample(i)) => b.graph.results[b.output_count + i],
             _ => unreachable!("native return must belong to its body"),
         };
         results.push(scalar_value_for(builder, &mut values, source)?);
@@ -4360,18 +4363,6 @@ fn invoke_operand_pointer(
 ) -> Result<Value, CompilerError> {
     match value {
         ComputedValue::Scalar(value) => {
-            let Some(offset) = scalar_operand_offset else {
-                return Ok(builder.ins().iconst(pointer_type, 0));
-            };
-            let pointer = pointer_at_offset(builder, scratch_pointer, offset);
-            store_value_to_storage(builder, pointer, ComputedValue::Scalar(value), layout)?;
-            Ok(pointer)
-        }
-        ComputedValue::ScalarAddress {
-            pointer, offset, ..
-        } => Ok(pointer_at_offset(builder, pointer, offset)),
-        ComputedValue::ScalarArrayIndex(value) => {
-            let value = materialize_scalar(builder, ComputedValue::ScalarArrayIndex(value))?;
             let Some(offset) = scalar_operand_offset else {
                 return Ok(builder.ins().iconst(pointer_type, 0));
             };
@@ -5152,8 +5143,7 @@ fn load_dynamic_limb(
     Ok(builder.ins().select(valid, raw, fill))
 }
 
-/// Skip the store and any deferred loads unique to it. Do not cache
-/// branch-local values in the shared table used by subsequent operations.
+/// Execute a conditional update only when its predicate holds.
 fn emit_guarded_write(
     builder: &mut FunctionBuilder<'_>,
     enabled: Option<Value>,
@@ -5177,7 +5167,7 @@ fn emit_guarded_write(
 /// The destination already holds the original value and the start is in
 /// bounds. Visit only the words spanned by the update and its possible spill.
 /// Read all replacement words first because the replacement can be a view
-/// of the same scratch allocation, including a deferred scalar load.
+/// of the same scratch allocation.
 fn lower_wide_bit_slice_update(
     builder: &mut FunctionBuilder<'_>,
     destination: Value,
@@ -6674,11 +6664,6 @@ fn lower_array_index(
         }
         return Ok(value);
     }
-    if let NativeValueLayout::Scalar(layout) = layout
-        && layout.byte_count != 0
-    {
-        return deferred_scalar_array_index(function, node, array, indices, values, *layout);
-    }
     let mut pointer = if layout.byte_count() == 0 {
         None
     } else {
@@ -6732,93 +6717,6 @@ fn lower_array_index(
     }
 }
 
-/// Builds a scalar array-index recipe whose address calculation is emitted
-/// only when the selected scalar is consumed.
-fn deferred_scalar_array_index(
-    function: &FusedGraph<'_>,
-    node: &ir::Node,
-    array: NodeRef,
-    indices: &[NodeRef],
-    values: &[Option<ComputedValue>],
-    layout: ScalarLayout,
-) -> Result<ComputedValue, CompilerError> {
-    let array_pointer = address_value_for(values, array)?;
-    let mut current_layout = NativeValueLayout::from_type(function.op(array).ty())?;
-    let mut dimensions = Vec::with_capacity(indices.len());
-    for index in indices {
-        let NativeValueLayout::Array {
-            element,
-            element_count,
-        } = current_layout
-        else {
-            return Err(CompilerError::InvalidFunction(format!(
-                "array_index exceeds array dimensions at {}",
-                node.text_id
-            )));
-        };
-        if element_count == 0 {
-            return Err(CompilerError::UnsupportedType(
-                "zero-length native arrays are not supported for indexing".into(),
-            ));
-        }
-        dimensions.push(DeferredArrayIndexDimension {
-            index: computed_value_for(values, *index)?,
-            index_layout: NativeValueLayout::from_type(function.op(*index).ty())?,
-            element_count,
-            element_byte_count: element.byte_count(),
-            statically_in_bounds: bits_node_is_statically_less_than(
-                function,
-                *index,
-                element_count,
-            ),
-        });
-        current_layout = *element;
-    }
-    if current_layout != NativeValueLayout::Scalar(layout) {
-        return Err(CompilerError::InvalidFunction(format!(
-            "array_index result layout disagrees with result type at {}",
-            node.text_id
-        )));
-    }
-    Ok(ComputedValue::ScalarArrayIndex(Box::new(
-        DeferredScalarArrayIndex {
-            array_pointer,
-            dimensions,
-            layout,
-        },
-    )))
-}
-
-/// Emits a deferred scalar array-index recipe and returns the selected value.
-fn materialize_deferred_scalar_array_index(
-    builder: &mut FunctionBuilder<'_>,
-    value: DeferredScalarArrayIndex,
-) -> Result<Value, CompilerError> {
-    let mut pointer = value.array_pointer;
-    for dimension in value.dimensions {
-        let bounded = bounded_array_index(
-            builder,
-            dimension.index,
-            &dimension.index_layout,
-            dimension.element_count,
-            builder.func.dfg.value_type(pointer),
-            dimension.statically_in_bounds,
-        )?;
-        pointer = array_element_pointer_from_address_index(
-            builder,
-            pointer,
-            bounded.address_index,
-            dimension.element_byte_count,
-        );
-    }
-    let ComputedValue::Scalar(value) =
-        load_value_from_storage(builder, pointer, &NativeValueLayout::Scalar(value.layout))
-    else {
-        unreachable!("scalar array-index recipe has scalar layout")
-    };
-    Ok(value)
-}
-
 fn lower_scalar_literal(
     builder: &mut FunctionBuilder<'_>,
     literal: &IrValue,
@@ -6856,8 +6754,8 @@ fn lower_array_construction(
             "array node operand count disagrees with its result type".into(),
         ));
     }
-    let values = preload_scalar_storage_views(builder, elements, values)?;
-    for (index, value) in values.into_iter().enumerate() {
+    for (index, &node) in elements.iter().enumerate() {
+        let value = computed_value_for(values, node)?;
         let pointer = pointer_at_offset(builder, destination, index * element.byte_count());
         if non_overlapping {
             store_nonoverlapping_value_to_storage(builder, pointer, value, element)?;
@@ -6886,8 +6784,8 @@ fn lower_tuple_construction(
             "tuple node operand count disagrees with its result type".into(),
         ));
     }
-    let values = preload_scalar_storage_views(builder, elements, values)?;
-    for (value, field) in values.into_iter().zip(fields.iter()) {
+    for (&node, field) in elements.iter().zip(fields) {
+        let value = computed_value_for(values, node)?;
         let pointer = pointer_at_offset(builder, destination, field.offset);
         if non_overlapping {
             store_nonoverlapping_value_to_storage(builder, pointer, value, field.layout.as_ref())?;
@@ -6896,26 +6794,6 @@ fn lower_tuple_construction(
         }
     }
     Ok(())
-}
-
-/// Loads deferred scalar aggregate views before aggregate destination writes.
-fn preload_scalar_storage_views(
-    builder: &mut FunctionBuilder<'_>,
-    elements: &[NodeRef],
-    values: &[Option<ComputedValue>],
-) -> Result<Vec<ComputedValue>, CompilerError> {
-    elements
-        .iter()
-        .map(|element| {
-            let value = computed_value_for(values, *element)?;
-            match value {
-                ComputedValue::ScalarAddress { .. } | ComputedValue::ScalarArrayIndex(_) => {
-                    Ok(ComputedValue::Scalar(materialize_scalar(builder, value)?))
-                }
-                _ => Ok(value),
-            }
-        })
-        .collect()
 }
 
 fn lower_tuple_index(
@@ -6953,16 +6831,12 @@ fn lower_tuple_index(
         return Ok(ComputedValue::Scalar(mask_value(builder, result, scalar)));
     }
     let tuple_pointer = address_value_for(values, tuple)?;
-    if let NativeValueLayout::Scalar(layout) = result_layout {
-        Ok(ComputedValue::ScalarAddress {
-            pointer: tuple_pointer,
-            offset: field.offset,
-            layout: *layout,
-        })
-    } else {
-        let field_pointer = pointer_at_offset(builder, tuple_pointer, field.offset);
-        Ok(deferred_value_from_storage(field_pointer, result_layout))
-    }
+    let field_pointer = pointer_at_offset(builder, tuple_pointer, field.offset);
+    Ok(load_value_from_storage(
+        builder,
+        field_pointer,
+        result_layout,
+    ))
 }
 
 fn lower_array_concat(
@@ -7329,15 +7203,7 @@ fn lower_sel(
     };
     let mut result = computed_value_for(values, initial)?;
     if cases.is_empty() || layout.byte_count() == 0 {
-        // Scalar selects own register values, not storage aliases. In
-        // particular, a default-only select must load a deferred array element
-        // before its backing scratch storage can be reused or updated.
-        return match layout {
-            NativeValueLayout::Scalar(_) => {
-                Ok(ComputedValue::Scalar(materialize_scalar(builder, result)?))
-            }
-            _ => Ok(result),
-        };
+        return Ok(result);
     }
     let selector_layout = NativeValueLayout::from_type(function.op(selector).ty())?;
     let (index_value, in_bounds) = if let NativeValueLayout::Scalar(scalar) = selector_layout {
@@ -8266,24 +8132,6 @@ fn load_value_from_storage(
     }
 }
 
-/// Returns a storage-backed value, deferring scalar loads until consumption.
-fn deferred_value_from_storage(pointer: Value, layout: &NativeValueLayout) -> ComputedValue {
-    if layout.byte_count() == 0 {
-        return zero_sized_computed_value(layout);
-    }
-    match layout {
-        NativeValueLayout::Scalar(scalar) => ComputedValue::ScalarAddress {
-            pointer,
-            offset: 0,
-            layout: *scalar,
-        },
-        NativeValueLayout::WideBits(_)
-        | NativeValueLayout::Array { .. }
-        | NativeValueLayout::Tuple { .. } => ComputedValue::Address(pointer),
-        NativeValueLayout::Token => ComputedValue::ZeroSized,
-    }
-}
-
 fn store_value_to_storage(
     builder: &mut FunctionBuilder<'_>,
     destination: Value,
@@ -8422,9 +8270,7 @@ fn scalar_value_for(
     values: &mut [Option<ComputedValue>],
     node_ref: NodeRef,
 ) -> Result<Value, CompilerError> {
-    let value = materialize_scalar(builder, computed_value_for(values, node_ref)?)?;
-    values[node_ref.index] = Some(ComputedValue::Scalar(value));
-    Ok(value)
+    materialize_scalar(builder, computed_value_for(values, node_ref)?)
 }
 
 fn address_value_for(
@@ -8440,23 +8286,6 @@ fn materialize_scalar(
 ) -> Result<Value, CompilerError> {
     match value {
         ComputedValue::Scalar(value) => Ok(value),
-        ComputedValue::ScalarAddress {
-            pointer,
-            offset,
-            layout,
-        } => {
-            let (pointer, offset) = match i32::try_from(offset) {
-                Ok(offset) => (pointer, offset),
-                Err(_) => (pointer_at_offset(builder, pointer, offset), 0),
-            };
-            let value = builder
-                .ins()
-                .load(layout.clif_type(), MemFlags::new(), pointer, offset);
-            Ok(mask_value(builder, value, layout))
-        }
-        ComputedValue::ScalarArrayIndex(value) => {
-            materialize_deferred_scalar_array_index(builder, *value)
-        }
         ComputedValue::ZeroSizedBits => Ok(builder.ins().iconst(types::I8, 0)),
         ComputedValue::Address(_) | ComputedValue::ZeroSized | ComputedValue::BlockResults(_) => {
             Err(CompilerError::InvalidFunction(
@@ -8471,8 +8300,6 @@ fn expect_address(value: ComputedValue) -> Result<Value, CompilerError> {
         ComputedValue::Address(value) => Ok(value),
         ComputedValue::Scalar(_)
         | ComputedValue::BlockResults(_)
-        | ComputedValue::ScalarAddress { .. }
-        | ComputedValue::ScalarArrayIndex(_)
         | ComputedValue::ZeroSizedBits
         | ComputedValue::ZeroSized => Err(CompilerError::InvalidFunction(
             "scalar value used as an array".into(),

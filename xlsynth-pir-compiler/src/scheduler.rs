@@ -10,7 +10,6 @@ use std::collections::BinaryHeap;
 use xlsynth_pir::ir::{NodeRef, Type};
 
 use crate::fused_graph::FusedGraph;
-use crate::in_place_analysis::last_reads;
 use crate::{CompilerError, NativeValueLayout};
 
 /// Max-heap priority among nodes whose hard dependencies have been met.
@@ -32,8 +31,10 @@ struct Priority {
 struct Uses {
     count: usize,
     readers_xor: usize,
+    // A view with multiple possible sources holds each one until all
+    // consumers of the view have run.
+    holds: usize,
     scalar: bool,
-    borrows_storage: bool,
     bytes: usize,
 }
 
@@ -42,8 +43,8 @@ struct Uses {
 struct Node {
     successors: Vec<usize>,
     predecessors: usize,
-    writers: Vec<usize>,
-    readers: usize,
+    borrowed: Vec<usize>,
+    update_of: Option<usize>,
     copy_bytes: usize,
     new_buffer: usize,
     released_bytes: usize,
@@ -58,11 +59,7 @@ impl Node {
     fn enqueue(&self, pos: usize, ready: &mut BinaryHeap<Priority>) {
         if self.predecessors == 0 && !self.scheduled {
             ready.push(Priority {
-                copy_cost: Reverse(if self.readers == 0 {
-                    0
-                } else {
-                    self.copy_bytes
-                }),
+                copy_cost: Reverse(self.copy_bytes),
                 released_bytes: self.released_bytes,
                 new_buffer: Reverse(self.new_buffer),
                 scalar_gain: self.scalar_gain,
@@ -71,80 +68,165 @@ impl Node {
             });
         }
     }
+}
 
-    /// Update the priority when only one consumer of a value remains.
-    fn credit_last_use(&mut self, usage: &Uses) {
-        self.released_bytes = self.released_bytes.saturating_add(usage.bytes);
-        self.scalar_gain += isize::from(usage.scalar);
+/// All readers of a single-source view count against the same storage.
+/// A select between different sources instead holds each possible input
+/// once, without expanding the set of possible owners at every use.
+fn track_storage(
+    graph: &FusedGraph<'_>,
+    n: NodeRef,
+    pos: usize,
+    storage: &mut [Option<usize>],
+    seen: &mut [usize],
+    dag: &mut [Node],
+    uses: &mut [Uses],
+) -> Result<(), CompilerError> {
+    if graph.register_origin(n).is_some() {
+        // A register can be overwritten, but never releases scratch space.
+        storage[n.index] = Some(pos);
+        return Ok(());
+    }
+    let op = graph.op(n);
+    let borrowed = op.borrowed_operands();
+    if let Some(first) = borrowed.first() {
+        let source = storage[first.index];
+        if borrowed.iter().all(|arg| storage[arg.index] == source) {
+            storage[n.index] = source;
+        } else {
+            for arg in borrowed {
+                if let Some(parent) = storage[arg.index]
+                    && seen[parent] != pos
+                {
+                    seen[parent] = pos;
+                    uses[parent].holds += 1;
+                    dag[pos].borrowed.push(parent);
+                }
+            }
+            storage[n.index] = Some(pos);
+        }
+        if let Some(owner) = storage[n.index] {
+            if graph.return_node() == Some(n) {
+                // A function reads its result after the last instruction.
+                uses[owner].holds += 1;
+            } else if graph.has_destination(n) {
+                // A block copies the view to its destination immediately.
+                uses[owner].add_reader(pos);
+                dag[pos].reads.push(owner);
+            }
+        }
+    } else if (op.needs_destination_buffer()
+        || (op.callee_name().is_some()
+            && matches!(op.ty(), Type::Array(_) | Type::Tuple(_) | Type::Bits(65..))))
+        && !graph.has_destination(n)
+    {
+        storage[n.index] = Some(pos);
+        let update = op.in_place_update_operand();
+        if matches!(op.ty(), Type::Array(_)) || update.is_some() {
+            let bytes = NativeValueLayout::from_type(op.ty())?.byte_count();
+            if matches!(op.ty(), Type::Array(_)) {
+                uses[pos].bytes = bytes;
+            }
+            if let Some(source) = update
+                && let Some(owner) = storage[source.index]
+                && dag[owner].borrowed.is_empty()
+            {
+                dag[pos].update_of = Some(owner);
+                dag[pos].copy_bytes = bytes;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Uses {
+    fn add_reader(&mut self, pos: usize) {
+        self.count += 1;
+        self.readers_xor ^= pos;
+    }
+
+    /// Credit the operation that releases the storage, and remove the
+    /// copy penalty if it is an update of that same allocation.
+    fn credit_last_use(&self, source: usize, dag: &mut [Node]) -> Option<usize> {
+        if self.holds != 0 || self.count != 1 {
+            return None;
+        }
+        let reader = self.readers_xor;
+        let node = &mut dag[reader];
+        node.released_bytes = node.released_bytes.saturating_add(self.bytes);
+        node.scalar_gain += isize::from(self.scalar);
+        if node.update_of == Some(source) {
+            node.copy_bytes = 0;
+        }
+        Some(reader)
     }
 }
 
-/// Use PIR order to estimate the last read of each borrowed view.
-/// The final order is selected once, with dynamic last-user priorities.
+/// Retire actual reads, then release any multi-source views that died.
+/// Each edge is retired once, including for chains of nested selects.
+fn retire_reads(
+    pos: usize,
+    dag: &mut [Node],
+    uses: &mut [Uses],
+    pending: &mut Vec<usize>,
+    ready: &mut BinaryHeap<Priority>,
+) {
+    let mut reads = std::mem::take(&mut dag[pos].reads).into_iter();
+    loop {
+        let source = if let Some(source) = reads.next() {
+            uses[source].count -= 1;
+            uses[source].readers_xor ^= pos;
+            source
+        } else if let Some(parent) = pending.pop() {
+            uses[parent].holds -= 1;
+            parent
+        } else {
+            break;
+        };
+        let usage = &uses[source];
+        if let Some(reader) = usage.credit_last_use(source, dag) {
+            dag[reader].enqueue(reader, ready);
+        } else if usage.count == 0 && usage.holds == 0 {
+            pending.append(&mut dag[source].borrowed);
+        }
+    }
+}
+
+/// Charge each storage read to its actual consumer. Keep data and effect
+/// dependencies on the original graph independent of these priorities.
 pub(super) fn schedule(
     graph: &FusedGraph<'_>,
     order: Vec<NodeRef>,
 ) -> Result<Vec<NodeRef>, CompilerError> {
-    let mut writer = vec![None; graph.len()];
+    let mut storage = vec![None; graph.len()];
     let mut dag: Vec<_> = order.iter().map(|_| Node::default()).collect();
     let mut uses: Vec<_> = order.iter().map(|_| Uses::default()).collect();
     let mut positions = vec![0; graph.len()];
     let mut seen = vec![usize::MAX; graph.len()];
-    let track_storage = order.iter().any(|&n| {
+    let track_buffers = order.iter().any(|&n| {
         let op = graph.op(n);
         matches!(op.ty(), Type::Array(_)) || op.in_place_update_operand().is_some()
     });
-    let last = if track_storage {
-        last_reads(graph, &order)
-    } else {
-        Vec::new()
-    };
     for (pos, &n) in order.iter().enumerate() {
         positions[n.index] = pos;
-        let op = graph.op(n);
-        uses[pos].scalar = matches!(op.ty(), Type::Bits(0..=64));
-        // The initial order is topological. Inspect each view once even if
-        // many updates read the same select with a large list of arms.
-        uses[pos].borrows_storage = track_storage && !op.borrowed_operands().is_empty();
-        if track_storage
-            && matches!(op.ty(), Type::Array(_))
-            && last[n.index].pos < order.len()
-            && !graph.has_destination(n)
-            && op.needs_destination_buffer()
-        {
-            uses[pos].bytes = NativeValueLayout::from_type(op.ty())?.byte_count();
-        }
-        if track_storage
-            && let Some(source) = op.in_place_update_operand()
-            && !graph.has_destination(n)
-            && !graph.has_destination(source)
-            // Delaying writes through borrowed wide views can extend many
-            // live ranges even when the underlying register cannot be reused.
-            && (!matches!(op.ty(), Type::Bits(_))
-                || !uses[positions[source.index]].borrows_storage)
-            && last[source.index].pos < order.len()
-            && !graph.op(source).is_input_or_literal()
-        {
-            writer[source.index] = Some(pos);
-            dag[pos].copy_bytes = NativeValueLayout::from_type(op.ty())?.byte_count();
-        }
+        uses[pos].scalar = matches!(graph.op(n).ty(), Type::Bits(0..=64));
     }
 
+    let mut seen_storage = vec![usize::MAX; order.len()];
     for (pos, &n) in order.iter().enumerate() {
         let op = graph.op(n);
-        // Visit borrowed operands first. A select consumes its selector
-        // immediately unless the same value also supplies an arm. The
-        // existing deduplication keeps this linear in the number of edges.
-        let borrowed = if uses[pos].borrows_storage {
-            op.borrowed_operands()
-        } else {
-            Vec::new()
-        };
-        let edges = borrowed
-            .into_iter()
-            .map(|arg| (arg, true))
-            .chain(op.operands().into_iter().map(|arg| (arg, false)));
-        for (arg, borrowed) in edges {
+        if track_buffers {
+            track_storage(
+                graph,
+                n,
+                pos,
+                &mut storage,
+                &mut seen_storage,
+                &mut dag,
+                &mut uses,
+            )?;
+        }
+        for arg in op.operands() {
             if seen[arg.index] == pos {
                 continue;
             }
@@ -152,30 +234,19 @@ pub(super) fn schedule(
             let source = positions[arg.index];
             dag[source].successors.push(pos);
             dag[pos].predecessors += 1;
-            let usage = &mut uses[source];
-            dag[pos].scalar_operands += usize::from(usage.scalar);
-            // A deferred load may happen later than the view itself. A new
-            // order can change its last consumer, so this is only a hint.
-            let reader =
-                if borrowed && matches!(graph.op(arg).ty(), Type::Array(_) | Type::Bits(65..)) {
-                    last[n.index].pos
-                } else {
-                    pos
-                };
-            if reader >= order.len() {
-                continue;
-            }
-            if usage.scalar || usage.bytes != 0 {
-                usage.count += 1;
-                usage.readers_xor ^= reader;
-                dag[reader].reads.push(source);
-            }
-            if let Some(w) = writer[arg.index]
-                && w != pos
-                && w != reader
+            if uses[source].scalar {
+                dag[pos].scalar_operands += 1;
+                uses[source].add_reader(pos);
+                dag[pos].reads.push(source);
+            } else if let Some(owner) = storage[arg.index]
+                && storage[n.index] != Some(owner)
+                && seen_storage[owner] != pos
             {
-                dag[reader].writers.push(w);
-                dag[w].readers += 1;
+                // A projection passes its storage on. Multiple operands
+                // reading that same storage retire together at this node.
+                seen_storage[owner] = pos;
+                uses[owner].add_reader(pos);
+                dag[pos].reads.push(owner);
             }
         }
     }
@@ -183,20 +254,18 @@ pub(super) fn schedule(
         if usage.scalar && (usage.count != 0 || Some(order[pos]) == graph.return_node()) {
             dag[pos].scalar_gain -= 1;
         }
-        if usage.count == 1 {
-            let user = usage.readers_xor;
-            dag[user].credit_last_use(usage);
-            // Delay an array update whose only reader constructs a result.
-            // Its scratch slot can then serve other fields first.
-            if usage.bytes != 0
-                && graph.op(order[pos]).in_place_update_operand().is_some()
-                && graph.has_destination(order[user])
-                && graph.op(order[user]).is_aggregate_constructor()
-            {
-                dag[pos].new_buffer = usage.bytes;
-            }
+        // Delay an array update whose only reader constructs a result.
+        // Its scratch slot can then serve other fields first.
+        if let Some(user) = usage.credit_last_use(pos, &mut dag)
+            && usage.bytes != 0
+            && graph.op(order[pos]).in_place_update_operand().is_some()
+            && graph.has_destination(order[user])
+            && graph.op(order[user]).is_aggregate_constructor()
+        {
+            dag[pos].new_buffer = usage.bytes;
         }
     }
+    let mut pending = Vec::new();
     let mut ready = BinaryHeap::new();
     for (pos, node) in dag.iter().enumerate() {
         node.enqueue(pos, &mut ready);
@@ -209,22 +278,7 @@ pub(super) fn schedule(
         }
         dag[pos].scheduled = true;
         result.push(order[pos]);
-        for source in std::mem::take(&mut dag[pos].reads) {
-            let usage = &mut uses[source];
-            usage.count -= 1;
-            usage.readers_xor ^= pos;
-            if usage.count == 1 {
-                let reader = usage.readers_xor;
-                dag[reader].credit_last_use(usage);
-                dag[reader].enqueue(reader, &mut ready);
-            }
-        }
-        for w in std::mem::take(&mut dag[pos].writers) {
-            dag[w].readers -= 1;
-            if dag[w].readers == 0 {
-                dag[w].enqueue(w, &mut ready);
-            }
-        }
+        retire_reads(pos, &mut dag, &mut uses, &mut pending, &mut ready);
         for user in std::mem::take(&mut dag[pos].successors) {
             dag[user].predecessors -= 1;
             if dag[user].predecessors == 0 {

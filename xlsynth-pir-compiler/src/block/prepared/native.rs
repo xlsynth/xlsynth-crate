@@ -6,8 +6,8 @@
 use std::{marker::PhantomData, mem::size_of_val, ops::Range, ptr};
 
 use super::{
-    BlockContinuation, BlockCycleEvents, CompiledBlock, CompiledBlockError, ExecutionOptions,
-    RegisterInit,
+    BlockContinuation, BlockCycleEvents, BlockState, CompiledBlock, CompiledBlockError, Evaluation,
+    ExecutionOptions, RegisterInit,
 };
 use crate::{CompilerError, NativeValueLayout, bits_bit_count};
 
@@ -49,7 +49,7 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
         let initial = block.plan.initial_state(init)?;
         let state = block.native_continuation(&initial, ExecutionOptions::collect_all())?;
 
-        // Public outputs precede any private deferred RAM operands.
+        // The sample tuple contains exactly the public output fields.
         check_names::<O>(block.outputs(), "output")?;
         if size_of::<O>() > size_of_val(&state.last_samples.words[..])
             || align_of::<O>() > align_of::<u64>()
@@ -77,6 +77,7 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
     /// Sample outputs and commit one edge. Identical inputs can reuse the
     /// preceding sample only when no register, memory or event changed.
     pub fn tick(&mut self) -> Result<BlockCycleEvents, CompiledBlockError> {
+        self.state.check_valid()?;
         if self.idle.as_ref() == Some(&self.inputs) {
             return Ok(BlockCycleEvents::default());
         }
@@ -94,11 +95,23 @@ impl<'block, I: NativeRecord, O: NativeRecord> NativeBlock<'block, I, O> {
         }
         // SAFETY: new checked each port's shape and alignment. The drives
         // are disjoint from state and remain in place throughout the call.
-        unsafe { self.state.evaluate_native()? };
-        let (events, unchanged) = self.state.apply_edge(true)?;
+        unsafe { self.state.evaluate_native(Evaluation::Tick)? };
+        let (events, unchanged) = self.state.finish_tick(true)?;
         self.idle = if unchanged { Some(self.inputs) } else { None };
         self.state.publish_outputs();
         Ok(events)
+    }
+
+    /// Save a copy of the committed registers for later restoration.
+    pub fn snapshot(&self) -> Result<BlockState, CompiledBlockError> {
+        self.state.snapshot()
+    }
+
+    /// Restore a snapshot after a failed tick and discard any cached output.
+    pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
+        self.state.restore(state)?;
+        self.idle = None;
+        Ok(())
     }
 
     /// Borrow the pre-edge outputs from the last successful tick.

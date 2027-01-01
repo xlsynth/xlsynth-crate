@@ -28,9 +28,12 @@ fitting `i8`, `i16`, `i32` or `i64` carrier. A zero-bit input uses an
 `i8` zero. Other inputs use addresses, even for small tuples.
 
 For a stateful block, the last input is the address of packed current
-state. If the root has a separate indexed RAM buffer, it
-comes just before current state. A child uses the same byte offset in
-the current and next-state buffers.
+state. An optional writable in-place register bank immediately precedes
+current state in both calling conventions. Each retained instance uses
+the same byte offset in the current and next-state buffers and an
+independent offset in the in-place bank. An instance with only in-place
+registers has zero-sized current and next buffers. The root binds committed
+in-place storage for tick or a working copy for settle.
 
 A direct function can return one scalar of 1–64 bits. A direct block can
 return one or two such output ports.
@@ -82,7 +85,7 @@ child(x: i8, current: ptr, context: ptr, next: ptr, event_base: i32) -> i8
 The [ABI types](../src/call_abi.rs) describe the same signature in two directions.
 
 - `FunctionCallAbi` maps PIR parameters and a single result to native locations.
-- `BlockCallAbi` maps ports in declaration order, registers in elaborated snapshot order, and private write samples. For an ordinary register, the mapping identifies the current bank, the next-state pointer and a common byte offset. Deferred RAM has only a current address because the runtime commits the write.
+- `BlockCallAbi` maps ports in declaration order and registers in elaborated snapshot order. For an ordinary register, the mapping identifies the current bank, the next-state pointer and a common byte offset. An in-place register has one address for both reads and writes.
 - `NativeCallAbi` lists each argument and return in native order, including its role, scalar carrier or buffer size and alignment. A packed bank also lists its registers and their byte offsets.
 
 For example, `child` above reads input port 0 by value from argument 0.

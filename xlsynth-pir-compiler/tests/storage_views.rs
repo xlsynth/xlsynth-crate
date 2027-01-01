@@ -65,7 +65,7 @@ top fn f() -> ({ty}, {ty}[2]) {{
 }
 
 #[test]
-fn deferred_array_index_keeps_its_wide_index_storage_alive() {
+fn scalar_array_index_loads_before_wide_index_storage_is_reused() {
     assert_result(
         r#"package test
 top fn f() -> (bits[8], bits[97]) {

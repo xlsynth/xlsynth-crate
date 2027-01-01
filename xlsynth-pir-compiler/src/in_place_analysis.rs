@@ -9,41 +9,22 @@ use xlsynth_pir::ir::NodeRef;
 use crate::fused_graph::{FusedGraph, FusedOp};
 use crate::{BufferRequirements, CallScratchPlan, CompilerError, NativeValueLayout};
 
-/// Constructors preload scalar views before their first store. A slot
-/// whose final use is such a preload may also serve as that constructor's
-/// destination, but cannot be overwritten by the preceding operation.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct LastRead {
-    pub pos: usize,
-    through_store: bool,
-}
-
-impl LastRead {
-    pub fn at(pos: usize) -> Self {
-        Self {
-            pos,
-            through_store: true,
-        }
-    }
-}
-
 /// Last position that might read each value's backing storage. A projection
-/// can outlive the node producing the address, including when its result is
-/// a deferred scalar load. Propagate end positions through views backwards
-/// instead of enumerating all possible storage owners of every value.
-pub(super) fn last_reads(graph: &FusedGraph<'_>, order: &[NodeRef]) -> Vec<LastRead> {
-    let mut last = vec![LastRead::default(); graph.len()];
+/// can outlive the node producing the address. Propagate end positions through
+/// views backwards instead of enumerating all possible storage owners of every
+/// value.
+pub(super) fn last_reads(graph: &FusedGraph<'_>, order: &[NodeRef]) -> Vec<usize> {
+    let mut last = vec![0; graph.len()];
     if let Some(ret) = graph.return_node() {
         // Blocks store each result immediately. A function loads its return
         // value after all scheduled effects and computations.
-        last[ret.index] = LastRead::at(order.len());
+        last[ret.index] = order.len();
     }
     for (pos, &n) in order.iter().enumerate().rev() {
         let op = graph.op(n);
-        last[n.index] = last[n.index].max(LastRead::at(pos));
+        last[n.index] = last[n.index].max(pos);
         for arg in op.operands() {
-            let through_store = !op.reads_operand_before_writing_destination(arg);
-            last[arg.index] = last[arg.index].max(LastRead { pos, through_store });
+            last[arg.index] = last[arg.index].max(pos);
         }
         for arg in op.borrowed_operands() {
             last[arg.index] = last[arg.index].max(last[n.index]);
@@ -69,23 +50,58 @@ pub(super) struct ReusePlan {
     /// Only the first producer in a reuse chain needs a slot.
     pub slots: Vec<Option<BufferRequirements>>,
     /// Each slot remains live through the last read of its entire chain.
-    pub last_reads: Vec<LastRead>,
+    pub last_reads: Vec<usize>,
 }
 
-/// Recompute liveness on the final order. Only scratch allocations may be
-/// overwritten, and only after the last read of the old value through any view.
+/// The same overwrite test applies to an owned temporary or one version
+/// of a register. The last read includes reads through all borrowed views.
+fn dying_source(
+    op: FusedOp<'_>,
+    pos: usize,
+    last: &[usize],
+    owner: impl FnOnce(NodeRef) -> Option<NodeRef>,
+) -> Option<NodeRef> {
+    let source = op.in_place_update_operand()?;
+    (last[owner(source)?.index] == pos).then_some(source)
+}
+
+/// Track complete same-register update chains before assigning bank offsets.
+/// The forward pass records only links that start at a candidate register
+/// or continue an already valid chain. A failed suffix never mutates a prefix.
+pub(super) fn register_chains(
+    graph: &FusedGraph<'_>,
+    order: &[NodeRef],
+    last: &[usize],
+) -> Vec<Option<NodeRef>> {
+    let mut origins = vec![None; graph.len()];
+    for (pos, &n) in order.iter().enumerate() {
+        origins[n.index] = if let Some(source) = dying_source(graph.op(n), pos, last, Some) {
+            origins[source.index]
+        } else {
+            graph.register_origin(n)
+        };
+    }
+    origins
+}
+
+/// Choose scratch slots after excluding the updates already bound to registers.
 pub(super) fn analyze(
     graph: &FusedGraph<'_>,
     order: &[NodeRef],
     calls: &HashMap<NodeRef, CallScratchPlan>,
 ) -> Result<ReusePlan, CompilerError> {
     let mut reuse = HashMap::new();
-    let mut last = last_reads(graph, order);
+    let registers = graph.block().and_then(|b| b.schedule.as_ref());
+    let mut last = registers.map_or_else(|| last_reads(graph, order), |s| s.last_reads.clone());
     let mut slots = vec![None; graph.len()];
     // A destructive update starts a new lifetime on the same allocation.
     // This lets a chain consume a projection without losing its true owner.
     let mut owners = vec![None; graph.len()];
     for (pos, &n) in order.iter().enumerate() {
+        if registers.is_some_and(|s| s.reuse.contains_key(&n)) {
+            // Register-backed results must never become scratch owners.
+            continue;
+        }
         let op = graph.op(n);
         let layout = NativeValueLayout::from_type(op.ty())?;
         let bytes = layout.byte_count();
@@ -96,7 +112,7 @@ pub(super) fn analyze(
             if layout.as_scalar().is_some() {
                 // A buffered scalar result is loaded into SSA before the next
                 // call.
-                last[n.index] = LastRead::at(pos);
+                last[n.index] = pos;
             }
         } else if graph.has_destination(n) || !op.needs_destination_buffer() {
             if !graph.has_destination(n) && layout.is_memory_backed() {
@@ -105,9 +121,7 @@ pub(super) fn analyze(
             continue;
         }
         if bytes != 0
-            && let Some(source) = op.in_place_update_operand()
-            && let Some(owner) = owners[source.index]
-            && last[owner.index].pos == pos
+            && let Some(source) = dying_source(op, pos, &last, |s| owners[s.index])
         {
             reuse.insert(n, source);
         } else {
@@ -127,6 +141,9 @@ pub(super) fn analyze(
         }
     }
 
+    if let Some(schedule) = registers {
+        reuse.extend(&schedule.reuse);
+    }
     Ok(ReusePlan {
         reuse,
         slots,
