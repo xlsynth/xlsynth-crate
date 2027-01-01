@@ -568,7 +568,7 @@ top fn f(x: bits[192] id=1, p: bits[1] id=2, start: bits[65] id=5) -> bits[192] 
 /// Both whole-value and replacement selects can reuse one slot. The first
 /// write uses a dynamic index, the second an inverted guard and fixed index.
 #[test]
-fn guarded_updates_share_a_single_scratch_slot() -> Result {
+fn conditional_updates_share_a_single_scratch_slot() -> Result {
     let array = r#"package storage
 top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> bits[8][2] {
   old: bits[8][2] = array(x, x, id=5)
@@ -639,7 +639,7 @@ top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> 
                 assert!(!matches!(id, 8 | 10 | 13 | 14), "unfused node {id}");
                 let op = plan.graph.op(n);
                 assert_eq!(
-                    matches!(op, FusedOp::GuardedUpdate(_)),
+                    matches!(op, FusedOp::ConditionalUpdate(_)),
                     matches!(id, 9 | 11)
                 );
                 // Every effective operand, including the predicate, must
@@ -708,8 +708,8 @@ top fn f(x: bits[1] id=5, p: bits[1] id=6) -> bits[1][2] {
     let schedule = NodeSchedule::PressureAware;
     let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
     let graph = &planned.plans["f"].graph;
-    let FusedOp::GuardedUpdate(write) = graph.op(f.ret_node_ref.unwrap()) else {
-        panic!("expected guarded array update");
+    let FusedOp::ConditionalUpdate(write) = graph.op(f.ret_node_ref.unwrap()) else {
+        panic!("expected conditional array update");
     };
     assert_eq!(write.predicate, f.params[1]);
     assert!(write.when_true);
@@ -836,7 +836,10 @@ top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8], bits[8][2]) {
         panic!("expected a tuple containing the previous value and updated array");
     };
     assert!(plan.order.contains(&previous));
-    assert!(matches!(plan.graph.op(changed), FusedOp::GuardedUpdate(_)));
+    assert!(matches!(
+        plan.graph.op(changed),
+        FusedOp::ConditionalUpdate(_)
+    ));
     assert!(result.reads_operand_before_writing_destination(previous));
     assert!(!result.reads_operand_before_writing_destination(changed));
     assert!(plan.scratch_plan.reuse.is_empty());
@@ -880,8 +883,8 @@ top fn f(old: bits[129] id=1, i: bits[8] id=2, p: bits[1] id=3, v: bits[1] id=4)
         let schedule = NodeSchedule::PressureAware;
         let planned = plan_reachable_functions(Some(&optimized), body, schedule)?;
         let graph = &planned.plans["f"].graph;
-        let FusedOp::GuardedUpdate(write) = graph.op(top.ret_node_ref.unwrap()) else {
-            panic!("expected guarded bit-slice update for {select}");
+        let FusedOp::ConditionalUpdate(write) = graph.op(top.ret_node_ref.unwrap()) else {
+            panic!("expected conditional bit-slice update for {select}");
         };
         assert_eq!(write.predicate, top.params[2], "{select}");
         assert_eq!(write.when_true, when_true, "{select}");
@@ -923,7 +926,7 @@ top fn f(x: bits[137] id=1, i: bits[65] id=2, p: bits[1] id=3, v: bits[71] id=4)
     let plan = &planned.plans["f"];
     assert!(matches!(
         plan.graph.op(f.ret_node_ref.unwrap()),
-        FusedOp::GuardedUpdate(_)
+        FusedOp::ConditionalUpdate(_)
     ));
     assert_eq!(planned.scratch_byte_count, 0);
     let compiler =

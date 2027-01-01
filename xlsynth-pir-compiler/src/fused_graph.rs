@@ -7,7 +7,7 @@
 use xlsynth_pir::ir::{self, Binop, Node, NodePayload, NodeRef, Type, Unop};
 use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
 
-use crate::guarded_updates::{GuardedUpdate, update_operands};
+use crate::conditional_updates::{ConditionalUpdate, update_operands};
 use crate::{Body, CompilerError, NodeSchedule, block};
 
 /// A borrowed operation at a PIR result ID. Only a fused write changes the
@@ -18,7 +18,7 @@ pub(super) enum FusedOp<'a> {
         node: &'a Node,
         graph: &'a ir::NodeGraph,
     },
-    GuardedUpdate(&'a GuardedUpdate),
+    ConditionalUpdate(&'a ConditionalUpdate),
 }
 
 impl<'a> FusedOp<'a> {
@@ -27,7 +27,7 @@ impl<'a> FusedOp<'a> {
     fn node(&self) -> &'a Node {
         match self {
             Self::Pir { node, .. } => node,
-            Self::GuardedUpdate(write) => &write.node,
+            Self::ConditionalUpdate(write) => &write.node,
         }
     }
 
@@ -38,7 +38,7 @@ impl<'a> FusedOp<'a> {
     /// Include the predicate and preserve repeated uses of the same value.
     pub fn operands(&self) -> Vec<NodeRef> {
         let mut args = operands(&self.node().payload);
-        if let Self::GuardedUpdate(write) = self {
+        if let Self::ConditionalUpdate(write) = self {
             args.push(write.predicate);
         }
         args
@@ -177,7 +177,7 @@ impl<'a> FusedOp<'a> {
 pub(super) struct FusedGraph<'a> {
     body: Body<'a>,
     // No per-node storage is needed until the first fusion.
-    writes: Vec<Option<Box<GuardedUpdate>>>,
+    writes: Vec<Option<Box<ConditionalUpdate>>>,
 }
 
 impl<'a> FusedGraph<'a> {
@@ -226,7 +226,7 @@ impl<'a> FusedGraph<'a> {
         if !scalar_only {
             for (i, node) in pir.nodes.iter().enumerate() {
                 if reachable[i]
-                    && let Some(write) = GuardedUpdate::find(pir, node, &shared)
+                    && let Some(write) = ConditionalUpdate::find(pir, node, &shared)
                 {
                     if writes.is_empty() {
                         writes.resize_with(pir.nodes.len(), || None);
@@ -321,7 +321,7 @@ impl<'a> FusedGraph<'a> {
     /// Borrow one operation without cloning a node or its operand list.
     pub fn op(&self, n: NodeRef) -> FusedOp<'_> {
         match self.writes.get(n.index) {
-            Some(Some(write)) => FusedOp::GuardedUpdate(write),
+            Some(Some(write)) => FusedOp::ConditionalUpdate(write),
             _ => FusedOp::Pir {
                 node: self.body.get_node(n),
                 graph: &self.body,

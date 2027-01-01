@@ -10,7 +10,7 @@ use crate::literal_bits_as_usize;
 /// A write at the original result node. Only the store is conditional.
 /// The predicate and replacement producers still run unconditionally.
 #[derive(Debug)]
-pub(super) struct GuardedUpdate {
+pub(super) struct ConditionalUpdate {
     pub node: Node,
     pub predicate: NodeRef,
     pub when_true: bool,
@@ -121,7 +121,7 @@ fn reads_written_part(graph: &NodeGraph, write: &NodePayload, read: NodeRef) -> 
     }
 }
 
-impl GuardedUpdate {
+impl ConditionalUpdate {
     /// Recognize a select around the whole update or just its replacement.
     pub fn find(graph: &NodeGraph, node: &Node, shared: &[bool]) -> Option<Self> {
         // p ? update(old, i, x) : old. A separately observed update
