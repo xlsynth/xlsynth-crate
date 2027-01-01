@@ -10,7 +10,7 @@ use crate::Value4;
 use crate::ast::Expr;
 use crate::ast_spanned::SpannedExpr;
 use crate::ast_spanned::SpannedExprKind;
-use crate::eval::eval_ast_with_calls;
+use crate::eval::eval_ast;
 use crate::sv_ast::AlwaysFf;
 use crate::sv_ast::GenerateBranch;
 use crate::sv_ast::Lhs;
@@ -187,14 +187,14 @@ fn select_branch<'a>(
 }
 
 fn eval_const_u32(expr: &Expr, env: &crate::Env) -> Result<u32> {
-    let value = eval_ast_with_calls(expr, env, None, None)?;
+    let value = eval_ast(expr, env, None)?;
     value
         .to_u32_if_known()
         .ok_or_else(|| Error::Parse("generate expression must be a known u32".to_string()))
 }
 
 fn eval_const_bool(expr: &Expr, env: &crate::Env) -> Result<bool> {
-    let value = eval_ast_with_calls(expr, env, None, None)?;
+    let value = eval_ast(expr, env, None)?;
     match value.to_bool4() {
         LogicBit::One => Ok(true),
         LogicBit::Zero => Ok(false),

@@ -5,7 +5,8 @@ use xlsynth_vastly::DriveContext;
 use xlsynth_vastly::FixtureRunner;
 use xlsynth_vastly::ObserveContext;
 use xlsynth_vastly::compile_pipeline_module;
-use xlsynth_vastly::{Signedness, State, Value4};
+use xlsynth_vastly::compile_pipeline_module_with_top;
+use xlsynth_vastly::{Error, Signedness, State, Value4};
 
 #[test]
 fn port_binding_rejects_missing_or_wrong_width() {
@@ -97,6 +98,58 @@ endmodule
     assert!(format!("{err:?}").contains(
         "fixture runner does not support combinational outputs that depend on clock `clk`: observed"
     ));
+}
+
+#[test]
+fn cycle_diagnostic_follows_ports_and_omits_blocked_consumers() {
+    // The first assignment is blocked by the loop. It must not appear in
+    // the cycle witness or be diagnosed as depending on the clock.
+    let dut = r#"
+module top(input wire clk, output wire observed);
+  wire feedback;
+  assign observed = feedback;
+  stage left(.a(feedback), .y(feedback));
+endmodule
+module stage(input wire a, output wire y);
+  inverter gate(.d(a), .q(y));
+endmodule
+module inverter(input wire d, output wire q);
+  assign q = ~d;
+endmodule
+"#;
+    let module = compile_pipeline_module_with_top(dut, "top").unwrap();
+    assert_eq!(
+        FixtureRunner::from_compiled(module).err(),
+        Some(Error::Parse(
+            "combinational cycle detected in assigns: feedback -> left.a -> left.gate.d -> left.gate.q -> left.y -> feedback".into(),
+        ))
+    );
+}
+
+#[test]
+fn clock_dependency_follows_child_port_and_free_variable() {
+    let dut = r#"
+module top(input wire clk, output wire observed);
+  stage left(.phase(clk), .y(observed));
+endmodule
+module stage(input wire phase, output wire y);
+  wire indirect;
+  function automatic logic helper(input logic enable);
+    begin
+      helper = enable & indirect;
+    end
+  endfunction
+  assign y = helper(1'b1);
+  assign indirect = phase;
+endmodule
+"#;
+    let module = compile_pipeline_module_with_top(dut, "top").unwrap();
+    assert_eq!(
+        FixtureRunner::from_compiled(module).err(),
+        Some(Error::Parse(
+            "fixture runner does not support combinational outputs that depend on clock `clk`: observed".into(),
+        ))
+    );
 }
 
 #[test]

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Drives top-level ports and captures settled values on both sides of a
+//! single clock edge, keeping the committed register state between cycles.
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -372,6 +375,8 @@ impl<'a> ObserveContext<'a> {
     }
 }
 
+/// Signals sampled just before and after a rising edge. Both output maps
+/// include internal signals named relative to the top, e.g. `left.stage.q`.
 #[derive(Debug, Clone)]
 pub struct FixtureCycleResult {
     pub cycle: u64,
@@ -380,6 +385,7 @@ pub struct FixtureCycleResult {
     pub outputs: BTreeMap<String, Value4>,
 }
 
+/// A compiled pipeline and the state for one simulation run.
 pub struct FixtureRunner {
     module: CompiledPipelineModule,
     plan: ComboEvalPlan,
@@ -390,10 +396,15 @@ pub struct FixtureRunner {
 }
 
 impl FixtureRunner {
+    /// Creates a runner while leaving the compiled module available for reuse.
     pub fn new(module: &CompiledPipelineModule) -> Result<Self> {
-        let module = module.clone();
-        reject_clock_sensitive_outputs(&module)?;
+        Self::from_compiled(module.clone())
+    }
+
+    /// Takes ownership of a compiled pipeline without cloning its logic.
+    pub fn from_compiled(module: CompiledPipelineModule) -> Result<Self> {
         let plan = plan_combo_eval(&module.combo)?;
+        reject_clock_sensitive_outputs(&module, &plan)?;
         Ok(Self {
             last_inputs: zero_inputs(&module)?,
             plan,
@@ -439,7 +450,14 @@ impl FixtureRunner {
         }
     }
 
-    /// Inspects a committed register without advancing the clock.
+    /// Borrows all committed registers. Clone this map to save a snapshot for
+    /// [`Self::reset_with_state`]. Child keys are dotted paths such as
+    /// `left.stage.q`.
+    pub fn register_state(&self) -> &State {
+        &self.state
+    }
+
+    /// Inspects a committed register by its path relative to the top module.
     pub fn register_value(&self, name: &str) -> Option<&Value4> {
         self.state.get(name)
     }
@@ -507,7 +525,7 @@ impl FixtureRunner {
         let result = FixtureCycleResult {
             cycle: self.cycle,
             inputs: inputs.clone(),
-            pre_outputs: pre_outputs.clone(),
+            pre_outputs,
             outputs: outputs.clone(),
         };
         {
@@ -564,10 +582,10 @@ impl FixtureRunner {
         if self.module.seqs.is_empty() {
             return Ok((high_values.clone(), high_values));
         }
-        let env = env_from_values(&high_values);
+        let env = Env { vars: high_values };
         self.state = step_pipeline_state_with_env(&self.module, &env, &self.state)?;
         let post_values = self.settled_values(inputs)?;
-        Ok((high_values, post_values))
+        Ok((env.vars, post_values))
     }
 }
 
@@ -605,17 +623,36 @@ fn build_seed_env(
     seed
 }
 
-fn env_from_values(values: &BTreeMap<String, Value4>) -> Env {
-    let mut env = Env::new();
-    for (name, value) in values {
-        env.insert(name.clone(), value.clone());
+/// Rejects ports whose value can depend on the fixture's internal clock phase.
+fn reject_clock_sensitive_outputs(
+    module: &CompiledPipelineModule,
+    plan: &ComboEvalPlan,
+) -> Result<()> {
+    let mut analyzer = ClockDependencyAnalyzer {
+        module,
+        sensitive: BTreeSet::from([module.clk_name.as_str()]),
+        function_memo: BTreeMap::new(),
+        function_visiting: BTreeSet::new(),
+    };
+    // The scheduler orders each read after all writers, including for free
+    // variables in called helpers. One forward pass therefore suffices.
+    let locals = BTreeMap::new();
+    for &index in &plan.assign_order {
+        let assign = &module.combo.assigns[index];
+        for expr in std::iter::once(&assign.rhs).chain(assign.lhs.selectors()) {
+            if analyzer.expr_depends_on_clock(expr, &locals)? {
+                analyzer.sensitive.insert(assign.lhs_base());
+                break;
+            }
+        }
     }
-    env
-}
-
-fn reject_clock_sensitive_outputs(module: &CompiledPipelineModule) -> Result<()> {
-    let mut analyzer = ClockDependencyAnalyzer::new(module);
-    let sensitive_outputs = analyzer.clock_sensitive_outputs()?;
+    let sensitive_outputs: Vec<_> = module
+        .combo
+        .output_ports
+        .iter()
+        .map(|port| port.name.as_str())
+        .filter(|name| analyzer.sensitive.contains(name))
+        .collect();
     if sensitive_outputs.is_empty() {
         return Ok(());
     }
@@ -626,67 +663,16 @@ fn reject_clock_sensitive_outputs(module: &CompiledPipelineModule) -> Result<()>
     )))
 }
 
+/// Clock dependencies established so far in assignment order. Helper locals
+/// can shadow module signals or be overwritten before the return assignment.
 struct ClockDependencyAnalyzer<'a> {
     module: &'a CompiledPipelineModule,
-    ident_memo: BTreeMap<String, bool>,
-    ident_visiting: BTreeSet<String>,
+    sensitive: BTreeSet<&'a str>,
     function_memo: BTreeMap<String, bool>,
     function_visiting: BTreeSet<String>,
 }
 
-impl<'a> ClockDependencyAnalyzer<'a> {
-    fn new(module: &'a CompiledPipelineModule) -> Self {
-        Self {
-            module,
-            ident_memo: BTreeMap::new(),
-            ident_visiting: BTreeSet::new(),
-            function_memo: BTreeMap::new(),
-            function_visiting: BTreeSet::new(),
-        }
-    }
-
-    /// Returns output ports whose combinational value can vary with the
-    /// internal clock phase.
-    fn clock_sensitive_outputs(&mut self) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        for port in &self.module.combo.output_ports {
-            if self.ident_depends_on_clock(&port.name)? {
-                out.push(port.name.clone());
-            }
-        }
-        Ok(out)
-    }
-
-    fn ident_depends_on_clock(&mut self, name: &str) -> Result<bool> {
-        if name == self.module.clk_name {
-            return Ok(true);
-        }
-        if let Some(depends) = self.ident_memo.get(name) {
-            return Ok(*depends);
-        }
-        if !self.ident_visiting.insert(name.to_string()) {
-            // Combo assign cycles are rejected earlier; treat any unexpected
-            // re-entry conservatively so the fixture runner stays
-            // sound.
-            return Ok(true);
-        }
-
-        let mut depends = false;
-        for assign in &self.module.combo.assigns {
-            if assign.lhs_base() != name {
-                continue;
-            }
-            if self.expr_depends_on_clock(&assign.rhs, &BTreeMap::new())? {
-                depends = true;
-                break;
-            }
-        }
-
-        self.ident_visiting.remove(name);
-        self.ident_memo.insert(name.to_string(), depends);
-        Ok(depends)
-    }
-
+impl ClockDependencyAnalyzer<'_> {
     fn function_depends_on_clock(&mut self, name: &str) -> Result<bool> {
         if let Some(depends) = self.function_memo.get(name) {
             return Ok(*depends);
@@ -721,7 +707,7 @@ impl<'a> ClockDependencyAnalyzer<'a> {
         local_deps.insert(function.name.clone(), false);
 
         match &function.body {
-            CompiledFunctionBody::Casez { selector, arms } => {
+            CompiledFunctionBody::Casez { selector, arms, .. } => {
                 if self.expr_depends_on_clock(selector, &local_deps)? {
                     return Ok(true);
                 }
@@ -754,7 +740,7 @@ impl<'a> ClockDependencyAnalyzer<'a> {
             Expr::Ident(name) => Ok(local_deps
                 .get(name)
                 .copied()
-                .unwrap_or(self.ident_depends_on_clock(name)?)),
+                .unwrap_or_else(|| self.sensitive.contains(name.as_str()))),
             Expr::Literal(_) | Expr::UnsizedNumber(_) | Expr::UnbasedUnsized(_) => Ok(false),
             Expr::Call { name, args } => {
                 for arg in args {

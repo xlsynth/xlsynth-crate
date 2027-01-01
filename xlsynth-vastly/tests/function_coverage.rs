@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Check helper results across plain and instrumented simulation and verify
+//! that coverage counts belong to the corresponding source expressions.
+
 use std::collections::BTreeMap;
 
 use xlsynth_vastly::CompiledPipelineModule;
 use xlsynth_vastly::CoverageCounters;
 use xlsynth_vastly::Env;
+use xlsynth_vastly::Error;
 use xlsynth_vastly::LogicBit;
 use xlsynth_vastly::PipelineCycle;
 use xlsynth_vastly::PipelineStimulus;
@@ -18,6 +22,7 @@ use xlsynth_vastly::plan_combo_eval;
 use xlsynth_vastly::render_annotated_source;
 use xlsynth_vastly::run_pipeline_and_collect_coverage;
 use xlsynth_vastly::run_pipeline_and_collect_outputs;
+use xlsynth_vastly::step_pipeline_state_with_env;
 
 fn vbits(width: u32, signedness: Signedness, msb: &str) -> Value4 {
     assert_eq!(msb.len(), width as usize);
@@ -151,6 +156,75 @@ fn make_sel_cycle(sel: Value4, a_msb: &str, b_msb: &str) -> PipelineCycle {
         .into_iter()
         .collect(),
     }
+}
+
+#[test]
+fn function_arguments_use_formal_widths_during_evaluation() {
+    let dut = r#"module m(
+  input logic clk, output wire [11:0] fills, output logic [11:0] q,
+  output wire [1:0] high_bits, output wire [3:0] carry,
+  output wire [3:0] cast_sum, output wire [3:0] shifted
+);
+  function automatic logic [3:0] copy4(input logic [3:0] v);
+    begin
+      copy4 = v;
+    end
+  endfunction
+  function automatic logic [1:0] probe(input logic [3:0] a, input logic [5:0] b);
+    begin
+      probe = {a[3], b[5]};
+    end
+  endfunction
+  assign fills = {copy4('1), copy4('x), copy4('z)};
+  assign high_bits = probe('1, 'z);
+  assign carry = copy4(2'b11 + 2'b01);
+  assign cast_sum = copy4($unsigned(2'b11 + 2'b01));
+  assign shifted = copy4(2'sb10 >>> 1);
+  always_ff @(posedge clk) q <= {copy4('1), copy4('x), copy4('z)};
+endmodule
+"#;
+    let module = compile_pipeline_module(dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let source = SourceText::new(dut.to_owned());
+    let inputs = BTreeMap::new();
+    let mut cov = CoverageCounters::default();
+    let outputs = eval_step_and_compare(&module, &plan, &inputs, "1", &source, &mut cov);
+    assert_eq!(outputs["fills"], "1111xxxxzzzz");
+    assert_eq!(outputs["high_bits"], "1z");
+    assert_eq!(outputs["carry"], "0100");
+    // The cast operand is self-determined. The shift retains its own sign.
+    assert_eq!(outputs["cast_sum"], "0000");
+    assert_eq!(outputs["shifted"], "1111");
+
+    let env = build_seed_env(&module, &inputs, "1");
+    let next = step_pipeline_state_with_env(&module, &env, &module.initial_state_x()).unwrap();
+    assert_eq!(next["q"].to_bit_string_msb_first(), outputs["fills"]);
+}
+
+#[test]
+fn nested_function_reads_module_signal_shadowed_by_caller_argument() {
+    let dut = r#"module m(input logic clk, input logic v, output wire [1:0] y);
+  function automatic logic [1:0] capture(input logic x);
+    begin
+      capture = {v, x};
+    end
+  endfunction
+  function automatic logic [1:0] forward(input logic v);
+    begin
+      forward = capture(v);
+    end
+  endfunction
+  assign y = forward(1'b0);
+endmodule
+"#;
+    let module = compile_pipeline_module(dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let source = SourceText::new(dut.to_owned());
+    let inputs = BTreeMap::from([("v".into(), vbits(1, Signedness::Unsigned, "1"))]);
+    let mut cov = CoverageCounters::default();
+    let outputs = eval_step_and_compare(&module, &plan, &inputs, "0", &source, &mut cov);
+    assert_eq!(outputs["y"], "10");
+    assert_eq!(cov.function_calls["capture"], 1);
 }
 
 #[test]
@@ -541,4 +615,272 @@ fn function_expr_ternary_unbased_unsized_rhs_unknown_conditions_track_cond_unkno
             );
         }
     }
+}
+
+#[test]
+fn packed_selections_use_the_shape_visible_in_each_function() {
+    let dut = r#"module m(input logic clk, input logic [1:0][3:0] lanes, output wire [7:0] y);
+  function automatic logic [1:0] from_arg(input logic [3:0][1:0] lanes);
+    begin
+      from_arg = lanes[1];
+    end
+  endfunction
+  function automatic logic [1:0] from_local(input logic [7:0] bits);
+    logic [3:0][1:0] lanes;
+    begin
+      lanes = bits;
+      from_local = lanes[2];
+    end
+  endfunction
+  function automatic logic [3:0] from_module(input logic i);
+    begin
+      from_module = lanes[i];
+    end
+  endfunction
+  assign y = {from_arg(lanes), from_local(lanes), from_module(1'b1)};
+endmodule
+"#;
+    let module = compile_pipeline_module(dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let source = SourceText::new(dut.to_owned());
+    let inputs = BTreeMap::from([("lanes".into(), vbits(8, Signedness::Unsigned, "10010011"))]);
+    let mut cov = CoverageCounters::default();
+    let outputs = eval_step_and_compare(&module, &plan, &inputs, "0", &source, &mut cov);
+    // The three selections read bits [3:2], [5:4] and [7:4] respectively.
+    assert_eq!(outputs["y"], "00011001");
+}
+
+#[test]
+fn helper_calls_follow_conditional_and_short_circuit_control_flow() {
+    let dut = r#"module m(input logic clk, input logic en, output wire [5:0] y, output logic [5:0] q);
+  function automatic logic [3:0] f(input logic v);
+    begin
+      f = v ? f(1'b0) : 4'h3;
+    end
+  endfunction
+  assign y = {en ? f(1'b1) : 1'b1, 1'b0 && f(en), 1'b1 || f(en)};
+  always_ff @(posedge clk)
+    q <= {en ? f(1'b1) : 1'b1, 1'b0 && f(en), 1'b1 || f(en)};
+endmodule
+"#;
+    let module = compile_pipeline_module(dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let source = SourceText::new(dut.to_owned());
+    for (en, expected, calls) in [
+        ("0", "000101", 0),
+        ("1", "001101", 2),
+        ("x", "00x101", 2),
+        ("z", "00x101", 2),
+    ] {
+        let inputs = BTreeMap::from([("en".into(), vbits(1, Signedness::Unsigned, en))]);
+        let mut cov = CoverageCounters::default();
+        cov.register_functions(&module.fn_meta);
+        let outputs = eval_step_and_compare(&module, &plan, &inputs, "1", &source, &mut cov);
+        // The wider return type still sizes the concatenation when en=0.
+        assert_eq!(outputs["y"], expected);
+        assert_eq!(cov.function_calls["f"], calls);
+
+        let state = module.initial_state_x();
+        let env = build_seed_env(&module, &inputs, "1");
+        let next = step_pipeline_state_with_env(&module, &env, &state).unwrap();
+        assert_eq!(next["q"].to_bit_string_msb_first(), expected);
+
+        let stimulus = PipelineStimulus {
+            half_period: 5,
+            cycles: vec![PipelineCycle { inputs }],
+        };
+        let mut cov = CoverageCounters::default();
+        cov.register_functions(&module.fn_meta);
+        run_pipeline_and_collect_coverage(&module, &stimulus, &state, &source, &mut cov).unwrap();
+        // Four combinational settles and one clocked write.
+        assert_eq!(cov.function_calls["f"], 5 * calls);
+        assert_eq!(cov.line_hits.get(&4).copied().unwrap_or(0), 5 * calls);
+    }
+}
+
+#[test]
+fn clocked_procedure_counts_nested_calls_and_each_assignment_once() {
+    let dut = r#"module m(input logic clk, output logic q);
+  function automatic logic flip(input logic v);
+    begin
+      flip = ~v;
+    end
+  endfunction
+  function automatic logic via_local(input logic v);
+    logic tmp;
+    begin
+      tmp = flip(v);
+      via_local = tmp;
+    end
+  endfunction
+  always_ff @(posedge clk) q <= via_local(1'b0) == 1'b1;
+endmodule
+"#;
+    let module = compile_pipeline_module(dut).unwrap();
+    let mut cov = CoverageCounters::default();
+    cov.register_functions(&module.fn_meta);
+    let stimulus = PipelineStimulus {
+        half_period: 5,
+        cycles: vec![PipelineCycle {
+            inputs: BTreeMap::new(),
+        }],
+    };
+    run_pipeline_and_collect_coverage(
+        &module,
+        &stimulus,
+        &module.initial_state_x(),
+        &SourceText::new(dut.to_owned()),
+        &mut cov,
+    )
+    .unwrap();
+    assert_eq!(cov.function_calls["flip"], 1);
+    assert_eq!(cov.function_calls["via_local"], 1);
+    for line in [4, 10, 11] {
+        assert_eq!(cov.line_hits[&line], 1);
+    }
+}
+
+#[test]
+fn sizing_a_short_circuited_expression_does_not_execute_its_rhs() {
+    let dut = r#"module m(input logic clk, output wire y);
+  function automatic logic [7:0] count(input logic [7:0] n);
+    begin
+      count = n ? count(n - 8'd1) : 8'd1;
+    end
+  endfunction
+  assign y = 1'b1 ? ((1'b0 ? 1'b1 : 1'b0) && count(8'd32)'(1'b1)) : 1'b1;
+endmodule
+"#;
+    // The logical expression has a one-bit type regardless of the cast
+    // width. Its false left operand makes the call unreachable at run time.
+    let module = compile_pipeline_module(dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let mut cov = CoverageCounters::default();
+    let outputs = eval_step_and_compare(
+        &module,
+        &plan,
+        &BTreeMap::new(),
+        "0",
+        &SourceText::new(dut.to_owned()),
+        &mut cov,
+    );
+    assert_eq!(outputs["y"], "0");
+    assert!(cov.function_calls.is_empty());
+}
+
+#[test]
+fn helper_evaluates_a_deep_generated_xor_chain() {
+    const WIDTH: u32 = 256;
+    let chain = (0..WIDTH)
+        .map(|i| format!("v[{i}]"))
+        .collect::<Vec<_>>()
+        .join(" ^ ");
+    let dut = format!(
+        r#"module m(input logic clk, input logic [{msb}:0] data, output wire y);
+  function automatic logic parity(input logic [{msb}:0] v);
+    begin
+      parity = {chain};
+    end
+  endfunction
+  assign y = parity(data);
+endmodule
+"#,
+        msb = WIDTH - 1
+    );
+    let module = compile_pipeline_module(&dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let source = SourceText::new(dut);
+    // Toggle the deepest operand while keeping the last operand set.
+    for (lsb, expected) in [("0", "1"), ("1", "0")] {
+        let data = format!("1{}{lsb}", "0".repeat(WIDTH as usize - 2));
+        let inputs = BTreeMap::from([("data".into(), vbits(WIDTH, Signedness::Unsigned, &data))]);
+        let mut cov = CoverageCounters::default();
+        let outputs = eval_step_and_compare(&module, &plan, &inputs, "0", &source, &mut cov);
+        assert_eq!(outputs["y"], expected);
+        assert_eq!(cov.function_calls["parity"], 1);
+    }
+}
+
+#[test]
+fn recursive_arithmetic_helper_evaluates_one_call_per_level() {
+    // Each recursive call retains several enclosing muxes. Only active
+    // calls count toward the recursion limit, regardless of expression depth.
+    let dut = r#"module m(input logic clk, output logic [7:0] q);
+  function automatic logic [7:0] count(input logic [7:0] n);
+    begin
+      count = 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : 1'b0 ? n : 1'b0 ? n :
+              n ? count(n - 8'd1) + 8'd1 : 8'd0;
+    end
+  endfunction
+  always_ff @(posedge clk) q <= count(8'd31);
+endmodule
+"#;
+    // Counting down through zero uses exactly 32 calls. Re-executing each
+    // call to size the addition would take billions of invocations.
+    let module = compile_pipeline_module(dut).unwrap();
+    let init = module.initial_state_x();
+    let next = step_pipeline_state_with_env(&module, &Env::new(), &init).unwrap();
+    assert_eq!(next["q"].to_bit_string_msb_first(), "00011111");
+    let stimulus = PipelineStimulus {
+        half_period: 1,
+        cycles: vec![PipelineCycle {
+            inputs: BTreeMap::new(),
+        }],
+    };
+    let mut cov = CoverageCounters::default();
+    run_pipeline_and_collect_coverage(
+        &module,
+        &stimulus,
+        &init,
+        &SourceText::new(dut.to_owned()),
+        &mut cov,
+    )
+    .unwrap();
+    assert_eq!(cov.function_calls["count"], 32);
+    assert_eq!(cov.line_hits[&4], 32);
+
+    // Both a countdown needing one more call and an unknown selector
+    // reach the same limit in plain and instrumented evaluation.
+    for input in ["8'd32", "'x"] {
+        let deep = dut.replace("8'd31", input);
+        let module = compile_pipeline_module(&deep).unwrap();
+        let expected =
+            Error::Parse("call to `count` exceeds the limit of 32 active functions".into());
+        assert_eq!(
+            step_pipeline_state_with_env(&module, &Env::new(), &init).unwrap_err(),
+            expected
+        );
+        let mut cov = CoverageCounters::default();
+        assert_eq!(
+            run_pipeline_and_collect_coverage(
+                &module,
+                &stimulus,
+                &init,
+                &SourceText::new(deep),
+                &mut cov
+            )
+            .unwrap_err(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn continuous_write_selector_calls_use_the_module_scope() {
+    let dut = r#"module m(input logic clk, output wire [3:0] y);
+  function automatic logic [1:0] idx(input logic [1:0] n);
+    begin
+      idx = n;
+    end
+  endfunction
+  assign y[idx('1)] = 1'b1;
+endmodule
+"#;
+    let module = compile_pipeline_module(dut).unwrap();
+    let plan = plan_combo_eval(&module.combo).unwrap();
+    let source = SourceText::new(dut.to_owned());
+    let mut cov = CoverageCounters::default();
+    let outputs = eval_step_and_compare(&module, &plan, &BTreeMap::new(), "0", &source, &mut cov);
+    assert_eq!(outputs["y"], "1xxx");
+    assert_eq!(cov.function_calls["idx"], 1);
 }

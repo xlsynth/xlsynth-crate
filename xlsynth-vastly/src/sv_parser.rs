@@ -6,7 +6,7 @@ use crate::Signedness;
 use crate::Value4;
 use crate::ast::Expr as VExpr;
 use crate::ast::UnaryOp;
-use crate::eval::eval_ast_with_calls;
+use crate::eval::eval_ast;
 use crate::parser::parse_expr;
 use crate::parser_spanned::parse_expr_spanned;
 use crate::sv_ast::AlwaysFf;
@@ -214,7 +214,7 @@ impl<'a> Parser<'a> {
 
     fn eval_const_expr_value(&self, expr: &VExpr, expected_width: Option<u32>) -> Result<Value4> {
         let env = self.params_env();
-        eval_ast_with_calls(expr, &env, None, expected_width)
+        eval_ast(expr, &env, expected_width)
     }
 
     fn eval_const_u32(&self, expr: &VExpr) -> Result<u32> {

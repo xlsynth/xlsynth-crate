@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Lower an elaborated design into continuous assignments and clocked bodies.
+//! All event controls must trace back to a single rising-edge clock.
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -7,17 +10,23 @@ use crate::Error;
 use crate::LogicBit;
 use crate::Result;
 use crate::Value4;
+use crate::ast::Expr;
 use crate::compiled_module::CompiledFunction;
+use crate::compiled_module::DeclInfo;
 use crate::compiled_module::ModuleAssign;
 use crate::compiled_module::Port;
 use crate::packed::rewrite_packed_stmt;
 use crate::sim_observer::SimObserver;
+use crate::sv_ast::AlwaysFf;
 use crate::sv_ast::Lhs;
 use crate::sv_ast::ModuleItem;
-use crate::sv_ast::ParsedModule;
 use crate::sv_ast::Span;
 use crate::sv_ast::Stmt;
 
+/// Immutable logic and source metadata for one elaborated clock domain.
+/// Construct it with [`crate::compile_pipeline_module`] or
+/// [`crate::compile_pipeline_module_with_top`] so observer control flow is
+/// preserved alongside the individual display actions.
 #[derive(Debug, Clone)]
 pub struct CompiledPipelineModule {
     pub module_name: String,
@@ -25,7 +34,11 @@ pub struct CompiledPipelineModule {
     pub combo: crate::compiled_module::CompiledModule,
     pub seqs: Vec<crate::compiled_module::CompiledSeqBlock>,
     pub seq_spans: Vec<Span>,
+    /// One entry per display for callers inspecting individual actions.
     pub observers: Vec<SimObserver>,
+    /// Preserve shared guards so simulation evaluates each reached condition
+    /// once.
+    pub(crate) observer_blocks: Vec<AlwaysFf>,
     pub observer_spans: Vec<Span>,
     pub fn_meta: BTreeMap<String, FunctionMeta>,
 }
@@ -46,6 +59,7 @@ pub struct FunctionArmMeta {
 }
 
 impl CompiledPipelineModule {
+    /// An unknown value of the declared type for each register in the tree.
     pub fn initial_state_x(&self) -> crate::compiled_module::State {
         let mut out = BTreeMap::new();
         for seq in &self.seqs {
@@ -80,10 +94,17 @@ pub fn compile_pipeline_module_with_defines(
     compile_pipeline_module_with_options(src, None, defines, true)
 }
 
-/// Compiles a named clocked top and its directly instantiated combinational
-/// modules.
+/// Compiles a named pipeline and its reachable, single-clock hierarchy.
 pub fn compile_pipeline_module_with_top(src: &str, top: &str) -> Result<CompiledPipelineModule> {
     compile_pipeline_module_with_top_and_defines(src, top, &BTreeSet::new())
+}
+
+/// Compiles a named hierarchy without retaining the coverage expression trees.
+pub fn compile_pipeline_module_with_top_without_spans(
+    src: &str,
+    top: &str,
+) -> Result<CompiledPipelineModule> {
+    compile_pipeline_module_with_options(src, Some(top), &BTreeSet::new(), false)
 }
 
 /// Compiles a named pipeline top with the given preprocessor symbols enabled.
@@ -101,12 +122,14 @@ fn compile_pipeline_module_with_options(
     defines: &BTreeSet<String>,
     preserve_spans: bool,
 ) -> Result<CompiledPipelineModule> {
-    let parsed: ParsedModule = if let Some(name) = top {
-        let mut modules = crate::sv_parser::parse_pipeline_modules(src, defines)?;
-        let top = modules
-            .remove(name)
-            .ok_or_else(|| Error::Parse(format!("unknown top module `{name}`")))?;
-        crate::hierarchy::elaborate_top(src, top, &modules)?
+    let (parsed, hierarchical) = if let Some(name) = top {
+        let modules = crate::sv_parser::parse_pipeline_modules(src, defines)?;
+        let parsed = crate::hierarchy::elaborate_top(src, name, &modules)?;
+        let hierarchical = modules[name]
+            .items
+            .iter()
+            .any(|item| matches!(item, ModuleItem::Instance { .. }));
+        (parsed, hierarchical)
     } else {
         let mut module = crate::sv_parser::parse_pipeline_module_with_defines(src, defines)?;
         module.items = crate::generate_constructs::elaborate_pipeline_items(
@@ -114,7 +137,7 @@ fn compile_pipeline_module_with_options(
             &module.params,
             &module.items,
         )?;
-        module
+        (module, false)
     };
     let items = &parsed.items;
 
@@ -128,6 +151,7 @@ fn compile_pipeline_module_with_options(
     let mut always_ffs: Vec<(crate::sv_ast::AlwaysFf, Span)> = Vec::new();
     let mut fn_meta: BTreeMap<String, FunctionMeta> = BTreeMap::new();
     let mut observers: Vec<SimObserver> = Vec::new();
+    let mut observer_blocks = Vec::new();
     let mut observer_spans: Vec<Span> = Vec::new();
 
     crate::compiled_module::extend_decls_from_items(
@@ -200,8 +224,10 @@ fn compile_pipeline_module_with_options(
                         scaffold_spans.extend(*end_span);
                         assign_expr_span = Some(*value_span);
                     }
-                    crate::sv_ast::FunctionBody::Procedure { .. } => {
+                    crate::sv_ast::FunctionBody::Procedure { assigns } => {
                         scaffold_spans.extend(*begin_span);
+                        // This form is a straight-line list of assignments.
+                        scaffold_spans.extend(assigns.iter().map(|a| a.value_span));
                         scaffold_spans.extend(*end_span);
                     }
                 }
@@ -239,33 +265,12 @@ fn compile_pipeline_module_with_options(
         }
     }
 
-    let clk_name = always_ffs
-        .first()
-        .map(|(af, _)| af.clk_name.clone())
-        .or_else(|| {
-            let has_clk = input_ports_all.iter().any(|p| p.name == "clk");
-            if has_clk {
-                Some("clk".to_string())
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| {
-            Error::Parse(
-                "no always_ff clock found and no `clk` input port; pass a module with an input named `clk`".to_string(),
-            )
-        })?;
+    let clk_name = pipeline_clock(&input_ports_all, &decls, &assigns, &always_ffs)?;
 
     // Partition always_ff blocks into zero or more stateful seq blocks and
     // observer blocks.
     let mut stateful: Vec<(crate::sv_ast::AlwaysFf, Span)> = Vec::new();
     for (af, af_span) in always_ffs {
-        if af.clk_name != clk_name {
-            return Err(Error::Parse(format!(
-                "always_ff clock mismatch: saw `{}` but expected `{}`",
-                af.clk_name, clk_name
-            )));
-        }
         let has_nba = stmt_contains_nba(&af.body);
         let has_disp = stmt_contains_display(&af.body);
         if has_nba {
@@ -276,7 +281,11 @@ fn compile_pipeline_module_with_options(
             }
             stateful.push((af, af_span));
         } else if has_disp {
-            observers.extend(crate::sim_observer::extract_observers(&clk_name, &af.body)?);
+            observers.extend(crate::sim_observer::extract_observers(
+                &af.clk_name,
+                &af.body,
+            )?);
+            observer_blocks.push(af);
             observer_spans.push(af_span);
         } else {
             // Empty / unsupported: ignore (v1).
@@ -300,7 +309,15 @@ fn compile_pipeline_module_with_options(
 
     let seq_spans: Vec<Span> = stateful.iter().map(|(_, span)| *span).collect();
     let mut groups: Vec<(BTreeSet<String>, Vec<Stmt>)> = Vec::new();
+    // Each standalone seq block owns its declaration table. Keep a single
+    // NBA region across instances to avoid copying the entire elaborated
+    // design for every child. Retain flat modules' existing group boundaries.
     for (af, _af_span) in stateful {
+        if hierarchical && let Some((regs, bodies)) = groups.first_mut() {
+            collect_state_regs(&af.body, regs);
+            bodies.push(af.body);
+            continue;
+        }
         let mut regs = BTreeSet::new();
         collect_state_regs(&af.body, &mut regs);
         let mut hits = Vec::new();
@@ -325,6 +342,21 @@ fn compile_pipeline_module_with_options(
         }
     }
 
+    // An output connection drives its entire destination. Reject a second
+    // clocked driver instead of hiding the committed value on every settle.
+    let registers: BTreeSet<_> = groups
+        .iter()
+        .flat_map(|(regs, _)| regs.iter().map(String::as_str))
+        .collect();
+    for assign in &combo.assigns {
+        if let Lhs::Ident(name) = &assign.lhs
+            && registers.contains(name.as_str())
+        {
+            return Err(Error::Parse(format!(
+                "state register `{name}` also has a continuous driver"
+            )));
+        }
+    }
     let mut seqs: Vec<crate::compiled_module::CompiledSeqBlock> = Vec::with_capacity(groups.len());
     for (state_regs, bodies) in groups {
         for r in &state_regs {
@@ -352,9 +384,78 @@ fn compile_pipeline_module_with_options(
         seqs,
         seq_spans,
         observers,
+        observer_blocks,
         observer_spans,
         fn_meta,
     })
+}
+
+/// Trace each event control through scalar port connections and wire aliases.
+/// Combinational clock expressions and separate clock domains need an event
+/// simulator. Treating either as one unconditional edge would silently update
+/// the wrong registers.
+fn pipeline_clock(
+    inputs: &[Port],
+    decls: &BTreeMap<String, DeclInfo>,
+    assigns: &[ModuleAssign],
+    blocks: &[(AlwaysFf, Span)],
+) -> Result<String> {
+    if blocks.is_empty() {
+        return inputs.iter().find(|p| p.name == "clk" && p.width == 1)
+            .map(|p| p.name.clone())
+            .ok_or_else(|| Error::Parse(
+                "no always_ff clock found and no `clk` input port; pass a module with an input named `clk`".into(),
+            ));
+    }
+
+    let mut roots: BTreeMap<&str, &str> = inputs
+        .iter()
+        .filter(|p| p.width == 1)
+        .map(|p| (p.name.as_str(), p.name.as_str()))
+        .collect();
+    let mut aliases = BTreeMap::new();
+    if blocks
+        .iter()
+        .any(|(af, _)| !roots.contains_key(af.clk_name.as_str()))
+    {
+        for assign in assigns {
+            if let (Lhs::Ident(lhs), Expr::Ident(rhs)) = (&assign.lhs, &assign.rhs)
+                && decls.get(lhs).is_some_and(|d| d.width == 1)
+            {
+                aliases.insert(lhs.as_str(), rhs.as_str());
+            }
+        }
+    }
+    let mut clock = None;
+    for (af, _) in blocks {
+        let mut name = af.clk_name.as_str();
+        let mut path = BTreeSet::new();
+        while !roots.contains_key(name) {
+            if !path.insert(name) {
+                return Err(Error::Parse(format!(
+                    "clock alias cycle at `{name}` for `{}`",
+                    af.clk_name
+                )));
+            }
+            name = aliases.get(name).copied().ok_or_else(|| Error::Parse(format!(
+                "clock `{}` must connect to a scalar top input through simple signal aliases (stopped at `{name}`)", af.clk_name
+            )))?;
+        }
+        let root = roots[name];
+        for alias in path {
+            roots.insert(alias, root);
+        }
+        if let Some(expected) = clock
+            && root != expected
+        {
+            return Err(Error::Parse(format!(
+                "always_ff clock mismatch: `{}` resolves to `{root}` but expected `{expected}`",
+                af.clk_name
+            )));
+        }
+        clock = Some(root);
+    }
+    Ok(clock.expect("at least one clocked block").to_owned())
 }
 
 fn stmt_contains_nba(stmt: &Stmt) -> bool {
@@ -414,20 +515,9 @@ fn collect_state_regs(stmt: &Stmt, out: &mut BTreeSet<String>) {
                 collect_state_regs(e, out);
             }
         }
-        Stmt::NbaAssign { lhs, .. } => match lhs {
-            Lhs::Ident(b) => {
-                out.insert(b.clone());
-            }
-            Lhs::Index { base, .. } => {
-                out.insert(base.clone());
-            }
-            Lhs::PackedIndex { base, .. } => {
-                out.insert(base.clone());
-            }
-            Lhs::Slice { base, .. } => {
-                out.insert(base.clone());
-            }
-        },
+        Stmt::NbaAssign { lhs, .. } => {
+            out.insert(lhs.base().to_owned());
+        }
         Stmt::Display { .. } => {}
         Stmt::Empty => {}
     }

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Drive a compiled pipeline through clock edges and collect outputs, waveform
+//! changes or source coverage from the same elaborated signal namespace.
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -11,10 +14,12 @@ use crate::Result;
 use crate::Signedness;
 use crate::SourceText;
 use crate::Value4;
+use crate::ast_spanned::SpannedExprKind;
 use crate::combo_eval::eval_combo_seeded;
 use crate::combo_eval::eval_combo_seeded_with_coverage;
 use crate::combo_eval::plan_combo_eval;
-use crate::compiled_module::State;
+use crate::combo_eval::{EvalScope, FunctionCoverage};
+use crate::compiled_module::{CompiledFunctionBody, State};
 use crate::vcd_writer::VcdWriter;
 use std::io::Write;
 
@@ -29,24 +34,21 @@ pub struct PipelineCycle {
     pub inputs: BTreeMap<String, Value4>,
 }
 
+/// Evaluate all regions against a settled snapshot. Use this entry point
+/// for clocked bodies that call module functions.
 pub fn step_pipeline_state_with_env(
     m: &crate::pipeline_compile::CompiledPipelineModule,
     env: &Env,
     state: &State,
 ) -> Result<State> {
-    if m.seqs.is_empty() {
-        return Ok(state.clone());
-    }
-    let mut next = state.clone();
-    for seq in &m.seqs {
-        let seq_next = crate::module_eval::step_module_with_env(seq, env, state)?;
-        for reg in &seq.state_regs {
-            if let Some(v) = seq_next.get(reg) {
-                next.insert(reg.clone(), v.clone());
-            }
-        }
-    }
-    Ok(next)
+    crate::module_eval::step_regions(
+        &m.seqs,
+        &m.combo.consts,
+        &m.combo.functions,
+        env,
+        state,
+        None,
+    )
 }
 
 pub fn run_pipeline_and_write_vcd(
@@ -154,7 +156,7 @@ pub fn run_pipeline_and_collect_coverage(
         return Err(Error::Parse("no cycles provided".to_string()));
     }
     let plan = plan_combo_eval(&m.combo)?;
-    let skip_toggle_names = literal_assigned_names(m)?;
+    let skip_toggle_names = prepare_coverage(m, cov)?;
     cov.top = Some(m.module_name.clone());
     let mut state = initial_state.clone();
     let mut last_values: BTreeMap<String, Value4> = BTreeMap::new();
@@ -199,10 +201,21 @@ pub fn run_pipeline_and_collect_coverage(
             for s in &m.seq_spans {
                 cov.hit_span(src, *s);
             }
-            let seed = build_seed_env(m, &state, &cyc.inputs, LogicLevel::High)?;
-            let values = eval_combo_seeded(&m.combo, &plan, &seed)?;
-            let env = env_from_values(&values);
-            state = step_pipeline_state_with_env(m, &env, &state)?;
+            // The high-clock settle above is the pre-edge snapshot.
+            let env = env_from_values(&last_values);
+            let mut coverage = FunctionCoverage {
+                src,
+                cov,
+                fn_meta: &m.fn_meta,
+            };
+            state = crate::module_eval::step_regions(
+                &m.seqs,
+                &m.combo.consts,
+                &m.combo.functions,
+                &env,
+                &state,
+                Some(&mut coverage),
+            )?;
 
             // Recompute with updated state.
             let seed2 = build_seed_env(m, &state, &cyc.inputs, LogicLevel::High)?;
@@ -323,21 +336,25 @@ fn exec_observers<W: Write>(
     for (k, v) in values {
         env.insert(k.clone(), v.clone());
     }
-    for obs in &m.observers {
-        if obs.clk_name != m.clk_name {
-            continue;
-        }
-        if let Some(line) = obs.eval_and_format(&env)? {
+    // Compilation already verified that every local clock aliases this edge.
+    let scope = EvalScope::module(&env, &m.combo.functions);
+    let mut coverage = cov_ctx.map(|(src, cov)| FunctionCoverage {
+        src,
+        cov,
+        fn_meta: &m.fn_meta,
+    });
+    crate::sim_observer::for_each_display(m, scope, coverage.as_mut(), |path, line| {
+        if let Some(path) = path {
+            writeln!(w, "[cycle {cycle_idx}] {path}: {line}").ok();
+        } else {
             writeln!(w, "[cycle {cycle_idx}] {line}").ok();
         }
-    }
+    })?;
 
-    // Line coverage: if SIMULATION observers are present, the always_ff blocks
-    // are being evaluated each posedge. Mark their spans as hit (even when
-    // the condition is false).
-    if let Some((src, cov)) = cov_ctx {
+    // Each observer block runs on every posedge, even with a false guard.
+    if let Some(ctx) = coverage {
         for s in &m.observer_spans {
-            cov.hit_span(src, *s);
+            ctx.cov.hit_span(ctx.src, *s);
         }
     }
     Ok(())
@@ -402,29 +419,37 @@ fn update_toggles(
     }
 }
 
-fn literal_assigned_names(
+/// Register decisions in spanned expression trees before any branch or helper
+/// can be skipped. Exclude literal-driven signals from toggle coverage.
+fn prepare_coverage(
     m: &crate::pipeline_compile::CompiledPipelineModule,
+    cov: &mut CoverageCounters,
 ) -> Result<BTreeSet<String>> {
-    let mut s: BTreeSet<String> = BTreeSet::new();
+    let missing_spans = || {
+        Error::Parse(
+            "coverage requires a module compiled with spans; use compile_pipeline_module or \
+             compile_pipeline_module_with_defines"
+                .to_string(),
+        )
+    };
+    let mut skip_toggles = BTreeSet::new();
     for a in &m.combo.assigns {
-        let rhs_spanned = a.rhs_spanned.as_ref().ok_or_else(|| {
-            Error::Parse(
-                "coverage requires a module compiled with spans; use compile_pipeline_module or compile_pipeline_module_with_defines"
-                    .to_string(),
-            )
-        })?;
-        match &rhs_spanned.kind {
-            crate::ast_spanned::SpannedExprKind::Literal(_) => {
-                s.insert(a.lhs_base().to_string());
-            }
-            crate::ast_spanned::SpannedExprKind::UnsizedNumber(_) => {
-                s.insert(a.lhs_base().to_string());
-            }
-            crate::ast_spanned::SpannedExprKind::UnbasedUnsized(_) => {
-                s.insert(a.lhs_base().to_string());
-            }
-            _ => {}
+        let rhs = a.rhs_spanned.as_ref().ok_or_else(missing_spans)?;
+        cov.register_ternaries_from_spanned_expr(rhs);
+        if matches!(
+            rhs.kind,
+            SpannedExprKind::Literal(_)
+                | SpannedExprKind::UnsizedNumber(_)
+                | SpannedExprKind::UnbasedUnsized(_)
+        ) {
+            skip_toggles.insert(a.lhs_base().to_string());
         }
     }
-    Ok(s)
+    for function in m.combo.functions.values() {
+        if let CompiledFunctionBody::Expr { expr_spanned, .. } = &function.body {
+            let expr = expr_spanned.as_ref().ok_or_else(missing_spans)?;
+            cov.register_ternaries_from_spanned_expr(expr);
+        }
+    }
+    Ok(skip_toggles)
 }

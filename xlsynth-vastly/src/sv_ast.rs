@@ -209,3 +209,26 @@ pub enum Lhs {
         lsb: VExpr,
     },
 }
+
+impl Lhs {
+    /// The signal written by a whole or partial assignment.
+    pub(crate) fn base(&self) -> &str {
+        match self {
+            Self::Ident(base)
+            | Self::Index { base, .. }
+            | Self::PackedIndex { base, .. }
+            | Self::Slice { base, .. } => base,
+        }
+    }
+
+    /// Expressions read to select the destination of a partial write.
+    pub(crate) fn selectors(&self) -> impl Iterator<Item = &VExpr> {
+        let (indices, last): (&[VExpr], _) = match self {
+            Self::Ident(_) => (&[], None),
+            Self::Index { index, .. } => (std::slice::from_ref(index), None),
+            Self::PackedIndex { indices, .. } => (indices, None),
+            Self::Slice { msb, lsb, .. } => (std::slice::from_ref(msb), Some(lsb)),
+        };
+        indices.iter().chain(last)
+    }
+}

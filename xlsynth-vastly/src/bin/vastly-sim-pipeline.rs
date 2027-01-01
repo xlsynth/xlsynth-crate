@@ -176,13 +176,6 @@ fn main_inner() -> xlsynth_vastly::Result<()> {
     if args.coverage {
         let mut cov = CoverageCounters::default();
         cov.defines = defines.clone();
-        for a in &m.combo.assigns {
-            cov.register_ternaries_from_spanned_expr(
-                a.rhs_spanned
-                    .as_ref()
-                    .expect("coverage registration requires spanned assign expressions"),
-            );
-        }
         cov.register_functions(&m.fn_meta);
         run_pipeline_and_collect_coverage(&m, &stimulus, &init, &src_text, &mut cov)?;
         print_coverage_report(&cov.coverability(&src_text), &src_text, &cov);

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Shared signal declarations, assignments and sequential regions after
+//! elaboration and packed selection lowering.
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -23,6 +26,8 @@ use crate::sv_ast::PortDir as SvPortDir;
 use crate::sv_ast::Span;
 use crate::sv_ast::Stmt;
 
+/// Committed register values keyed by paths relative to the selected top.
+/// For example, `left.stage.q` names register `q` in instance `left.stage`.
 pub type State = BTreeMap<String, Value4>;
 
 #[derive(Debug, Clone)]
@@ -31,6 +36,34 @@ pub struct DeclInfo {
     pub signedness: Signedness,
     pub packed_dims: Vec<u32>,
     pub unpacked_dims: Vec<u32>,
+}
+
+/// Resolves the shape of a selection's base in its lexical scope.
+pub(crate) trait DeclLookup {
+    fn get(&self, name: &str) -> Option<&DeclInfo>;
+}
+
+impl DeclLookup for BTreeMap<String, DeclInfo> {
+    fn get(&self, name: &str) -> Option<&DeclInfo> {
+        BTreeMap::get(self, name)
+    }
+}
+
+/// Function arguments need their full dimensions only while lowering the body.
+/// Borrow the compiled locals and module declarations for the other lookups.
+struct FunctionDecls<'a> {
+    locals: &'a BTreeMap<String, DeclInfo>,
+    args: BTreeMap<&'a str, DeclInfo>,
+    module: &'a BTreeMap<String, DeclInfo>,
+}
+
+impl DeclLookup for FunctionDecls<'_> {
+    fn get(&self, name: &str) -> Option<&DeclInfo> {
+        self.locals
+            .get(name)
+            .or_else(|| self.args.get(name))
+            .or_else(|| self.module.get(name))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,25 +89,14 @@ pub struct ModuleAssign {
 
 impl ModuleAssign {
     pub fn lhs_base(&self) -> &str {
-        match &self.lhs {
-            Lhs::Ident(base) => base,
-            Lhs::Index { base, .. } => base,
-            Lhs::PackedIndex { base, .. } => base,
-            Lhs::Slice { base, .. } => base,
-        }
+        self.lhs.base()
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CasezPattern {
-    pub width: u32,
-    /// MSB-first chars, with '?' and 'z' as don't-care.
-    pub bits_msb: String,
-}
-
+/// A case item with its literal sized at compile time. None marks the default.
 #[derive(Debug, Clone)]
 pub struct CasezArm {
-    pub pat: Option<CasezPattern>, // None => default
+    pub pat: Option<Value4>,
     pub value: Expr,
 }
 
@@ -105,6 +127,7 @@ pub struct CompiledFunction {
 pub enum CompiledFunctionBody {
     Casez {
         selector: Expr,
+        pattern_width: u32,
         arms: Vec<CasezArm>,
     },
     Expr {
@@ -156,6 +179,8 @@ impl CompiledSeqBlock {
         s
     }
 
+    /// Step a standalone region. Module functions belong to the pipeline
+    /// and require [`crate::step_pipeline_state_with_env`].
     pub fn step(&self, inputs: &crate::Env, state: &State) -> Result<State> {
         crate::module_eval::step_module(self, inputs, state)
     }
@@ -236,35 +261,40 @@ pub(crate) fn lower_function(
     decls: &BTreeMap<String, DeclInfo>,
     preserve_spans: bool,
 ) -> Result<CompiledFunction> {
-    let mut fn_decls = decls.clone();
-    for arg in &f.args {
-        fn_decls.insert(arg.name.clone(), decl_info_from_decl(arg));
-    }
-    for local in &f.locals {
-        fn_decls.insert(local.name.clone(), decl_info_from_decl(local));
-    }
-
     let args: Vec<FunctionVar> = f.args.iter().map(lower_decl_to_function_var).collect();
     let locals: BTreeMap<String, DeclInfo> = f
         .locals
         .iter()
         .map(|d| (d.name.clone(), decl_info_from_decl(d)))
         .collect();
+    let fn_decls = FunctionDecls {
+        locals: &locals,
+        args: f
+            .args
+            .iter()
+            .map(|d| (d.name.as_str(), decl_info_from_decl(d)))
+            .collect(),
+        module: decls,
+    };
 
     let body = match &f.body {
         FunctionBody::UniqueCasez { selector, arms, .. } => {
             let selector = rewrite_packed_expr(selector.clone(), &fn_decls)?;
             let mut out_arms: Vec<CasezArm> = Vec::new();
+            let mut pattern_width = 0;
             for a in arms {
                 let value = rewrite_packed_expr(a.value.clone(), &fn_decls)?;
-                let pat = a.pat.as_ref().map(|p| CasezPattern {
-                    width: p.width,
-                    bits_msb: p.bits_msb.clone(),
-                });
+                let pat = if let Some(p) = &a.pat {
+                    pattern_width = pattern_width.max(p.width);
+                    Some(crate::parser::parse_casez_literal(p.width, &p.bits_msb)?)
+                } else {
+                    None
+                };
                 out_arms.push(CasezArm { pat, value });
             }
             CompiledFunctionBody::Casez {
                 selector,
+                pattern_width,
                 arms: out_arms,
             }
         }

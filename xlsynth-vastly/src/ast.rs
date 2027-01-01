@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Vastly uses these expressions for elaboration and four-state evaluation.
+
 use crate::value::LogicBit;
 use crate::value::Value4;
 use std::collections::BTreeSet;
@@ -126,56 +128,74 @@ impl Expr {
         }
     }
 
-    /// Visits every expression node so elaboration can rewrite names in place.
+    /// Move this subtree out for rewriting, leaving an unsized 'x in its place.
+    pub(crate) fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::UnbasedUnsized(LogicBit::X))
+    }
+
+    /// Visit each node before descending into its possibly replaced children.
     pub(crate) fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Self)) {
-        visit(self);
-        match self {
-            Expr::Ident(_)
-            | Expr::Literal(_)
-            | Expr::UnsizedNumber(_)
-            | Expr::UnbasedUnsized(_) => {
-                // Leaf expressions have no children.
-            }
-            Expr::Call { args, .. } | Expr::Concat(args) => {
-                for arg in args {
-                    arg.visit_mut(visit);
+        let Ok(()) = self.try_visit_mut(|node| {
+            visit(node);
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
+
+    /// Visit each node before its children without recursing on the host stack.
+    pub(crate) fn try_visit_mut<E>(
+        &mut self,
+        mut visit: impl FnMut(&mut Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            visit(node)?;
+            match node {
+                Expr::Ident(_)
+                | Expr::Literal(_)
+                | Expr::UnsizedNumber(_)
+                | Expr::UnbasedUnsized(_) => {
+                    // Leaf expressions have no children.
                 }
+                Expr::Call { args, .. } | Expr::Concat(args) => {
+                    pending.extend(args.iter_mut().rev());
+                }
+                Expr::Replicate { count, expr } => {
+                    pending.push(expr);
+                    pending.push(count);
+                }
+                Expr::Cast { width, expr } => {
+                    pending.push(expr);
+                    pending.push(width);
+                }
+                Expr::Index { expr, index } => {
+                    pending.push(index);
+                    pending.push(expr);
+                }
+                Expr::Slice { expr, msb, lsb } => {
+                    pending.push(lsb);
+                    pending.push(msb);
+                    pending.push(expr);
+                }
+                Expr::IndexedSlice {
+                    expr, base, width, ..
+                } => {
+                    pending.push(width);
+                    pending.push(base);
+                    pending.push(expr);
+                }
+                Expr::Binary { lhs, rhs, .. } => {
+                    pending.push(rhs);
+                    pending.push(lhs);
+                }
+                Expr::Ternary { cond, t, f } => {
+                    pending.push(f);
+                    pending.push(t);
+                    pending.push(cond);
+                }
+                Expr::Unary { expr, .. } => pending.push(expr),
             }
-            Expr::Replicate { count, expr } => {
-                count.visit_mut(visit);
-                expr.visit_mut(visit);
-            }
-            Expr::Cast { width, expr } => {
-                width.visit_mut(visit);
-                expr.visit_mut(visit);
-            }
-            Expr::Index { expr, index } => {
-                expr.visit_mut(visit);
-                index.visit_mut(visit);
-            }
-            Expr::Slice { expr, msb, lsb } => {
-                expr.visit_mut(visit);
-                msb.visit_mut(visit);
-                lsb.visit_mut(visit);
-            }
-            Expr::IndexedSlice {
-                expr, base, width, ..
-            } => {
-                expr.visit_mut(visit);
-                base.visit_mut(visit);
-                width.visit_mut(visit);
-            }
-            Expr::Binary { lhs, rhs, .. } => {
-                lhs.visit_mut(visit);
-                rhs.visit_mut(visit);
-            }
-            Expr::Ternary { cond, t, f } => {
-                cond.visit_mut(visit);
-                t.visit_mut(visit);
-                f.visit_mut(visit);
-            }
-            Expr::Unary { expr, .. } => expr.visit_mut(visit),
         }
+        Ok(())
     }
 }
 

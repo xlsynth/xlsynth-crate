@@ -71,6 +71,10 @@ cargo run -p xlsynth-vastly --bin vastly-sim-combo -- /path/to/foo.combo.v \
 - Values may be hex (`0x...`) or decimal.
 - Values map positionally to module input ports in module-header order.
 
+For a clockless hierarchy, use `--top name` or
+`compile_combo_module_with_top(src, name)`. Every reachable module must be
+combinational. The top's input order determines the order of each vector.
+
 ### Compare against a reference simulator
 
 See [Comparing VCD traces](TESTING.md#comparing-vcd-traces) to check signal
@@ -82,11 +86,19 @@ Run a clocked SV module with a standard clock toggle stimulus. Inputs are
 scheduled vectors applied on a given cycle index; unspecified cycles drive
 zeros on all non-clock inputs.
 
-Use `--top pipe` to select a clocked top from a file that also defines its
-combinational stage modules. Each direct child instance connects all of its
-ports by name. Inputs accept expressions and outputs connect to declared
-signals. The library entry point is `compile_pipeline_module_with_top(src, "pipe")`.
-Child wires appear under their instance names in the VCD.
+Use `--top pipe` or `compile_pipeline_module_with_top(src, "pipe")` to
+select a hierarchy from one source file. Combinational and clocked modules
+can nest and repeat. Each instance connects every port by name. Inputs
+accept expressions in the parent scope and outputs drive whole, declared
+parent signals. Every `always_ff` must use the same rising edge, possibly
+through scalar port connections and wire aliases. Resets are synchronous.
+
+Use `compile_pipeline_module_with_top_and_defines` to enable conditional
+source or `compile_pipeline_module_with_top_without_spans` when coverage
+is unnecessary. `FixtureRunner::from_compiled` takes ownership of the result.
+Registers and internal signals use paths relative to the selected top,
+such as `left.stage.q`. See [hierarchical simulation](docs/hierarchy.md)
+for scheduling, state replay, supported connections and performance.
 
 ### Usage
 
