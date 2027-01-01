@@ -15,9 +15,14 @@ use crate::{CompilerError, NativeTupleFieldLayout, NativeValueLayout};
 pub(super) struct Storage {
     pub fields: Vec<NativeTupleFieldLayout>,
     pub ram: Vec<bool>,
-    pub checked: Vec<usize>,
-    pub has_ram: bool,
+    pub deferred_ram_registers: Vec<usize>,
     pub write_fields: Vec<Option<NativeTupleFieldLayout>>,
+}
+
+impl Storage {
+    pub(super) fn has_deferred_ram(&self) -> bool {
+        !self.deferred_ram_registers.is_empty()
+    }
 }
 
 /// Capture local conflict operands before removing register samples from
@@ -67,7 +72,7 @@ fn plan_result_storage(
             .any(|w| deferred_ram_writes.get(w.data).is_some_and(Option::is_some));
         storage.ram.push(ram);
         if ram {
-            storage.checked.push(i);
+            storage.deferred_ram_registers.push(i);
         } else {
             if let Some((slot, ..)) = update.reset {
                 keep[slot] = false;
@@ -80,7 +85,6 @@ fn plan_result_storage(
             }
         }
     }
-    storage.has_ram = storage.ram.contains(&true);
     (
         storage,
         keep.iter()
@@ -223,7 +227,7 @@ pub(super) fn plan_register_storage(
             Ok((fields.clone().into_iter(), layout))
         };
         let (mut ram_fields, ram_layout) = fields(ram)?;
-        if storage.has_ram {
+        if storage.has_deferred_ram() {
             param_layouts.push(ram_layout);
         }
         let (mut current_fields, current_layout) = fields(current)?;
@@ -270,14 +274,14 @@ pub(super) fn plan_register_storage(
         unreachable!("constructed result layout")
     };
     let mut stores = HashMap::<_, Vec<_>>::new();
-    if !storage.checked.is_empty() {
+    if storage.has_deferred_ram() {
         storage.write_fields.resize(operands.len(), None);
     }
     for (slot, ((&source, &index), field)) in
         graph.results.iter().zip(&kept).zip(fields).enumerate()
     {
         stores.entry(source).or_default().push(Store::Result(slot));
-        if !storage.checked.is_empty() {
+        if storage.has_deferred_ram() {
             storage.write_fields[index] = Some(field.clone());
         }
     }

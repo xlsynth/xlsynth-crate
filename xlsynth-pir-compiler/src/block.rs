@@ -43,7 +43,7 @@ use xlsynth_pir::ir_utils::direct_function_references;
 
 use crate::optimize::optimize_block_graphs_for_jit;
 use crate::{
-    AssumptionFailureKind, Body, CompilerError, ExecutionContext, ExecutionOptions,
+    AssumptionFailureKind, Body, CompilerError, EventKind, ExecutionContext, ExecutionOptions,
     NativeValueLayout, NodeSchedule, PirFunctionCompiler,
 };
 
@@ -170,7 +170,15 @@ impl BlockCompilation {
             Body::Block(&top),
             NodeSchedule::Interpreter,
         )?;
+        // A successful idle tick can't have a write conflict on identical
+        // inputs and state. Other sites may need to report events every tick.
+        let can_cache_idle_ticks = compiler
+            .metadata()
+            .event_sites
+            .iter()
+            .all(|site| matches!(site.kind, EventKind::WriteConflict { .. }));
         Ok(CompiledBlock {
+            can_cache_idle_ticks,
             storage,
             plan: self.plan,
             deferred_ram_writes,
@@ -239,6 +247,7 @@ impl BlockCompilation {
 
 /// Native code and interface shared by independent simulations of one block.
 pub struct CompiledBlock {
+    can_cache_idle_ticks: bool,
     plan: BlockEvalPlan<BlockEvalGraph>,
     compiler: PirFunctionCompiler,
     deferred_ram_writes: Vec<Option<Box<rows::Write>>>,
