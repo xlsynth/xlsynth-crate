@@ -174,6 +174,11 @@ library_sources! {
     "flow_mux_rr_block.bx" => FLOW_MUX_RR_BLOCK_BX, flow_mux_rr_block_path;
     "flow_mux_rr_stable.x" => FLOW_MUX_RR_STABLE_DSLX, flow_mux_rr_stable_path;
     "flow_mux_rr_stable_block.bx" => FLOW_MUX_RR_STABLE_BLOCK_BX, flow_mux_rr_stable_block_path;
+    "flow_mux_select.x" => FLOW_MUX_SELECT_DSLX, flow_mux_select_path;
+    "flow_mux_select_block.bx" => FLOW_MUX_SELECT_BLOCK_BX, flow_mux_select_block_path;
+    "flow_mux_select_unstable.x" => FLOW_MUX_SELECT_UNSTABLE_DSLX, flow_mux_select_unstable_path;
+    "flow_mux_select_unstable_block.bx" =>
+        FLOW_MUX_SELECT_UNSTABLE_BLOCK_BX, flow_mux_select_unstable_block_path;
     "flow_mux_weighted.x" => FLOW_MUX_WEIGHTED_DSLX, flow_mux_weighted_path;
     "flow_mux_weighted_lru.x" => FLOW_MUX_WEIGHTED_LRU_DSLX, flow_mux_weighted_lru_path;
     "flow_mux_weighted_lru_block.bx" =>

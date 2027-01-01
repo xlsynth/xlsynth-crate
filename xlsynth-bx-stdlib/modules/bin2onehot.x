@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import std;
+fn min_width(n: u32) -> u32 { if n < 2 { 1 } else { 32 - clz(n - 1) } }
 
 /// Decodes a binary lane index, matching Bedrock RTL's br_enc_bin2onehot.
 /// Lane zero is the least significant bit. When in_valid is clear, all lanes
 /// are clear. Bedrock requires a valid index to be below N; spare encodings
 /// also produce zero in its datapath, even when BIN_WIDTH exceeds the minimum.
-pub fn bin2onehot<N: u32, BIN_WIDTH: u32 = {std::max(std::clog2(N), 1)}>
+pub fn bin2onehot<N: u32, BIN_WIDTH: u32 = {min_width(N)}>
     (input: bits[BIN_WIDTH], in_valid: bool) -> bits[N] {
-    const_assert!(N >= 1 && BIN_WIDTH >= std::max(std::clog2(N), 1));
+    const_assert!(N >= 1 && BIN_WIDTH >= min_width(N));
     (in_valid as bits[N]) << input
 }
 

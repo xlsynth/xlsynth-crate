@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_select::{Output, transfer};
+use flow_reg_fwd::State;
+use mux_bin::select_width;
+
+// Even a single lane has a forward register. Synchronous reset clears
+// validity, but an enabled payload write still takes place on that edge.
+pub block br_flow_mux_select<N: u32 = {1}, W: u32 = {1}>
+    (clk, select: bits[select_width(N)], push_valid: bits[N], push_data: bits[W][N],
+     pop_ready: bool) -> Output<N, W> {
+    reg valid: bool = false;
+    reg data: bits[W];
+    let state = State<W> { valid, data };
+    let (output, next) = transfer<N, W>(state, select, push_valid, push_data, pop_ready);
+    valid := next.valid;
+    data := next.data;
+    output
+}

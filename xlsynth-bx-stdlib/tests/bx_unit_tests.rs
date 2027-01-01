@@ -180,6 +180,11 @@ fn flow_serdes_partial_word_stalls_and_reset() -> Result<(), Box<dyn std::error:
 }
 
 #[test]
+fn flow_mux_select_changes_under_backpressure() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests("flow_mux_select_test")
+}
+
+#[test]
 fn fixed_flow_mux_stalls_and_preemption() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests("flow_mux_fixed_test")
 }

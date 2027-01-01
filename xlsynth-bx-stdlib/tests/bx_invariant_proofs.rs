@@ -550,6 +550,15 @@ fn flow_serdes_round_trip_preserves_meaningful_slices() -> Result<(), Box<dyn Er
 }
 
 #[test]
+fn flow_mux_select_routes_ready_and_holds_accepted_words() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_mux_select_invariant",
+        &["single_lane", "three_lanes", "four_lanes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn fixed_flow_mux_preserves_priority_and_order() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "flow_mux_fixed_invariant",

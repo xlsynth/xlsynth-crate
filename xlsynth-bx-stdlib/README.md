@@ -37,6 +37,8 @@ Component names link to source files. Section headings link to the corresponding
 
 ### [Flow multiplexers](BEDROCK.md#flow-multiplexers)
 
+- [`br_flow_mux_select_unstable`](modules/flow_mux_select_unstable_block.bx) — Routes the lane named by a binary selector without buffering.
+- [`br_flow_mux_select`](modules/flow_mux_select_block.bx) — Registers the selected word so later selections cannot change a stalled output.
 - [`br_flow_mux_fixed`](modules/flow_mux_fixed_block.bx) — Offers the lowest-index valid input with no buffering.
 - [`br_flow_mux_rr`](modules/flow_mux_rr_block.bx) — Selects a live input in round-robin order.
 - [`br_flow_mux_lru`](modules/flow_mux_lru_block.bx) — Selects the least recently served valid input.

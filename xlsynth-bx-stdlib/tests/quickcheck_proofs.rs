@@ -235,6 +235,20 @@ fn flow_serdes_slice_transitions_prove() {
 }
 
 #[test]
+fn flow_mux_select_unstable_decodes_each_lane() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_bx_stdlib::flow_mux_select_unstable_path(),
+        &[xlsynth_bx_stdlib::modules_dir()],
+    );
+}
+
+#[test]
+fn flow_mux_select_matches_a_one_entry_fifo() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/flow_mux_select_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(&path, &[xlsynth_bx_stdlib::modules_dir()]);
+}
+
+#[test]
 fn fixed_flow_mux_priority_and_buffering_prove() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
