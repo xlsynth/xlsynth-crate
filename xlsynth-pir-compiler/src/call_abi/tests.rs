@@ -13,8 +13,8 @@ use super::{
     InputSource, NativeArgument, OutputDestination, OutputLocation,
 };
 use crate::{
-    Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler,
-    capture_prepared_clif, compile_package_aot, plan_reachable_functions,
+    Body, CompilerError, ExecutionOptions, PirFunctionCompiler, capture_prepared_clif,
+    compile_package_aot, plan_reachable_functions,
 };
 
 /// Skip call-site optimizations while using the normal signature and scratch
@@ -23,11 +23,7 @@ fn compile_retained(package: &Package) -> Result<PirFunctionCompiler, CompilerEr
     let entry = package
         .get_top_fn()
         .expect("test package has a top function");
-    PirFunctionCompiler::compile_body(
-        Some(package),
-        Body::Function(entry),
-        NodeSchedule::PressureAware,
-    )
+    PirFunctionCompiler::compile_body(Some(package), Body::Function(entry))
 }
 
 #[test]
@@ -56,7 +52,6 @@ top fn f(seed: bits[5] id=14, data: bits[65] id=15, key: bits[64] id=16) -> bits
     let plans = plan_reachable_functions(
         Some(&package),
         Body::Function(package.get_top_fn().unwrap()),
-        NodeSchedule::PressureAware,
     )?;
     let CallAbi::Function(top) = &plans.plans["f"].abi else {
         panic!("expected function")
@@ -430,7 +425,7 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
         .map_err(|e| e.to_string())?;
     let body = Body::Function(package.get_top_fn().unwrap());
     let check = |corrupt: fn(&mut FunctionCallAbi)| -> Result<(), CompilerError> {
-        let mut plans = plan_reachable_functions(Some(&package), body, NodeSchedule::Interpreter)?;
+        let mut plans = plan_reachable_functions(Some(&package), body)?;
         let abi = &mut plans.plans.get_mut("f").unwrap().abi;
         let CallAbi::Function(f) = abi else {
             panic!("expected a function entry")

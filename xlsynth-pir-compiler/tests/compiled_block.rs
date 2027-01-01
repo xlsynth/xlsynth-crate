@@ -392,7 +392,7 @@ fn preparation_preserves_reachable_unsupported_block_errors() {
         let package = Parser::new(source).parse_package().unwrap();
         let expected = BlockEvaluator::prepare(&package, top).err().unwrap();
         let actual = CompiledBlock::compile(&package, top).err().unwrap();
-        block_equiv::check_error(&expected, &actual, false, source);
+        block_equiv::check_error(&expected, &actual, source);
     }
     compare_clocks(
         test_fixtures::OPAQUE_EXTERNAL,

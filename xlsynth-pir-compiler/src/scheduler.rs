@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! One list scheduler for scalar pressure, scratch space and in-place writes.
-//! Only data and effect dependencies are mandatory. Liveness is proved again
+//! Only data and token dependencies are mandatory. Liveness is proved again
 //! against the final schedule before any storage may be overwritten.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use xlsynth_pir::ir::{NodePayload, NodeRef, Type};
-use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
+use xlsynth_pir::ir::{NodeRef, Type};
 
-use crate::in_place_analysis::{borrowed_operands, last_reads, update_source};
-use crate::{Body, CompilerError, NativeValueLayout, NodeSchedule, needs_materialized_destination};
+use crate::fused_graph::FusedGraph;
+use crate::in_place_analysis::last_reads;
+use crate::{CompilerError, NativeValueLayout};
 
 /// Max-heap priority among nodes whose hard dependencies have been met.
 #[derive(Clone, Copy, PartialEq, Eq, Ord, PartialOrd)]
@@ -20,6 +20,7 @@ struct Priority {
     // candidate must copy, choose the smallest copy to break the tie.
     copy_cost: Reverse<usize>,
     released_bytes: usize,
+    new_buffer: Reverse<usize>,
     scalar_gain: isize,
     scalar_operands: usize,
     position: Reverse<usize>,
@@ -32,6 +33,7 @@ struct Uses {
     count: usize,
     readers_xor: usize,
     scalar: bool,
+    borrows_storage: bool,
     bytes: usize,
 }
 
@@ -43,6 +45,7 @@ struct Node {
     writers: Vec<usize>,
     readers: usize,
     copy_bytes: usize,
+    new_buffer: usize,
     released_bytes: usize,
     scalar_gain: isize,
     scalar_operands: usize,
@@ -61,6 +64,7 @@ impl Node {
                     self.copy_bytes
                 }),
                 released_bytes: self.released_bytes,
+                new_buffer: Reverse(self.new_buffer),
                 scalar_gain: self.scalar_gain,
                 scalar_operands: self.scalar_operands,
                 position: Reverse(pos),
@@ -78,77 +82,69 @@ impl Node {
 /// Use PIR order to estimate the last read of each borrowed view.
 /// The final order is selected once, with dynamic last-user priorities.
 pub(super) fn schedule(
-    body: Body<'_>,
-    reachable: &[bool],
-    schedule: NodeSchedule,
+    graph: &FusedGraph<'_>,
+    order: Vec<NodeRef>,
 ) -> Result<Vec<NodeRef>, CompilerError> {
-    let order: Vec<_> = if matches!(schedule, NodeSchedule::ScalarOnly) {
-        reachable
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &live)| live.then_some(NodeRef { index }))
-            .collect()
-    } else {
-        xlsynth_pir::ir_eval::evaluation_order(&body)
-            .filter(|n| reachable[n.index])
-            .collect()
-    };
-    let mut writer = vec![None; body.nodes.len()];
+    let mut writer = vec![None; graph.len()];
     let mut dag: Vec<_> = order.iter().map(|_| Node::default()).collect();
     let mut uses: Vec<_> = order.iter().map(|_| Uses::default()).collect();
-    let mut positions = vec![0; body.nodes.len()];
-    let mut seen = vec![usize::MAX; body.nodes.len()];
-    let arrays = !matches!(schedule, NodeSchedule::ScalarOnly)
-        && order
-            .iter()
-            .any(|&n| matches!(body.get_node(n).ty, Type::Array(_)));
-    let last = if arrays {
-        last_reads(body, &order)
+    let mut positions = vec![0; graph.len()];
+    let mut seen = vec![usize::MAX; graph.len()];
+    let track_storage = order.iter().any(|&n| {
+        let op = graph.op(n);
+        matches!(op.ty(), Type::Array(_)) || op.in_place_update_operand().is_some()
+    });
+    let last = if track_storage {
+        last_reads(graph, &order)
     } else {
         Vec::new()
     };
     for (pos, &n) in order.iter().enumerate() {
         positions[n.index] = pos;
-        let node = body.get_node(n);
-        uses[pos].scalar = matches!(node.ty, Type::Bits(0..=64));
-        if arrays
-            && matches!(node.ty, Type::Array(_))
+        let op = graph.op(n);
+        uses[pos].scalar = matches!(op.ty(), Type::Bits(0..=64));
+        // The initial order is topological. Inspect each view once even if
+        // many updates read the same select with a large list of arms.
+        uses[pos].borrows_storage = track_storage && !op.borrowed_operands().is_empty();
+        if track_storage
+            && matches!(op.ty(), Type::Array(_))
             && last[n.index].pos < order.len()
-            && !body.has_destination(n)
+            && !graph.has_destination(n)
+            && op.needs_destination_buffer()
         {
-            let layout = NativeValueLayout::from_type(&node.ty)?;
-            if needs_materialized_destination(node, &layout)
-                || matches!(
-                    node.payload,
-                    NodePayload::Invoke { .. } | NodePayload::Map { .. }
-                )
-            {
-                uses[pos].bytes = layout.byte_count();
-            }
+            uses[pos].bytes = NativeValueLayout::from_type(op.ty())?.byte_count();
         }
-        if arrays
-            && let Some(array) = update_source(&node.payload)
-            && !body.has_destination(n)
-            && !body.has_destination(array)
-            && last[array.index].pos < order.len()
-            && !matches!(
-                body.get_node(array).payload,
-                NodePayload::Param
-                    | NodePayload::InputPort { .. }
-                    | NodePayload::RegisterRead { .. }
-                    | NodePayload::Literal(_)
-            )
+        if track_storage
+            && let Some(source) = op.in_place_update_operand()
+            && !graph.has_destination(n)
+            && !graph.has_destination(source)
+            // Delaying writes through borrowed wide views can extend many
+            // live ranges even when the underlying register cannot be reused.
+            && (!matches!(op.ty(), Type::Bits(_))
+                || !uses[positions[source.index]].borrows_storage)
+            && last[source.index].pos < order.len()
+            && !graph.op(source).is_input_or_literal()
         {
-            writer[array.index] = Some(pos);
-            dag[pos].copy_bytes = NativeValueLayout::from_type(&node.ty)?.byte_count();
+            writer[source.index] = Some(pos);
+            dag[pos].copy_bytes = NativeValueLayout::from_type(op.ty())?.byte_count();
         }
     }
 
-    let mut effect = None;
     for (pos, &n) in order.iter().enumerate() {
-        let node = body.get_node(n);
-        let view = arrays && !borrowed_operands(node).is_empty();
-        for arg in operands(&node.payload) {
+        let op = graph.op(n);
+        // Visit borrowed operands first. A select consumes its selector
+        // immediately unless the same value also supplies an arm. The
+        // existing deduplication keeps this linear in the number of edges.
+        let borrowed = if uses[pos].borrows_storage {
+            op.borrowed_operands()
+        } else {
+            Vec::new()
+        };
+        let edges = borrowed
+            .into_iter()
+            .map(|arg| (arg, true))
+            .chain(op.operands().into_iter().map(|arg| (arg, false)));
+        for (arg, borrowed) in edges {
             if seen[arg.index] == pos {
                 continue;
             }
@@ -160,11 +156,12 @@ pub(super) fn schedule(
             dag[pos].scalar_operands += usize::from(usage.scalar);
             // A deferred load may happen later than the view itself. A new
             // order can change its last consumer, so this is only a hint.
-            let reader = if view && matches!(body.get_node(arg).ty, Type::Array(_)) {
-                last[n.index].pos
-            } else {
-                pos
-            };
+            let reader =
+                if borrowed && matches!(graph.op(arg).ty(), Type::Array(_) | Type::Bits(65..)) {
+                    last[n.index].pos
+                } else {
+                    pos
+                };
             if reader >= order.len() {
                 continue;
             }
@@ -181,20 +178,23 @@ pub(super) fn schedule(
                 dag[w].readers += 1;
             }
         }
-        if matches!(schedule, NodeSchedule::Interpreter)
-            && is_observable_effect_root(&node.payload)
-            && let Some(prev) = effect.replace(pos)
-        {
-            dag[prev].successors.push(pos);
-            dag[pos].predecessors += 1;
-        }
     }
     for (pos, usage) in uses.iter().enumerate() {
-        if usage.scalar && (usage.count != 0 || Some(order[pos]) == body.return_node()) {
+        if usage.scalar && (usage.count != 0 || Some(order[pos]) == graph.return_node()) {
             dag[pos].scalar_gain -= 1;
         }
         if usage.count == 1 {
-            dag[usage.readers_xor].credit_last_use(usage);
+            let user = usage.readers_xor;
+            dag[user].credit_last_use(usage);
+            // Delay an array update whose only reader constructs a result.
+            // Its scratch slot can then serve other fields first.
+            if usage.bytes != 0
+                && graph.op(order[pos]).in_place_update_operand().is_some()
+                && graph.has_destination(order[user])
+                && graph.op(order[user]).is_aggregate_constructor()
+            {
+                dag[pos].new_buffer = usage.bytes;
+            }
         }
     }
     let mut ready = BinaryHeap::new();
@@ -235,7 +235,7 @@ pub(super) fn schedule(
     if result.len() != order.len() {
         return Err(CompilerError::InvalidFunction(format!(
             "function '{}' contains a dependency cycle",
-            body.name
+            graph.name()
         )));
     }
     Ok(result)

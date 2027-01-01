@@ -44,7 +44,7 @@ use xlsynth_pir::ir_utils::direct_function_references;
 use crate::optimize::optimize_block_graphs_for_jit;
 use crate::{
     AssumptionFailureKind, Body, CompilerError, ExecutionOptions, ExecutionResult,
-    NativeValueLayout, NodeSchedule, PirFunctionCompiler,
+    NativeValueLayout, PirFunctionCompiler,
 };
 
 /// An error preparing or evaluating a block, or compiling or calling native
@@ -147,11 +147,7 @@ impl BlockCompilation {
             storage,
             deferred_ram_writes,
         } = self.lower_blocks()?;
-        let compiler = PirFunctionCompiler::compile_body(
-            Some(&self.package),
-            Body::Block(&top),
-            NodeSchedule::Interpreter,
-        )?;
+        let compiler = PirFunctionCompiler::compile_body(Some(&self.package), Body::Block(&top))?;
         Ok(CompiledBlock {
             storage,
             plan: self.plan,

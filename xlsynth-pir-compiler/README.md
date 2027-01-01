@@ -165,10 +165,11 @@ Ordinary functions use fixed event IDs. Their coverage counts accumulate
 across all callers, map elements and loop iterations. A block that only
 calls a tracing function needs the execution context alone.
 
-Events in the same tick follow token and data dependencies. Independent
-events may be reported in a different order from the flat interpreter.
-Each execution still reports every triggered trace and assertion failure,
-subject to the caller's collection and masking options.
+Within a function call or a block tick, events follow token and data
+dependencies. Independent events may appear in any order, including
+multiple assertion failures. Each execution still reports every triggered
+trace and assertion failure, subject to the caller's collection and
+masking options.
 
 By default, assertions are checked even on reset edges. Call
 `tick_without_assertions(&inputs)` on an edge where the testbench masks
@@ -190,16 +191,37 @@ reuse the same slot when their lifetimes do not overlap. The convenience
 method `step` creates a new continuation for each call.
 
 The scheduler uses one priority queue for scratch space and scalar register
-pressure. It tries to run readers of an array before an indexed update.
-When updates compete, it prefers to copy the smaller array. Among other
-ready operations, it favors those that release more scratch bytes, then
-those that free more scalar temporaries.
+pressure. It tries to schedule readers before an array update or a wide
+bit-slice update. When updates compete, it prefers to copy the smaller
+value. Among other ready operations, it favors those that release more
+scratch bytes. It delays a temporary array write used only to
+construct an output tuple or array so other fields can be ready first.
+It then favors operations that free more scalar temporaries.
 
-Blocks preserve PIR effect order. Standalone functions with multiple
-potential event producers, including calls, use only the scalar priorities
-to preserve their existing event order. A final liveness pass checks
-deferred loads and other views against the actual schedule before allowing
-an update to overwrite a scratch allocation.
+Before scheduling, the compiler builds a `FusedGraph` for each body.
+Each `FusedOp` keeps the node ID of its result and describes its operands,
+including the predicate of a conditional write. The scheduler and in-place
+analysis use the operation's storage requirements, borrowed operands and
+read timing to decide when storage can be reused. The emitter matches the
+operation to generate code. Intermediate results remain scheduled
+if another operation still needs them. The original PIR stays unchanged.
+
+The compiler recognizes both a select between an update and its source
+and a select between the replacement and a read of the same location.
+For arrays and bitvectors wider than 64 bits, it can emit a conditional
+store in either case. Both fixed and dynamic indices work. A skipped
+store preserves the old value. A separate destination still needs a copy
+of the source. Other uses of the old data remain live, and the guard
+does not suppress effects in the computation of the replacement.
+
+Functions and blocks use the same scheduler. Independent events leave
+fusion and scratch reuse enabled. A final liveness pass checks deferred
+loads and other views against the actual schedule before allowing
+an update to overwrite a scratch allocation. For an in-place bit-slice
+update, the JIT loads the replacement before writing any words so the
+replacement can refer to the original value. The number of words touched
+depends on the width of the replacement and its possible spill into the
+next word.
 
 If a tick leaves every register unchanged and the block and its callees
 have no event sites, the continuation saves the inputs. An identical drive on

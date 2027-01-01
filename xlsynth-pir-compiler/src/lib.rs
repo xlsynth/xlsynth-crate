@@ -7,7 +7,9 @@
 pub mod aot;
 mod batch;
 mod call_abi;
+mod conditional_updates;
 mod function_inlining;
+mod fused_graph;
 mod in_place_analysis;
 mod literals;
 mod memo;
@@ -39,12 +41,14 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataId, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+use fused_graph::{FusedGraph, FusedOp};
 use literals::LiteralPool;
 use optimize::optimize_package_for_jit;
 use target_lexicon::{OperatingSystem, Triple, Vendor};
 use thiserror::Error;
 use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
-use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
+#[cfg(test)]
+use xlsynth_pir::ir_utils::operands;
 use xlsynth_pir::{IrBits, IrValue};
 pub use xlsynth_pir_compiler_runtime::{
     AssertionFailure, AssumptionFailure, AssumptionFailureKind, CompiledEntrypoint,
@@ -65,19 +69,6 @@ type CycleEntrypoint =
 enum NativeEntrypoint {
     Function(CompiledEntrypoint),
     Cycle(CycleEntrypoint),
-}
-
-/// Selects the order in which native code evaluates PIR nodes in the entry
-/// function and its callees.
-#[derive(Clone, Copy)]
-enum NodeSchedule {
-    /// Use scratch and scalar pressure to prioritize ready operations.
-    PressureAware,
-    /// Preserve scalar scheduling priorities for standalone functions whose
-    /// independent events must stay in their previous relative order.
-    ScalarOnly,
-    /// Block entry with continuation-owned memoization and PIR effect order.
-    Interpreter,
 }
 
 /// Describes the native scalar carrier used for one bits-typed PIR value.
@@ -416,14 +407,6 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// A result producer may supply several ports and register writes.
-    fn stores(self, node: NodeRef) -> &'a [block::Store] {
-        match self {
-            Self::Function(_) => &[],
-            Self::Block(b) => b.stores.get(&node).map(Vec::as_slice).unwrap_or_default(),
-        }
-    }
-
     fn return_node(self) -> Option<NodeRef> {
         self.as_function().and_then(|f| f.ret_node_ref)
     }
@@ -441,13 +424,6 @@ impl<'a> Body<'a> {
         self.return_node()
             .into_iter()
             .chain(fields.iter().chain(next).copied())
-    }
-
-    fn has_destination(self, n: NodeRef) -> bool {
-        match self {
-            Self::Function(f) => f.ret_node_ref == Some(n),
-            Self::Block(c) => c.stores.contains_key(&n),
-        }
     }
 
     fn params(self) -> &'a [NodeRef] {
@@ -477,7 +453,7 @@ impl<'a> Body<'a> {
 
 /// Per-function lowering work prepared before native code emission.
 struct PlannedFunction<'a> {
-    function: Body<'a>,
+    graph: FusedGraph<'a>,
     param_layouts: Vec<NativeValueLayout>,
     result_layout: NativeValueLayout,
     abi: CallAbi,
@@ -576,7 +552,7 @@ impl PirFunctionCompiler {
     /// Compiles the reachable portion of a PIR function into native host code.
     pub fn compile(function: &ir::Fn) -> Result<Self, CompilerError> {
         verify_standalone_function(function)?;
-        Self::compile_functions(None, function, NodeSchedule::PressureAware)
+        Self::compile_functions(None, function)
     }
 
     /// Compiles a package's selected top function and its referenced callees.
@@ -599,7 +575,7 @@ impl PirFunctionCompiler {
                 "package has no function named '{function_name}'"
             ))
         })?;
-        Self::compile_functions(Some(package), function, NodeSchedule::PressureAware)
+        Self::compile_functions(Some(package), function)
     }
 
     /// Declares runtime symbols and reachable functions for host JIT lowering.
@@ -657,28 +633,23 @@ impl PirFunctionCompiler {
     fn compile_functions(
         package: Option<&ir::Package>,
         top: &ir::Fn,
-        schedule: NodeSchedule,
     ) -> Result<Self, CompilerError> {
         let prepared = optimize_package_for_jit(package, top)?;
         let top = prepared.get_top_fn().expect("prepared entry");
-        Self::compile_body(Some(&prepared), Body::Function(top), schedule)
+        Self::compile_body(Some(&prepared), Body::Function(top))
     }
 
     /// Share machine-code generation across PIR functions and direct block
     /// graphs.
-    fn compile_body(
-        package: Option<&ir::Package>,
-        top: Body<'_>,
-        schedule: NodeSchedule,
-    ) -> Result<Self, CompilerError> {
-        let mut planned = plan_reachable_functions(package, top, schedule)?;
+    fn compile_body(package: Option<&ir::Package>, top: Body<'_>) -> Result<Self, CompilerError> {
+        let mut planned = plan_reachable_functions(package, top)?;
         let (module, function_ids) = Self::jit_module(&planned, top)?;
         let mut code = JitCode(Some(module));
         let module = code.0.as_mut().unwrap();
         let batches = batch::Kernels::new(module, &planned, None)?;
         // A block continuation owns zeroed storage across ticks. Public
         // function entrypoints accept arbitrary caller-supplied scratch.
-        let memoized_sites = if batch::SUPPORTED && matches!(schedule, NodeSchedule::Interpreter) {
+        let memoized_sites = if batch::SUPPORTED && matches!(top, Body::Block(_)) {
             memo::plan(&mut planned, &top.name, &batches)
         } else {
             0
@@ -1000,6 +971,8 @@ impl PirFunctionCompiler {
     }
 
     /// Runs dynamic PIR values and returns the value plus observable events.
+    /// Token and data dependencies order events. Independent events may
+    /// appear in any order.
     pub fn run_ir_values_with_events(
         &self,
         args: &[IrValue],
@@ -1193,7 +1166,6 @@ fn reachable_call_graph(
 fn plan_reachable_functions<'a>(
     package: Option<&'a ir::Package>,
     top: Body<'a>,
-    schedule: NodeSchedule,
 ) -> Result<PlannedFunctions<'a>, CompilerError> {
     let CallGraph {
         postorder: function_names,
@@ -1204,34 +1176,15 @@ fn plan_reachable_functions<'a>(
     let mut plans = HashMap::new();
     let mut metadata = CompiledFunctionMetadata::default();
     let mut block_sites = HashMap::new();
-    let mut emits_events = HashSet::<&str>::new();
     for function_name in &function_names {
         let function = resolve_function(package, top, function_name)?;
         let param_layouts = function.param_layouts()?;
         let result_layout = function.result_layout()?;
-        // Block compilation fixes effect order to PIR order. Standalone
-        // functions historically use the scalar-pressure scheduler's order.
-        // Avoid changing their relative event order without a second schedule.
-        let mut policy = schedule;
-        if matches!(schedule, NodeSchedule::PressureAware) {
-            let mut effects = function.nodes.iter().filter(|n| {
-                n.payload.is_side_effecting()
-                    || n.payload
-                        .callee_name()
-                        .is_some_and(|name| emits_events.contains(name))
-            });
-            if effects.next().is_some() {
-                if effects.next().is_some() {
-                    policy = NodeSchedule::ScalarOnly;
-                }
-                emits_events.insert(function_name);
-            }
-        }
-        let order = reachable_scheduled_order(function, policy)?;
+        let (order, graph) = reachable_scheduled_order(function)?;
         for node_ref in &order {
-            NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
+            NativeValueLayout::from_type(graph.op(*node_ref).ty())?;
         }
-        let mut scratch_plan = ScratchPlan::for_function(function, &order, &plans)?;
+        let mut scratch_plan = ScratchPlan::for_function(&graph, &order, &plans)?;
         scratch_byte_count = align_up(scratch_byte_count, scratch_plan.alignment)?;
         let scratch_base = scratch_byte_count;
         scratch_byte_count = scratch_byte_count
@@ -1241,9 +1194,9 @@ fn plan_reachable_functions<'a>(
             })?;
         scratch_alignment = scratch_alignment.max(scratch_plan.alignment);
         scratch_plan.rebase_offsets(scratch_base)?;
-        let event_sites = append_event_metadata(function, &order, &mut metadata, &mut block_sites)?;
+        let event_sites = append_event_metadata(&graph, &order, &mut metadata, &mut block_sites)?;
         let builder = CallAbiBuilder {
-            body: function,
+            graph: &graph,
             params: &param_layouts,
             result: &result_layout,
             scratch: BufferRequirements {
@@ -1266,7 +1219,7 @@ fn plan_reachable_functions<'a>(
             CompilerError::Backend(format!("invalid call ABI for {function_name}: {reason}"))
         })?;
         let plan = PlannedFunction {
-            function,
+            graph,
             param_layouts,
             result_layout,
             abi,
@@ -1364,9 +1317,8 @@ fn capture_prepared_clif(
     package: Option<&ir::Package>,
     top: &ir::Fn,
 ) -> Result<PackageClif, CompilerError> {
-    let schedule = NodeSchedule::PressureAware;
     let top = Body::Function(top);
-    let planned = plan_reachable_functions(package, top, schedule)?;
+    let planned = plan_reachable_functions(package, top)?;
     let (mut module, ids) = PirFunctionCompiler::jit_module(&planned, top)?;
     let mut functions = BTreeMap::new();
     let batches = batch::Kernels::new(&mut module, &planned, Some(&mut functions))?;
@@ -1459,11 +1411,7 @@ pub fn compile_aot_package(
         planned_entrypoints.push(PlannedAotEntrypoint {
             top_name: function.name.clone(),
             entrypoint_symbol: entrypoint.entrypoint_symbol.to_string(),
-            planned: plan_reachable_functions(
-                Some(entrypoint.package),
-                Body::Function(function),
-                NodeSchedule::PressureAware,
-            )?,
+            planned: plan_reachable_functions(Some(entrypoint.package), Body::Function(function))?,
         });
     }
 
@@ -1620,8 +1568,7 @@ fn compile_reachable_aot(
             "AOT entrypoint symbol must not be empty".into(),
         ));
     }
-    let planned =
-        plan_reachable_functions(package, Body::Function(top), NodeSchedule::PressureAware)?;
+    let planned = plan_reachable_functions(package, Body::Function(top))?;
     let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
         CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
     })?;
@@ -2054,27 +2001,29 @@ struct TraceScratchPlan {
 impl ScratchPlan {
     /// Assigns reusable native scratch slots for materialized intermediates.
     fn for_function(
-        body: Body<'_>,
+        graph: &FusedGraph<'_>,
         order: &[NodeRef],
         callees: &HashMap<String, PlannedFunction<'_>>,
     ) -> Result<Self, CompilerError> {
-        let function = &*body;
         let mut byte_count = 0;
         let mut alignment = 1;
         let (gate_zero_offset, gate_zero_byte_count) =
-            reserve_gate_zero_storage(function, order, &mut byte_count, &mut alignment)?;
+            reserve_gate_zero_storage(graph, order, &mut byte_count, &mut alignment)?;
         let mut call_sites = HashMap::new();
         let mut counted_for_sites = HashMap::new();
         let mut trace_sites = HashMap::new();
         let mut runtime_scalar_offsets = HashMap::new();
         let mut runtime_temporary_offsets = [None; 2];
         for node_ref in order {
-            let NodePayload::Trace { operands, .. } = &function.get_node(*node_ref).payload else {
+            let FusedOp::Pir { node, .. } = graph.op(*node_ref) else {
+                continue;
+            };
+            let NodePayload::Trace { operands, .. } = &node.payload else {
                 continue;
             };
             let mut scalar_operand_offsets = Vec::with_capacity(operands.len());
             for operand in operands {
-                let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
+                let layout = NativeValueLayout::from_type(graph.op(*operand).ty())?;
                 if matches!(layout, NativeValueLayout::Scalar(_)) {
                     byte_count = align_up(byte_count, layout.alignment())?;
                     scalar_operand_offsets.push(Some(byte_count));
@@ -2103,10 +2052,10 @@ impl ScratchPlan {
                 },
             );
         }
-        if function_uses_runtime_bits_callback(function, order)? {
+        if function_uses_runtime_bits_callback(graph, order)? {
             for node_ref in order {
                 let NativeValueLayout::Scalar(_) =
-                    NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?
+                    NativeValueLayout::from_type(graph.op(*node_ref).ty())?
                 else {
                     continue;
                 };
@@ -2136,7 +2085,10 @@ impl ScratchPlan {
         // intermediates below. Memo entries live outside all temporaries.
         let arg_base = byte_count;
         for node_ref in order {
-            let operands = match &function.get_node(*node_ref).payload {
+            let FusedOp::Pir { node, .. } = graph.op(*node_ref) else {
+                continue;
+            };
+            let operands = match &node.payload {
                 NodePayload::Invoke { operands, to_apply } => {
                     let abi = &callees[to_apply].abi;
                     if !abi.native().uses_pointer_table() {
@@ -2157,7 +2109,7 @@ impl ScratchPlan {
             let mut arg_end = arg_base;
             let mut scalar_operand_offsets = Vec::with_capacity(operands.len());
             for operand in operands {
-                let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
+                let layout = NativeValueLayout::from_type(graph.op(*operand).ty())?;
                 let offset =
                     if matches!(layout, NativeValueLayout::Scalar(_)) && layout.byte_count() != 0 {
                         Some(reserve_scratch_region(
@@ -2202,7 +2154,7 @@ impl ScratchPlan {
                 },
             );
         }
-        let reuse_plan = in_place_analysis::analyze(body, order, &call_sites)?;
+        let reuse_plan = in_place_analysis::analyze(graph, order, &call_sites)?;
         let scratch_allocator::Assignment { offsets, reuse } = scratch_allocator::assign(
             order,
             reuse_plan,
@@ -2211,11 +2163,14 @@ impl ScratchPlan {
             &mut alignment,
         )?;
         for node_ref in order {
+            let FusedOp::Pir { node, .. } = graph.op(*node_ref) else {
+                continue;
+            };
             let NodePayload::CountedFor {
                 body,
                 invariant_args,
                 ..
-            } = &function.get_node(*node_ref).payload
+            } = &node.payload
             else {
                 continue;
             };
@@ -2235,7 +2190,7 @@ impl ScratchPlan {
                     "counted_for induction scratch size overflow",
                 )?)
             };
-            let result_layout = NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
+            let result_layout = NativeValueLayout::from_type(&node.ty)?;
             let carry_offset = if result_layout.byte_count() == 0 {
                 None
             } else {
@@ -2249,7 +2204,7 @@ impl ScratchPlan {
             };
             let mut scalar_operand_offsets = Vec::with_capacity(invariant_args.len());
             for operand in invariant_args {
-                let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
+                let layout = NativeValueLayout::from_type(graph.op(*operand).ty())?;
                 let offset =
                     if matches!(layout, NativeValueLayout::Scalar(_)) && layout.byte_count() != 0 {
                         Some(reserve_scratch_region(
@@ -2387,41 +2342,9 @@ fn reserve_scratch_region(
     Ok(offset)
 }
 
-/// Returns operands whose backing storage is preserved by a memory-backed view.
-fn aliased_storage_operands(payload: &NodePayload) -> Vec<NodeRef> {
-    match payload {
-        NodePayload::Param | NodePayload::InputPort { .. } | NodePayload::RegisterRead { .. } => {
-            Vec::new()
-        }
-        NodePayload::Unop(Unop::Identity, arg) => vec![*arg],
-        NodePayload::ArrayIndex { array, indices, .. } => {
-            // Deferred scalar indexing retains the index recipes as well as
-            // the array storage until the scalar is actually consumed.
-            let mut operands = vec![*array];
-            operands.extend(indices.iter().copied());
-            operands
-        }
-        NodePayload::CountedFor {
-            init,
-            trip_count: 0,
-            ..
-        } => vec![*init],
-        NodePayload::TupleIndex { tuple, .. } => vec![*tuple],
-        NodePayload::ArrayUpdate { value, indices, .. } if indices.is_empty() => vec![*value],
-        NodePayload::Binop(Binop::Gate, _, gated) => vec![*gated],
-        NodePayload::Sel { cases, default, .. }
-        | NodePayload::PrioritySel { cases, default, .. } => {
-            let mut operands = cases.clone();
-            operands.extend(default.iter().copied());
-            operands
-        }
-        _ => Vec::new(),
-    }
-}
-
 /// Reserves one shared zero buffer used by memory-backed gate views.
 fn reserve_gate_zero_storage(
-    function: &ir::NodeGraph,
+    graph: &FusedGraph<'_>,
     order: &[NodeRef],
     byte_count: &mut usize,
     alignment: &mut usize,
@@ -2429,7 +2352,9 @@ fn reserve_gate_zero_storage(
     let mut gate_zero_byte_count = 0usize;
     let mut gate_zero_alignment = 1usize;
     for node_ref in order {
-        let node = function.get_node(*node_ref);
+        let FusedOp::Pir { node, .. } = graph.op(*node_ref) else {
+            continue;
+        };
         if !matches!(node.payload, NodePayload::Binop(Binop::Gate, _, _)) {
             continue;
         }
@@ -2457,40 +2382,6 @@ fn align_up(value: usize, alignment: usize) -> Result<usize, CompilerError> {
         .checked_add(alignment - 1)
         .map(|rounded| rounded & !(alignment - 1))
         .ok_or_else(|| CompilerError::UnsupportedType("native layout size overflow".into()))
-}
-
-/// Reports whether lowering writes an intermediate to a reusable scratch slot.
-fn needs_materialized_destination(node: &ir::Node, layout: &NativeValueLayout) -> bool {
-    match layout {
-        NativeValueLayout::WideBits(_) => match &node.payload {
-            NodePayload::Literal(_)
-            | NodePayload::Param
-            | NodePayload::InputPort { .. }
-            | NodePayload::RegisterRead { .. }
-            | NodePayload::Unop(Unop::Identity, _)
-            | NodePayload::ArrayIndex { .. }
-            | NodePayload::TupleIndex { .. }
-            | NodePayload::Binop(Binop::Gate, _, _)
-            | NodePayload::Sel { .. }
-            | NodePayload::PrioritySel { .. }
-            | NodePayload::Invoke { .. }
-            | NodePayload::CountedFor { .. } => false,
-            NodePayload::ArrayUpdate { indices, .. } => !indices.is_empty(),
-            _ => true,
-        },
-        NativeValueLayout::Array { .. } | NativeValueLayout::Tuple { .. } => match &node.payload {
-            NodePayload::ArrayUpdate { indices, .. } => !indices.is_empty(),
-            NodePayload::Array(_)
-            | NodePayload::Tuple(_)
-            | NodePayload::ArrayConcat(_)
-            | NodePayload::ArraySlice { .. }
-            | NodePayload::Binop(Binop::Umulp | Binop::Smulp, _, _)
-            | NodePayload::OneHotSel { .. }
-            | NodePayload::ExtNormalizeLeft { .. } => true,
-            _ => false,
-        },
-        NativeValueLayout::Scalar(_) | NativeValueLayout::Token => false,
-    }
 }
 
 #[derive(Clone)]
@@ -2593,35 +2484,39 @@ fn literal_bits_as_usize(value: &IrValue) -> Option<usize> {
     Some(result)
 }
 
-/// Returns whether an index node is provably below an array dimension from its
-/// literal value or its bits type.
+/// Check whether a literal or the entire range of its bits type fits
+/// below an array length or bit width.
 fn bits_node_is_statically_less_than(
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node_ref: NodeRef,
     upper_bound: usize,
 ) -> bool {
     if upper_bound == 0 {
         return false;
     }
-    let node = function.get_node(node_ref);
-    if let NodePayload::Literal(value) = &node.payload {
+    let op = function.op(node_ref);
+    if let FusedOp::Pir { node, .. } = op
+        && let NodePayload::Literal(value) = &node.payload
+    {
         return literal_bits_as_usize(value).is_some_and(|value| value < upper_bound);
     }
-    let Type::Bits(bit_count) = &node.ty else {
+    let Type::Bits(bit_count) = op.ty() else {
         return false;
     };
     *bit_count < usize::BITS as usize && (1usize << *bit_count) <= upper_bound
 }
 
 fn append_event_metadata(
-    function: Body<'_>,
+    function: &FusedGraph<'_>,
     order: &[NodeRef],
     metadata: &mut CompiledFunctionMetadata,
     block_sites: &mut HashMap<usize, EventSiteMetadata>,
 ) -> Result<HashMap<NodeRef, u32>, CompilerError> {
     let mut site_ids = HashMap::new();
     for node_ref in order {
-        let node = function.get_node(*node_ref);
+        let FusedOp::Pir { node, .. } = function.op(*node_ref) else {
+            continue;
+        };
         let site = match &node.payload {
             NodePayload::Cover { label, .. } => Some(EventSiteMetadata {
                 node_text_id: node.text_id,
@@ -2656,7 +2551,7 @@ fn append_event_metadata(
                 operand_layouts: operands
                     .iter()
                     .map(|operand| {
-                        NativeValueLayout::from_type(&function.get_node(*operand).ty)
+                        NativeValueLayout::from_type(function.op(*operand).ty())
                             .map(|layout| trace_layout_from_native(&layout))
                     })
                     .collect::<Result<Vec<_>, _>>()?,
@@ -2664,7 +2559,7 @@ fn append_event_metadata(
             _ => None,
         };
         if let Some(site) = site {
-            if let Body::Block(block) = function
+            if let Some(block) = function.block()
                 && !block.events.offsets.is_empty()
             {
                 site_ids.insert(*node_ref, block.events.offsets[&node.text_id]);
@@ -2680,42 +2575,13 @@ fn append_event_metadata(
     Ok(site_ids)
 }
 
-/// Follow function returns or block stores, plus effects in either body.
-fn reachable_scheduled_order(
-    body: Body<'_>,
-    schedule: NodeSchedule,
-) -> Result<Vec<NodeRef>, CompilerError> {
-    let function = &*body;
-    let return_node = body.return_node();
-    if matches!(body, Body::Function(_)) && return_node.is_none() {
-        return Err(CompilerError::InvalidFunction(format!(
-            "function '{}' has no return node",
-            function.name
-        )));
-    }
-    let mut stack: Vec<_> = body.roots().collect();
-    stack.extend(
-        function
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| is_observable_effect_root(&node.payload))
-            .map(|(index, _)| NodeRef { index }),
-    );
-    let mut reachable = vec![false; function.nodes.len()];
-    while let Some(node_ref) = stack.pop() {
-        if node_ref.index >= function.nodes.len() {
-            return Err(CompilerError::InvalidFunction(format!(
-                "node reference {} is out of bounds",
-                node_ref.index
-            )));
-        }
-        if !reachable[node_ref.index] {
-            reachable[node_ref.index] = true;
-            stack.extend(operands(&function.get_node(node_ref).payload));
-        }
-    }
-    scheduler::schedule(body, &reachable, schedule)
+/// Schedule the same selected operations that allocation and emission see.
+fn reachable_scheduled_order<'a>(
+    body: Body<'a>,
+) -> Result<(Vec<NodeRef>, FusedGraph<'a>), CompilerError> {
+    let (graph, initial) = FusedGraph::build(body)?;
+    let order = scheduler::schedule(&graph, initial)?;
+    Ok((order, graph))
 }
 
 #[cfg(test)]
@@ -2825,11 +2691,10 @@ fn lower_function(
     literals: &mut LiteralPool,
     builder: &mut FunctionBuilder<'_>,
 ) -> Result<(), CompilerError> {
-    let body = plan.function;
+    let function = &plan.graph;
     let order = &plan.order;
     let scratch_plan = &plan.scratch_plan;
     let event_sites = &plan.event_sites;
-    let function = &*body;
     let config = module.target_config();
     let pointer_type = config.pointer_type();
     let entry = builder.create_block();
@@ -2844,8 +2709,8 @@ fn lower_function(
         next_state,
         event_base,
     } = EntryBuffers::bind(builder, entry, plan.abi.native(), pointer_type);
-    let event_base = match body {
-        Body::Block(b) if !b.events.sites.is_empty() => {
+    let event_base = match function.block() {
+        Some(b) if !b.events.sites.is_empty() => {
             let first = planned.metadata.event_sites.len() - b.events.sites.len();
             Some(builder.ins().iconst(types::I32, first as i64))
         }
@@ -2859,22 +2724,35 @@ fn lower_function(
             scratch_plan.gate_zero_byte_count,
         )?;
     }
-    let parameter_indices = body
+    let parameter_indices = function
         .params()
         .iter()
         .copied()
         .enumerate()
         .map(|(index, parameter)| (parameter, index))
         .collect::<HashMap<_, _>>();
-    let mut values = vec![None; function.nodes.len()];
+    let mut values = vec![None; function.len()];
 
     for node_ref in order {
-        let node = function.get_node(*node_ref);
+        // Both write forms use the ordinary array or bit-slice emitter.
+        // Only the memory update is conditional.
+        let (node, guard) = match function.op(*node_ref) {
+            FusedOp::Pir { node, .. } => (node, None),
+            FusedOp::ConditionalUpdate(write) => {
+                let predicate = scalar_value_for(builder, &mut values, write.predicate)?;
+                let enabled = if write.when_true {
+                    predicate
+                } else {
+                    builder.ins().icmp_imm(IntCC::Equal, predicate, 0)
+                };
+                (&write.node, Some(enabled))
+            }
+        };
         let layout = NativeValueLayout::from_type(&node.ty)?;
         // Give materializing operations their first destination directly.
         // A block may have several stores for this node. A function's only
         // destination is its ordinary return value.
-        let stores = body.stores(*node_ref);
+        let stores = function.stores(*node_ref);
         let result_base = output_pointer;
         let destination = |builder: &mut FunctionBuilder<'_>, store: block::Store| {
             plan.abi.store_address(builder, entry, store, result_base)
@@ -2882,7 +2760,7 @@ fn lower_function(
         let output_pointer = stores
             .first()
             .map_or(result_base, |&store| destination(builder, store));
-        let return_node = body.has_destination(*node_ref).then_some(*node_ref);
+        let return_node = function.has_destination(*node_ref).then_some(*node_ref);
         let node_destination = |builder: &mut FunctionBuilder<'_>| {
             materialized_destination(
                 builder,
@@ -2985,11 +2863,11 @@ fn lower_function(
             NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
                 let callee = &planned.plans[to_apply];
                 let child_next = if callee.abi.native().takes_next_state() {
-                    let Body::Block(_) = body else {
+                    if function.block().is_none() {
                         return Err(CompilerError::InvalidFunction(
                             "only blocks can call stateful blocks".into(),
                         ));
-                    };
+                    }
                     let NodePayload::Invoke { operands, .. } = &node.payload else {
                         return Err(CompilerError::InvalidFunction(
                             "cannot map a stateful block".into(),
@@ -3014,7 +2892,7 @@ fn lower_function(
                     None
                 };
                 let child_base = if callee.abi.native().takes_event_base() {
-                    let Body::Block(caller) = body else {
+                    let Some(caller) = function.block() else {
                         return Err(CompilerError::InvalidFunction(
                             "only blocks may call blocks".into(),
                         ));
@@ -3052,6 +2930,7 @@ fn lower_function(
                         builder,
                         function,
                         *node_ref,
+                        node,
                         to_apply,
                         maps.get(node_ref),
                         &values,
@@ -3076,6 +2955,7 @@ fn lower_function(
                 builder,
                 function,
                 *node_ref,
+                node.text_id,
                 *init,
                 *trip_count,
                 *stride,
@@ -3108,7 +2988,7 @@ fn lower_function(
                     builder,
                     destination,
                     computed_value_for(&values, *arg)?,
-                    &NativeValueLayout::from_type(&function.get_node(*arg).ty)?,
+                    &NativeValueLayout::from_type(function.op(*arg).ty())?,
                     expect_wide_layout(&layout)?,
                     *op,
                 )?;
@@ -3116,12 +2996,12 @@ fn lower_function(
             }
             NodePayload::Unop(op @ (Unop::OrReduce | Unop::AndReduce | Unop::XorReduce), arg)
                 if matches!(
-                    NativeValueLayout::from_type(&function.get_node(*arg).ty)?,
+                    NativeValueLayout::from_type(function.op(*arg).ty())?,
                     NativeValueLayout::WideBits(_)
                 ) =>
             {
                 let NativeValueLayout::WideBits(arg_layout) =
-                    NativeValueLayout::from_type(&function.get_node(*arg).ty)?
+                    NativeValueLayout::from_type(function.op(*arg).ty())?
                 else {
                     unreachable!("guard checks wide argument")
                 };
@@ -3135,7 +3015,7 @@ fn lower_function(
             NodePayload::Unop(op, arg) => {
                 let scalar_layout = require_scalar_layout(&layout)?;
                 let arg_value = scalar_value_for(builder, &mut values, *arg)?;
-                let arg_layout = ScalarLayout::from_type(&function.get_node(*arg).ty)?;
+                let arg_layout = ScalarLayout::from_type(function.op(*arg).ty())?;
                 let raw = match op {
                     Unop::Identity => arg_value,
                     Unop::Not => builder.ins().bnot(arg_value),
@@ -3236,8 +3116,8 @@ fn lower_function(
                     scratch_pointer,
                     scratch_plan,
                 )?;
-                let lhs_layout = NativeValueLayout::from_type(&function.get_node(*lhs).ty)?;
-                let rhs_layout = NativeValueLayout::from_type(&function.get_node(*rhs).ty)?;
+                let lhs_layout = NativeValueLayout::from_type(function.op(*lhs).ty())?;
+                let rhs_layout = NativeValueLayout::from_type(function.op(*rhs).ty())?;
                 if layout_contains_wide_bits(&layout)
                     || is_wide_bits(&lhs_layout)
                     || is_wide_bits(&rhs_layout)
@@ -3271,11 +3151,10 @@ fn lower_function(
                 ComputedValue::Address(destination)
             }
             NodePayload::Binop(op @ (Binop::Eq | Binop::Ne), lhs, rhs)
-                if NativeValueLayout::from_type(&function.get_node(*lhs).ty)?
-                    .is_memory_backed() =>
+                if NativeValueLayout::from_type(function.op(*lhs).ty())?.is_memory_backed() =>
             {
                 let result_layout = require_scalar_layout(&layout)?;
-                let operand_layout = NativeValueLayout::from_type(&function.get_node(*lhs).ty)?;
+                let operand_layout = NativeValueLayout::from_type(function.op(*lhs).ty())?;
                 let equal = lower_value_equality(
                     builder,
                     computed_value_for(&values, *lhs)?,
@@ -3301,12 +3180,12 @@ fn lower_function(
                 lhs,
                 rhs,
             ) if matches!(
-                NativeValueLayout::from_type(&function.get_node(*lhs).ty)?,
+                NativeValueLayout::from_type(function.op(*lhs).ty())?,
                 NativeValueLayout::WideBits(_)
             ) =>
             {
                 let NativeValueLayout::WideBits(operand_layout) =
-                    NativeValueLayout::from_type(&function.get_node(*lhs).ty)?
+                    NativeValueLayout::from_type(function.op(*lhs).ty())?
                 else {
                     unreachable!("guard checks wide operand")
                 };
@@ -3341,11 +3220,9 @@ fn lower_function(
             }
             NodePayload::Binop(op @ (Binop::Shll | Binop::Shrl | Binop::Shra), lhs, rhs)
                 if is_wide_bits(&layout)
-                    || is_wide_bits(&NativeValueLayout::from_type(
-                        &function.get_node(*rhs).ty,
-                    )?) =>
+                    || is_wide_bits(&NativeValueLayout::from_type(function.op(*rhs).ty())?) =>
             {
-                let count_layout = NativeValueLayout::from_type(&function.get_node(*rhs).ty)?;
+                let count_layout = NativeValueLayout::from_type(function.op(*rhs).ty())?;
                 let offset = lower_dynamic_bit_offset(
                     builder,
                     computed_value_for(&values, *rhs)?,
@@ -3368,9 +3245,9 @@ fn lower_function(
                 lower_limb_multiply(
                     builder,
                     computed_value_for(&values, *lhs)?,
-                    &NativeValueLayout::from_type(&function.get_node(*lhs).ty)?,
+                    &NativeValueLayout::from_type(function.op(*lhs).ty())?,
                     computed_value_for(&values, *rhs)?,
-                    &NativeValueLayout::from_type(&function.get_node(*rhs).ty)?,
+                    &NativeValueLayout::from_type(function.op(*rhs).ty())?,
                     *op == Binop::Smul,
                     &layout,
                     node_destination,
@@ -3386,8 +3263,8 @@ fn lower_function(
                 lhs,
                 rhs,
             ) if is_wide_bits(&layout)
-                || is_wide_bits(&NativeValueLayout::from_type(&function.get_node(*lhs).ty)?)
-                || is_wide_bits(&NativeValueLayout::from_type(&function.get_node(*rhs).ty)?) =>
+                || is_wide_bits(&NativeValueLayout::from_type(function.op(*lhs).ty())?)
+                || is_wide_bits(&NativeValueLayout::from_type(function.op(*rhs).ty())?) =>
             {
                 let operation = match op {
                     Binop::Umul => WideBinaryOp::Umul,
@@ -3442,14 +3319,14 @@ fn lower_function(
                         builder,
                         destination,
                         computed_value_for(&values, *arg)?,
-                        &NativeValueLayout::from_type(&function.get_node(*arg).ty)?,
+                        &NativeValueLayout::from_type(function.op(*arg).ty())?,
                         *wide,
                         false,
                     )?;
                     ComputedValue::Address(destination)
                 } else {
                     let layout = require_scalar_layout(&layout)?;
-                    let arg_layout = ScalarLayout::from_type(&function.get_node(*arg).ty)?;
+                    let arg_layout = ScalarLayout::from_type(function.op(*arg).ty())?;
                     let arg = scalar_value_for(builder, &mut values, *arg)?;
                     let resized = resize_unsigned(builder, arg, arg_layout, layout);
                     ComputedValue::Scalar(mask_value(builder, resized, layout))
@@ -3469,14 +3346,14 @@ fn lower_function(
                         builder,
                         destination,
                         computed_value_for(&values, *arg)?,
-                        &NativeValueLayout::from_type(&function.get_node(*arg).ty)?,
+                        &NativeValueLayout::from_type(function.op(*arg).ty())?,
                         *wide,
                         true,
                     )?;
                     ComputedValue::Address(destination)
                 } else {
                     let layout = require_scalar_layout(&layout)?;
-                    let arg_layout = ScalarLayout::from_type(&function.get_node(*arg).ty)?;
+                    let arg_layout = ScalarLayout::from_type(function.op(*arg).ty())?;
                     let arg = scalar_value_for(builder, &mut values, *arg)?;
                     let signed = signed_value(builder, arg, arg_layout);
                     let resized = resize_signed(builder, signed, arg_layout, layout);
@@ -3484,7 +3361,7 @@ fn lower_function(
                 }
             }
             NodePayload::BitSlice { arg, start, width } => {
-                let arg_native_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
+                let arg_native_layout = NativeValueLayout::from_type(function.op(*arg).ty())?;
                 if start.saturating_add(*width) > bits_bit_count(&arg_native_layout)? {
                     return Err(CompilerError::UnsupportedNode(format!(
                         "out-of-bounds bit_slice at node {}",
@@ -3541,8 +3418,8 @@ fn lower_function(
                 start,
                 width: _,
             } => {
-                let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
-                let start_layout = NativeValueLayout::from_type(&function.get_node(*start).ty)?;
+                let arg_layout = NativeValueLayout::from_type(function.op(*arg).ty())?;
+                let start_layout = NativeValueLayout::from_type(function.op(*start).ty())?;
                 if is_wide_bits(&layout) || is_wide_bits(&arg_layout) || is_wide_bits(&start_layout)
                 {
                     lower_direct_dynamic_bit_slice(
@@ -3572,36 +3449,67 @@ fn lower_function(
                 start,
                 update_value,
             } => {
-                let start_layout = NativeValueLayout::from_type(&function.get_node(*start).ty)?;
-                let update_layout =
-                    NativeValueLayout::from_type(&function.get_node(*update_value).ty)?;
-                let offset = lower_dynamic_bit_offset(
-                    builder,
-                    computed_value_for(&values, *start)?,
-                    &start_layout,
-                    bits_bit_count(&layout)?,
-                )?;
+                let start_layout = NativeValueLayout::from_type(function.op(*start).ty())?;
+                let update_layout = NativeValueLayout::from_type(function.op(*update_value).ty())?;
+                let start_value = computed_value_for(&values, *start)?;
                 let update = computed_value_for(&values, *update_value)?;
                 if let NativeValueLayout::WideBits(wide) = &layout {
-                    let destination = materialized_destination(
-                        builder,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
-                    )?;
-                    lower_wide_bit_slice_update(
-                        builder,
-                        destination,
-                        expect_address(computed_value_for(&values, *arg)?)?,
-                        *wide,
-                        offset,
-                        update,
-                        &update_layout,
-                    )?;
+                    // Proving the start fits removes only the bounds guard.
+                    // The last word of the patch may still need clipping.
+                    let (start, enabled) =
+                        if bits_node_is_statically_less_than(function, *start, wide.bit_count) {
+                            (
+                                load_raw_bits_limb(builder, start_value, &start_layout, 0)?,
+                                guard,
+                            )
+                        } else {
+                            let offset = lower_dynamic_bit_offset(
+                                builder,
+                                start_value,
+                                &start_layout,
+                                wide.bit_count,
+                            )?;
+                            (
+                                offset.low_bits,
+                                combine_optional_conditions(builder, guard, Some(offset.in_bounds)),
+                            )
+                        };
+                    let input = address_value_for(&values, *arg)?;
+                    let destination = if scratch_plan.reuse.contains_key(node_ref) {
+                        input
+                    } else {
+                        materialized_destination(
+                            builder,
+                            *node_ref,
+                            return_node,
+                            output_pointer,
+                            scratch_pointer,
+                            scratch_plan,
+                        )?
+                    };
+                    // A disabled or out-of-range write leaves the original
+                    // value intact, even when the result has its own buffer.
+                    if destination != input {
+                        emit_memory_copy(builder, destination, input, wide.byte_count())?;
+                    }
+                    emit_guarded_write(builder, enabled, |builder| {
+                        lower_wide_bit_slice_update(
+                            builder,
+                            destination,
+                            *wide,
+                            start,
+                            update,
+                            &update_layout,
+                        )
+                    })?;
                     ComputedValue::Address(destination)
                 } else {
+                    let offset = lower_dynamic_bit_offset(
+                        builder,
+                        start_value,
+                        &start_layout,
+                        bits_bit_count(&layout)?,
+                    )?;
                     let scalar = require_scalar_layout(&layout)?;
                     let arg = scalar_value_for(builder, &mut values, *arg)?;
                     // A scalar result can only use the low word of the update.
@@ -3617,8 +3525,8 @@ fn lower_function(
                 }
             }
             NodePayload::ExtCarryOut { lhs, rhs, c_in } => {
-                let operand_layout = NativeValueLayout::from_type(&function.get_node(*lhs).ty)?;
-                let c_in_layout = ScalarLayout::from_type(&function.get_node(*c_in).ty)?;
+                let operand_layout = NativeValueLayout::from_type(function.op(*lhs).ty())?;
+                let c_in_layout = ScalarLayout::from_type(function.op(*c_in).ty())?;
                 if let NativeValueLayout::WideBits(wide) = operand_layout {
                     let c_in = scalar_value_for(builder, &mut values, *c_in)?;
                     ComputedValue::Scalar(lower_wide_ext_carry_out(
@@ -3653,7 +3561,7 @@ fn lower_function(
                 let index = lower_bit_scan(
                     builder,
                     computed_value_for(&values, *arg)?,
-                    &NativeValueLayout::from_type(&function.get_node(*arg).ty)?,
+                    &NativeValueLayout::from_type(function.op(*arg).ty())?,
                     scan,
                 )?;
                 lower_count_result(builder, index, 0, &layout, node_destination)?
@@ -3662,7 +3570,7 @@ fn lower_function(
                 let count = lower_bit_scan(
                     builder,
                     computed_value_for(&values, *arg)?,
-                    &NativeValueLayout::from_type(&function.get_node(*arg).ty)?,
+                    &NativeValueLayout::from_type(function.op(*arg).ty())?,
                     BitScan::LeadingZeros,
                 )?;
                 lower_count_result(builder, count, *offset, &layout, node_destination)?
@@ -3670,7 +3578,7 @@ fn lower_function(
             NodePayload::ExtNormalizeLeft {
                 arg, shift_offset, ..
             } => {
-                let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
+                let arg_layout = NativeValueLayout::from_type(function.op(*arg).ty())?;
                 let input = if arg_layout.as_scalar().is_some() {
                     ComputedValue::Scalar(scalar_value_for(builder, &mut values, *arg)?)
                 } else {
@@ -3686,7 +3594,7 @@ fn lower_function(
                 )?
             }
             NodePayload::ExtMaskLow { count } => {
-                let count_layout = NativeValueLayout::from_type(&function.get_node(*count).ty)?;
+                let count_layout = NativeValueLayout::from_type(function.op(*count).ty())?;
                 if is_wide_bits(&layout) || is_wide_bits(&count_layout) {
                     lower_wide_ext_mask_low(
                         builder,
@@ -3708,7 +3616,7 @@ fn lower_function(
             }
             NodePayload::ExtNaryAdd { terms, arch: _ } => {
                 let has_wide_term = terms.iter().try_fold(false, |found, term| {
-                    NativeValueLayout::from_type(&function.get_node(term.operand).ty)
+                    NativeValueLayout::from_type(function.op(term.operand).ty())
                         .map(|term_layout| found || is_wide_bits(&term_layout))
                 })?;
                 if let NativeValueLayout::WideBits(wide) = &layout {
@@ -3791,10 +3699,13 @@ fn lower_function(
             NodePayload::TupleIndex { tuple, index } => {
                 // Reuse a callee's result layout across all of its output
                 // projections.
-                let source = function.get_node(*tuple);
-                let tuple_layout = match &source.payload {
-                    NodePayload::Invoke { to_apply, .. } => &planned.plans[to_apply].result_layout,
-                    _ => &NativeValueLayout::from_type(&source.ty)?,
+                let source = function.op(*tuple);
+                let tuple_layout = if let FusedOp::Pir { node, .. } = source
+                    && let NodePayload::Invoke { to_apply, .. } = &node.payload
+                {
+                    &planned.plans[to_apply].result_layout
+                } else {
+                    &NativeValueLayout::from_type(source.ty())?
                 };
                 lower_tuple_index(
                     builder,
@@ -3862,6 +3773,7 @@ fn lower_function(
                 output_pointer,
                 scratch_pointer,
                 scratch_plan,
+                guard,
                 *array,
                 *value,
                 indices,
@@ -3915,7 +3827,7 @@ fn lower_function(
                 &layout,
             )?,
             NodePayload::OneHot { arg, lsb_prio } => {
-                let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
+                let arg_layout = NativeValueLayout::from_type(function.op(*arg).ty())?;
                 if let NativeValueLayout::WideBits(wide) = &layout {
                     let destination = node_destination(builder)?;
                     lower_wide_one_hot(
@@ -3940,7 +3852,7 @@ fn lower_function(
                 }
             }
             NodePayload::Encode { arg } => {
-                let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
+                let arg_layout = NativeValueLayout::from_type(function.op(*arg).ty())?;
                 let result_layout = require_scalar_layout(&layout)?;
                 if let NativeValueLayout::WideBits(wide) = &arg_layout {
                     let input = expect_address(computed_value_for(&values, *arg)?)?;
@@ -3956,7 +3868,7 @@ fn lower_function(
                 }
             }
             NodePayload::Decode { arg, width: _ } => {
-                let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
+                let arg_layout = NativeValueLayout::from_type(function.op(*arg).ty())?;
                 if is_wide_bits(&layout) || is_wide_bits(&arg_layout) {
                     lower_direct_decode(
                         builder,
@@ -3998,7 +3910,7 @@ fn lower_function(
         values[node_ref.index] = Some(value);
     }
 
-    if let Some(ret) = body.return_node()
+    if let Some(ret) = function.return_node()
         && !direct_results
         && plan.result_layout.byte_count() != 0
     {
@@ -4010,14 +3922,12 @@ fn lower_function(
     }
     let mut results = Vec::with_capacity(plan.abi.native().returns.len());
     for result in &plan.abi.native().returns {
-        let source = match (body, result.destination) {
-            (Body::Function(f), OutputDestination::FunctionResult) => {
-                f.ret_node_ref.expect("function with scalar return")
+        let source = match (function.block(), result.destination) {
+            (None, OutputDestination::FunctionResult) => {
+                function.return_node().expect("function with scalar return")
             }
-            (Body::Block(b), OutputDestination::OutputPort(i)) => b.graph.results[i],
-            (Body::Block(b), OutputDestination::WriteSample(i)) => {
-                b.graph.results[b.output_count + i]
-            }
+            (Some(b), OutputDestination::OutputPort(i)) => b.graph.results[i],
+            (Some(b), OutputDestination::WriteSample(i)) => b.graph.results[b.output_count + i],
             _ => unreachable!("native return must belong to its body"),
         };
         results.push(scalar_value_for(builder, &mut values, source)?);
@@ -4031,8 +3941,9 @@ fn lower_function(
 fn lower_call(
     abi: &NativeCallAbi,
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node_ref: NodeRef,
+    node: &ir::Node,
     to_apply: &str,
     kernel: Option<&batch::Kernel>,
     values: &[Option<ComputedValue>],
@@ -4048,7 +3959,7 @@ fn lower_call(
     let plan = scratch_plan.call_sites.get(&node_ref).ok_or_else(|| {
         CompilerError::InvalidFunction(format!(
             "call node {} has no scratch assignment",
-            function.get_node(node_ref).text_id
+            node.text_id
         ))
     })?;
     let pointer_type = config.pointer_type();
@@ -4066,11 +3977,11 @@ fn lower_call(
     let target = function_targets.get(to_apply).copied().ok_or_else(|| {
         CompilerError::InvalidFunction(format!("missing lowered function target '{to_apply}'"))
     })?;
-    match &function.get_node(node_ref).payload {
+    match &node.payload {
         NodePayload::Invoke { operands, .. } => {
             let mut args = Vec::new();
             for (index, operand) in operands.iter().enumerate() {
-                let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
+                let layout = NativeValueLayout::from_type(function.op(*operand).ty())?;
                 let pointer = invoke_operand_pointer(
                     builder,
                     computed_value_for(values, *operand)?,
@@ -4119,7 +4030,7 @@ fn lower_call(
             }
         }
         NodePayload::Map { array, .. } => {
-            let input_layout = NativeValueLayout::from_type(&function.get_node(*array).ty)?;
+            let input_layout = NativeValueLayout::from_type(function.op(*array).ty())?;
             let (
                 NativeValueLayout::Array {
                     element,
@@ -4217,8 +4128,9 @@ fn lower_call(
 #[allow(clippy::too_many_arguments)]
 fn lower_counted_for(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node_ref: NodeRef,
+    node_text_id: usize,
     init: NodeRef,
     trip_count: usize,
     stride: usize,
@@ -4241,8 +4153,7 @@ fn lower_counted_for(
         .get(&node_ref)
         .ok_or_else(|| {
             CompilerError::InvalidFunction(format!(
-                "counted_for node {} has no scratch assignment",
-                function.get_node(node_ref).text_id
+                "counted_for node {node_text_id} has no scratch assignment"
             ))
         })?;
     let inputs_pointer = pointer_at_offset(builder, scratch_pointer, plan.pointer_array_offset);
@@ -4253,7 +4164,7 @@ fn lower_counted_for(
     builder
         .ins()
         .store(MemFlags::new(), induction_pointer, inputs_pointer, 0);
-    let init_layout = NativeValueLayout::from_type(&function.get_node(init).ty)?;
+    let init_layout = NativeValueLayout::from_type(function.op(init).ty())?;
     let carry_pointer = plan
         .carry_offset
         .map(|offset| pointer_at_offset(builder, scratch_pointer, offset))
@@ -4271,7 +4182,7 @@ fn lower_counted_for(
         std::mem::size_of::<*const u8>() as i32,
     );
     for (index, invariant) in invariant_args.iter().enumerate() {
-        let layout = NativeValueLayout::from_type(&function.get_node(*invariant).ty)?;
+        let layout = NativeValueLayout::from_type(function.op(*invariant).ty())?;
         let pointer = invoke_operand_pointer(
             builder,
             computed_value_for(values, *invariant)?,
@@ -4450,7 +4361,7 @@ fn emit_conditional_trace_call(
 #[allow(clippy::too_many_arguments)]
 fn lower_trace_operand_pointers(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     trace_node: NodeRef,
     operands: &[NodeRef],
     values: &[Option<ComputedValue>],
@@ -4466,7 +4377,7 @@ fn lower_trace_operand_pointers(
     })?;
     let pointer_array = pointer_at_offset(builder, scratch_pointer, plan.pointer_array_offset);
     for (index, operand) in operands.iter().enumerate() {
-        let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
+        let layout = NativeValueLayout::from_type(function.op(*operand).ty())?;
         let offset = plan.scalar_operand_offsets[index];
         if layout.as_scalar().is_some() && offset.is_none() {
             return Err(CompilerError::InvalidFunction(
@@ -4531,24 +4442,25 @@ fn layout_contains_wide_bits(layout: &NativeValueLayout) -> bool {
 
 /// Keep scalar multiplies on the scalar path. When a wide value is
 /// involved, emit at most two result limbs directly, even for wider inputs.
-fn use_limb_multiply(function: &ir::NodeGraph, node: &ir::Node) -> bool {
+fn use_limb_multiply(function: &FusedGraph<'_>, node: &ir::Node) -> bool {
     let NodePayload::Binop(Binop::Umul | Binop::Smul, lhs, rhs) = node.payload else {
         return false;
     };
     let is_wide = |ty: &Type| matches!(ty, Type::Bits(width) if *width > LIMB_BITS);
     matches!(node.ty, Type::Bits(width) if width <= 2 * LIMB_BITS)
-        && (is_wide(&node.ty)
-            || is_wide(&function.get_node(lhs).ty)
-            || is_wide(&function.get_node(rhs).ty))
+        && (is_wide(&node.ty) || is_wide(function.op(lhs).ty()) || is_wide(function.op(rhs).ty()))
 }
 
 /// Returns whether lowering needs scratch storage for a runtime bits callback.
 fn function_uses_runtime_bits_callback(
-    function: &ir::NodeGraph,
+    graph: &FusedGraph<'_>,
     order: &[NodeRef],
 ) -> Result<bool, CompilerError> {
     for node_ref in order {
-        let node = function.get_node(*node_ref);
+        let op = graph.op(*node_ref);
+        let FusedOp::Pir { node, .. } = op else {
+            continue;
+        };
         let may_call_runtime = matches!(
             &node.payload,
             NodePayload::Binop(
@@ -4564,15 +4476,15 @@ fn function_uses_runtime_bits_callback(
                 _
             )
         );
-        if !may_call_runtime || use_limb_multiply(function, node) {
+        if !may_call_runtime || use_limb_multiply(graph, node) {
             continue;
         }
         let result_layout = NativeValueLayout::from_type(&node.ty)?;
         if layout_contains_wide_bits(&result_layout) {
             return Ok(true);
         }
-        for operand in operands(&node.payload) {
-            let operand_layout = NativeValueLayout::from_type(&function.get_node(operand).ty)?;
+        for operand in op.operands() {
+            let operand_layout = NativeValueLayout::from_type(graph.op(operand).ty())?;
             if layout_contains_wide_bits(&operand_layout) {
                 return Ok(true);
             }
@@ -4702,7 +4614,7 @@ fn load_runtime_bits_result(
 #[allow(clippy::too_many_arguments)]
 fn lower_runtime_wide_binop(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node_ref: NodeRef,
     return_node: Option<NodeRef>,
     output_pointer: Value,
@@ -4716,8 +4628,8 @@ fn lower_runtime_wide_binop(
     layout: &NativeValueLayout,
     operation: WideBinaryOp,
 ) -> Result<ComputedValue, CompilerError> {
-    let lhs_layout = NativeValueLayout::from_type(&function.get_node(lhs).ty)?;
-    let rhs_layout = NativeValueLayout::from_type(&function.get_node(rhs).ty)?;
+    let lhs_layout = NativeValueLayout::from_type(function.op(lhs).ty())?;
+    let rhs_layout = NativeValueLayout::from_type(function.op(rhs).ty())?;
     let destination = runtime_bits_result_pointer(
         builder,
         node_ref,
@@ -4765,7 +4677,7 @@ fn lower_runtime_wide_binop(
 #[allow(clippy::too_many_arguments)]
 fn lower_runtime_wide_mulp(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     destination: Value,
     op: Binop,
     lhs: NodeRef,
@@ -4788,8 +4700,8 @@ fn lower_runtime_wide_mulp(
         ));
     }
     let field_layout = fields[0].layout.as_ref();
-    let lhs_layout = NativeValueLayout::from_type(&function.get_node(lhs).ty)?;
-    let rhs_layout = NativeValueLayout::from_type(&function.get_node(rhs).ty)?;
+    let lhs_layout = NativeValueLayout::from_type(function.op(lhs).ty())?;
+    let rhs_layout = NativeValueLayout::from_type(function.op(rhs).ty())?;
     let lhs_pointer = runtime_bits_operand_pointer(
         builder,
         lhs,
@@ -5102,63 +5014,105 @@ fn load_dynamic_limb(
     Ok(builder.ins().select(valid, raw, fill))
 }
 
-/// Shift the update and its write mask together. Each destination word gets
-/// the low part of one update word and the spill from the preceding word.
+/// Skip the store and any deferred loads unique to it. Do not cache
+/// branch-local values in the shared table used by subsequent operations.
+fn emit_guarded_write(
+    builder: &mut FunctionBuilder<'_>,
+    enabled: Option<Value>,
+    write: impl FnOnce(&mut FunctionBuilder<'_>) -> Result<(), CompilerError>,
+) -> Result<(), CompilerError> {
+    let Some(enabled) = enabled else {
+        return write(builder);
+    };
+    let active = builder.create_block();
+    let done = builder.create_block();
+    builder.ins().brif(enabled, active, &[], done, &[]);
+    builder.switch_to_block(active);
+    builder.seal_block(active);
+    write(builder)?;
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    Ok(())
+}
+
+/// The destination already holds the original value and the start is in
+/// bounds. Visit only the words spanned by the update and its possible spill.
+/// Read all replacement words first because the replacement can be a view
+/// of the same scratch allocation, including a deferred scalar load.
 fn lower_wide_bit_slice_update(
     builder: &mut FunctionBuilder<'_>,
     destination: Value,
-    input: Value,
     layout: WideBitsLayout,
-    offset: DynamicBitOffset,
+    start: Value,
     update: ComputedValue,
     update_layout: &NativeValueLayout,
 ) -> Result<(), CompilerError> {
-    let width = bits_bit_count(update_layout)?;
-    let full_words = (width / LIMB_BITS) as i64;
-    let first = builder
-        .ins()
-        .ushr_imm(offset.low_bits, i64::from(LIMB_SHIFT));
-    let shift = builder
-        .ins()
-        .band_imm(offset.low_bits, (LIMB_BITS - 1) as i64);
+    let width = bits_bit_count(update_layout)?.min(layout.bit_count);
+    if width == 0 {
+        return Ok(());
+    }
+    let words = (0..width.div_ceil(LIMB_BITS))
+        .map(|i| load_raw_bits_limb(builder, update.clone(), update_layout, i))
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = builder.ins().ushr_imm(start, i64::from(LIMB_SHIFT));
+    let shift = builder.ins().band_imm(start, (LIMB_BITS - 1) as i64);
     let aligned = builder.ins().icmp_imm(IntCC::Equal, shift, 0);
     let spill_shift = builder.ins().irsub_imm(shift, LIMB_BITS as i64);
     let zero = builder.ins().iconst(types::I64, 0);
-    let ones = builder.ins().iconst(types::I64, -1);
-    let tail = builder
-        .ins()
-        .iconst(types::I64, ((1u64 << (width % LIMB_BITS)) - 1) as i64);
     let mut spill = zero;
     let mut spill_mask = zero;
-    for i in 0..layout.limb_count {
-        // Indices before the first word wrap to a large unsigned value.
-        let index = builder.ins().irsub_imm(first, i as i64);
-        let word = load_dynamic_zero_limb(
-            builder,
-            update.clone(),
-            update_layout,
-            index,
-            offset.in_bounds,
-        )?;
-        // The update covers full words and at most one partial word.
-        let full = builder
-            .ins()
-            .icmp_imm(IntCC::UnsignedLessThan, index, full_words);
-        let last = builder.ins().icmp_imm(IntCC::Equal, index, full_words);
-        let mask = builder.ins().select(last, tail, zero);
-        let mask = builder.ins().select(full, ones, mask);
-        let mask = builder.ins().select(offset.in_bounds, mask, zero);
-
+    let count = (width + LIMB_BITS - 1)
+        .div_ceil(LIMB_BITS)
+        .min(layout.limb_count);
+    for i in 0..count {
+        let word = words.get(i).copied().unwrap_or(zero);
+        let bits = width.saturating_sub(i * LIMB_BITS).min(LIMB_BITS);
+        let mask = u64::MAX.checked_shr((LIMB_BITS - bits) as u32).unwrap_or(0);
+        let mask = builder.ins().iconst(types::I64, mask as i64);
         let data = builder.ins().ishl(word, shift);
         let write = builder.ins().ishl(mask, shift);
         let data = builder.ins().bor(data, spill);
         let write = builder.ins().bor(write, spill_mask);
-        let old = load_wide_limb(builder, input, i);
-        let merged = builder.ins().bitselect(write, data, old);
-        store_wide_limb(builder, destination, layout, i, merged);
 
-        // A shift by LIMB_BITS wraps to zero in Cranelift. An aligned
-        // update must leave no spill for the next word.
+        // An out-of-range word must neither address past the allocation nor
+        // modify its contents. Also preserve padding on a partial last word.
+        let index = builder.ins().iadd_imm(first, i as i64);
+        let (index, mut write) = if i == 0 {
+            (index, write)
+        } else {
+            let valid =
+                builder
+                    .ins()
+                    .icmp_imm(IntCC::UnsignedLessThan, index, layout.limb_count as i64);
+            // A clipped word has a zero mask. Wrap once into the untouched
+            // prefix so these no-op stores do not all serialize on word zero.
+            // Both the starting word and i are below the limb count.
+            let wrapped = builder.ins().iadd_imm(index, -(layout.limb_count as i64));
+            (
+                builder.ins().select(valid, index, wrapped),
+                builder.ins().select(valid, write, zero),
+            )
+        };
+        if width > 1 && !layout.bit_count.is_multiple_of(LIMB_BITS) {
+            let last = builder
+                .ins()
+                .icmp_imm(IntCC::Equal, index, (layout.limb_count - 1) as i64);
+            let clipped = builder.ins().band_imm(write, layout.high_mask() as i64);
+            write = builder.ins().select(last, clipped, write);
+        }
+        let pointer_type = builder.func.dfg.value_type(destination);
+        let index = if pointer_type == types::I64 {
+            index
+        } else {
+            builder.ins().ireduce(pointer_type, index)
+        };
+        let target =
+            array_element_pointer_from_address_index(builder, destination, index, LIMB_BITS / 8);
+        let old = load_wide_limb(builder, target, 0);
+        let merged = builder.ins().bitselect(write, data, old);
+        builder.ins().store(MemFlags::new(), merged, target, 0);
+
         let high = builder.ins().ushr(word, spill_shift);
         let high_mask = builder.ins().ushr(mask, spill_shift);
         spill = builder.ins().select(aligned, zero, high);
@@ -5671,7 +5625,7 @@ fn lower_wide_comparison(
 /// Assemble each concat limb from low to high in SSA, storing it only once.
 fn lower_wide_concat(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     destination: Value,
     args: &[NodeRef],
     values: &[Option<ComputedValue>],
@@ -5681,13 +5635,16 @@ fn lower_wide_concat(
     let mut partial = zero;
     let mut offset = 0usize;
     for &arg in args.iter().rev() {
-        let node = function.get_node(arg);
-        let arg_layout = NativeValueLayout::from_type(&node.ty)?;
+        let op = function.op(arg);
+        let arg_layout = NativeValueLayout::from_type(op.ty())?;
         let arg_width = bits_bit_count(&arg_layout)?;
         if arg_width == 0 {
             continue;
         }
-        if matches!(&node.payload, NodePayload::Literal(v) if v.bits_equals_u64_value(0)) {
+        if let FusedOp::Pir { node, .. } = op
+            && let NodePayload::Literal(v) = &node.payload
+            && v.bits_equals_u64_value(0)
+        {
             // Padding can complete a partial limb and fill further limbs.
             let end = offset + arg_width;
             for limb in offset / LIMB_BITS..end / LIMB_BITS {
@@ -5735,7 +5692,7 @@ fn lower_wide_concat(
 
 fn lower_wide_ext_nary_add(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     destination: Value,
     terms: &[ir::ExtNaryAddTerm],
     values: &[Option<ComputedValue>],
@@ -5747,7 +5704,7 @@ fn lower_wide_ext_nary_add(
         &NativeValueLayout::WideBits(result_layout),
     )?;
     for term in terms {
-        let operand_layout = NativeValueLayout::from_type(&function.get_node(term.operand).ty)?;
+        let operand_layout = NativeValueLayout::from_type(function.op(term.operand).ty())?;
         let operand = computed_value_for(values, term.operand)?;
         let mut carry_or_borrow = builder.ins().iconst(types::I64, 0);
         for limb in 0..result_layout.limb_count {
@@ -5795,14 +5752,14 @@ fn lower_wide_ext_nary_add(
 
 fn lower_mixed_ext_nary_add(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     terms: &[ir::ExtNaryAddTerm],
     values: &mut [Option<ComputedValue>],
     result_layout: ScalarLayout,
 ) -> Result<Value, CompilerError> {
     let mut result = builder.ins().iconst(result_layout.clif_type(), 0);
     for term in terms {
-        let operand_layout = NativeValueLayout::from_type(&function.get_node(term.operand).ty)?;
+        let operand_layout = NativeValueLayout::from_type(function.op(term.operand).ty())?;
         let resized = match operand_layout {
             NativeValueLayout::Scalar(term_layout) => {
                 let value = scalar_value_for(builder, values, term.operand)?;
@@ -5840,7 +5797,7 @@ fn lower_mixed_ext_nary_add(
 
 fn lower_nary(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     op: NaryOp,
     args: &[NodeRef],
@@ -5890,7 +5847,7 @@ fn comparison(op: Binop) -> Option<IntCC> {
 
 fn lower_binop(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     op: Binop,
     lhs: NodeRef,
@@ -5898,8 +5855,8 @@ fn lower_binop(
     values: &mut [Option<ComputedValue>],
     layout: ScalarLayout,
 ) -> Result<Value, CompilerError> {
-    let lhs_layout = ScalarLayout::from_type(&function.get_node(lhs).ty)?;
-    let rhs_layout = ScalarLayout::from_type(&function.get_node(rhs).ty)?;
+    let lhs_layout = ScalarLayout::from_type(function.op(lhs).ty())?;
+    let rhs_layout = ScalarLayout::from_type(function.op(rhs).ty())?;
     let lhs_value = scalar_value_for(builder, values, lhs)?;
     let rhs_value = scalar_value_for(builder, values, rhs)?;
     let raw = match op {
@@ -6057,7 +6014,7 @@ fn lower_divmod(
 /// Lowers a scalar concatenation into extension, shifting, and or-ing.
 fn lower_concat(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     args: &[NodeRef],
     values: &mut [Option<ComputedValue>],
@@ -6066,7 +6023,7 @@ fn lower_concat(
     let mut remaining_width = layout.bit_count;
     let mut result = builder.ins().iconst(layout.clif_type(), 0);
     for arg in args {
-        let arg_layout = ScalarLayout::from_type(&function.get_node(*arg).ty)?;
+        let arg_layout = ScalarLayout::from_type(function.op(*arg).ty())?;
         remaining_width = remaining_width
             .checked_sub(arg_layout.bit_count)
             .ok_or_else(|| {
@@ -6447,14 +6404,14 @@ fn lower_ext_mask_low(
 /// Lowers signed/unsigned and optionally negated terms into a modular sum.
 fn lower_ext_nary_add(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     terms: &[ir::ExtNaryAddTerm],
     values: &mut [Option<ComputedValue>],
     result_layout: ScalarLayout,
 ) -> Result<Value, CompilerError> {
     let mut result = builder.ins().iconst(result_layout.clif_type(), 0);
     for term in terms {
-        let term_layout = ScalarLayout::from_type(&function.get_node(term.operand).ty)?;
+        let term_layout = ScalarLayout::from_type(function.op(term.operand).ty())?;
         let value = scalar_value_for(builder, values, term.operand)?;
         let resized = if term.signed {
             let signed = signed_value(builder, value, term_layout);
@@ -6477,7 +6434,7 @@ fn lower_ext_nary_add(
 #[allow(clippy::too_many_arguments)]
 fn lower_mulp(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     destination: Value,
     op: Binop,
     lhs: NodeRef,
@@ -6496,8 +6453,8 @@ fn lower_mulp(
         ));
     }
     let element_layout = require_scalar_layout(fields[0].layout.as_ref())?;
-    let lhs_layout = ScalarLayout::from_type(&function.get_node(lhs).ty)?;
-    let rhs_layout = ScalarLayout::from_type(&function.get_node(rhs).ty)?;
+    let lhs_layout = ScalarLayout::from_type(function.op(lhs).ty())?;
+    let rhs_layout = ScalarLayout::from_type(function.op(rhs).ty())?;
     let lhs_value = scalar_value_for(builder, values, lhs)?;
     let rhs_value = scalar_value_for(builder, values, rhs)?;
     let (lhs_value, rhs_value) = if op == Binop::Smulp {
@@ -6560,7 +6517,7 @@ fn mulp_offset_for_llvm_jit(result_width: usize) -> u64 {
 /// an address into a nested array value.
 fn lower_array_index(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     array: NodeRef,
     indices: &[NodeRef],
@@ -6570,7 +6527,7 @@ fn lower_array_index(
 ) -> Result<ComputedValue, CompilerError> {
     if indices.is_empty() {
         let value = computed_value_for(values, array)?;
-        let input_layout = NativeValueLayout::from_type(&function.get_node(array).ty)?;
+        let input_layout = NativeValueLayout::from_type(function.op(array).ty())?;
         if input_layout != *layout {
             return Err(CompilerError::InvalidFunction(format!(
                 "zero-index array_index result layout disagrees with input at {}",
@@ -6589,7 +6546,7 @@ fn lower_array_index(
     } else {
         Some(address_value_for(values, array)?)
     };
-    let mut current_layout = NativeValueLayout::from_type(&function.get_node(array).ty)?;
+    let mut current_layout = NativeValueLayout::from_type(function.op(array).ty())?;
     for index in indices {
         let NativeValueLayout::Array {
             element,
@@ -6606,7 +6563,7 @@ fn lower_array_index(
                 "zero-length native arrays are not supported for indexing".into(),
             ));
         }
-        let index_layout = NativeValueLayout::from_type(&function.get_node(*index).ty)?;
+        let index_layout = NativeValueLayout::from_type(function.op(*index).ty())?;
         let bounded = bounded_array_index(
             builder,
             computed_value_for(values, *index)?,
@@ -6640,7 +6597,7 @@ fn lower_array_index(
 /// Builds a scalar array-index recipe whose address calculation is emitted
 /// only when the selected scalar is consumed.
 fn deferred_scalar_array_index(
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     array: NodeRef,
     indices: &[NodeRef],
@@ -6648,7 +6605,7 @@ fn deferred_scalar_array_index(
     layout: ScalarLayout,
 ) -> Result<ComputedValue, CompilerError> {
     let array_pointer = address_value_for(values, array)?;
-    let mut current_layout = NativeValueLayout::from_type(&function.get_node(array).ty)?;
+    let mut current_layout = NativeValueLayout::from_type(function.op(array).ty())?;
     let mut dimensions = Vec::with_capacity(indices.len());
     for index in indices {
         let NativeValueLayout::Array {
@@ -6668,7 +6625,7 @@ fn deferred_scalar_array_index(
         }
         dimensions.push(DeferredArrayIndexDimension {
             index: computed_value_for(values, *index)?,
-            index_layout: NativeValueLayout::from_type(&function.get_node(*index).ty)?,
+            index_layout: NativeValueLayout::from_type(function.op(*index).ty())?,
             element_count,
             element_byte_count: element.byte_count(),
             statically_in_bounds: bits_node_is_statically_less_than(
@@ -6872,7 +6829,7 @@ fn lower_tuple_index(
 
 fn lower_array_concat(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     destination: Value,
     args: &[NodeRef],
     values: &[Option<ComputedValue>],
@@ -6895,7 +6852,7 @@ fn lower_array_concat(
     }
     let mut destination_start = 0usize;
     for arg in args {
-        let Type::Array(arg_ty) = &function.get_node(*arg).ty else {
+        let Type::Array(arg_ty) = function.op(*arg).ty() else {
             return Err(CompilerError::InvalidFunction(
                 "array_concat operand did not have array type".into(),
             ));
@@ -7014,7 +6971,7 @@ fn copy_array_elements(
 #[allow(clippy::too_many_arguments)]
 fn lower_array_slice(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     destination: Value,
     array: NodeRef,
     start: NodeRef,
@@ -7035,7 +6992,7 @@ fn lower_array_slice(
     let NativeValueLayout::Array {
         element: input_element,
         element_count: input_count,
-    } = NativeValueLayout::from_type(&function.get_node(array).ty)?
+    } = NativeValueLayout::from_type(function.op(array).ty())?
     else {
         return Err(CompilerError::InvalidFunction(
             "array_slice operand did not have array type".into(),
@@ -7048,7 +7005,7 @@ fn lower_array_slice(
     }
     let source = address_value_for(values, array)?;
     let start_value = computed_value_for(values, start)?;
-    let start_layout = NativeValueLayout::from_type(&function.get_node(start).ty)?;
+    let start_layout = NativeValueLayout::from_type(function.op(start).ty())?;
     for output_index in 0..*result_count {
         let source_element = clamped_array_element_pointer_for_bits(
             builder,
@@ -7083,13 +7040,14 @@ fn lower_array_slice(
 #[allow(clippy::too_many_arguments)]
 fn lower_array_update(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     node_ref: NodeRef,
     return_node: Option<NodeRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
+    guard: Option<Value>,
     array: NodeRef,
     value: NodeRef,
     indices: &[NodeRef],
@@ -7135,7 +7093,7 @@ fn lower_array_update(
                 node.text_id
             )));
         };
-        let index_layout = NativeValueLayout::from_type(&function.get_node(*index).ty)?;
+        let index_layout = NativeValueLayout::from_type(function.op(*index).ty())?;
         if element_count == 0 {
             return Err(CompilerError::UnsupportedType(
                 "zero-length native arrays are not supported for updates".into(),
@@ -7164,7 +7122,12 @@ fn lower_array_update(
         return Ok(ComputedValue::ZeroSized);
     };
     let replacement = computed_value_for(values, value)?;
-    if let Some(condition) = all_in_bounds {
+    if guard.is_some() {
+        let valid = combine_optional_conditions(builder, guard, all_in_bounds);
+        emit_guarded_write(builder, valid, |builder| {
+            store_value_to_storage(builder, target, replacement, &target_layout)
+        })?;
+    } else if let Some(condition) = all_in_bounds {
         let original = load_value_from_storage(builder, target, &target_layout);
         write_selected_value_to_storage(
             builder,
@@ -7206,7 +7169,7 @@ fn lower_gate(
 #[allow(clippy::too_many_arguments)]
 fn lower_sel(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
     selector: NodeRef,
@@ -7238,7 +7201,7 @@ fn lower_sel(
             _ => Ok(result),
         };
     }
-    let selector_layout = NativeValueLayout::from_type(&function.get_node(selector).ty)?;
+    let selector_layout = NativeValueLayout::from_type(function.op(selector).ty())?;
     let (index_value, in_bounds) = if let NativeValueLayout::Scalar(scalar) = selector_layout {
         let value = scalar_value_for(builder, values, selector)?;
         if scalar.bit_count == 1 {
@@ -7287,7 +7250,7 @@ fn lower_sel(
 #[allow(clippy::too_many_arguments)]
 fn lower_priority_sel(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -7308,7 +7271,7 @@ fn lower_priority_sel(
         return Ok(result);
     }
     let selector_value = computed_value_for(values, selector)?;
-    let selector_layout = NativeValueLayout::from_type(&function.get_node(selector).ty)?;
+    let selector_layout = NativeValueLayout::from_type(function.op(selector).ty())?;
     for (index, case) in cases.iter().enumerate().rev() {
         let selected = computed_bit_is_set(builder, &selector_value, &selector_layout, index)?;
         result = selected_value(
@@ -7327,7 +7290,7 @@ fn lower_priority_sel(
 #[allow(clippy::too_many_arguments)]
 fn lower_one_hot_sel(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::NodeGraph,
+    function: &FusedGraph<'_>,
     node: &ir::Node,
     node_ref: NodeRef,
     return_node: Option<NodeRef>,
@@ -7346,7 +7309,7 @@ fn lower_one_hot_sel(
         return Ok(zero_sized_computed_value(layout));
     }
     let selector_value = computed_value_for(values, selector)?;
-    let selector_layout = NativeValueLayout::from_type(&function.get_node(selector).ty)?;
+    let selector_layout = NativeValueLayout::from_type(function.op(selector).ty())?;
     match layout {
         NativeValueLayout::Scalar(scalar) => {
             let mut result = builder.ins().iconst(scalar.clif_type(), 0);
@@ -8599,6 +8562,34 @@ top fn f(xs: bits[17][3] id=5) -> bits[17][3] {
         );
     }
 
+    /// A u7 index always fits in 129 bits. A u8 index needs a bounds
+    /// branch, and an explicit write predicate still needs its own guard.
+    #[test]
+    fn wide_bit_slice_update_elides_only_proven_bounds_checks() {
+        for (width, result, expected_branches) in [
+            (7, "identity(updated, id=6)", 0),
+            (8, "identity(updated, id=6)", 1),
+            (7, "sel(p, cases=[x, updated], id=6)", 1),
+        ] {
+            let f = parse_function(&format!(
+                r#"package test
+fn f(x: bits[129] id=1, i: bits[{width}] id=2, p: bits[1] id=3, v: bits[1] id=4) -> bits[129] {{
+  updated: bits[129] = bit_slice_update(x, i, v, id=5)
+  ret result: bits[129] = {result}
+}}"#
+            ));
+            let code = capture_prepared_clif(None, &f).unwrap();
+            let clif = code.entry_function();
+            let branches = clif
+                .layout
+                .blocks()
+                .flat_map(|b| clif.layout.block_insts(b))
+                .filter(|&i| clif.dfg.insts[i].opcode() == cranelift_codegen::ir::Opcode::Brif)
+                .count();
+            assert_eq!(branches, expected_branches, "u{width} {result}");
+        }
+    }
+
     #[test]
     fn finalized_clif_preserves_unoptimized_instructions() {
         let function = parse_function(
@@ -8661,14 +8652,15 @@ fn f(a: bits[32] id=1, b: bits[32] id=2, c: bits[32] id=3, d: bits[32] id=4, e: 
             .into_iter()
             .filter(|node_ref| node_ref.index != 0)
             .collect::<Vec<_>>();
-        let scheduled =
-            reachable_scheduled_order(Body::Function(&function), NodeSchedule::PressureAware)
-                .unwrap();
+        let scheduled = reachable_scheduled_order(Body::Function(&function))
+            .unwrap()
+            .0;
         assert_is_topological(&function, &scheduled);
         assert_eq!(
             scheduled,
-            reachable_scheduled_order(Body::Function(&function), NodeSchedule::PressureAware)
+            reachable_scheduled_order(Body::Function(&function))
                 .unwrap()
+                .0
         );
         assert!(
             peak_live_scalar_count(&function, &scheduled)

@@ -6,11 +6,11 @@
 use std::collections::HashMap;
 use std::num::NonZeroU8;
 
+use crate::fused_graph::FusedOp;
 use cranelift_codegen::ir::{InstBuilder, MemFlags, Value, condcodes::IntCC, types};
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::FunctionBuilder;
 use xlsynth_pir::ir::{NodePayload, Type};
-use xlsynth_pir::ir_utils::is_observable_effect_root;
 
 use crate::{
     CompilerError, PlannedFunction, PlannedFunctions, ScalarLayout, batch,
@@ -51,7 +51,7 @@ pub(super) fn plan(
                 .fold(p.result_layout.byte_count(), |sum, layout| {
                     sum.saturating_add(layout.byte_count())
                 });
-            (p.function.name.clone(), (p.order.len(), bytes))
+            (p.graph.name().to_owned(), (p.order.len(), bytes))
         })
         .collect();
     let cycle = planned.plans.get_mut(top).expect("compiled cycle function");
@@ -59,10 +59,13 @@ pub(super) fn plan(
     let mut sites = 0;
     // Assign storage in evaluation order so the budget is deterministic.
     for &node in &cycle.order {
-        let (callee, count) = match &cycle.function.get_node(node).payload {
+        let FusedOp::Pir { node: call, .. } = cycle.graph.op(node) else {
+            continue;
+        };
+        let (callee, count) = match &call.payload {
             NodePayload::Invoke { to_apply, .. } => (to_apply, 1),
             NodePayload::Map { to_apply, .. } if kernels.contains(to_apply) => {
-                let Type::Array(ty) = cycle.function.get_node_ty(node) else {
+                let Type::Array(ty) = &call.ty else {
                     continue;
                 };
                 if !(batch::LANES..=MAX_GROUPS * batch::LANES).contains(&ty.element_count) {
@@ -103,18 +106,21 @@ pub(super) fn plan(
 /// Event roots include nested calls and loops. Restrict keys and results to
 /// plain bits, so comparisons never read uninitialized aggregate padding.
 fn pure_leaf(p: &PlannedFunction<'_>) -> bool {
-    let Some(f) = p.function.as_function() else {
-        return false;
-    };
+    let graph = &p.graph;
     p.order.len() >= MIN_MAP_NODES
-        && !f.params.is_empty()
-        && f.ffi_proto().is_none()
+        && !graph.is_ffi_function()
+        && !graph.params().is_empty()
         && p.event_sites.is_empty()
-        && matches!(f.ret_ty, Type::Bits(1..))
-        && f.param_nodes().all(|n| matches!(n.ty, Type::Bits(1..)))
+        && graph
+            .return_node()
+            .is_some_and(|n| matches!(graph.op(n).ty(), Type::Bits(1..)))
+        && graph
+            .params()
+            .iter()
+            .all(|&n| matches!(graph.op(n).ty(), Type::Bits(1..)))
         && p.order.iter().all(|&r| {
-            let n = f.get_node(r);
-            matches!(n.ty, Type::Bits(_)) && !is_observable_effect_root(&n.payload)
+            let op = graph.op(r);
+            matches!(op.ty(), Type::Bits(_)) && !op.is_side_effecting()
         })
 }
 
