@@ -191,10 +191,19 @@ method `step` creates a new continuation for each call.
 
 The scheduler uses one priority queue for scratch space and scalar register
 pressure. It tries to schedule readers before an array update or a wide
-bit-slice update.
-When updates compete, it prefers to copy the smaller value. Among other
-ready operations, it favors those that release more scratch bytes, then
-those that free more scalar temporaries.
+bit-slice update. When updates compete, it prefers to copy the smaller
+value. Among other ready operations, it favors those that release more
+scratch bytes. It delays a temporary guarded array write used only to
+construct an output tuple or array so other fields can be ready first.
+It then favors operations that free more scalar temporaries.
+
+The compiler recognizes both a select between an update and its source
+and a select between the replacement and a read of the same location.
+For arrays and bitvectors wider than 64 bits, it can emit a conditional
+store in either case. Both fixed and dynamic indices work. A skipped
+store preserves the old value. A separate destination still needs a copy
+of the source. Other uses of the old data remain live, and the guard
+does not suppress effects in the computation of the replacement.
 
 Blocks preserve PIR effect order. Standalone functions with multiple
 potential event producers, including calls, use only the scalar priorities
