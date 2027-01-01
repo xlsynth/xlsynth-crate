@@ -530,6 +530,12 @@ In `br_counter_decr`, the register's clock enable is `rst || reinit || decr_vali
 
 A synchronous reset edge fills every registered tap of `br_delay` with `INIT_VALUE` (zero by default). On every other edge, each stage samples its predecessor. `br_delay_nr` has no reset and shifts on every edge. After `i` edges its tap `i` is independent of power-up state. The [DSLX contract](tests/delay_contract.x) and [BX invariants](tests/delay_invariant.bx) check these rules for binary values. In four-state simulation, an unknown input word can still travel through either line. All taps are known after `N` consecutive known samples if the live input and any reset control are also known.
 
+### Aligning an early valid bit
+
+[`br_delay_deskew<W>`](modules/delay_deskew_block.bx) samples `in_valid_next` on every rising edge. It has no reset. Trust `out_valid` only after the first edge with a known announcement. The current `in` drives `out` even before that edge and during bubbles. For example, when `in_valid_next` falls, the word announced on the previous cycle is still valid.
+
+BX infers the positive width `W` from `in`. [Bedrock’s](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/delay/rtl/br_delay_deskew.sv) `EnableAssertFinalNotValid` controls only end-of-test assertions and is omitted. The [validity proof](tests/delay_deskew_validity.bx) lets a source vary unannounced words independently after modeling its one-cycle data delay.
+
 ### Loadable shift register
 
 [`br_delay_shift_reg<N, W>`](modules/delay_shift_reg_block.bx) stores `N` words of `W` bits each. Both dimensions must be positive. `N` defaults to one and BX infers `W` from `shift_in`. The low word of `value` is stage zero. The high word drives `shift_out`. Both outputs show the stored data until the rising edge, including during reset. BX omits [Bedrock’s](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/delay/rtl/br_delay_shift_reg.sv) assertion-only `EnableCoverReinit` parameter.
