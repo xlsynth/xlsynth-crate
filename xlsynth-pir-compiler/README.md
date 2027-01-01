@@ -190,8 +190,9 @@ reuse the same slot when their lifetimes do not overlap. The convenience
 method `step` creates a new continuation for each call.
 
 The scheduler uses one priority queue for scratch space and scalar register
-pressure. It tries to run readers of an array before an indexed update.
-When updates compete, it prefers to copy the smaller array. Among other
+pressure. It tries to schedule readers before an array update or a wide
+bit-slice update.
+When updates compete, it prefers to copy the smaller value. Among other
 ready operations, it favors those that release more scratch bytes, then
 those that free more scalar temporaries.
 
@@ -199,7 +200,11 @@ Blocks preserve PIR effect order. Standalone functions with multiple
 potential event producers, including calls, use only the scalar priorities
 to preserve their existing event order. A final liveness pass checks
 deferred loads and other views against the actual schedule before allowing
-an update to overwrite a scratch allocation.
+an update to overwrite a scratch allocation. For an in-place bit-slice
+update, the JIT loads the replacement before writing any words so the
+replacement can refer to the original value. The number of words touched
+depends on the width of the replacement and its possible spill into the
+next word.
 
 If a tick leaves every register unchanged and the block and its callees
 have no event sites, the continuation saves the inputs. An identical drive on

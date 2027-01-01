@@ -5,6 +5,7 @@
 
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::NodePayload;
+use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::ir_parser::Parser;
 
 use crate::{Body, NodeSchedule, PirFunctionCompiler, plan_reachable_functions};
@@ -442,5 +443,123 @@ top fn f(x: bits[8] id=10, i: bits[1] id=11) -> bits[8] {
         .map(|t| t.message.as_str())
         .collect();
     assert_eq!(messages, ["outer=1", "inner=42"]);
+    Ok(())
+}
+
+/// The first write needs private storage because the input is borrowed.
+/// Subsequent writes share that slot even when they cross a limb or clip.
+#[test]
+fn wide_slice_update_chain_owns_one_slot() -> Result {
+    let ir = r#"package storage
+top fn f(x: bits[129] id=1, i: bits[8] id=2, v: bits[8] id=3) -> bits[129] {
+  low: bits[8] = literal(value=0, id=4)
+  high: bits[8] = literal(value=92, id=5)
+  a: bits[129] = bit_slice_update(x, low, v, id=6)
+  b: bits[129] = bit_slice_update(a, i, v, id=7)
+  c: bits[129] = bit_slice_update(b, high, v, id=8)
+  ret result: bits[129] = identity(c, id=9)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let f = pkg.get_top_fn().expect("test top");
+    let body = Body::Function(f);
+    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
+        let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
+        let plan = &planned.plans["f"];
+        let reused: Vec<_> = plan
+            .order
+            .iter()
+            .filter(|n| plan.scratch_plan.reuse.contains_key(n))
+            .map(|&n| body.get_node(n).text_id)
+            .collect();
+        assert_eq!(reused, [7, 8]);
+        assert_eq!(planned.scratch_byte_count, 24);
+        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+        for start in [0, 62, 64, 127, 129, 255] {
+            let args = [
+                IrValue::parse_typed("bits[129]:0x1_1234_5678_9abc_def0_fedc_ba98_7654_3210")?,
+                IrValue::make_ubits(8, start)?,
+                IrValue::make_ubits(8, 0x5a)?,
+            ];
+            assert_eq!(
+                compiler.run_ir_values(&args)?,
+                eval_fn_in_package_value(&pkg, f, &args),
+                "start={start}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Both versions reach the return tuple, so the original must survive.
+#[test]
+fn live_wide_operand_prevents_slice_update_reuse() -> Result {
+    let ir = r#"package storage
+top fn f(x: bits[64] id=1) -> (bits[128], bits[128]) {
+  old: bits[128] = zero_ext(x, new_bit_count=128, id=2)
+  start: bits[8] = literal(value=64, id=3)
+  new: bits[128] = bit_slice_update(old, start, x, id=4)
+  ret both: (bits[128], bits[128]) = tuple(old, new, id=5)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let f = pkg.get_top_fn().expect("test top");
+    let body = Body::Function(f);
+    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    let args = [IrValue::make_ubits(64, 42)?];
+    assert_eq!(
+        compiler.run_ir_values(&args)?,
+        eval_fn_in_package_value(&pkg, f, &args)
+    );
+    Ok(())
+}
+
+/// A select can borrow the destination. Writing limb 1 would destroy the
+/// original limb 1 before its use as the replacement for limb 2.
+#[test]
+fn wide_slice_update_preserves_overlapping_selected_data() -> Result {
+    let ir = r#"package storage
+top fn f(x: bits[192] id=1, p: bits[1] id=2, start: bits[65] id=5) -> bits[192] {
+  old: bits[192] = not(x, id=3)
+  data: bits[192] = sel(p, cases=[x, old], id=4)
+  updated: bits[192] = bit_slice_update(old, start, data, id=6)
+  ret result: bits[192] = identity(updated, id=7)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let f = pkg.get_top_fn().expect("test top");
+    let body = Body::Function(f);
+    let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    assert_eq!(planned.plans["f"].scratch_plan.reuse.len(), 1);
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
+    for p in [false, true] {
+        for start in [
+            "0",
+            "1",
+            "63",
+            "64",
+            "65",
+            "128",
+            "191",
+            "192",
+            "0x1_0000_0000_0000_0001",
+        ] {
+            let args = [
+                IrValue::parse_typed("bits[192]:0x2_0000_0000_0000_0001")?,
+                IrValue::bool(p),
+                IrValue::parse_typed(&format!("bits[65]:{start}"))?,
+            ];
+            assert_eq!(
+                compiler.run_ir_values(&args)?,
+                eval_fn_in_package_value(&pkg, f, &args),
+                "p={p}, start={start}"
+            );
+        }
+    }
     Ok(())
 }
