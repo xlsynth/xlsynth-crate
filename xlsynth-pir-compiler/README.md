@@ -141,6 +141,16 @@ requires `restore(&snapshot)` before it can run again. A rejected input
 never invalidates state. Both `BlockContinuation` and `NativeBlock` support
 `snapshot()` and `restore()`.
 
+A select can guard an entire array update or choose between the new row
+and the previous row at the same index. Both forms emit a conditional
+store. A sequence of such updates preserves write order, even for repeated
+indices. The compiler also recognizes arrays rebuilt from individually
+enabled rows when each hold reads its original position in the register.
+These updates can target nested tuple fields. For bit-slice updates to a
+register wider than 64 bits, a narrow write only needs the addressed
+words and any spill into the next word. Related writes read pre-edge
+operands before modifying the destination in program order.
+
 Internal PIR functions and retained blocks eligible for direct calls take
 scalar inputs through 64 bits by value and wider or aggregate inputs by
 address. An internal function returns a nonempty scalar through 64 bits

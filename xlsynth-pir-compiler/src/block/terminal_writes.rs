@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Plan indexed register writes before optimization and emit them after
+//! Plan partial register writes before optimization and emit them after
 //! every observation of the old state. Only the operands of the writes
 //! participate in ordinary evaluation. No update is returned to the host.
 
@@ -12,32 +12,51 @@ use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{BlockEvalGraph, RegisterUpdate};
 use xlsynth_pir::ir::{NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 
+use super::row_updates;
 use crate::{
-    CompilerError, ComputedValue, LiteralPool, NativeValueLayout, PirModule, address_value_for,
-    array_element_pointer_from_address_index, bounded_array_index, combine_optional_conditions,
-    computed_value_for, materialize_scalar, pointer_at_offset, reserve_scratch_region,
-    store_nonoverlapping_value_to_storage,
+    CompilerError, ComputedValue, LIMB_BITS, LiteralPool, NativeValueLayout, PirModule,
+    address_value_for, array_element_pointer_from_address_index, bounded_array_index,
+    combine_optional_conditions, computed_value_for, emit_guarded_write, expect_wide_layout,
+    lower_dynamic_bit_offset, lower_wide_bit_slice_update, materialize_scalar, pointer_at_offset,
+    reserve_scratch_region, store_nonoverlapping_value_to_storage,
 };
 
 /// A terminal update. Indices into the roots survive optimization even when
 /// the optimizer folds or renumbers the original operands.
 enum Write {
     Hold,
-    Ports(Vec<Write>),
+    Tuple(Vec<Write>),
     Literal(IrValue),
     Replace(usize),
     Select {
         selector: usize,
         arms: Box<[Write; 2]>,
     },
+    BitSliceUpdate {
+        start: usize,
+        data: usize,
+    },
+    Sequence(Vec<Write>),
     Update {
-        base: Box<Write>,
         indices: Vec<usize>,
         data: usize,
     },
 }
 
 impl Write {
+    /// Append a partial store to the same destination. Keeping a linear
+    /// sequence avoids re-emitting a shared base for each guard.
+    fn then(self, store: Write) -> Self {
+        match self {
+            Self::Hold => store,
+            Self::Sequence(mut sequence) => {
+                sequence.push(store);
+                Self::Sequence(sequence)
+            }
+            base => Self::Sequence(vec![base, store]),
+        }
+    }
+
     /// Extend a write with a guard, preserving the old value on the other arm.
     fn select(selector: usize, when: bool, value: Write, other: Write) -> Self {
         let arms = if when { [other, value] } else { [value, other] };
@@ -48,8 +67,7 @@ impl Write {
     }
 }
 
-/// A slot for each register, populated only when at least one port writes a
-/// row.
+/// A slot for each register with at least one projected partial write.
 pub(super) struct Projection {
     writes: Vec<Option<Write>>,
     start: usize,
@@ -62,7 +80,10 @@ pub(super) fn project(cycle: &mut BlockEvalGraph, updates: &[RegisterUpdate]) ->
     let mut writes = Vec::with_capacity(updates.len());
     let registers = &cycle.params[cycle.params.len() - updates.len()..];
     for (&old, update) in registers.iter().zip(updates) {
-        if !matches!(cycle.graph.get_node_ty(old), Type::Array(_)) {
+        let ty = cycle.graph.get_node_ty(old);
+        if !matches!(ty, Type::Array(_) | Type::Tuple(_))
+            && !matches!(ty, Type::Bits(width) if *width > LIMB_BITS)
+        {
             writes.push(None);
             continue;
         }
@@ -71,6 +92,7 @@ pub(super) fn project(cycle: &mut BlockEvalGraph, updates: &[RegisterUpdate]) ->
             old,
             roots: &mut cycle.results,
             start,
+            path: Vec::new(),
             remaining: 0,
             updated: false,
         };
@@ -112,7 +134,7 @@ pub(super) fn project(cycle: &mut BlockEvalGraph, updates: &[RegisterUpdate]) ->
         for w in &update.writes {
             matcher.roots[w.data] = old;
         }
-        let mut value = Write::Ports(ports);
+        let mut value = Write::Sequence(ports);
         if let Some((slot, low, reset)) = &update.reset {
             value = Write::select(
                 matcher.capture(matcher.roots[*slot]),
@@ -132,6 +154,7 @@ struct Matcher<'a> {
     old: NodeRef,
     roots: &'a mut Vec<NodeRef>,
     start: usize,
+    path: Vec<usize>,
     remaining: usize,
     updated: bool,
 }
@@ -143,14 +166,81 @@ impl Matcher<'_> {
         index
     }
 
+    /// A hold requires the same register and the exact same tuple field.
+    /// A sibling with the same type can still carry a different value.
+    fn is_old_field(&self, mut n: NodeRef) -> bool {
+        let mut path = self.path.iter().rev();
+        // The block graph represents register reads and instance connections
+        // with identities. Look through them before comparing paths.
+        for _ in 0..=self.remaining {
+            if n == self.old {
+                return path.next().is_none();
+            }
+            match self.f.get_node(n).payload {
+                P::Unop(Unop::Identity, arg) => n = arg,
+                P::TupleIndex { tuple, index } if path.next() == Some(&index) => n = tuple,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Visit each field independently. A sibling with no recognized update
+    /// uses the ordinary capture path, including when two fields exchange
+    /// storage. Preserve only captures from successful matches.
+    fn visit_tuple(&mut self, fields: &[NodeRef]) -> Option<Write> {
+        if fields.len() > self.remaining {
+            return None;
+        }
+        let mut writes = Vec::with_capacity(fields.len());
+        for (index, &field) in fields.iter().enumerate() {
+            self.path.push(index);
+            let saved = self.roots.len();
+            let updated = self.updated;
+            let write = self.visit(field).unwrap_or_else(|| {
+                self.roots.truncate(saved);
+                self.updated = updated;
+                Write::Replace(self.capture(field))
+            });
+            self.path.pop();
+            writes.push(write);
+        }
+        Some(Write::Tuple(writes))
+    }
+
+    /// Capture the enable independently of the base write. A disabled
+    /// store leaves the effects of all preceding writes intact.
+    fn project_update(&mut self, update: row_updates::Update<'_>) -> Write {
+        self.updated = true;
+        let write = Write::Update {
+            indices: update.indices.iter().map(|&n| self.capture(n)).collect(),
+            data: self.capture(update.data),
+        };
+        if let Some(guard) = update.guard {
+            Write::select(self.capture(guard.selector), guard.when, write, Write::Hold)
+        } else {
+            write
+        }
+    }
+
     /// Trace updates back to the old register or a replacement literal.
     fn visit(&mut self, n: NodeRef) -> Option<Write> {
         self.remaining = self.remaining.checked_sub(1)?;
-        if n == self.old {
+        if self.is_old_field(n) {
             return Some(Write::Hold);
+        }
+        // A guard and its update may both use the same array version.
+        // Visit it once to avoid duplicating the prefix for each arm.
+        if let Some(update) = row_updates::match_update(self.f, n) {
+            let base = self.visit(update.base)?;
+            return Some(base.then(self.project_update(update)));
         }
         match &self.f.get_node(n).payload {
             P::Unop(Unop::Identity, arg) => self.visit(*arg),
+            P::Tuple(fields) => self.visit_tuple(fields),
+            // A tuple field can be a scalar. Keep its native value instead
+            // of forcing a memory-backed image.
+            P::Literal(_) if !self.path.is_empty() => Some(Write::Replace(self.capture(n))),
             P::Literal(v) => Some(Write::Literal(v.clone())),
             P::Sel {
                 selector,
@@ -161,21 +251,27 @@ impl Matcher<'_> {
                 let second = self.visit(cases[1])?;
                 Some(Write::select(self.capture(*selector), true, second, first))
             }
-            // The emitted store checks each index regardless of
-            // assumed_in_bounds.
-            P::ArrayUpdate {
-                array,
-                value,
-                indices,
-                ..
-            } if !indices.is_empty() => {
+            P::BitSliceUpdate {
+                arg,
+                start,
+                update_value,
+            } if matches!(self.f.get_node_ty(n), Type::Bits(width) if *width > LIMB_BITS) => {
                 self.updated = true;
-                let base = self.visit(*array)?;
-                Some(Write::Update {
-                    base: Box::new(base),
-                    indices: indices.iter().map(|&n| self.capture(n)).collect(),
-                    data: self.capture(*value),
-                })
+                let base = self.visit(*arg)?;
+                Some(base.then(Write::BitSliceUpdate {
+                    start: self.capture(*start),
+                    data: self.capture(*update_value),
+                }))
+            }
+            P::Array(rows) => {
+                let updates =
+                    row_updates::match_reconstruction(self.f, rows, |n| self.is_old_field(n))?;
+                Some(Write::Sequence(
+                    updates
+                        .into_iter()
+                        .map(|u| self.project_update(u))
+                        .collect(),
+                ))
             }
             _ => None,
         }
@@ -359,11 +455,15 @@ impl Lowering<'_> {
     ) -> Result<(), CompilerError> {
         match write {
             Write::Hold => { /* The committed image is already in place. */ }
-            Write::Ports(ports) => {
-                // At most one port fires on a successful edge. Keep the
-                // control flow flat even for registers with many writers.
-                for port in ports {
-                    self.emit_write(builder, port, dest, layout)?;
+            Write::Tuple(writes) => {
+                let NativeValueLayout::Tuple { fields, .. } = layout else {
+                    unreachable!("verified tuple construction");
+                };
+                for (write, field) in writes.iter().zip(fields) {
+                    if field.layout.byte_count() != 0 && !matches!(write, Write::Hold) {
+                        let target = pointer_at_offset(builder, dest, field.offset);
+                        self.emit_write(builder, write, target, &field.layout)?;
+                    }
                 }
             }
             Write::Literal(value) => {
@@ -393,12 +493,35 @@ impl Lowering<'_> {
                 builder.switch_to_block(done);
                 builder.seal_block(done);
             }
-            Write::Update {
-                base,
-                indices,
-                data,
-            } => {
-                self.emit_write(builder, base, dest, layout)?;
+            Write::BitSliceUpdate { start, data } => {
+                let wide = expect_wide_layout(layout)?;
+                let start_layout =
+                    NativeValueLayout::from_type(self.graph.get_node_ty(self.operands[*start]))?;
+                let data_layout =
+                    NativeValueLayout::from_type(self.graph.get_node_ty(self.operands[*data]))?;
+                let offset = lower_dynamic_bit_offset(
+                    builder,
+                    self.operand(*start)?,
+                    &start_layout,
+                    wide.bit_count,
+                )?;
+                emit_guarded_write(builder, Some(offset.in_bounds), |builder| {
+                    lower_wide_bit_slice_update(
+                        builder,
+                        dest,
+                        wide,
+                        offset.low_bits,
+                        self.operand(*data)?,
+                        &data_layout,
+                    )
+                })?;
+            }
+            Write::Sequence(sequence) => {
+                for part in sequence {
+                    self.emit_write(builder, part, dest, layout)?;
+                }
+            }
+            Write::Update { indices, data } => {
                 let mut target = dest;
                 let mut element = layout;
                 let mut valid = None;
