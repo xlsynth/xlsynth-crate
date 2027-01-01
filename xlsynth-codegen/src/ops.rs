@@ -1203,6 +1203,13 @@ impl BlockEmitter<'_, '_> {
         Ok(result)
     }
 
+    /// Inline debug statements must refer to the emitted clock declaration.
+    fn rtl_clock_name(&self) -> Option<String> {
+        self.block
+            .clock_port_name()
+            .map(|name| self.file.logic_ref_name(self.ports[name]))
+    }
+
     /// Samples assertions on a clock edge or after combinational logic settles.
     fn emit_assertion(
         &mut self,
@@ -1214,6 +1221,7 @@ impl BlockEmitter<'_, '_> {
         let predicate = self.file.emit_expression(&condition);
         // $error interprets its argument as a format string.
         let escaped = escape_sv_string(message).replace('%', "%%");
+        let label = self.assertion_label(label);
         if !label.is_empty() {
             validate_external_identifier(label, "assertion label")?;
         }
@@ -1222,7 +1230,7 @@ impl BlockEmitter<'_, '_> {
         } else {
             format!("{label}: ")
         };
-        let clock = self.block.clock_port_name();
+        let clock = self.rtl_clock_name();
         // Sample unknownness with the predicate. Asynchronous reset stays live.
         let unknown = if clock.is_some() {
             format!("$sampled($isunknown({predicate}))")
@@ -1231,7 +1239,8 @@ impl BlockEmitter<'_, '_> {
         };
         let disabled = if let Some(reset) = &self.block.reset {
             let inactive = if reset.active_low { "1'b1" } else { "1'b0" };
-            let in_reset = format!("{} !== {inactive}", self.block.port_name(reset.port));
+            let port = self.ports[self.block.port_name(reset.port)];
+            let in_reset = format!("{} !== {inactive}", self.file.logic_ref_name(port));
             let in_reset = if clock.is_some() && !reset.asynchronous {
                 format!("$sampled({in_reset})")
             } else {
@@ -1268,7 +1277,7 @@ impl BlockEmitter<'_, '_> {
         validate_external_identifier(label, "coverage label")?;
         let condition = self.required_value(predicate)?.expr;
         let predicate = self.file.emit_expression(&condition);
-        let statement = if let Some(clock) = self.block.clock_port_name() {
+        let statement = if let Some(clock) = self.rtl_clock_name() {
             format!(
                 "`ifndef SYNTHESIS\n{label}: cover property (@(posedge {clock}) {predicate});\n`endif"
             )
@@ -1305,8 +1314,7 @@ impl BlockEmitter<'_, '_> {
             format!(", {}", values.join(", "))
         };
         let trigger = self
-            .block
-            .clock_port_name()
+            .rtl_clock_name()
             .map(|clock| format!("@(posedge {clock})"))
             .unwrap_or_else(|| "@(*)".to_owned());
         let statement = format!(

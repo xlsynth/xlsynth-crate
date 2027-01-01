@@ -130,6 +130,7 @@ pub(crate) struct SourceEmission {
 pub(crate) struct BlockEmitter<'a, 'file> {
     pub(crate) package: &'a Package,
     blocks: &'a BTreeMap<&'a str, &'a Block>,
+    aliases: &'a RtlAliases<'a>,
     pub(crate) options: &'a BlockCodegenOptions,
     pub(crate) block: &'a Block,
     pub(crate) file: &'file mut VastFile,
@@ -149,6 +150,244 @@ pub(crate) struct BlockEmitter<'a, 'file> {
     pub(crate) current_stage: Option<usize>,
     /// Connections indexed by instance, then by child port.
     pub(crate) instance_connections: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+/// Use the same port set for alias allocation and declaration validation.
+fn emitted_port_names(block: &Block) -> impl Iterator<Item = &str> {
+    block.ports.iter().filter_map(|port| match port {
+        BlockPort::Clock(clock) => Some(clock.as_str()),
+        BlockPort::Input(node) | BlockPort::Output(node) | BlockPort::Inout(node) => {
+            (block.port_type(*node).bit_count() != 0).then(|| block.port_name(*node))
+        }
+    })
+}
+
+/// Keep generated identifiers from shadowing names in declarations, casts
+/// and external parameter expressions.
+fn reserve_referenced_names(
+    names: &mut BTreeSet<String>,
+    block: &Block,
+    blocks: &BTreeMap<&str, &Block>,
+    emit_sv_types: bool,
+) {
+    for instance in &block.instantiations {
+        match &instance.kind {
+            InstantiationKind::BehavioralExternBlock {
+                input_casts,
+                parameters,
+                ..
+            }
+            | InstantiationKind::OpaqueExternBlock {
+                input_casts,
+                parameters,
+                ..
+            } => {
+                for root in input_casts.values().filter_map(|ty| named_type_root(ty)) {
+                    names.insert(root.to_owned());
+                }
+                for value in parameters.values() {
+                    reserve_inline_sv_names(names, value);
+                }
+            }
+            _ => {
+                // Other instances have no external casts or parameter bindings.
+            }
+        }
+    }
+    if emit_sv_types {
+        let typed_blocks = std::iter::once(block).chain(
+            block
+                .instantiations
+                .iter()
+                .filter(|instance| instance.kind == InstantiationKind::Block)
+                .map(|instance| blocks[instance.block.as_str()]),
+        );
+        for typed in typed_blocks {
+            for port in typed
+                .input_ports()
+                .chain(typed.output_ports())
+                .chain(typed.inout_ports())
+            {
+                let sv_type = match &typed.get_node(port).payload {
+                    NodePayload::InputPort { sv_type, .. }
+                    | NodePayload::OutputPort { sv_type, .. }
+                    | NodePayload::ExtInoutPort { sv_type, .. } => sv_type.as_deref(),
+                    _ => unreachable!("verified block data port"),
+                };
+                let Some(ty) = sv_type else { continue };
+                if let Some(root) = named_type_root(ty) {
+                    names.insert(root.to_owned());
+                } else if typed.name == block.name {
+                    // Inline types appear only in the declaring module. The
+                    // parent emits casts only for named types.
+                    reserve_inline_sv_names(names, ty);
+                }
+            }
+        }
+    }
+}
+
+/// Inline types and parameter expressions can reference typedefs or constants.
+/// Conservatively reserve identifier tokens outside comments and strings.
+fn reserve_inline_sv_names(names: &mut BTreeSet<String>, mut text: &str) {
+    loop {
+        text = skip_sv_type_trivia(text);
+        let Some(first) = text.chars().next() else {
+            break;
+        };
+        if let Some(string) = text.strip_prefix('"') {
+            let mut chars = string.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    break;
+                }
+                if ch == '\\' {
+                    chars.next();
+                }
+            }
+            text = chars.as_str();
+            continue;
+        }
+        let (token, rest) = split_type_token(text);
+        if xlsynth_vast::is_system_verilog_simple_identifier(token) {
+            names.insert(token.to_owned());
+        }
+        text = if token.is_empty() {
+            &text[first.len_utf8()..]
+        } else {
+            rest
+        };
+    }
+}
+
+/// Inlining qualifies a named check as `child.check` and an unnamed one as
+/// `child.node 5`. A stray dot in an otherwise invalid label is not a path.
+fn is_qualified_assertion_label(label: &str) -> bool {
+    let Some((path, site)) = label.rsplit_once('.') else {
+        return false;
+    };
+    let component = |name: &str| {
+        xlsynth_vast::is_system_verilog_simple_identifier(name)
+            || xlsynth_vast::is_system_verilog_keyword(name)
+    };
+    path.split('.').all(component)
+        && (component(site)
+            || site
+                .strip_prefix("node ")
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())))
+}
+
+/// Sparse aliases shared by declarations and their named connections. The
+/// emitter continues to look up blocks, ports and instances by their IR names.
+#[derive(Default)]
+struct RtlAliases<'a> {
+    modules: BTreeMap<&'a str, String>,
+    ports: BTreeMap<(&'a str, &'a str), String>,
+    instances: BTreeMap<(&'a str, &'a str), String>,
+    assertions: BTreeMap<(&'a str, &'a str), String>,
+}
+
+impl<'a> RtlAliases<'a> {
+    /// Reserve fixed names and types before allocating internal aliases,
+    /// including declarations that occur later in the file.
+    fn new(
+        ordered: &[&'a Block],
+        emitted: &BTreeSet<&str>,
+        top: &str,
+        top_module_name: &str,
+        blocks: &BTreeMap<&str, &Block>,
+        options: &BlockCodegenOptions,
+    ) -> Self {
+        let mut aliases = Self::default();
+        let mut module_names = HashSet::from([top_module_name.to_owned()]);
+        for block in ordered {
+            if emitted.contains(block.name.as_str()) {
+                module_names.extend(
+                    block
+                        .instantiations
+                        .iter()
+                        .filter_map(|i| i.rtl_module_name().map(str::to_owned)),
+                );
+            }
+        }
+        for &block in ordered {
+            let name = block.name.as_str();
+            if !emitted.contains(name) {
+                continue;
+            }
+            let ports: HashSet<_> = emitted_port_names(block).collect();
+            // Only build a second name set for modules that need an alias.
+            // Omitted ports and disabled labels do not occupy RTL names.
+            let mut occupied = None;
+            let mut allocate = |raw: &str| {
+                let names = occupied.get_or_insert_with(|| {
+                    let mut names = ports
+                        .iter()
+                        .copied()
+                        .map(str::to_owned)
+                        .collect::<BTreeSet<_>>();
+                    names.extend(block.instantiations.iter().map(|i| i.name.clone()));
+                    names.extend(block.nodes.iter().filter_map(|node| match &node.payload {
+                        NodePayload::Assert { label, .. } if options.emit_asserts => {
+                            Some(label.clone())
+                        }
+                        NodePayload::Cover { label, .. } => Some(label.clone()),
+                        _ => None,
+                    }));
+                    reserve_referenced_names(&mut names, block, blocks, options.emit_sv_types);
+                    names
+                });
+                allocate_identifier(raw, |candidate| names.insert(candidate))
+            };
+            if name != top && !xlsynth_vast::is_system_verilog_simple_identifier(name) {
+                aliases.modules.insert(
+                    name,
+                    allocate_identifier(name, |candidate| module_names.insert(candidate)),
+                );
+            }
+            // PIR permits a port and an instance to share an identifier.
+            // Keep the interface stable and rename the private instance.
+            for port in emitted_port_names(block) {
+                if name != top && !xlsynth_vast::is_system_verilog_simple_identifier(port) {
+                    aliases.ports.insert((name, port), allocate(port));
+                }
+            }
+            for instance in &block.instantiations {
+                let local = instance.name.as_str();
+                if ports.contains(local)
+                    || !xlsynth_vast::is_system_verilog_simple_identifier(local)
+                {
+                    aliases.instances.insert((name, local), allocate(local));
+                }
+            }
+            if options.emit_asserts {
+                // Inlining can bring a qualified assertion site into this
+                // module. Preserve ordinary fixed labels and their validation.
+                for node in &block.nodes {
+                    if let NodePayload::Assert { label, .. } = &node.payload
+                        && is_qualified_assertion_label(label)
+                    {
+                        aliases.assertions.insert((name, label), allocate(label));
+                    }
+                }
+            }
+        }
+        aliases
+    }
+
+    fn module<'s>(&'s self, name: &'s str) -> &'s str {
+        self.modules.get(name).map_or(name, String::as_str)
+    }
+
+    fn port<'s>(&'s self, block: &'s str, name: &'s str) -> &'s str {
+        self.ports.get(&(block, name)).map_or(name, String::as_str)
+    }
+
+    fn instance<'s>(&'s self, block: &'s str, name: &'s str) -> &'s str {
+        self.instances
+            .get(&(block, name))
+            .map_or(name, String::as_str)
+    }
 }
 
 /// Emits a package after validating its selected block top.
@@ -190,6 +429,8 @@ pub(crate) fn emit_package(
     }
     crate::hierarchy::verify_hierarchy(package, blocks[top])?;
     validate_module_names(&ordered, &emitted, top, top_module_name)?;
+    // Resolve identifiers independently of the metadata a caller requests.
+    let aliases = RtlAliases::new(&ordered, &emitted, top, top_module_name, &blocks, options);
 
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let mut child_timings = ChildTimings::new();
@@ -208,11 +449,13 @@ pub(crate) fn emit_package(
         let module_name = if block.name == top {
             top_module_name
         } else {
-            &block.name
+            aliases.module(&block.name)
         };
         validate_external_identifier(module_name, "module")?;
         let module = file.add_module(module_name)?;
-        let mut emitter = BlockEmitter::new(package, &blocks, options, block, &mut file, module);
+        let mut emitter = BlockEmitter::new(
+            package, &blocks, &aliases, options, block, &mut file, module,
+        );
         if source_map.is_some() {
             emitter.sources = Some(SourceEmission {
                 emitted: vec![false; block.nodes.len()],
@@ -622,6 +865,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
     fn new(
         package: &'a Package,
         blocks: &'a BTreeMap<&'a str, &'a Block>,
+        aliases: &'a RtlAliases<'a>,
         options: &'a BlockCodegenOptions,
         block: &'a Block,
         file: &'file mut VastFile,
@@ -640,6 +884,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         Self {
             package,
             blocks,
+            aliases,
             options,
             block,
             file,
@@ -730,6 +975,15 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         }
     }
 
+    /// Return the legal statement label while preserving the original probe
+    /// site.
+    pub(crate) fn assertion_label<'s>(&'s self, label: &'s str) -> &'s str {
+        self.aliases
+            .assertions
+            .get(&(self.block.name.as_str(), label))
+            .map_or(label, String::as_str)
+    }
+
     /// Rejects conflicting fixed identifiers and protects them from generated
     /// declarations throughout this module, regardless of emission order.
     fn reserve_fixed_names(&mut self) -> Result<(), BlockCodegenError> {
@@ -744,28 +998,21 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             }
             Ok(())
         };
-        if let Some(clock) = self.block.clock_port_name() {
-            reserve(clock, "port")?;
-        }
-        for port in self
-            .block
-            .input_ports()
-            .chain(self.block.output_ports())
-            .chain(self.block.inout_ports())
-        {
-            if self.block.port_type(port).bit_count() != 0 {
-                reserve(self.block.port_name(port), "port")?;
-            }
+        for port in emitted_port_names(self.block) {
+            reserve(self.aliases.port(&self.block.name, port), "port")?;
         }
         for instance in &self.block.instantiations {
-            reserve(&instance.name, "instance")?;
+            reserve(
+                self.aliases.instance(&self.block.name, &instance.name),
+                "instance",
+            )?;
         }
         for node in &self.block.nodes {
             match &node.payload {
                 NodePayload::Assert { label, .. }
                     if self.options.emit_asserts && !label.is_empty() =>
                 {
-                    reserve(label, "assertion label")?;
+                    reserve(self.assertion_label(label), "assertion label")?;
                 }
                 NodePayload::Cover { label, .. } => reserve(label, "coverage label")?,
                 _ => {
@@ -775,43 +1022,12 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             }
         }
         self.names.extend(fixed_names.into_keys());
-        for instance in &self.block.instantiations {
-            match &instance.kind {
-                InstantiationKind::BehavioralExternBlock { input_casts, .. }
-                | InstantiationKind::OpaqueExternBlock { input_casts, .. } => {
-                    for root in input_casts.values().filter_map(|ty| named_type_root(ty)) {
-                        self.names.insert(root.to_owned());
-                    }
-                }
-                _ => {}
-            }
-        }
-        if self.options.emit_sv_types {
-            let blocks = std::iter::once(self.block).chain(
-                self.block
-                    .instantiations
-                    .iter()
-                    .filter(|instance| instance.kind == InstantiationKind::Block)
-                    .map(|instance| self.blocks[instance.block.as_str()]),
-            );
-            for block in blocks {
-                for port in block
-                    .input_ports()
-                    .chain(block.output_ports())
-                    .chain(block.inout_ports())
-                {
-                    let sv_type = match &block.get_node(port).payload {
-                        NodePayload::InputPort { sv_type, .. }
-                        | NodePayload::OutputPort { sv_type, .. }
-                        | NodePayload::ExtInoutPort { sv_type, .. } => sv_type.as_deref(),
-                        _ => unreachable!("verified block data port"),
-                    };
-                    if let Some(root) = sv_type.and_then(named_type_root) {
-                        self.names.insert(root.to_owned());
-                    }
-                }
-            }
-        }
+        reserve_referenced_names(
+            &mut self.names,
+            self.block,
+            self.blocks,
+            self.options.emit_sv_types,
+        );
         Ok(())
     }
 
@@ -841,15 +1057,18 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             if width == 0 {
                 continue;
             }
-            validate_external_identifier(name, "port")?;
+            let rtl_name = self.aliases.port(&self.block.name, name);
+            validate_external_identifier(rtl_name, "port")?;
             let data_type = self.declared_data_type(ir_type, sv_type)?;
             let signal = match port {
-                BlockPort::Inout(_) => self.file.add_inout(self.module, name, &data_type)?,
+                BlockPort::Inout(_) => self.file.add_inout(self.module, rtl_name, &data_type)?,
                 BlockPort::Output(_) => {
-                    self.file.add_logic_output(self.module, name, &data_type)?
+                    self.file
+                        .add_logic_output(self.module, rtl_name, &data_type)?
                 }
                 BlockPort::Input(_) | BlockPort::Clock(_) => {
-                    self.file.add_logic_input(self.module, name, &data_type)?
+                    self.file
+                        .add_logic_input(self.module, rtl_name, &data_type)?
                 }
             };
             self.ports.insert(name.to_owned(), signal);
@@ -1284,7 +1503,8 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
 
         let empty_bindings = BTreeMap::new();
         for instance in &self.block.instantiations {
-            validate_external_identifier(&instance.name, "instance")?;
+            let instance_name = self.aliases.instance(&self.block.name, &instance.name);
+            validate_external_identifier(instance_name, "instance")?;
             let mut instance_connections = self
                 .instance_connections
                 .remove(&instance.name)
@@ -1315,8 +1535,13 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 .collect::<Vec<_>>();
 
             let Some(module_name) = instance.rtl_module_name() else {
-                self.emit_external_instantiation(instance, &connections)?;
+                self.emit_external_instantiation(instance, instance_name, &connections)?;
                 continue;
+            };
+            let module_name = if instance.kind == InstantiationKind::Block {
+                self.aliases.module(module_name)
+            } else {
+                module_name
             };
             let (parameters, input_casts) = match &instance.kind {
                 InstantiationKind::BehavioralExternBlock {
@@ -1389,8 +1614,13 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             let names = connections
                 .iter()
                 .map(|(name, _)| {
+                    let name = if instance.kind == InstantiationKind::Block {
+                        self.aliases.port(&instance.block, name)
+                    } else {
+                        name.as_str()
+                    };
                     validate_external_identifier(name, "port")?;
-                    Ok(name.as_str())
+                    Ok(name)
                 })
                 .collect::<Result<Vec<_>, BlockCodegenError>>()?;
             let expressions = connections
@@ -1407,7 +1637,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             let parameter_expression_refs = parameter_expressions.iter().collect::<Vec<_>>();
             let handle = self.file.make_instantiation(
                 module_name,
-                &instance.name,
+                instance_name,
                 &parameter_names,
                 &parameter_expression_refs,
                 &names,
@@ -1422,6 +1652,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
     fn emit_external_instantiation(
         &mut self,
         instance: &xlsynth_pir::ir::Instantiation,
+        instance_name: &str,
         connections: &[(String, Expr)],
     ) -> Result<(), BlockCodegenError> {
         let foreign = self.package.get_fn(&instance.block).ok_or_else(|| {
@@ -1450,7 +1681,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             .iter()
             .map(|(name, value)| (name.as_str(), self.file.emit_expression(value)))
             .collect::<BTreeMap<_, _>>();
-        let template = substitute_external_template(template, &instance.name, &bindings)?;
+        let template = substitute_external_template(template, instance_name, &bindings)?;
         let statement = self.file.make_inline_verilog_statement(template.trim());
         self.file
             .add_member_inline_statement(self.module, statement);
@@ -1591,22 +1822,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
 
     /// Allocates a deterministic module-local identifier without collisions.
     pub(crate) fn unique_name(&mut self, requested: &str) -> String {
-        let mut base = sanitize_identifier(requested);
-        if self.names.insert(base.clone()) {
-            return base;
-        }
-        let mut index = 1usize;
-        loop {
-            let candidate = format!("{base}__{index}");
-            if self.names.insert(candidate.clone()) {
-                return candidate;
-            }
-            index += 1;
-            if index == usize::MAX {
-                base.push('_');
-                index = 1;
-            }
-        }
+        allocate_identifier(requested, |candidate| self.names.insert(candidate))
     }
 
     /// Declares a stable, indexable signal for one materialized IR node.
@@ -1941,6 +2157,26 @@ pub(crate) fn validate_external_identifier(
         )));
     }
     Ok(())
+}
+
+/// Reserves the first available legal spelling in the supplied namespace.
+fn allocate_identifier(requested: &str, mut reserve: impl FnMut(String) -> bool) -> String {
+    let mut base = sanitize_identifier(requested);
+    if reserve(base.clone()) {
+        return base;
+    }
+    let mut index = 1usize;
+    loop {
+        let candidate = format!("{base}__{index}");
+        if reserve(candidate.clone()) {
+            return candidate;
+        }
+        index += 1;
+        if index == usize::MAX {
+            base.push('_');
+            index = 1;
+        }
+    }
 }
 
 /// Produces a valid, deterministic SystemVerilog identifier from an IR name.
