@@ -16,7 +16,7 @@ includes the first four arguments, even when a buffer is unused.
 | Slot, in order | Pointer table | Direct |
 | --- | --- | --- |
 | Inputs | One `ptr` to a table of input addresses | One argument per input, in parameter order |
-| Result buffer | Always a `ptr` | A `ptr` only for results returned in memory |
+| Result buffer | Always a `ptr` | A `ptr` for memory results requiring a separate buffer |
 | Scratch | Always a `ptr` | A `ptr` for local temporaries or a callee that takes scratch |
 | Execution context | Always a `ptr` | A `ptr` for local events or a callee that takes a context |
 | Next state | A `ptr` for a stateful block | Same |
@@ -40,6 +40,19 @@ return one or two such output ports.
 A block with no result fields needs neither a return value nor a result
 pointer. All other direct results use the buffer, including a function's
 tuple result. A zero-sized result buffer may use a null pointer.
+
+## In-place array results
+
+A direct internal function or stateless block can return its single array
+result by overwriting an array argument with the same layout. Its ABI uses
+one `InPlaceBuffer` for the input and output. The callee schedules a
+single-use chain of indexed updates or in-place calls after all reads of the
+original array. A final select can leave the original array unchanged.
+
+The caller supplies exclusive initialized storage. It can pass a scratch
+array at its last read when no other argument aliases the array. Otherwise,
+it copies the input into a separate scratch slot first. Public entries and
+pointer-table calls keep separate input and output buffers.
 
 ## Choosing the convention
 

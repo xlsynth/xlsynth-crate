@@ -6,6 +6,7 @@
 //! caller walks the native arguments and returns in signature order. The
 //! builders construct both views together, before emitting any Cranelift IR.
 
+mod in_place_call;
 mod lowering;
 mod plan;
 #[cfg(test)]
@@ -13,6 +14,7 @@ mod tests;
 mod verify;
 
 use crate::{NativeValueLayout, ScalarLayout};
+pub(super) use in_place_call::InPlaceCall;
 pub(super) use lowering::EntryBuffers;
 pub(super) use plan::CallAbiBuilder;
 
@@ -97,6 +99,13 @@ pub(super) enum NativeArgument {
         layout: ScalarLayout,
     },
     InputBuffer(InputBuffer),
+    /// A direct call consumes this uniquely writable, initialized argument
+    /// and returns its result in the same storage.
+    InPlaceBuffer {
+        source: InputSource,
+        destination: OutputDestination,
+        requirements: BufferRequirements,
+    },
     InputTable(Vec<InputBuffer>),
     OutputBuffer {
         destination: OutputDestination,
@@ -212,6 +221,21 @@ impl CallAbi {
         }
     }
 
+    /// Which input must be provided in the result buffer, if any.
+    pub fn in_place_input(&self) -> Option<usize> {
+        let result = match self {
+            Self::Function(f) => f.result,
+            Self::Block(b) => *b.output_ports.first()?,
+        };
+        let OutputLocation::ByPointer(id) = result else {
+            return None;
+        };
+        match self.native().arguments[id.0] {
+            NativeArgument::InPlaceBuffer { source, .. } => Some(source.operand()),
+            _ => None,
+        }
+    }
+
     /// A state-only direct block has neither a return value nor a result
     /// buffer.
     pub fn uses_result_buffer(&self) -> bool {
@@ -226,7 +250,9 @@ impl NativeArgument {
     fn is_output(&self) -> bool {
         matches!(
             self,
-            Self::OutputBuffer { .. } | Self::PackedOutputBuffer { .. }
+            Self::OutputBuffer { .. }
+                | Self::PackedOutputBuffer { .. }
+                | Self::InPlaceBuffer { .. }
         )
     }
 }

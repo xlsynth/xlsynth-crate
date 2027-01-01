@@ -49,8 +49,24 @@ impl<'a> FusedOp<'a> {
         is_observable_effect_root(&self.node().payload)
     }
 
+    /// The callee and arguments for a direct invocation, in ABI order.
+    pub fn invoke(&self) -> Option<(&'a str, &'a [NodeRef])> {
+        match &self.node().payload {
+            NodePayload::Invoke { to_apply, operands } => Some((to_apply, operands)),
+            _ => None,
+        }
+    }
+
     pub fn callee_name(&self) -> Option<&'a str> {
         self.node().payload.callee_name()
+    }
+
+    /// A function argument or a block input port can supply an in-place buffer.
+    pub fn is_parameter(&self) -> bool {
+        matches!(
+            self.node().payload,
+            NodePayload::Param | NodePayload::InputPort { .. }
+        )
     }
 
     /// Inputs and constants have storage supplied outside the scratch pool.

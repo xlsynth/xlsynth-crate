@@ -51,8 +51,8 @@ impl Slots {
 /// Scratch addresses of local values and updates that consume their input.
 pub(super) struct Assignment {
     pub offsets: HashMap<NodeRef, usize>,
-    /// An in-place update uses this operand's address, including any projection
-    /// offset.
+    /// An in-place update or call uses this operand's address, including any
+    /// projection offset.
     pub reuse: HashMap<NodeRef, NodeRef>,
 }
 
