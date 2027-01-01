@@ -173,14 +173,19 @@ Inlining preserves register boundaries and copies assertions, coverage, and
 traces from helpers. Use an explicit external instantiation for a function
 marked `#[ffi_proto]`.
 
-Name collisions use double-underscore suffixes such as `add_3__1`.
-Emitted ports (including clocks), instance names, and assertion/coverage labels
-are fixed module-scope names. They are validated and reserved before any generated
-declarations; fixed-name collisions produce an error, while generated names are
-uniquified around them. Names can be reused in different modules. Omitted
-zero-bit ports and disabled assertions do not reserve names. Additional identifiers
-introduced inside raw foreign-function or register templates remain the template
-author's responsibility.
+The top module name, its ports (including the clock), and external module
+interfaces must be valid SystemVerilog identifiers. Codegen gives internal
+modules, child ports and instances legal names when needed. For example,
+an instance named `output` becomes `output_`. If a port and an instance
+share a name, the port keeps it and the instance gets a suffix such as
+`__1`. Omitted zero-width ports leave their names available.
+
+Assertion and coverage labels are fixed names within each module. Codegen
+legalizes dotted assertion paths introduced by inlining. Other invalid or
+conflicting labels produce an error. Generated signals avoid reserved names,
+and disabled assertions reserve no names. Identifiers introduced inside raw
+foreign-function or register templates remain the template author's
+responsibility.
 
 Dynamic array indexing clamps out-of-bounds indices by default. Set
 `assumed_in_bounds=true` on an index node to omit the guard for a proven-safe
