@@ -355,12 +355,10 @@ pub(super) fn plan_register_storage(
     ))
 }
 
-/// A local register's input and computed next value. A reset or independent
-/// whole-register port may replace the updated value at the final select.
+/// A local register's committed value and logical next value.
 struct RegisterValue {
     index: usize,
     old: NodeRef,
-    updated: NodeRef,
     result: NodeRef,
 }
 
@@ -375,7 +373,7 @@ fn plan_updates(
     for w in local {
         let ty = block.graph.get_node_ty(w.old);
         if matches!(ty, Type::Array(_) | Type::Bits(65..))
-            && w.old != w.updated
+            && w.old != w.result
             && NativeValueLayout::from_type(ty)?.byte_count() != 0
         {
             candidates.insert(w.old);
@@ -393,43 +391,22 @@ fn plan_updates(
     let (mut graph, initial) = FusedGraph::build(Body::Block(block))?;
     graph.candidates = candidates;
     let order = scheduler::schedule(&graph, initial)?;
-    let last = in_place_analysis::last_reads(&graph, &order);
-    let origins = in_place_analysis::register_chains(&graph, &order, &last);
+    let live = in_place_analysis::analyze_liveness(&graph, &order);
+    let chains = in_place_analysis::RegisterChains::find(&graph, &order, &live);
     let mut reuse = HashMap::new();
-    let mut replacements = HashMap::new();
     let mut fallback = Vec::new();
     for w in local {
         if !graph.is_register_candidate(w.old) {
             continue;
         }
-        // A whole replacement must itself be the last reader of the
-        // preceding version, including reads through borrowed views.
-        if graph.op(w.updated).in_place_update_operand().is_none()
-            || origins[w.updated.index] != Some(w.old)
-            || (w.result != w.updated && order[last[w.updated.index]] != w.result)
-        {
+        if chains.bind(w.old, w.result, &mut reuse) {
+            storage.in_place[w.index] = true;
+        } else {
             fallback.push((w.result, w.index));
-            continue;
         }
-        let mut n = w.updated;
-        while n != w.old {
-            if let Some(source) = graph.op(n).in_place_update_operand() {
-                reuse.insert(n, source);
-                n = source;
-            } else {
-                debug_assert_eq!(graph.reset_source(n), Some(w.old));
-                replacements.insert(n, w.old);
-                break;
-            }
-        }
-        if w.result != w.updated {
-            replacements.insert(w.result, w.old);
-        }
-        storage.in_place[w.index] = true;
     }
-    let mut schedule = graph.finish_schedule(order, last);
+    let mut schedule = graph.finish_schedule(order, live);
     schedule.reuse = reuse;
-    schedule.replacements = replacements;
     block.schedule = Some(schedule);
     for (n, index) in fallback {
         block
@@ -500,7 +477,6 @@ fn next_value(
             data
         };
     }
-    let updated = value;
     for w in whole {
         let data = samples[w.data];
         value = if let Some(enable) = w.enable {
@@ -528,7 +504,6 @@ fn next_value(
     RegisterValue {
         index,
         old,
-        updated,
         result: value,
     }
 }

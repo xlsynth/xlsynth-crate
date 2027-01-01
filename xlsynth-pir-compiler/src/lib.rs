@@ -2813,7 +2813,7 @@ fn lower_function(
                 scratch_plan,
             )
         };
-        let mut value = match &node.payload {
+        let value = match &node.payload {
             NodePayload::Param
             | NodePayload::InputPort { .. }
             | NodePayload::RegisterRead { .. } => {
@@ -3829,6 +3829,25 @@ fn lower_function(
                 pointer_type,
             )?,
             NodePayload::Sel {
+                selector, cases, ..
+            } if scratch_plan.reuse.contains_key(node_ref) => {
+                // A writable arm already holds the desired value on one path.
+                // Copy the other arm only when selected, never modifying it.
+                let source = scratch_plan.reuse[node_ref];
+                let held = usize::from(cases[1] == source);
+                debug_assert_eq!(cases[held], source);
+                let dest = address_value_for(&values, source)?;
+                let replacement = address_value_for(&values, cases[1 - held])?;
+                let predicate = scalar_value_for(builder, &mut values, *selector)?;
+                let changed = builder
+                    .ins()
+                    .icmp_imm(IntCC::NotEqual, predicate, held as i64);
+                emit_guarded_write(builder, Some(changed), |builder| {
+                    emit_memory_copy(builder, dest, replacement, layout.byte_count())
+                })?;
+                ComputedValue::Address(dest)
+            }
+            NodePayload::Sel {
                 selector,
                 cases,
                 default,
@@ -3937,24 +3956,6 @@ fn lower_function(
             }
             _ => return Err(unsupported_node(node)),
         };
-        // A register can be conditionally initialized before its first
-        // update or reset after its last. Redirect all later uses to the
-        // register itself, keeping the selected literal or input immutable.
-        if let Some(&old) = function
-            .block()
-            .and_then(|b| b.schedule.as_ref())
-            .and_then(|s| s.replacements.get(node_ref))
-        {
-            let dest = address_value_for(&values, old)?;
-            let ComputedValue::Address(src) = value else {
-                unreachable!("whole replacement must be memory backed")
-            };
-            let changed = builder.ins().icmp(IntCC::NotEqual, src, dest);
-            emit_guarded_write(builder, Some(changed), |builder| {
-                emit_memory_copy(builder, dest, src, layout.byte_count())
-            })?;
-            value = ComputedValue::Address(dest);
-        }
         // Store before releasing the producer or its backing storage. For
         // direct aggregate producers the first field is already populated.
         for (i, &store) in stores.iter().enumerate() {

@@ -82,7 +82,7 @@ fn track_storage(
     dag: &mut [Node],
     uses: &mut [Uses],
 ) -> Result<(), CompilerError> {
-    if graph.register_origin(n).is_some() {
+    if graph.is_register_candidate(n) {
         // A register can be overwritten, but never releases scratch space.
         storage[n.index] = Some(pos);
         return Ok(());
@@ -129,7 +129,11 @@ fn track_storage(
             }
             if let Some(source) = update
                 && let Some(owner) = storage[source.index]
-                && dag[owner].borrowed.is_empty()
+                // A two-way select can become a writable buffer if all its
+                // other readers retire first. Its arms remain live until
+                // analysis proves that we can actually consume one.
+                && (dag[owner].borrowed.is_empty()
+                    || !graph.op(source).overwrite_choices().is_empty())
             {
                 dag[pos].update_of = Some(owner);
                 dag[pos].copy_bytes = bytes;

@@ -1096,3 +1096,135 @@ top fn f(x: bits[8] id=1, i: bits[1] id=2, y: bits[8] id=3) -> (bits[8][2], bits
     }
     Ok(())
 }
+
+/// A row view taken before the select still has to see the original bytes
+/// after the patch. The predicate and index force the two reads to straddle it.
+#[test]
+fn borrowed_row_survives_conditional_overwrite() -> Result {
+    let ir = r#"package borrowed
+top fn f(x: bits[1] id=1, y: bits[1] id=2, i: bits[1] id=3) -> bits[1] {
+  row: bits[1][2] = array(x, y, id=4)
+  matrix: bits[1][2][2] = array(row, row, id=5)
+  old: bits[1][2] = array_index(matrix, indices=[i], id=6)
+  p: bits[1] = array_index(old, indices=[i], id=7)
+  image: bits[1][2][2] = literal(value=[[0, 0], [0, 0]], id=8)
+  selected: bits[1][2][2] = sel(p, cases=[matrix, image], id=9)
+  patch: bits[1][2][2] = array_update(selected, y, indices=[i, i], id=10)
+  j: bits[1] = array_index(patch, indices=[i, i], id=11)
+  ret previous: bits[1] = array_index(old, indices=[j], id=12)
+}"#;
+    let pkg = Parser::new(ir).parse_and_validate_package()?;
+    let body = Body::Function(pkg.get_top_fn().expect("test top"));
+    let planned = plan_reachable_functions(Some(&pkg), body)?;
+    assert!(planned.plans["f"].scratch_plan.reuse.is_empty());
+    let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
+    assert_eq!(compiler.run_u64(&[1, 0, 0])?, 1);
+    Ok(())
+}
+
+/// Reuse the wide temporary on the true arm. A select followed only by
+/// reads should still forward the selected address without a copy.
+#[test]
+fn conditional_overwrite_requires_a_writable_consumer() -> Result {
+    for (result, links) in [("patched", 2), ("selected", 0)] {
+        let ir = format!(
+            r#"package wide
+top fn f(x: bits[129] id=1, y: bits[129] id=2, p: bits[1] id=3, i: bits[8] id=4) -> bits[129] {{
+  tmp: bits[129] = not(x, id=5)
+  selected: bits[129] = sel(p, cases=[y, tmp], id=6)
+  data: bits[8] = literal(value=42, id=7)
+  patched: bits[129] = bit_slice_update(selected, i, data, id=8)
+  ret result: bits[129] = identity({result}, id=9)
+}}"#
+        );
+        let pkg = Parser::new(&ir).parse_and_validate_package()?;
+        let f = pkg.get_top_fn().expect("test top");
+        let body = Body::Function(f);
+        let plan = plan_reachable_functions(Some(&pkg), body)?;
+        assert_eq!(plan.plans["f"].scratch_plan.reuse.len(), links);
+        assert_eq!(plan.scratch_byte_count, 24);
+        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
+        for (p, i) in [(false, 63), (true, 127), (false, 200)] {
+            let args = [
+                IrValue::make_ubits(129, 123)?,
+                IrValue::make_ubits(129, 456)?,
+                IrValue::bool(p),
+                IrValue::make_ubits(8, i)?,
+            ];
+            assert_eq!(
+                compiler.run_ir_values(&args)?,
+                eval_fn_in_package_value(&pkg, f, &args)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The literal is read-only. Whichever arm is selected, a subsequent update
+/// can reuse the same two bytes allocated for the constructed array.
+#[test]
+fn scratch_update_reuses_the_writable_arm() -> Result {
+    let ir = r#"package scratch
+top fn f(x: bits[8] id=1, clear: bits[1] id=2, i: bits[1] id=3, j: bits[1] id=4) -> bits[8] {
+  tmp: bits[8][2] = array(x, x, id=5)
+  image: bits[8][2] = literal(value=[3, 7], id=6)
+  selected: bits[8][2] = sel(clear, cases=[tmp, image], id=7)
+  data: bits[8] = literal(value=42, id=8)
+  patched: bits[8][2] = array_update(selected, data, indices=[i], id=9)
+  ret result: bits[8] = array_index(patched, indices=[j], id=10)
+}"#;
+    let package = Parser::new(ir).parse_and_validate_package()?;
+    let code = PirFunctionCompiler::compile(package.get_top_fn().expect("top function"))?;
+    assert_eq!(code.scratch_byte_count(), 2);
+    for (clear, i, j, expected) in [
+        (false, false, true, 19),
+        (true, false, true, 7),
+        (true, true, false, 3),
+        (true, true, true, 42),
+    ] {
+        let actual = code.run_ir_values(&[
+            IrValue::make_ubits(8, 19)?,
+            IrValue::bool(clear),
+            IrValue::bool(i),
+            IrValue::bool(j),
+        ])?;
+        assert_eq!(actual, IrValue::make_ubits(8, expected)?);
+    }
+    Ok(())
+}
+
+/// Even though a select initially borrows two addresses, its update should
+/// wait for a reader of the selected row before taking the writable arm.
+#[test]
+fn schedule_selected_array_reader_before_patch() -> Result {
+    let ir = r#"package storage
+top fn f(x: bits[8][2] id=1, y: bits[8][2] id=2, i: bits[1] id=3, p: bits[1] id=4) -> (bits[8][2], bits[8][2][2]) {
+  tmp: bits[8][2][2] = array(x, y, id=5)
+  image: bits[8][2][2] = literal(value=[[0, 0], [0, 0]], id=6)
+  selected: bits[8][2][2] = sel(p, cases=[tmp, image], id=7)
+  patched: bits[8][2][2] = array_update(selected, y, indices=[i], id=8)
+  prior: bits[8][2] = array_index(selected, indices=[i], id=9)
+  a: bits[8] = array_index(prior, indices=[i], id=10)
+  copy: bits[8][2] = array(a, a, id=11)
+  ret both: (bits[8][2], bits[8][2][2]) = tuple(copy, patched, id=12)
+}"#;
+    let pkg = Parser::new(ir).parse_and_validate_package()?;
+    let f = pkg.get_top_fn().expect("test top");
+    let body = Body::Function(f);
+    let plan = plan_reachable_functions(Some(&pkg), body)?;
+    assert_eq!(plan.plans["f"].scratch_plan.reuse.len(), 2);
+    let code = PirFunctionCompiler::compile_body(Some(&pkg), body)?;
+    for p in [false, true] {
+        let args = [
+            IrValue::parse_typed("[bits[8]:1, bits[8]:2]")?,
+            IrValue::parse_typed("[bits[8]:3, bits[8]:4]")?,
+            IrValue::bool(false),
+            IrValue::bool(p),
+        ];
+        assert_eq!(
+            code.run_ir_values(&args)?,
+            eval_fn_in_package_value(&pkg, f, &args)
+        );
+    }
+    Ok(())
+}

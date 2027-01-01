@@ -140,9 +140,9 @@ reuse scratch. An array computed by a separate call and written to a
 parent register can still require a whole-array copy.
 
 Each retained instance receives a pointer to its own region of the
-mutable bank. A tick updates this bank directly. A conditional reset
-before an update copies the selected image into the register when needed.
-The image itself remains read-only.
+mutable bank. A tick updates this bank directly. Conditional whole-value writes,
+including resets, may occur before, between or after partial updates.
+A register with only whole-value writes stays in the ordinary banks.
 
 If the edge fails after executing code with in-place state, the continuation
 requires `restore(&snapshot)` before it can run again. A rejected input
@@ -237,6 +237,14 @@ store in either case. Both fixed and dynamic indices work. A skipped
 store preserves the old value. A separate destination still needs a copy
 of the source. Other uses of the old data remain live, and the guard
 does not suppress effects in the computation of the replacement.
+
+A two-way select can overwrite one arm with the other when a partial
+update needs writable storage. For example, an update of
+`if clear { zeros } else { tmp }` can keep using the buffer for `tmp`
+and copy the zeros only when clearing. This requires the last use of
+the writable arm, including all independent borrowed views. Read-only
+scratch selects still choose between pointers. Function inputs and shared
+literals can supply the replacement but cannot be overwritten.
 
 Functions and blocks use the same scheduler. Independent events leave
 fusion and scratch reuse enabled. Scalar reads load their values when

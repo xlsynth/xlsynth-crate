@@ -459,3 +459,94 @@ top block dut(clk: clock, i: bits[2], j: bits[2], d: bits[8], out: bits[8]) {{
     }
     Ok(())
 }
+
+/// A whole-array clear overrides a conditional row update. The register's
+/// own reset has even higher priority, including after a discarded settle.
+#[test]
+fn clear_after_enabled_update_obeys_register_reset() -> Result<(), Box<dyn std::error::Error>> {
+    for (arms, clear_high) in [("held, zeros", true), ("zeros, held", false)] {
+        let ir = format!(
+            r#"package clear
+top block dut(clk: clock, rst: bits[1], clear: bits[1], en: bits[1], i: bits[1], d: bits[8]) {{
+  #![reset(port="rst", asynchronous=false, active_low=false)]
+  reg taps(bits[8][2], reset_value=[5, 6])
+  rst: bits[1] = input_port(name=rst, id=1)
+  clear: bits[1] = input_port(name=clear, id=2)
+  en: bits[1] = input_port(name=en, id=3)
+  i: bits[1] = input_port(name=i, id=4)
+  d: bits[8] = input_port(name=d, id=5)
+  old: bits[8][2] = register_read(register=taps, id=6)
+  updated: bits[8][2] = array_update(old, d, indices=[i], id=7)
+  held: bits[8][2] = sel(en, cases=[old, updated], id=8)
+  zeros: bits[8][2] = literal(value=[0, 0], id=9)
+  next: bits[8][2] = sel(clear, cases=[{arms}], id=10)
+  write: () = register_write(next, register=taps, reset=rst, id=11)
+}}"#
+        );
+        let package = Parser::new(&ir).parse_and_validate_package()?;
+        let code = CompiledBlock::compile(&package, "dut")?;
+        assert_eq!(code.storage.in_place, [true]);
+        assert_eq!(code.compiler.scratch_byte_count(), 0);
+        let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+        for (rst, clear, enable, expected) in [
+            (true, true, true, "[bits[8]:5, bits[8]:6]"),
+            (false, false, false, "[bits[8]:5, bits[8]:6]"),
+            (false, false, true, "[bits[8]:5, bits[8]:42]"),
+            (false, true, true, "[bits[8]:0, bits[8]:0]"),
+            (false, false, true, "[bits[8]:0, bits[8]:42]"),
+        ] {
+            let mut inputs = [
+                IrValue::bool(rst),
+                IrValue::bool(clear != clear_high),
+                IrValue::bool(enable),
+                IrValue::bool(true),
+                IrValue::make_ubits(8, 42)?,
+            ];
+            let before = sim.snapshot()?;
+            sim.settle(&inputs)?;
+            inputs[1] = IrValue::bool(clear == clear_high);
+            sim.settle(&inputs)?;
+            assert_eq!(sim.snapshot()?.values(), before.values());
+            sim.commit()?;
+            assert_eq!(sim.snapshot()?.values(), &[IrValue::parse_typed(expected)?]);
+        }
+    }
+    Ok(())
+}
+
+/// The read address depends on the selected value, so the intermediate
+/// array must survive the clear even when the register itself is dead.
+#[test]
+fn clear_preserves_an_intermediate_with_a_later_reader() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package live
+top block dut(clk: clock, clear: bits[1], i: bits[1], d: bits[8], out: bits[8]) {
+  reg mem(bits[8][2])
+  clear: bits[1] = input_port(name=clear, id=1)
+  i: bits[1] = input_port(name=i, id=2)
+  d: bits[8] = input_port(name=d, id=3)
+  old: bits[8][2] = register_read(register=mem, id=4)
+  updated: bits[8][2] = array_update(old, d, indices=[i], id=5)
+  zeros: bits[8][2] = literal(value=[0, 0], id=6)
+  next: bits[8][2] = sel(clear, cases=[updated, zeros], id=7)
+  value: bits[8] = array_index(next, indices=[i], id=8)
+  addr: bits[1] = bit_slice(value, start=0, width=1, id=9)
+  prior: bits[8] = array_index(updated, indices=[addr], id=10)
+  write: () = register_write(next, register=mem, id=11)
+  out: () = output_port(prior, name=out, id=12)
+}"#;
+    let package = Parser::new(ir).parse_and_validate_package()?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    assert_eq!(code.storage.in_place, [false]);
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    sim.tick(&[
+        IrValue::bool(true),
+        IrValue::bool(false),
+        IrValue::make_ubits(8, 37)?,
+    ])?;
+    assert_eq!(sim.output(0)?, IrValue::make_ubits(8, 37)?);
+    assert_eq!(
+        sim.snapshot()?.values(),
+        &[IrValue::parse_typed("[bits[8]:0, bits[8]:0]")?]
+    );
+    Ok(())
+}
