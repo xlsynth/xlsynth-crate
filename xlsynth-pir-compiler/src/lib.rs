@@ -3537,35 +3537,25 @@ fn lower_function(
                             scratch_plan,
                         )?
                     };
-                    if let Some(enabled) = guard {
-                        // The disabled result is the original value. Only a
-                        // separate destination needs an initial copy.
-                        if destination != input {
-                            emit_memory_copy(builder, destination, input, layout.byte_count())?;
-                        }
-                        let valid = builder.ins().band(enabled, offset.in_bounds);
-                        emit_guarded_write(builder, valid, |builder| {
-                            lower_in_place_bit_slice_update(
-                                builder,
-                                destination,
-                                *wide,
-                                offset,
-                                update,
-                                &update_layout,
-                                /* checked_start= */ true,
-                            )
-                        })?;
-                    } else {
+                    // A disabled or out-of-range write leaves the original
+                    // value intact, even when the result has its own buffer.
+                    if destination != input {
+                        emit_memory_copy(builder, destination, input, wide.byte_count())?;
+                    }
+                    let valid = match guard {
+                        Some(enabled) => builder.ins().band(enabled, offset.in_bounds),
+                        None => offset.in_bounds,
+                    };
+                    emit_guarded_write(builder, valid, |builder| {
                         lower_wide_bit_slice_update(
                             builder,
                             destination,
-                            input,
                             *wide,
-                            offset,
+                            offset.low_bits,
                             update,
                             &update_layout,
-                        )?;
-                    }
+                        )
+                    })?;
                     ComputedValue::Address(destination)
                 } else {
                     let scalar = require_scalar_layout(&layout)?;
@@ -5086,17 +5076,17 @@ fn emit_guarded_write(
     Ok(())
 }
 
-/// Only visit the words spanned by the patch and its possible spill.
+/// The destination already holds the original value and the start is in
+/// bounds. Visit only the words spanned by the update and its possible spill.
 /// Read all replacement words first because the replacement can be a view
 /// of the same scratch allocation, including a deferred scalar load.
-fn lower_in_place_bit_slice_update(
+fn lower_wide_bit_slice_update(
     builder: &mut FunctionBuilder<'_>,
-    input: Value,
+    destination: Value,
     layout: WideBitsLayout,
-    offset: DynamicBitOffset,
+    start: Value,
     update: ComputedValue,
     update_layout: &NativeValueLayout,
-    checked_start: bool,
 ) -> Result<(), CompilerError> {
     let width = bits_bit_count(update_layout)?.min(layout.bit_count);
     if width == 0 {
@@ -5105,12 +5095,8 @@ fn lower_in_place_bit_slice_update(
     let words = (0..width.div_ceil(LIMB_BITS))
         .map(|i| load_raw_bits_limb(builder, update.clone(), update_layout, i))
         .collect::<Result<Vec<_>, _>>()?;
-    let first = builder
-        .ins()
-        .ushr_imm(offset.low_bits, i64::from(LIMB_SHIFT));
-    let shift = builder
-        .ins()
-        .band_imm(offset.low_bits, (LIMB_BITS - 1) as i64);
+    let first = builder.ins().ushr_imm(start, i64::from(LIMB_SHIFT));
+    let shift = builder.ins().band_imm(start, (LIMB_BITS - 1) as i64);
     let aligned = builder.ins().icmp_imm(IntCC::Equal, shift, 0);
     let spill_shift = builder.ins().irsub_imm(shift, LIMB_BITS as i64);
     let zero = builder.ins().iconst(types::I64, 0);
@@ -5132,22 +5118,19 @@ fn lower_in_place_bit_slice_update(
         // An out-of-range word must neither address past the allocation nor
         // modify its contents. Also preserve padding on a partial last word.
         let index = builder.ins().iadd_imm(first, i as i64);
-        // A guarded write has already checked its first word. Further
-        // words can still extend beyond the end of the value.
-        let (index, mut write) = if checked_start && i == 0 {
+        let (index, mut write) = if i == 0 {
             (index, write)
         } else {
             let valid =
                 builder
                     .ins()
                     .icmp_imm(IntCC::UnsignedLessThan, index, layout.limb_count as i64);
-            let valid = if checked_start {
-                valid
-            } else {
-                builder.ins().band(valid, offset.in_bounds)
-            };
+            // A clipped word has a zero mask. Wrap once into the untouched
+            // prefix so these no-op stores do not all serialize on word zero.
+            // Both the starting word and i are below the limb count.
+            let wrapped = builder.ins().iadd_imm(index, -(layout.limb_count as i64));
             (
-                builder.ins().select(valid, index, zero),
+                builder.ins().select(valid, index, wrapped),
                 builder.ins().select(valid, write, zero),
             )
         };
@@ -5158,93 +5141,18 @@ fn lower_in_place_bit_slice_update(
             let clipped = builder.ins().band_imm(write, layout.high_mask() as i64);
             write = builder.ins().select(last, clipped, write);
         }
-        let pointer_type = builder.func.dfg.value_type(input);
+        let pointer_type = builder.func.dfg.value_type(destination);
         let index = if pointer_type == types::I64 {
             index
         } else {
             builder.ins().ireduce(pointer_type, index)
         };
-        let target = array_element_pointer_from_address_index(builder, input, index, LIMB_BITS / 8);
+        let target =
+            array_element_pointer_from_address_index(builder, destination, index, LIMB_BITS / 8);
         let old = load_wide_limb(builder, target, 0);
         let merged = builder.ins().bitselect(write, data, old);
         builder.ins().store(MemFlags::new(), merged, target, 0);
 
-        let high = builder.ins().ushr(word, spill_shift);
-        let high_mask = builder.ins().ushr(mask, spill_shift);
-        spill = builder.ins().select(aligned, zero, high);
-        spill_mask = builder.ins().select(aligned, zero, high_mask);
-    }
-    Ok(())
-}
-
-/// Shift the update and its write mask together. Each destination word gets
-/// the low part of one update word and the spill from the preceding word.
-fn lower_wide_bit_slice_update(
-    builder: &mut FunctionBuilder<'_>,
-    destination: Value,
-    input: Value,
-    layout: WideBitsLayout,
-    offset: DynamicBitOffset,
-    update: ComputedValue,
-    update_layout: &NativeValueLayout,
-) -> Result<(), CompilerError> {
-    if input == destination {
-        return lower_in_place_bit_slice_update(
-            builder,
-            input,
-            layout,
-            offset,
-            update,
-            update_layout,
-            /* checked_start= */ false,
-        );
-    }
-    let width = bits_bit_count(update_layout)?;
-    let full_words = (width / LIMB_BITS) as i64;
-    let first = builder
-        .ins()
-        .ushr_imm(offset.low_bits, i64::from(LIMB_SHIFT));
-    let shift = builder
-        .ins()
-        .band_imm(offset.low_bits, (LIMB_BITS - 1) as i64);
-    let aligned = builder.ins().icmp_imm(IntCC::Equal, shift, 0);
-    let spill_shift = builder.ins().irsub_imm(shift, LIMB_BITS as i64);
-    let zero = builder.ins().iconst(types::I64, 0);
-    let ones = builder.ins().iconst(types::I64, -1);
-    let tail = builder
-        .ins()
-        .iconst(types::I64, ((1u64 << (width % LIMB_BITS)) - 1) as i64);
-    let mut spill = zero;
-    let mut spill_mask = zero;
-    for i in 0..layout.limb_count {
-        // Indices before the first word wrap to a large unsigned value.
-        let index = builder.ins().irsub_imm(first, i as i64);
-        let word = load_dynamic_zero_limb(
-            builder,
-            update.clone(),
-            update_layout,
-            index,
-            offset.in_bounds,
-        )?;
-        // The update covers full words and at most one partial word.
-        let full = builder
-            .ins()
-            .icmp_imm(IntCC::UnsignedLessThan, index, full_words);
-        let last = builder.ins().icmp_imm(IntCC::Equal, index, full_words);
-        let mask = builder.ins().select(last, tail, zero);
-        let mask = builder.ins().select(full, ones, mask);
-        let mask = builder.ins().select(offset.in_bounds, mask, zero);
-
-        let data = builder.ins().ishl(word, shift);
-        let write = builder.ins().ishl(mask, shift);
-        let data = builder.ins().bor(data, spill);
-        let write = builder.ins().bor(write, spill_mask);
-        let old = load_wide_limb(builder, input, i);
-        let merged = builder.ins().bitselect(write, data, old);
-        store_wide_limb(builder, destination, layout, i, merged);
-
-        // A shift by LIMB_BITS wraps to zero in Cranelift. An aligned
-        // update must leave no spill for the next word.
         let high = builder.ins().ushr(word, spill_shift);
         let high_mask = builder.ins().ushr(mask, spill_shift);
         spill = builder.ins().select(aligned, zero, high);
