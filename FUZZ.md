@@ -53,22 +53,25 @@ targets are all disabled. Cargo skips ignored tests by default. The
 `external-yosys` feature lets the codegen preflight tests check startup errors
 in the mapping binaries without running a mapping campaign.
 
-The separate Fuzz Smoke Test job uses the runner's default mode. It requires
-cargo-fuzz and keeps its instrumented builds in `target/fuzz-ci`.
+The Fuzz Smoke Test job builds the instrumented targets with cargo-fuzz.
+To reproduce its build and run settings with system Bitwuzla installed, run
 
 ```shell
-python3 scripts/run_all_fuzz_tests.py --target-dir target/fuzz-ci
+python3 scripts/run_all_fuzz_tests.py --target-dir target/fuzz-ci \
+  --features with-bitwuzla-system,ci-smoke --fuzz-bin-args=-max_total_time=5
 ```
 
-The runner builds fuzz packages sequentially so Cargo can reuse compatible
-dependencies across packages. Each package retains its own manifest and
-lockfile, and individual `cargo fuzz` commands are unchanged.
+The runner builds packages sequentially into a shared target directory.
+The optional `ci-smoke` feature aligns dependency features through
+[`xlsynth-fuzz-deps`](scripts/fuzz/deps/Cargo.toml) so Cargo can reuse
+the same compiled libraries across workspaces. This includes a single
+`xlsynth-prover` build with system Bitwuzla and the synthetic task used by
+the scheduler fuzzer. Forward `ci-smoke` to any fuzz libraries used as
+dependencies as well. Each package keeps its own manifest and lockfile.
 
-`--features` selects common features (default: `with-bitwuzla-system`), forwarded
-to each fuzz package that declares them. A package's prebuild and subsequent runs
-use identical flags. Fuzz manifests align solver forwarding
-where applicable, but different transitive feature sets may still require
-separate compiled variants. Unknown features are errors. Targets whose
+The runner forwards each requested feature to the packages that declare it
+and uses the same flags for building and running. The default feature list
+remains `with-bitwuzla-system`. Unknown features are errors. Targets whose
 `required-features` are not enabled are reported as excluded, as are the existing
 default-excluded external ABC and Yosys targets.
 

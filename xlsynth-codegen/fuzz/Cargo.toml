@@ -138,6 +138,7 @@ doc = false
 required-features = ["external-yosys"]
 
 [features]
+ci-smoke = ["xlsynth-fuzz-deps/ci-smoke", "xlsynth-g8r-fuzz/ci-smoke"]
 default = []
 with-bitwuzla-system = ["xlsynth-g8r-fuzz/with-bitwuzla-system"]
 external-yosys = []
