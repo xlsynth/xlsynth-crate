@@ -108,7 +108,7 @@ pub(super) fn schedule(
         if track_storage
             && matches!(node.ty, Type::Array(_))
             && last[n.index].pos < order.len()
-            && !graph.body.has_destination(n)
+            && !graph.has_destination(n)
         {
             let layout = NativeValueLayout::from_type(&node.ty)?;
             if needs_materialized_destination(node, &layout)
@@ -122,8 +122,8 @@ pub(super) fn schedule(
         }
         if track_storage
             && let Some(source) = update_source(node)
-            && !graph.body.has_destination(n)
-            && !graph.body.has_destination(source)
+            && !graph.has_destination(n)
+            && !graph.has_destination(source)
             // Delaying writes through borrowed wide views can extend many
             // live ranges even when the underlying register cannot be reused.
             && (!matches!(node.payload, NodePayload::BitSliceUpdate { .. })
@@ -189,18 +189,17 @@ pub(super) fn schedule(
         }
     }
     for (pos, usage) in uses.iter().enumerate() {
-        if usage.scalar && (usage.count != 0 || Some(order[pos]) == graph.body.return_node()) {
+        if usage.scalar && (usage.count != 0 || Some(order[pos]) == graph.return_node()) {
             dag[pos].scalar_gain -= 1;
         }
         if usage.count == 1 {
             let user = usage.readers_xor;
             dag[user].credit_last_use(usage);
-            // A fused write may become ready long before its sibling
-            // fields. Build it just before its sole result constructor so
-            // independent results can share a temporary array slot.
+            // Delay an array update whose only reader constructs a result.
+            // Its scratch slot can then serve other fields first.
             if usage.bytes != 0
-                && graph.op(order[pos]).is_fused()
-                && graph.body.has_destination(order[user])
+                && update_source(graph.get_node(order[pos])).is_some()
+                && graph.has_destination(order[user])
                 && matches!(
                     graph.get_node(order[user]).payload,
                     NodePayload::Tuple(_) | NodePayload::Array(_)
@@ -248,7 +247,7 @@ pub(super) fn schedule(
     if result.len() != order.len() {
         return Err(CompilerError::InvalidFunction(format!(
             "function '{}' contains a dependency cycle",
-            graph.body.name
+            graph.name()
         )));
     }
     Ok(result)

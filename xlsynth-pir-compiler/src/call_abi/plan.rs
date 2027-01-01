@@ -11,7 +11,7 @@ use super::{
     InputLocation, InputSource, NativeArgument, NativeCallAbi, NativeReturn, OutputDestination,
     OutputField, OutputLocation, RegisterBufferLayout, RegisterField, RegisterStorage,
 };
-use crate::{Body, NativeValueLayout, PlannedFunction, block::LoweredBlock};
+use crate::{FusedGraph, NativeValueLayout, PlannedFunction, block::LoweredBlock};
 
 /// Hidden arguments forwarded through direct calls. A table call always
 /// needs both, even if the callee does not access either pointer.
@@ -33,7 +33,7 @@ impl Convention {
 
     /// A direct caller forwards any buffers needed by its transitive callees.
     fn internal(
-        body: Body<'_>,
+        graph: &FusedGraph<'_>,
         order: &[NodeRef],
         callees: &HashMap<String, PlannedFunction<'_>>,
         scratch: BufferRequirements,
@@ -46,7 +46,7 @@ impl Convention {
             context: has_events,
         };
         for &node in order {
-            let target = match &body.get_node(node).payload {
+            let target = match &graph.get_node(node).payload {
                 NodePayload::Invoke { to_apply, .. }
                 | NodePayload::Map { to_apply, .. }
                 | NodePayload::CountedFor { body: to_apply, .. } => to_apply,
@@ -70,7 +70,7 @@ impl Convention {
 /// The layouts available when choosing a signature. The finished ABI owns
 /// its locations and never needs the original graph to interpret them.
 pub(crate) struct CallAbiBuilder<'a> {
-    pub body: Body<'a>,
+    pub graph: &'a FusedGraph<'a>,
     pub params: &'a [NativeValueLayout],
     pub result: &'a NativeValueLayout,
     /// All callees share the same base. Their offsets refer to the prefix
@@ -95,26 +95,21 @@ impl CallAbiBuilder<'_> {
         needs_scratch: bool,
         has_events: bool,
     ) -> CallAbi {
-        let convention = if pointer_table_target
-            || self.params.len() > 64
-            || self
-                .body
-                .as_function()
-                .is_some_and(|f| f.ffi_proto().is_some())
-        {
-            Convention::table(self.scratch)
-        } else {
-            Convention::internal(
-                self.body,
-                order,
-                callees,
-                self.scratch,
-                needs_scratch,
-                has_events,
-            )
-        };
+        let convention =
+            if pointer_table_target || self.params.len() > 64 || self.graph.is_ffi_function() {
+                Convention::table(self.scratch)
+            } else {
+                Convention::internal(
+                    self.graph,
+                    order,
+                    callees,
+                    self.scratch,
+                    needs_scratch,
+                    has_events,
+                )
+            };
         let mut abi = self.build(convention);
-        if let (Body::Block(block), CallAbi::Block(callee)) = (self.body, &mut abi)
+        if let (Some(block), CallAbi::Block(callee)) = (self.graph.block(), &mut abi)
             && !block.events.offsets.is_empty()
         {
             callee.native.push(NativeArgument::EventBase);
@@ -124,11 +119,9 @@ impl CallAbiBuilder<'_> {
 
     /// Bind logical values to the selected native calling convention.
     fn build(&self, convention: Convention) -> CallAbi {
-        match self.body {
-            Body::Function(_) => {
-                CallAbi::Function(build_function_abi(self.params, self.result, convention))
-            }
-            Body::Block(block) => CallAbi::Block(build_block_abi(block, convention)),
+        match self.graph.block() {
+            None => CallAbi::Function(build_function_abi(self.params, self.result, convention)),
+            Some(block) => CallAbi::Block(build_block_abi(block, convention)),
         }
     }
 }

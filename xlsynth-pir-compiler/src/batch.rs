@@ -128,10 +128,10 @@ impl Kernels {
             let callee = &planned.plans[body];
             // The column emitter expects each scheduled result to use
             // its original PIR operands.
-            let Some(function) = callee.graph.body.as_function() else {
+            let Some(function) = callee.graph.unfused_function() else {
                 continue;
             };
-            if callee.graph.has_fusions() || !is_batch_eligible(function) {
+            if !is_batch_eligible(function) {
                 continue;
             }
             let (id, mut context) = kernel(module, callee)?;

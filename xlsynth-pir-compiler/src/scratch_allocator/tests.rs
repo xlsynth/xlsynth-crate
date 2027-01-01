@@ -636,7 +636,7 @@ top fn f(x: bits[8] id=1, i: bits[8] id=2, p: bits[1] id=3, q: bits[1] id=4) -> 
             for &n in &plan.order {
                 let id = body.get_node(n).text_id;
                 assert!(!matches!(id, 8 | 10 | 13 | 14), "unfused node {id}");
-                assert_eq!(plan.graph.op(n).is_fused(), matches!(id, 9 | 11));
+                assert_eq!(plan.graph.guard(n).is_some(), matches!(id, 9 | 11));
                 // Every effective operand, including the predicate, must
                 // precede its user. Neither spelling needs the hold read.
                 let args = plan.graph.operands(n);
@@ -740,7 +740,7 @@ top fn f(x: bits[8] id=1, y: bits[8] id=2, i: bits[8] id=3, j: bits[8] id=4, p: 
     let body = Body::Function(f);
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     let plan = &planned.plans["f"];
-    assert!(plan.order.iter().all(|&n| !plan.graph.op(n).is_fused()));
+    assert!(plan.order.iter().all(|&n| plan.graph.guard(n).is_none()));
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
     for p in [false, true] {
         let args = [
@@ -780,7 +780,7 @@ top fn f(x: bits[8] id=1, p: bits[1] id=2) -> (bits[8], bits[8][2]) {
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::Interpreter)?;
     let plan = &planned.plans["f"];
     assert!(plan.order.iter().any(|&n| body.get_node(n).text_id == 5));
-    assert!(plan.order.iter().any(|&n| plan.graph.op(n).is_fused()));
+    assert!(plan.order.iter().any(|&n| plan.graph.guard(n).is_some()));
     assert!(plan.scratch_plan.reuse.is_empty());
     let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::Interpreter)?;
     for p in [false, true] {
@@ -809,7 +809,7 @@ top fn f(x: bits[137] id=1, i: bits[65] id=2, p: bits[1] id=3, v: bits[71] id=4)
     let body = Body::Function(f);
     let planned = plan_reachable_functions(Some(&pkg), body, NodeSchedule::PressureAware)?;
     let plan = &planned.plans["f"];
-    assert!(plan.graph.op(f.ret_node_ref.unwrap()).is_fused());
+    assert!(plan.graph.guard(f.ret_node_ref.unwrap()).is_some());
     assert_eq!(planned.scratch_byte_count, 0);
     let compiler =
         PirFunctionCompiler::compile_body(Some(&pkg), body, NodeSchedule::PressureAware)?;
@@ -833,6 +833,44 @@ top fn f(x: bits[137] id=1, i: bits[65] id=2, p: bits[1] id=3, v: bits[71] id=4)
                 compiler.run_ir_values(&args)?,
                 eval_fn_in_package_value(&pkg, f, &args),
                 "p={p}, start={start}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Delay an unguarded update until its sibling field has consumed the
+/// deferred load from its temporary row. Both arrays can share a slot.
+#[test]
+fn output_row_waits_for_a_temporary_row_to_die() -> Result {
+    let ir = r#"package storage
+top fn f(x: bits[8] id=1, i: bits[1] id=2, y: bits[8] id=3) -> (bits[8][2], bits[8]) {
+  initial: bits[8][2] = literal(value=[0, 0], id=4)
+  row: bits[8][2] = array_update(initial, x, indices=[i], id=5)
+  temporary: bits[8][2] = array(x, y, id=6)
+  item: bits[8] = array_index(temporary, indices=[i], id=7)
+  inverted: bits[8] = not(item, id=8)
+  ret pair: (bits[8][2], bits[8]) = tuple(row, inverted, id=9)
+}"#;
+    let pkg = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let f = pkg.get_top_fn().expect("test top");
+    let body = Body::Function(f);
+    for schedule in [NodeSchedule::Interpreter, NodeSchedule::PressureAware] {
+        let planned = plan_reachable_functions(Some(&pkg), body, schedule)?;
+        assert!(!planned.plans["f"].graph.has_fusions());
+        assert_eq!(planned.scratch_byte_count, 2);
+        let compiler = PirFunctionCompiler::compile_body(Some(&pkg), body, schedule)?;
+        for i in [false, true] {
+            let args = [
+                IrValue::make_ubits(8, 17)?,
+                IrValue::bool(i),
+                IrValue::make_ubits(8, 29)?,
+            ];
+            assert_eq!(
+                compiler.run_ir_values(&args)?,
+                eval_fn_in_package_value(&pkg, f, &args)
             );
         }
     }

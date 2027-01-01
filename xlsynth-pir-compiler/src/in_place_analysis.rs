@@ -54,7 +54,7 @@ pub(super) fn borrowed_operands(node: &Node) -> Vec<NodeRef> {
 /// instead of enumerating all possible storage owners of every value.
 pub(super) fn last_reads(graph: &FusedGraph<'_>, order: &[NodeRef]) -> Vec<LastRead> {
     let mut last = vec![LastRead::default(); graph.len()];
-    if let Some(ret) = graph.body.return_node() {
+    if let Some(ret) = graph.return_node() {
         // Blocks store each result immediately. A function loads its return
         // value after all scheduled effects and computations.
         last[ret.index] = LastRead::at(order.len());
@@ -129,8 +129,8 @@ pub(super) fn analyze(
                 // call.
                 last[n.index] = LastRead::at(pos);
             }
-        } else if graph.body.has_destination(n) || !needs_materialized_destination(node, &layout) {
-            if !graph.body.has_destination(n) && layout.is_memory_backed() {
+        } else if graph.has_destination(n) || !needs_materialized_destination(node, &layout) {
+            if !graph.has_destination(n) && layout.is_memory_backed() {
                 owners[n.index] = view_owner(&node.payload, &owners);
             }
             continue;
