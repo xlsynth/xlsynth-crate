@@ -2,7 +2,7 @@
 
 Use the [component catalog](README.md) to find a block or function. This guide describes how the ports behave, what callers must guarantee and which properties the [tests](tests) check. Some ports cover only a subset of the RTL parameters. The [FIFO staging buffer](#fifo-staging-buffer) intentionally differs from Bedrock to preserve word order.
 
-- [Arbitration](#arbitration) · [Flow registers and buffers](#flow-registers-and-buffers) · [Flow width conversion](#flow-width-conversion) · [Flow multiplexers](#flow-multiplexers) · [Flow crossbars](#flow-crossbars) · [Credits](#credits)
+- [Arbitration](#arbitration) · [Flow registers and buffers](#flow-registers-and-buffers) · [Flow width conversion](#flow-width-conversion) · [Flow demultiplexers](#flow-demultiplexers) · [Flow multiplexers](#flow-multiplexers) · [Flow crossbars](#flow-crossbars) · [Credits](#credits)
 - [FIFOs](#fifos) · [RAM](#ram) · [CSR routing](#csr-routing) · [CSR memory interface](#csr-memory-interface) · [Trackers](#trackers)
 - [Counters and delays](#counters-and-delays) · [Error detection and correction](#error-detection-and-correction) · [Combinational DSLX ports](#combinational-dslx-ports)
 - [Four-state RTL comparisons](#comparing-dslx-routines-with-four-state-rtl) · [Migrating reset-taking DSLX calls](#migrating-reset-taking-dslx-calls)
@@ -141,6 +141,17 @@ On a packet's final word, `push_last_dont_care_count` tells the serializer to sk
 The [DSLX contracts](tests/flow_serdes_contract.x) and [BX invariants](tests/flow_serdes_invariant.bx) check each direction independently. The [round-trip proof](tests/flow_serdes_roundtrip.bx) connects the blocks directly with matching widths and order. Both BX proofs cover ratios 1, 3 and 4 in both orders. Under arbitrary downstream stalls, the two wide handshakes coincide and the reconstructed word preserves every meaningful bit, metadata and packet boundary.
 
 **Idle ready is different on the two sides.** The serializer computes `push_ready` from the slice index, downstream readiness, `push_last` and the count, even when `push_valid` is low. The [`prove_validity!` checks](tests/flow_serdes_validity.bx) let all idle payload fields vary and compare serializer readiness only on valid offers. With last and count held equal, even idle readiness is independent of data and metadata. Deserializer readiness agrees unconditionally after reset.
+
+## Flow demultiplexers
+
+[`br_flow_demux_select_unstable<N, W>`](modules/flow_demux_select_unstable_block.bx) and [`br_flow_demux_select<N, W>`](modules/flow_demux_select_block.bx) route one input to the output named by `select`. **Only the selected destination determines `push_ready`**, even when the input is idle. The lane count `N` and word width `W` must be positive and both default to one.
+
+- The [live demux](modules/flow_demux_select_unstable.x) broadcasts the word to every lane, routes valid only to the selected lane and returns that lane's `pop_ready`. **Unstable** means changing `select` during a stall can withdraw valid from one output and offer the word to another. [Bedrock's default checks](https://github.com/xlsynth/bedrock-rtl/blob/fb18567dcf4c422df9fec927afa8004f35619867/flow/rtl/br_flow_demux_select_unstable.sv) require the producer to hold valid, data and selection until acceptance.
+- The [registered demux](modules/flow_demux_select.x) feeds the same routing logic into one [forward register](modules/flow_reg_fwd.x) per output. An empty lane can accept a word even when its consumer stalls. Later selections cannot move that word. Any number of lanes can pop together, and the selected lane can refill on the same edge. Synchronous reset clears all valid bits but does not suppress an enabled payload write.
+
+In the [clocked example](tests/flow_demux_select_test.bx), all three registers fill. Popping lane one does not unblock a push to lane zero. On the next edge, lanes zero and two pop together and only lane zero takes a replacement.
+
+Keep `select < N` when `push_valid` is high. The index has `max(1, ceil(log2(N)))` bits. A single lane ignores it. For multiple lanes, a spare code admits nothing and does not prevent buffered words from draining. BX returns false for the undefined Bedrock ready read. The [DSLX contracts](tests/flow_demux_select_contract.x) and [BX invariants](tests/flow_demux_select_invariant.bx) check these cases.
 
 ## Flow multiplexers
 

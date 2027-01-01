@@ -150,6 +150,12 @@ library_sources! {
         FLOW_BURST_MUX_RR_STABLE_DSLX, flow_burst_mux_rr_stable_path;
     "flow_burst_mux_rr_stable_block.bx" =>
         FLOW_BURST_MUX_RR_STABLE_BLOCK_BX, flow_burst_mux_rr_stable_block_path;
+    "flow_demux_select.x" => FLOW_DEMUX_SELECT_DSLX, flow_demux_select_path;
+    "flow_demux_select_block.bx" => FLOW_DEMUX_SELECT_BLOCK_BX, flow_demux_select_block_path;
+    "flow_demux_select_unstable.x" =>
+        FLOW_DEMUX_SELECT_UNSTABLE_DSLX, flow_demux_select_unstable_path;
+    "flow_demux_select_unstable_block.bx" =>
+        FLOW_DEMUX_SELECT_UNSTABLE_BLOCK_BX, flow_demux_select_unstable_block_path;
     "flow_deserializer.x" => FLOW_DESERIALIZER_DSLX, flow_deserializer_path;
     "flow_deserializer_block.bx" => FLOW_DESERIALIZER_BLOCK_BX, flow_deserializer_block_path;
     "flow_fork.x" => FLOW_FORK_DSLX, flow_fork_path;

@@ -235,6 +235,20 @@ fn flow_serdes_slice_transitions_prove() {
 }
 
 #[test]
+fn flow_demux_select_unstable_broadcasts_data_and_routes_valid() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_bx_stdlib::flow_demux_select_unstable_path(),
+        &[xlsynth_bx_stdlib::modules_dir()],
+    );
+}
+
+#[test]
+fn flow_demux_select_matches_one_fifo_per_lane() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/flow_demux_select_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(&path, &[xlsynth_bx_stdlib::modules_dir()]);
+}
+
+#[test]
 fn flow_mux_select_unstable_decodes_each_lane() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_bx_stdlib::flow_mux_select_unstable_path(),

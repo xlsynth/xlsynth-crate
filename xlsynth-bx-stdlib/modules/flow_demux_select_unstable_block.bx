@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_demux_select_unstable;
+use mux_bin::select_width;
+
+// Unstable: changing select can withdraw valid from a stalled output
+// and offer the word to another lane. No output stores the offer.
+#[allow(combinational_block)]
+pub block br_flow_demux_select_unstable<N: u32 = {1}, W: u32 = {1}>
+    (clk, select: bits[select_width(N)], push_valid: bool, push_data: bits[W],
+     pop_ready: bits[N]) -> flow_demux_select_unstable::Output<N, W> {
+    flow_demux_select_unstable::flow_demux_select_unstable<N, W>(
+        select, push_valid, push_data, pop_ready)
+}
