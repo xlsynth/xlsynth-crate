@@ -6,21 +6,40 @@ publish = false
 
 [workspace]
 
+[features]
+# Match the features used across smoke targets without adding solver
+# requirements to local builds that do not otherwise need them.
+ci-smoke = [
+    "dep:arbitrary",
+    "dep:either",
+    "dep:rustc-hash",
+    "dep:serde",
+    "dep:serde_core",
+    "dep:xlsynth-prover",
+]
+
 [dependencies]
 # Keep target features in sync across the independent fuzz workspaces.
+arbitrary = { version = "1", features = ["derive"], optional = true }
+either = { version = "1", optional = true }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 memchr = "2"
 num-traits = "0.2"
 once_cell = "1"
+rustc-hash = { version = "2", optional = true }
 serde = { version = "1", features = ["alloc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 smallvec = { version = "1", features = ["serde", "union"] }
+xlsynth-prover = { path = "../../../xlsynth-prover", optional = true, features = ["with-bitwuzla-system", "enable-fake-task"] }
 zerocopy = { version = "0.8", features = ["derive"] }
 
 [build-dependencies]
 memchr = "2"
 rustix = "1"
+# The PIR compiler's build script enables these through cargo_metadata.
+serde = { version = "1", features = ["derive"], optional = true }
+serde_core = { version = "1", optional = true }
 # serde_derive and clap_derive already use syn 3 in every fuzz workspace.
 # Align extra-traits on that host dependency. Cargo resolves syn 2 separately.
 syn = { version = "3", features = ["extra-traits"] }

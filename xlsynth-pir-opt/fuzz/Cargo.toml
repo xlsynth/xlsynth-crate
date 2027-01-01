@@ -52,6 +52,7 @@ path = "examples/priority_result_fusion_coverage.rs"
 required-features = ["has-bitwuzla"]
 
 [features]
+ci-smoke = ["xlsynth-fuzz-deps/ci-smoke", "xlsynth-pir-fuzz/ci-smoke"]
 default = []
 has-bitwuzla = [
     "xlsynth-g8r/has-bitwuzla",

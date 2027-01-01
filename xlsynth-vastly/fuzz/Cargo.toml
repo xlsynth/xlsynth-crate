@@ -24,6 +24,7 @@ xlsynth-test-helpers = { path = "../../xlsynth-test-helpers", version = "0.97.0"
 rand = "0.8"
 
 [features]
+ci-smoke = ["xlsynth-fuzz-deps/ci-smoke"]
 with-bitwuzla-system = ["xlsynth-autocov/with-bitwuzla-system"]
 
 [lib]

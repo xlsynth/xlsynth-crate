@@ -19,6 +19,9 @@ xlsynth-pir = { path = "../../xlsynth-pir", version = "0.97.0" }
 xlsynth-pir-compiler = { path = "../../xlsynth-pir-compiler", version = "0.97.0" }
 xlsynth-pir-compiler-runtime = { path = "../../xlsynth-pir-compiler-runtime", version = "0.97.0" }
 
+[features]
+ci-smoke = ["xlsynth-fuzz-deps/ci-smoke"]
+
 [workspace]
 members = ["."]
 

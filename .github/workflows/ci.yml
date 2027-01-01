@@ -962,7 +962,7 @@ jobs:
           echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
           echo "SCCACHE_GHA_ENABLED=off" >> $GITHUB_ENV
           echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> $GITHUB_ENV
-          echo "SCCACHE_CACHE_SIZE=1G" >> $GITHUB_ENV
+          echo "SCCACHE_CACHE_SIZE=4G" >> $GITHUB_ENV
 
       - name: Restore fuzz compiler cache
         id: fuzz-cache
@@ -1017,6 +1017,7 @@ jobs:
         run: |
           python3 scripts/run_all_fuzz_tests.py \
             --target-dir "$GITHUB_WORKSPACE/target/fuzz-ci" \
+            --features with-bitwuzla-system,ci-smoke \
             --fuzz-bin-args=-max_total_time=5
 
       # PRs can read main's cache. A cache saved on a PR is scoped to that PR.

@@ -30,6 +30,7 @@ test = false
 doc = false
 
 [features]
+ci-smoke = ["xlsynth-fuzz-deps/ci-smoke"]
 # Pass-through toggles for optional solver integrations if needed later.
 default = []
 with-bitwuzla-system = ["xlsynth-prover/with-bitwuzla-system"]
