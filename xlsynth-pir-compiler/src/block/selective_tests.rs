@@ -255,6 +255,9 @@ top block dut(clk: clock, fail: bits[1]) {
     assert_eq!(compilation.retained.len(), 2);
     assert_eq!(compilation.package.members.len(), 1);
     let code = compilation.compile()?;
+    // All 18 conflict checks run in their respective leaf instances.
+    // No write enables need to be returned to the root.
+    assert_eq!(code.compiler.result_layout().byte_count(), 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[IrValue::bool(false)])?;
     let before = sim.snapshot()?;

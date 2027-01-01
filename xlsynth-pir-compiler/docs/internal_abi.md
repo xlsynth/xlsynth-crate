@@ -33,7 +33,7 @@ comes just before current state. A child uses the same byte offset in
 the current and next-state buffers.
 
 A direct function can return one scalar of 1–64 bits. A direct block can
-return one or two such fields, including any write-conflict controls.
+return one or two such output ports.
 A block with no result fields needs neither a return value nor a result
 pointer. All other direct results use the buffer, including a function's
 tuple result. A zero-sized result buffer may use a null pointer.
@@ -46,7 +46,11 @@ An ordinary invoke of a map body uses that same signature. Other internal
 invokes, including calls to eligible retained blocks, use direct calls.
 A direct caller of a pointer-table callee forwards both scratch and context.
 
-The execution context records assertion and assumption failures.
+The execution context records assertion failures, assumption failures and
+register write conflicts. A multi-writer register has one event slot per
+instance. The slot identifies the register in snapshot order, and the
+generated check supplies the two writer node IDs on failure. Conflict
+checks require no additional call results.
 Ordinary functions have fixed event IDs shared by all
 callers. Block events use instance-specific slots. The root's base is a
 compile-time constant. For each child that needs a base, the caller passes

@@ -107,7 +107,7 @@ impl CallAbiBuilder<'_> {
             };
         let mut abi = self.build(convention);
         if let (Some(block), CallAbi::Block(callee)) = (self.graph.block(), &mut abi)
-            && !block.events.offsets.is_empty()
+            && block.events.needs_event_base()
         {
             callee.native.push(NativeArgument::EventBase);
         }

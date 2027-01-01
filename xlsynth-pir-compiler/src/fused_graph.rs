@@ -265,6 +265,10 @@ impl<'a> FusedGraph<'a> {
         self.body.return_node()
     }
 
+    pub fn write_controls(&self) -> impl Iterator<Item = NodeRef> + 'a {
+        self.body.write_controls()
+    }
+
     pub fn is_ffi_function(&self) -> bool {
         self.body
             .as_function()
