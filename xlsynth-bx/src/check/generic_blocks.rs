@@ -333,12 +333,12 @@ impl<'m> BlockTemplate<'m> {
             );
             definition.charge_expansion("block port types", self.port_binding_work)?;
             definition.function_type_bindings = Some(bindings.clone());
-            definition
-                .names
-                .extend(block.clock.iter().chain(&block.reset).cloned());
-            definition
-                .names
-                .extend(block.callback_params.iter().map(|p| p.name.clone()));
+            for name in block.clock.iter().chain(&block.reset) {
+                definition.locals.reserve(name);
+            }
+            for param in &block.callback_params {
+                definition.locals.reserve(&param.name);
+            }
             for (formal, value) in block.value_parametrics.iter().zip(values) {
                 definition.bind_parametric_value(&formal.name, value);
             }
@@ -730,7 +730,7 @@ impl<'m> BlockTemplate<'m> {
                     for name in &formal.result_type_params {
                         types.introduce_from(name, scope.types.as_ref().expect("block type scope"));
                     }
-                    scope.names.insert(callback.name.clone());
+                    scope.locals.reserve(&callback.name);
                     callbacks.push(bound);
                 }
             }
@@ -788,7 +788,7 @@ impl<'m> BlockTemplate<'m> {
                             .introduce_from(name, types);
                     }
                     CallParametricRef::Callback(p) => {
-                        def.names.insert(p.name.clone());
+                        def.locals.reserve(&p.name);
                     }
                     CallParametricRef::Value(p) => {
                         let supplied = supplied.next().expect("one slot per value formal");

@@ -3,8 +3,8 @@
 //! Elaborate lexical scopes and project irrefutable bindings from shared
 //! values.
 
+use super::LocalBinding;
 use super::struct_parametrics::{StructApplication, align_struct_fields};
-use super::unroll::Shadowed;
 use super::{
     BindingContext, BodyChecker, CheckedStmtKind, K, TemporaryConstantBindings, Type, TypedExpr,
 };
@@ -15,6 +15,7 @@ use crate::ast::{
 };
 use crate::constexpr::{ConstantBinding, ConstantUse};
 use crate::infer_literal::{BindingWidths, WidthLookup, binding_widths_using, has_common_bit_type};
+use crate::scoped_bindings::ScopeMark;
 use crate::typed::{CONSTEXPR_PREFIX, DEFERRED_CALLBACK_VALUE, TEST_DISCARD_PREFIX};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,7 +115,7 @@ pub(super) struct LocalTypeAlias {
 /// Bindings restored on scope exit and expression statements required by
 /// constexpr evaluation.
 struct EnteredScope {
-    saved: Vec<Shadowed>,
+    saved: ScopeMark,
     operands: Vec<TypedExpr>,
 }
 
@@ -558,7 +559,7 @@ impl BodyChecker<'_, '_> {
     ) -> Result<TypedExpr, String> {
         let scope = self.enter_scope(statements)?;
         let value = check(self);
-        self.leave_scope(scope.saved);
+        self.locals.restore(scope.saved);
         value.map(|value| sequence(scope.operands, value))
     }
 
@@ -607,7 +608,7 @@ impl BodyChecker<'_, '_> {
         if !self.iteration_path.is_empty() {
             self.charge_expansion("unroll_for!", statements.len())?;
         }
-        let mut saved = Vec::new();
+        let saved = self.locals.mark();
         let mut operands = Vec::new();
         let sources = self.function_origins.take();
         let body_spans = self.function_body_spans.take();
@@ -623,8 +624,9 @@ impl BodyChecker<'_, '_> {
                 ScopeStatement::Let(binding) => binding,
                 ScopeStatement::Const(decl) => {
                     let init = self.local_constant(decl)?;
-                    self.bind_scoped_value(&decl.name, init.value, init.widths, &mut saved);
-                    self.constant_pattern_names.insert(decl.name.clone());
+                    let mut binding = self.scoped_value(init.value, init.widths);
+                    binding.constant_pattern = true;
+                    self.locals.bind(decl.name.clone(), binding);
                     return Ok(());
                 }
                 ScopeStatement::TypeAlias(alias) => {
@@ -633,7 +635,7 @@ impl BodyChecker<'_, '_> {
                         .map_err(|e| format!("type '{}': {e}", alias.name))?;
                     let mut can_construct = matches!(ty, Type::Named(_));
                     if let Type::Named(name) = &alias.ty {
-                        can_construct |= match self.local_type_aliases.get(name) {
+                        can_construct |= match self.locals.alias(name) {
                             Some(outer) => outer.can_construct,
                             None => self.type_bindings().is_some_and(|b| b.declares(name)),
                         };
@@ -643,14 +645,13 @@ impl BodyChecker<'_, '_> {
                         .constructor_head()
                         .and_then(|name| self.source_constructor(name))
                         .map(Rc::from);
-                    self.shadow_scoped_name(&alias.name, &mut saved);
-                    self.local_type_aliases.insert(
+                    self.locals.bind(
                         alias.name.clone(),
-                        LocalTypeAlias {
+                        LocalBinding::alias(LocalTypeAlias {
                             ty,
                             can_construct,
                             constructor,
-                        },
+                        }),
                     );
                     return Ok(());
                 }
@@ -692,12 +693,11 @@ impl BodyChecker<'_, '_> {
                 &binding.pattern,
                 init.value,
                 init.widths,
-                &mut saved,
                 Some(&mut operands),
             )
         });
         if let Err(error) = result {
-            self.leave_scope(saved);
+            self.locals.restore(saved);
             return Err(error);
         }
         if let Some(spans) = sources {
@@ -825,7 +825,7 @@ impl BodyChecker<'_, '_> {
                 binding_widths_using(
                     expr,
                     &value.ty,
-                    WidthLookup::DslxLiterals(Some(&checker.inferred_bindings)),
+                    WidthLookup::DslxLiterals(Some(&checker.locals)),
                 )?
             } else {
                 None
@@ -875,7 +875,7 @@ impl BodyChecker<'_, '_> {
         super::check_argument_widths(
             expr,
             ty,
-            Some(&self.inferred_bindings),
+            Some(&self.locals),
             Some(&|| self.zero_calls_function()),
         )
     }
@@ -918,14 +918,9 @@ impl BodyChecker<'_, '_> {
         let result = check(self);
         for i in first_alias..self.scope_alias_names.len() {
             let name = format!("$scope_{i}");
-            self.function_values.remove(&name);
-            self.loop_values.remove(&name);
-            self.names.remove(&name);
-            self.inferred_bindings.remove(&name);
+            self.locals.remove(&name);
             self.prepared_loop_iterables.remove(&name);
             self.prepared_map_lanes.remove(&name);
-            self.local_type_aliases.remove(&name);
-            self.constant_pattern_names.remove(&name);
         }
         self.scope_alias_names.truncate(first_alias);
         result
@@ -1416,11 +1411,11 @@ impl BodyChecker<'_, '_> {
                     let mut pattern = pattern.clone();
                     let bindings = take_match_bindings(&mut pattern);
                     let value = checker.expr(&subject, None)?;
-                    let mut saved = Vec::new();
+                    let saved = checker.locals.mark();
                     let bound = checker
-                        .bind_pattern(&bindings, value, init.widths.clone(), &mut saved)
-                        .map(|()| checker.capture_iteration_result(&saved, &arm.value));
-                    checker.leave_scope(saved);
+                        .bind_pattern(&bindings, value, init.widths.clone())
+                        .map(|()| checker.capture_iteration_result(saved, &arm.value));
+                    checker.locals.restore(saved);
                     prepared_arms.push(MatchArm {
                         patterns: vec![pattern],
                         value: bound?,
@@ -1506,8 +1501,8 @@ impl BodyChecker<'_, '_> {
                 continue;
             };
             let scope = self.enter_scope(statements)?;
-            let mut result = self.capture_iteration_result(&scope.saved, result);
-            self.leave_scope(scope.saved);
+            let mut result = self.capture_iteration_result(scope.saved, result);
+            self.locals.restore(scope.saved);
             if !scope.operands.is_empty() {
                 let statements = scope
                     .operands
@@ -1529,33 +1524,21 @@ impl BodyChecker<'_, '_> {
 
     /// Move the innermost bindings to aliases that the result can use after
     /// the caller restores the enclosing lexical scope.
-    pub(super) fn capture_iteration_result(&mut self, saved: &[Shadowed], result: &Expr) -> Expr {
+    pub(super) fn capture_iteration_result(&mut self, saved: ScopeMark, result: &Expr) -> Expr {
         let mut aliases = BTreeMap::new();
-        for binding in saved {
-            let name = &binding.name;
-            if aliases.contains_key(name) {
+        let introduced = self
+            .locals
+            .names_since(saved)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for name in introduced {
+            if aliases.contains_key(&name) {
                 continue;
             }
-            let alias = if let Some(ty) = self.local_type_aliases.remove(name) {
-                let alias = self.new_scope_alias(Some(name));
-                self.names.insert(alias.clone());
-                self.local_type_aliases.insert(alias.clone(), ty);
-                alias
-            } else {
-                let value = if self.in_loop_scope() {
-                    self.loop_values.remove(name)
-                } else {
-                    self.function_values.remove(name)
-                }
-                .expect("bound scoped result");
-                let widths = self.inferred_bindings.remove(name);
-                let alias = self.capture_value_alias(Some(name), value, widths);
-                if self.constant_pattern_names.contains(name) {
-                    self.constant_pattern_names.insert(alias.clone());
-                }
-                alias
-            };
-            aliases.insert(name.clone(), alias);
+            let binding = self.locals.remove(&name).expect("bound scoped result");
+            let alias = self.new_scope_alias(Some(&name));
+            self.locals.insert(alias.clone(), binding);
+            aliases.insert(name, alias);
         }
         let mut result = result.clone();
         capture_names(&mut result, &mut aliases);
@@ -1569,7 +1552,7 @@ impl BodyChecker<'_, '_> {
     }
 
     /// Preserve a checked operand until the surrounding group has used its
-    /// type and value. The enclosing alias scope releases all three entries.
+    /// type and value. The enclosing alias scope releases the entire binding.
     pub(super) fn capture_value_alias(
         &mut self,
         source_name: Option<&str>,
@@ -1577,17 +1560,8 @@ impl BodyChecker<'_, '_> {
         widths: Option<BindingWidths>,
     ) -> String {
         let alias = self.new_scope_alias(source_name);
-        let values = if self.in_loop_scope() {
-            &mut self.loop_values
-        } else {
-            &mut self.function_values
-        };
-        values.insert(alias.clone(), value);
-        self.names.insert(alias.clone());
-        if let Some(mut widths) = widths {
-            widths.bind_in_scope(self.width_scope());
-            self.inferred_bindings.insert(alias.clone(), widths);
-        }
+        self.locals
+            .insert(alias.clone(), self.scoped_value(value, widths));
         alias
     }
 
@@ -1812,9 +1786,8 @@ impl BodyChecker<'_, '_> {
         pattern: &BindingPattern,
         value: TypedExpr,
         widths: Option<BindingWidths>,
-        saved: &mut Vec<Shadowed>,
     ) -> Result<(), String> {
-        self.bind_pattern_initializer(pattern, value, widths, saved, None)
+        self.bind_pattern_initializer(pattern, value, widths, None)
     }
 
     /// Preserve the source initializer when a constexpr call executes this let.
@@ -1823,7 +1796,6 @@ impl BodyChecker<'_, '_> {
         pattern: &BindingPattern,
         value: TypedExpr,
         widths: Option<BindingWidths>,
-        saved: &mut Vec<Shadowed>,
         operands: Option<&mut Vec<TypedExpr>>,
     ) -> Result<(), String> {
         let value = if self.preserve_assert_inputs
@@ -1865,13 +1837,11 @@ impl BodyChecker<'_, '_> {
         let prerequisite = prerequisite.as_ref();
         match pattern {
             BindingPattern::Name(name) => {
-                self.bind_leaf(name, value, widths, saved, prerequisite);
+                self.bind_leaf(name, value, widths, prerequisite);
                 Ok(())
             }
             BindingPattern::Rest => Err("rest marker requires a tuple pattern".into()),
-            BindingPattern::Tuple(fields) => {
-                self.bind_tuple(fields, value, widths, saved, prerequisite)
-            }
+            BindingPattern::Tuple(fields) => self.bind_tuple(fields, value, widths, prerequisite),
             BindingPattern::Struct { fields, rest, .. } => {
                 let Type::Named(canonical) = &value.ty else {
                     return Err(format!(
@@ -1901,7 +1871,7 @@ impl BodyChecker<'_, '_> {
                     },
                 )?;
                 let input = self.projection_input(value);
-                self.bind_fields(input, targets.into_iter(), None, saved, prerequisite)
+                self.bind_fields(input, targets.into_iter(), None, prerequisite)
             }
         }
     }
@@ -1912,7 +1882,6 @@ impl BodyChecker<'_, '_> {
         binding: &BindingName,
         value: TypedExpr,
         widths: Option<BindingWidths>,
-        saved: &mut Vec<Shadowed>,
         prerequisite: Option<&TypedExpr>,
     ) {
         let value = if !binding.is_wildcard()
@@ -1923,7 +1892,7 @@ impl BodyChecker<'_, '_> {
             value
         };
         let value = self.share_scoped_value(value);
-        self.bind_scoped_let(binding, value, widths, saved);
+        self.bind_scoped_let(binding, value, widths);
     }
 
     /// Tuple patterns alone can recurse. Walk their existing types in place
@@ -1933,7 +1902,6 @@ impl BodyChecker<'_, '_> {
         fields: &[BindingPattern],
         value: TypedExpr,
         widths: Option<BindingWidths>,
-        saved: &mut Vec<Shadowed>,
         prerequisite: Option<&TypedExpr>,
     ) -> Result<(), String> {
         let mut input = self.projection_input(value);
@@ -1960,7 +1928,7 @@ impl BodyChecker<'_, '_> {
                 };
                 Some((i, target, ty))
             });
-        self.bind_fields(input, targets, widths, saved, prerequisite)
+        self.bind_fields(input, targets, widths, prerequisite)
     }
 
     /// Constructors already own their fields. Materialize other expressions
@@ -1981,7 +1949,6 @@ impl BodyChecker<'_, '_> {
         input: ProjectionInput,
         targets: impl Iterator<Item = (usize, FieldTarget<'p>, Type)>,
         mut widths: Option<Vec<Option<BindingWidths>>>,
-        saved: &mut Vec<Shadowed>,
         prerequisite: Option<&TypedExpr>,
     ) -> Result<(), String> {
         let ProjectionInput {
@@ -2037,9 +2004,9 @@ impl BodyChecker<'_, '_> {
             let widths = widths.as_mut().and_then(|w| w[index].take());
             let field = sequence(operands.clone(), field);
             match target {
-                FieldTarget::Name(name) => self.bind_leaf(name, field, widths, saved, prerequisite),
+                FieldTarget::Name(name) => self.bind_leaf(name, field, widths, prerequisite),
                 FieldTarget::Tuple(fields) => {
-                    self.bind_tuple(fields, field, widths, saved, prerequisite)?
+                    self.bind_tuple(fields, field, widths, prerequisite)?
                 }
             }
         }

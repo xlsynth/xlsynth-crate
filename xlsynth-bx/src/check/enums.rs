@@ -464,7 +464,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// A local alias fixes its enum identity at the declaration site.
     fn local_enum_alias(&self, prefix: &str) -> Result<Option<&CheckedEnum>, String> {
-        match self.local_type_aliases.get(prefix).map(|alias| &alias.ty) {
+        match self.locals.alias(prefix).map(|alias| &alias.ty) {
             Some(Type::Enum { name, .. }) => Ok(self.structs.enums.get(name)),
             Some(_) => Err(format!("'{prefix}' is not a numeric enum")),
             None => Ok(None),
@@ -480,8 +480,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             });
         }
         let ty = self
-            .local_type_aliases
-            .get(prefix)
+            .locals
+            .alias(prefix)
             .map(|alias| &alias.ty)
             .or_else(|| self.decls.type_aliases.get(prefix).map(|alias| &alias.ty))?;
         bits(ty).map(|_| ty.clone())
@@ -519,7 +519,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let attribute = BitTypeAttribute::parse(member);
         if attribute.is_some() && self.local_bit_attribute_type(prefix).is_some() {
             crate::parser::validate_dslx_value_path(name)?;
-            if !self.local_type_aliases.contains_key(prefix) {
+            if self.locals.alias(prefix).is_none() {
                 self.decls.check_type_name_visibility(
                     prefix,
                     self.function_position.or(self.block_position),
@@ -566,7 +566,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             return Ok(None);
         };
         let head = prefix.split("::").next().unwrap_or(prefix);
-        if !self.local_type_aliases.contains_key(prefix) {
+        if self.locals.alias(prefix).is_none() {
             if self.has_local_name(head) || self.callback_index(head).is_some() {
                 return Err(format!("'{head}' names a local value here"));
             }

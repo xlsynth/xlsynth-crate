@@ -13,6 +13,7 @@ use crate::ast::{
     align_call_parametrics,
 };
 use crate::infer_literal::{BindingWidths, decimal_bound};
+use crate::scoped_bindings::{ScopeMark, ScopedBindings};
 use crate::typed::TypedIterable;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -99,20 +100,6 @@ impl UnrollElements {
     }
 }
 
-/// State hidden by a loop-local name. Restore it when leaving the iteration.
-pub(super) struct Shadowed {
-    pub(super) name: String,
-    value: Option<TypedExpr>,
-    type_alias: Option<super::scope::LocalTypeAlias>,
-    /// A function-local binding in a map can shadow an enclosing loop value.
-    outer_loop_value: Option<TypedExpr>,
-    widths: Option<BindingWidths>,
-    declared: bool,
-    /// A nearer binding can hide an eligible constant match pattern.
-    outer_constant_pattern: Option<String>,
-    outer_default: Option<observations::SignatureCalls>,
-}
-
 impl BodyChecker<'_, '_> {
     /// Structural iterations and generic specializations elaborate separate
     /// copies of their bodies.
@@ -129,8 +116,9 @@ impl BodyChecker<'_, '_> {
     }
 
     pub(super) fn scoped_widths(&self) -> Option<WidthLookup<'_>> {
-        (!self.loop_values.is_empty() || !self.function_values.is_empty())
-            .then(|| WidthLookup::scoped_locals(&self.inferred_bindings, &self.loop_values))
+        self.locals
+            .has_values()
+            .then(|| WidthLookup::scoped_locals(&self.locals))
     }
 
     /// A specialized body shares its budget with its registry. Other bodies
@@ -336,10 +324,9 @@ impl BodyChecker<'_, '_> {
         binding: &BindingName,
         value: TypedExpr,
         widths: Option<BindingWidths>,
-        saved: &mut Vec<Shadowed>,
     ) {
         self.record_binding(binding, &value.ty);
-        self.bind_scoped_value(&binding.name, value, widths, saved);
+        self.bind_scoped_value(&binding.name, value, widths);
     }
 
     /// Install a source binding, preserving shadowed outer values and literal
@@ -349,80 +336,12 @@ impl BodyChecker<'_, '_> {
         name: &str,
         value: TypedExpr,
         widths: Option<BindingWidths>,
-        saved: &mut Vec<Shadowed>,
     ) {
         if name == "_" {
             return;
         }
-        self.shadow_scoped_name(name, saved);
-        let scope = if self.in_loop_scope() {
-            &mut self.loop_values
-        } else {
-            &mut self.function_values
-        };
-        scope.insert(name.to_owned(), value);
-        if let Some(mut widths) = widths {
-            widths.bind_in_scope(self.width_scope());
-            self.inferred_bindings.insert(name.to_owned(), widths);
-        }
-    }
-
-    /// Save the current meaning of a name before a declaration of either kind.
-    pub(super) fn shadow_scoped_name(&mut self, name: &str, saved: &mut Vec<Shadowed>) {
-        let (values, outer_loop_value) = if self.in_loop_scope() {
-            (&mut self.loop_values, None)
-        } else {
-            (&mut self.function_values, self.loop_values.remove(name))
-        };
-        saved.push(Shadowed {
-            name: name.to_owned(),
-            value: values.remove(name),
-            type_alias: self.local_type_aliases.remove(name),
-            outer_loop_value,
-            widths: self.inferred_bindings.remove(name),
-            declared: self.names.insert(name.to_owned()),
-            outer_constant_pattern: self.constant_pattern_names.take(name),
-            outer_default: self.default_calls.remove(name),
-        });
-    }
-
-    pub(super) fn leave_scope(&mut self, saved: Vec<Shadowed>) {
-        let in_loop = self.in_loop_scope();
-        for old in saved.into_iter().rev() {
-            if let Some(calls) = old.outer_default {
-                self.default_calls.insert(old.name.clone(), calls);
-            }
-            self.constant_pattern_names.remove(&old.name);
-            if let Some(ty) = old.type_alias {
-                self.local_type_aliases.insert(old.name.clone(), ty);
-            } else {
-                self.local_type_aliases.remove(&old.name);
-            }
-            if let Some(name) = old.outer_constant_pattern {
-                self.constant_pattern_names.insert(name);
-            }
-            let values = if in_loop {
-                &mut self.loop_values
-            } else {
-                &mut self.function_values
-            };
-            if let Some(value) = old.value {
-                values.insert(old.name.clone(), value);
-            } else {
-                values.remove(&old.name);
-            }
-            if let Some(value) = old.outer_loop_value {
-                self.loop_values.insert(old.name.clone(), value);
-            }
-            if let Some(widths) = old.widths {
-                self.inferred_bindings.insert(old.name.clone(), widths);
-            } else {
-                self.inferred_bindings.remove(&old.name);
-            }
-            if old.declared {
-                self.names.remove(&old.name);
-            }
-        }
+        self.locals
+            .bind(name.to_owned(), self.scoped_value(value, widths));
     }
 
     /// Counted loops and maps prepare both bound scopes before unification.
@@ -463,8 +382,8 @@ impl BodyChecker<'_, '_> {
         let (lo, hi, inferred) = self.without_runtime_assertions(|checker| {
             checker.with_prepared_pair(start, limit, |checker, start, limit| {
                 let bounds = [start, limit].map(Expr::width_operand);
-                let simple = decimal_bound(bounds[0], &checker.inferred_bindings)?
-                    && decimal_bound(bounds[1], &checker.inferred_bindings)?;
+                let simple = decimal_bound(bounds[0], &checker.locals)?
+                    && decimal_bound(bounds[1], &checker.locals)?;
                 let (lo, hi) = if simple {
                     // A scoped literal may already be materialized at its
                     // minimum. Its exact decimal value can still widen.
@@ -488,12 +407,7 @@ impl BodyChecker<'_, '_> {
                     && bits(&lo.ty).is_some_and(|(signed, _)| signed)
                 {
                     for bound in [start, limit] {
-                        check_argument_widths(
-                            bound,
-                            &lo.ty,
-                            Some(&checker.inferred_bindings),
-                            None,
-                        )?;
+                        check_argument_widths(bound, &lo.ty, Some(&checker.locals), None)?;
                     }
                 }
                 let inferred = hint.is_none() && simple;
@@ -730,19 +644,19 @@ impl BodyChecker<'_, '_> {
         input: &mut UnrollInput,
         element: &BindingPattern,
         ordinal: usize,
-        check: impl FnOnce(&mut Self, &mut Vec<Shadowed>) -> Result<T, String>,
+        check: impl FnOnce(&mut Self, ScopeMark) -> Result<T, String>,
     ) -> Result<T, String> {
         self.iteration_path.push(ordinal);
         let enclosing_span = self.statement_span;
-        let mut saved = Vec::new();
+        let saved = self.locals.mark();
         let result = (|| {
             if let Some(elements) = &mut input.elements {
                 let item = elements.next(ordinal, &input.element_type)?;
-                self.bind_pattern(element, item, input.widths.clone(), &mut saved)?;
+                self.bind_pattern(element, item, input.widths.clone())?;
             }
-            check(self, &mut saved)
+            check(self, saved)
         })();
-        self.leave_scope(saved);
+        self.locals.restore(saved);
         // A failure belongs to the innermost statement still being checked.
         if result.is_ok() {
             self.statement_span = enclosing_span;
@@ -816,15 +730,14 @@ impl BodyChecker<'_, '_> {
                 previous_carries.push(carry.clone());
             }
             carry =
-                self.with_unroll_element(&mut input, &fold.element, ordinal, |checker, saved| {
-                    checker.bind_pattern(&fold.accumulator, carry, None, saved)?;
+                self.with_unroll_element(&mut input, &fold.element, ordinal, |checker, _| {
+                    checker.bind_pattern(&fold.accumulator, carry, None)?;
                     checker.unroll_bindings(
                         &fold.body,
                         fold.body_spans.as_deref(),
                         structural,
                         ordinal,
                         "unroll_for!",
-                        saved,
                     )?;
                     let value = checker
                         .scoped_result(&fold.result, Some(&acc_type), structural)
@@ -917,14 +830,13 @@ impl BodyChecker<'_, '_> {
                 self.iteration_path.pop();
                 value.map_err(|e| format!("unroll_map! iteration {ordinal}: {e}"))?
             } else {
-                self.with_unroll_element(&mut input, &map.element, ordinal, |checker, saved| {
+                self.with_unroll_element(&mut input, &map.element, ordinal, |checker, _| {
                     checker.unroll_bindings(
                         &map.body,
                         map.body_spans.as_deref(),
                         structural,
                         ordinal,
                         "unroll_map!",
-                        saved,
                     )?;
                     checker
                         .with_let_initializer(
@@ -984,7 +896,7 @@ impl BodyChecker<'_, '_> {
             self.capture_binding_types(|checker| {
                 checker.with_unroll_element(&mut input, &map.element, 0, |checker, saved| {
                     checker.check_loop_wires(&[&map.element], &map.body, None, false)?;
-                    checker.unroll_bindings(&map.body, None, false, 0, "unroll_map!", saved)?;
+                    checker.unroll_bindings(&map.body, None, false, 0, "unroll_map!")?;
                     let mut result = checker.capture_iteration_result(saved, &map.result);
                     if let Cow::Owned(prepared) = checker.prepare_value(&result)? {
                         result = prepared;
@@ -1079,7 +991,6 @@ impl BodyChecker<'_, '_> {
         structural: bool,
         ordinal: usize,
         keyword: &str,
-        saved: &mut Vec<Shadowed>,
     ) -> Result<(), String> {
         for (index, stmt) in statements.iter().enumerate() {
             if let Some(span) = spans.and_then(|s| s.statements.get(index)) {
@@ -1105,7 +1016,6 @@ impl BodyChecker<'_, '_> {
                         kind: K::Name(key),
                     },
                     None,
-                    saved,
                 );
                 continue;
             }
@@ -1114,7 +1024,7 @@ impl BodyChecker<'_, '_> {
                 let TypedExpr {
                     ty,
                     kind: K::Name(key),
-                } = self.loop_values[name].clone()
+                } = self.lexical_value(name).expect("bound loop wire").clone()
                 else {
                     unreachable!("checked wire must have a distinct name");
                 };
@@ -1128,7 +1038,7 @@ impl BodyChecker<'_, '_> {
                 let init = self
                     .pattern_initializer(binding, structural)
                     .map_err(|e| format!("{keyword} iteration {ordinal}: {e}"))?;
-                self.bind_pattern(&binding.pattern, init.value, init.widths, saved)
+                self.bind_pattern(&binding.pattern, init.value, init.widths)
                     .map_err(|e| format!("{keyword} iteration {ordinal}: {e}"))?;
                 continue;
             }
@@ -1158,7 +1068,7 @@ impl BodyChecker<'_, '_> {
                             instance_name.as_deref(),
                         )?;
                         let widths = if ty.is_none() {
-                            binding_widths(expr, &value.ty, &checker.inferred_bindings)?
+                            binding_widths(expr, &value.ty, &checker.locals)?
                         } else {
                             None
                         };
@@ -1167,7 +1077,7 @@ impl BodyChecker<'_, '_> {
                 })
                 .map_err(binding_error)?;
             let value = self.share_loop_value(value, false);
-            self.bind_scoped_let(binding, value, widths, saved);
+            self.bind_scoped_let(binding, value, widths);
         }
         if let Some(spans) = spans {
             self.statement_span = Some(spans.output);
@@ -1269,14 +1179,30 @@ enum LexicalKind {
     },
 }
 
+impl LocalBinding {
+    /// Project only the facts that a skipped expression can observe.
+    fn lexical_kind(&self) -> LexicalKind {
+        if let Some(alias) = self.as_alias() {
+            LexicalKind::TypeAlias {
+                can_construct: alias.can_construct,
+                constructor: alias.constructor.clone(),
+            }
+        } else if self.constant_pattern {
+            LexicalKind::Constant
+        } else {
+            LexicalKind::Value
+        }
+    }
+}
+
 /// Names visible during lexical checking, including zero-trip bodies.
 struct LexicalScope<'a> {
     /// The root borrows names from elaboration so skipped loops need no copy
     /// of the enclosing scope.
-    enclosing_names: Option<&'a BTreeSet<String>>,
+    enclosing_names: Option<&'a LocalBindings>,
     /// All root bindings in a block dimension are value parametrics.
-    enclosing_constants: bool,
-    declarations: BTreeMap<String, LexicalKind>,
+    enclosing_constants: Option<&'a BTreeSet<String>>,
+    declarations: ScopedBindings<LexicalKind>,
     parent: Option<&'a LexicalScope<'a>>,
     in_lambda: bool,
     /// Permit resolving child names in this skipped body. An empty value
@@ -1292,11 +1218,11 @@ struct LexicalScope<'a> {
 }
 
 impl<'a> LexicalScope<'a> {
-    fn root(names: &'a BTreeSet<String>, visited: &'a Cell<usize>) -> Self {
+    fn root(names: Option<&'a LocalBindings>, visited: &'a Cell<usize>) -> Self {
         Self {
-            enclosing_names: Some(names),
-            enclosing_constants: false,
-            declarations: BTreeMap::new(),
+            enclosing_names: names,
+            enclosing_constants: None,
+            declarations: ScopedBindings::default(),
             parent: None,
             in_lambda: false,
             allow_children: true,
@@ -1305,11 +1231,20 @@ impl<'a> LexicalScope<'a> {
         }
     }
 
+    /// Snapshot only lexical kinds so signature checks can mutate the checker.
+    fn for_template(names: &LocalBindings, visited: &'a Cell<usize>) -> Self {
+        let mut scope = Self::root(None, visited);
+        for (name, binding) in names.iter() {
+            scope.bind(name, binding.lexical_kind());
+        }
+        scope
+    }
+
     fn nested(&self) -> LexicalScope<'_> {
         LexicalScope {
             enclosing_names: None,
-            enclosing_constants: false,
-            declarations: BTreeMap::new(),
+            enclosing_constants: None,
+            declarations: ScopedBindings::default(),
             parent: Some(self),
             in_lambda: self.in_lambda,
             allow_children: self.allow_children,
@@ -1341,6 +1276,9 @@ impl<'a> LexicalScope<'a> {
             if current.declarations.contains_key(name)
                 || current
                     .enclosing_names
+                    .is_some_and(|names| names.contains_key(name))
+                || current
+                    .enclosing_constants
                     .is_some_and(|names| names.contains(name))
             {
                 return Some(current);
@@ -1374,18 +1312,16 @@ impl BodyChecker<'_, '_> {
                 .filter(|params| params.contains(name))
                 .map(|_| LexicalKind::Value);
         };
-        Some(scope.declarations.get(name).cloned().unwrap_or_else(|| {
-            if let Some(alias) = self.local_type_aliases.get(name) {
-                LexicalKind::TypeAlias {
-                    can_construct: alias.can_construct,
-                    constructor: alias.constructor.clone(),
-                }
-            } else if scope.enclosing_constants || self.constant_pattern_names.contains(name) {
-                LexicalKind::Constant
+        scope.declarations.get(name).cloned().or_else(|| {
+            if scope.enclosing_constants.is_some() {
+                Some(LexicalKind::Constant)
             } else {
-                LexicalKind::Value
+                scope
+                    .enclosing_names?
+                    .get(name)
+                    .map(LocalBinding::lexical_kind)
             }
-        }))
+        })
     }
 
     /// Check template names and independent dimensions in declaration order.
@@ -1394,8 +1330,7 @@ impl BodyChecker<'_, '_> {
         self.zero_binding = self.decls.zero_binding(&def.name);
         self.template_name_depth = Some(Cell::new(0));
         let visited = Cell::new(0);
-        let names = self.names.clone();
-        let mut locals = LexicalScope::root(&names, &visited);
+        let mut locals = LexicalScope::for_template(&self.locals, &visited);
         for formal in def.parametric_bindings() {
             match formal {
                 StructParametricRef::Type(name) => {
@@ -1408,7 +1343,6 @@ impl BodyChecker<'_, '_> {
                     // annotation.
                     locals.bind(&binding.name, LexicalKind::Constant);
                     self.check_template_annotation(&binding.ty, &locals, NominalUse::Annotation)?;
-                    self.constant_pattern_names.insert(binding.name.clone());
                     if let Some(default) = &binding.default {
                         self.check_expr_names(default, &locals)?;
                     }
@@ -1431,8 +1365,7 @@ impl BodyChecker<'_, '_> {
         self.function_position = self.function_position.map(|at| at.saturating_sub(1));
         self.template_name_depth = Some(Cell::new(0));
         let visited = Cell::new(0);
-        let names = self.names.clone();
-        let mut locals = LexicalScope::root(&names, &visited);
+        let mut locals = LexicalScope::for_template(&self.locals, &visited);
         self.function_type_bindings = Some(Bindings::new(&[]));
         for formal in block.all_parametric_bindings() {
             match formal {
@@ -1480,8 +1413,7 @@ impl BodyChecker<'_, '_> {
         }
         self.template_name_depth = Some(Cell::new(0));
         let visited = Cell::new(0);
-        let names = self.names.clone();
-        let mut locals = LexicalScope::root(&names, &visited);
+        let mut locals = LexicalScope::for_template(&self.locals, &visited);
         let mut prefix = Bindings::new(&[]);
         for formal in f.all_parametric_bindings() {
             match formal {
@@ -1507,7 +1439,6 @@ impl BodyChecker<'_, '_> {
                     // default.
                     locals.bind(&binding.name, LexicalKind::Constant);
                     self.check_template_annotation(&binding.ty, &locals, NominalUse::Annotation)?;
-                    self.constant_pattern_names.insert(binding.name.clone());
                     if let Some(default) = &binding.default {
                         self.check_expr_names(default, &locals)?;
                     }
@@ -1647,7 +1578,7 @@ impl BodyChecker<'_, '_> {
     /// zero-trip structural loops, before any constants can be substituted.
     pub(super) fn check_map_names(&mut self, map: &MapExpr) -> Result<(), String> {
         let visited = Cell::new(0);
-        let enclosing = LexicalScope::root(&self.names, &visited);
+        let enclosing = LexicalScope::root(Some(&self.locals), &visited);
         self.check_map_target(map, &enclosing)?;
         if self.map_scope.is_none() {
             self.check_map_body_names(map, &enclosing)?;
@@ -1673,7 +1604,7 @@ impl BodyChecker<'_, '_> {
             return Ok(());
         }
         let visited = Cell::new(0);
-        let locals = LexicalScope::root(&self.names, &visited);
+        let locals = LexicalScope::root(Some(&self.locals), &visited);
         let mut scope = locals.nested();
         // An empty fold resolves child names even in a value operand. Only a
         // structural loop can select a child in a const-match initializer.
@@ -1689,7 +1620,7 @@ impl BodyChecker<'_, '_> {
     /// expression.
     pub(super) fn check_deferred_expr_names(&self, expr: &Expr) -> Result<(), String> {
         let visited = Cell::new(0);
-        self.check_expr_names(expr, &LexicalScope::root(&self.names, &visited))
+        self.check_expr_names(expr, &LexicalScope::root(Some(&self.locals), &visited))
     }
 
     /// A block value formal is also a valid constant in a match pattern.
@@ -1700,8 +1631,8 @@ impl BodyChecker<'_, '_> {
     ) -> Result<(), String> {
         self.template_name_depth = Some(Cell::new(0));
         let visited = Cell::new(0);
-        let mut scope = LexicalScope::root(names, &visited);
-        scope.enclosing_constants = true;
+        let mut scope = LexicalScope::root(None, &visited);
+        scope.enclosing_constants = Some(names);
         self.check_expr_names(expr, &scope)
     }
 
@@ -1713,7 +1644,7 @@ impl BodyChecker<'_, '_> {
         arm: &Expr,
     ) -> Result<(), String> {
         let visited = Cell::new(0);
-        let locals = LexicalScope::root(&self.names, &visited);
+        let locals = LexicalScope::root(Some(&self.locals), &visited);
         let mut scope = locals.nested();
         scope.in_const_arm = true;
         for name in binders {
@@ -2650,7 +2581,7 @@ impl BodyChecker<'_, '_> {
     /// Capture the constructor's declaration identity before specializing a
     /// type formal or introducing a shadowing name.
     pub(super) fn source_constructor<'a>(&'a self, name: &'a str) -> Option<&'a str> {
-        if let Some(alias) = self.local_type_aliases.get(name) {
+        if let Some(alias) = self.locals.alias(name) {
             alias.constructor.as_deref()
         } else if self.type_bindings().is_some_and(|b| b.declares(name)) {
             None

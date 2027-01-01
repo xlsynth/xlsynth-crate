@@ -89,7 +89,7 @@ impl BodyChecker<'_, '_> {
             }
             Expr::Name(name) => Some(names.get(name.as_str()).map_or_else(
                 || {
-                    self.inferred_bindings.get(name).is_some_and(|widths| {
+                    self.locals.widths(name).is_some_and(|widths| {
                         context == ImportContext::ArrayElement
                             || widths.infers_array_member(expr, context != ImportContext::Width)
                     })
@@ -107,7 +107,7 @@ impl BodyChecker<'_, '_> {
 
     fn inferred_reference<'e>(&'e self, expr: &'e Expr) -> Option<&'e Type> {
         let (binding, ty) = self.reference_type(expr)?;
-        let widths = self.inferred_bindings.get(binding)?;
+        let widths = self.locals.widths(binding)?;
         (widths.infers_at_use(expr) || widths.infers_array_member(expr, true)).then_some(ty)
     }
 

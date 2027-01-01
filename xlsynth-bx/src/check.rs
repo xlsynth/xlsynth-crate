@@ -26,10 +26,10 @@ use crate::constexpr::{
 use crate::dslx_import::ImportResolver;
 use crate::import_structs::{CapturedSources, ImportBackend, TypeCapture};
 use crate::infer_literal::{
-    CommonTypeHint, ContextOperands, InferredBindings, WidthLookup, binding_widths,
-    check_argument_widths, check_match_operand_width, check_result_width, common_type_hint,
-    context_operands, has_callback_fold_result, has_common_bit_type, has_concrete_leaf_type,
-    minimum_operand_type, minimum_type, projected_type_compatible, unify_inferred_members,
+    CommonTypeHint, ContextOperands, WidthLookup, binding_widths, check_argument_widths,
+    check_match_operand_width, check_result_width, common_type_hint, context_operands,
+    has_callback_fold_result, has_common_bit_type, has_concrete_leaf_type, minimum_operand_type,
+    minimum_type, projected_type_compatible, unify_inferred_members,
 };
 use crate::parser::{character_or_bool_digits, explicit_width_hint};
 mod binding_inference;
@@ -46,6 +46,7 @@ mod function_specializations;
 mod generic_blocks;
 mod generic_inputs;
 mod imported_parametrics;
+mod locals;
 mod map;
 mod match_patterns;
 mod module_constants;
@@ -80,6 +81,8 @@ use function_specializations::{
     CallbackTarget, FunctionSpecialization, FunctionSpecializations, PendingFunction,
 };
 use generic_blocks::{Bindings, BlockPortTypes, TypeArgument};
+use locals::LocalBinding;
+pub(crate) use locals::LocalBindings;
 use module_constants::ModuleDimensions;
 use observations::{AnalysisContext, BindingTypes, CheckObservations};
 
@@ -3640,8 +3643,6 @@ struct BlockBody {
 struct BodyChecker<'a, 'm> {
     /// Bindings and callee uses pending a committed check.
     binding_types: Option<BindingTypes>,
-    /// Earlier struct defaults available while evaluating later defaults.
-    default_calls: BTreeMap<String, observations::SignatureCalls>,
     decls: &'a Declarations<'m>,
     structs: &'a mut StructTable<'m>,
     resolver: &'a mut ImportResolver,
@@ -3706,16 +3707,11 @@ struct BodyChecker<'a, 'm> {
     /// source order.
     block_position: Option<usize>,
     local_callees: BTreeSet<String>,
-    /// Names bound in the source body. Output fields are not bindings.
-    names: BTreeSet<String>,
-    /// Lexical constants and value parametrics eligible as named match
-    /// patterns.
-    constant_pattern_names: BTreeSet<String>,
+    /// Each visible source name denotes one complete binding.
+    locals: LocalBindings,
     /// Keep the source sites alive across copying and renaming of loop bodies
     /// and match arms. Only a live declaration diagnoses an open annotation.
     open_constant_types: BTreeMap<usize, NodeLocation>,
-    /// Concrete alias targets, resolved in the scope of each declaration.
-    local_type_aliases: BTreeMap<String, scope::LocalTypeAlias>,
     /// Bare dimension bindings in a struct declaration can have any integer
     /// type.
     in_struct_definition: bool,
@@ -3724,7 +3720,6 @@ struct BodyChecker<'a, 'm> {
     probing_constructor_types: bool,
     /// DUT calls in a procedural harness have synthetic replay paths.
     test_harness: bool,
-    values: BTreeMap<String, Type>,
     constants: BTreeMap<String, ConstantBinding>,
     /// Earlier local functions available to a module constant initializer.
     constant_functions: Option<ConstantFunctions>,
@@ -3733,8 +3728,6 @@ struct BodyChecker<'a, 'm> {
     reset_functions: Option<ConstantFunctions>,
     /// Bindings whose entire initializer depends only on compile-time inputs.
     constexpr_names: BTreeSet<String>,
-    /// Minimum widths of unannotated bindings and their aggregate members.
-    inferred_bindings: InferredBindings,
     regs: BTreeMap<String, Type>,
     writes: BTreeSet<String>,
     /// Deferred bindings in lexical scope and whether each has a driver.
@@ -3753,11 +3746,6 @@ struct BodyChecker<'a, 'm> {
     statements: Vec<CheckedStmt>,
     /// Child connections use declaration order until hardware names are final.
     next_instance: usize,
-    /// Source names bound by currently active loop iterations.
-    loop_values: BTreeMap<String, TypedExpr>,
-    /// Function locals resolve to an IR value that stays valid after their
-    /// lexical scope ends, including when another arm binds the same name.
-    function_values: BTreeMap<String, TypedExpr>,
     /// Source spelling behind each live `$scope_N` alias. Prepared loop
     /// iterables have no binding name.
     scope_alias_names: Vec<Option<String>>,
@@ -4135,7 +4123,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Self {
         Self {
             binding_types: None,
-            default_calls: BTreeMap::new(),
             decls,
             structs,
             resolver,
@@ -4169,19 +4156,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             zero_binding: "zero!".into(),
             block_position: None,
             local_callees: BTreeSet::new(),
-            names: BTreeSet::new(),
-            constant_pattern_names: BTreeSet::new(),
+            locals: LocalBindings::default(),
             open_constant_types: BTreeMap::new(),
-            local_type_aliases: BTreeMap::new(),
             in_struct_definition: false,
             probing_constructor_types: false,
             test_harness: false,
-            values: BTreeMap::new(),
             constants: BTreeMap::new(),
             constant_functions: None,
             reset_functions: None,
             constexpr_names: BTreeSet::new(),
-            inferred_bindings: BTreeMap::new(),
             regs: BTreeMap::new(),
             writes: BTreeSet::new(),
             wires: BTreeMap::new(),
@@ -4192,8 +4175,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             specialization_error: None,
             statements: Vec::new(),
             next_instance: 0,
-            loop_values: BTreeMap::new(),
-            function_values: BTreeMap::new(),
             scope_alias_names: Vec::new(),
             prepared_loop_iterables: BTreeMap::new(),
             prepared_map_lanes: BTreeMap::new(),
@@ -4229,8 +4210,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Signature checking uses the input's type even when the argument is a
     /// literal.
     fn bind_data_parameter(&mut self, name: &str, ty: &Type) {
-        self.names.insert(name.to_owned());
-        self.values.insert(name.to_owned(), ty.clone());
+        self.locals
+            .insert(name.to_owned(), LocalBinding::data(ty.clone()));
     }
 
     /// Resolve a data parameter in a specialized signature. The name shadows
@@ -4240,9 +4221,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         formal: &Param,
         resolve: impl FnOnce(&mut Self, &Type) -> Result<Type, String>,
     ) -> Result<Param, String> {
-        self.names.insert(formal.name.clone());
+        self.locals.reserve(&formal.name);
         let ty = resolve(self, &formal.ty)?;
-        self.values.insert(formal.name.clone(), ty.clone());
+        self.locals
+            .insert(formal.name.clone(), LocalBinding::data(ty.clone()));
         Ok(Param {
             location: formal.location.clone(),
             name: formal.name.clone(),
@@ -4253,13 +4235,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Bind the receiver's nominal type before any parameter or local can
     /// shadow its source name.
     fn bind_self_type(&mut self, record: &str) {
-        self.local_type_aliases.insert(
+        self.locals.insert(
             "Self".into(),
-            scope::LocalTypeAlias {
+            LocalBinding::alias(scope::LocalTypeAlias {
                 ty: Type::Named(record.to_owned()),
                 can_construct: true,
                 constructor: Some(Rc::from(record)),
-            },
+            }),
         );
     }
 
@@ -4433,7 +4415,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             }
         }
         if let Some(clock) = &block.clock {
-            declare(&mut c.names, clock)?;
+            c.locals.declare(clock)?;
         } else {
             c.clockless_block = Some(block);
         }
@@ -4569,7 +4551,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     fn source_type_with_shape(&mut self, source: &Type) -> Result<(Type, TypeShape), String> {
         self.decls
             .check_type_visibility(source, self.function_position, |name| {
-                self.local_type_aliases.contains_key(name)
+                self.locals.alias(name).is_some()
                     || self.type_bindings().is_some_and(|b| b.declares(name))
             })?;
         let ty = self.concrete_annotation(source)?;
@@ -4835,7 +4817,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         origins: &[StatementOrigin],
     ) -> Result<(), String> {
         let mut locals = Vec::new();
-        let mut lexical_bindings = Vec::new();
+        let lexical_bindings = self.locals.mark();
         let enclosing_origin = self.origin;
         for (index, stmt) in statements.iter().enumerate() {
             let origin = origins.get(index);
@@ -4896,7 +4878,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         return Err(format!("conditional declaration of register '{name}'"));
                     }
                     let ty = self.source_type(ty)?;
-                    declare(&mut self.names, name)?;
+                    self.locals.declare(name)?;
                     let reset = match reset {
                         None => None,
                         Some(expr) => {
@@ -4917,7 +4899,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         }
                     };
                     self.regs.insert(name.clone(), ty.clone());
-                    self.values.insert(name.clone(), ty.clone());
+                    self.locals
+                        .insert(name.clone(), LocalBinding::data(ty.clone()));
                     CheckedStmtKind::Reg {
                         name: name.clone(),
                         ir_name: None,
@@ -4931,11 +4914,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         return Err(format!("conditional declaration of wire '{name}'"));
                     }
                     let ty = self.source_type(ty)?;
-                    if self.function_values.contains_key(name) {
-                        return Err(format!("duplicate name '{name}'"));
-                    }
-                    declare(&mut self.names, name)?;
-                    self.values.insert(name.clone(), ty.clone());
+                    self.locals.declare(name)?;
+                    self.locals
+                        .insert(name.clone(), LocalBinding::data(ty.clone()));
                     self.record_binding(binding, &ty);
                     self.wires.insert(name.clone(), false);
                     CheckedStmtKind::Wire {
@@ -4948,7 +4929,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         return Err(format!("conditional driver for wire '{name}'"));
                     }
                     record_wire_driver(&mut self.wires, name)?;
-                    let ty = self.values[name].clone();
+                    let ty = self
+                        .locals
+                        .get(name)
+                        .and_then(LocalBinding::data_type)
+                        .expect("wire type")
+                        .clone();
                     self.wire_driver(name.clone(), name, &ty, value)?
                 }
                 Stmt::Let {
@@ -4958,7 +4944,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     instance_name,
                 } => {
                     let name = &binding.name;
-                    if self.names.contains(name) {
+                    if self.locals.contains_key(name) {
                         if self.is_fixed_block_name(block, name) {
                             return Err(format!("duplicate name '{name}'"));
                         }
@@ -4971,9 +4957,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             )
                             .map_err(|e| format!("let '{name}': {e}"))?;
                         let value = self.share_scoped_value(init.value);
-                        self.bind_scoped_let(binding, value, init.widths, &mut lexical_bindings);
+                        self.bind_scoped_let(binding, value, init.widths);
                         if !conditional {
-                            lexical_bindings.clear();
+                            self.locals.commit(lexical_bindings);
                         }
                         continue;
                     }
@@ -4999,16 +4985,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     if let Some(name) = collision {
                         return Err(format!("duplicate name '{name}'"));
                     }
-                    self.bind_pattern(
-                        &binding.pattern,
-                        init.value,
-                        init.widths,
-                        &mut lexical_bindings,
-                    )?;
+                    self.bind_pattern(&binding.pattern, init.value, init.widths)?;
                     if !conditional {
                         // A top-level rebinding stays visible in the block
                         // result.
-                        lexical_bindings.clear();
+                        self.locals.commit(lexical_bindings);
                     }
                     continue;
                 }
@@ -5047,13 +5028,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.push_statement(checked);
         }
         self.origin = enclosing_origin;
-        self.leave_scope(lexical_bindings);
+        self.locals.restore(lexical_bindings);
         for name in locals {
-            self.names.remove(name);
-            self.values.remove(name);
+            self.locals.remove(name);
             self.constants.remove(name);
             self.constexpr_names.remove(name);
-            self.inferred_bindings.remove(name);
         }
         Ok(())
     }
@@ -5083,9 +5062,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .map_err(|e| format!("let '{name}': {e}"))?;
         let constexpr = value.has_constant_inputs(&self.constexpr_names);
         let constant = self.fold_constant(&value, constexpr);
-        declare(&mut self.names, name)?;
+        self.locals.declare(name)?;
         self.record_binding(binding, &value.ty);
-        self.values.insert(name.to_owned(), value.ty.clone());
+        let mut local = LocalBinding::data(value.ty.clone());
         if constexpr {
             self.constexpr_names.insert(name.to_owned());
         }
@@ -5094,8 +5073,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         if let Some(mut widths) = widths {
             widths.bind_in_scope(self.width_scope());
-            self.inferred_bindings.insert(name.to_owned(), widths);
+            local.widths = Some(widths);
         }
+        self.locals.insert(name.to_owned(), local);
         Ok(CheckedStmtKind::Let {
             name: name.to_owned(),
             value,
@@ -5465,7 +5445,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Look up a lexical value before consulting the block interface.
     fn has_local_name(&self, name: &str) -> bool {
-        self.names.contains(name)
+        self.locals.contains_key(name)
             || self.enclosing_type_locals.is_some_and(|contains| {
                 contains(name.split_once("::").map_or(name, |(head, _)| head))
             })
@@ -5475,13 +5455,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         if name == "_" && (self.kind == BodyKind::Function || self.in_loop_scope()) {
             return Err("cannot read the wildcard binding '_'".into());
         }
-        if self.local_type_aliases.contains_key(name) {
+        if self.locals.alias(name).is_some() {
             return Err(format!("'{name}' names a local type, expected a value"));
         }
         if let Some(value) = self.lexical_value(name) {
-            if let Some(&calls) = self.default_calls.get(name)
-                && !self.loop_values.contains_key(name)
-            {
+            if let Some(calls) = self.locals.get(name).and_then(|b| b.default_calls) {
                 self.decls.record_signature_use(Some(calls));
             }
             let literal = match &value.kind {
@@ -5563,17 +5541,18 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     }
 
     fn lexical_value(&self, name: &str) -> Option<&TypedExpr> {
-        self.loop_values
-            .get(name)
-            .or_else(|| self.function_values.get(name))
+        self.locals.get(name)?.expression()
     }
 
     /// Look up a typed local or an earlier data parameter in a signature.
     fn local_value_type(&self, name: &str) -> Option<&Type> {
-        self.values.get(name).or_else(|| {
-            self.signature_parameters
-                .and_then(|parameters| parameters.get(name))
-        })
+        self.locals
+            .get(name)
+            .and_then(LocalBinding::data_type)
+            .or_else(|| {
+                self.signature_parameters
+                    .and_then(|parameters| parameters.get(name))
+            })
     }
 
     fn module_constant(&self, name: &str) -> Option<&CheckedConstant> {
@@ -6398,17 +6377,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         // literal radix can still determine signedness at that width.
         let scoped_projection = match self.reference_type(expr) {
             Some((name, _)) => self
-                .inferred_bindings
-                .get(name)
+                .locals
+                .widths(name)
                 .is_some_and(|widths| widths.infers_at_use(expr)),
             None if matches!(expr, Expr::Index { .. } | Expr::Field { .. })
                 && expected.is_some_and(|target| !compatible(&ty, target)) =>
             {
-                crate::infer_literal::inline_projection_infers_at_use(
-                    expr,
-                    &ty,
-                    &self.inferred_bindings,
-                )?
+                crate::infer_literal::inline_projection_infers_at_use(expr, &ty, &self.locals)?
             }
             None => false,
         };
@@ -6420,7 +6395,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 );
         let dslx_bindings =
             (self.kind == BodyKind::Function || self.dslx_value_context || scoped_projection)
-                .then_some(&self.inferred_bindings);
+                .then_some(&self.locals);
         if dslx_projection {
             // Each nested aggregate infers its fields before a typed sibling
             // or the enclosing expression supplies a signed result type.
@@ -6510,7 +6485,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// binding's literal minimum to find the first concrete operand.
     fn dslx_widths(&self) -> Option<WidthLookup<'_>> {
         (self.kind == BodyKind::Function || self.dslx_value_context)
-            .then_some(WidthLookup::DslxLiterals(Some(&self.inferred_bindings)))
+            .then_some(WidthLookup::DslxLiterals(Some(&self.locals)))
     }
 
     fn common_widths(&self) -> Option<WidthLookup<'_>> {
@@ -6590,8 +6565,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             Expr::Match { arms, .. } => arms.iter().any(|arm| contains(&arm.value)),
             _ => self.reference_type(expr).is_some_and(|(name, ty)| {
                 matches!(ty, Type::Array { .. } | Type::Tuple(_))
-                    && self.inferred_bindings.get(name).is_some_and(|widths| {
-                        dslx || self.function_values.contains_key(name)
+                    && self.locals.widths(name).is_some_and(|widths| {
+                        dslx || self.locals.function_value(name).is_some()
                             || widths.infers_at_use(expr)
                     })
             }),
@@ -6776,7 +6751,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         let widths = self
             .common_widths()
-            .unwrap_or(WidthLookup::SelectedArmOnly(&self.inferred_bindings));
+            .unwrap_or(WidthLookup::SelectedArmOnly(&self.locals));
         common_type_hint(items, Some(widths), &|name, explicit| {
             self.call_needs_result(name, explicit)
         })
@@ -6883,7 +6858,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let Some(mut ty) = merged_operands(self, items.iter().copied())? else {
             return Ok(None);
         };
-        unify_inferred_members(&mut ty, items, &self.inferred_bindings)?;
+        unify_inferred_members(&mut ty, items, &self.locals)?;
         Ok(Some(ty))
     }
 
@@ -7288,9 +7263,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     self.deferred_callback_declaration = true;
                     return Err("match pattern requires a specialized callback".into());
                 }
-                return Ok(self.constant_pattern_names.contains(name)
+                return Ok(self.locals.is_constant(name)
                     || (head != name
-                        && self.local_type_aliases.contains_key(head)
+                        && self.locals.alias(head).is_some()
                         && self.is_type_member_name(name)?));
             }
             Ok(self.callback_index(head).is_none() && self.is_constant_pattern(name)?)
@@ -7472,7 +7447,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let local = crate::bx_import::local_callee_name(name);
         let binding = local.unwrap_or(name);
         let source_name = scope::source_binding_name(binding, &self.scope_alias_names);
-        if self.loop_values.contains_key(binding) {
+        if self.locals.is_loop_value(binding) {
             return Err(format!("'{source_name}' names a loop-local value"));
         }
         if local.is_some() || self.has_local_name(name) {
@@ -7753,10 +7728,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 let bound = if signed {
                     // A slice gives an inferred name a signed type at the
                     // reference, but reads its original constexpr value.
-                    matches!(expr, Expr::Name(name) if self.inferred_bindings.contains_key(name))
+                    matches!(expr, Expr::Name(name) if self.locals.widths(name).is_some())
                 } else {
-                    context_operands(expr, &self.inferred_bindings, context_width)?
-                        == ContextOperands::Bound
+                    context_operands(expr, &self.locals, context_width)? == ContextOperands::Bound
                 };
                 self.expr(expr, (!bound).then_some(&context.ty))
             }
@@ -7858,7 +7832,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let v = self.with_prepared_value(expr, |checker, expr| {
             let hint = match standard_width {
                 Some(width) => {
-                    let operands = context_operands(expr, &checker.inferred_bindings, width)?;
+                    let operands = context_operands(expr, &checker.locals, width)?;
                     (operands == ContextOperands::Inline).then_some(Type::unsigned(width))
                 }
                 None => minimum_type(expr)?,

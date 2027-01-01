@@ -26,6 +26,23 @@ choice depends on what a name denotes rather than how tokens group,
 preserve the operands and their source locations for the checker. This
 also lets editor tools parse an incomplete file without all its imports.
 
+### Lexical bindings
+
+Each name resolves to at most one binding at any lexical position. The
+requested operation does not participate in selecting that binding. For
+example, in `let chip = chip(data);` the initializer can call the outer
+function. After the declaration, `chip` denotes the result, even in callee
+position. Calling a non-callable result is an error, not a reason to
+resume looking for a function.
+
+Use `ScopedBindings` for local environments. Each pass stores the facts it
+has at that point: a grammar hint is not a checked type. A scope mark
+lets the pass restore all the facts for a shadowed name together. A walk
+of an unselected arm still inherits the nearest binding, even when there
+is no concrete value to evaluate. Tables of signatures, inferred types or
+hardware state can describe an already selected declaration; they must
+not compete to decide which declaration is visible.
+
 ## Source locations and AST identity
 
 The parser stores each declaration's source location on the AST node.

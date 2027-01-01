@@ -335,13 +335,14 @@ impl<'m> BodyChecker<'_, 'm> {
     /// Find the value substituted for a bare formal in a struct declaration.
     pub(super) fn direct_struct_binding(&self, expr: &Expr) -> Option<(&Type, &IrValue)> {
         let Expr::Name(name) = expr else { return None };
-        if !self.in_struct_definition || !self.constant_pattern_names.contains(name) {
+        if !self.in_struct_definition || !self.locals.is_constant(name) {
             return None;
         }
+        // A loop-local constant is a computed dimension, not a bare formal.
         let TypedExpr {
             ty,
             kind: super::K::Literal(value),
-        } = self.function_values.get(name)?
+        } = self.locals.function_value(name)?
         else {
             return None;
         };
@@ -495,7 +496,7 @@ impl<'m> BodyChecker<'_, 'm> {
             checker
                 .decls
                 .check_type_visibility(ty, visibility_at, |name| {
-                    checker.local_type_aliases.contains_key(name)
+                    checker.locals.alias(name).is_some()
                         || checker.type_bindings().is_some_and(|b| b.declares(name))
                 })?;
             let ty = checker.resolve_annotation(ty, depth, &mut copies)?;
@@ -746,8 +747,7 @@ impl<'m> BodyChecker<'_, 'm> {
 
     /// Look up an applied DSLX type while honoring aliases in the BX scope.
     fn imported_struct_template(&self, name: &str) -> Result<(String, String), String> {
-        if self.decls.type_aliases.contains_key(name) || self.local_type_aliases.contains_key(name)
-        {
+        if self.decls.type_aliases.contains_key(name) || self.locals.alias(name).is_some() {
             return Err(format!("type alias '{name}' takes no arguments"));
         }
         self.resolver
@@ -776,7 +776,7 @@ impl<'m> BodyChecker<'_, 'm> {
     ) -> Option<ContextualStruct<'m>> {
         let literal = expr.struct_literal()?;
         let name = literal.name;
-        if self.local_type_aliases.contains_key(name) {
+        if self.locals.alias(name).is_some() {
             return None;
         }
         if matches!(literal.args, StructLiteralArgs::Types(_)) {
@@ -1097,7 +1097,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 self.struct_value_with_prefix(base, name, args, /* structural= */ false)
             }
             StructApplication::Named(name)
-                if !self.local_type_aliases.contains_key(name)
+                if self.locals.alias(name).is_none()
                     && !self
                         .type_bindings()
                         .is_some_and(|bindings| bindings.declares(name))
@@ -1257,7 +1257,7 @@ impl<'m> BodyChecker<'_, 'm> {
         source: StructApplication<'_>,
     ) -> Result<Option<Type>, String> {
         let (name, args) = source.parts();
-        if !self.local_type_aliases.contains_key(name)
+        if self.locals.alias(name).is_none()
             && !self.type_bindings().is_some_and(|b| b.declares(name))
         {
             let arity = if let Some(def) = self.structs.template(name) {
@@ -1296,7 +1296,7 @@ impl<'m> BodyChecker<'_, 'm> {
         prefix: &[BoundStructArgument],
         canonical: &str,
     ) -> Result<Option<bool>, String> {
-        if self.local_type_aliases.contains_key(name)
+        if self.locals.alias(name).is_some()
             || self
                 .type_bindings()
                 .is_some_and(|bindings| bindings.declares(name))
@@ -1341,7 +1341,7 @@ impl<'m> BodyChecker<'_, 'm> {
     ) -> Result<(Type, BTreeMap<String, Input<'e>>), StructLiteralError> {
         let (name, explicit) = source.parts();
         let Some(template) = self.structs.template(name).filter(|_| {
-            !self.local_type_aliases.contains_key(name)
+            self.locals.alias(name).is_none()
                 && !self
                     .type_bindings()
                     .is_some_and(|bindings| bindings.declares(name))
@@ -1620,7 +1620,6 @@ impl<'m> BodyChecker<'_, 'm> {
                                     args.inferred_values,
                                 )?;
                                 if let Some(calls) = self.decls.share_signature_calls() {
-                                    self.default_calls.insert(param.name.clone(), calls);
                                     default_calls.insert(index, calls);
                                 }
                                 Ok(bound)
@@ -1634,6 +1633,12 @@ impl<'m> BodyChecker<'_, 'm> {
                         )?,
                     };
                     self.bind_parametric_value(&param.name, &bound);
+                    if let Some(&calls) = default_calls.get(&index) {
+                        self.locals
+                            .get_mut(&param.name)
+                            .expect("bound parametric")
+                            .default_calls = Some(calls);
+                    }
                     value_index += 1;
                     BoundStructArgument::Value(bound)
                 }
@@ -1645,7 +1650,14 @@ impl<'m> BodyChecker<'_, 'm> {
             result.push(bound);
         }
         // The layout depends on the values, not on whether they were defaulted.
-        self.default_calls.clear();
+        if !default_calls.is_empty() {
+            for param in &template.value_parametrics {
+                self.locals
+                    .get_mut(&param.name)
+                    .expect("bound parametric")
+                    .default_calls = None;
+            }
+        }
         name.append(format_args!(">"))?;
         let name = name.0;
         if let Some(instance) = self.structs.instances.get(&name) {
@@ -1766,7 +1778,7 @@ impl<'m> BodyChecker<'_, 'm> {
     ) -> Result<BoundParametricValue, String> {
         let ty = self.source_type(&parametric.ty)?;
         let value = if let Some(default) = &parametric.default {
-            self.names.insert(parametric.name.clone());
+            self.locals.reserve(&parametric.name);
             self.parametric_value(default, &ty)?
         } else {
             let bound = inferred

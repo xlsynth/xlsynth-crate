@@ -106,18 +106,16 @@ impl Refinements {
         for application in selected.into_values() {
             application.resolve_in(checker, &mut aliases, super::MAX_ELABORATION_DEPTH)?;
         }
-        checker
-            .local_type_aliases
-            .extend(aliases.into_iter().map(|(name, ty)| {
-                (
-                    name,
-                    super::scope::LocalTypeAlias {
-                        ty,
-                        can_construct: false,
-                        constructor: None,
-                    },
-                )
-            }));
+        for (name, ty) in aliases {
+            checker.locals.insert(
+                name,
+                super::LocalBinding::alias(super::scope::LocalTypeAlias {
+                    ty,
+                    can_construct: false,
+                    constructor: None,
+                }),
+            );
+        }
         Ok(())
     }
 }
@@ -712,26 +710,37 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         if let Some(names) = lookup_names {
             for &name in &names {
                 if let Some(value) = self
-                    .loop_values
+                    .locals
                     .get(name)
-                    .or_else(|| self.function_values.get(name))
+                    .and_then(super::LocalBinding::expression)
                 {
                     add_value(name, &value.ty, Some(value));
-                } else if let Some(ty) = self.values.get(name) {
+                } else if let Some(ty) = self
+                    .locals
+                    .get(name)
+                    .and_then(super::LocalBinding::data_type)
+                {
                     add_value(name, ty, None);
                 }
             }
             for name in names {
-                if let Some(alias) = self.local_type_aliases.get(name) {
+                if let Some(alias) = self.locals.alias(name) {
                     let term = infer.canonical(&alias.ty);
                     infer.aliases.insert(name.to_owned(), term);
                 }
             }
         } else {
-            for (name, ty) in &self.values {
-                add_value(name, ty, self.function_values.get(name));
+            for (name, binding) in self.locals.iter() {
+                if let Some(value) = binding.expression() {
+                    add_value(name, &value.ty, Some(value));
+                } else if let Some(ty) = binding.data_type() {
+                    add_value(name, ty, None);
+                }
             }
-            for (name, alias) in &self.local_type_aliases {
+            for (name, binding) in self.locals.iter() {
+                let Some(alias) = binding.as_alias() else {
+                    continue;
+                };
                 let term = infer.canonical(&alias.ty);
                 infer.aliases.insert(name.clone(), term);
             }

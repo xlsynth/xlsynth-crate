@@ -292,7 +292,7 @@ impl<'m> BodyChecker<'_, 'm> {
             self.resolver,
             |name, head| {
                 lexical(name, head).or_else(|| {
-                    if self.local_type_aliases.contains_key(name) {
+                    if self.locals.alias(name).is_some() {
                         Some(true)
                     } else {
                         self.has_local_name(head).then_some(false)
