@@ -1624,6 +1624,40 @@ endmodule
 }
 
 #[test]
+fn casez_sizes_literals_before_unsigned_comparison() {
+    for (selector, pattern, expected) in [
+        // An unsigned pattern affects the shift even at equal widths.
+        ("$signed(2'b11) >>> 1", "2'b01", 1),
+        ("$signed(2'b11)", "4'b0011", 1),
+        // Extend a leading wildcard or X to the literal's declared width,
+        // then zero-extend the literal to the comparison width.
+        ("4'b1101", "4'b?1", 1),
+        ("4'b1101", "2'b?1", 0),
+        ("4'bxxx1", "4'bx1", 1),
+        ("4'b1101", "4'bx1", 0),
+        ("2'b11", "2'b1111", 1),
+    ] {
+        let dut = format!(
+            r#"module m(input logic x, output logic out);
+  function automatic logic matches_item(input logic v);
+    casez ({selector})
+      {pattern}: matches_item = v;
+      default: matches_item = 1'b0;
+    endcase
+  endfunction
+  assign out = matches_item(x);
+endmodule
+"#
+        );
+        let module = compile_combo_module(&dut).unwrap();
+        let plan = plan_combo_eval(&module).unwrap();
+        let inputs = BTreeMap::from([("x".into(), vbits(1, Signedness::Unsigned, "1"))]);
+        let outputs = eval_combo(&module, &plan, &inputs).unwrap();
+        assert_eq!(outputs["out"].to_u64_if_known(), Some(expected), "{dut}");
+    }
+}
+
+#[test]
 fn casez_treats_selector_z_bits_as_wildcards() {
     let dut = r#"
 module casez_selz(

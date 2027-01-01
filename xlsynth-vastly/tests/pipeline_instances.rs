@@ -498,6 +498,72 @@ endmodule
 }
 
 #[test]
+fn clocked_casez_uses_one_width_for_selector_and_all_patterns() {
+    let rtl = r#"module parent(input wire clk, input wire [1:0] d, output wire q, output wire carry);
+  leaf u(.clk(clk), .d(d), .q(q), .carry(carry));
+endmodule
+module leaf(input wire clk, input wire [1:0] d, output logic q, output logic carry);
+  function automatic logic decode(input logic [1:0] v);
+    begin
+      casez (v)
+        1'b1: decode = 1'b1;
+        default: decode = 1'b0;
+      endcase
+    end
+  endfunction
+  function automatic logic increment(input logic [1:0] v);
+    begin
+      casez (v + 2'd1)
+        2'b00: increment = 1'b0;
+        3'b100: increment = 1'b1;
+        default: increment = 1'b0;
+      endcase
+    end
+  endfunction
+  always_ff @(posedge clk) begin
+    q <= decode(d);
+    carry <= increment(d);
+  end
+endmodule
+"#;
+    let module = compile_pipeline_module_with_top(rtl, "parent").unwrap();
+    let mut runner = FixtureRunner::new(&module).unwrap();
+    let d = runner.port_bindings().input("d").unwrap();
+    let edge = runner
+        .step_cycle_with_drive(&mut [], |drive| drive.set_u64(&d, 3))
+        .unwrap();
+    // The narrow pattern extends to 2'b01. The later three-bit pattern
+    // widens the addition before the first comparison, preserving its carry.
+    assert_eq!(edge.outputs["q"].to_u64_if_known(), Some(0));
+    assert_eq!(edge.outputs["carry"].to_u64_if_known(), Some(1));
+
+    let mut cov = CoverageCounters::default();
+    cov.register_functions(&module.fn_meta);
+    run_pipeline_and_collect_coverage(
+        &module,
+        &PipelineStimulus {
+            half_period: 1,
+            cycles: vec![PipelineCycle {
+                inputs: edge.inputs,
+            }],
+        },
+        &module.initial_state_x(),
+        &SourceText::new(rtl.to_owned()),
+        &mut cov,
+    )
+    .unwrap();
+    let arm_hits = |name: &str| {
+        module.fn_meta[name]
+            .arms
+            .iter()
+            .map(|arm| cov.selected_arm_spans[&arm.arm_span.into()])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(arm_hits("u.decode"), [0, 1]);
+    assert_eq!(arm_hits("u.increment"), [0, 1, 0]);
+}
+
+#[test]
 fn invalid_nonblocking_writes_still_evaluate_selectors_and_rhs_once() {
     let rtl = r#"
 module stage(input wire clk, output logic [1:0] q,

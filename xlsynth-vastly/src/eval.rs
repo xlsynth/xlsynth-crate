@@ -390,6 +390,7 @@ enum TypeOp {
 enum Work<'a, E> {
     Eval(&'a E, Context),
     Resolve(&'a E, Context),
+    CaseSelector(&'a E, u32),
     Probe(&'a E),
     FinishType(TypeOp),
     Dimension(&'a E, Context),
@@ -425,13 +426,23 @@ struct Evaluator<'a, E> {
 }
 
 impl<'a, E: Expression> Evaluator<'a, E> {
+    fn new(scope: EvalScope<'a>) -> Self {
+        Self {
+            scope,
+            work: Vec::new(),
+            values: Vec::new(),
+            types: Vec::new(),
+            dimensions: BTreeMap::new(),
+        }
+    }
+
     /// Evaluate from the root, suspending each operator while visiting its
     /// children. Type probes and actual arguments use the same work stack.
     fn run(
         expr: &'a E,
         scope: EvalScope<'a>,
         width: Option<u32>,
-        mut coverage: Option<&mut FunctionCoverage<'_>>,
+        coverage: Option<&mut FunctionCoverage<'_>>,
     ) -> Result<Value4> {
         // Port connections and simple assignments often consist of one
         // read. They need neither a work stack nor an operand stack.
@@ -447,20 +458,19 @@ impl<'a, E: Expression> Evaluator<'a, E> {
             sign: None,
             mode: Mode::Execute,
         };
-        let mut evaluator = Self {
-            scope,
-            work: Vec::new(),
-            values: Vec::new(),
-            types: Vec::new(),
-            dimensions: BTreeMap::new(),
-        };
+        let mut evaluator = Self::new(scope);
         evaluator.visit(expr, ctx)?;
-        while let Some(work) = evaluator.work.pop() {
-            evaluator.step(work, coverage.as_deref_mut())?;
+        evaluator.finish(coverage)
+    }
+
+    /// Execute the pending work for one expression in its lexical scope.
+    fn finish(mut self, mut coverage: Option<&mut FunctionCoverage<'_>>) -> Result<Value4> {
+        while let Some(work) = self.work.pop() {
+            self.step(work, coverage.as_deref_mut())?;
         }
-        debug_assert!(evaluator.types.is_empty());
-        debug_assert_eq!(evaluator.values.len(), 1);
-        Ok(evaluator.pop())
+        debug_assert!(self.types.is_empty());
+        debug_assert_eq!(self.values.len(), 1);
+        Ok(self.pop())
     }
 
     fn pop(&mut self) -> Value4 {
@@ -791,6 +801,15 @@ impl<'a, E: Expression> Evaluator<'a, E> {
             }
             Work::Probe(expr) => return self.probe(expr),
             Work::FinishType(op) => return self.finish_type(op),
+            Work::CaseSelector(expr, pattern_width) => {
+                let ctx = Context {
+                    width: Some(self.pop_type().width.max(pattern_width)),
+                    sign: Some(Signedness::Unsigned),
+                    mode: Mode::Execute,
+                };
+                self.work.push(Work::Coerce(ctx));
+                return self.visit(expr, ctx);
+            }
             Work::Resolve(expr, ctx) => {
                 let ty = self.common_type();
                 let ctx = Context {
@@ -923,6 +942,28 @@ fn takes_context(expr: &impl Expression) -> bool {
         Node::Binary(op, ..) => binary_takes_context(op),
         _ => false,
     }
+}
+
+/// All supported casez items are unsigned binary literals. Their common
+/// width and sign reach the selector before arithmetic or shifts execute.
+pub(crate) fn eval_casez_selector(
+    expr: &Expr,
+    scope: EvalScope<'_>,
+    pattern_width: u32,
+    coverage: Option<&mut FunctionCoverage<'_>>,
+) -> Result<Value4> {
+    if !takes_context(expr) {
+        let value = scope.eval(expr, None, coverage)?;
+        return Ok(operand_with_own_sign_ctx(
+            value,
+            Some(pattern_width),
+            Some(Signedness::Unsigned),
+        ));
+    }
+    let mut evaluator = Evaluator::new(scope);
+    evaluator.work.push(Work::CaseSelector(expr, pattern_width));
+    evaluator.probe(expr)?;
+    evaluator.finish(coverage)
 }
 
 pub(crate) fn eval_ast_inner(

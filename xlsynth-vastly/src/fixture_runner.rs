@@ -707,7 +707,7 @@ impl ClockDependencyAnalyzer<'_> {
         local_deps.insert(function.name.clone(), false);
 
         match &function.body {
-            CompiledFunctionBody::Casez { selector, arms } => {
+            CompiledFunctionBody::Casez { selector, arms, .. } => {
                 if self.expr_depends_on_clock(selector, &local_deps)? {
                     return Ok(true);
                 }

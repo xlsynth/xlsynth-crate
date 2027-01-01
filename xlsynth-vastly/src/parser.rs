@@ -617,6 +617,18 @@ fn parse_verilog_number_with_origin(s: &str) -> Result<(Value4, bool)> {
     Ok((v, true))
 }
 
+/// Parse the unsigned binary literals accepted as casez patterns using the
+/// same padding and truncation rules as ordinary expression literals.
+pub(crate) fn parse_casez_literal(width: u32, digits: &str) -> Result<Value4> {
+    parse_based_bits(
+        Some(width),
+        Signedness::Unsigned,
+        1,
+        digits,
+        parse_bin_digit,
+    )
+}
+
 fn parse_based_digits(
     width_opt: Option<u32>,
     signedness: Signedness,

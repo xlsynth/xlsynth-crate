@@ -15,13 +15,12 @@ use crate::Signedness;
 use crate::SourceText;
 use crate::Value4;
 use crate::ast::Expr;
-use crate::combo_compile::CasezPattern;
 use crate::combo_compile::CompiledComboModule;
 use crate::combo_compile::CompiledFunction;
 use crate::combo_compile::CompiledFunctionBody;
 use crate::compiled_module::DeclInfo;
 use crate::eval::slice_bounds;
-use crate::eval::{eval_ast, eval_ast_inner, eval_spanned};
+use crate::eval::{eval_ast, eval_ast_inner, eval_casez_selector, eval_spanned};
 use crate::packed::packed_index_selection;
 use crate::packed::packed_index_selection_if_in_bounds;
 use crate::pipeline_compile::FunctionMeta;
@@ -594,7 +593,7 @@ fn collect_function_reads(
         let mut calls = BTreeSet::new();
         match &func.body {
             CompiledFunctionBody::Expr { expr, .. } => expr.collect_refs(&mut reads, &mut calls),
-            CompiledFunctionBody::Casez { selector, arms } => {
+            CompiledFunctionBody::Casez { selector, arms, .. } => {
                 selector.collect_refs(&mut reads, &mut calls);
                 for arm in arms {
                     arm.value.collect_refs(&mut reads, &mut calls);
@@ -747,10 +746,13 @@ impl<'a> EvalScope<'a> {
                     scope.eval(expr, Some(f.ret_width), coverage)?
                 }
             }
-            CompiledFunctionBody::Casez { selector, arms } => {
-                let sel = scope
-                    .eval(selector, None, coverage.as_deref_mut())?
-                    .to_bit_string_msb_first();
+            CompiledFunctionBody::Casez {
+                selector,
+                pattern_width,
+                arms,
+            } => {
+                let sel =
+                    eval_casez_selector(selector, scope, *pattern_width, coverage.as_deref_mut())?;
                 let selected = arms
                     .iter()
                     .position(|arm| arm.pat.as_ref().is_some_and(|pat| casez_matches(&sel, pat)))
@@ -778,63 +780,20 @@ impl<'a> EvalScope<'a> {
     }
 }
 
-fn casez_matches(sel_bits_msb: &str, pat: &CasezPattern) -> bool {
-    // Align widths by truncating/left-padding sel with Xs (conservative).
-    let mut sel: String = sel_bits_msb.to_string();
-    if sel.len() > pat.width as usize {
-        sel = sel[sel.len() - pat.width as usize..].to_string();
-    } else if sel.len() < pat.width as usize {
-        let mut pad = "x".repeat(pat.width as usize - sel.len());
-        pad.push_str(&sel);
-        sel = pad;
-    }
-    let bits = pat.bits_msb.as_str();
-    if bits.len() != pat.width as usize {
-        // Accept shorter patterns by left-padding with zeros (generator
-        // shouldn't do this).
-        if bits.len() > pat.width as usize {
-            return false;
-        }
-        let mut pad = "0".repeat(pat.width as usize - bits.len());
-        pad.push_str(bits);
-        return casez_matches(
-            &sel,
-            &CasezPattern {
-                width: pat.width,
-                bits_msb: pad,
-            },
-        );
-    }
-
-    for (sb, pb) in sel.chars().zip(bits.chars()) {
-        // `casez` treats z/? bits in either selector or pattern as wildcards.
-        if matches!(sb, '?' | 'z' | 'Z') || matches!(pb, '?' | 'z' | 'Z') {
-            continue;
-        }
-        match pb {
-            '0' => {
-                if sb != '0' {
-                    return false;
-                }
-            }
-            '1' => {
-                if sb != '1' {
-                    return false;
-                }
-            }
-            'x' | 'X' => {
-                if !matches!(sb, 'x' | 'X') {
-                    return false;
-                }
-            }
-            other => {
-                // Unknown pattern char => no match.
-                let _ = other;
-                return false;
-            }
-        }
-    }
-    true
+/// Compare at the selector's common width. A Z in either operand is a
+/// wildcard, including a question mark in a pattern. X matches X exactly.
+fn casez_matches(selector: &Value4, pattern: &Value4) -> bool {
+    debug_assert!(selector.width >= pattern.width);
+    let padded = pattern
+        .bits_lsb_first()
+        .iter()
+        .copied()
+        .chain(std::iter::repeat(LogicBit::Zero));
+    selector
+        .bits_lsb_first()
+        .iter()
+        .zip(padded)
+        .all(|(&s, p)| s == LogicBit::Z || p == LogicBit::Z || s == p)
 }
 
 #[cfg(test)]

@@ -93,16 +93,10 @@ impl ModuleAssign {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CasezPattern {
-    pub width: u32,
-    /// MSB-first chars, with '?' and 'z' as don't-care.
-    pub bits_msb: String,
-}
-
+/// A case item with its literal sized at compile time. None marks the default.
 #[derive(Debug, Clone)]
 pub struct CasezArm {
-    pub pat: Option<CasezPattern>, // None => default
+    pub pat: Option<Value4>,
     pub value: Expr,
 }
 
@@ -133,6 +127,7 @@ pub struct CompiledFunction {
 pub enum CompiledFunctionBody {
     Casez {
         selector: Expr,
+        pattern_width: u32,
         arms: Vec<CasezArm>,
     },
     Expr {
@@ -286,16 +281,20 @@ pub(crate) fn lower_function(
         FunctionBody::UniqueCasez { selector, arms, .. } => {
             let selector = rewrite_packed_expr(selector.clone(), &fn_decls)?;
             let mut out_arms: Vec<CasezArm> = Vec::new();
+            let mut pattern_width = 0;
             for a in arms {
                 let value = rewrite_packed_expr(a.value.clone(), &fn_decls)?;
-                let pat = a.pat.as_ref().map(|p| CasezPattern {
-                    width: p.width,
-                    bits_msb: p.bits_msb.clone(),
-                });
+                let pat = if let Some(p) = &a.pat {
+                    pattern_width = pattern_width.max(p.width);
+                    Some(crate::parser::parse_casez_literal(p.width, &p.bits_msb)?)
+                } else {
+                    None
+                };
                 out_arms.push(CasezArm { pat, value });
             }
             CompiledFunctionBody::Casez {
                 selector,
+                pattern_width,
                 arms: out_arms,
             }
         }
