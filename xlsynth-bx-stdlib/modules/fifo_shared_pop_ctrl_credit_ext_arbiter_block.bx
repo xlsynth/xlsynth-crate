@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use credit_receiver::credit_width;
+use delay_valid;
+use fifo_shared_pop_ctrl_credit_ext_arbiter::transfer;
+
+// Per-FIFO heads and credits share P independently arbitrated RAM read ports.
+pub struct Output<P: u32, N: u32, D: u32, W: u32, MAX_CREDIT: u32> {
+    head_ready: bits[N],
+    pop_sender_in_reset: bool,
+    pop_valid: bits[P],
+    pop_fifo_id: bits[ceillog2(N)][P],
+    pop_data: bits[W][P],
+    pop_empty: bits[N],
+    credit_available_pop: bits[credit_width(MAX_CREDIT)][N],
+    credit_count_pop: bits[credit_width(MAX_CREDIT)][N],
+    dealloc_valid: bits[N],
+    dealloc_entry_id: bits[ceillog2(D)][N],
+    data_ram_rd_addr_valid: bits[P],
+    data_ram_rd_addr: bits[ceillog2(D)][P],
+    arb_request: bits[N][P],
+    arb_enable_priority_update: bits[P],
+}
+
+// The RAM supplies response valid. The delay's valid bits only enable tag
+// writes. Peer reset flushes them just like local reset, without clearing data.
+block delay_id<L: u32, B: u32>(clk, peer: bool, issue: bool, id: bits[B]) -> bits[B] {
+    reg valid: bits[L] = 0;
+    reg data: bits[B * L];
+    let (delayed, next) = delay_valid::transfer<B, L>(
+        delay_valid::State<B, L> { valid, data }, issue, id);
+    valid := if peer { 0 } else { next.valid };
+    data := next.data;
+    delayed.out_data
+}
+
+// Each FIFO holds its last released address until the next release or reset.
+block deallocate<N: u32, A: u32>(clk, peer: bool, accepted: bits[N], head: bits[A][N])
+    -> (bits[N], bits[A][N]) {
+    reg valid: bits[N] = 0;
+    reg entry: bits[A][N] = zero!<bits[A][N]>();
+    valid := if peer { 0 } else { accepted };
+    let next = unroll_for! (i, ids): (u32, bits[A][N]) in 0..N {
+        if accepted[i+:u1] { update(ids, i, head[i]) } else { ids }
+    }(entry);
+    entry := if peer { zero!<bits[A][N]>() } else { next };
+    (valid, entry)
+}
+
+// Either reset reloads the live initial balances at the edge without gating
+// read issues or RAM responses. Only local rst drives pop_sender_in_reset.
+pub block br_fifo_shared_pop_ctrl_credit_ext_arbiter
+    <P: u32 = {1}, N: u32 = {2}, D: u32 = {2}, W: u32 = {1}, MAX_CREDIT: u32 = {1},
+     REGISTER_DEALLOCATION: bool = {false}, LATENCY: u32 = {0}, ALWAYS_GRANTS: bool = {true}>
+    (clk, rst, head_valid: bits[N], head: bits[ceillog2(D)][N], ram_empty: bits[N],
+     pop_receiver_in_reset: bool, pop_credit: bits[N],
+     credit_initial_pop: bits[credit_width(MAX_CREDIT)][N],
+     credit_withhold_pop: bits[credit_width(MAX_CREDIT)][N],
+     data_ram_rd_data_valid: bits[P], data_ram_rd_data: bits[W][P],
+     arb_grant: bits[N][P], arb_can_grant: bits[N][P]) -> Output<P, N, D, W, MAX_CREDIT> {
+    const_assert!(W >= 1);
+    reg credit_count_pop: bits[credit_width(MAX_CREDIT)][N];
+    let (live, next) = transfer<P, N, D, MAX_CREDIT, ALWAYS_GRANTS>(
+        credit_count_pop, head_valid, head, pop_credit, credit_withhold_pop, arb_grant, arb_can_grant);
+    credit_count_pop := if rst || pop_receiver_in_reset { credit_initial_pop } else { next };
+
+    let accepted = head_valid & live.head_ready;
+    let (dealloc_valid, dealloc_entry_id) = const if REGISTER_DEALLOCATION {
+        deallocate<N, {ceillog2(D)}>(pop_receiver_in_reset, accepted, head)
+    } else { (accepted, head) };
+    let pop_fifo_id = unroll_for! (p, ids): (u32, bits[ceillog2(N)][P]) in 0..P {
+        let id = delay_id<LATENCY, {ceillog2(N)}>(
+            pop_receiver_in_reset, live.data_ram_rd_addr_valid[p+:u1], live.fifo_id[p]);
+        update(ids, p, id)
+    }(live.fifo_id);
+    Output<P, N, D, W, MAX_CREDIT> {
+        head_ready: live.head_ready, pop_sender_in_reset: rst, pop_valid: data_ram_rd_data_valid,
+        pop_fifo_id, pop_data: data_ram_rd_data, pop_empty: ram_empty,
+        credit_available_pop: live.credit_available_pop, credit_count_pop,
+        dealloc_valid, dealloc_entry_id, data_ram_rd_addr_valid: live.data_ram_rd_addr_valid,
+        data_ram_rd_addr: live.data_ram_rd_addr, arb_request: live.arb_request,
+        arb_enable_priority_update: !bits[P]:0,
+    }
+}

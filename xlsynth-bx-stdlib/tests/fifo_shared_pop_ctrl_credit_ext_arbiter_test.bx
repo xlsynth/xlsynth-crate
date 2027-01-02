@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_fixed::can_grant;
+use fifo_shared_pop_ctrl_credit_ext_arbiter_block::{Output, br_fifo_shared_pop_ctrl_credit_ext_arbiter};
+
+#[test]
+block delayed_grant_and_immediate_return() {
+    reg valid: u2;
+    reg head: u3[2];
+    reg returned: u2;
+    reg reserve: u1;
+    reg grant: u2;
+    reg eligible: u2;
+    reg data: u8;
+    let p = br_fifo_shared_pop_ctrl_credit_ext_arbiter<1, 2, 5, 8, 1, false, 0, false>(
+        valid, head, !valid, false, returned, [1, 1], [reserve, 0], grant != 0, [data],
+        [grant], [eligible]);
+    let read = (p.data_ram_rd_addr_valid, p.data_ram_rd_addr);
+    let pop = (p.pop_valid, p.pop_fifo_id, p.pop_data);
+    valid := 0;
+    head := [4, 3];
+    returned := 0;
+    reserve := 0;
+    grant := 0;
+    eligible := 0;
+    data := 0;
+    tick!(rst: true);
+
+    // Neither request issues a read until the arbiter permits it.
+    valid := 0b11;
+    assert_eq((p.arb_request, p.head_ready, p.dealloc_valid), ([0b11], 0, 0));
+    assert_eq(read, (0, [0]));
+    tick!();
+
+    // Withholding withdraws FIFO zero's request without changing its head.
+    reserve := 1;
+    eligible := 0b11;
+    grant := 0b10;
+    data := 0x33;
+    assert_eq((p.credit_count_pop, p.credit_available_pop), ([1, 1], [0, 1]));
+    assert_eq((p.arb_request, p.head_ready), ([0b10], 0b10));
+    assert_eq(read, (1, [3]));
+    assert_eq((p.dealloc_valid, p.dealloc_entry_id), (0b10, [4, 3]));
+    assert_eq(pop, (1, [1], [0x33]));
+    tick!();
+
+    // A returned credit funds FIFO one's next read in this very cycle.
+    head := [4, 2];
+    returned := 0b10;
+    data := 0x22;
+    assert_eq((p.credit_count_pop, p.credit_available_pop), ([1, 0], [0, 1]));
+    assert_eq(read, (1, [2]));
+    assert_eq(pop, (1, [1], [0x22]));
+    tick!();
+    valid := 0b01;
+    returned := 0;
+    reserve := 0;
+    grant := 0b01;
+    eligible := 0b01;
+    data := 0x44;
+    assert_eq(p.credit_count_pop, [1, 0]);
+    assert_eq(read, (1, [4]));
+    assert_eq(pop, (1, [0], [0x44]));
+}
+
+// Each bank arbitrates only the heads routed to it by the low address bit.
+block banked(clk, valid: u3, head: u3[3], peer: bool, response: u2, data: u8[2])
+    -> Output<2, 3, 8, 8, 2> {
+    let request: u3[2];
+    let even = can_grant(request[0]);
+    let odd = can_grant(request[1]);
+    let p = br_fifo_shared_pop_ctrl_credit_ext_arbiter<2, 3, 8, 8, 2, true, 2, true>(
+        valid, head, !valid, peer, 0, [1, 1, 2], [0, 0, 0], response, data,
+        [request[0] & even, request[1] & odd], [even, odd]);
+    request = p.arb_request;
+    p
+}
+
+#[test]
+block bank_contention_and_return_tags() {
+    reg valid: u3;
+    reg head: u3[3];
+    reg peer: bool;
+    reg response: u2;
+    reg data: u8[2];
+    let p = banked(valid, head, peer, response, data);
+    let read = (p.data_ram_rd_addr_valid, p.data_ram_rd_addr);
+    let freed = (p.dealloc_valid, p.dealloc_entry_id);
+    let pop = (p.pop_valid, p.pop_fifo_id, p.pop_data);
+    valid := 0;
+    head := [3, 4, 6];
+    peer := false;
+    response := 0;
+    data := [0, 0];
+    tick!(rst: true);
+
+    valid := 0b111;
+    assert_eq((p.arb_request, p.arb_enable_priority_update), ([0b110, 0b001], 0b11));
+    assert_eq((p.head_ready, p.dealloc_valid, p.pop_valid), (0b011, 0, 0));
+    assert_eq(read, (0b11, [4, 3]));
+    tick!();
+
+    // FIFO two wins the even bank as the previous two rows are freed.
+    valid := 0b100;
+    head := [0, 0, 6];
+    assert_eq((p.credit_count_pop, p.head_ready), ([0, 0, 2], 0b100));
+    assert_eq(read, (0b01, [6, 0]));
+    assert_eq(freed, (0b011, [3, 4, 0]));
+    tick!();
+    valid := 0;
+    response := 0b11;
+    data := [0x44, 0x33];
+    assert_eq((p.pop_empty, p.credit_count_pop), (0b111, [0, 0, 1]));
+    assert_eq(freed, (0b100, [3, 4, 6]));
+    assert_eq(pop, (0b11, [1, 0], [0x44, 0x33]));
+    tick!();
+
+    // Peer reset leaves this cycle's issue and return live. The RAM must
+    // discard the new read, and its tag must not advance after the reset.
+    peer := true;
+    valid := 0b100;
+    head := [0, 0, 7];
+    response := 0b01;
+    data := [0x66, 0];
+    assert_eq(p.pop_sender_in_reset, false);
+    assert_eq(read, (0b10, [0, 7]));
+    assert_eq(pop, (0b01, [2, 0], [0x66, 0]));
+    tick!();
+    peer := false;
+    valid := 0;
+    response := 0;
+    assert_eq((p.credit_count_pop, p.head_ready), ([1, 1, 2], 0b111));
+    assert_eq(freed, (0, [0, 0, 0]));
+    tick!();
+    assert_eq((p.pop_valid, p.pop_fifo_id), (0, [2, 0]));
+
+    // The tag of a read issued one cycle before local reset still clocks
+    // into the last stage on the reset edge. No RAM response is due.
+    valid := 0b010;
+    head := [0, 5, 0];
+    assert_eq(read, (0b10, [0, 5]));
+    tick!();
+    valid := 0;
+    assert_eq(freed, (0b010, [0, 5, 0]));
+    tick!(rst: true);
+    assert_eq((p.pop_valid, p.pop_fifo_id), (0, [2, 1]));
+    assert_eq(freed, (0, [0, 0, 0]));
+    assert_eq(p.credit_count_pop, [1, 1, 2]);
+}

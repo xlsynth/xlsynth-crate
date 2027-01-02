@@ -122,6 +122,10 @@ library_sources! {
     "fifo_flops_push_credit_block.bx" =>
         FIFO_FLOPS_PUSH_CREDIT_BLOCK_BX, fifo_flops_push_credit_block_path;
     "fifo_flops_typed.bx" => FIFO_FLOPS_TYPED_BX, fifo_flops_typed_path;
+    "fifo_shared_pop_ctrl_credit_ext_arbiter.x" =>
+        FIFO_SHARED_POP_CTRL_CREDIT_EXT_ARBITER_DSLX, fifo_shared_pop_ctrl_credit_ext_arbiter_path;
+    "fifo_shared_pop_ctrl_credit_ext_arbiter_block.bx" =>
+        FIFO_SHARED_POP_CTRL_CREDIT_EXT_ARBITER_BLOCK_BX, fifo_shared_pop_ctrl_credit_ext_arbiter_block_path;
     "fifo_staging_buffer.x" => FIFO_STAGING_BUFFER_DSLX, fifo_staging_buffer_path;
     "fifo_staging_buffer_block.bx" => FIFO_STAGING_BUFFER_BLOCK_BX, fifo_staging_buffer_block_path;
     "flow_arb_fixed.x" => FLOW_ARB_FIXED_DSLX, flow_arb_fixed_path;

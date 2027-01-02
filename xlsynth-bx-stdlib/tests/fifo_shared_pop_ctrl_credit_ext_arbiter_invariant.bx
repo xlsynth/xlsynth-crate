@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use credit_receiver::credit_width;
+use fifo_shared_pop_ctrl_credit_ext_arbiter_block::br_fifo_shared_pop_ctrl_credit_ext_arbiter;
+use fifo_shared_pop_ctrl_credit_ext_arbiter_contract::model;
+
+// At latency two the first reset can clock an arbitrary first-stage tag
+// into the output. Skip the cycle after each local reset in that case.
+// The clocked test checks a later reset with a known pending tag.
+block tag_matches<L: u32, B: u32>(clk, peer: bool, issue: bool, id: bits[B], actual: bits[B])
+    -> bool {
+    const_assert!(L <= 2);
+    reg pending: bool = false;
+    reg previous: bits[B];
+    reg sampled: bool = false;
+    pending := issue && !peer;
+    previous := id;
+    sampled := true;
+    reg expected: bits[B];
+    let write = if L == 2 { pending } else { issue };
+    let tag = if L == 2 { previous } else { id };
+    expected := if write { tag } else { actual };
+    if L == 0 { actual == id } else { (L == 2 && !sampled) || actual == expected }
+}
+
+// Both resets reload the symbolic credit allocation. Check that only the
+// local reset reaches the receiver and neither masks a live read or response.
+block check<P: u32, N: u32, D: u32, M: u32, R: bool, L: u32, ALWAYS: bool>
+    (clk, rst, valid: bits[N], head: bits[ceillog2(D)][N], empty: bits[N], peer: bool,
+     returned: bits[N], initial: bits[credit_width(M)][N], reserve: bits[credit_width(M)][N],
+     response: bits[P], data: u8[P], grant: bits[N][P], eligible: bits[N][P]) -> bool {
+    let q = br_fifo_shared_pop_ctrl_credit_ext_arbiter<P, N, D, 8, M, R, L, ALWAYS>(
+        valid, head, empty, peer, returned, initial, reserve, response, data, grant, eligible);
+    // Even before the first reload, a live issue can capture an unreset tag.
+    let (m, next) = model<P, N, D, M, ALWAYS>(
+        q.credit_count_pop, valid, head, returned, reserve, grant, eligible);
+    reg balances: bits[credit_width(M)][N];
+    balances := if rst || peer { initial } else { next };
+    let reads = q.credit_count_pop == balances && q.credit_available_pop == m.credit_available_pop &&
+                q.arb_request == m.arb_request && and_reduce(q.arb_enable_priority_update) &&
+                q.head_ready == m.head_ready && q.data_ram_rd_addr_valid == m.data_ram_rd_addr_valid &&
+                q.data_ram_rd_addr == m.data_ram_rd_addr;
+
+    let accepted = valid & m.head_ready;
+    reg freed: bits[N] = 0;
+    reg entry: bits[ceillog2(D)][N] = zero!<bits[ceillog2(D)][N]>();
+    freed := if peer { 0 } else { accepted };
+    let rows = unroll_for! (i, rows): (u32, bits[ceillog2(D)][N]) in 0..N {
+        let row = if accepted[i+:u1] { head[i] } else { entry[i] };
+        update(rows, i, if peer { 0 } else { row })
+    }(entry);
+    entry := rows;
+    let released = q.dealloc_valid == (if R { freed } else { accepted }) &&
+                   q.dealloc_entry_id == (if R { entry } else { head });
+    let tags = unroll_for! (p, ok): (u32, bool) in 0..P {
+        let matched = tag_matches<L, {ceillog2(N)}>(
+            peer, m.data_ram_rd_addr_valid[p+:u1], m.fifo_id[p], q.pop_fifo_id[p]);
+        ok && matched
+    }(true);
+    reads && released && tags && q.pop_sender_in_reset == rst && q.pop_empty == empty &&
+    q.pop_valid == response && q.pop_data == data
+}
+
+#[invariant]
+block direct(clk, rst, valid: u2, head: u1[2], empty: u2, peer: bool, returned: u2,
+             initial: u1[2], reserve: u1[2], response: u1, data: u8[1], grant: u2[1],
+             eligible: u2[1]) -> bool {
+    let ok = check<1, 2, 2, 1, false, 0, true>(
+        valid, head, empty, peer, returned, initial, reserve, response, data, grant, eligible);
+    ok
+}
+
+#[invariant]
+block banked(clk, rst, valid: u4, head: u5[4], empty: u4, peer: bool, returned: u4,
+             initial: u3[4], reserve: u3[4], response: u2, data: u8[2], grant: u4[2],
+             eligible: u4[2]) -> bool {
+    let ok = check<2, 4, 32, 4, true, 1, true>(
+        valid, head, empty, peer, returned, initial, reserve, response, data, grant, eligible);
+    ok
+}
+
+#[invariant]
+block delayed_grants(clk, rst, valid: u3, head: u3[3], empty: u3, peer: bool, returned: u3,
+                     initial: u2[3], reserve: u2[3], response: u2, data: u8[2], grant: u3[2],
+                     eligible: u3[2]) -> bool {
+    let ok = check<2, 3, 5, 2, true, 2, false>(
+        valid, head, empty, peer, returned, initial, reserve, response, data, grant, eligible);
+    ok
+}

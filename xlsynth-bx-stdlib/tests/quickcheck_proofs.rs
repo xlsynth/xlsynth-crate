@@ -125,6 +125,15 @@ fn fifo_ctrl_1r1w_push_credit_transitions_prove() {
 }
 
 #[test]
+fn shared_pop_credit_routes_and_debits_accepted_heads() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("fifo_shared_pop_ctrl_credit_ext_arbiter_contract.x"),
+        &[xlsynth_bx_stdlib::modules_dir(), &tests],
+    );
+}
+
+#[test]
 fn arb_fixed_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_bx_stdlib::arb_fixed_path(),
