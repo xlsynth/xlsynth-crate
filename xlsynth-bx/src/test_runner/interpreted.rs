@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvaluator, BlockSample, BlockState, RegisterInit};
+use xlsynth_pir::block_eval::{BlockEvaluator, BlockSettleResult, BlockState, RegisterInit};
 use xlsynth_pir::block_transition::BlockTransition;
 use xlsynth_pir::ir::{Block, Package, Register};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
@@ -19,13 +19,14 @@ use super::{
 };
 
 /// Persistent drives and committed state. All observations between the last
-/// drive and the active edge share one sample, including its pending writes.
+/// drive and the active edge share one settled result, including pending
+/// writes.
 pub(super) struct BlockInterpreterSimulation<'a> {
     evaluator: BlockEvaluator<'a>,
     registers: &'a [Register],
     drives: BlockDrives,
     state: BlockState,
-    settled: Option<BlockSample>,
+    settled: Option<BlockSettleResult>,
 }
 
 impl<'a> BlockInterpreterSimulation<'a> {
@@ -82,15 +83,15 @@ impl BlockSimulationBackend for BlockInterpreterSimulation<'_> {
 
 impl BlockSimulation for BlockInterpreterSimulation<'_> {
     /// Hardware assertions apply at the active edge, even if an earlier
-    /// sample saw different inputs.
+    /// evaluation saw different inputs.
     fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError> {
-        let sample = match &self.settled {
-            Some(sample) => sample,
+        let settled = match &self.settled {
+            Some(settled) => settled,
             None => self
                 .settled
-                .insert(self.evaluator.sample(&self.state, &self.drives.values)?),
+                .insert(self.evaluator.settle(&self.state, &self.drives.values)?),
         };
-        sample
+        settled
             .outputs()
             .get(index)
             .cloned()
@@ -106,11 +107,11 @@ impl BlockSimulation for BlockInterpreterSimulation<'_> {
     }
 
     fn tick(&mut self) -> Result<(), ExecutionError> {
-        let sample = match self.settled.take() {
-            Some(sample) => sample,
-            None => self.evaluator.sample(&self.state, &self.drives.values)?,
+        let settled = match self.settled.take() {
+            Some(settled) => settled,
+            None => self.evaluator.settle(&self.state, &self.drives.values)?,
         };
-        self.state = sample.commit(!self.drives.in_reset())?.next_state;
+        self.state = settled.commit(!self.drives.in_reset())?.next_state;
         Ok(())
     }
 }

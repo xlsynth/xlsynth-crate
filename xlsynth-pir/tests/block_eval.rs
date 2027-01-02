@@ -952,11 +952,11 @@ fn hierarchy_rejects_conflicting_reset_polarities() {
     );
 }
 
-/// Samples can be inspected independently of assertion and write failures.
+/// Settled outputs are available even when the edge would fail.
 #[test]
-fn sampled_outputs_precede_assertions_and_write_conflicts() -> Result<(), Box<dyn std::error::Error>>
+fn settled_outputs_precede_assertions_and_write_conflicts() -> Result<(), Box<dyn std::error::Error>>
 {
-    let ir = r#"package sample
+    let ir = r#"package settle
 top block dut(clk: clock, d: bits[1], en: bits[1], q: bits[1]) {
   reg r(bits[1])
   d: bits[1] = input_port(name=d, id=1)
@@ -972,15 +972,15 @@ top block dut(clk: clock, d: bits[1], en: bits[1], q: bits[1]) {
     let evaluator = BlockEvaluator::prepare(&package, "dut")?;
     let state = evaluator.initial_state(RegisterInit::Supplied(vec![IrValue::bool(true)]))?;
     let bad = [IrValue::bool(false), IrValue::bool(true)];
-    let sample = evaluator.sample(&state, &bad)?;
-    assert_eq!(sample.outputs(), state.values());
+    let settled = evaluator.settle(&state, &bad)?;
+    assert_eq!(settled.outputs(), state.values());
     assert!(matches!(
-        sample.commit(true),
+        settled.commit(true),
         Err(BlockEvalError::Runtime(_))
     ));
-    let masked = evaluator.sample(&state, &bad)?.commit(false)?;
+    let masked = evaluator.settle(&state, &bad)?.commit(false)?;
     assert_eq!(masked.next_state.values(), &[IrValue::bool(false)]);
-    let conflict = evaluator.sample(&state, &[IrValue::bool(true), IrValue::bool(true)])?;
+    let conflict = evaluator.settle(&state, &[IrValue::bool(true), IrValue::bool(true)])?;
     assert_eq!(conflict.outputs(), state.values());
     assert!(matches!(
         conflict.commit(false),

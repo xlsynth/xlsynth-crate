@@ -213,16 +213,17 @@ impl fmt::Display for BlockEvalError {
 
 impl std::error::Error for BlockEvalError {}
 
-/// A combinational sample. Outputs can be read even when the corresponding
-/// edge would fail. Dropping a sample discards every pending update.
+/// Pre-edge outputs and pending updates from [`BlockEvaluator::settle`].
+/// Outputs are readable even if the edge would fail. Dropping this result
+/// discards the pending updates.
 #[derive(Debug)]
-pub struct BlockSample {
+pub struct BlockSettleResult {
     outputs: Vec<IrValue>,
     next_state: Result<BlockState, BlockEvalError>,
     diagnostics: BlockRuntimeFailure,
 }
 
-impl BlockSample {
+impl BlockSettleResult {
     /// Read the pre-edge values, in output declaration order.
     pub fn outputs(&self) -> &[IrValue] {
         &self.outputs
@@ -349,13 +350,14 @@ impl<'p> BlockEvaluator<'p> {
         BlockState::new(self.registers(), init)
     }
 
-    /// Sample one cycle and commit all enabled register writes simultaneously.
+    /// Settle one cycle and return the result of committing its register
+    /// writes.
     pub fn step(
         &self,
         state: &BlockState,
         inputs: &[IrValue],
     ) -> Result<BlockCycleResult, BlockEvalError> {
-        self.sample(state, inputs)?.commit(true)
+        self.settle(state, inputs)?.commit(true)
     }
 
     /// Step while observing nodes of the top block using their original node
@@ -378,27 +380,28 @@ impl<'p> BlockEvaluator<'p> {
         instance: &str,
         observer: &mut dyn EvalObserver,
     ) -> Result<BlockCycleResult, BlockEvalError> {
-        self.sample_impl(state, inputs, Some((instance, observer)))?
+        self.settle_impl(state, inputs, Some((instance, observer)))?
             .commit(true)
     }
 
-    /// Sample all outputs, controls and events without committing an edge.
-    pub fn sample(
+    /// Compute outputs, pending register writes and events without changing
+    /// `state`. Call [`BlockSettleResult::commit`] to obtain the next state.
+    pub fn settle(
         &self,
         state: &BlockState,
         inputs: &[IrValue],
-    ) -> Result<BlockSample, BlockEvalError> {
-        self.sample_impl(state, inputs, None)
+    ) -> Result<BlockSettleResult, BlockEvalError> {
+        self.settle_impl(state, inputs, None)
     }
 
     /// Bind all old values before executing any operation, then read the
     /// operands of the output and write sinks from the same evaluation.
-    fn sample_impl(
+    fn settle_impl(
         &self,
         state: &BlockState,
         inputs: &[IrValue],
         observer: Option<(&str, &mut dyn EvalObserver)>,
-    ) -> Result<BlockSample, BlockEvalError> {
+    ) -> Result<BlockSettleResult, BlockEvalError> {
         state.validate(self.registers())?;
         validate_values(BlockValueKind::Input, self.inputs(), inputs)?;
         let ports = self.block.input_ports().zip(inputs);
@@ -438,7 +441,7 @@ impl<'p> BlockEvaluator<'p> {
                 count: cover.count,
             })
             .collect();
-        Ok(BlockSample {
+        Ok(BlockSettleResult {
             outputs,
             next_state,
             diagnostics: BlockRuntimeFailure {
