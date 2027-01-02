@@ -257,6 +257,8 @@ pub struct SourceBindings {
     /// unfinished edit have a declaring type.
     member_owners: BTreeMap<usize, usize>,
     imports: BTreeMap<usize, ImportSpec>,
+    /// Full module path to its first explicit BX alias, for type displays.
+    module_aliases: BTreeMap<String, usize>,
     /// Every DSLX leaf has its own path; only the last of a given name is
     /// visible.
     visible: BTreeMap<String, usize>,
@@ -333,6 +335,11 @@ impl SourceBindings {
     }
 
     fn add_use(&mut self, id: usize, path: UsePath) {
+        if path.alias.is_some() {
+            self.module_aliases
+                .entry(path.components.join("::"))
+                .or_insert(id);
+        }
         let offset = self.locations.tokens[id].start;
         self.add_import(id, ImportSpec::Bx { path, offset });
     }
@@ -435,6 +442,7 @@ impl SourceBindings {
             members,
             member_owners,
             imports: BTreeMap::new(),
+            module_aliases: BTreeMap::new(),
             visible: BTreeMap::new(),
         }
     }
@@ -646,10 +654,28 @@ impl<'src> NameRef<'src> {
         self.source.name_for_token(init.value.name?)
     }
 
-    /// The nearest lexical declaration at this occurrence, including when
-    /// the name is used as a qualifier.
-    fn lexical_binding(self) -> Option<Self> {
-        let name = self.text();
+    /// Render a checked module path at this binding. Never substitute a
+    /// qualifier that now denotes a local or an unrelated import.
+    pub(crate) fn type_qualifier<'a>(&'a self, module: &'a str) -> Option<&'a str> {
+        let qualifier = self
+            .source
+            .module_aliases
+            .get(module)
+            .map_or(module, |&id| self.source.word(id));
+        if self.lexical_binding(qualifier).is_some() {
+            return None;
+        }
+        if let Some(id) = self.source.visible.get(qualifier)
+            && let ImportSpec::Bx { path, .. } = self.source.imports.get(id)?
+            && path.components.iter().ne(module.split("::"))
+        {
+            return None;
+        }
+        Some(qualifier)
+    }
+
+    /// The nearest lexical declaration of a name at this occurrence.
+    pub(crate) fn lexical_binding(self, name: &str) -> Option<Self> {
         if let Some(local) = self.source.locals.get(name).and_then(|bindings| {
             bindings
                 .iter()
@@ -742,7 +768,7 @@ impl<'src> NameRef<'src> {
                     let receiver = source.name(*head);
                     let qualified = format!("{}::{}", receiver.text(), self.text());
                     Some(match source.global(&qualified) {
-                        Some(name) if receiver.lexical_binding().is_none() => {
+                        Some(name) if receiver.lexical_binding(receiver.text()).is_none() => {
                             SourceBinding::DefinedHere(name)
                         }
                         _ => SourceBinding::MemberOf {
@@ -766,7 +792,7 @@ impl<'src> NameRef<'src> {
             }
             return imported(binding);
         }
-        if let Some(local) = self.lexical_binding() {
+        if let Some(local) = self.lexical_binding(self.text()) {
             return Some(SourceBinding::DefinedHere(local));
         }
         let name = self.text();

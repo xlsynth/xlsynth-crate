@@ -13,6 +13,7 @@ use lsp_types::notification::{
     DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders, DidCloseTextDocument,
     DidOpenTextDocument, DidSaveTextDocument, Exit, Notification as _, PublishDiagnostics,
 };
+use lsp_types::request::{InlayHintRefreshRequest, Request as _};
 use lsp_types::{InitializeParams, Url};
 use serde_json::json;
 
@@ -31,12 +32,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
     let (id, params) = connection.initialize_start()?;
     let params: InitializeParams = serde_json::from_value(params)?;
-    let watch_files = params
-        .capabilities
-        .workspace
-        .as_ref()
+    let capabilities = params.capabilities.workspace.as_ref();
+    let watch_files = capabilities
         .and_then(|workspace| workspace.did_change_watched_files.as_ref())
         .and_then(|watch| watch.dynamic_registration)
+        == Some(true);
+    let refresh_hints = capabilities
+        .and_then(|workspace| workspace.inlay_hint.as_ref())
+        .and_then(|hints| hints.refresh_support)
         == Some(true);
     let mut workspace = Workspace::new(params)?;
     connection.initialize_finish(
@@ -51,6 +54,7 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
                 "referencesProvider": true,
                 "documentHighlightProvider": true,
                 "documentSymbolProvider": true,
+                "inlayHintProvider": true,
                 "foldingRangeProvider": true,
                 "selectionRangeProvider": true,
                 "workspace": { "workspaceFolders": { "supported": true, "changeNotifications": true } },
@@ -96,6 +100,7 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
         }
     });
     let mut search_writer = Some(writer);
+    let mut request_id = 1; // File watcher registration uses ID 1.
     for message in &connection.receiver {
         let shutdown = search_writer.is_none();
         match message {
@@ -138,6 +143,10 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
                 if shutdown {
                     continue;
                 }
+                let buffer_edit = matches!(
+                    notification.method.as_str(),
+                    DidOpenTextDocument::METHOD | DidChangeTextDocument::METHOD
+                );
                 let changed = match file_event(&mut workspace, notification) {
                     Ok(changed) => changed,
                     Err(error) => {
@@ -145,17 +154,27 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
                         continue;
                     }
                 };
-                for params in workspace.recheck(&changed) {
+                let updates = workspace.recheck(&changed, buffer_edit);
+                for params in updates.diagnostics {
                     connection.sender.send(
                         Notification::new(PublishDiagnostics::METHOD.to_owned(), params).into(),
                     )?;
+                }
+                if refresh_hints && updates.refresh_hints {
+                    request_id += 1;
+                    let request = Request::new(
+                        request_id.into(),
+                        InlayHintRefreshRequest::METHOD.to_owned(),
+                        (),
+                    );
+                    connection.sender.send(request.into())?;
                 }
             }
             Message::Response(response) => {
                 if let Some(error) = response.error {
                     eprintln!(
-                        "xlsynth-bx-ls: file watcher registration failed: {}",
-                        error.message
+                        "xlsynth-bx-ls: server request {} failed: {}",
+                        response.id, error.message
                     );
                 }
             }

@@ -1122,6 +1122,7 @@ pub(crate) fn read_for_analysis<'a>(
     let parsed = parse_located_module(source, analysis, None, |uses| {
         let mut grammar = None;
         bindings = graph.bindings(uses.to_vec()).and_then(|resolved| {
+            analysis.mark_uses_scanned();
             grammar = Some(graph.import_grammar(source, uses, &resolved)?);
             Ok(resolved)
         });

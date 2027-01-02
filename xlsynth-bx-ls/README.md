@@ -55,6 +55,32 @@ boundaries. You can fold multiline declarations, methods and attached
 comments. Expand Selection on the field name in `valid: bool` selects the
 name, then the field declaration, then the struct, then the whole file.
 
+## Inlay hints
+
+With inlay hints enabled in the editor, this code:
+
+```bx
+fn shift(data: u8, amount: u3) -> u8 { data >> amount }
+fn read(data: u8) -> u8 {
+    let result = shift(data, u3:2);
+    result
+}
+```
+
+shows `: u8` after `result` and `amount:` before `u3:2`. The first argument
+already says `data`, so the server doesn't repeat it. Hints don't edit the file.
+
+- Type hints show the checked type of each unannotated `let` name, including
+  names in tuples. They're omitted inside parametric definitions so the
+  hints don't depend on which callers happen to exist. They're also omitted
+  if checking fails, unrolled iterations disagree about the type, or a
+  checked type contains a private layout or a raw specialization value
+  without a reliable BX spelling.
+- Parameter hints follow Go to Definition, including imported functions and
+  methods. They skip `_` parameters. A complete call can still show hints
+  while editing an unfinished body, provided its target and argument count
+  are clear.
+
 ## Running the server
 
 Build the executable from the workspace and configure an LSP client to launch
