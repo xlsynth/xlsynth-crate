@@ -273,6 +273,12 @@ Checks BX call and callback resolution with omitted, empty, and explicit type ar
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_call_parametrics -- -max_len=4 -len_control=0`.
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_type_parameter_shadowing.rs
+
+Renames the type parameter of a BX function or block so that a local either shadows it or has a fresh name. Both versions must accept the same static slices with the expected result width and reject local values used as types in overwritten literals and match patterns. The target also checks nested annotations inside discarded dimensions. This catches a hidden declaration changing how the parser groups a colon or making a non-type usable as a type.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_type_parameter_shadowing -- -max_len=4 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_derive_to_bits.rs
 
 Compares `#[derive(ToBits)]` on BX structs with pinned DSLX. Generated records vary field declaration order, signedness, widths up to 129 bits, tuples, arrays, enums, nested derived structs, empty fields and value parameters. Local functions, blocks, named map callbacks and imported records exercise the method on runtime values. A module constant checks its packed unsigned type and value. The target compares BX block IR with concrete DSLX calls and compiled DSLX IR. Empty array fields use concrete DSLX calls because the pinned converter cannot lower the empty value. Rejected calls check missing derives, conflicting field names, incorrect receiver types, extra arguments and incorrect result widths.

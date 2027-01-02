@@ -9,7 +9,6 @@ use super::{
     fixed_width, is_dslx_member_name, is_use_identifier, lex, parse_written_concrete_type,
 };
 use crate::ast::{Located, LocationError, Param, SourcePosition, Type};
-use crate::check::is_dslx_builtin_type;
 
 /// Names, types, and import bindings written in one DSLX source module.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -239,7 +238,7 @@ fn supported_type(ty: &Type) -> bool {
         Type::Tuple(fields) => fields.iter().all(supported_type),
         // Modules with feature attributes already require native checking.
         // In ordinary modules, names such as Source resolve lexically.
-        Type::Named(name) => !is_dslx_builtin_type(name) && name.split("::").all(is_use_identifier),
+        Type::Named(name) => name.split("::").all(is_use_identifier),
         _ => false,
     }
 }

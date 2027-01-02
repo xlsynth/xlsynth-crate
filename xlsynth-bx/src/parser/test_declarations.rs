@@ -173,12 +173,8 @@ impl Parser<'_> {
             let position = self.position_at(self.tokens[self.pos].start);
             if property_required {
                 let property = match self.peek(0) {
-                    "if" => self.try_trailing_property(),
-                    "for" if self.starts_counted_for() => self.try_trailing_property(),
+                    "if" | "for" => self.try_trailing_property(),
                     "assert_eq" if self.peek(1) == "(" => self.try_trailing_property(),
-                    "for" if self.peek(1) == "(" || self.identifier_predicate()(self.peek(1)) => {
-                        None
-                    }
                     "reg" if is_identifier(self.peek(1)) => None,
                     "let" => None,
                     // Bang names can also be ordinary, visible DSLX helpers.

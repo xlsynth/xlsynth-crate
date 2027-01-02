@@ -95,6 +95,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_bx_type_parameter_shadowing"
+path = "fuzz_targets/fuzz_bx_type_parameter_shadowing.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_bx_dslx_clocked_test"
 path = "fuzz_targets/fuzz_bx_dslx_clocked_test.rs"
 test = false

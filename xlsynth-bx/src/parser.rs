@@ -193,10 +193,7 @@ fn is_function_identifier(text: &str) -> bool {
 /// DSLX match patterns introduce fresh identifiers outside the builtin
 /// namespace.
 pub(crate) fn is_match_binding_name(name: &str) -> bool {
-    name != "_"
-        && is_use_identifier(name)
-        && !crate::check::is_dslx_builtin_type(name)
-        && !crate::check::is_dslx_builtin_value(name)
+    name != "_" && is_use_identifier(name) && !crate::check::is_dslx_builtin_value(name)
 }
 
 /// DSLX permits `self` only at the head of a value path and `_` only after
@@ -231,11 +228,14 @@ pub(crate) fn is_identifier(text: &str) -> bool {
             | "let"
             | "if"
             | "else"
+            | "match"
+            | "for"
             | "as"
             | "true"
             | "false"
             | "bool"
             | "bits"
+            | "token"
             | "uN"
             | "sN"
             | "xN"
@@ -814,9 +814,7 @@ enum NameKind {
     /// A loop binder is visible in its annotation without changing how
     /// the enclosing block parses map operands.
     LoopAnnotationValue,
-    LocalValue {
-        shadows_type_parameter: bool,
-    },
+    LocalValue,
     ModuleValue,
     ModuleType,
     LocalType,
@@ -1529,15 +1527,7 @@ impl<'s> Parser<'s> {
     }
 
     fn bind_local_value(&mut self, name: &str) {
-        // Don't capture a forward declaration: type defaults temporarily
-        // disable lookahead and only see the preceding formals.
-        let shadows_type_parameter = self.has_declared_type_parameter(name);
-        self.bind_local(
-            name,
-            NameKind::LocalValue {
-                shadows_type_parameter,
-            },
-        );
+        self.bind_local(name, NameKind::LocalValue);
     }
 
     /// Look up a name with the current function header's forward type scope.
@@ -1569,7 +1559,7 @@ impl<'s> Parser<'s> {
     fn has_body_binding(&self, name: &str) -> bool {
         matches!(
             self.visible_name(name),
-            Some(NameKind::LocalValue { .. } | NameKind::LocalType | NameKind::TypeParameter)
+            Some(NameKind::LocalValue | NameKind::LocalType | NameKind::TypeParameter)
         )
     }
 
@@ -1593,9 +1583,7 @@ impl<'s> Parser<'s> {
     fn is_visible_value(&self, name: &str) -> bool {
         matches!(
             self.visible_name(name),
-            Some(
-                NameKind::LoopAnnotationValue | NameKind::LocalValue { .. } | NameKind::ModuleValue
-            )
+            Some(NameKind::LoopAnnotationValue | NameKind::LocalValue | NameKind::ModuleValue)
         )
     }
 
@@ -1604,28 +1592,8 @@ impl<'s> Parser<'s> {
             && self.literal_type_context == LiteralTypeContext::DiscardedExpression
     }
 
-    /// Whether this item has already declared a type parameter of this name.
-    fn has_declared_type_parameter(&self, name: &str) -> bool {
-        matches!(
-            self.visible_names.get(name),
-            Some(
-                NameKind::TypeParameter
-                    | NameKind::LocalValue {
-                        shadows_type_parameter: true
-                    }
-            )
-        )
-    }
-
-    /// Outside function bodies, keep parsing e.g. `T:0` as a typed pattern
-    /// after `let T = x;`. The sole binding is the value; the checker diagnoses
-    /// its use as a type.
-    fn has_type_parameter_syntax(&self, name: &str) -> bool {
-        if self.in_function_body {
-            self.visible_name(name) == Some(NameKind::TypeParameter)
-        } else {
-            self.has_declared_type_parameter(name) || self.forward_function_types.contains(name)
-        }
+    fn is_type_parameter(&self, name: &str) -> bool {
+        self.visible_name(name) == Some(NameKind::TypeParameter)
     }
 
     fn literal_type_head(&self, name: &str) -> bool {
@@ -3630,13 +3598,13 @@ impl<'s> Parser<'s> {
     ) -> Result<(), String> {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         let type_visible = (allow_bare_type || head != name)
-            && (matches!(
+            && matches!(
                 self.visible_name(head),
                 Some(NameKind::ModuleType | NameKind::LocalType)
-            ) || crate::check::is_dslx_builtin_type(head));
+            );
         if type_visible
             || self.is_visible_value(head)
-            || self.has_type_parameter_syntax(head)
+            || self.is_type_parameter(head)
             || self.is_visible_value(name)
             || crate::check::is_dslx_builtin_value(head)
             || (matches!(name, "fold" | "rfold") && self.ordinary_call_ahead())
@@ -3925,13 +3893,13 @@ impl<'s> Parser<'s> {
         } else {
             if spelling == "self"
                 && self.literal_type_head(spelling)
-                && !self.has_type_parameter_syntax(spelling)
+                && !self.is_type_parameter(spelling)
             {
                 return Err(self.error("the keyword 'self' cannot refer to a type alias"));
             }
             if spelling == "_"
                 && (self.literal_type_head(spelling) || self.is_visible_value(spelling))
-                && !self.has_type_parameter_syntax(spelling)
+                && !self.is_type_parameter(spelling)
                 && !self.visible_literal_type(spelling, false)
             {
                 return Err(self.error("'_' does not name a type in this scope"));
@@ -3942,9 +3910,8 @@ impl<'s> Parser<'s> {
             let after_as = self.pos > 0 && self.tokens[self.pos - 1].text == "as";
             let name = self.name_or_qualified_member()?;
             name_token = self.source_token(self.pos - 1);
-            if self.literal_type_context == LiteralTypeContext::Overwritten
-                || self.in_discarded_function_dimension()
-            {
+            // This includes types nested inside a discarded dimension.
+            if self.literal_type_context != LiteralTypeContext::Live {
                 self.record_overwritten_type(&name)?;
             }
             if self.eat_turbofish()
@@ -4412,8 +4379,8 @@ impl<'s> Parser<'s> {
         let value = self.expr()?;
         // DSLX's single-name let hides a type named '_'. A wildcard inside a
         // destructuring pattern discards the value without hiding the type.
-        if self.literal_type_head("_")
-            && matches!(&head.pattern, BindingPattern::Name(binding) if binding.is_wildcard())
+        if matches!(&head.pattern, BindingPattern::Name(binding) if binding.is_wildcard())
+            && (self.is_type_parameter("_") || self.literal_type_head("_"))
         {
             self.bind_local_value("_");
         }
@@ -4462,8 +4429,7 @@ impl<'s> Parser<'s> {
         if dslx_precedence && self.eat("unroll_for!") {
             return self.nested(Self::unroll_for);
         }
-        if dslx_precedence && self.starts_counted_for() {
-            self.pos += 1;
+        if dslx_precedence && self.eat("for") {
             return self.nested(Self::counted_for);
         }
         self.expr_at(min, braces)
@@ -4658,7 +4624,7 @@ impl<'s> Parser<'s> {
                 .extend(self.tokens[first..self.pos].iter().map(|token| token.text));
             return Ok(MatchPattern::Literal(value));
         }
-        if self.named_literal_type_at(0) && !self.has_type_parameter_syntax(self.peek(0)) {
+        if self.starts_named_literal() && !self.is_type_parameter(self.peek(0)) {
             return Err(self.error("a match pattern cannot start with an alias-annotated literal"));
         }
         let start = self.pattern_literal()?;
@@ -4690,7 +4656,11 @@ impl<'s> Parser<'s> {
         if self.eat("false") {
             return Ok(Expr::Bool(false));
         }
-        let literal = if self.starts_bit_literal()? {
+        // A pattern cannot be a slice. Leave a misplaced value in the
+        // annotation for the checker unless this pattern will be discarded.
+        let check_value =
+            self.literal_type_context == LiteralTypeContext::Live && self.value_before_colon();
+        let literal = if check_value || self.starts_bit_literal()? {
             let ty = self.parsed_ty(self.dslx_value_grammar())?;
             if !matches!(
                 ty.value,
@@ -4750,7 +4720,7 @@ impl<'s> Parser<'s> {
                 }
                 let field = is_function_identifier(first)
                     || !self.dslx_value_grammar() && is_identifier(first);
-                if next == ":" && self.named_literal_type_at(1) {
+                if field && next == ":" {
                     // Both a field initializer and an annotated integer pattern
                     // can start with `T:0`. Only the latter continues to an arm
                     // arrow before a comma or brace.
@@ -4759,53 +4729,9 @@ impl<'s> Parser<'s> {
                         .find(|t| matches!(t.text, "=>" | "," | "{" | "}"))
                         .is_none_or(|t| t.text != "=>");
                 }
-                field && matches!(next, ":" | "," | "}")
+                field && matches!(next, "," | "}")
             }
         }
-    }
-
-    /// BX block names predate the match keyword. An arrow in the following
-    /// braces distinguishes `match (x) { ... }` from a call named `match`,
-    /// and `match - x { ... }` from a subtraction in an existing guard.
-    fn block_match_ahead(&self) -> bool {
-        let next = self.peek(1);
-        if !matches!(next, "(" | "[" | "{" | "-") {
-            return next != "as"
-                && (is_dslx_member_name(next)
-                    || number_token(next)
-                    || self.tokens[self.pos + 1].character.is_some()
-                    || next == "!");
-        }
-        let mut depth = 0usize;
-        let mut brace_offset = None;
-        for (offset, token) in self.expression_lookahead(self.pos + 1) {
-            match token.text {
-                "(" | "[" | "{" => {
-                    if depth == 0 {
-                        brace_offset = (token.text == "{").then_some(offset);
-                    }
-                    depth += 1;
-                }
-                "=>" if depth == 1 && brace_offset.is_some_and(|start| start > 0) => return true,
-                "," | ";" | "=>" if depth == 0 => return false,
-                ")" | "]" | "}" => {
-                    if depth == 0 {
-                        return false;
-                    }
-                    depth -= 1;
-                    if depth == 0 && brace_offset.is_some() {
-                        let after = self.peek(offset + 2);
-                        if !matches!(after, "{" | "." | "[" | "as" | ".." | "..=")
-                            && BinaryOp::from_spelling(after).is_none()
-                        {
-                            return false;
-                        }
-                    }
-                }
-                _ => { /* Other tokens can occur inside the subject or arm. */ }
-            }
-        }
-        false
     }
 
     /// Both loop spellings allow an optional element and accumulator type pair.
@@ -5006,34 +4932,6 @@ impl<'s> Parser<'s> {
                 inclusive,
             },
         )
-    }
-
-    /// In blocks, `for` is also a legal legacy name. A parenthesized binder
-    /// followed by `in` or a type annotation identifies the counted loop.
-    fn starts_counted_for(&self) -> bool {
-        if self.peek(0) != "for" {
-            return false;
-        }
-        if self.peek(1) != "(" {
-            return self.in_function_body && self.identifier_predicate()(self.peek(1));
-        }
-        if self.dslx_value_grammar() {
-            return true;
-        }
-        let mut depth = 1usize;
-        for (i, token) in self.tokens[self.pos + 2..].iter().enumerate() {
-            match token.text {
-                "(" => depth += 1,
-                ")" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return matches!(self.peek(i + 3), "in" | ":");
-                    }
-                }
-                _ => { /* Only parentheses affect the binder's closing position. */ }
-            }
-        }
-        false
     }
 
     /// Parse the binders, iterable, iteration body, and initial accumulator of
@@ -5400,8 +5298,7 @@ impl<'s> Parser<'s> {
             self.pos += 2;
             return self.match_expr(ConditionalKind::Const);
         }
-        if text == "match" && (self.dslx_value_grammar() || self.block_match_ahead()) {
-            self.pos += 1;
+        if self.eat("match") {
             return self.match_expr(ConditionalKind::Runtime);
         }
         if self.eat("unroll_for!") {
@@ -5411,8 +5308,7 @@ impl<'s> Parser<'s> {
             self.pos += 1;
             return stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || self.unroll_map());
         }
-        if self.starts_counted_for() {
-            self.pos += 1;
+        if self.eat("for") {
             return self.counted_for();
         }
         let angle_offset = if self.peek(1) == "::" { 2 } else { 1 };
@@ -5622,7 +5518,7 @@ impl<'s> Parser<'s> {
             return false;
         }
         let mut depth = 0;
-        for (_, token) in self.expression_lookahead(self.pos) {
+        for token in self.expression_lookahead() {
             match token.text {
                 ".." | "..=" if depth == 0 => return true,
                 ";" | "," | ")" | "]" | "}" | "=>" if depth == 0 => return false,
@@ -6092,7 +5988,7 @@ impl<'s> Parser<'s> {
             }
             [.., cast]
                 if cast.text == "as"
-                    && !bare_name.is_some_and(|name| self.has_type_parameter_syntax(name))
+                    && !bare_name.is_some_and(|name| self.is_type_parameter(name))
                     && (matches!(
                         next,
                         "." | "[" | "as" | "," | ")" | "]" | "}" | ";" | "{" | ".." | "..="
@@ -6122,12 +6018,11 @@ impl<'s> Parser<'s> {
     }
 
     /// Skip callback and struct argument lists while looking for expression
-    /// delimiters. Offsets still refer to the enclosing token stream.
-    fn expression_lookahead(&self, start: usize) -> impl Iterator<Item = (usize, &Token<'s>)> {
-        let mut index = start;
+    /// delimiters.
+    fn expression_lookahead(&self) -> impl Iterator<Item = &Token<'s>> {
+        let mut index = self.pos;
         std::iter::from_fn(move || {
             let token = self.tokens.get(index)?;
-            let offset = index - start;
             index = self
                 .type_builtin_arguments_end(index)
                 .or_else(|| {
@@ -6139,7 +6034,7 @@ impl<'s> Parser<'s> {
                 .or_else(|| self.struct_arguments_end(index))
                 .unwrap_or(index)
                 + 1;
-            Some((offset, token))
+            Some(token)
         })
     }
 
@@ -6476,7 +6371,7 @@ impl<'s> Parser<'s> {
                 Some(NameKind::LocalType | NameKind::TypeParameter) => {
                     return Some(self.pos + offset);
                 }
-                Some(NameKind::LocalValue { .. } | NameKind::LoopAnnotationValue) => return None,
+                Some(NameKind::LocalValue | NameKind::LoopAnnotationValue) => return None,
                 _ => {} // Consult the module only after a local miss.
             }
             let method = self.peek(offset + 1);
@@ -6654,7 +6549,7 @@ impl<'s> Parser<'s> {
     /// Find the separator after the array without interpreting commas in
     /// nested calls, aggregate literals, or lexical blocks.
     fn has_lambda_argument(&self) -> bool {
-        let mut tokens = self.expression_lookahead(self.pos).map(|(_, token)| token);
+        let mut tokens = self.expression_lookahead();
         let mut depth = 0;
         while let Some(token) = tokens.next() {
             match token.text {
@@ -6827,17 +6722,23 @@ impl<'s> Parser<'s> {
 
     /// Recognize a type formal, module alias or imported name before a literal
     /// colon.
-    fn named_literal_type_at(&self, offset: usize) -> bool {
-        let head = self.peek(offset);
-        let bare = self.peek(offset + 1) == ":";
-        if bare && self.has_type_parameter_syntax(head) {
+    fn starts_named_literal(&self) -> bool {
+        let head = self.peek(0);
+        let bare = self.peek(1) == ":";
+        if bare && self.is_type_parameter(head) {
             return true;
         }
-        let qualified = self.peek(offset + 1) == "::" && self.peek(offset + 3) == ":";
+        let qualified = self.peek(1) == "::" && self.peek(3) == ":";
         (bare || qualified)
             && self.visible_literal_type(head, qualified)
-            && self.peek(offset + if qualified { 4 } else { 2 }) != "]"
-            && !(self.in_subscript && self.known_value_at(offset))
+            && self.peek(if qualified { 4 } else { 2 }) != "]"
+            && !(self.in_subscript && self.known_value_at(0))
+    }
+
+    /// Only in positions where a slice is impossible can we safely parse
+    /// `value:literal` as an annotation and diagnose the wrong binding.
+    fn value_before_colon(&self) -> bool {
+        self.peek(1) == ":" && self.is_visible_value(self.peek(0))
     }
 
     /// In `x[A:4]` and `x[A[i]:4]`, a value starts a slice bound, whereas
@@ -6887,10 +6788,10 @@ impl<'s> Parser<'s> {
         let (head, qualified) = name
             .split_once("::")
             .map_or((name, false), |(h, _)| (h, true));
-        if self.has_type_parameter_syntax(head)
-            || self.visible_name(head) == Some(NameKind::LocalType)
-            || crate::check::is_dslx_builtin_type(head)
-        {
+        if matches!(
+            self.visible_name(head),
+            Some(NameKind::TypeParameter | NameKind::LocalType)
+        ) {
             return Ok(());
         }
         if !self.visible_literal_type(head, qualified) {
@@ -6922,7 +6823,7 @@ impl<'s> Parser<'s> {
         let name = self.peek(0);
         if matches!(name, "bits" | "uN" | "sN" | "xN" | "bool")
             || fixed_width(name).is_some()
-            || self.named_literal_type_at(0)
+            || self.starts_named_literal()
         {
             return Ok(true);
         }
@@ -7072,7 +6973,7 @@ impl<'s> Parser<'s> {
             self.expect(")")?;
             return Ok(literal);
         }
-        if self.starts_bit_literal()? || compound_type {
+        if self.value_before_colon() || self.starts_bit_literal()? || compound_type {
             // DSLX resolves the head of each name as it parses this type.
             // The outer annotation subsequently replaces it, so its members,
             // signedness and widths never undergo type checking.
@@ -8647,9 +8548,9 @@ fn call(x:u32, y:u32) -> bool {
     let Packet = x;
     both(Packet < 1, 2 > (y))
 }
-extern fn match(x:u32) -> u32;
+extern fn lookup(x:u32) -> u32;
 block classify(clk, x:u32, y:u32) -> (bool,bool) {
-    (match(x) < 2, 3 > match y { _ => u32:1 })
+    (lookup(x) < 2, 3 > match y { _ => u32:1 })
 }
 "#,
         )?;
@@ -8663,7 +8564,7 @@ block classify(clk, x:u32, y:u32) -> (bool,bool) {
             panic!("expected a call with two comparisons");
         };
         let Expr::Tuple(dispatch) = &module.blocks[0].output else {
-            panic!("expected the legacy call and a match in separate comparisons");
+            panic!("expected the call and a match in separate comparisons");
         };
         for values in [pair, args, dispatch] {
             assert!(matches!(
@@ -9409,39 +9310,29 @@ block b(clk, x: s8) -> s8 { match (x) { _ => { let y = x; y } } }
     }
 
     #[test]
-    fn match_is_contextual_in_existing_bx_block_expressions() {
-        let src = r#"
-extern fn match(x: u8) -> u8;
-block existing(clk, match: u8) -> u8 {
-    let n = match(match);
-    let m = match as u8;
-    if match == n { n } else { m }
-}
-struct Data { match: u8 }
-block dispatch(clk, match: u8) -> u8 {
-    match Data { match: match }.match {
-        0 => match match { 1 => u8:1, _ => u8:2 },
-        _ => match (match + u8:1) { _ => match },
+    fn block_matches_accept_struct_projections_and_nested_matches() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+struct Data { value: u8 }
+block dispatch(clk, x: u8) -> u8 {
+    match Data { value: x }.value {
+        0 => match x { 1 => u8:1, _ => u8:2 },
+        _ => match (x + u8:1) { _ => x },
     }
 }
-"#;
-        let module = parse_module(src).unwrap();
-        let Stmt::Let { value, .. } = &module.blocks[0].statements[0] else {
-            panic!("expected binding");
-        };
-        assert!(
-            matches!(value, Expr::Call { name, args, .. } if name == "match" && args == &[Expr::Name("match".into())])
-        );
-        let Expr::Match { subject, arms } = &module.blocks[1].output else {
+"#,
+        )?;
+        let Expr::Match { subject, arms } = &module.blocks[0].output else {
             panic!("expected scalar match");
         };
         assert!(
             matches!(subject.as_ref(), Expr::Field { value, .. } if matches!(value.as_ref(), Expr::Struct { .. }))
         );
         assert!(
-            matches!(&arms[0].value, Expr::Match { subject, .. } if subject.as_ref() == &Expr::Name("match".into()))
+            matches!(&arms[0].value, Expr::Match { subject, .. } if subject.as_ref() == &Expr::Name("x".into()))
         );
         assert!(matches!(arms[1].value, Expr::Match { .. }));
+        Ok(())
     }
 
     #[test]
@@ -9782,6 +9673,29 @@ use device::{math::{mac, Header'}, constants::BIAS, timing as clock};"#;
         }
         let deep = format!("use {}leaf;", "a::".repeat(64));
         assert!(parse_module(&deep).unwrap_err().contains("syntax nesting"));
+    }
+
+    #[test]
+    fn dslx_keywords_cannot_name_bx_bindings() {
+        for word in ["token", "match", "for"] {
+            for source in [
+                format!("block b(clk, {word}: u8) -> u8 {{ u8:0 }}"),
+                format!("block b(clk, x: u8) -> u8 {{ let {word} = x; x }}"),
+                format!("block b<{word}>(clk, x: u8) -> u8 {{ x }}"),
+                format!("extern fn {word}(x: u8) -> u8;"),
+                format!("block b(clk, x: u8) -> u8 {{ {word}(x) }}"),
+            ] {
+                assert!(parse_module(&source).is_err(), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn token_is_not_a_bx_type_even_in_an_overwritten_annotation() {
+        for literal in ["u8:token[1]:0", "u8:uN[token::Member]:0"] {
+            let source = format!("block b(clk) -> u8 {{ {literal} }}");
+            assert!(parse_module(&source).is_err(), "{source}");
+        }
     }
 
     #[test]
@@ -11232,9 +11146,6 @@ block wrapper(clk, xs: u8[2]) -> u8 {
         let grouped =
             parse_module("fn f(xs:u8[2]) -> u8 { { for (i, acc) in xs { acc + i }(u8:0) } }")?;
         assert!(matches!(&grouped.functions[0].body, Expr::For(_)));
-        // Existing BX block names and calls spelled 'for' remain unambiguous.
-        assert!(parse_module("block b(clk, for:u8) -> u8 { for }").is_ok());
-        assert!(parse_module("block b(clk, x:u8) -> u8 { let y = for(x); y }").is_ok());
         Ok(())
     }
 

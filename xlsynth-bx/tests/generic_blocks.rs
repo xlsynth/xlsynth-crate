@@ -634,11 +634,65 @@ block sampler(clk, x: u8) -> u8 {
 }
 
 #[test]
-fn match_pattern_annotations_capture_the_lexical_scope_of_inferred_lets() {
+fn shadowed_type_parameter_starts_a_slice_instead_of_an_index_literal() -> Result<(), String> {
+    let source = r#"
+#[allow(static_slices, local_let_as_const)]
+block cut<T>(clk, x: T, xs: u8[2]) -> (u8, u4) {
+    let first = xs[T:0];
+    let T = 1;
+    (first, x[T:5])
+}
+block wrapper(clk, x: u8) -> (u8, u4) {
+    let result = cut(x, [x, x]);
+    result
+}
+"#;
+    check_module(&parse_module(source)?)?;
+    Ok(())
+}
+
+#[test]
+fn overwritten_literal_cannot_recover_a_shadowed_type_parameter() -> Result<(), String> {
+    // A value parameter enables computed dimensions. The outer u8
+    // discards the inner type, including any dimensions, before checking.
+    for literal in [
+        "u8:(T:0)",
+        "u8:T[1]:0",
+        "u8:uN[u32:(T:0)]:1",
+        "u8:uN[T[1]:0]:1",
+    ] {
+        let source = format!("block b<T, N: u32>(clk, x: T) -> u8 {{ let T = x; {literal} }}");
+        parse_module(&source.replace("let T = x;", ""))?;
+        assert!(parse_module(&source).is_err(), "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn single_name_wildcard_hides_a_type_parameter_even_without_a_module_alias() -> Result<(), String> {
+    for prefix in ["", "type _ = u8;"] {
+        let source = format!("{prefix} block b<_>(clk, x: _) -> u8 {{ let _ = x; u8:(_:0) }}");
+        // A wildcard inside a tuple discards the value without binding a name.
+        parse_module(&source.replace("let _ = x;", "let (_, y) = (x, x);"))?;
+        assert!(parse_module(&source).is_err(), "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn undeclared_pattern_type_is_rejected_even_in_an_uninstantiated_block() {
+    let source = "block b<T>(clk, x: T) -> T { match x { Missing:0 => x, _ => x } }";
+    assert!(parse_module(source).and_then(|m| check_module(&m)).is_err());
+}
+
+#[test]
+fn match_pattern_annotations_capture_the_lexical_scope_of_inferred_lets() -> Result<(), String> {
     for pattern in ["T:0", "T:0..=1", "0..=T:1"] {
-        let source = format!(
-            r#"
-block capture<T>(clk, x: T) -> T {{
+        // The same diagnostic applies even if no type was ever called T.
+        for formal in ["T", "U"] {
+            let source = format!(
+                r#"
+block capture<{formal}>(clk, x: {formal}) -> {formal} {{
     let p = match x {{ _ => {{
         let T = x;
         match x {{ {pattern} => x, _ => x }}
@@ -647,14 +701,16 @@ block capture<T>(clk, x: T) -> T {{
 }}
 block wrapper(clk, x: u8) -> u8 {{ let p = capture(x); p }}
 "#
-        );
-        let module = parse_module(&source).unwrap();
-        let error = check_module(&module).unwrap_err();
-        assert!(
-            error.contains("names a local value here"),
-            "{pattern}: {error}"
-        );
+            );
+            let module = parse_module(&source)?;
+            let error = check_module(&module).unwrap_err();
+            assert!(
+                error.ends_with("names a local value here"),
+                "{pattern}: {error}"
+            );
+        }
     }
+    Ok(())
 }
 
 #[test]

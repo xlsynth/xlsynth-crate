@@ -1673,13 +1673,6 @@ pub(crate) fn is_dslx_builtin_value(name: &str) -> bool {
         )
 }
 
-/// Only unconditional builtin types can qualify an otherwise unbound name.
-/// BX does not enable DSLX's `io_objects` feature, so names like `Source`
-/// require a declaration.
-pub(crate) fn is_dslx_builtin_type(name: &str) -> bool {
-    name == "token"
-}
-
 /// Collect unresolved local names that can refer to type parameters.
 fn type_parameter_references<'a>(ty: &'a Type, result: &mut Vec<&'a str>) {
     type_dependencies(
@@ -2726,7 +2719,7 @@ fn check_sources_impl(
                 format!("invalid module constant name '{name}'"),
             ));
         }
-        if is_dslx_builtin_value(name) || is_dslx_builtin_type(name) {
+        if is_dslx_builtin_value(name) {
             return Err(CheckFailure::declaration(
                 source_name,
                 format!("constant '{name}' shadows a builtin"),
