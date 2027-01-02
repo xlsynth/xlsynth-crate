@@ -15,7 +15,7 @@ use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 use xlsynth_pir::{IrBits, IrValue};
 
 use super::backends::{Concrete, ConcreteCircuit};
-use super::interpreted::PirCircuit;
+use super::interpreted::InterpretedSimulation;
 use super::simulation::Simulation;
 use super::trial_hierarchy::TrialHierarchy;
 use super::unit_function::PreparedFunction;
@@ -232,7 +232,7 @@ impl<'a> Trial<'a> {
                 let block = hierarchy
                     .get_top_block()
                     .ok_or("missing QuickCheck block")?;
-                let mut pir = PirCircuit::new(&hierarchy, block, registers)?;
+                let mut pir = InterpretedSimulation::new(&hierarchy, block, registers)?;
                 pir.reset_trial(&self.registers)?;
                 self.execute(&mut pir, Some(&mut trace))
             }

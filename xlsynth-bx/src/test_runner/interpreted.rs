@@ -20,7 +20,7 @@ use super::{
 
 /// Persistent drives and committed state. All observations between the last
 /// drive and the active edge share one sample, including its pending writes.
-pub(super) struct PirCircuit<'a> {
+pub(super) struct InterpretedSimulation<'a> {
     evaluator: BlockEvaluator<'a>,
     registers: &'a [Register],
     drives: BlockDrives,
@@ -28,7 +28,7 @@ pub(super) struct PirCircuit<'a> {
     settled: Option<BlockSample>,
 }
 
-impl<'a> PirCircuit<'a> {
+impl<'a> InterpretedSimulation<'a> {
     pub(super) fn new(
         package: &'a Package,
         block: &Block,
@@ -50,7 +50,7 @@ impl<'a> PirCircuit<'a> {
     }
 }
 
-impl ConcreteCircuit for PirCircuit<'_> {
+impl ConcreteCircuit for InterpretedSimulation<'_> {
     fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String> {
         let values = self
             .registers
@@ -80,7 +80,7 @@ impl ConcreteCircuit for PirCircuit<'_> {
     }
 }
 
-impl ClockedHarness for PirCircuit<'_> {
+impl ClockedHarness for InterpretedSimulation<'_> {
     /// Hardware assertions apply at the active edge, even if an earlier
     /// sample saw different inputs.
     fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError> {

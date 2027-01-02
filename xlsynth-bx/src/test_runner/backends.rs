@@ -10,7 +10,7 @@ use xlsynth_pir::ir::{Block, Package, Register};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir_compiler::block::CompiledBlock;
 
-use super::interpreted::PirCircuit;
+use super::interpreted::InterpretedSimulation;
 use super::trial_hierarchy::TrialHierarchy;
 use super::{
     BlockBackend, BxTestOptions, ClockedHarness, Execution, ExecutionError, Failure, Harness,
@@ -175,9 +175,9 @@ impl<'a> Concrete<'a> {
                 (BlockBackend::Cranelift, Some(code)) => Ok(Box::new(
                     native::NativeSimulation::new(code, block, registers)?,
                 )),
-                (BlockBackend::Pir, _) | (BlockBackend::Cranelift, None) => {
-                    Ok(Box::new(PirCircuit::new(package, block, registers)?))
-                }
+                (BlockBackend::Pir, _) | (BlockBackend::Cranelift, None) => Ok(Box::new(
+                    InterpretedSimulation::new(package, block, registers)?,
+                )),
                 (BlockBackend::Vastly, _) => Ok(Box::new(Simulation::for_trials(
                     package,
                     &block.name,
@@ -349,7 +349,7 @@ mod tests {
             ResetBehavior::default(),
         )?;
         let block = package.get_block("sample").unwrap();
-        let mut pir = PirCircuit::new(&package, block, &block.registers)?;
+        let mut pir = InterpretedSimulation::new(&package, block, &block.registers)?;
         let mut rtl = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         let zero = IrValue::make_ubits(8, 0).map_err(|e| e.to_string())?;
         let one = IrValue::make_ubits(8, 1).map_err(|e| e.to_string())?;
