@@ -274,6 +274,71 @@ mod tests {
     use super::*;
     use crate::{ResetBehavior, compile, empty_package};
     use xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES;
+    use xlsynth_pir::ir_parser::parse_xls_ir_package;
+
+    #[test]
+    fn native_edges_consume_fresh_samples_once() -> Result<(), ExecutionError> {
+        // Linked IR can contain assertions with no reset guard.
+        let package = parse_xls_ir_package(
+            r#"package edges
+top block dut(clk: clock, rst_n: bits[1], good: bits[1], out: bits[1], fixed: bits[1]) {
+  #![reset(port="rst_n", asynchronous=false, active_low=true)]
+  reg q(bits[1], reset_value=1)
+  rst_n: bits[1] = input_port(name=rst_n, id=1)
+  good: bits[1] = input_port(name=good, id=2)
+  old: bits[1] = register_read(register=q, id=3)
+  d: bits[1] = not(old, id=4)
+  w: () = register_write(d, register=q, reset=rst_n, id=5)
+  t: token = after_all(id=6)
+  check: token = assert(t, good, message="bad input", label="valid", id=7)
+  out: () = output_port(old, name=out, id=8)
+  one: bits[1] = literal(value=1, id=9)
+  fixed: () = output_port(one, name=fixed, id=10)
+}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let options = BxTestOptions {
+            cross_check_backend: Some(BlockBackend::Pir),
+            ..Default::default()
+        };
+        let hierarchy = TrialHierarchy::prepare(&package, "dut", options)?;
+        let mut circuit = hierarchy.circuit()?;
+        let low = IrValue::bool(false);
+        let high = IrValue::bool(true);
+        circuit.drive("rst_n", &low)?;
+        assert_eq!(circuit.sample(0)?, Observed::Known(low.clone()));
+        circuit.tick()?;
+
+        // Change the assertion predicate after sampling and before the edge.
+        circuit.drive("rst_n", &high)?;
+        assert_eq!(circuit.sample(0)?, Observed::Known(high.clone()));
+        circuit.drive("good", &high)?;
+        // A literal read must not revive the stale failing assertion.
+        assert_eq!(circuit.sample(1)?, Observed::Known(high.clone()));
+        circuit.tick()?;
+        assert_eq!(circuit.sample(0)?, Observed::Known(low.clone()));
+        circuit.tick()?;
+        circuit.tick()?; // The previous edge already consumed the settle.
+
+        // A failed commit must neither toggle q nor leave a reusable settle.
+        circuit.drive("good", &low)?;
+        assert_eq!(circuit.sample(0)?, Observed::Known(low.clone()));
+        for _ in 0..2 {
+            assert_eq!(
+                circuit.tick(),
+                Err(ExecutionError::Assertion(
+                    "IR assertion 'valid' failed: bad input".into()
+                ))
+            );
+            assert_eq!(circuit.primary.registers()?["q"], low);
+        }
+        assert_eq!(circuit.sample(0)?, Observed::Known(low));
+
+        // A new trial replaces both the committed state and the drives.
+        circuit.reset_trial(&BTreeMap::from([("q".to_string(), high.clone())]))?;
+        assert_eq!(circuit.sample(0)?, Observed::Known(high));
+        Ok(())
+    }
 
     #[test]
     fn concrete_cross_check_detects_a_different_pre_edge_sample() -> Result<(), ExecutionError> {
