@@ -76,16 +76,10 @@ pub(super) struct LoweredBlock {
     /// Each register decision is tied to this exact operation order.
     pub schedule: Option<crate::fused_graph::BlockSchedule>,
     pub param_layouts: Vec<NativeValueLayout>,
-    pub registers: Vec<PackedRegister>,
+    pub storage: registers::Storage,
     pub graph: Block,
     pub events: events::EventLayout,
     pub result_layout: NativeValueLayout,
-}
-
-/// Offset in the ordinary or in-place register bank, before ABI assignment.
-pub(super) struct PackedRegister {
-    pub offset: usize,
-    pub in_place: bool,
 }
 
 /// Logical result or register index. The ABI determines its physical location.
@@ -108,8 +102,7 @@ impl LoweredBlock {
         graph: Block,
         bindings: BlockBindings,
         children: &HashMap<String, Self>,
-        states: &HashMap<String, registers::State>,
-    ) -> Result<(Self, registers::State), CompilerError> {
+    ) -> Result<Self, CompilerError> {
         let parameters: HashMap<_, _> = graph
             .input_ports()
             .enumerate()
@@ -120,12 +113,11 @@ impl LoweredBlock {
             .map(|n| NativeValueLayout::from_type(graph.port_type(n)))
             .collect::<Result<_, _>>()?;
 
-        let result_layout = NativeValueLayout::from_type(&Type::Tuple(
+        let result_layout = crate::compute_struct_layout(
             graph
                 .output_ports()
-                .map(|n| Box::new(graph.port_type(n).clone()))
-                .collect(),
-        ))?;
+                .map(|n| NativeValueLayout::from_type(graph.port_type(n))),
+        )?;
         let sinks = graph
             .output_ports()
             .enumerate()
@@ -170,21 +162,14 @@ impl LoweredBlock {
             projections,
             schedule: None,
             param_layouts,
-            registers: Vec::new(),
+            storage: registers::Storage::default(),
             graph,
             events: bindings.events,
             result_layout,
         };
-        let state =
-            registers::plan_register_storage(&mut block, &bindings.register_indices, states)?;
-        Ok((block, state))
+        registers::plan_register_storage(&mut block, &bindings.register_indices, children)?;
+        Ok(block)
     }
-}
-
-/// Lowered block hierarchy and its runtime register layout.
-struct LoweredBlockProgram {
-    top: LoweredBlock,
-    storage: registers::Storage,
 }
 
 /// Verified PIR definitions in dependency order, ready for JIT compilation.
@@ -257,20 +242,20 @@ impl BlockCompilation {
     /// Generate executable code and retain only the public logical fields,
     /// native layouts and runtime event metadata.
     pub fn compile(mut self) -> Result<CompiledBlock, CompiledBlockError> {
-        let LoweredBlockProgram { top, storage } = self.lower_blocks()?;
+        let top = self.lower_blocks()?;
         let compiler = PirFunctionCompiler::compile_body(Some(&self.package), Body::Block(&top))?;
         let field = |n| BlockEvalField::port(&top.graph, n);
         Ok(CompiledBlock {
             inputs: top.graph.input_ports().map(field).collect(),
             outputs: top.graph.output_ports().map(field).collect(),
             registers: self.registers,
-            storage,
+            storage: top.storage,
             compiler,
         })
     }
 
     /// Bind child layouts before scheduling the caller that owns their state.
-    fn lower_blocks(&mut self) -> Result<LoweredBlockProgram, CompilerError> {
+    fn lower_blocks(&mut self) -> Result<LoweredBlock, CompilerError> {
         let (top, retained) = self.blocks.split_last_mut().expect("top block");
         optimize_block_graphs_for_jit(&mut self.package, top, retained)?;
         // PIR functions and blocks have distinct namespaces. Native code
@@ -291,21 +276,15 @@ impl BlockCompilation {
             }
         }
         let mut children = HashMap::new();
-        let mut states = HashMap::new();
         let mut definitions = self.blocks.drain(..).zip(self.bindings.drain(..));
         let (graph, bindings) = definitions.next_back().expect("top block");
         for (child, bindings) in definitions {
-            let (lowered, state) = LoweredBlock::new(child, bindings, &children, &states)?;
-            let name = lowered.graph.name.clone();
-            children.insert(name.clone(), lowered);
-            states.insert(name, state);
+            let lowered = LoweredBlock::new(child, bindings, &children)?;
+            children.insert(lowered.graph.name.clone(), lowered);
         }
-        let (mut top, state) = LoweredBlock::new(graph, bindings, &children, &states)?;
+        let mut top = LoweredBlock::new(graph, bindings, &children)?;
         top.children = children;
-        Ok(LoweredBlockProgram {
-            top,
-            storage: state.into_storage(),
-        })
+        Ok(top)
     }
 }
 

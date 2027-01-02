@@ -217,6 +217,33 @@ pub struct NativeTupleFieldLayout {
     pub offset: usize,
 }
 
+/// Lay out already lowered fields in declaration order, including the
+/// trailing padding needed when another struct follows this one.
+fn compute_struct_layout(
+    layouts: impl Iterator<Item = Result<NativeValueLayout, CompilerError>>,
+) -> Result<NativeValueLayout, CompilerError> {
+    let mut fields = Vec::with_capacity(layouts.size_hint().0);
+    let mut byte_count = 0;
+    let mut alignment = 1;
+    for layout in layouts {
+        let layout = layout?;
+        let offset = align_up(byte_count, layout.alignment())?;
+        byte_count = offset.checked_add(layout.byte_count()).ok_or_else(|| {
+            CompilerError::UnsupportedType("native struct layout size overflow".into())
+        })?;
+        alignment = alignment.max(layout.alignment());
+        fields.push(NativeTupleFieldLayout {
+            layout: Box::new(layout),
+            offset,
+        });
+    }
+    Ok(NativeValueLayout::Tuple {
+        fields,
+        byte_count: align_up(byte_count, alignment)?,
+        alignment,
+    })
+}
+
 impl NativeValueLayout {
     /// Constructs the native representation for a currently supported PIR type.
     pub fn from_type(ty: &Type) -> Result<Self, CompilerError> {
@@ -246,29 +273,7 @@ impl NativeValueLayout {
                 })
             }
             Type::Tuple(field_types) => {
-                let mut fields = Vec::with_capacity(field_types.len());
-                let mut byte_count = 0usize;
-                let mut alignment = 1usize;
-                for field_ty in field_types {
-                    let layout = Self::from_type(field_ty)?;
-                    let offset = align_up(byte_count, layout.alignment())?;
-                    byte_count = offset.checked_add(layout.byte_count()).ok_or_else(|| {
-                        CompilerError::UnsupportedType(format!(
-                            "native tuple layout size overflow for {ty}"
-                        ))
-                    })?;
-                    alignment = alignment.max(layout.alignment());
-                    fields.push(NativeTupleFieldLayout {
-                        layout: Box::new(layout),
-                        offset,
-                    });
-                }
-                byte_count = align_up(byte_count, alignment)?;
-                Ok(Self::Tuple {
-                    fields,
-                    byte_count,
-                    alignment,
-                })
+                compute_struct_layout(field_types.iter().map(|field| Self::from_type(field)))
             }
             Type::Token => Ok(Self::Token),
         }

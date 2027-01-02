@@ -239,10 +239,11 @@ fn register_bank(
     in_place: bool,
 ) -> RegisterBufferLayout {
     let fields = block
-        .registers
+        .storage
+        .fields
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.in_place == in_place)
+        .filter(|(i, _)| block.storage.in_place[*i] == in_place)
         .map(|(register_index, r)| RegisterField {
             register_index,
             offset: r.offset,
@@ -278,12 +279,12 @@ fn build_block_abi(block: &LoweredBlock, convention: Convention) -> BlockCallAbi
     });
     let output_ports = native.add_block_results(&block.result_layout);
     native.add_resources(convention);
-    let mut registers = Vec::with_capacity(block.registers.len());
+    let mut registers = Vec::with_capacity(block.storage.fields.len());
     if let Some((current, bank)) = state {
         let next = native.push(NativeArgument::NextState(bank));
-        for register in &block.registers {
+        for (i, register) in block.storage.fields.iter().enumerate() {
             let offset = register.offset;
-            registers.push(if register.in_place {
+            registers.push(if block.storage.in_place[i] {
                 RegisterStorage::InPlace {
                     current: in_place.expect("in-place state bank"),
                     offset,

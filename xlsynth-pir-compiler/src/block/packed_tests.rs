@@ -358,7 +358,7 @@ top block dut(clk: clock, addr: bits[1], data: bits[8], out: bits[8], previous: 
         let prepare =
             || BlockCompilation::prepare_with_policy(&package, "dut", |_| HashSet::from(["leaf"]));
         let mut inspect = prepare()?;
-        let top = inspect.lower_blocks()?.top;
+        let top = inspect.lower_blocks()?;
         let [call] = top.calls.as_slice() else {
             panic!("expected one retained memory");
         };

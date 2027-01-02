@@ -56,7 +56,7 @@ top block dut(clk: clock, x: bits[1]) {
         let compilation = BlockCompilation::prepare(&package, "dut")?;
         assert_eq!(compilation.blocks.len(), 2);
         let mut inspect = BlockCompilation::prepare(&package, "dut")?;
-        let top = inspect.lower_blocks()?.top;
+        let top = inspect.lower_blocks()?;
         let mut planned = plan_reachable_functions(Some(&inspect.package), Body::Block(&top))?;
         let entry = &planned.plans["dut"].abi;
         let CallAbi::Block(root) = entry else {
@@ -152,6 +152,17 @@ top block dut(clk: clock, x: bits[1]) {
         assert_eq!(offsets, [a.offset, b.offset]);
         assert_eq!(a.layout, b.layout);
         assert_eq!(a.offset, a.layout.alignment());
+        let leaf_type = Type::Tuple(
+            widths
+                .iter()
+                .map(|&width| Box::new(Type::Bits(width)))
+                .collect(),
+        );
+        assert_eq!(*a.layout, NativeValueLayout::from_type(&leaf_type)?);
+        // The final u16 and u8 follow a u64, leaving five padding bytes
+        // before the next child's first register.
+        let last = &code.storage.fields[count];
+        assert_eq!(b.offset, last.offset + last.layout.byte_count() + 5);
         assert_eq!(b.offset, a.offset + a.layout.byte_count());
         assert_eq!(code.compiler.result_layout().byte_count(), 0);
         assert_eq!(code.compiler.scratch_byte_count(), 0);
@@ -353,7 +364,7 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8]) {
     let compilation = BlockCompilation::prepare(&package, "dut")?;
     assert_eq!(compilation.blocks.len(), 3);
     let mut inspect = BlockCompilation::prepare(&package, "dut")?;
-    let top = inspect.lower_blocks()?.top;
+    let top = inspect.lower_blocks()?;
     let mut planned = plan_reachable_functions(Some(&inspect.package), Body::Block(&top))?;
     for (name, output_count) in [("leaf", 2), ("pair", 1)] {
         let CallAbi::Block(abi) = &planned.plans[name].abi else {
@@ -536,10 +547,14 @@ top block dut(clk: clock, d: bits[16], y: bits[16]) {
     assert_eq!(compilation.blocks.len(), 3);
     let mut inspect = BlockCompilation::prepare(&package, "dut")?;
     let lowered = inspect.lower_blocks()?;
-    assert_eq!(lowered.top.calls.len(), 2);
-    for (i, call) in lowered.top.calls.iter().enumerate() {
+    assert_eq!(lowered.calls.len(), 2);
+    for (i, call) in lowered.calls.iter().enumerate() {
         let first = 2 + i * 5;
         assert_eq!(call.registers, first..first + 5);
+        // Each pair owns a u16 and two u8s in the current bank, and
+        // two u16[2] memories in the in-place bank.
+        assert_eq!(call.current_offset, 2 + i * 4);
+        assert_eq!(call.in_place_offset, 4 + i * 8);
         // The pair accumulator is the first ordinary register. The first
         // leaf's memory is the first register in the in-place bank.
         assert_eq!(call.current_offset, lowered.storage.fields[first].offset);

@@ -419,7 +419,7 @@ impl<'a> FusedGraph<'a> {
         let Some(b) = self.block() else { return };
         for &(sink, store) in &b.sinks {
             if let block::Store::Register(i) = store
-                && b.registers[i].in_place
+                && b.storage.in_place[i]
             {
                 continue;
             }

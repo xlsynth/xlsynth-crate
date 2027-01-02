@@ -7,36 +7,19 @@ use std::collections::HashMap;
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Register, Type};
 use xlsynth_pir::ir_utils::{allocate_node_id, max_node_text_id};
 
-use super::{LoweredBlock, PackedRegister, Store};
+use super::{LoweredBlock, Store};
 use crate::fused_graph::FusedGraph;
 use crate::{
-    Body, CompilerError, NativeTupleFieldLayout, NativeValueLayout, in_place_analysis, scheduler,
+    Body, CompilerError, NativeTupleFieldLayout, NativeValueLayout, compute_struct_layout,
+    in_place_analysis, scheduler,
 };
 
 /// Register locations in snapshot order, separated by update strategy.
 #[derive(Default)]
-pub(super) struct Storage {
+pub(crate) struct Storage {
     pub fields: Vec<NativeTupleFieldLayout>,
     pub in_place: Vec<bool>,
     pub has_in_place: bool,
-}
-
-/// A retained definition supplies its bank types and offsets to every caller.
-pub(super) struct State {
-    current: Type,
-    in_place: Option<Type>,
-    storage: Storage,
-}
-
-impl State {
-    pub(super) fn into_storage(self) -> Storage {
-        self.storage
-    }
-
-    /// An all-in-place subtree contributes no fields to the ordinary bank.
-    fn has_current_registers(&self) -> bool {
-        matches!(&self.current, Type::Tuple(fields) if !fields.is_empty())
-    }
 }
 
 /// A local register's graph nodes and its index in the expanded snapshot.
@@ -122,16 +105,14 @@ fn resolve_write(
 pub(super) fn plan_register_storage(
     block: &mut LoweredBlock,
     register_indices: &[usize],
-    children: &HashMap<String, State>,
-) -> Result<State, CompilerError> {
+    children: &HashMap<String, LoweredBlock>,
+) -> Result<(), CompilerError> {
     debug_assert_eq!(block.graph.registers.len(), register_indices.len());
     let count =
         register_indices.len() + block.calls.iter().map(|c| c.registers.len()).sum::<usize>();
-    let mut storage = Storage {
-        fields: Vec::with_capacity(count),
-        in_place: vec![false; count],
-        has_in_place: false,
-    };
+    if count == 0 {
+        return Ok(());
+    }
     let mut local = Vec::with_capacity(register_indices.len());
     if !register_indices.is_empty() {
         // Resolve all references before appending control nodes to the graph.
@@ -165,19 +146,21 @@ pub(super) fn plan_register_storage(
             }
         }
     }
+    let mut in_place = vec![false; count];
     if !candidates.is_empty() {
-        plan_updates(block, &mut storage, &local, candidates)?;
+        plan_updates(block, &local, candidates, &mut in_place)?;
     }
-    pack_banks(block, register_indices, children, storage)
+    block.storage.in_place = in_place;
+    pack_banks(block, register_indices, children)
 }
 
 /// Only eliminate the store if the complete chain consumes this register.
 /// The write remains a scheduled use of the data and produces its unit value.
 fn plan_updates(
     block: &mut LoweredBlock,
-    storage: &mut Storage,
     local: &[RegisterWrite],
     candidates: HashMap<NodeRef, NodeRef>,
+    in_place: &mut [bool],
 ) -> Result<(), CompilerError> {
     let (mut graph, initial) = FusedGraph::build(Body::Block(block))?;
     graph.register_candidates = candidates;
@@ -189,7 +172,7 @@ fn plan_updates(
         if let Some(&value) = graph.register_candidates.get(&write.old)
             && chains.bind(write.old, value, &mut reuse)
         {
-            storage.in_place[write.index] = true;
+            in_place[write.index] = true;
         }
     }
     let mut schedule = graph.finish_schedule(order, live);
@@ -198,147 +181,120 @@ fn plan_updates(
     Ok(())
 }
 
-/// One field per local register or per retained instance that uses a bank.
+/// A local register or a retained instance at its first snapshot index.
 #[derive(Clone, Copy)]
 enum Group<'a> {
     Local(&'a Type),
-    Child { call: usize, state: &'a State },
+    Child {
+        call: usize,
+        child: &'a LoweredBlock,
+    },
 }
 
-/// Each physical bank is a native tuple of local registers and child banks.
+/// An all-in-place child still takes an empty ordinary bank at its entry
+/// point. There is no need to allocate a field for it in the parent.
+fn child_bank(child: &LoweredBlock, in_place: bool) -> Option<&NativeValueLayout> {
+    let banks = &child.param_layouts[child.input_count..];
+    match (banks, in_place) {
+        ([mutable, _], true) => Some(mutable),
+        ([.., ordinary], false) if !bank_fields(ordinary).is_empty() => Some(ordinary),
+        _ => None,
+    }
+}
+
+/// Both register banks use the same native field layout as PIR tuples.
 fn bank_fields(layout: &NativeValueLayout) -> &[NativeTupleFieldLayout] {
     let NativeValueLayout::Tuple { fields, .. } = layout else {
-        unreachable!("constructed tuple layout")
+        unreachable!("expected a register bank")
     };
     fields
 }
 
-/// Preserve snapshot order even when inlining puts a local register after a
-/// retained instance. Each child bank is one nested tuple, including padding.
+/// Pack local fields and retained child layouts in snapshot order. Keep
+/// each child's tail padding and rebase its registers onto the parent banks.
 fn pack_banks(
     block: &mut LoweredBlock,
     register_indices: &[usize],
-    children: &HashMap<String, State>,
-    mut storage: Storage,
-) -> Result<State, CompilerError> {
+    children: &HashMap<String, LoweredBlock>,
+) -> Result<(), CompilerError> {
+    let storage = &mut block.storage;
     let mut groups = vec![None; storage.in_place.len()];
     for (reg, &index) in block.graph.registers.iter().zip(register_indices) {
         groups[index] = Some(Group::Local(&reg.ty));
     }
     for (call, instance) in block.calls.iter().enumerate() {
-        if instance.registers.is_empty() {
+        let range = instance.registers.clone();
+        if range.is_empty() {
             continue;
         }
-        let state = children.get(&instance.callee).ok_or_else(|| {
-            CompilerError::InvalidFunction(format!("missing state for {}", instance.callee))
-        })?;
-        let range = instance.registers.clone();
-        if range.len() != state.storage.fields.len() || range.end > groups.len() {
+        let child = &children[&instance.callee];
+        if range.len() != child.storage.fields.len() || range.end > groups.len() {
             return Err(CompilerError::InvalidFunction(format!(
                 "invalid register range for {}",
                 instance.callee
             )));
         }
-        groups[range.start] = Some(Group::Child { call, state });
-        storage.in_place[range].copy_from_slice(&state.storage.in_place);
+        groups[range.start] = Some(Group::Child { call, child });
+        storage.in_place[range].copy_from_slice(&child.storage.in_place);
     }
 
-    let mut current = Vec::new();
-    let mut in_place = Vec::new();
-    for (i, group) in groups.iter().enumerate() {
+    storage.has_in_place = storage.in_place.contains(&true);
+    let pack = |in_place| {
+        compute_struct_layout(groups.iter().enumerate().filter_map(|(index, group)| {
+            match group.as_ref()? {
+                Group::Local(ty) => {
+                    (storage.in_place[index] == in_place).then(|| NativeValueLayout::from_type(ty))
+                }
+                Group::Child { child, .. } => child_bank(child, in_place).cloned().map(Ok),
+            }
+        }))
+    };
+    let current = pack(false)?;
+    let in_place = storage.has_in_place.then(|| pack(true)).transpose()?;
+    let mut ordinary = bank_fields(&current).iter();
+    let mut mutable = in_place
+        .as_ref()
+        .map(bank_fields)
+        .unwrap_or_default()
+        .iter();
+    storage.fields.reserve(groups.len());
+    for group in groups.into_iter().flatten() {
         match group {
-            Some(Group::Local(ty)) => {
-                let bank = if storage.in_place[i] {
-                    &mut in_place
+            Group::Local(_) => {
+                let bank = if storage.in_place[storage.fields.len()] {
+                    &mut mutable
                 } else {
-                    &mut current
+                    &mut ordinary
                 };
-                bank.push(Box::new((*ty).clone()));
+                storage
+                    .fields
+                    .push(bank.next().expect("local register field").clone());
             }
-            Some(Group::Child { state, .. }) => {
-                if state.has_current_registers() {
-                    current.push(Box::new(state.current.clone()));
+            Group::Child { call, child } => {
+                let instance = &mut block.calls[call];
+                debug_assert_eq!(storage.fields.len(), instance.registers.start);
+                if child_bank(child, false).is_some() {
+                    instance.current_offset = ordinary.next().expect("child state").offset;
                 }
-                if let Some(ty) = &state.in_place {
-                    in_place.push(Box::new(ty.clone()));
+                if child.storage.has_in_place {
+                    instance.in_place_offset = mutable.next().expect("child in-place state").offset;
                 }
-            }
-            None => {
-                // Interior of a child range, already included in its tuple.
-            }
-        }
-    }
-    storage.has_in_place = !in_place.is_empty();
-    let current = Type::Tuple(current);
-    let in_place = storage.has_in_place.then_some(Type::Tuple(in_place));
-    if !groups.is_empty() {
-        // Even a wholly in-place block takes an empty current bank.
-        let current_layout = NativeValueLayout::from_type(&current)?;
-        let in_place_layout = in_place
-            .as_ref()
-            .map(NativeValueLayout::from_type)
-            .transpose()?;
-        let mut current_fields = bank_fields(&current_layout).iter();
-        let mut in_place_fields = in_place_layout
-            .as_ref()
-            .map(bank_fields)
-            .unwrap_or_default()
-            .iter();
-        for group in groups.into_iter().flatten() {
-            match group {
-                Group::Local(_) => {
-                    let index = storage.fields.len();
-                    let bank = if storage.in_place[index] {
-                        &mut in_place_fields
+                for (field, &updated) in child.storage.fields.iter().zip(&child.storage.in_place) {
+                    let base = if updated {
+                        instance.in_place_offset
                     } else {
-                        &mut current_fields
+                        instance.current_offset
                     };
-                    storage
-                        .fields
-                        .push(bank.next().expect("local register field").clone());
-                }
-                Group::Child { call, state } => {
-                    let instance = &mut block.calls[call];
-                    debug_assert_eq!(storage.fields.len(), instance.registers.start);
-                    if state.has_current_registers() {
-                        instance.current_offset =
-                            current_fields.next().expect("child state").offset;
-                    }
-                    if state.in_place.is_some() {
-                        instance.in_place_offset =
-                            in_place_fields.next().expect("child in-place state").offset;
-                    }
-                    for (reg, &mutable) in state.storage.fields.iter().zip(&state.storage.in_place)
-                    {
-                        let base = if mutable {
-                            instance.in_place_offset
-                        } else {
-                            instance.current_offset
-                        };
-                        storage.fields.push(NativeTupleFieldLayout {
-                            layout: reg.layout.clone(),
-                            offset: base + reg.offset,
-                        });
-                    }
+                    storage.fields.push(NativeTupleFieldLayout {
+                        layout: field.layout.clone(),
+                        offset: base + field.offset,
+                    });
                 }
             }
         }
-        debug_assert_eq!(storage.fields.len(), storage.in_place.len());
-        block.param_layouts.extend(in_place_layout);
-        block.param_layouts.push(current_layout);
     }
-    block.registers = storage
-        .fields
-        .iter()
-        .zip(&storage.in_place)
-        .map(|(field, &in_place)| PackedRegister {
-            offset: field.offset,
-            in_place,
-        })
-        .collect();
-    Ok(State {
-        current,
-        in_place,
-        storage,
-    })
+    debug_assert_eq!(storage.fields.len(), storage.in_place.len());
+    block.param_layouts.extend(in_place);
+    block.param_layouts.push(current);
+    Ok(())
 }
