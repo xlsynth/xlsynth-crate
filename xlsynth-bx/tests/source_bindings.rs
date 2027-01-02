@@ -605,6 +605,60 @@ fn scoped_names_do_not_capture_unrelated_occurrences() -> Result<(), String> {
             "load",
             vec![Some(0), Some(1), Some(0), Some(1)],
         ),
+        // Only the initializer sees the extern; the local hides its qualifier
+        // both in a direct call and in a named map callback.
+        (
+            "extern fn hw::load(x: u8) -> u8; fn f(x: u8) -> u8 { let hw = hw::load(x); hw::load(x) + map([x], hw::load)[0] }",
+            "load",
+            vec![Some(0), Some(0), None, None],
+        ),
+        // The callback hides the qualifier only after its own signature.
+        (
+            "extern fn hw::width() -> u32; fn f<hw: fn(uN[hw::width()]) -> u8>() -> u32 { hw::width() }",
+            "width",
+            vec![Some(0), Some(0), None],
+        ),
+        // The implicit Self hides the extern qualifier only inside the impl.
+        (
+            r#"extern fn Self::load(x: u8) -> u8;
+struct A { x: u8 }
+impl A { fn get(self) -> u8 { const if true { self.x } else { Self::load(self.x) } } }
+block other(clk, x: u8) -> u8 { Self::load(x) }"#,
+            "load",
+            vec![Some(0), None, Some(0)],
+        ),
+        // An explicit function parameter named `_` is not a wildcard.
+        (
+            "fn _(x: u8, y: u8) -> u8 { x + y } block lane<_: fn(u8) -> u8>(clk, x: u8) -> u8 { _(x) }",
+            "_",
+            vec![Some(0), Some(1), Some(1)],
+        ),
+        (
+            "fn _<N: u32>(x: u8) -> u8 { x } fn run(_: u8) -> u8 { map([u8:0], _<1>)[0] }",
+            "_",
+            vec![Some(0), Some(1), Some(1)],
+        ),
+        // A discard is neither a declaration nor a use of the parameter.
+        (
+            "fn f(_: u8) -> u8 { let (_, x) = (u8:1, u8:2); map([x], |_| match x { _ => x })[0] }",
+            "_",
+            vec![Some(0), None, None, None],
+        ),
+        (
+            "fn f(_: u8) -> u8 { unroll_for! (_, a) in u8:0..u8:1 { let _ = a; a }(u8:0) }",
+            "_",
+            vec![Some(0), None, None],
+        ),
+        (
+            "struct S { x: u8 } fn f(_: u8, s: S) -> u8 { let S { x: _ } = s; u8:0 }",
+            "_",
+            vec![Some(0), None],
+        ),
+        (
+            "type _ = u16; fn f(x: u8) -> u8[1] { type _ = u8; map([x], |_: _| -> _ { _:42 }) }",
+            "_",
+            vec![Some(0), Some(1), None, Some(1), Some(1), Some(1)],
+        ),
     ] {
         let names = complete(source)?;
         let occurrences: Vec<_> = names.occurrences(name).collect();

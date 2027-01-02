@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Exercise name resolution and linking across BX and DSLX imports.
+
 mod support;
 
 use std::{error::Error, fs, io, path::Path};
@@ -66,6 +68,40 @@ block apply(clk, words: u8[2]) -> u8[2] { map(words, S::to_bits) }
         let block = "block b(clk) -> E { map(u8:0, A::to_bits) }";
         check_source_with_options(&format!("{head}{import}{function}{block}"), &options)?;
         check_source_with_options(&format!("{head}{block}{import}"), &options)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_local_type_alias_hides_qualified_externs_for_derived_conversions() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    let library = r#"
+#[derive(FromBits, ToBits)] struct Byte { x: u8 }
+extern fn S::from_bits(x: u16) -> u16;
+extern fn S::to_bits(x: u16) -> u16;
+pub fn convert(x: u8) -> u8 {
+    type S = Byte;
+    let byte = S::from_bits(x);
+    map([byte], S::to_bits)[0]
+}
+pub fn empty(x: u8) -> u8 {
+    type S = Byte;
+    let byte = S::from_bits<>(x);
+    map([byte], S::to_bits::<>)[0]
+}
+pub fn grouped(x: u8) -> u8 {
+    type S = Byte;
+    let bytes = map([x], (S::from_bits::<>));
+    map(bytes, S::to_bits<>)[0]
+}
+pub fn external(x: u16) -> u16 { S::from_bits(x) }
+pub fn external_empty(x: u16) -> u16 { S::from_bits::<>(x) }
+"#;
+    write_module(dir.path(), "device.bx", library)?;
+    for source in [library, "use device;"] {
+        check_source_with_options(source, &options)?;
     }
     Ok(())
 }
@@ -900,6 +936,30 @@ block circuit(clk, x:u8) -> u8 {
 }
 
 #[test]
+fn skipped_native_calls_distinguish_value_templates_from_fixed_functions()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    write_module(
+        dir.path(),
+        "native.x",
+        "pub fn fixed(x: u8) -> u8 { x } pub fn sized<N: u32>(x: u8) -> u8 { x }",
+    )?;
+    for name in ["sized", "fixed"] {
+        let source = format!(
+            "use native; fn run(x: u8) -> u8 {{ const if false {{ native::{name}<1>(x) }} else {{ x }} }}"
+        );
+        assert_eq!(
+            check_source_with_options(&source, &options).err(),
+            (name == "fixed").then(|| {
+                "fn 'run': result: 'native::fixed' does not accept parametric arguments".to_owned()
+            })
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn skipped_calls_check_native_type_parametrics() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     write_module(
@@ -932,7 +992,14 @@ fn test(x: u8) -> u8 {{
             } else {
                 assert_eq!(
                     checked.unwrap_err(),
-                    format!("fn 'test': result: 'native::{name}' does not accept type arguments"),
+                    if name == "fixed" {
+                        "fn 'test': result: 'native::fixed' does not accept parametric arguments"
+                            .to_string()
+                    } else {
+                        format!(
+                            "fn 'test': result: 'native::{name}' does not accept type arguments"
+                        )
+                    },
                     "{call}"
                 );
                 assert!(
@@ -2379,7 +2446,7 @@ fn qualified_extern_calls_and_underscore_hardware_ports_keep_their_source_bindin
         "device.bx",
         r#"
 extern fn chip::invert(x: u8) -> u8;
-fn invert(chip: u8) -> u8 { chip::invert(chip) }
+fn invert(data: u8) -> u8 { let chip = chip::invert(data); chip }
 #[allow(combinational_block)]
 pub block drive(clk, _: u8) -> u8 { invert(_) }
 "#,
@@ -2387,9 +2454,9 @@ pub block drive(clk, _: u8) -> u8 { invert(_) }
     let source = r#"
 use device;
 extern fn chip::invert(x: u8) -> u8;
-pub block circuit(clk, chip: u8) -> (u8, u8) {
-    let y = device::drive(chip);
-    (y, chip::invert(chip))
+pub block circuit(clk, data: u8) -> (u8, u8) {
+    let y = device::drive(data);
+    (y, chip::invert(data))
 }
 "#;
     let linked = Parser::new(
@@ -2408,6 +2475,46 @@ fn __chip__invert(x: bits[8] id=1) -> bits[8] { ret v: bits[8] = not(x, id=2) }
         run(package, 5)?,
         IrValue::parse_typed("(bits[8]:250, bits[8]:250)")?
     );
+    Ok(())
+}
+
+#[test]
+fn qualified_externs_require_a_visible_qualifier_in_roots_and_libraries()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    for call in [
+        "chip::step(x)",
+        "map([x], chip::step)[0]",
+        "apply<chip::step>(x)",
+    ] {
+        for expr in [
+            call.to_owned(),
+            format!("const if false {{ {call} }} else {{ x }}"),
+            format!("unroll_for! (_, a) in u8:0..u8:0 {{ {call} }}(x)"),
+        ] {
+            for param in ["data", "chip"] {
+                let source = format!(
+                    r#"extern fn chip::step(x: u8) -> u8;
+fn apply<F: fn(u8) -> u8>(x: u8) -> u8 {{ F(x) }}
+pub fn run({param}: u8, x: u8) -> u8 {{ {expr} }}"#
+                );
+                write_module(dir.path(), "device.bx", &source)?;
+                for root in [source.as_str(), "use device;"] {
+                    let result = check_source_with_options(root, &options);
+                    if param == "chip" {
+                        let error = result.unwrap_err();
+                        assert!(
+                            error.ends_with("'chip' names a local value here"),
+                            "{source}: {error}"
+                        );
+                    } else {
+                        result?;
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2500,19 +2607,23 @@ pub block circuit(clk, data: u8) -> u8 { let y = device::stage(data); y }
     let error = compile_design(root, &options).unwrap_err();
     assert!(error.contains("'x' names a local value here"), "{error}");
 
-    let loop_binder = library.replace("x(a)", "i(a)");
-    write_module(dir.path(), "device.bx", &loop_binder)?;
-    assert_eq!(
-        run(compile_design(root, &options)?, 5)?,
-        IrValue::make_ubits(8, 5)?
-    );
-    write_module(
-        dir.path(),
-        "device.bx",
-        &loop_binder.replace("..u8:0", "..u8:1"),
-    )?;
-    let error = compile_design(root, &options).unwrap_err();
-    assert!(error.contains("'i' names a loop-local value"), "{error}");
+    for call in ["i(a)", "i<>(a)"] {
+        let loop_binder = library.replace("x(a)", call);
+        write_module(dir.path(), "device.bx", &loop_binder)?;
+        assert_eq!(
+            run(compile_design(root, &options)?, 5)?,
+            IrValue::make_ubits(8, 5)?
+        );
+        write_module(
+            dir.path(),
+            "device.bx",
+            &loop_binder.replace("..u8:0", "..u8:1"),
+        )?;
+        assert_eq!(
+            compile_design(root, &options).unwrap_err(),
+            "block 'device::stage': result: unroll_for! iteration 0, let 'y': 'i' names a loop-local value"
+        );
+    }
 
     // A name absent from the library is still invalid in a skipped loop,
     // even if the root declares that name.
@@ -2528,6 +2639,128 @@ pub block circuit(clk, data: u8) -> u8 { let y = device::stage(data); y }
         error.contains("unknown name 'x' in BX module 'device'"),
         "{error}"
     );
+    Ok(())
+}
+
+/// Vary elaboration without changing the scope of the call or its operands.
+fn local_callee_stage(call: &str, trips: u32) -> String {
+    format!(
+        r#"pub block stage(clk, x: u8) -> u8 {{
+    let f = x;
+    unroll_for! (_, a) in u8:0..u8:{trips} {{ let y = {call}; y }}(x)
+}}"#
+    )
+}
+
+#[test]
+fn a_hidden_import_cannot_turn_a_call_into_a_struct_initializer() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    for item in [
+        "pub struct F<T> { value: T }",
+        "pub fn F<T>(x: T) -> T { x }",
+    ] {
+        write_module(dir.path(), "library.bx", item)?;
+        let source = "use library; fn run(library: u8, x: u8) -> u8 { library::F::<u8>(x) }";
+        assert_eq!(
+            check_source_with_options(source, &options).unwrap_err(),
+            "'library' names a local value here",
+        );
+        // Only the head of a path must resolve in a discarded annotation.
+        let discarded = source.replace("library::F::<u8>(x)", "u8:(uN[library::F::<u8>(x)]:1)");
+        check_source_with_options(&discarded, &options)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn local_callee_resolution_ignores_hidden_signatures() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    let function = "pub fn f(x: u8, y: u8) -> u8 { x + y }";
+    write_module(dir.path(), "native.x", function)?;
+    write_module(dir.path(), "helpers.bx", function)?;
+    for declaration in [
+        "",
+        "use native::f;",
+        "use helpers::f;",
+        function,
+        "fn f<F: fn(u8) -> u8>(x: u8) -> u8 { F(x) }",
+        "block f<N: u32, M: u32>(clk, x: u8) -> u8 { x }",
+    ] {
+        // Neither a hidden arity nor a callback formal should affect how
+        // the skipped loop resolves the call or its operands.
+        for call in ["f(a)", "f<>(a)", "f::<>(a)", "f<1>(a)", "f<a>(a)"] {
+            for trips in [0, 1] {
+                let library = format!("{declaration}\n{}", local_callee_stage(call, trips));
+                write_module(dir.path(), "device.bx", &library)?;
+                for (source, stage) in [
+                    (library.as_str(), "stage"),
+                    ("use device;", "device::stage"),
+                ] {
+                    let expected = match (trips, call) {
+                        (0, "f(a)" | "f<>(a)" | "f::<>(a)") => None,
+                        (_, "f<1>(a)" | "f<a>(a)") => {
+                            let context = if trips == 0 {
+                                ""
+                            } else {
+                                "unroll_for! iteration 0, let 'y': "
+                            };
+                            Some(format!(
+                                "block '{stage}': result: {context}'f' does not accept parametric arguments"
+                            ))
+                        }
+                        _ => Some(format!(
+                            "block '{stage}': result: unroll_for! iteration 0, let 'y': 'f' names a local value here"
+                        )),
+                    };
+                    assert_eq!(
+                        check_source_with_options(source, &options).err(),
+                        expected,
+                        "{stage}: {library}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn skipped_local_callee_calls_still_resolve_operands() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    for call in ["f(missing)", "f<>(missing)", "f::<>(missing)"] {
+        let library = format!(
+            "fn f<G: fn(u8) -> u8>(x: u8) -> u8 {{ G(x) }}\n{}",
+            local_callee_stage(call, 0)
+        );
+        assert_eq!(
+            check_source_with_options(&library, &options).unwrap_err(),
+            "block 'stage': result: unknown value 'missing'",
+            "{call}"
+        );
+        write_module(dir.path(), "device.bx", &library)?;
+        let error = check_source_with_options("use device;", &options).unwrap_err();
+        assert!(
+            error.ends_with("unknown name 'missing' in BX module 'device'"),
+            "{call}: {error}"
+        );
+    }
+    let library = format!(
+        "fn f<T>(x: T) -> T {{ x }}\n{}",
+        local_callee_stage("f<u8>(a)", 0)
+    );
+    write_module(dir.path(), "device.bx", &library)?;
+    for (module, stage) in [
+        (library.as_str(), "stage"),
+        ("use device;", "device::stage"),
+    ] {
+        assert_eq!(
+            check_source_with_options(module, &options).unwrap_err(),
+            format!("block '{stage}': result: 'f' does not accept parametric arguments")
+        );
+    }
     Ok(())
 }
 
@@ -2637,34 +2870,213 @@ pub block stage(clk, {input}: u8) -> u16 {{ let n = 1; {statement} word(n) }}"#
 }
 
 #[test]
+fn call_syntax_does_not_bypass_a_formal_for_a_hidden_template() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    for hidden in [
+        "",
+        "fn F<N: u32>(x: u8) -> u8 { x }",
+        "fn F<G: fn(u8) -> u8>(x: u8) -> u8 { G(x) }",
+        "block F<N: u32>(clk, x: u8) -> u8 { x }",
+    ] {
+        for call in [
+            "F(x)",
+            "F<>(x)",
+            "F<1>(x)",
+            "unroll_for! (_, a) in u8:0..u8:0 { F<1>(a) }(x)",
+        ] {
+            let source = format!(
+                r#"{hidden}
+fn apply<F: fn(u8) -> u8>(x: u8) -> u8 {{ {call} }}
+fn inc(x: u8) -> u8 {{ x + u8:1 }}
+pub block sample(clk, x: u8) -> u8 {{ apply<inc>(x) }}"#
+            );
+            write_module(dir.path(), "device.bx", &source)?;
+            for (module, function) in [(source.as_str(), "apply"), ("use device;", "device::apply")]
+            {
+                let error = call.contains("<1>").then(|| {
+                    format!("fn '{function}': result: 'F' does not accept parametric arguments")
+                });
+                assert_eq!(
+                    check_source_with_options(module, &options).err(),
+                    error,
+                    "{source}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_underscore_input_hides_a_named_map_callback_in_linked_functions() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    for params in ["(_: u8)", "<_: u32>()", "<N: u32>(_: u8)"] {
+        let source = format!(
+            r#"
+fn _<N: u32>(x: u8) -> u8 {{ x }}
+pub fn run{params} -> u8 {{ map([u8:0], _<1>)[0] }}"#
+        );
+        write_module(dir.path(), "device.bx", &source)?;
+        for root in [source.as_str(), "use device;"] {
+            let error = check_source_with_options(root, &options).unwrap_err();
+            assert!(error.ends_with("'_' names a local value here"), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_call_heads_keep_their_declaration_scope() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    for (library, body) in [
+        (
+            r#"fn _(x: u8) -> u8 { x }
+pub block lane(clk, x: u8) -> u8 {
+    unroll_for! (_, a) in u8:0..u8:0 { _<>(_(a)) }(x)
+}"#,
+            "let y = device::lane(x); y",
+        ),
+        (
+            r#"fn _(x: u8, y: u8) -> u8 { x + y }
+pub block lane<_: fn(u8) -> u8>(clk, x: u8) -> u8 { _(x) }"#,
+            "let y = device::lane<id>(x); y",
+        ),
+        (
+            r#"pub fn run<f: u32, T: type = uN[const if true { u32:8 } else { f<>(u32:8) }]>(x: u8) -> u8 { x }"#,
+            "device::run<1>(x)",
+        ),
+        (
+            r#"pub block lane(clk, x: uN[rev(u32:0) + u32:8]) -> u8 { x }
+fn rev<N: u32>(x: u32) -> u32 { x }"#,
+            "let y = device::lane(x); y",
+        ),
+    ] {
+        write_module(dir.path(), "device.bx", library)?;
+        let caller =
+            format!("fn id(x: u8) -> u8 {{ x }} block sample(clk, x: u8) -> u8 {{ {body} }}");
+        check_source_with_options(
+            &format!("{library}\n{}", caller.replace("device::", "")),
+            &options,
+        )?;
+        check_source_with_options(&format!("use device; {caller}"), &options)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_declaration_types_see_only_earlier_callees() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    for declaration in [
+        "struct Envelope { tag: Tag<{rev(u32:0)}> }",
+        "extern fn read(p: Tag<{rev(u32:0)}>) -> u8;",
+        "extern block pipe(clk, p: Tag<{rev(u32:0)}>) -> u8;",
+    ] {
+        let library = format!(
+            r#"struct Tag<N: u32> {{ data: u8 }}
+{declaration}
+fn rev(x: u32) -> u32 {{ u32:7 }}
+pub block lane(clk, x: u8) -> u8 {{ x }}"#
+        );
+        write_module(dir.path(), "device.bx", &library)?;
+        check_source_with_options(&library, &options)?;
+        check_source_with_options(
+            "use device; block sample(clk, x: u8) -> u8 { let y = device::lane(x); y }",
+            &options,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_builtin_call_ignores_a_later_native_type() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    write_module(dir.path(), "defs.x", "pub type rev = u8;")?;
+    for import in ["", "use defs::rev;"] {
+        let library = format!("pub block lane(clk, x: u8) -> u8 {{ rev<1>(x) }} {import}");
+        write_module(dir.path(), "device.bx", &library)?;
+        let root = "use device; block sample(clk, x: u8) -> u8 { let y = device::lane(x); y }";
+        for (source, block) in [(library.as_str(), "lane"), (root, "device::lane")] {
+            assert_eq!(
+                check_source_with_options(source, &options).unwrap_err(),
+                format!("block '{block}': result: 'rev' does not accept parametric arguments")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn later_native_type_does_not_hide_a_library_builtin() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    write_module(
+        dir.path(),
+        "defs.x",
+        "pub type array_rev = u8; pub type zero! = u8; pub type map = u8;",
+    )?;
+    for (result, body, expected) in [
+        ("u8", "let a = array_rev([1, 2]); a[0] + x", "bits[8]:3"),
+        ("u8[2]", "array_rev([1, 2])", "[bits[8]:2, bits[8]:1]"),
+        ("u8", "let z = zero!(); z + x", "bits[8]:1"),
+        ("bool", "zero!() == x", "bits[1]:0"),
+        ("u8", "let n = 1; map([n], inc)[0] + x", "bits[8]:3"),
+        ("u8", "let n = 1; map<>([n], inc)[0] + x", "bits[8]:3"),
+    ] {
+        let library = format!(
+            r#"
+fn inc(x: u8) -> u8 {{ x + u8:1 }}
+#[allow(combinational_block)]
+pub block stage(clk, x: u8) -> {result} {{ {body} }}
+use defs::{{array_rev, zero!, map}};
+"#
+        );
+        write_module(dir.path(), "device.bx", &library)?;
+        let root = format!(
+            "use device; pub block sample(clk, x: u8) -> {result} {{ let y = device::stage(x); y }}"
+        );
+        assert_eq!(
+            run(compile_design(&root, &options)?, 1)?,
+            IrValue::parse_typed(expected)?,
+            "{body}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn type_formals_hide_blocks_before_call_validation() -> Result<(), String> {
+    for call in ["child(x)", "child<>(x)", "child<1>(x)"] {
+        let source = format!(
+            r#"block child(clk, x: u8) -> u8 {{ x }}
+block stage<child>(clk, x: child) -> child {{ {call} }}
+block top(clk, x: u8) -> u8 {{ let y = stage(x); y }}"#
+        );
+        assert_eq!(
+            check_source_with_options(&source, &ImportOptions::default()).unwrap_err(),
+            "block 'stage' (stage__0): result: 'child' names a type parameter here",
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn rebinding_a_block_formal_keeps_module_callees_hidden() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let options = search_paths(&[dir.path()]);
-    for (formal, ty, call, qualified_error) in [
-        (
-            "child: fn(u8) -> u8",
-            "u8",
-            "stage<id>(x)",
-            "callable parameter 'child' may only be used as a callee",
-        ),
-        (
-            "child",
-            "child",
-            "stage(x)",
-            "'child' names a type parameter here",
-        ),
+    for (formal, ty, call) in [
+        ("child: fn(u8) -> u8", "u8", "stage<id>(x)"),
+        ("child", "child", "stage(x)"),
     ] {
         let caller = format!(
             "fn id(x: u8) -> u8 {{ x }} block circuit(clk, x: u8) -> u8 {{ let y = {call}; y }}"
         );
-        for (body, context, reason) in [
-            (
-                "let y = child(x); y",
-                "let 'y': ",
-                "'child' names a local value here",
-            ),
-            ("child::op(x)", "result: ", qualified_error),
-        ] {
+        for body in ["let y = child(x); y", "child::op(x)"] {
             let declarations = format!(
                 r#"
 extern fn child::op(x: u8) -> u8;
@@ -2679,10 +3091,16 @@ pub block stage<{formal}>(clk, x: {ty}) -> {ty} {{ let child = x; {body} }}
             ] {
                 let error = check_source_with_options(&format!("{source}\n{caller}"), &options)
                     .unwrap_err();
-                assert_eq!(
-                    error,
-                    format!("block '{name}' ({name}__0): {context}{reason}")
-                );
+                let reason = "'child' names a local value here";
+                if body == "child::op(x)" {
+                    // A hidden qualifier can already be diagnosed when linking.
+                    assert!(error.ends_with(reason), "{error}");
+                } else {
+                    assert_eq!(
+                        error,
+                        format!("block '{name}' ({name}__0): let 'y': {reason}")
+                    );
+                }
             }
         }
     }

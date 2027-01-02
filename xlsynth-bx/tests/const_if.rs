@@ -136,6 +136,8 @@ fn inactive_type_members_resolve_the_qualifier() -> Result<(), String> {
         "fn run(x: u8) -> u8 { type Byte = u8; const if true { x } else { Byte::Missing } }",
         "fn run(x: u8) -> u8 { const if true { x } else { type Byte = u8; Byte::Missing } }",
         "fn f<T: type>(x: T) -> T { const if true { x } else { T::MIN } } fn run(x: u8) -> u8 { f(x) }",
+        "fn f<T>(x: T) -> T { const if true { x } else { T::missing(x) } } struct T { value: u8 } fn run(x: u8) -> u8 { f(x) }",
+        "fn run(x: u8) -> u8 { type T = u8; const if true { x } else { T::missing(x) } } struct T { value: u8 }",
         "fn f<T: type>(x: T) -> T { const if true { x } else { match x { T::Missing => x, _ => x } } } type T = u32; fn run(x: u8) -> u8 { f(x) }",
         "fn run(x: u8) -> u8 { const if true { x } else { u8::Missing + s64::MAX } }",
     ] {
@@ -144,6 +146,7 @@ fn inactive_type_members_resolve_the_qualifier() -> Result<(), String> {
     for source in [
         "fn run(x: u8) -> u8 { const if true { x } else { Unknown::Missing } }",
         "fn run(x: u8) -> u8 { const if true { x } else { Later::Missing } } type Later = u8;",
+        "fn run(x: u8) -> u8 { const if true { x } else { Later::missing(x) } } type Later = u8;",
         "type Alias = u8; fn run(x: u8) -> u8 { let Alias = x; const if true { x } else { Alias::Missing } }",
         "fn f<T: type>(x: T) -> T { const if true { x } else { let T = x; T::MIN } } fn run(x: u8) -> u8 { f(x) }",
         "type Alias = u8; fn run(x: u8) -> u8 { const if false { x } else { Alias::Missing } }",

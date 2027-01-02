@@ -263,6 +263,12 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dsl
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_call_parametrics.rs
 
+Checks that adding a hidden function or block cannot change acceptance or diagnostics for calls through a local, loop binder, port, or callback parameter. It varies value arguments and missing operands in both root and imported BX modules, in zero- or one-trip loops and inactive branches of parametric defaults.
+
+Even in a skipped arm, a local cannot take nonempty parametric arguments or qualify an extern. The target compares direct calls, named map callbacks and callable arguments with and without a shadowed formal. Signature dimensions exercise visibility of earlier inputs. A hidden import must not change how a qualified call parses, even inside an overwritten literal annotation.
+
+Specializing a function or block must replay its default with the same lexical bindings: renaming a callback hidden by a local cannot change a skipped or evaluated call. Local type conversions must resolve identically with omitted or empty arguments, including when an extern has the same qualified name. A map element binds in its own annotation without capturing outer formals, while a wildcard leaves named callbacks and captured type aliases visible. Renaming a struct type formal to a typed builtin must still diagnose a call through that formal, regardless of helper declaration order.
+
 Checks BX call and callback resolution with omitted, empty, and explicit type arguments. It varies the visible declaration, shadowing, import spelling, and loop count. Empty lists must behave like omission, including inside overwritten literal annotations and on forward calls to helpers named like typed intrinsics. For the generated unary signatures, a type argument requires a visible type template even when a loop executes zero times. This is a BX acceptance check rather than a DSLX comparison because skipped loops need not elaborate their bodies in DSLX.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_call_parametrics -- -max_len=4 -len_control=0`.

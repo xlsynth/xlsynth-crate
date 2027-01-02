@@ -201,10 +201,12 @@ impl BodyChecker<'_, '_> {
             } => (name, parametrics.as_slice(), args),
             _ => return None,
         };
-        (self.decls.is_block(name)
-            && self.callback_index(name).is_none()
-            && !self.has_local_name(name))
-        .then_some((name, parametrics, args))
+        let CalleeBinding::Declaration(target, ModuleBinding::Block { .. }) =
+            self.callee_binding(name)
+        else {
+            return None;
+        };
+        Some((target, parametrics, args))
     }
 
     /// Check an ordinary binding or elaborate its child instance.
@@ -1173,6 +1175,7 @@ fn validate_loop_wires(
 enum LexicalKind {
     Value,
     Constant,
+    Callback,
     TypeAlias {
         can_construct: bool,
         constructor: Option<Rc<str>>,
@@ -1182,7 +1185,9 @@ enum LexicalKind {
 impl LocalBinding {
     /// Project only the facts that a skipped expression can observe.
     fn lexical_kind(&self) -> LexicalKind {
-        if let Some(alias) = self.as_alias() {
+        if self.is_callback() {
+            LexicalKind::Callback
+        } else if let Some(alias) = self.as_alias() {
             LexicalKind::TypeAlias {
                 can_construct: alias.can_construct,
                 constructor: alias.constructor.clone(),
@@ -1212,6 +1217,9 @@ struct LexicalScope<'a> {
     /// A compile-time branch resolves the qualifying type in every arm.
     /// Member lookup on that type waits until the arm is selected.
     in_const_arm: bool,
+    /// A structural loop may have no iterations. As in a const arm, an
+    /// input used as a callee need not be callable until it is invoked.
+    in_unroll_body: bool,
     /// Shared across nested scopes in this one lexical walk, including
     /// zero-trip bodies that will never produce a typed expression.
     visited: &'a Cell<usize>,
@@ -1227,6 +1235,7 @@ impl<'a> LexicalScope<'a> {
             in_lambda: false,
             allow_children: true,
             in_const_arm: false,
+            in_unroll_body: false,
             visited,
         }
     }
@@ -1249,6 +1258,7 @@ impl<'a> LexicalScope<'a> {
             in_lambda: self.in_lambda,
             allow_children: self.allow_children,
             in_const_arm: self.in_const_arm,
+            in_unroll_body: self.in_unroll_body,
             visited: self.visited,
         }
     }
@@ -1269,19 +1279,21 @@ impl<'a> LexicalScope<'a> {
         self.declarations.insert(name.to_owned(), kind);
     }
 
-    /// Find the lexical scope that introduced a visible name.
-    fn lookup(&self, name: &str) -> Option<&Self> {
+    /// Borrow a declaration from this walk or project its enclosing binding.
+    fn lookup(&self, name: &str) -> Option<Cow<'_, LexicalKind>> {
         let mut scope = Some(self);
         while let Some(current) = scope {
-            if current.declarations.contains_key(name)
-                || current
-                    .enclosing_names
-                    .is_some_and(|names| names.contains_key(name))
-                || current
-                    .enclosing_constants
-                    .is_some_and(|names| names.contains(name))
+            if let Some(kind) = current.declarations.get(name) {
+                return Some(Cow::Borrowed(kind));
+            }
+            if let Some(binding) = current.enclosing_names.and_then(|names| names.get(name)) {
+                return Some(Cow::Owned(binding.lexical_kind()));
+            }
+            if current
+                .enclosing_constants
+                .is_some_and(|names| names.contains(name))
             {
-                return Some(current);
+                return Some(Cow::Owned(LexicalKind::Constant));
             }
             scope = current.parent;
         }
@@ -1303,23 +1315,35 @@ enum NominalUse {
 }
 
 impl BodyChecker<'_, '_> {
+    /// A skipped call needs the declaration, not the value of a formal.
+    fn lexical_callee<'n>(
+        &self,
+        name: &'n str,
+        locals: &LexicalScope<'_>,
+    ) -> CalleeBinding<'n, ()> {
+        let head = name.split_once("::").map_or(name, |(head, _)| head);
+        if self.lexical_kind(locals, head).is_some() {
+            return CalleeBinding::Local(name);
+        }
+        match self.outer_callee(name, head) {
+            // A skipped branch needs the type, not its concrete members.
+            CalleeBinding::TypeParameter(_) if locals.in_const_arm && name != head => {
+                CalleeBinding::Local(name)
+            }
+            binding => binding,
+        }
+    }
+
     /// Combine declaration kinds seen in this walk with the concrete
     /// enclosing scope, preserving lexical shadowing of either kind.
     fn lexical_kind(&self, locals: &LexicalScope<'_>, name: &str) -> Option<LexicalKind> {
-        let Some(scope) = locals.lookup(name) else {
-            return self
-                .signature_parameters
-                .filter(|params| params.contains(name))
-                .map(|_| LexicalKind::Value);
-        };
-        scope.declarations.get(name).cloned().or_else(|| {
-            if scope.enclosing_constants.is_some() {
-                Some(LexicalKind::Constant)
-            } else {
-                scope
-                    .enclosing_names?
-                    .get(name)
-                    .map(LocalBinding::lexical_kind)
+        locals.lookup(name).map(Cow::into_owned).or_else(|| {
+            match self.signature_parameters?.lookup(name)? {
+                SignatureBinding::Data(_) => Some(LexicalKind::Value),
+                SignatureBinding::Function => Some(LexicalKind::Callback),
+                SignatureBinding::Constant => Some(LexicalKind::Constant),
+                // Clock and reset are reserved, not expression operands.
+                SignatureBinding::Timing => None,
             }
         })
     }
@@ -1395,7 +1419,9 @@ impl BodyChecker<'_, '_> {
                             .map_err(|e| format!("default for '{}': {e}", binding.name))?;
                     }
                 }
-                CallParametricRef::Callback(callback) => locals.bind_pattern_name(&callback.name),
+                CallParametricRef::Callback(callback) => {
+                    locals.bind(&callback.name, LexicalKind::Callback);
+                }
             }
         }
         Ok(fixed)
@@ -1447,27 +1473,12 @@ impl BodyChecker<'_, '_> {
                     for ty in callback.params.iter().chain([&callback.result]) {
                         self.check_template_annotation(ty, &locals, NominalUse::Annotation)?;
                     }
-                    locals.bind_pattern_name(&callback.name);
+                    locals.bind(&callback.name, LexicalKind::Callback);
                 }
             }
         }
-        // From here each callback has its declared callable role, including as
-        // a named map operand. A nearer local may still shadow that binding.
-        for callback in &f.callback_params {
-            locals.declarations.remove(&callback.name);
-        }
-        self.template_callbacks = self
-            .decls
-            .value_template_callbacks
-            .get(f.name.as_str())
-            .or_else(|| {
-                self.decls
-                    .functions
-                    .get(f.name.as_str())
-                    .map(|f| &f.callback_indices)
-            });
         for param in &f.params {
-            locals.bind_pattern_name(&param.name);
+            locals.bind(&param.name, LexicalKind::Value);
             self.check_template_annotation(&param.ty, &locals, NominalUse::Annotation)?;
         }
         self.check_template_annotation(&f.result, &locals, NominalUse::Annotation)?;
@@ -1496,32 +1507,18 @@ impl BodyChecker<'_, '_> {
         result
     }
 
-    /// Preserve ordinary calls to visible declarations named `map`.
-    pub(super) fn is_builtin_map(&self, target: &str, is_local: impl FnOnce(&str) -> bool) -> bool {
-        matches!(
-            self.module_binding(target),
-            Some(ModuleBinding::Builtin("map"))
-        ) && !is_local(target)
-            && self.callback_index(target).is_none()
-            && !self
-                .type_bindings()
-                .is_some_and(|types| types.declares(target))
-    }
-
     /// A local binder or an enclosing block port hides a module-level callee.
     fn lexical_callee_hidden(&self, name: &str, locals: &LexicalScope<'_>) -> bool {
-        locals.contains(name) || self.has_local_name(name)
+        self.lexical_kind(locals, name).is_some() || self.has_local_name(name)
     }
 
     /// A lambda argument is available only on the built-in map.
     fn check_map_target(&self, map: &MapExpr, locals: &LexicalScope<'_>) -> Result<(), String> {
-        if self.lexical_callee_hidden(&map.target, locals) {
-            return Err("'map' names a local value here".into());
+        match self.lexical_callee(&map.target, locals) {
+            CalleeBinding::Local(_) => Err("'map' names a local value here".into()),
+            CalleeBinding::Declaration(_, ModuleBinding::Builtin("map")) => Ok(()),
+            _ => Err("an inline lambda argument requires the built-in map".into()),
         }
-        if !self.is_builtin_map(&map.target, |_| false) {
-            return Err("an inline lambda argument requires the built-in map".into());
-        }
-        Ok(())
     }
 
     fn check_map_body_names(
@@ -1529,12 +1526,12 @@ impl BodyChecker<'_, '_> {
         map: &MapExpr,
         enclosing: &LexicalScope<'_>,
     ) -> Result<(), String> {
-        if let Some(ty) = &map.parameter_type {
-            self.check_type_names(ty, enclosing)?;
-        }
         let mut body_scope = enclosing.nested();
         body_scope.in_lambda = true;
         body_scope.bind_pattern_name(&map.parameter);
+        if let Some(ty) = &map.parameter_type {
+            self.check_type_names(ty, &body_scope)?;
+        }
         if let Some(ty) = &map.result_type {
             self.check_type_names(ty, &body_scope)?;
         }
@@ -1639,6 +1636,7 @@ impl BodyChecker<'_, '_> {
     ) -> Result<(), String> {
         // Skipped nested loops still resolve driver targets. Whether the loop
         // occupies a structural site matters only when it is selected.
+        locals.in_unroll_body = true;
         validate_loop_wires(patterns, body, /* allow_wires= */ true).map_err(|(_, e)| e)?;
         for pattern in patterns {
             locals.bind_pattern(pattern);
@@ -1724,8 +1722,16 @@ impl BodyChecker<'_, '_> {
         usage: NominalUse,
         locals: &LexicalScope<'_>,
     ) -> Result<(), String> {
-        if let Some(kind) = self.lexical_kind(locals, name) {
+        let head = name.split_once("::").map_or(name, |(head, _)| head);
+        if let Some(kind) = self.lexical_kind(locals, head) {
+            let source = scope::source_binding_name(head, &self.scope_alias_names);
             return match kind {
+                LexicalKind::Callback => Err(format!(
+                    "callable parameter '{source}' may only be used as a callee"
+                )),
+                LexicalKind::TypeAlias { .. } if name != head => {
+                    Err(format!("type alias '{source}' cannot qualify a type"))
+                }
                 LexicalKind::TypeAlias { .. } if usage == NominalUse::AppliedStruct => {
                     Err(format!("type alias '{name}' takes no arguments"))
                 }
@@ -1736,18 +1742,10 @@ impl BodyChecker<'_, '_> {
                     Err(format!("type alias '{name}' does not name a struct"))
                 }
                 LexicalKind::TypeAlias { .. } => Ok(()),
-                _ => Err(format!("'{name}' names a local value here")),
+                _ => Err(format!("'{source}' names a local value here")),
             };
         }
-        let head = name.split_once("::").map_or(name, |(head, _)| head);
-        if !locals.contains(head) {
-            self.reject_enclosing_type_local(head)?;
-        }
-        if self.callback_index(head).is_some() {
-            return Err(format!(
-                "callable parameter '{head}' may only be used as a callee"
-            ));
-        }
+        self.reject_enclosing_type_local(head)?;
         if let Some(bindings) = self.type_bindings() {
             if usage != NominalUse::AppliedStruct && bindings.declares(name) {
                 // A type parameter can lexically name a record even if this
@@ -1889,7 +1887,6 @@ impl BodyChecker<'_, '_> {
                 || self
                     .type_bindings()
                     .is_some_and(|types| types.declares(name))
-                || self.callback_index(name).is_some()
         })
     }
 
@@ -1949,16 +1946,13 @@ impl BodyChecker<'_, '_> {
         callee: bool,
     ) -> Result<(), String> {
         let name = crate::bx_import::local_callee_name(name).unwrap_or(name);
-        let name = self.qualified_extern(name).unwrap_or(name);
-        if name == "_" {
+        if name == "_" && !callee {
             return Err("cannot read the wildcard binding '_'".into());
         }
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         let qualifier = name.rsplit_once("::").map(|(prefix, _)| prefix);
-        if matches!(
-            self.lexical_kind(locals, head),
-            Some(LexicalKind::TypeAlias { .. })
-        ) {
+        let local = self.lexical_kind(locals, head);
+        if matches!(local, Some(LexicalKind::TypeAlias { .. })) {
             if head == name && !callee {
                 return Err(format!("type alias '{name}' cannot be used as a value"));
             }
@@ -1972,25 +1966,28 @@ impl BodyChecker<'_, '_> {
             }
             return Ok(());
         }
-        if locals.contains(name)
-            || (!callee
-                && self
-                    .signature_parameters
-                    .is_some_and(|params| params.contains(name)))
-        {
-            return Ok(());
-        }
-        if !locals.contains(head) {
-            self.reject_enclosing_type_local(head)?;
-        }
-        if self.callback_index(head).is_some() {
+        if (!callee || head != name) && matches!(local, Some(LexicalKind::Callback)) {
+            let source = scope::source_binding_name(head, &self.scope_alias_names);
             return Err(format!(
-                "callable parameter '{head}' may only be used as a callee"
+                "callable parameter '{source}' may only be used as a callee"
             ));
         }
+        if local.is_some() {
+            if head != name {
+                let source = scope::source_binding_name(head, &self.scope_alias_names);
+                return Err(format!("'{source}' names a local value here"));
+            }
+            // An unconditional call on an input in a dependent dimension
+            // is invalid even before specialization. A nearer declaration
+            // in the expression takes precedence over the input.
+            if callee && !locals.in_const_arm && !locals.in_unroll_body && !locals.contains(name) {
+                self.reject_enclosing_type_local(name)?;
+            }
+            return Ok(());
+        }
+        self.reject_enclosing_type_local(head)?;
         if locals.in_const_arm
             && qualifier == Some(head)
-            && !locals.contains(head)
             && (self
                 .type_bindings()
                 .is_some_and(|bindings| bindings.declares(head))
@@ -2023,7 +2020,6 @@ impl BodyChecker<'_, '_> {
         }
         if locals.in_const_arm
             && let Some(qualifier) = qualifier
-            && !locals.contains(head)
             && (self.decls.type_aliases.contains_key(qualifier)
                 || self.structs.local_enum(qualifier).is_some()
                 || self.structs.declared_records.contains_key(qualifier)
@@ -2042,9 +2038,6 @@ impl BodyChecker<'_, '_> {
             );
         }
         if self.is_type_member_name(name)? {
-            if locals.contains(head) {
-                return Err(format!("'{head}' names a local value here"));
-            }
             return Ok(());
         }
         if let Some((module, member)) =
@@ -2070,19 +2063,109 @@ impl BodyChecker<'_, '_> {
         &self,
         name: &str,
         type_actuals: &[bool],
-        hidden: bool,
         locals: &LexicalScope<'_>,
     ) -> Result<(), String> {
         if !locals.allow_children {
             return Err(self.block_in_value_error(name));
         }
-        if locals.in_const_arm && self.kind == BodyKind::Block && !locals.in_lambda && !hidden {
-            self.reject_type_parameter_value(name)?;
-        } else {
-            self.check_block_call_signature(name, type_actuals, hidden)?;
+        if self.kind == BodyKind::Function || locals.in_lambda {
+            return Err(format!("pure function cannot call block '{name}'"));
+        }
+        if !locals.in_const_arm {
+            self.check_block_call_signature(name, type_actuals)?;
         }
         self.has_block_only_behavior.set(true);
         Ok(())
+    }
+
+    /// Resolve the same callee as an executed call, but only walk operands
+    /// and check the signatures required before elaboration. Return whether
+    /// the initializer denotes a child instance.
+    fn check_call_names(
+        &self,
+        expr: &Expr,
+        name: &str,
+        args: &[Expr],
+        locals: &LexicalScope<'_>,
+    ) -> Result<bool, String> {
+        let parametrics = match expr {
+            Expr::ParametricCall { parametrics, .. } => parametrics.as_slice(),
+            _ => &[],
+        };
+        let binding = self.lexical_callee(name, locals);
+        self.check_call_parametrics(name, binding, parametrics)?;
+        let type_actuals = self.lexical_type_actuals(parametrics, locals);
+        let target = match binding {
+            CalleeBinding::Declaration(_, ModuleBinding::Builtin("map")) => {
+                let args = match expr {
+                    Expr::MapBeforeUse { builtin_args, .. } => builtin_args
+                        .as_deref()
+                        .ok_or("invalid operand syntax for the built-in map")?,
+                    _ => args,
+                };
+                // The second operand is a callback even when arity is deferred.
+                for (index, arg) in args.iter().enumerate() {
+                    if let (1, Expr::Name(callback)) = (index, arg) {
+                        self.lexical_map_callee(callback, locals)?;
+                    } else {
+                        self.check_expr_names(arg, locals)?;
+                    }
+                }
+                return Ok(false);
+            }
+            CalleeBinding::Declaration(name, ModuleBinding::Block { .. }) => {
+                self.check_lexical_block_call(name, &type_actuals, locals)?;
+                LexicalTemplate::Block(self.decls.templates.get(name).map(|t| t.block))
+            }
+            CalleeBinding::Callback(_)
+            | CalleeBinding::Declaration(_, ModuleBinding::Builtin(_)) => LexicalTemplate::None,
+            CalleeBinding::Declaration(name, _) => {
+                if let Some(&f) = self.decls.function_templates.get(name) {
+                    // The template itself is the visible declaration, not
+                    // a value read (in particular, a function can be named
+                    // `_`).
+                    if !parametrics.is_empty() && !f.has_inferred_parametrics() {
+                        f.actual_positions(&type_actuals)?;
+                    }
+                    LexicalTemplate::Function(f)
+                } else {
+                    self.check_value_name(name, locals, /* callee= */ true)?;
+                    if !parametrics.is_empty()
+                        && let Some((module, member)) = self.resolver.lookup(name)?
+                    {
+                        LexicalTemplate::Imported { module, member }
+                    } else {
+                        LexicalTemplate::None
+                    }
+                }
+            }
+            CalleeBinding::Local(name) | CalleeBinding::Unbound(name) => {
+                // A qualified path can start with a local type even when
+                // a same-named module declaration is not yet visible.
+                self.check_value_name(name, locals, /* callee= */ true)?;
+                LexicalTemplate::None
+            }
+            CalleeBinding::TypeParameter(name) => {
+                return Err(format!("'{name}' names a type parameter here"));
+            }
+        };
+        if !parametrics.is_empty() {
+            let name = match binding {
+                CalleeBinding::Local(local) => {
+                    scope::source_binding_name(local, &self.scope_alias_names)
+                }
+                CalleeBinding::Declaration(_, ModuleBinding::Builtin(builtin)) => builtin,
+                _ => name,
+            };
+            self.check_parametric_argument_names(name, target, parametrics, &type_actuals, locals)?;
+        }
+        for arg in args {
+            self.check_expr_names(arg, locals)?;
+        }
+        Ok(matches!(
+            binding,
+            CalleeBinding::Declaration(_, ModuleBinding::Block { .. })
+        ))
     }
 
     fn check_expr_names(&self, expr: &Expr, locals: &LexicalScope<'_>) -> Result<(), String> {
@@ -2182,11 +2265,8 @@ impl BodyChecker<'_, '_> {
                 /* No names to resolve. */
             }
             Expr::TypeArgument(ty) | Expr::Zero { ty, .. } | Expr::Literal { ty: Some(ty), .. } => {
-                if matches!(expr, Expr::Zero { .. })
-                    && !locals.contains("zero!")
-                    && self.callback_index("zero!").is_some()
-                {
-                    return Err("callable parameter 'zero!' requires a direct call".into());
+                if matches!(expr, Expr::Zero { .. }) {
+                    self.lexical_callee("zero!", locals).check_typed_zero()?;
                 }
                 self.check_type_names(ty, locals)?
             }
@@ -2199,34 +2279,14 @@ impl BodyChecker<'_, '_> {
                 }
             }
             Expr::Call { name, args, .. }
-            | Expr::MapBeforeUse {
-                name,
-                builtin_args: Some(args),
-                ..
-            } if self.is_builtin_map(name, |target| self.lexical_callee_hidden(target, locals)) => {
-                // A skipped iteration resolves names without checking call
-                // arity.
-                for (index, arg) in args.iter().enumerate() {
-                    match (index, arg) {
-                        (1, Expr::Name(callback)) => {
-                            self.lexical_map_callee(callback, locals)?;
-                        }
-                        _ => self.check_expr_names(arg, locals)?,
-                    }
-                }
-            }
-            Expr::MapBeforeUse { name, .. }
-                if self
-                    .is_builtin_map(name, |target| self.lexical_callee_hidden(target, locals)) =>
-            {
-                return Err("invalid operand syntax for the built-in map".into());
+            | Expr::MapBeforeUse { name, args, .. }
+            | Expr::ParametricCall { name, args, .. } => {
+                child_initializer = self.check_call_names(expr, name, args, locals)?;
             }
             Expr::Tuple(items)
             | Expr::Array(items)
             | Expr::ArrayLiteral { members: items, .. }
-            | Expr::MethodCall { args: items, .. }
-            | Expr::Call { args: items, .. }
-            | Expr::MapBeforeUse { args: items, .. } => {
+            | Expr::MethodCall { args: items, .. } => {
                 if let Expr::ArrayLiteral {
                     annotation: Some(ty),
                     ..
@@ -2234,73 +2294,8 @@ impl BodyChecker<'_, '_> {
                 {
                     self.check_type_names(ty, locals)?;
                 }
-                if let Expr::Call { name, .. } | Expr::MapBeforeUse { name, .. } = expr {
-                    let hidden = self.lexical_callee_hidden(name, locals);
-                    if !hidden && self.callback_index(name).is_none() && self.decls.is_block(name) {
-                        if self.kind == BodyKind::Function || locals.in_lambda {
-                            return Err(format!("pure function cannot call block '{name}'"));
-                        }
-                        self.check_lexical_block_call(name, &[], false, locals)?;
-                        child_initializer = true;
-                    }
-                    if self.callback_index(name).is_none() || hidden {
-                        self.check_value_name(name, locals, /* callee= */ true)?;
-                    }
-                }
                 for item in items {
                     self.check_expr_names(item, locals)?;
-                }
-            }
-            Expr::ParametricCall {
-                name,
-                parametrics,
-                args,
-                ..
-            } => {
-                self.check_map_parametrics(name, parametrics, |target| {
-                    self.lexical_callee_hidden(target, locals)
-                })?;
-                let callback = self.callback_index(name).is_some();
-                let block = self.decls.is_block(name) && !callback;
-                let template = self.decls.function_templates.get(name.as_str());
-                let type_actuals = self.lexical_type_actuals(parametrics, locals);
-                let hidden = self.lexical_callee_hidden(name, locals);
-                let target = if hidden && parametrics.is_empty() {
-                    // As in a plain call, no template is needed to resolve
-                    // the local in a skipped iteration of `f<>(x)`.
-                    self.check_value_name(name, locals, /* callee= */ true)?;
-                    LexicalTemplate::None
-                } else if block {
-                    self.check_lexical_block_call(name, &type_actuals, hidden, locals)?;
-                    if self.kind == BodyKind::Function || locals.in_lambda {
-                        return Err(format!("pure function cannot call block '{name}'"));
-                    }
-                    child_initializer = true;
-                    LexicalTemplate::Block(self.decls.templates.get(name.as_str()).map(|t| t.block))
-                } else if template.is_some_and(|f| !f.has_inferred_parametrics()) {
-                    let (f, _) = self.callable_template(name, hidden, &type_actuals)?;
-                    LexicalTemplate::Function(f)
-                } else {
-                    self.check_value_name(name, locals, /* callee= */ true)?;
-                    if hidden || callback || !self.decls.visible(name, self.function_position) {
-                        LexicalTemplate::None
-                    } else if let Some(f) = template {
-                        LexicalTemplate::Function(f)
-                    } else if let Some((module, member)) = self.resolver.lookup(name)? {
-                        LexicalTemplate::Imported { module, member }
-                    } else {
-                        LexicalTemplate::None
-                    }
-                };
-                self.check_parametric_argument_names(
-                    name,
-                    target,
-                    parametrics,
-                    &type_actuals,
-                    locals,
-                )?;
-                for arg in args {
-                    self.check_expr_names(arg, locals)?;
                 }
             }
             Expr::Struct { .. }
@@ -2491,21 +2486,12 @@ impl BodyChecker<'_, '_> {
                 parametrics,
                 ..
             } => {
-                if !self.is_builtin_map(target, |target| self.lexical_callee_hidden(target, locals))
-                {
+                if self.lexical_callee(target, locals).builtin() != Some("map") {
                     return Err("this named map requires the built-in map".into());
                 }
                 self.check_iterable_names(iterable, locals)?;
-                let target = match self.lexical_map_callee(callback, locals)? {
-                    MapCallee::ValueTemplate(f) => LexicalTemplate::Function(f),
-                    MapCallee::Declaration(CallbackSource::Imported { module, member }) => {
-                        LexicalTemplate::Imported { module, member }
-                    }
-                    MapCallee::Formal(_)
-                    | MapCallee::Builtin(_)
-                    | MapCallee::Declaration(CallbackSource::Named(_)) => LexicalTemplate::None,
-                };
                 let type_actuals = self.lexical_type_actuals(parametrics, locals);
+                let target = self.lexical_map_callee(callback, locals)?;
                 self.check_parametric_argument_names(
                     callback,
                     target,
@@ -2562,7 +2548,7 @@ impl BodyChecker<'_, '_> {
         name: &'a str,
         locals: &'a LexicalScope<'_>,
     ) -> Option<&'a str> {
-        if let Some(kind) = locals.lookup(name).and_then(|s| s.declarations.get(name)) {
+        if let Some(Cow::Borrowed(kind)) = locals.lookup(name) {
             return match kind {
                 LexicalKind::TypeAlias { constructor, .. } => constructor.as_deref(),
                 _ => None,
@@ -2673,12 +2659,27 @@ impl BodyChecker<'_, '_> {
         type_actuals: &[bool],
         locals: &LexicalScope<'_>,
     ) -> Result<(), String> {
+        if actuals.is_empty() {
+            return Ok(());
+        }
+        // The declaration must have slots, but the actual values can
+        // depend on a specialization we are not going to instantiate.
         let skipped_child = matches!(target, LexicalTemplate::Block(_)) && locals.in_const_arm;
         let imported = matches!(target, LexicalTemplate::Imported { .. });
-        let (block, function) = match target {
-            LexicalTemplate::Block(block) => (block, None),
-            LexicalTemplate::Function(f) => (None, Some(f)),
-            _ => (None, None),
+        let (block, function, accepts_types) = match target {
+            LexicalTemplate::Block(Some(b)) => (Some(b), None, !b.type_params.is_empty()),
+            LexicalTemplate::Function(f) => (None, Some(f), !f.type_params.is_empty()),
+            LexicalTemplate::Imported { module, member }
+                if self.resolver.function_has_parametrics(&module, &member) =>
+            {
+                (
+                    None,
+                    None,
+                    self.resolver
+                        .function_has_type_parametrics(&module, &member),
+                )
+            }
+            _ => return Err(callables::non_parametric(callee)),
         };
         let declared = block
             .into_iter()
@@ -2691,14 +2692,6 @@ impl BodyChecker<'_, '_> {
         let mut formals =
             align_call_parametrics(declared.map(CallParametricRef::kind), type_actuals)
                 .filter_map(|(kind, pos)| pos.map(|_| kind));
-        let accepts_types = match target {
-            LexicalTemplate::Imported { module, member } => self
-                .resolver
-                .function_has_type_parametrics(&module, &member),
-            LexicalTemplate::Block(block) => block.is_some_and(|b| !b.type_params.is_empty()),
-            LexicalTemplate::Function(f) => !f.type_params.is_empty(),
-            LexicalTemplate::None => false,
-        };
         for (actual, &is_type) in actuals.iter().zip(type_actuals) {
             let kind = formals.next();
             if !skipped_child && kind == Some(CallParametricKind::Callback) {
@@ -2712,8 +2705,7 @@ impl BodyChecker<'_, '_> {
                 self.check_type_names(&Type::Named(name.clone()), locals)?;
             } else if skipped_child
                 && let Expr::Name(name) = actual.parametric_operand()
-                && self.callback_index(name).is_some()
-                && !locals.contains(name)
+                && matches!(self.lexical_kind(locals, name), Some(LexicalKind::Callback))
             {
                 // Forwarding a visible callback is checked when the child is
                 // selected.
@@ -2731,9 +2723,26 @@ impl BodyChecker<'_, '_> {
         &self,
         callback: &str,
         locals: &LexicalScope<'_>,
-    ) -> Result<MapCallee<'_>, String> {
+    ) -> Result<LexicalTemplate<'_>, String> {
         locals.visited.set(locals.visited.get().saturating_add(1));
-        self.map_callee(callback, |head| self.lexical_callee_hidden(head, locals))
+        let head = callback.split_once("::").map_or(callback, |(head, _)| head);
+        if matches!(self.lexical_kind(locals, head), Some(LexicalKind::Callback)) {
+            if head != callback {
+                return Err(format!("cannot forward callable parameter '{head}'"));
+            }
+            return Ok(LexicalTemplate::None);
+        }
+        Ok(
+            match self.map_callee(callback, |head| self.lexical_callee_hidden(head, locals))? {
+                MapCallee::ValueTemplate(f) => LexicalTemplate::Function(f),
+                MapCallee::Declaration(CallbackSource::Imported { module, member }) => {
+                    LexicalTemplate::Imported { module, member }
+                }
+                MapCallee::Formal(_)
+                | MapCallee::Builtin(_)
+                | MapCallee::Declaration(CallbackSource::Named(_)) => LexicalTemplate::None,
+            },
+        )
     }
 
     /// Resolve a named callable in a skipped body without binding its
@@ -2744,10 +2753,13 @@ impl BodyChecker<'_, '_> {
         locals: &LexicalScope<'_>,
     ) -> Result<(), String> {
         locals.visited.set(locals.visited.get().saturating_add(1));
-        self.callback_source(callback_argument_name(actual)?, |head| {
-            self.lexical_callee_hidden(head, locals)
-        })
-        .map(|_| ())
+        let name = callback_argument_name(actual)?;
+        let head = name.split_once("::").map_or(name, |(head, _)| head);
+        if matches!(self.lexical_kind(locals, head), Some(LexicalKind::Callback)) {
+            return Err(format!("cannot forward callable parameter '{head}'"));
+        }
+        self.callback_source(name, |head| self.lexical_callee_hidden(head, locals))
+            .map(|_| ())
     }
 
     fn check_iterable_names(
@@ -3127,8 +3139,9 @@ pub const VALUE = u8:0;
         };
         for (expr, valid) in [
             ("math::resize<x, W>()", true),
-            ("({ let resize = x; resize<u32:8>(x) })", true),
-            ("({ let resize = x; resize<u32:8,u32:8>(x) })", true),
+            ("({ let resize = x; resize<>(x) })", true),
+            ("({ let resize = x; resize<u32:8>(x) })", false),
+            ("({ let resize = x; resize<u32:8,u32:8>(x) })", false),
             ("map([x], resize<x, W>)", true),
             ("math::resize<missing, W>(x)", false),
             ("map([x], resize<x, missing>)", false),

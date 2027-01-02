@@ -22,7 +22,7 @@ pub(super) struct ModuleDimensions<'a, 'm> {
     pub(super) warning_owner: Option<&'m str>,
     zero_binding: ZeroBinding<'a>,
     pub(super) block_formals: Option<&'a BlockDimensionFormals<'a>>,
-    pub(super) data_parameters: Option<DataParameters<'a>>,
+    pub(super) signature: Option<SignatureParameters<'a>>,
     pub(super) method_receiver: Option<&'m str>,
 }
 
@@ -32,24 +32,34 @@ pub(super) struct BlockDimensionFormals<'a> {
     pub(super) types: &'a Bindings,
 }
 
-/// Data inputs visible while checking a signature. The current name enters
-/// scope before its type resolves. Earlier inputs have known types.
+/// A declaration visible while resolving a signature. Timing and compile-time
+/// values also hide module names, but have no entry in the data input list.
 #[derive(Clone, Copy)]
-pub(super) struct DataParameters<'a> {
-    params: &'a [Param],
-    indices: &'a BTreeMap<&'a str, usize>,
+pub(super) enum SignatureBinding {
+    Data(usize),
+    Function,
+    Constant,
+    Timing,
 }
 
-impl<'a> DataParameters<'a> {
-    pub(super) fn contains(self, name: &str) -> bool {
-        self.indices.contains_key(name)
+/// The current input enters scope before its type resolves. Earlier inputs
+/// have known types, and callable parameters already have a signature.
+#[derive(Clone, Copy)]
+pub(super) struct SignatureParameters<'a> {
+    params: &'a [Param],
+    bindings: &'a BTreeMap<&'a str, SignatureBinding>,
+}
+
+impl<'a> SignatureParameters<'a> {
+    pub(super) fn lookup(self, name: &str) -> Option<SignatureBinding> {
+        self.bindings.get(name).copied()
     }
 
-    pub(super) fn get(self, name: &str) -> Option<&'a Type> {
-        self.indices
-            .get(name)
-            .and_then(|&index| self.params.get(index))
-            .map(|param| &param.ty)
+    pub(super) fn data_type(self, name: &str) -> Option<&'a Type> {
+        let SignatureBinding::Data(index) = self.lookup(name)? else {
+            return None;
+        };
+        self.params.get(index).map(|param| &param.ty)
     }
 }
 
@@ -75,7 +85,7 @@ impl<'m> Declarations<'m> {
             zero_binding: ZeroBinding::Owner(owner),
             method_receiver: None,
             block_formals: None,
-            data_parameters: None,
+            signature: None,
         }
     }
 
@@ -92,19 +102,19 @@ impl<'m> Declarations<'m> {
             zero_binding: ZeroBinding::Resolved(zero_binding),
             method_receiver: None,
             block_formals: None,
-            data_parameters: None,
+            signature: None,
         }
     }
 }
 
 impl<'m> ModuleDimensions<'_, 'm> {
-    pub(super) fn with_data_parameters<'a>(
+    pub(super) fn with_signature<'a>(
         &'a self,
         params: &'a [Param],
-        indices: &'a BTreeMap<&'a str, usize>,
+        bindings: &'a BTreeMap<&'a str, SignatureBinding>,
     ) -> ModuleDimensions<'a, 'm> {
         ModuleDimensions {
-            data_parameters: Some(DataParameters { params, indices }),
+            signature: Some(SignatureParameters { params, bindings }),
             ..*self
         }
     }
@@ -116,9 +126,10 @@ impl<'m> ModuleDimensions<'_, 'm> {
             super::struct_parametrics::references_formal(SourceNode::Expression(expr), |name| {
                 formals.values.contains(name)
                     || formals.types.declares(name)
-                    || self
-                        .data_parameters
-                        .is_some_and(|params| params.contains(name))
+                    || matches!(
+                        self.signature.and_then(|s| s.lookup(name)),
+                        Some(SignatureBinding::Data(_))
+                    )
             })
         })
     }
@@ -143,17 +154,17 @@ impl<'m> ModuleDimensions<'_, 'm> {
     /// Find retained operands using the scope of their original annotation.
     /// A later input can share a module constant's name.
     pub(super) fn has_dependent_signature(&self, params: &[Param], result: &Type) -> bool {
-        let mut indices = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
         for (index, param) in params.iter().enumerate() {
-            indices.insert(param.name.as_str(), index);
+            bindings.insert(param.name.as_str(), SignatureBinding::Data(index));
             if self
-                .with_data_parameters(params, &indices)
+                .with_signature(params, &bindings)
                 .has_dependent_port_operand(&param.ty)
             {
                 return true;
             }
         }
-        self.with_data_parameters(params, &indices)
+        self.with_signature(params, &bindings)
             .has_dependent_port_operand(result)
     }
 
@@ -238,8 +249,8 @@ impl<'m> ModuleDimensions<'_, 'm> {
             Expr::Name(name)
                 if BitTypeAttribute::qualified(name).is_none()
                     && self
-                        .data_parameters
-                        .is_none_or(|params| params.get(name).is_none()) =>
+                        .signature
+                        .is_none_or(|params| params.data_type(name).is_none()) =>
             {
                 name
             }

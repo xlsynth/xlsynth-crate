@@ -77,7 +77,7 @@ pub use crate::typed::{
     TypedIterable, TypedMap, TypedMatchArm, TypedMatchPattern, ValidityRoot,
 };
 use binding_inference::BindingContext;
-use callables::{BlockCallbackBinding, BlockCallbackFormal, BoundCallback};
+use callables::{BlockCallbackBinding, BlockCallbackFormal, BoundCallback, CalleeBinding};
 use counted_for::CarryContext;
 use function_specializations::{
     CallbackTarget, FunctionSpecialization, FunctionSpecializations, PendingFunction,
@@ -87,7 +87,7 @@ use locals::LocalBinding;
 pub(crate) use locals::LocalBindings;
 use module_bindings::ModuleBinding;
 pub(crate) use module_bindings::is_call_builtin;
-use module_constants::ModuleDimensions;
+use module_constants::{ModuleDimensions, SignatureBinding};
 use observations::{AnalysisContext, BindingTypes, CheckObservations};
 
 /// Context for a slice operand. Retain the expression that supplied the
@@ -1549,23 +1549,29 @@ fn resolve_fields<'m>(
 /// Resolve a signature in declaration order. Each parameter shadows outer
 /// names in its annotation. Later annotations can use its resolved type.
 fn resolve_signature<'a, 'm>(
-    params: &[Param],
+    params: &'a [Param],
     result: &Type,
     timing_ports: impl IntoIterator<Item = &'a String>,
+    mut scope: BTreeMap<&'a str, SignatureBinding>,
     bindings: Option<&Bindings>,
     dimensions: ModuleDimensions<'_, 'm>,
     types: &mut TypeResolver<'_, 'm>,
 ) -> Result<(Vec<Param>, Type), String> {
-    let reserved: BTreeSet<_> = timing_ports.into_iter().map(String::as_str).collect();
+    scope.extend(
+        timing_ports
+            .into_iter()
+            .map(|name| (name.as_str(), SignatureBinding::Timing)),
+    );
     let mut resolved = Vec::with_capacity(params.len());
-    let mut indices = BTreeMap::new();
     for p in params {
-        indices.insert(p.name.as_str(), resolved.len());
+        // The owning function or block diagnoses duplicate declarations
+        // with its own source context after resolving the signature.
+        scope.insert(p.name.as_str(), SignatureBinding::Data(resolved.len()));
         let ty = resolve_type(
             &p.ty,
-            &|name| indices.contains_key(name) || reserved.contains(name),
+            &|name| scope.contains_key(name),
             bindings,
-            dimensions.with_data_parameters(&resolved, &indices),
+            dimensions.with_signature(&resolved, &scope),
             types,
             MAX_ELABORATION_DEPTH,
         )?;
@@ -1577,9 +1583,9 @@ fn resolve_signature<'a, 'm>(
     }
     let result = resolve_type(
         result,
-        &|name| indices.contains_key(name) || reserved.contains(name),
+        &|name| scope.contains_key(name),
         bindings,
-        dimensions.with_data_parameters(&resolved, &indices),
+        dimensions.with_signature(&resolved, &scope),
         types,
         MAX_ELABORATION_DEPTH,
     )?;
@@ -1865,7 +1871,7 @@ impl<'a> Declarations<'a> {
             self.publish_unpositioned_function(name);
             return Ok(());
         }
-        let mut names = BTreeSet::new();
+        let mut scope = BTreeMap::new();
         let mut callback_params = Vec::new();
         if let Some(function) = local {
             let dimensions = self.module_dimensions(name);
@@ -1874,9 +1880,9 @@ impl<'a> Declarations<'a> {
                     self.check_type_visibility(ty, dimensions.position, |_| false)?;
                     resolve_type(
                         ty,
-                        &|name| names.contains(name),
+                        &|name| scope.contains_key(name),
                         None,
-                        dimensions,
+                        dimensions.with_signature(&[], &scope),
                         types,
                         MAX_ELABORATION_DEPTH,
                     )
@@ -1890,12 +1896,18 @@ impl<'a> Declarations<'a> {
                         .collect::<Result<_, _>>()?,
                     result: resolve(&callback.result)?,
                 });
-                declare(&mut names, &callback.name)?;
+                if scope
+                    .insert(callback.name.as_str(), SignatureBinding::Function)
+                    .is_some()
+                {
+                    return Err(format!("duplicate name '{}'", callback.name));
+                }
             }
         }
         let mut dimensions = self.module_dimensions(name);
         dimensions.method_receiver = local.and_then(Function::receiver_type);
-        let (params, result) = resolve_signature(params, result, &names, None, dimensions, types)?;
+        let (params, result) =
+            resolve_signature(params, result, [], scope, None, dimensions, types)?;
         let TypeResolver {
             resolver, structs, ..
         } = types;
@@ -1916,6 +1928,10 @@ impl<'a> Declarations<'a> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let mut names = callback_params
+            .iter()
+            .map(|callback| callback.signature.name.clone())
+            .collect();
         for p in &params {
             declare(&mut names, &p.name)?;
             structs
@@ -3026,6 +3042,7 @@ fn check_sources_impl(
             &b.params,
             &b.result,
             b.clock.iter().chain(&b.reset),
+            BTreeMap::new(),
             None,
             dimensions,
             &mut types,
@@ -3052,6 +3069,7 @@ fn check_sources_impl(
             &b.params,
             &b.result,
             timing_ports,
+            BTreeMap::new(),
             None,
             declarations.module_dimensions(&b.name),
             &mut TypeResolver {
@@ -3140,6 +3158,7 @@ fn check_sources_impl(
                 &block.params,
                 &block.result,
                 block.clock.iter().chain(&block.reset),
+                BTreeMap::new(),
                 None,
                 declarations.module_dimensions(&block.name),
                 &mut TypeResolver {
@@ -3682,8 +3701,8 @@ struct BodyChecker<'a, 'm> {
     resolver: &'a mut ImportResolver,
     /// Local names that shadow module declarations in a type annotation.
     enclosing_type_locals: Option<&'a dyn Fn(&str) -> bool>,
-    /// Data parameters already typed in the signature that owns an annotation.
-    signature_parameters: Option<module_constants::DataParameters<'a>>,
+    /// Bindings in the signature that owns an annotation.
+    signature_parameters: Option<module_constants::SignatureParameters<'a>>,
     kind: BodyKind,
     has_block_only_behavior: Cell<bool>,
     /// A clockless source block requires every hardware operation to be
@@ -3704,8 +3723,6 @@ struct BodyChecker<'a, 'm> {
     source_template: Option<&'a FunctionInterface>,
     /// A required value depends on an abstract callback's implementation.
     deferred_callback_declaration: bool,
-    /// Callable names available during lexical checking of a value template.
-    template_callbacks: Option<&'a BTreeMap<String, usize>>,
     /// Bound recursive type and expression walks over programmatically supplied
     /// templates.
     template_name_depth: Option<Cell<usize>>,
@@ -4174,7 +4191,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             function_type_bindings: None,
             source_template: None,
             deferred_callback_declaration: false,
-            template_callbacks: None,
             template_name_depth: None,
             dslx_value_context: false,
             preserve_assert_inputs: decls.needs_constexpr_operands,
@@ -4303,6 +4319,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             }
         }
         self.source_template = (!interface.callback_params.is_empty()).then_some(interface);
+        for (name, &index) in &interface.callback_indices {
+            self.locals
+                .insert(name.clone(), LocalBinding::callback(Some(index)));
+        }
         if self.function_spec.is_some() {
             for ty in interface
                 .params
@@ -4433,6 +4453,14 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         c.block_position = decls.positions.get(block.name.as_str()).copied();
         c.specializations = Some(specializations);
         c.specialization = specialization;
+        if let Some(spec) = specialization {
+            for (index, callback) in spec.callbacks.iter().enumerate() {
+                c.locals.insert(
+                    callback.signature.name.clone(),
+                    LocalBinding::callback(Some(index)),
+                );
+            }
+        }
         c.function_registry = Some(function_registry);
         if let Some(spec) = specialization
             && !spec.parametric_values.is_empty()
@@ -4655,7 +4683,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 .iter()
                 .map(|p| self.is_type_actual(p))
                 .collect::<Vec<_>>(),
-            /* hidden= */ false,
         )?;
         let name = if let Some(explicit) = source_name {
             let mut name = explicit.to_owned();
@@ -4764,13 +4791,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         &self,
         target: &str,
         type_actuals: &[bool],
-        hidden: bool,
     ) -> Result<Vec<Option<usize>>, String> {
-        if hidden {
-            let name = scope::source_binding_name(target, &self.scope_alias_names);
-            return Err(format!("'{name}' names a local value here"));
-        }
-        self.reject_type_parameter_value(target)?;
         if let Some(parent) = self.clockless_block
             && matches!(
                 self.decls.bindings.get(target),
@@ -4981,7 +5002,14 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     instance_name,
                 } => {
                     let name = &binding.name;
-                    if self.locals.contains_key(name) {
+                    // A callback has no prior data producer, so an
+                    // unconditional let can introduce one. A conditional shadow
+                    // must still restore the callback when the branch ends.
+                    if self
+                        .locals
+                        .get(name)
+                        .is_some_and(|b| conditional || !b.is_callback())
+                    {
                         if self.is_fixed_block_name(block, name) {
                             return Err(format!("duplicate name '{name}'"));
                         }
@@ -5413,30 +5441,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             }
             Expr::Field { value, name } => self.project_field(value, name),
             Expr::MethodCall { name, args, .. } => self.method_call(name, args),
-            Expr::Call { name, args, .. } | Expr::MapBeforeUse { name, args, .. } => {
+            Expr::Call { name, args, .. }
+            | Expr::ParametricCall { name, args, .. }
+            | Expr::MapBeforeUse { name, args, .. } => {
                 self.function_call(expr, name, args, expected)
-            }
-            Expr::ParametricCall {
-                name,
-                parametrics,
-                args,
-                ..
-            } => {
-                self.check_map_parametrics(name, parametrics, |target| {
-                    self.has_local_name(target)
-                })?;
-                if self.decls.is_block(name) && self.callback_index(name).is_none() {
-                    self.check_block_call_signature(
-                        name,
-                        &parametrics
-                            .iter()
-                            .map(|p| self.is_type_actual(p))
-                            .collect::<Vec<_>>(),
-                        self.has_local_name(name),
-                    )?;
-                    return Err(self.block_in_value_error(name));
-                }
-                self.parametric_call(expr, name, parametrics, args, expected)
             }
             Expr::Match { subject, arms } if arms.iter().any(MatchArm::has_bindings) => {
                 return self.with_dslx_value_context(|checker| {
@@ -5482,7 +5490,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Look up a lexical value before consulting the block interface.
     fn has_local_name(&self, name: &str) -> bool {
-        self.locals.contains_key(name)
+        self.locals
+            .get(name)
+            .is_some_and(|local| local.callback_index().is_none())
             || self.enclosing_type_locals.is_some_and(|contains| {
                 contains(name.split_once("::").map_or(name, |(head, _)| head))
             })
@@ -5588,7 +5598,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .and_then(LocalBinding::data_type)
             .or_else(|| {
                 self.signature_parameters
-                    .and_then(|parameters| parameters.get(name))
+                    .and_then(|parameters| parameters.data_type(name))
             })
     }
 
@@ -6612,21 +6622,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Defer an invocation only when its result needs contextual evidence.
     fn call_needs_result(&self, name: &str, actuals: &[Expr]) -> Result<bool, String> {
-        if name.strip_prefix(BUILTIN_PREFIX) == Some("zero!") {
-            return Ok(true);
-        }
-        if self.callback_index(name).is_some() {
-            return Ok(false);
-        }
-        if name == "zero!"
-            && (!self.decls.visible(name, self.function_position)
-                || !self.decls.declares_function(name) && self.resolver.lookup(name)?.is_none())
-        {
-            return Ok(true);
-        }
-        Ok(self
-            .decls
-            .function_needs_result(name, actuals, |arg| self.is_type_actual(arg)))
+        Ok(match self.callee_binding(name) {
+            CalleeBinding::Declaration(_, ModuleBinding::Builtin("zero!")) => true,
+            CalleeBinding::Declaration(name, ModuleBinding::Function) => self
+                .decls
+                .function_needs_result(name, actuals, |arg| self.is_type_actual(arg)),
+            _ => false,
+        })
     }
 
     fn has_concrete_element_type(&mut self, expr: &Expr) -> Result<bool, String> {
@@ -7222,11 +7224,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Resolve the spelling shared by the zero intrinsic and a function.
     fn zero_calls_function(&self) -> Result<bool, String> {
+        self.callee_binding("zero!").check_typed_zero()?;
         match self.kind {
             _ if self.has_local_name("zero!") => Err("'zero!' names a local value here".into()),
-            _ if self.callback_index("zero!").is_some() => {
-                Err("callable parameter 'zero!' requires a direct call".into())
-            }
             _ if self.structs.enums.contains_key(&self.zero_binding)
                 || self
                     .decls
@@ -7480,31 +7480,38 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         args: &[Expr],
         expected: Option<&Type>,
     ) -> Result<(Type, K), String> {
-        let name = self.qualified_extern(name).unwrap_or(name);
-        let local = crate::bx_import::local_callee_name(name);
-        let binding = local.unwrap_or(name);
-        let source_name = scope::source_binding_name(binding, &self.scope_alias_names);
-        if self.locals.is_loop_value(binding) {
-            return Err(format!("'{source_name}' names a loop-local value"));
-        }
-        if local.is_some() || self.has_local_name(name) {
-            return Err(format!("'{source_name}' names a local value here"));
-        }
-        if let Some(index) = self.callback_index(name) {
-            return self.call_formal(index, args);
-        }
-        if let Some((head, _)) = name.split_once("::")
-            && self.callback_index(head).is_some()
-        {
-            return Err(format!(
-                "callable parameter '{head}' may only be used as a callee"
-            ));
-        }
-        self.reject_type_parameter_value(name)?;
-        let binding = self.module_binding(name);
-        let spelling = module_bindings::spelling(name);
-        match binding {
-            Some(ModuleBinding::Builtin("map")) => {
+        let parametrics = match expr {
+            Expr::ParametricCall { parametrics, .. } => parametrics.as_slice(),
+            _ => &[],
+        };
+        let callee = self.callee_binding(name);
+        self.check_call_parametrics(name, callee, parametrics)?;
+        match callee {
+            CalleeBinding::Local(local) => {
+                let head = local.split_once("::").map_or(local, |(head, _)| head);
+                let source = scope::source_binding_name(head, &self.scope_alias_names);
+                if head != local
+                    && let Some(binding) = self.locals.get(head)
+                {
+                    if binding.is_callback() {
+                        return Err(format!(
+                            "callable parameter '{source}' may only be used as a callee"
+                        ));
+                    }
+                    if binding.as_alias().is_some() {
+                        return Err(format!("'{source}' names a local type here"));
+                    }
+                }
+                if self.locals.is_loop_value(local) {
+                    return Err(format!("'{source}' names a loop-local value"));
+                }
+                return Err(format!("'{source}' names a local value here"));
+            }
+            CalleeBinding::Callback(index) => return self.call_formal(index, args),
+            CalleeBinding::TypeParameter(name) => {
+                return Err(format!("'{name}' names a type parameter here"));
+            }
+            CalleeBinding::Declaration(_, ModuleBinding::Builtin("map")) => {
                 let args = match expr {
                     Expr::MapBeforeUse { builtin_args, .. } => builtin_args
                         .as_deref()
@@ -7513,34 +7520,54 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 };
                 return self.with_dslx_value_context(|checker| checker.named_array_map(expr, args));
             }
-            Some(ModuleBinding::Builtin(builtin)) => {
+            CalleeBinding::Declaration(_, ModuleBinding::Builtin(builtin)) => {
                 return self.builtin_call(builtin, args, expected);
             }
-            Some(ModuleBinding::Block { .. }) => return Err(self.block_in_value_error(name)),
-            Some(ModuleBinding::Enum) => {
-                return Err(format!("enum '{name}' cannot be called as a function"));
+            CalleeBinding::Declaration(_, ModuleBinding::Block { .. }) => {
+                if !parametrics.is_empty() {
+                    let types = parametrics
+                        .iter()
+                        .map(|p| self.is_type_actual(p))
+                        .collect::<Vec<_>>();
+                    self.check_block_call_signature(name, &types)?;
+                }
+                return Err(self.block_in_value_error(name));
             }
-            Some(ModuleBinding::Alias) => {
-                return Err(format!(
-                    "type alias '{spelling}' cannot be called as a function"
-                ));
-            }
-            Some(ModuleBinding::Struct { .. }) if is_call_builtin(spelling) => {
-                return Err(format!(
-                    "struct '{spelling}' cannot be called as a function"
-                ));
-            }
-            None if self.warning_owner != Some(name)
-                && !self.decls.visible(name, self.function_position) =>
+            CalleeBinding::Unbound(_)
+                if !self.decls.visible(name, self.function_position)
+                    && (!parametrics.is_empty() || self.warning_owner != Some(name)) =>
             {
                 return Err(format!("function '{name}' is declared later in the module"));
             }
-            _ => { /* Check the signature or diagnose a missing function below. */ }
+            CalleeBinding::Declaration(
+                _,
+                ModuleBinding::Function | ModuleBinding::Import { .. },
+            ) => {
+                // Only these bindings can have a callable signature below.
+            }
+            _ if !parametrics.is_empty() => {
+                return Err(format!(
+                    "'{name}' is not a function with callable parameters"
+                ));
+            }
+            _ => {
+                return Err(callee
+                    .type_call_error()
+                    .unwrap_or_else(|| format!("unknown function '{name}'")));
+            }
         }
-        if matches!(binding, Some(ModuleBinding::Import { .. }))
-            && let Some((subject, function)) =
-                lookup_use(name, self.resolver, |binding| self.has_local_name(binding))?
+        if let CalleeBinding::Declaration(_, ModuleBinding::Import { .. }) = callee
+            && let Some((subject, function)) = self.resolver.lookup(name)?
         {
+            if !parametrics.is_empty() {
+                self.resolver.check_function_name(&subject, &function)?;
+                if !self.resolver.function_has_parametrics(&subject, &function) {
+                    return Err(callables::non_parametric(name));
+                }
+                let value = self.contextual_import_call(&subject, &function, parametrics, args)?;
+                return Ok((value.ty, value.kind));
+            }
+            let spelling = module_bindings::spelling(name);
             if is_call_builtin(spelling) && self.resolver.has_public_type(&subject, &function) {
                 let kind = if self.resolver.is_enum_type(&subject, &function) {
                     "enum"
@@ -7575,8 +7602,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.structs.validate_type(&ty)?;
             return Ok((ty, K::ImportedCall { id, args }));
         }
-        if self.decls.value_template_callbacks.contains_key(name) {
-            return self.parametric_call(expr, name, &[], args, expected);
+        if !parametrics.is_empty() || self.decls.value_template_callbacks.contains_key(name) {
+            return self.parametric_call(name, parametrics, args, expected);
         }
         let (&callee, f) = self
             .decls

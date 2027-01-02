@@ -3,9 +3,9 @@
 //! Infer shared let constraints and capture concrete constant types before
 //! later uses or selector retries can refine them.
 
+use super::module_bindings::spelling;
 use super::{
-    BUILTIN_PREFIX, Bindings, BodyChecker, CallbackParam, Declarations, ImportResolver,
-    ResultContext, StructTable,
+    Bindings, BodyChecker, CallbackParam, Declarations, ImportResolver, ResultContext, StructTable,
 };
 use crate::ast::{Block, Expr, ForLoop, NodeLocation, SourceNode, Stmt, Type};
 use crate::constexpr::ConstantFunctions;
@@ -29,10 +29,7 @@ mod shape;
 fn array_transform(expr: &Expr) -> bool {
     match expr {
         Expr::Map(_) | Expr::NamedMap { .. } | Expr::MapBeforeUse { .. } => true,
-        Expr::Call { name, .. } => matches!(
-            name.strip_prefix(BUILTIN_PREFIX).unwrap_or(name),
-            "map" | "array_rev"
-        ),
+        Expr::Call { name, .. } => matches!(spelling(name), "map" | "array_rev"),
         _ => false,
     }
 }
@@ -191,7 +188,7 @@ impl Declarations<'_> {
             }
             _ => return false,
         };
-        name.strip_prefix(BUILTIN_PREFIX).unwrap_or(name) == "zero!"
+        spelling(name) == "zero!"
             || self.result_context.contains_key(name)
             || match self
                 .templates
@@ -275,7 +272,6 @@ struct BindingInference<'a, 'm> {
     functions: Option<&'a mut super::FunctionSpecializations<'m>>,
     types: Option<&'a Bindings>,
     callbacks: BTreeMap<&'a str, &'a CallbackParam>,
-    unqualified_builtin_map: bool,
     nodes: Vec<Node>,
     /// Only the initial walk may establish a local constant's type.
     declarations: Option<&'a mut Refinements>,
@@ -617,7 +613,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         prior: &'s Refinements,
         lookup_names: Option<BTreeSet<&str>>,
     ) -> BindingInference<'s, 'm> {
-        let unqualified_builtin_map = self.is_builtin_map("map", |_| false);
         let callbacks = self
             .callback_indices()
             .into_iter()
@@ -626,7 +621,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .collect();
         let mut infer = BindingInference {
             callbacks,
-            unqualified_builtin_map,
             decls: self.decls,
             structs: self.structs,
             resolver: self.resolver,

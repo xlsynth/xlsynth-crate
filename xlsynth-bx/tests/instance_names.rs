@@ -240,6 +240,21 @@ pub block tail(clk, x: u8) -> u8 {
 }
 
 #[test]
+fn shadowing_a_callback_does_not_rename_the_child() -> Result<(), String> {
+    let source = r#"
+fn id(x: u8) -> u8 { x }
+block delay(clk, x: u8) -> u8 { reg q: u8; q := x; q }
+block stage<F: fn(u8) -> u8>(clk, x: u8) -> u8 { let F = delay(F(x)); F }
+pub block sample(clk, x: u8) -> u8 { let y = stage<id>(x); y }
+"#;
+    let package = xlsynth_bx::compile(source, empty_package("test"), ResetBehavior::default())?;
+    let top = package.get_top_block().unwrap();
+    let stage = package.get_block(&top.instantiations[0].block).unwrap();
+    assert_eq!(stage.instantiations[0].name, "delay");
+    Ok(())
+}
+
+#[test]
 fn instance_names_survive_renamed_and_destructured_bindings() -> Result<(), String> {
     let source = r#"
 #[allow(combinational_block)]

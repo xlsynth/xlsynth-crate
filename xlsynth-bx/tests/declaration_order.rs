@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Check that declaration-order verification preserves BX name resolution.
+
 mod support;
 
 use std::{error::Error, fs};
@@ -75,7 +77,7 @@ fn strict_modules_require_earlier_block_dependencies() -> Result<(), String> {
         ),
         (
             "extern fn chip::step(x: u8) -> u8;",
-            "block top(clk, chip: u8) -> u8 { chip::step(chip) }",
+            "block top(clk, x: u8) -> u8 { chip::step(x) }",
             "top",
             "chip::step",
         ),
@@ -341,6 +343,417 @@ block sample(clk, x: u8) -> ((u8, u8, u8), u8, u8, u8, u8) {
 }
 
 #[test]
+fn builtin_inference_ignores_later_declarations() -> Result<(), Box<dyn Error>> {
+    // Specialization happens after the later declaration is available. The
+    // builtin still supplies the constraint that n and x have the same width.
+    for later in [
+        "fn rev(x: u16) -> u16 { x }",
+        "block rev(clk, x: u16) -> u16 { x }",
+    ] {
+        let source = format!(
+            r#"
+fn before<N: u32>(x: u8) -> u8 {{
+    let n = 1;
+    let y = rev(n);
+    let z = zero!();
+    y + x + z
+}}
+{later}
+fn zero!() -> u16 {{ u16:3 }}
+block sample(clk, x: u8) -> u8 {{ before<1>(x) }}
+"#
+        );
+        assert_same_ir(
+            &source,
+            &ImportOptions::default(),
+            &empty_package("design"),
+            &IrValue::make_ubits(8, 129)?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn later_declarations_do_not_block_array_element_inference() -> Result<(), Box<dyn Error>> {
+    for source in [
+        r#"
+fn before<N: u32>(x: u8) -> u8 {
+    let a = array_rev([1, 2]);
+    a[0] + x
+}
+fn array_rev<T>(x: T) -> T { x }
+block sample(clk, x: u8) -> u8 { before<1>(x) }
+"#,
+        r#"
+block sample(clk, x: u8) -> u8 {
+    let a = array_rev([1, 2]);
+    a[0] + x
+}
+struct array_rev { value: u8 }
+"#,
+    ] {
+        assert_same_ir(
+            source,
+            &ImportOptions::default(),
+            &empty_package("design"),
+            &IrValue::make_ubits(8, 3)?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn parameter_defaults_see_earlier_callbacks() -> Result<(), String> {
+    for (item, clock) in [("fn", ""), ("block", "clk, ")] {
+        for call in [
+            "F(u8:1)",
+            "F<>(u8:1)",
+            "F<1>(u8:1)",
+            "map([u8:1], F)[0]",
+            "map([u8:1], F<>)[0]",
+        ] {
+            let source = format!(
+                r#"fn id(x: u8) -> u8 {{ x }}
+{item} run<F: fn(u8) -> u8, N: u8 = {{const if true {{ u8:1 }} else {{ {call} }}}}>({clock}x: u8) -> u8 {{ x }}
+block sample(clk, x: u8) -> u8 {{ let y = run<id>(x); y }}"#
+            );
+            let checked = check_source_with_options(&source, &ImportOptions::default());
+            if call == "F<1>(u8:1)" {
+                let error = checked.unwrap_err();
+                assert!(
+                    error.ends_with("'F' does not accept parametric arguments"),
+                    "{error}"
+                );
+            } else {
+                checked?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_let_in_a_default_shadows_an_earlier_callback() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    for active in [false, true] {
+        // An empty list is equivalent to omission. Only evaluation
+        // needs the local to be callable.
+        let library = format!(
+            r#"fn id(x: u8) -> u8 {{ x }}
+fn run<F: fn(u8) -> u8, N: u8 = {{{{
+    let F = u8:0;
+    let y = const if {active} {{ F<>(u8:0) }} else {{ u8:1 }};
+    y
+}}}}>() -> u8 {{ N }}
+#[allow(combinational_block)]
+pub block sample(clk) -> u8 {{ run<id>() }}"#
+        );
+        fs::write(dir.path().join("device.bx"), &library)?;
+        for (source, name) in [
+            (library.as_str(), "sample"),
+            ("use device;", "device::sample"),
+        ] {
+            let expected = active.then(|| {
+                format!("block '{name}': result: default for 'N': 'F' names a local value here")
+            });
+            assert_eq!(
+                check_source_with_options(source, &options).err(),
+                expected,
+                "{library}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_local_qualifier_hides_the_extern_regardless_of_the_outer_formal() -> Result<(), String> {
+    let declarations = r#"extern fn chip::step(x: u8) -> u8;
+fn apply<F: fn(u8) -> u8>(x: u8) -> u8 { F(x) }"#;
+    let check = |source: &str| check_source_with_options(source, &ImportOptions::default());
+    for (body, active_context) in [
+        ("chip::step(x)", ""),
+        ("map([x], chip::step)[u32:0]", ""),
+        (
+            "apply<chip::step>(x)",
+            "callable parameter 'F' of 'apply': ",
+        ),
+    ] {
+        check(&format!("{declarations}\nfn run(x: u8) -> u8 {{ {body} }}"))?;
+        for (expr, context) in [
+            (body.to_owned(), active_context),
+            (format!("const if false {{ {body} }} else {{ x }}"), ""),
+            (
+                format!("unroll_for! (_, acc) in u32:0..u32:0 {{ {body} }}(x)"),
+                "",
+            ),
+        ] {
+            for formal in ["chip", "other"] {
+                let source = format!(
+                    r#"{declarations}
+fn run<{formal}: fn(u8) -> u8>(x: u8) -> u8 {{ let chip = u8:0; {expr} }}"#
+                );
+                assert_eq!(
+                    check(&source).unwrap_err(),
+                    format!("fn 'run': result: {context}'chip' names a local value here"),
+                    "{source}"
+                );
+                // An uninstantiated value template only gets a lexical walk.
+                let template = source.replace("fn run<", "fn run<N: u32, ");
+                assert_eq!(
+                    check(&template).unwrap_err(),
+                    "fn 'run': 'chip' names a local value here",
+                    "{template}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_shadowed_extern_is_not_a_forward_dependency() -> Result<(), String> {
+    let source = format!(
+        r#"{STRICT}
+block top(clk, chip: u8) -> u8 {{ chip::step(chip) }}
+extern fn chip::step(x: u8) -> u8;"#
+    );
+    assert_eq!(
+        check_module(&parse_module(&source)?).unwrap_err(),
+        "block 'top': result: 'chip' names a local value here"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_template_can_name_itself_in_an_inactive_arm() -> Result<(), String> {
+    for source in [
+        r#"fn foo<N: u32, M: u32>(x: u8) -> u8 {
+    const if true { x } else { x + foo<1, 2>(x) }
+}
+block sample(clk, x: u8) -> u8 { foo<1, 2>(x) }"#,
+        r#"block foo<T>(clk, x: u8) -> u8 {
+    const if true { x } else { let z = foo<(u32, u8)>(x); z }
+}
+block sample(clk, x: u8) -> u8 { let z = foo<u8>(x); z }"#,
+    ] {
+        check_source_with_options(source, &ImportOptions::default())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn skipped_signature_calls_resolve_earlier_inputs_without_invoking_them() -> Result<(), String> {
+    for header in [
+        "fn run(f: u8,",
+        "fn run<N: u32>(f: u8,",
+        "block run(clk, f: u8,",
+        "block run<N: u32>(clk, f: u8,",
+        "fn run<f: fn(u8) -> u8>(",
+        "block run<f: fn(u8) -> u8>(clk,",
+        "block run<f: u32>(clk,",
+    ] {
+        let source = |width: &str| {
+            format!(
+                "fn f<T>(x: T) -> T {{ x }}
+             {header} x: uN[{width}]) -> u8 {{ x }}"
+            )
+        };
+        for call in ["f(u8:0)", "f<>(u8:0)", "f::<>(u8:0)"] {
+            for width in [
+                format!("const if true {{ u32:8 }} else {{ {call} }}"),
+                format!("unroll_for! (_, a) in u8:0..u8:0 {{ {call} }}(u32:8)"),
+            ] {
+                check_module(&parse_module(&source(&width))?)?;
+            }
+        }
+        let explicit = source("const if true { u32:8 } else { f<1>(u8:0) }");
+        let error = check_module(&parse_module(&explicit)?).unwrap_err();
+        assert!(
+            error.ends_with("'f' does not accept parametric arguments"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn later_formals_see_the_signature_prefix_in_skipped_dimensions() -> Result<(), String> {
+    for (item, clock) in [("fn", ""), ("block", "clk, ")] {
+        for call in ["F(u8:0)", "map([u8:0], F)[0]"] {
+            let source = format!(
+                "{item} run<F: fn(u8) -> u8, G: fn(uN[const if true {{ u32:8 }} else {{ {call} }}]) -> u8>({clock}x: u8) -> u8 {{ x }}"
+            );
+            check_module(&parse_module(&source)?)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn skipped_signature_maps_recognize_function_parameters() -> Result<(), String> {
+    for header in [
+        "fn run<F: fn(u8) -> u8>(",
+        "block run<F: fn(u8) -> u8>(clk,",
+    ] {
+        let source = format!(
+            "{header} x: uN[const if true {{ u32:8 }} else {{ map([u8:0], F)[0] }}]) -> u8 {{ x }}"
+        );
+        check_module(&parse_module(&source)?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn map_element_hides_an_extern_in_its_own_annotation() -> Result<(), String> {
+    let source = r#"
+extern fn chip::step(x: u32) -> u32;
+fn run(x: u8) -> u8 {
+    map([x], |chip: uN[const if true { u32:8 } else { chip::step(u32:0) }]| chip)[0]
+}"#;
+    let error = check_module(&parse_module(source)?).unwrap_err();
+    assert!(
+        error.ends_with("'chip' names a local value here"),
+        "{error}"
+    );
+    check_module(&parse_module(
+        &source
+            .replace("|chip:", "|data:")
+            .replace("| chip)", "| data)"),
+    )?)?;
+    Ok(())
+}
+
+#[test]
+fn skipped_calls_require_a_parametric_declaration_but_not_callable_data() -> Result<(), String> {
+    let check = |decl: &str, prefix: &str, call: &str| {
+        let source = format!(
+            "{decl}\nfn run(x: u8) -> u8 {{ {prefix} const if false {{ {call} }} else {{ x }} }}"
+        );
+        check_source_with_options(&source, &ImportOptions::default())
+    };
+    let identity = "fn f(x: u8) -> u8 { x }";
+    let template = "fn f<N: u32>(x: u8) -> u8 { x }";
+    for (decl, prefix) in [
+        (identity, ""),
+        ("extern fn f(x: u8) -> u8;", ""),
+        (template, "let f = u8:0;"),
+    ] {
+        check(decl, prefix, "f<>(x, x)")?;
+        for call in ["f<1>(x)", "f::<1>(x)"] {
+            assert_eq!(
+                check(decl, prefix, call).unwrap_err(),
+                "fn 'run': result: 'f' does not accept parametric arguments",
+                "{decl} {prefix} {call}"
+            );
+        }
+    }
+    check(template, "", "f<1>(u16:0)")?;
+    assert_eq!(
+        check(template, "", "f<missing>(x)").unwrap_err(),
+        "fn 'run': result: unknown value 'missing'"
+    );
+    Ok(())
+}
+
+#[test]
+fn typed_zero_respects_the_lexical_binding() -> Result<(), String> {
+    for call in ["zero!<1>(x)", "zero!<u8>()"] {
+        let source = format!(
+            "fn run(x: u8) -> u8 {{ let zero! = x; const if true {{ x }} else {{ {call} }} }}"
+        );
+        assert_eq!(
+            check_source_with_options(&source, &ImportOptions::default()).unwrap_err(),
+            "fn 'run': result: 'zero!' does not accept parametric arguments"
+        );
+    }
+    // The signature, unlike the block body, cannot see later functions.
+    check_source_with_options(
+        "block run(clk, x: uN[zero!<u32>() + u32:8]) -> u8 { x } fn zero!<N: u32>() -> u32 { N }",
+        &ImportOptions::default(),
+    )?;
+    for call in [
+        "zero!()",
+        "zero!<>()",
+        "zero!<u8>()",
+        "const if true { u8:1 } else { zero!<u8>() }",
+    ] {
+        let source = format!(
+            "fn run<zero!>(x: zero!) -> u8 {{ {call} }} block sample(clk, x: u8) -> u8 {{ run(x) }}"
+        );
+        let error = check_source_with_options(&source, &ImportOptions::default()).unwrap_err();
+        assert!(
+            error.ends_with("'zero!' names a type parameter here"),
+            "{error}"
+        );
+    }
+    let source = "fn run<zero!: fn() -> u8, N: u8 = {const if true { u8:1 } else { zero!<u8>() }}>(x: u8) -> u8 { x }";
+    let error = check_source_with_options(source, &ImportOptions::default()).unwrap_err();
+    assert_eq!(
+        error,
+        "fn 'run': 'zero!' does not accept parametric arguments"
+    );
+    Ok(())
+}
+
+#[test]
+fn call_syntax_ignores_hidden_signatures() {
+    for (before, after, item) in [
+        (
+            "struct F<T> { value: T }",
+            "",
+            "fn run<F: fn(u8) -> u8>(x: u8) -> u8 { F::<1>(x) }",
+        ),
+        (
+            "fn f<N: u32>(x: u8) -> u8 { x }",
+            "",
+            "fn run<f: u8 = {const if true { u8:1 } else { f<u8>(u8:0) }}>(x: u8) -> u8 { x }",
+        ),
+        (
+            "fn f<N: u32>(x: u8) -> u8 { x }",
+            "",
+            "block run(clk, f: u8, x: uN[const if true { u32:8 } else { f<u8>(u8:0) }]) -> u8 { x }",
+        ),
+        (
+            "",
+            "fn rev<N: u32>(x: u8) -> u8 { x }",
+            "fn run(x: u8) -> u8 { const if true { x } else { rev<u8>(x) } }",
+        ),
+    ] {
+        let check = |source: &str| {
+            check_source_with_options(source, &ImportOptions::default()).unwrap_err()
+        };
+        assert_eq!(
+            check(&format!("{before}\n{item}\n{after}")),
+            check(item),
+            "{item}"
+        );
+    }
+}
+
+#[test]
+fn struct_formals_hide_typed_builtins_and_helpers() -> Result<(), String> {
+    let options = ImportOptions::default();
+    let helper = "fn bit_count<N: u32>() -> u32 { N }";
+    for (before, after) in [("", ""), (helper, ""), ("", helper)] {
+        let source =
+            format!("{before}\nstruct S<bit_count: type> {{ data: uN[bit_count<u8>()] }}\n{after}");
+        assert_eq!(
+            check_source_with_options(&source, &options).unwrap_err(),
+            "struct 'S': 'bit_count' names a type parameter here",
+            "{source}"
+        );
+    }
+    // The formal stops hiding the builtin at the end of the struct.
+    check_source_with_options(
+        "struct S<bit_count> { data: bit_count } fn width() -> u32 { bit_count<u8>() }",
+        &options,
+    )?;
+    Ok(())
+}
+
+#[test]
 fn declaration_type_arguments_keep_function_scope() -> Result<(), Box<dyn Error>> {
     let signature = r#"struct Tag<N: u32> { data: u8 }
 struct Envelope { tag: Tag<{rev(u32:0)}> }
@@ -378,6 +791,22 @@ extern block pipe(clk, p: Tag<{rev(u32:0)}>) -> u8;"#;
 fn declaration_type_arguments_use_the_resolved_import() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let options = search_paths(&[dir.path()]);
+    // An imported BX declaration is already linked when the signature is
+    // checked. Its grammar disambiguates the comma in a nested call.
+    for name in ["width", "decode"] {
+        fs::write(
+            dir.path().join("dimensions.bx"),
+            format!("pub fn {name}<N: u32, M: u32>() -> u32 {{ N + M }}"),
+        )?;
+        for width in [
+            format!("{name}<3, 5>()"),
+            format!("map([u32:0], |_| {name}<3, 5>())[u32:0]"),
+        ] {
+            let source =
+                format!("block sample(clk, x: uN[{width}]) -> u8 {{ x }} use dimensions::{name};");
+            check_source_with_options(&source, &options)?;
+        }
+    }
     let definitions = "pub fn rev(x:u32) -> u32 { u32:7 } pub fn zero!() -> u32 { u32:7 }";
     fs::write(dir.path().join("native.x"), definitions)?;
     fs::write(dir.path().join("library.bx"), definitions)?;

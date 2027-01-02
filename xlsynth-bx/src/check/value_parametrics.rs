@@ -192,7 +192,7 @@ impl<'m> FunctionDefaultReferences<'m> {
             ..Default::default()
         };
         for name in &self.callbacks {
-            scope.locals.reserve(name);
+            scope.locals.reserve_callback(name);
         }
         for &(name, slot) in &self.values {
             scope.bind_value(
@@ -1155,11 +1155,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 Ok(alias.clone())
             }
             Type::TypeApplied { name, args } => {
-                if self.has_local_name(name)
-                    || self
-                        .callback_indices()
-                        .is_some_and(|indices| indices.contains_key(name))
-                {
+                if self.has_local_name(name) || self.callback_index(name).is_some() {
                     return Err(format!("'{name}' names a local value here"));
                 }
                 self.reject_type_parameter_value(name)?;
@@ -1248,7 +1244,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     .map(Type::Tuple)
             }
             _ => {
-                let callbacks = self.callback_indices();
                 let resolved = resolve_type(
                     ty,
                     &|name| {
@@ -1256,7 +1251,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             || self
                                 .enclosing_type_locals
                                 .is_some_and(|contains| contains(name))
-                            || callbacks.is_some_and(|indices| indices.contains_key(name))
                     },
                     self.function_type_bindings
                         .as_ref()
@@ -1464,7 +1458,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     // Callback targets are selected after this signature has
                     // been resolved. The formal still hides
                     // the outer declaration.
-                    self.locals.reserve(&formal.name);
+                    self.locals.reserve_callback(&formal.name);
                     continue;
                 }
             };
@@ -2198,7 +2192,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     continue;
                 }
                 CallParametricRef::Callback(callback) => {
-                    self.locals.reserve(&callback.name);
+                    self.locals.reserve_callback(&callback.name);
                     continue;
                 }
                 CallParametricRef::Value(formal) => formal,
@@ -2910,7 +2904,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 bound
             }
         };
-        self.locals.reserve(&callback.name);
+        self.locals.reserve_callback(&callback.name);
         Ok(bound.target)
     }
 
@@ -2954,7 +2948,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             types.push(definition.value_binding_type(value)?);
                         }
                         FunctionParametricRef::Callback(callback) => {
-                            definition.locals.reserve(&callback.name);
+                            definition.locals.reserve_callback(&callback.name);
                         }
                     }
                 }

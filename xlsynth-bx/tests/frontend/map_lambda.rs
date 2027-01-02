@@ -604,6 +604,25 @@ fn counted_loop_captures_infer_named_literals_and_preserve_fixed_indices()
 }
 
 #[test]
+fn discarded_map_element_preserves_the_captured_type_alias() -> Result<(), String> {
+    // Capturing the argument must not expose the outer u16 alias in the
+    // lambda's annotations or body. The wildcard introduces no binding.
+    let source = r#"
+type _ = u16;
+fn first(xs: u8[1]) -> u8 { xs[0] }
+fn run(x: u8) -> u8 {
+    first({
+        type _ = u8;
+        map([x], |_: _| -> _ { _:42 })
+    })
+}
+const_assert!(run(u8:7) == u8:42);
+"#;
+    check_module(&parse_module(source)?)?;
+    Ok(())
+}
+
+#[test]
 fn captured_aliases_share_the_type_inferred_for_the_outer_literal() -> Result<(), Box<dyn Error>> {
     for (result, callback, expected) in [
         ("u8", "let (b,) = (a,); b", "[bits[8]:1, bits[8]:1]"),

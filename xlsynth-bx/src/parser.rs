@@ -611,6 +611,9 @@ pub(crate) struct ParsedModule {
 #[derive(Default)]
 pub(crate) struct ImportGrammar {
     pub(crate) templates: BTreeMap<String, CallArgumentGrammar>,
+    /// Direct BX members refer to declarations already linked before the
+    /// current module's block signatures and struct fields.
+    pub(crate) bx_member_templates: BTreeSet<String>,
     pub(crate) type_structs: BTreeMap<String, Vec<StructParametricKind>>,
     pub(crate) native_map_import: bool,
     /// Heads with no available signature still admit provisional type
@@ -836,6 +839,7 @@ enum LiteralTypeContext {
 struct TemplateBinding {
     direct: Option<(usize, CallArgumentGrammar)>,
     members: Option<BTreeMap<String, CallArgumentGrammar>>,
+    may_be_bx_member: bool,
 }
 
 impl TemplateBinding {
@@ -843,6 +847,7 @@ impl TemplateBinding {
         Self {
             direct: Some((start, grammar)),
             members: Some(BTreeMap::new()),
+            may_be_bx_member: false,
         }
     }
 }
@@ -1385,12 +1390,21 @@ impl<'s> Parser<'s> {
         self.peek(1) == "<" && self.eat("::")
     }
 
+    /// Number of tokens in an optional empty parametric list (`<>` or
+    /// `::<>`). Calls and named callbacks use the same lookahead.
+    fn empty_parametric_len(&self, start: usize) -> usize {
+        let angle = start + usize::from(self.peek(start) == "::");
+        if self.peek(angle) == "<" && self.peek(angle + 1) == ">" {
+            angle + 2 - start
+        } else {
+            0
+        }
+    }
+
     /// Recognize `f(x)`, `f<>(x)`, and `f::<>(x)` as ordinary calls,
     /// regardless of the name's binding.
     fn ordinary_call_ahead(&self) -> bool {
-        let angle = usize::from(self.peek(0) == "::");
-        self.peek(0) == "("
-            || self.peek(angle) == "<" && self.peek(angle + 1) == ">" && self.peek(angle + 2) == "("
+        self.peek(self.empty_parametric_len(0)) == "("
     }
 
     /// Whether this opening angle is explicitly prefixed with `::`.
@@ -1537,12 +1551,31 @@ impl<'s> Parser<'s> {
         }
     }
 
+    /// A local hides syntax hints from the module, including hints for
+    /// members of a shadowed import.
+    fn has_local_binding(&self, name: &str) -> bool {
+        let head = name.split_once("::").map_or(name, |(head, _)| head);
+        matches!(
+            self.visible_name(head),
+            Some(NameKind::LocalValue | NameKind::LocalType | NameKind::FunctionTypeParameter)
+        )
+    }
+
+    /// Only a visible template can disambiguate argument syntax.
     fn visible_template(&self, name: &str) -> Option<&TemplateBinding> {
-        if self.forward_function_types.contains(name) {
-            None
-        } else {
-            self.callable_templates.get(name)
+        let binding = self.callable_templates.get(name)?;
+        // A block lambda changes expression grammar, not import visibility.
+        let forward = self.forward_callables
+            || self.value_context != ValueContext::DslxItem && binding.may_be_bx_member;
+        if self.has_local_binding(name)
+            || !forward
+                && binding
+                    .direct
+                    .is_some_and(|(start, _)| start > self.tokens[self.pos].start)
+        {
+            return None;
         }
+        Some(binding)
     }
 
     fn is_visible_value(&self, name: &str) -> bool {
@@ -1759,6 +1792,7 @@ impl<'s> Parser<'s> {
         for (name, start) in starts {
             let known = grammar.as_ref().filter(|g| !g.unresolved.contains(&name));
             let binding = TemplateBinding {
+                may_be_bx_member: known.is_none_or(|g| g.bx_member_templates.contains(&name)),
                 direct: known
                     .map_or(Some(CallArgumentGrammar::Mixed), |g| {
                         g.templates.get(&name).copied()
@@ -2484,7 +2518,7 @@ impl<'s> Parser<'s> {
                             p.expect("type")?;
                         }
                         p.record_parameter(id, None);
-                        p.type_params.insert(token.text);
+                        p.bind_type_parameter(token.text);
                         type_params.push(name);
                     } else {
                         value_parametrics
@@ -2788,8 +2822,8 @@ impl<'s> Parser<'s> {
         self.record_signature(result.name_token);
         self.expect("{")?;
         // Test names are not callable, even inside their own bodies.
-        if self.test_function.is_none() {
-            self.bind_local_name(&name);
+        if self.test_function.is_none() && !self.has_local_binding(&name) {
+            self.bind_local(&name, NameKind::ModuleValue);
         }
         for param in &params {
             self.shadow_callable(&param.name);
@@ -2920,7 +2954,7 @@ impl<'s> Parser<'s> {
         self.expect("(")?;
         let params = self.list(")", Self::ty)?;
         let result = self.function_result()?;
-        self.record_parameter(id, result.name_token);
+        self.record_local(id, id..self.pos, self.pos, result.name_token);
         Ok(CallbackParam {
             name,
             params,
@@ -3147,7 +3181,9 @@ impl<'s> Parser<'s> {
         }
         let offset = self.tokens[self.pos].start;
         let name = self.take_identifier(valid_name)?;
-        if name != "_" && names.insert(name.clone(), self.pos - 1).is_some() {
+        if name == "_" {
+            self.record_wildcard(self.pos - 1);
+        } else if names.insert(name.clone(), self.pos - 1).is_some() {
             return Err(match site {
                 PatternSite::UnrolledLoop => {
                     self.error_at(offset, &format!("duplicate loop binding '{name}'"))
@@ -3193,7 +3229,9 @@ impl<'s> Parser<'s> {
             } else {
                 field.clone()
             };
-            if name != "_" && names.insert(name.clone(), self.pos - 1).is_some() {
+            if name == "_" {
+                self.record_wildcard(self.pos - 1);
+            } else if names.insert(name.clone(), self.pos - 1).is_some() {
                 return Err(self.error(&format!("duplicate name '{name}' in binding pattern")));
             }
             fields.push((field, name.into()));
@@ -3400,9 +3438,9 @@ impl<'s> Parser<'s> {
         let output_cycles = self.output_cycles()?;
         self.end_signature();
         self.expect("{")?;
-        if lemmas.is_none() {
+        if lemmas.is_none() && !self.has_local_binding(&signature.name) {
             // Only a design block introduces a callable hardware name.
-            self.bind_local_name(&signature.name);
+            self.bind_local(&signature.name, NameKind::ModuleValue);
         }
         for formal in &params.callback_params {
             self.shadow_callable(&formal.name);
@@ -4561,6 +4599,7 @@ impl<'s> Parser<'s> {
         spellings: &mut MatchPatternSpellings,
     ) -> Result<MatchPattern, String> {
         if self.eat("_") {
+            self.record_wildcard(self.pos - 1);
             spellings.current.push('_');
             return Ok(MatchPattern::Wildcard);
         }
@@ -5443,6 +5482,7 @@ impl<'s> Parser<'s> {
             self.expect("::")?;
             self.expect("from_bits")?;
             self.record_selector(self.pos - 1, start, owner.name_token, true);
+            self.pos += self.empty_parametric_len(0);
             let mut call = self.type_builtin_arguments(
                 "from_bits".to_owned(),
                 vec![owner.value],
@@ -5479,7 +5519,7 @@ impl<'s> Parser<'s> {
     fn named_atom(&mut self, name: String, braces: Braces) -> Result<ParsedExpr, String> {
         let name_token = self.pos - 1;
         let turbofish = self.eat_turbofish();
-        let type_struct = self.type_structs.contains_key(&name);
+        let type_struct = self.type_structs.contains_key(&name) && !self.has_local_binding(&name);
         if self.ordinary_call_ahead()
             || (!turbofish || !type_struct)
                 && self.parametric_arguments_end(self.pos, &["("]).is_some()
@@ -5743,12 +5783,10 @@ impl<'s> Parser<'s> {
                 | "widening_cast"
                 | "checked_cast"
         ) && self.visible_name(token.text).is_none()
-            && !self
+            && self
                 .visible_template(token.text)
                 .and_then(|binding| binding.direct)
-                .is_some_and(|(start, _)| {
-                    self.value_context != ValueContext::DslxItem || start <= token.start
-                })
+                .is_none()
     }
 
     /// Parse the type list and value arguments of a typed builtin.
@@ -6156,13 +6194,13 @@ impl<'s> Parser<'s> {
     /// with the same name. Without import hints, preserve the intrinsic for a
     /// single type argument and no value arguments.
     fn zero_parametric_call(&self, angle: usize) -> bool {
+        if self.has_local_binding("zero!") {
+            return true;
+        }
         let Some(binding) = self.visible_template("zero!") else {
             return false;
         };
-        let Some((start, _)) = binding.direct else {
-            return false;
-        };
-        if self.value_context == ValueContext::DslxItem && start > self.tokens[self.pos].start {
+        if binding.direct.is_none() {
             return false;
         }
         if binding.members.is_some() {
@@ -6428,20 +6466,31 @@ impl<'s> Parser<'s> {
     /// or a module-qualified type is already unambiguous.
     fn bit_method_separator(&self, start: usize, usage: BitMethodUse) -> Option<usize> {
         let method_at = |offset| {
-            self.peek(offset) == "::"
-                && match usage {
-                    BitMethodUse::Call => {
-                        self.peek(offset + 1) == "from_bits" && self.peek(offset + 2) == "("
-                    }
-                    BitMethodUse::MapCallback => {
-                        matches!(self.peek(offset + 1), "to_bits" | "from_bits")
-                            && matches!(self.peek(offset + 2), "," | ")")
-                    }
+            if self.peek(offset) != "::" {
+                return false;
+            }
+            let method = self.peek(offset + 1);
+            let tail = offset + 2;
+            let next = self.peek(tail + self.empty_parametric_len(tail));
+            match usage {
+                BitMethodUse::Call => method == "from_bits" && next == "(",
+                BitMethodUse::MapCallback => {
+                    matches!(method, "to_bits" | "from_bits") && matches!(next, "," | ")")
                 }
+            }
         };
         let offset = start + 1;
         if method_at(offset) {
             let head = self.peek(start);
+            // A local type owns its conversions. A local value cannot
+            // borrow conversion syntax from a hidden module declaration.
+            match self.visible_name(head) {
+                Some(NameKind::LocalType | NameKind::FunctionTypeParameter) => {
+                    return Some(self.pos + offset);
+                }
+                Some(NameKind::LocalValue) => return None,
+                _ => {} // Consult the module only after a local miss.
+            }
             let method = self.peek(offset + 1);
             let bindings = self.qualified_heads.get(head).copied().unwrap_or_default();
             let has_extern = if method == "to_bits" {
@@ -6454,10 +6503,7 @@ impl<'s> Parser<'s> {
                     || self
                         .visible_names
                         .contains_key(&format!("{head}::{method}")));
-            let associated = !visible_extern
-                && (bindings.is_type
-                    || self.has_type_parameter(head)
-                    || self.visible_name(head) == Some(NameKind::LocalType));
+            let associated = !visible_extern && (bindings.is_type || self.has_type_parameter(head));
             return associated.then_some(self.pos + offset);
         }
         let mut offset = self.qualified_tail_offset(start);
@@ -6496,6 +6542,7 @@ impl<'s> Parser<'s> {
         self.expect("::")?;
         let name = self.take_identifier(is_function_identifier)?;
         self.record_selector(self.pos - 1, start, owner.name_token, true);
+        self.pos += self.empty_parametric_len(0);
         let (iterable, height) = iterable.into_iterable();
         let (parameter_type, types) = if name == "to_bits" {
             (Some(owner.value), Vec::new())
@@ -6671,7 +6718,7 @@ impl<'s> Parser<'s> {
                     return Err(p.error(&format!("duplicate lambda parameter '{}'", element.name)));
                 }
                 p.hide_pattern_name(&element.name);
-                let (result_type, body) = p.lambda_body(None)?;
+                let (result_type, body) = p.lambda_body()?;
                 Ok((accumulator, element, result_type, body))
             })?
         } else {
@@ -6731,9 +6778,9 @@ impl<'s> Parser<'s> {
         self.expect("|")?;
         let (parameter, result_type, body) = self.with_name_scope(|p| {
             // DSLX's map parameter is visible in its own annotation.
-            p.bind_local_name(p.peek(0));
+            p.hide_pattern_name(p.peek(0));
             let parameter = p.lambda_parameter(/* visible_in_annotation= */ true)?;
-            let (result_type, body) = p.lambda_body(Some(&parameter.name))?;
+            let (result_type, body) = p.lambda_body()?;
             Ok((parameter, result_type, body))
         })?;
         let (iterable, height) = iterable.into_iterable();
@@ -6755,13 +6802,17 @@ impl<'s> Parser<'s> {
         let id = self.pos;
         let name = self.take_identifier(is_use_identifier)?;
         let ty = self.eat(":").then(|| self.annotation()).transpose()?;
-        let visible = if visible_in_annotation { id } else { self.pos };
-        self.record_local(
-            id,
-            id..self.pos,
-            visible,
-            ty.as_ref().and_then(|ty| ty.name_token),
-        );
+        if name == "_" {
+            self.record_wildcard(id);
+        } else {
+            let visible = if visible_in_annotation { id } else { self.pos };
+            self.record_local(
+                id,
+                id..self.pos,
+                visible,
+                ty.as_ref().and_then(|ty| ty.name_token),
+            );
+        }
         Ok(LambdaParameter {
             name,
             ty: ty.map(|ty| ty.value),
@@ -6769,10 +6820,7 @@ impl<'s> Parser<'s> {
     }
 
     /// Parse a pure lambda body with every parameter shadowing outer callables.
-    fn lambda_body(
-        &mut self,
-        map_parameter: Option<&str>,
-    ) -> Result<(Option<Type>, ParsedExpr), String> {
+    fn lambda_body(&mut self) -> Result<(Option<Type>, ParsedExpr), String> {
         self.eat(",");
         self.expect("|")?;
         let result_type = if self.eat("->") {
@@ -6780,9 +6828,6 @@ impl<'s> Parser<'s> {
         } else {
             None
         };
-        if let Some(parameter) = map_parameter {
-            self.hide_pattern_name(parameter);
-        }
         let body = if self.eat("{") {
             self.value_scope()?
         } else if result_type.is_some() {

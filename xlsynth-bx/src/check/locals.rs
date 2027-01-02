@@ -40,6 +40,9 @@ pub(crate) struct LocalBinding {
 enum LocalKind {
     #[default]
     Declared,
+    /// A function-typed parameter. While checking a default, the name
+    /// can be in scope before its signature slot is assigned.
+    FunctionParameter(Option<usize>),
     Data(Type),
     Value {
         expr: TypedExpr,
@@ -49,6 +52,24 @@ enum LocalKind {
 }
 
 impl LocalBinding {
+    pub(super) fn callback(slot: Option<usize>) -> Self {
+        Self {
+            kind: LocalKind::FunctionParameter(slot),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_callback(&self) -> bool {
+        matches!(self.kind, LocalKind::FunctionParameter(_))
+    }
+
+    pub(super) fn callback_index(&self) -> Option<usize> {
+        match self.kind {
+            LocalKind::FunctionParameter(slot) => slot,
+            _ => None,
+        }
+    }
+
     pub(super) fn data(ty: Type) -> Self {
         Self {
             kind: LocalKind::Data(ty),
@@ -144,9 +165,15 @@ impl LocalBindings {
         self.insert(name.to_owned(), LocalBinding::default());
     }
 
+    /// Introduce an earlier formal while replaying a signature or default.
+    pub(super) fn reserve_callback(&mut self, name: &str) {
+        self.insert(name.to_owned(), LocalBinding::callback(None));
+    }
+
     /// Require a new declaration, rather than a lexical rebinding.
     pub(super) fn declare(&mut self, name: &str) -> Result<(), String> {
-        if self.contains_key(name) {
+        // A register or wire in the block may shadow a callback formal.
+        if self.get(name).is_some_and(|b| !b.is_callback()) {
             return Err(format!("duplicate name '{name}'"));
         }
         self.reserve(name);

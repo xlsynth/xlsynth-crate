@@ -145,7 +145,11 @@ impl<'a> SourceNode<'a> {
                             Expr::Call { name, .. }
                             | Expr::ParametricCall { name, .. }
                             | Expr::MapBeforeUse { name, .. },
-                        ) if include_heads => name,
+                        ) if include_heads => {
+                            // Linking marks calls on local data. A default
+                            // still depends on the original formal's name.
+                            crate::bx_import::local_callee_name(name).unwrap_or(name)
+                        }
                         Expression(Expr::NamedMap {
                             target, callback, ..
                         }) if include_heads => {
@@ -361,8 +365,8 @@ impl<'a> SourceNode<'a> {
                     pending.leave_scope();
                     pending.push(Expression(&map.body));
                     pending.extend(map.result_type.iter().map(Annotation));
-                    pending.bind_name(&map.parameter);
                     pending.extend(map.parameter_type.iter().map(Annotation));
+                    pending.bind_name(&map.parameter);
                     pending.push(Iterable(&map.iterable));
                 }
                 Expr::NamedMap {

@@ -432,7 +432,13 @@ fn test(x: u8) -> u8 { run<flip>(x) }
         let module = parse_module(&format!("{declaration}{source}"))?;
         assert_eq!(
             check_module(&module).unwrap_err(),
-            "fn 'run': result: 'F' does not accept type arguments"
+            "fn 'run': result: 'F' does not accept parametric arguments"
+        );
+        let values = source.replace("F<u8>", "F<1>");
+        let module = parse_module(&format!("{declaration}{values}"))?;
+        assert_eq!(
+            check_module(&module).unwrap_err(),
+            "fn 'run': result: 'F' does not accept parametric arguments"
         );
     }
     Ok(())
@@ -459,6 +465,17 @@ block sample(clk, x:u8)->u8 {{
             IrValue::make_ubits(8, 3 + trips * 2)?
         );
     }
+    Ok(())
+}
+
+#[test]
+fn discarded_map_element_leaves_a_specialized_callback_visible() -> Result<(), String> {
+    let bx = r#"
+fn _<A: u32, B: u32>(x: u8) -> u8 { x }
+block sample(clk, xs: u8[1]) -> u8[1] {
+    map(xs, |_| map(xs, _<1, 2>)[u32:0])
+}"#;
+    check_module(&parse_module(bx)?)?;
     Ok(())
 }
 

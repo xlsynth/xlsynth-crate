@@ -541,7 +541,7 @@ fn named_extern_map_checks_and_uses_the_linked_ir_signature() -> Result<(), Box<
     let bx = r#"
 extern fn ext::widen(x:s8)->s16 = "sext";
 #[allow(combinational_block)]
-block sample(clk, ext:bool, xs:s8[1])->(s16[1], s16[1], s16[1]) {
+block sample(clk, flag:bool, xs:s8[1])->(s16[1], s16[1], s16[1]) {
     (map(xs, ext::widen), map(xs, |x| ext::widen(x)), map(s8:-128..=s8:-128, ext::widen))
 }
 "#;
@@ -587,7 +587,7 @@ fn sext(x: bits[8] id=1) -> bits[16] {
     let before_map = r#"
 use helpers;
 extern fn ext::widen(x:s8)->s16 = "sext";
-fn before(ext:bool, xs:s8[1])->s16[1] { map(xs, ext::widen) }
+fn before(flag:bool, xs:s8[1])->s16[1] { map(xs, ext::widen) }
 fn map(xs:s16[1], index:u1)->s16 { xs[index] }
 #[allow(combinational_block)]
 block sample(clk, xs:s8[1])->s16 { map(before(false, xs), u1:0) }
@@ -670,7 +670,7 @@ fn sample(x: u8) -> u8 {{
         );
         assert_eq!(
             check_module(&parse_module(&source)?).unwrap_err(),
-            format!("fn 'sample': result: '{name}' does not accept type arguments")
+            format!("fn 'sample': result: '{name}' does not accept parametric arguments")
         );
     }
     Ok(())
