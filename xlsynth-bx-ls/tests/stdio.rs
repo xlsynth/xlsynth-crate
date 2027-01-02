@@ -30,6 +30,20 @@ struct Editor {
 
 impl Editor {
     fn start(workspace: &Url, options: Value, watch_files: bool) -> TestResult<Self> {
+        Self::start_with_workspace_capabilities(
+            workspace,
+            options,
+            json!({
+                "didChangeWatchedFiles": { "dynamicRegistration": watch_files }
+            }),
+        )
+    }
+
+    fn start_with_workspace_capabilities(
+        workspace: &Url,
+        options: Value,
+        capabilities: Value,
+    ) -> TestResult<Self> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_xlsynth-bx-ls"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -56,7 +70,7 @@ impl Editor {
                         "publishDiagnostics": { "versionSupport": true },
                         "synchronization": { "didSave": true }
                     },
-                    "workspace": { "didChangeWatchedFiles": { "dynamicRegistration": watch_files } }
+                    "workspace": capabilities
                 },
                 "initializationOptions": options
             }),
@@ -71,6 +85,7 @@ impl Editor {
             "documentHighlightProvider",
             "documentSymbolProvider",
             "foldingRangeProvider",
+            "inlayHintProvider",
             "selectionRangeProvider",
         ] {
             assert_eq!(capabilities[provider], true, "{provider}");
@@ -102,6 +117,17 @@ impl Editor {
                 .any(|r| r["method"] == "workspace/didChangeWatchedFiles")
         );
         Ok(request)
+    }
+
+    /// Acknowledge a refresh before requesting hints for an unchanged buffer.
+    fn hint_refresh(&mut self) -> TestResult {
+        let refresh = self.receive(|message| match message {
+            Message::Request(request) => Some(request),
+            _ => None,
+        })?;
+        assert_eq!(refresh.method, "workspace/inlayHint/refresh");
+        self.send(Response::new_ok(refresh.id, ()).into())?;
+        Ok(())
     }
 
     fn send(&mut self, message: Message) -> io::Result<()> {
@@ -1268,6 +1294,389 @@ fn current(s: Status) -> Status { s }
     assert_eq!(symbols[0]["name"], "Status");
     assert_eq!(symbols[0]["children"][0]["name"], "valid");
     assert_eq!(symbols[1]["name"], "read");
+    editor.shutdown()
+}
+
+#[test]
+fn inlay_hints_use_the_utf16_end_of_each_unannotated_binding() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("bindings.bx")?;
+    let source = r#"#[allow(combinational_block)] block read(x: u8) -> u8 {
+    /* 😀 */ let (byte, _, valid) = (x, x, true);
+    let fallback: u8 = x;
+    let (data, ready): (u8, bool) = (byte, valid);
+    if ready { data } else { fallback }
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    let params =
+        |start, end| json!({"textDocument": {"uri": uri}, "range": Range::new(start, end)});
+    let byte = Position::new(1, 22);
+    let valid = Position::new(1, 32);
+    let first = json!({"position": byte, "label": ": u8", "kind": 1});
+    let second = json!({"position": valid, "label": ": bool", "kind": 1});
+    let full = params(Position::default(), Position::new(5, 1));
+    assert_eq!(editor.query("inlayHint", full)?, json!([first, second]));
+    // Only the insertion point, not the whole name, must be in [start, end).
+    assert_eq!(
+        editor.query("inlayHint", params(byte, valid))?,
+        json!([first])
+    );
+    assert_eq!(editor.query("inlayHint", params(valid, valid))?, json!([]));
+    editor.shutdown()
+}
+
+#[test]
+fn inlay_hints_interleave_types_and_nested_arguments_in_source_order() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("arguments.bx")?;
+    let source = r#"fn keep<N: u32>(_: bool, data: uN[N]) -> uN[N] { let copy = data; copy }
+fn combine(left: u8, right: u8, mask: u8) -> u8 { (left + right) & mask }
+#[allow(combinational_block)] block read(x: u8, mask: u8) -> u8 {
+    let result = combine(
+        /* 😀 */ keep<8>(true, x),
+        (x + x), mask);
+    let byte = result + x;
+    byte
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    let params =
+        |start, end| json!({"textDocument": {"uri": uri}, "range": Range::new(start, end)});
+    let outer = Position::new(4, 17);
+    let next = Position::new(5, 8);
+    // The discard consumes true, and mask already spells its parameter name.
+    let expected = json!([
+        {"position": Position::new(3, 14), "label": ": u8", "kind": 1},
+        {"position": outer, "label": "left:", "kind": 2, "paddingRight": true},
+        {"position": Position::new(4, 31), "label": "data:", "kind": 2, "paddingRight": true},
+        {"position": next, "label": "right:", "kind": 2, "paddingRight": true},
+        {"position": Position::new(6, 12), "label": ": u8", "kind": 1}
+    ]);
+    let full = params(Position::default(), Position::new(8, 1));
+    assert_eq!(editor.query("inlayHint", full)?, expected);
+    // The call to combine begins above the viewport, but its first argument
+    // begins exactly at the left edge. Its second argument is just outside.
+    assert_eq!(
+        editor.query("inlayHint", params(outer, next))?,
+        json!([expected[1], expected[2]])
+    );
+    editor.shutdown()
+}
+
+#[test]
+fn argument_hints_follow_unsaved_method_parameter_renames() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let library = folder.join("bus.bx")?;
+    let caller = folder.join("reader.bx")?;
+    let bus = r#"pub struct Packet { data: u8 }
+impl Packet { pub fn plus(self, offset: u8) -> u8 { self.data + offset } }"#;
+    let source = r#"use bus::Packet;
+fn read(xs: Packet[2]) -> u8 {
+    xs[0].plus(u8:2)
+}"#;
+    let mut editor = Editor::start_with_workspace_capabilities(
+        &folder,
+        json!({}),
+        json!({"inlayHint": {"refreshSupport": true}}),
+    )?;
+    editor.open(&library, 1, bus)?;
+    editor.open(&caller, 1, source)?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics, []);
+    let params = json!({
+        "textDocument": {"uri": caller},
+        "range": Range::new(Position::default(), Position::new(3, 1))
+    });
+    let hints = |label: &str| json!([{"position": Position::new(2, 15), "label": label, "kind": 2, "paddingRight": true}]);
+    assert_eq!(editor.query("inlayHint", params.clone())?, hints("offset:"));
+    editor.change(&library, 2, &bus.replace("offset", "delta"))?;
+    editor.hint_refresh()?;
+    assert_eq!(editor.query("inlayHint", params)?, hints("delta:"));
+    editor.shutdown()
+}
+
+#[test]
+fn argument_hints_refresh_after_disk_changes_even_in_a_parsed_prefix() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let caller = folder.join("reader.bx")?;
+    let bus = folder.join("bus.bx")?;
+    let path = dir.path().join("bus.bx");
+    let library = "pub fn get(data: u8) -> u8 { data }";
+    fs::write(&path, library)?;
+    let mut editor = Editor::start_with_workspace_capabilities(
+        &folder,
+        json!({}),
+        json!({"inlayHint": {"refreshSupport": true}}),
+    )?;
+    let source = "use bus; fn read(x: u8) -> u8 { bus::get(x) }";
+    editor.open(&caller, 1, source)?;
+    let params = json!({
+        "textDocument": {"uri": caller},
+        "range": Range::new(Position::default(), Position::new(1, 0))
+    });
+    assert_eq!(
+        editor.query("inlayHint", params.clone())?[0]["label"],
+        "data:"
+    );
+
+    // A watcher batch naming the caller is not an edit to its buffer.
+    fs::write(&path, library.replace("data", "packet"))?;
+    editor.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes": [
+            {"uri": bus, "type": FileChangeType::CHANGED},
+            {"uri": caller, "type": FileChangeType::CHANGED}
+        ]}),
+    )?;
+    editor.hint_refresh()?;
+    assert_eq!(
+        editor.query("inlayHint", params.clone())?[0]["label"],
+        "packet:"
+    );
+
+    // Import scanning can stop before any dependencies are recorded, or
+    // after the first broken library but before the one supplying the hint.
+    fs::write(dir.path().join("broken.bx"), "pub fn unfinished(")?;
+    for (version, text, before, after) in [
+        (2, format!("{source} use broken::"), "packet", "frame"),
+        (3, format!("use broken; {source}"), "frame", "word"),
+    ] {
+        editor.change(&caller, version, &text)?;
+        assert_eq!(
+            editor.query("inlayHint", params.clone())?[0]["label"],
+            format!("{before}:")
+        );
+        fs::write(&path, library.replace("data", after))?;
+        editor.watched_file(&bus, FileChangeType::CHANGED)?;
+        editor.hint_refresh()?;
+        assert_eq!(
+            editor.query("inlayHint", params.clone())?[0]["label"],
+            format!("{after}:")
+        );
+    }
+    editor.shutdown()
+}
+
+#[test]
+fn inlay_hints_show_source_names_not_internal_type_identities() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    fs::write(
+        dir.path().join("bus.bx"),
+        "pub struct Packet<T> { data: T }",
+    )?;
+    fs::create_dir(dir.path().join("pkg"))?;
+    fs::write(
+        dir.path().join("pkg/wire.x"),
+        "struct Hidden { value: u8 } pub struct Frame { data: Hidden } pub fn id(value: u8) -> u8 { value }",
+    )?;
+    let uri = folder.join("reader.bx")?;
+    let source = r#"use bus::Packet;
+use pkg::wire;
+fn read(p: Packet<u8>, f: wire::Frame) -> u8 {
+    let q = (p, f);
+    let h = f.data;
+    wire::id(h.value + q.0.data)
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    let params = json!({
+        "textDocument": {"uri": uri},
+        "range": Range::new(Position::default(), Position::new(6, 1))
+    });
+    assert_eq!(
+        editor.query("inlayHint", params)?,
+        json!([
+            {"position": Position::new(3, 9), "label": ": (bus::Packet<u8>, pkg::wire::Frame)", "kind": 1},
+            {"position": Position::new(5, 13), "label": "value:", "kind": 2, "paddingRight": true}
+        ])
+    );
+    editor.shutdown()
+}
+
+#[test]
+fn inlay_hints_use_local_module_aliases_including_inside_tuples() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    fs::write(dir.path().join("a.bx"), "pub struct Packet { x: u8 }")?;
+    fs::write(dir.path().join("b.bx"), "pub struct Packet { y: u16 }")?;
+    fs::write(
+        dir.path().join("wire.x"),
+        "pub struct Word<N: u32> { data: uN[N] }",
+    )?;
+    let uri = folder.join("reader.bx")?;
+    let source = r#"use a as b;
+use b as a;
+use wire as w;
+struct Local { x: u8 }
+fn read(x: b::Packet, y: a::Packet, z: w::Word<8>, local: Local) -> (u8, u16, u8) {
+    let pair = (x, y);
+    let word = z;
+    let b = x;
+    let copy = b;
+    type Local = a::Packet;
+    let original = local;
+    (pair.0.x + copy.x + original.x, pair.1.y, word.data)
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    let params = json!({
+        "textDocument": {"uri": uri},
+        "range": Range::new(Position::default(), Position::new(12, 1))
+    });
+    // The names needed to label `copy` and `original` are now hidden.
+    assert_eq!(
+        editor.query("inlayHint", params)?,
+        json!([
+            {"position": Position::new(5, 12), "label": ": (b::Packet, a::Packet)", "kind": 1},
+            {"position": Position::new(6, 12), "label": ": w::Word<u32:8>", "kind": 1},
+            {"position": Position::new(7, 9), "label": ": b::Packet", "kind": 1}
+        ])
+    );
+    editor.shutdown()
+}
+
+#[test]
+fn inlay_hints_omit_struct_keys_that_encode_raw_parametric_values() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("stamps.bx")?;
+    let source = r#"enum Phase: u2 { Cold = 0, Hot = 2 }
+struct Stamp<D: s8> { data: u8 }
+struct State<P: Phase> { data: u8 }
+struct Bundle<P: (bool, u32)> { data: u8 }
+struct Word<N: u32> { data: uN[N] }
+fn read(s: Stamp<s8:-1>, p: State<Phase::Hot>, b: Bundle<{(true, u32:8)}>, w: Word<8>) -> u8 {
+    let signed = s;
+    let state = (p, w);
+    let bundle = b;
+    let word = w;
+    signed.data + state.0.data + bundle.data + word.data
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    let params = json!({
+        "textDocument": {"uri": uri},
+        "range": Range::new(Position::default(), Position::new(11, 1))
+    });
+    assert_eq!(
+        editor.query("inlayHint", params)?,
+        json!([{"position": Position::new(9, 12), "label": ": Word<8>", "kind": 1}])
+    );
+    editor.shutdown()
+}
+
+#[test]
+fn inlay_hints_skip_types_in_parametric_definitions_regardless_of_callers() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("tag.bx")?;
+    let params = json!({
+        "textDocument": {"uri": uri},
+        "range": Range::new(Position::default(), Position::new(5, 1))
+    });
+    for kind in ["fn", "#[allow(combinational_block)] block"] {
+        let template = format!(
+            r#"fn flag(enabled: bool) -> bool {{ enabled }}
+{kind} tag<T>(x: T) -> (T, bool) {{
+    let payload = x;
+    let valid = true;
+    (payload, flag(valid))
+}}"#
+        );
+        let first =
+            format!("{template}\n{kind} first(a: u8) -> u8 {{ let (one, _) = tag(a); one }}");
+        let both =
+            format!("{first}\n{kind} second(b: u16) -> u16 {{ let (two, _) = tag(b); two }}");
+        let mut editor = Editor::start(&folder, json!({}), false)?;
+        for (version, source) in [(1, template), (2, first), (3, both)] {
+            if version == 1 {
+                editor.open(&uri, version, &source)?;
+            } else {
+                editor.change(&uri, version, &source)?;
+            }
+            assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+            // Even the invariant bool is omitted. Argument names still apply.
+            assert_eq!(
+                editor.query("inlayHint", params.clone())?,
+                json!([{
+                    "position": Position::new(4, 19), "label": "enabled:",
+                    "kind": 2, "paddingRight": true
+                }]),
+                "{kind}, version {version}"
+            );
+        }
+        editor.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn argument_hints_do_not_require_a_complete_body() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("generic.bx")?;
+    let source = r#"fn id<T>(value: T) -> T { let y = value; y }
+fn first(x: u8) -> u8 { id(x) }
+fn second(x: u16) -> u16 { id(x) }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics, []);
+    let params = json!({
+        "textDocument": {"uri": uri},
+        "range": Range::new(Position::default(), Position::new(3, 0))
+    });
+    let argument = |position: Position| json!({"position": position, "label": "value:", "kind": 2, "paddingRight": true});
+    let first = argument(Position::new(1, 27));
+    let second = argument(Position::new(2, 30));
+    assert_eq!(
+        editor.query("inlayHint", params.clone())?,
+        json!([first, second])
+    );
+
+    let edit = source.replace("u16 { id(x) }", "u16 { id(x, x)");
+    editor.change(&uri, 2, &edit)?;
+    assert_eq!(editor.diagnostics(&uri)?.diagnostics.len(), 1);
+    assert_eq!(editor.query("inlayHint", params)?, json!([first]));
+    editor.shutdown()
+}
+
+#[test]
+fn inlay_hints_follow_import_edits_and_drop_failed_checks() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let library = folder.join("bus.bx")?;
+    let caller = folder.join("reader.bx")?;
+    let source = r#"use bus::Packet;
+fn read(p: Packet) -> u8 {
+    let data = p.data;
+    data as u8
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&library, 1, "pub struct Packet { data: u16 }")?;
+    editor.open(&caller, 1, source)?;
+    let params = json!({
+        "textDocument": {"uri": caller},
+        "range": Range::new(Position::default(), Position::new(4, 1))
+    });
+    let hints =
+        |label: &str| json!([{"position": Position::new(2, 12), "label": label, "kind": 1}]);
+    assert_eq!(editor.query("inlayHint", params.clone())?, hints(": u16"));
+    editor.change(&library, 2, "pub struct Packet { data: u32 }")?;
+    assert_eq!(editor.query("inlayHint", params.clone())?, hints(": u32"));
+
+    editor.change(&caller, 2, &source.replace("-> u8", "-> bool"))?;
+    assert_eq!(editor.diagnostics(&caller)?.diagnostics.len(), 1);
+    assert_eq!(editor.query("inlayHint", params)?, json!([]));
     editor.shutdown()
 }
 

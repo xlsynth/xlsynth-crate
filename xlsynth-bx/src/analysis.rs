@@ -57,6 +57,19 @@ pub struct ImportedBindingSource<S = BindingSource> {
 }
 
 impl SourceAnalysis {
+    /// Syntax queries can follow completed uses even if an unfinished use
+    /// or broken library stopped dependency tracking before it reached them.
+    pub fn has_untracked_imports(&self) -> bool {
+        !self.import_inputs.uses_scanned
+            && match &self.parsed {
+                Ok(tree) => !tree.value.uses.is_empty(),
+                Err(error) => error
+                    .locations
+                    .as_ref()
+                    .is_some_and(|map| !map.uses.is_empty()),
+            }
+    }
+
     /// Keep the original source maps and import paths without retaining
     /// module bodies, reparsing, or building any lookup tables.
     pub fn into_binding_sources(self) -> BindingAnalysis {
@@ -102,6 +115,7 @@ impl SourceAnalysis {
 #[derive(Debug, Default)]
 pub struct ImportInputs {
     probes: BTreeMap<PathBuf, ImportProbe>,
+    uses_scanned: bool,
 }
 
 /// A symlink can move a BX lookup between disk and an overlay
@@ -394,6 +408,11 @@ impl SourceLookup for AnalysisFiles<'_> {
 }
 
 impl AnalysisFiles<'_> {
+    /// Later parse or type errors don't invalidate the completed import walk.
+    pub(crate) fn mark_uses_scanned(&self) {
+        self.inputs.borrow_mut().uses_scanned = true;
+    }
+
     pub(crate) fn record_diagnostic(&self, diagnostic: SourceDiagnostic) {
         // Keep the deepest failure when an import stack unwinds.
         let _ = self.diagnostic.set(diagnostic);

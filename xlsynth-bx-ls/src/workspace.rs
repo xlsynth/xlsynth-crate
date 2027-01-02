@@ -62,12 +62,21 @@ struct Document {
     uri: Url,
     version: i32,
     dependencies: BTreeSet<PathBuf>,
+    /// Syntax-only navigation can see imports that checking didn't reach.
+    untracked_imports: bool,
     diagnostics: BTreeMap<PathBuf, Vec<Diagnostic>>,
 }
 
 /// Each checking root gets its own lazy navigation caches, even for a
 /// library shared with another root.
 type CheckedSources = CheckedBindingSources<symbols::SourceSnapshot>;
+
+/// An import edit can change hints in an otherwise unchanged buffer.
+#[derive(Default)]
+pub(crate) struct Recheck {
+    pub diagnostics: Vec<PublishDiagnosticsParams>,
+    pub refresh_hints: bool,
+}
 
 /// Current editor-owned BX text and the last reports sent to the client.
 #[derive(Default)]
@@ -150,6 +159,7 @@ impl Workspace {
                 uri: item.uri.clone(),
                 version: item.version,
                 dependencies: BTreeSet::new(),
+                untracked_imports: false,
                 diagnostics: BTreeMap::new(),
             },
         ) {
@@ -191,25 +201,36 @@ impl Workspace {
 
     /// Recheck the edited roots and every open root which imported a changed
     /// file.
-    pub(crate) fn recheck(&mut self, uris: &[Url]) -> Vec<PublishDiagnosticsParams> {
+    pub(crate) fn recheck(&mut self, uris: &[Url], buffer_edit: bool) -> Recheck {
         let mut changed = BTreeSet::new();
         for path in uris.iter().filter_map(file_path) {
             changed.insert(source_file_identity(&path));
             changed.insert(path);
         }
         if changed.is_empty() {
-            return Vec::new();
+            return Recheck::default();
         }
         let mut affected = std::mem::take(&mut self.cleared);
         let mut rechecked = BTreeSet::new();
+        let mut refresh_hints = false;
         for (path, doc) in &mut self.documents {
-            if !changed.contains(path) && doc.dependencies.is_disjoint(&changed) {
+            let direct = changed.contains(path);
+            let import_changed = !doc.dependencies.is_disjoint(&changed);
+            // Only an actual buffer edit makes the editor refresh its own
+            // hints. A save or watcher batch can name an unchanged caller.
+            if !(buffer_edit && direct) {
+                refresh_hints |= import_changed
+                    || doc.untracked_imports
+                    || (direct && !doc.dependencies.is_empty());
+            }
+            if !direct && !import_changed {
                 continue;
             }
             let checked = self.settings.with_imports(&self.folders, path, |options| {
                 analyze_source(&self.texts[path], path, options, &self.texts)
-                    .into_binding_sources_with(symbols::SourceSnapshot::new)
             });
+            doc.untracked_imports = checked.has_untracked_imports();
+            let checked = checked.into_binding_sources_with(symbols::SourceSnapshot::new);
             affected.extend(doc.diagnostics.keys().cloned());
             doc.diagnostics =
                 render_diagnostics(checked.diagnostics, &self.texts, &checked.sources);
@@ -220,7 +241,10 @@ impl Workspace {
             affected.insert(path.clone());
             rechecked.insert(path.clone());
         }
-        self.publications(affected, &rechecked)
+        Recheck {
+            diagnostics: self.publications(affected, &rechecked),
+            refresh_hints,
+        }
     }
 
     /// Publish changes to the affected files, retaining contributions from
@@ -378,12 +402,33 @@ mod tests {
     use std::error::Error;
     use std::fs;
 
-    use lsp_types::{Position, Range, Url};
+    use lsp_types::{Position, Range, TextDocumentItem, Url};
     use tempfile::tempdir;
     use xlsynth_bx::{ImportOptions, analyze_source};
 
     use super::symbols::SourceSnapshot;
-    use super::{file_path, render_diagnostics};
+    use super::{Workspace, file_path, render_diagnostics};
+
+    #[test]
+    fn type_errors_do_not_refresh_hints_on_unrelated_edits() -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        let folder = Url::from_directory_path(dir.path()).unwrap();
+        fs::write(dir.path().join("lib.bx"), "pub fn id(x: u8) -> u8 { x }")?;
+        let mut workspace = Workspace::default();
+        let opened = workspace.open(TextDocumentItem::new(
+            folder.join("broken.bx")?,
+            "bx".into(),
+            1,
+            "use lib; fn g() -> bool { lib::id(u8:1) }".into(),
+        ));
+        let result = workspace.recheck(&opened, true);
+        assert_eq!(result.diagnostics[0].diagnostics.len(), 1);
+        let unrelated = workspace.recheck(&[folder.join("other.bx")?], true);
+        assert!(!unrelated.refresh_hints);
+        let imported = workspace.recheck(&[folder.join("lib.bx")?], true);
+        assert!(imported.refresh_hints);
+        Ok(())
+    }
 
     #[test]
     fn imported_diagnostic_ranges_use_the_checked_revision() -> Result<(), Box<dyn Error>> {

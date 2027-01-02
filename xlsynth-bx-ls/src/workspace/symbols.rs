@@ -85,6 +85,35 @@ impl Source {
         self.ranges[token]
     }
 
+    /// Inlay hints belong to the viewport containing their insertion point,
+    /// even when the name itself starts before the requested range.
+    pub fn token_ends_in(&self, range: LspRange) -> Range<usize> {
+        let before = |position| self.ranges.partition_point(|token| token.end < position);
+        before(range.start)..before(range.end)
+    }
+
+    /// Byte interval containing exactly the token starts in the viewport.
+    pub fn start_offsets_in(&self, range: LspRange) -> Range<usize> {
+        let offset = |position| {
+            let i = self.ranges.partition_point(|token| token.start < position);
+            self.bindings
+                .token_spans()
+                .get(i)
+                .map_or(self.bindings.text().len(), |span| span.start)
+        };
+        offset(range.start)..offset(range.end)
+    }
+
+    /// Reuse the token's cached UTF-16 position rather than rescan the text.
+    pub fn token_start(&self, offset: usize) -> Option<Position> {
+        let i = self
+            .bindings
+            .token_spans()
+            .binary_search_by_key(&offset, |span| span.start)
+            .ok()?;
+        Some(self.ranges[i].start)
+    }
+
     fn range(&self, span: Range<usize>) -> LspRange {
         LspRange::new(self.ranges[span.start].start, self.ranges[span.end - 1].end)
     }

@@ -12,12 +12,13 @@ use std::sync::Arc;
 use lsp_server::{ErrorCode, Request, Response};
 use lsp_types::request::{
     DocumentHighlightRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition,
-    GotoImplementation, GotoTypeDefinition, HoverRequest, References, Request as _,
-    SelectionRangeRequest,
+    GotoImplementation, GotoTypeDefinition, HoverRequest, InlayHintRequest, References,
+    Request as _, SelectionRangeRequest,
 };
 use lsp_types::{
-    DocumentHighlight, DocumentSymbolParams, FoldingRangeParams, Location, Range, ReferenceParams,
-    SelectionRangeParams, TextDocumentPositionParams, Url,
+    DocumentHighlight, DocumentSymbolParams, FoldingRangeParams, InlayHint, InlayHintKind,
+    InlayHintParams, Location, Position, Range, ReferenceParams, SelectionRangeParams,
+    TextDocumentPositionParams, Url,
 };
 use serde_json::json;
 use walkdir::WalkDir;
@@ -30,6 +31,21 @@ use super::symbols::{Source, hover};
 use super::{Workspace, file_path};
 
 type Target = DefinitionTarget<Source>;
+
+/// Display-only annotations. Separate the parameter label from its argument
+/// with editor padding rather than a trailing space in the label.
+fn inlay_hint(position: Position, label: String, kind: InlayHintKind) -> InlayHint {
+    InlayHint {
+        position,
+        label: label.into(),
+        kind: Some(kind),
+        text_edits: None,
+        tooltip: None,
+        padding_left: None,
+        padding_right: (kind == InlayHintKind::PARAMETER).then_some(true),
+        data: None,
+    }
+}
 
 /// A module target points to the start of its file.
 fn location(target: &Target) -> Option<Location> {
@@ -95,6 +111,9 @@ impl Workspace {
                 }),
             DocumentHighlightRequest::METHOD => {
                 serde_json::from_value(params).map(|p| Some(json!(lookup.highlights(p)?)))
+            }
+            InlayHintRequest::METHOD => {
+                serde_json::from_value(params).map(|p| Some(json!(lookup.inlay_hints(p)?)))
             }
             References::METHOD => serde_json::from_value::<ReferenceParams>(params).map(|p| {
                 let (target, _) = lookup.selection(p.text_document_position)?;
@@ -194,8 +213,56 @@ impl Lookup<'_> {
     fn occurrence(&mut self, p: TextDocumentPositionParams) -> Option<(Arc<Source>, usize)> {
         let file = self.open(&p.text_document.uri)?;
         let i = file.at(p.position)?;
-        self.resolver = Some(SourceResolver::from_overlays(&self.workspace.texts));
         Some((file, i))
+    }
+
+    /// Show inferred types after bindings and parameter names before arguments.
+    fn inlay_hints(&mut self, p: InlayHintParams) -> Option<Vec<InlayHint>> {
+        let file = self.open(&p.text_document.uri)?;
+        let mut queries = self.queries();
+        let mut hints = Vec::new();
+        for (name, ty) in queries.inferred_type_labels(&file, file.token_ends_in(p.range)) {
+            let position = file.token_range(name.name_token()).end;
+            hints.push(inlay_hint(position, format!(": {ty}"), InlayHintKind::TYPE));
+        }
+
+        // A multiline call can start above the viewport. Only resolve it
+        // (and potentially load an import) for a visible argument.
+        let starts = file.start_offsets_in(p.range);
+        for call in file.bindings().calls() {
+            if call.span().start >= starts.end {
+                break;
+            }
+            if !call
+                .argument_spans()?
+                .iter()
+                .any(|arg| starts.contains(&arg.start))
+            {
+                continue;
+            }
+            let Some(args) = queries.call_arguments(&file, call) else {
+                continue;
+            };
+            for arg in args {
+                let span = arg.span;
+                let Some(name) = arg.parameter.name() else {
+                    continue;
+                };
+                if starts.contains(&span.start)
+                    && &file.bindings().text()[span.start..span.end] != name.text()
+                    && let Some(position) = file.token_start(span.start)
+                {
+                    hints.push(inlay_hint(
+                        position,
+                        format!("{}:", name.text()),
+                        InlayHintKind::PARAMETER,
+                    ));
+                }
+            }
+        }
+        // An inner call can precede the next argument of its enclosing call.
+        hints.sort_by_key(|hint| hint.position);
+        Some(hints)
     }
 
     fn selection(&mut self, p: TextDocumentPositionParams) -> Option<(Target, Range)> {
@@ -281,6 +348,8 @@ impl Lookup<'_> {
 
     /// Keep the current checking root fixed for the entire traversal.
     fn queries(&mut self) -> SourceQueries<'_, Self> {
+        self.resolver
+            .get_or_insert_with(|| SourceResolver::from_overlays(&self.workspace.texts));
         let facts = self
             .workspace
             .sources

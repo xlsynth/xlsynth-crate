@@ -4,10 +4,11 @@
 //! roots. The caller supplies immutable files and checks input freshness.
 //! BX verifies parse identity before following checked links.
 
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::ast::SourceSpan;
+use crate::ast::{SourceSpan, Type};
 use crate::{
     DeclarationForm, ImportSpec, MemberSelection, NameRef, ResolvedImport, SemanticFacts,
     SourceBinding, SourceBindings, SourceDefinition, source_file_identity,
@@ -223,6 +224,37 @@ fn same_revision(a: &impl SourceFile, b: &impl SourceFile) -> bool {
             || source_file_identity(a.path()) == source_file_identity(b.path()))
 }
 
+/// Checked nominal names can contain entire specializations. Rewrite each
+/// qualified name once, including names inside tuples and type arguments.
+fn type_label(binding: NameRef<'_>, ty: &Type) -> Option<String> {
+    const DELIMITERS: [char; 8] = ['(', ')', '[', ']', '<', '>', ',', ' '];
+    let spelling = crate::bx_import::diagnostic(ty.to_string()).replace('.', "::");
+    let mut label = String::with_capacity(spelling.len());
+    for part in spelling.split_inclusive(DELIMITERS) {
+        if part.starts_with("0bx_private_") {
+            return None;
+        }
+        let leaf = if let Some((module, name)) = part.rsplit_once("::") {
+            label.push_str(binding.type_qualifier(module)?);
+            label.push_str("::");
+            name
+        } else {
+            let name = part.trim_end_matches(DELIMITERS);
+            if !name.is_empty() && binding.lexical_binding(name).is_some() {
+                return None;
+            }
+            part
+        };
+        // DSLX dimensions use u32:<decimal>. Other typed values in BX
+        // specialization keys can be raw encodings, e.g. s8:255 for -1.
+        if leaf.contains(':') && !leaf.starts_with("u32:") {
+            return None;
+        }
+        label.push_str(leaf);
+    }
+    Some(label)
+}
+
 /// Reuse the last comparison of independent parses across repeated uses.
 /// Key by both immutable snapshots, not paths that may have newer contents.
 struct SourceComparison<F> {
@@ -296,6 +328,41 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
                 })
                 .collect(),
         )
+    }
+
+    /// Inferred types of unannotated `let` names in a range of source tokens.
+    /// Return display spellings in declaration order, not linker identities.
+    /// Skip parametric definitions: agreement among current specializations
+    /// doesn't establish a type for the template.
+    pub fn inferred_type_labels<'src>(
+        &mut self,
+        file: &'src Arc<P::File>,
+        tokens: Range<usize>,
+    ) -> Vec<(NameRef<'src>, String)> {
+        if tokens.is_empty() || !self.can_use_facts(file) {
+            return Vec::new();
+        }
+        let source = file.bindings();
+        let locations = source.locations();
+        locations
+            .declarations
+            .range(tokens)
+            .filter_map(|(&id, decl)| {
+                if decl.initializer.as_ref()?.annotation.is_some() {
+                    return None;
+                }
+                // Even nested locals point to the enclosing item's name.
+                // A parametric list starts immediately after that token.
+                if let Some(owner) = decl.parent
+                    && locations.word(source.text(), owner + 1) == "<"
+                {
+                    return None;
+                }
+                let ty = self.facts?.binding_type(file.path(), id)?;
+                let binding = source.name_for_token(id)?;
+                Some((binding, type_label(binding, ty)?))
+            })
+            .collect()
     }
 
     /// Find occurrences of the selected binding in one file and checking
