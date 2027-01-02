@@ -8,7 +8,7 @@ use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Register, Type
 use xlsynth_pir::ir_utils::{allocate_node_id, max_node_text_id};
 
 use super::{LoweredBlock, Store};
-use crate::fused_graph::FusedGraph;
+use crate::fused_graph::{FusedGraph, FusedOpRef};
 use crate::{
     Body, CompilerError, NativeTupleFieldLayout, NativeValueLayout, compute_struct_layout,
     in_place_analysis, scheduler,
@@ -142,7 +142,7 @@ pub(super) fn plan_register_storage(
                 && value != write.old
                 && NativeValueLayout::from_type(&reg.ty)?.byte_count() != 0
             {
-                candidates.insert(write.old, value);
+                candidates.insert(write.old.into(), value.into());
             }
         }
     }
@@ -159,7 +159,7 @@ pub(super) fn plan_register_storage(
 fn plan_updates(
     block: &mut LoweredBlock,
     local: &[RegisterWrite],
-    candidates: HashMap<NodeRef, NodeRef>,
+    candidates: HashMap<FusedOpRef, FusedOpRef>,
     in_place: &mut [bool],
 ) -> Result<(), CompilerError> {
     let (mut graph, initial) = FusedGraph::build(Body::Block(block))?;
@@ -169,8 +169,9 @@ fn plan_updates(
     let chains = in_place_analysis::RegisterChains::find(&graph, &order, &live);
     let mut reuse = HashMap::new();
     for write in local {
-        if let Some(&value) = graph.register_candidates.get(&write.old)
-            && chains.bind(write.old, value, &mut reuse)
+        let old = FusedOpRef::from(write.old);
+        if let Some(&value) = graph.register_candidates.get(&old)
+            && chains.bind(old, value, &mut reuse)
         {
             in_place[write.index] = true;
         }

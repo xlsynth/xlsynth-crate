@@ -4,32 +4,31 @@
 //! operand. No physical offsets are assigned here.
 
 use std::collections::HashMap;
-use xlsynth_pir::ir::NodeRef;
 
-use crate::fused_graph::{FusedGraph, FusedOp};
+use crate::fused_graph::{FusedGraph, FusedOp, FusedOpRef};
 use crate::{BufferRequirements, CallScratchPlan, CompilerError, NativeValueLayout};
 
 /// Storage lifetime through all aliases, plus selects that could consume
 /// one of their arms instead of continuing to borrow it.
 pub(super) struct Liveness {
     last: Vec<usize>,
-    consuming_select: HashMap<NodeRef, usize>,
+    consuming_select: HashMap<FusedOpRef, usize>,
 }
 
 impl Liveness {
     /// At a select, ignore only the borrow through that select itself.
     /// An earlier projection of the same value can still have a later reader.
-    fn overwrite_sources(&self, op: FusedOp<'_>, pos: usize) -> impl Iterator<Item = NodeRef> {
+    fn overwrite_sources(&self, op: FusedOp<'_>, pos: usize) -> impl Iterator<Item = FusedOpRef> {
         op.overwrite_choices()
-            .iter()
-            .copied()
+            .into_iter()
+            .flatten()
             .filter(move |source| self.consuming_select.get(source) == Some(&pos))
     }
 }
 
 /// Propagate end positions through views without enumerating possible owners.
 /// Each operand edge is visited a constant number of times.
-pub(super) fn analyze_liveness(graph: &FusedGraph<'_>, order: &[NodeRef]) -> Liveness {
+pub(super) fn analyze_liveness(graph: &FusedGraph<'_>, order: &[FusedOpRef]) -> Liveness {
     let mut last = vec![0; graph.len()];
     let mut consuming_select = HashMap::new();
     if let Some(ret) = graph.return_node() {
@@ -45,7 +44,7 @@ pub(super) fn analyze_liveness(graph: &FusedGraph<'_>, order: &[NodeRef]) -> Liv
         }
         // The final direct use may be able to consume the arm. Record it
         // before extending the lifetime through the select's own readers.
-        for &arm in op.overwrite_choices() {
+        for arm in op.overwrite_choices().into_iter().flatten() {
             if last[arm.index] == pos {
                 consuming_select.insert(arm, pos);
             }
@@ -69,7 +68,7 @@ pub(super) fn analyze_liveness(graph: &FusedGraph<'_>, order: &[NodeRef]) -> Liv
 
 /// A projection can borrow a subarray of one scratch allocation. To allow
 /// a write through a view, every alternative must have the same owner.
-fn view_owner(op: FusedOp<'_>, owners: &[Option<NodeRef>]) -> Option<NodeRef> {
+fn view_owner(op: FusedOp<'_>, owners: &[Option<FusedOpRef>]) -> Option<FusedOpRef> {
     let mut inputs = op.storage_sources().into_iter();
     let owner = owners[inputs.next()?.index]?;
     inputs
@@ -80,7 +79,7 @@ fn view_owner(op: FusedOp<'_>, owners: &[Option<NodeRef>]) -> Option<NodeRef> {
 /// Storage requirements indexed by node, before scratch offsets are assigned.
 pub(super) struct ReusePlan {
     /// Updates that consume an operand inherit its address.
-    pub reuse: HashMap<NodeRef, NodeRef>,
+    pub reuse: HashMap<FusedOpRef, FusedOpRef>,
     /// Only the first producer in a reuse chain needs a slot.
     pub slots: Vec<Option<BufferRequirements>>,
     /// Each slot remains live through the last read of its entire chain.
@@ -93,8 +92,8 @@ fn dying_source(
     op: FusedOp<'_>,
     pos: usize,
     last: &[usize],
-    owner: impl FnOnce(NodeRef) -> Option<NodeRef>,
-) -> Option<NodeRef> {
+    owner: impl FnOnce(FusedOpRef) -> Option<FusedOpRef>,
+) -> Option<FusedOpRef> {
     let source = op.in_place_update_operand()?;
     (last[owner(source)?.index] == pos).then_some(source)
 }
@@ -103,8 +102,8 @@ fn dying_source(
 /// A chain of whole-value selects alone needs no special register storage.
 #[derive(Clone, Copy)]
 struct RegisterVersion {
-    origin: NodeRef,
-    previous: NodeRef,
+    origin: FusedOpRef,
+    previous: FusedOpRef,
     has_partial_write: bool,
 }
 
@@ -115,7 +114,7 @@ pub(super) struct RegisterChains(Vec<Option<RegisterVersion>>);
 impl RegisterChains {
     /// For `a = update(sel(p, a, b), ...)`, prefer a even if both arms die
     /// at the select. This is a preference only. Bind checks the entire chain.
-    pub fn find(graph: &FusedGraph<'_>, order: &[NodeRef], live: &Liveness) -> Self {
+    pub fn find(graph: &FusedGraph<'_>, order: &[FusedOpRef], live: &Liveness) -> Self {
         // Follow last uses backwards from each register result. A later
         // update takes precedence over a store of the intermediate select.
         let mut destination = vec![None; graph.len()];
@@ -175,9 +174,9 @@ impl RegisterChains {
     /// Commit links only after proving the entire chain ends in its own bank.
     pub fn bind(
         &self,
-        old: NodeRef,
-        mut result: NodeRef,
-        reuse: &mut HashMap<NodeRef, NodeRef>,
+        old: FusedOpRef,
+        mut result: FusedOpRef,
+        reuse: &mut HashMap<FusedOpRef, FusedOpRef>,
     ) -> bool {
         if !self.0[result.index].is_some_and(|v| v.origin == old && v.has_partial_write) {
             return false;
@@ -196,8 +195,8 @@ impl RegisterChains {
 /// Choose scratch slots after excluding the updates already bound to registers.
 pub(super) fn analyze(
     graph: &FusedGraph<'_>,
-    order: &[NodeRef],
-    calls: &HashMap<NodeRef, CallScratchPlan>,
+    order: &[FusedOpRef],
+    calls: &HashMap<FusedOpRef, CallScratchPlan>,
 ) -> Result<ReusePlan, CompilerError> {
     let mut reuse = HashMap::new();
     let registers = graph.block().and_then(|b| b.schedule.as_ref());
@@ -238,7 +237,7 @@ pub(super) fn analyze(
                 // update, and only if it owns the entire storage lifetime.
                 if owners[n.index].is_none()
                     && bytes != 0
-                    && !op.overwrite_choices().is_empty()
+                    && op.overwrite_choices().is_some()
                     && let Some(&user) = order.get(last[n.index])
                     && !graph.has_destination(user)
                     && graph.op(user).in_place_update_operand() == Some(n)

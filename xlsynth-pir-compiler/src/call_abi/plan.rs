@@ -4,14 +4,13 @@
 //! native role and returns the corresponding logical location.
 
 use std::collections::HashMap;
-use xlsynth_pir::ir::NodeRef;
 
 use super::{
     ArgumentId, BlockCallAbi, BufferRequirements, CallAbi, FunctionCallAbi, InputBuffer,
     InputLocation, InputSource, NativeArgument, NativeCallAbi, NativeReturn, OutputDestination,
     OutputField, OutputLocation, RegisterBufferLayout, RegisterField, RegisterStorage,
 };
-use crate::{FusedGraph, NativeValueLayout, PlannedFunction, block::LoweredBlock};
+use crate::{FusedGraph, FusedOpRef, NativeValueLayout, PlannedFunction, block::LoweredBlock};
 
 /// Hidden arguments forwarded through direct calls. A table call always
 /// needs both, even if the callee does not access either pointer.
@@ -34,7 +33,7 @@ impl Convention {
     /// A direct caller forwards any buffers needed by its transitive callees.
     fn internal(
         graph: &FusedGraph<'_>,
-        order: &[NodeRef],
+        order: &[FusedOpRef],
         callees: &HashMap<String, PlannedFunction<'_>>,
         scratch: BufferRequirements,
         needs_scratch: bool,
@@ -86,7 +85,7 @@ impl CallAbiBuilder<'_> {
     /// as well. Bound native stack arguments for designs with many ports.
     pub fn build_internal(
         &self,
-        order: &[NodeRef],
+        order: &[FusedOpRef],
         callees: &HashMap<String, PlannedFunction<'_>>,
         pointer_table_target: bool,
         needs_scratch: bool,

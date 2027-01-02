@@ -14,6 +14,7 @@ use crate::call_abi::{
     ArgumentId, CallAbi, InputBuffer, InputLocation, InputSource, NativeArgument,
     OutputDestination, OutputLocation, RegisterStorage,
 };
+use crate::fused_graph::FusedOp;
 use crate::{Body, NativeValueLayout, plan_reachable_functions};
 
 /// Both state pointers travel directly, regardless of register count.
@@ -366,6 +367,26 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8]) {
     let mut inspect = BlockCompilation::prepare(&package, "dut")?;
     let top = inspect.lower_blocks()?;
     let mut planned = plan_reachable_functions(Some(&inspect.package), Body::Block(&top))?;
+    // Both output nodes of each leaf share a single synthetic call.
+    let pair = &planned.plans["pair"];
+    let mut calls = HashSet::new();
+    let mut outputs = 0;
+    for &op in &pair.order {
+        if let FusedOp::BlockOutput { call, index, .. } = pair.graph.op(op) {
+            let projection = pair.graph.pir_node_ref(op).expect("PIR output node");
+            let FusedOp::BlockCall(child) = pair.graph.op(call) else {
+                panic!("expected a retained call")
+            };
+            assert_eq!(pair.graph.pir_node_ref(call), None);
+            assert_eq!(
+                top.children["pair"].projections[&projection],
+                (child.instance, index)
+            );
+            calls.insert(call);
+            outputs += 1;
+        }
+    }
+    assert_eq!((calls.len(), outputs), (2, 4));
     for (name, output_count) in [("leaf", 2), ("pair", 1)] {
         let CallAbi::Block(abi) = &planned.plans[name].abi else {
             panic!("expected retained block")
