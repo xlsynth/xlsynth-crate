@@ -6,13 +6,13 @@ mod columns;
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::fused_graph::FusedOp;
+use crate::fused_graph::{FusedOp, FusedOpRef};
 use crate::{CompilerError, PirModule, PlannedFunction, PlannedFunctions, comparison};
 use cranelift_codegen::ir::{AbiParam, FuncRef, Function, InstBuilder, Signature, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Module};
-use xlsynth_pir::ir::{Binop, Fn, NaryOp, NodePayload as P, NodeRef, Type};
+use xlsynth_pir::ir::{Binop, Fn, NaryOp, NodePayload as P, Type};
 
 pub(super) const SUPPORTED: bool = cfg!(all(
     target_pointer_width = "64",
@@ -156,7 +156,7 @@ impl Kernels {
         caller: &mut Function,
         plan: &PlannedFunction<'_>,
         callees: &HashMap<String, PlannedFunction<'_>>,
-    ) -> HashMap<NodeRef, Kernel> {
+    ) -> HashMap<FusedOpRef, Kernel> {
         let mut result = HashMap::new();
         if self.ids.is_empty() {
             return result;
@@ -197,7 +197,7 @@ pub(super) fn get_batchable_map_length(ty: &Type) -> Option<usize> {
 
 fn iter_batchable_maps<'a>(
     plan: &'a PlannedFunction<'_>,
-) -> impl Iterator<Item = (NodeRef, &'a str, usize)> {
+) -> impl Iterator<Item = (FusedOpRef, &'a str, usize)> {
     plan.order.iter().filter_map(|&node| {
         let FusedOp::Pir { node: map, .. } = plan.graph.op(node) else {
             return None;

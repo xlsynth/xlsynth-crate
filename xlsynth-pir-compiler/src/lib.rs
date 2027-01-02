@@ -42,7 +42,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataId, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use fused_graph::{FusedGraph, FusedOp};
+use fused_graph::{FusedGraph, FusedOp, FusedOpRef};
 use literals::LiteralPool;
 use optimize::optimize_package_for_jit;
 use target_lexicon::{OperatingSystem, Triple, Vendor};
@@ -448,9 +448,9 @@ struct PlannedFunction<'a> {
     param_layouts: Vec<NativeValueLayout>,
     result_layout: NativeValueLayout,
     abi: CallAbi,
-    order: Vec<NodeRef>,
+    order: Vec<FusedOpRef>,
     scratch_plan: ScratchPlan,
-    event_sites: HashMap<NodeRef, u32>,
+    event_sites: HashMap<FusedOpRef, u32>,
 }
 
 /// Package-reachable lowering work shared by JIT and AOT compilation.
@@ -1943,14 +1943,14 @@ impl NativeScalar {
 
 #[derive(Debug)]
 struct ScratchPlan {
-    offsets: HashMap<NodeRef, usize>,
-    reuse: HashMap<NodeRef, NodeRef>,
+    offsets: HashMap<FusedOpRef, usize>,
+    reuse: HashMap<FusedOpRef, FusedOpRef>,
     gate_zero_offset: Option<usize>,
     gate_zero_byte_count: usize,
-    call_sites: HashMap<NodeRef, CallScratchPlan>,
-    counted_for_sites: HashMap<NodeRef, CountedForScratchPlan>,
-    trace_sites: HashMap<NodeRef, TraceScratchPlan>,
-    runtime_scalar_offsets: HashMap<NodeRef, usize>,
+    call_sites: HashMap<FusedOpRef, CallScratchPlan>,
+    counted_for_sites: HashMap<FusedOpRef, CountedForScratchPlan>,
+    trace_sites: HashMap<FusedOpRef, TraceScratchPlan>,
+    runtime_scalar_offsets: HashMap<FusedOpRef, usize>,
     runtime_temporary_offsets: [Option<usize>; 2],
     byte_count: usize,
     alignment: usize,
@@ -1984,7 +1984,7 @@ impl ScratchPlan {
     /// Assigns reusable native scratch slots for materialized intermediates.
     fn for_function(
         graph: &FusedGraph<'_>,
-        order: &[NodeRef],
+        order: &[FusedOpRef],
         callees: &HashMap<String, PlannedFunction<'_>>,
     ) -> Result<Self, CompilerError> {
         let mut byte_count = 0;
@@ -2318,7 +2318,7 @@ fn reserve_scratch_region(
 /// Reserves one shared zero buffer used by memory-backed gate views.
 fn reserve_gate_zero_storage(
     graph: &FusedGraph<'_>,
-    order: &[NodeRef],
+    order: &[FusedOpRef],
     byte_count: &mut usize,
     alignment: &mut usize,
 ) -> Result<(Option<usize>, usize), CompilerError> {
@@ -2459,10 +2459,10 @@ fn bits_node_is_statically_less_than(
 
 fn append_event_metadata(
     function: &FusedGraph<'_>,
-    order: &[NodeRef],
+    order: &[FusedOpRef],
     metadata: &mut CompiledCodeMetadata,
     block_sites: &mut HashMap<usize, EventSiteMetadata>,
-) -> Result<HashMap<NodeRef, u32>, CompilerError> {
+) -> Result<HashMap<FusedOpRef, u32>, CompilerError> {
     let mut site_ids = HashMap::new();
     for node_ref in order {
         let FusedOp::Pir { node, .. } = function.op(*node_ref) else {
@@ -2529,7 +2529,7 @@ fn append_event_metadata(
 /// Schedule the same selected operations that allocation and emission see.
 fn reachable_scheduled_order<'a>(
     body: Body<'a>,
-) -> Result<(Vec<NodeRef>, FusedGraph<'a>), CompilerError> {
+) -> Result<(Vec<FusedOpRef>, FusedGraph<'a>), CompilerError> {
     if let Body::Block(block) = body
         && let Some(saved) = &block.schedule
     {
@@ -2641,7 +2641,7 @@ fn lower_function(
     plan: &PlannedFunction<'_>,
     planned: &PlannedFunctions<'_>,
     function_targets: &HashMap<String, FuncRef>,
-    maps: &HashMap<NodeRef, batch::Kernel>,
+    maps: &HashMap<FusedOpRef, batch::Kernel>,
     runtime_callbacks: RuntimeCallbacks,
     module: &mut dyn PirModule,
     literals: &mut LiteralPool,
@@ -2822,12 +2822,16 @@ fn lower_function(
             NodePayload::Param
             | NodePayload::InputPort { .. }
             | NodePayload::RegisterRead { .. } => {
-                let param_index = parameter_indices.get(node_ref).copied().ok_or_else(|| {
-                    CompilerError::InvalidFunction(format!(
-                        "parameter node {} is absent from the signature",
-                        node.text_id
-                    ))
-                })?;
+                let param_index = function
+                    .pir_node_ref(*node_ref)
+                    .and_then(|n| parameter_indices.get(&n))
+                    .copied()
+                    .ok_or_else(|| {
+                        CompilerError::InvalidFunction(format!(
+                            "parameter node {} is absent from the signature",
+                            node.text_id
+                        ))
+                    })?;
                 plan.abi
                     .bind_parameter(builder, entry, param_index, &layout, pointer_type)
             }
@@ -3671,7 +3675,7 @@ fn lower_function(
                 };
                 lower_tuple_index(
                     builder,
-                    *tuple,
+                    (*tuple).into(),
                     *index,
                     &values,
                     &layout,
@@ -3749,8 +3753,8 @@ fn lower_function(
                 // A writable arm already holds the desired value on one path.
                 // Copy the other arm only when selected, never modifying it.
                 let source = scratch_plan.reuse[node_ref];
-                let held = usize::from(cases[1] == source);
-                debug_assert_eq!(cases[held], source);
+                let held = usize::from(FusedOpRef::from(cases[1]) == source);
+                debug_assert_eq!(FusedOpRef::from(cases[held]), source);
                 let dest = address_value_for(&values, source)?;
                 let replacement = address_value_for(&values, cases[1 - held])?;
                 let predicate = scalar_value_for(builder, &mut values, *selector)?;
@@ -3899,7 +3903,8 @@ fn lower_function(
             }
             (Some(b), OutputDestination::OutputPort(i)) => b
                 .graph
-                .output_value(b.graph.output_ports().nth(i).expect("scalar return port")),
+                .output_value(b.graph.output_ports().nth(i).expect("scalar return port"))
+                .into(),
             _ => unreachable!("native return must belong to its body"),
         };
         results.push(scalar_value_for(builder, &mut values, source)?);
@@ -3952,7 +3957,7 @@ fn lower_call(
     abi: &NativeCallAbi,
     builder: &mut FunctionBuilder<'_>,
     function: &FusedGraph<'_>,
-    node_ref: NodeRef,
+    node_ref: FusedOpRef,
     call: &Call<'_>,
     registers: ChildRegisterPointers,
     kernel: Option<&batch::Kernel>,
@@ -4145,7 +4150,7 @@ fn lower_call(
 fn lower_counted_for(
     builder: &mut FunctionBuilder<'_>,
     function: &FusedGraph<'_>,
-    node_ref: NodeRef,
+    node_ref: FusedOpRef,
     node_text_id: usize,
     init: NodeRef,
     trip_count: usize,
@@ -4308,8 +4313,8 @@ fn invoke_operand_pointer(
 fn event_site_id(
     builder: &mut FunctionBuilder<'_>,
     base: Option<Value>,
-    event_sites: &HashMap<NodeRef, u32>,
-    node_ref: NodeRef,
+    event_sites: &HashMap<FusedOpRef, u32>,
+    node_ref: FusedOpRef,
     node: &ir::Node,
 ) -> Result<Value, CompilerError> {
     let offset = event_sites.get(&node_ref).copied().ok_or_else(|| {
@@ -4366,7 +4371,7 @@ fn emit_conditional_trace_call(
 fn lower_trace_operand_pointers(
     builder: &mut FunctionBuilder<'_>,
     function: &FusedGraph<'_>,
-    trace_node: NodeRef,
+    trace_node: FusedOpRef,
     operands: &[NodeRef],
     values: &[Option<ComputedValue>],
     scratch_pointer: Value,
@@ -4458,7 +4463,7 @@ fn use_limb_multiply(function: &FusedGraph<'_>, node: &ir::Node) -> bool {
 /// Returns whether lowering needs scratch storage for a runtime bits callback.
 fn function_uses_runtime_bits_callback(
     graph: &FusedGraph<'_>,
-    order: &[NodeRef],
+    order: &[FusedOpRef],
 ) -> Result<bool, CompilerError> {
     for node_ref in order {
         let op = graph.op(*node_ref);
@@ -4510,7 +4515,7 @@ fn runtime_width_constant(
 
 fn runtime_scalar_pointer(
     builder: &mut FunctionBuilder<'_>,
-    node_ref: NodeRef,
+    node_ref: FusedOpRef,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
 ) -> Result<Value, CompilerError> {
@@ -4552,7 +4557,8 @@ fn runtime_bits_operand_pointer(
 ) -> Result<Value, CompilerError> {
     match layout {
         NativeValueLayout::Scalar(scalar) => {
-            let pointer = runtime_scalar_pointer(builder, node_ref, scratch_pointer, scratch_plan)?;
+            let pointer =
+                runtime_scalar_pointer(builder, node_ref.into(), scratch_pointer, scratch_plan)?;
             let value = materialize_scalar(builder, value)?;
             let value = resize_integer_type_unsigned(builder, value, *scalar, types::I64);
             builder.ins().store(MemFlags::new(), value, pointer, 0);
@@ -4568,8 +4574,8 @@ fn runtime_bits_operand_pointer(
 #[allow(clippy::too_many_arguments)]
 fn runtime_bits_result_pointer(
     builder: &mut FunctionBuilder<'_>,
-    node_ref: NodeRef,
-    return_node: Option<NodeRef>,
+    node_ref: FusedOpRef,
+    return_node: Option<FusedOpRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -4619,8 +4625,8 @@ fn load_runtime_bits_result(
 fn lower_runtime_wide_binop(
     builder: &mut FunctionBuilder<'_>,
     function: &FusedGraph<'_>,
-    node_ref: NodeRef,
-    return_node: Option<NodeRef>,
+    node_ref: FusedOpRef,
+    return_node: Option<FusedOpRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -6673,7 +6679,7 @@ fn lower_tuple_construction(
 
 fn lower_tuple_index(
     builder: &mut FunctionBuilder<'_>,
-    tuple: NodeRef,
+    tuple: FusedOpRef,
     index: usize,
     values: &[Option<ComputedValue>],
     result_layout: &NativeValueLayout,
@@ -6929,8 +6935,8 @@ fn lower_array_update(
     builder: &mut FunctionBuilder<'_>,
     function: &FusedGraph<'_>,
     node: &ir::Node,
-    node_ref: NodeRef,
-    return_node: Option<NodeRef>,
+    node_ref: FusedOpRef,
+    return_node: Option<FusedOpRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -7171,8 +7177,8 @@ fn lower_one_hot_sel(
     builder: &mut FunctionBuilder<'_>,
     function: &FusedGraph<'_>,
     node: &ir::Node,
-    node_ref: NodeRef,
-    return_node: Option<NodeRef>,
+    node_ref: FusedOpRef,
+    return_node: Option<FusedOpRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -7739,8 +7745,8 @@ fn resize_integer_type_unsigned(
 
 fn materialized_destination(
     builder: &mut FunctionBuilder<'_>,
-    node_ref: NodeRef,
-    return_node: Option<NodeRef>,
+    node_ref: FusedOpRef,
+    return_node: Option<FusedOpRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -8126,8 +8132,9 @@ fn store_value_to_storage_with_overlap(
 
 fn computed_value_for(
     values: &[Option<ComputedValue>],
-    node_ref: NodeRef,
+    node_ref: impl Into<FusedOpRef>,
 ) -> Result<ComputedValue, CompilerError> {
+    let node_ref = node_ref.into();
     values
         .get(node_ref.index)
         .cloned()
@@ -8143,14 +8150,14 @@ fn computed_value_for(
 fn scalar_value_for(
     builder: &mut FunctionBuilder<'_>,
     values: &mut [Option<ComputedValue>],
-    node_ref: NodeRef,
+    node_ref: impl Into<FusedOpRef>,
 ) -> Result<Value, CompilerError> {
     materialize_scalar(builder, computed_value_for(values, node_ref)?)
 }
 
 fn address_value_for(
     values: &[Option<ComputedValue>],
-    node_ref: NodeRef,
+    node_ref: impl Into<FusedOpRef>,
 ) -> Result<Value, CompilerError> {
     expect_address(computed_value_for(values, node_ref)?)
 }
@@ -8492,16 +8499,18 @@ fn f(a: bits[32] id=1, b: bits[32] id=2, c: bits[32] id=3, d: bits[32] id=4, e: 
             .into_iter()
             .filter(|node_ref| node_ref.index != 0)
             .collect::<Vec<_>>();
-        let scheduled = reachable_scheduled_order(Body::Function(&function))
-            .unwrap()
-            .0;
-        assert_is_topological(&function, &scheduled);
+        let (scheduled, graph) = reachable_scheduled_order(Body::Function(&function)).unwrap();
         assert_eq!(
             scheduled,
             reachable_scheduled_order(Body::Function(&function))
                 .unwrap()
                 .0
         );
+        let scheduled = scheduled
+            .into_iter()
+            .map(|op| graph.pir_node_ref(op).expect("function operation"))
+            .collect::<Vec<_>>();
+        assert_is_topological(&function, &scheduled);
         assert!(
             peak_live_scalar_count(&function, &scheduled)
                 < peak_live_scalar_count(&function, &original),

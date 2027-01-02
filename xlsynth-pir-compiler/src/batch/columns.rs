@@ -79,9 +79,10 @@ pub(super) fn emit(
                 .collect(),
         );
     }
-    for &n in &callee.order {
+    for &op in &callee.order {
+        let n = callee.graph.pir_node_ref(op).expect("unfused map body");
         let node = f.get_node(n);
-        let w = f.get_node_ty(n).bit_count();
+        let w = node.ty.bit_count();
         let v = |arg: &NodeRef| values[arg].as_slice();
         let value = match &node.payload {
             P::Nil | P::Param => continue,

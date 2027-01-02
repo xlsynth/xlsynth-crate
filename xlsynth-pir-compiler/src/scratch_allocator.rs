@@ -8,8 +8,8 @@ mod tests;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
-use xlsynth_pir::ir::NodeRef;
 
+use crate::fused_graph::FusedOpRef;
 use crate::in_place_analysis::ReusePlan;
 use crate::{CallScratchPlan, CompilerError, reserve_scratch_region};
 
@@ -50,17 +50,17 @@ impl Slots {
 
 /// Scratch addresses of local values and updates that consume their input.
 pub(super) struct Assignment {
-    pub offsets: HashMap<NodeRef, usize>,
+    pub offsets: HashMap<FusedOpRef, usize>,
     /// An in-place update uses this operand's address, including any projection
     /// offset.
-    pub reuse: HashMap<NodeRef, NodeRef>,
+    pub reuse: HashMap<FusedOpRef, FusedOpRef>,
 }
 
 /// Choose a reusable slot or grow scratch storage for each new allocation.
 pub(super) fn assign(
-    order: &[NodeRef],
+    order: &[FusedOpRef],
     plan: ReusePlan,
-    calls: &mut HashMap<NodeRef, CallScratchPlan>,
+    calls: &mut HashMap<FusedOpRef, CallScratchPlan>,
     byte_count: &mut usize,
     alignment: &mut usize,
 ) -> Result<Assignment, CompilerError> {

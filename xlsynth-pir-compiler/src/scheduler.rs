@@ -7,9 +7,9 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use xlsynth_pir::ir::{NodeRef, Type};
+use xlsynth_pir::ir::Type;
 
-use crate::fused_graph::FusedGraph;
+use crate::fused_graph::{FusedGraph, FusedOpRef};
 use crate::{CompilerError, NativeValueLayout};
 
 /// Max-heap priority among nodes whose hard dependencies have been met.
@@ -79,7 +79,7 @@ impl Node {
 /// once, without expanding the set of possible owners at every use.
 fn track_storage(
     graph: &FusedGraph<'_>,
-    n: NodeRef,
+    n: FusedOpRef,
     pos: usize,
     storage: &mut [Option<usize>],
     seen: &mut [usize],
@@ -134,7 +134,7 @@ fn track_storage(
                 // other readers retire first. Its arms remain live until
                 // analysis proves that we can actually consume one.
                 && (dag[owner].borrowed.is_empty()
-                    || !graph.op(source).overwrite_choices().is_empty())
+                    || graph.op(source).overwrite_choices().is_some())
             {
                 dag[pos].update_of = Some(owner);
                 dag[pos].copy_bytes = bytes;
@@ -201,8 +201,8 @@ fn retire_reads(
 /// dependencies on the original graph independent of these priorities.
 pub(super) fn schedule(
     graph: &FusedGraph<'_>,
-    order: Vec<NodeRef>,
-) -> Result<Vec<NodeRef>, CompilerError> {
+    order: Vec<FusedOpRef>,
+) -> Result<Vec<FusedOpRef>, CompilerError> {
     let mut storage = vec![None; graph.len()];
     let mut dag: Vec<_> = order.iter().map(|_| Node::default()).collect();
     let mut uses: Vec<_> = order.iter().map(|_| Uses::default()).collect();
