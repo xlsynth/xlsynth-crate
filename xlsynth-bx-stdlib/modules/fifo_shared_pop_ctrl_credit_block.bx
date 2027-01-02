@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_lru::{pair_count, transfer_with_can_grant};
+use credit_receiver::credit_width;
+use fifo_shared_pop_ctrl_credit_ext_arbiter_block as external;
+
+// The arbiter interface is internal. All other ports come from the shared controller.
+pub struct Output<P: u32, N: u32, D: u32, W: u32, MAX_CREDIT: u32> {
+    head_ready: bits[N],
+    pop_sender_in_reset: bool,
+    pop_valid: bits[P],
+    pop_fifo_id: bits[ceillog2(N)][P],
+    pop_data: bits[W][P],
+    pop_empty: bits[N],
+    credit_available_pop: bits[credit_width(MAX_CREDIT)][N],
+    credit_count_pop: bits[credit_width(MAX_CREDIT)][N],
+    dealloc_valid: bits[N],
+    dealloc_entry_id: bits[ceillog2(D)][N],
+    data_ram_rd_addr_valid: bits[P],
+    data_ram_rd_addr: bits[ceillog2(D)][P],
+}
+
+// Expose each port's before-state for induction. Either reset restores
+// lower-index priority at the edge without suppressing the current grant.
+pub block fifo_shared_pop_ctrl_credit_core
+    <P: u32, N: u32, D: u32, W: u32, MAX_CREDIT: u32, REGISTER_DEALLOCATION: bool, LATENCY: u32>
+    (clk, head_valid: bits[N], head: bits[ceillog2(D)][N], ram_empty: bits[N],
+     pop_receiver_in_reset: bool, pop_credit: bits[N],
+     credit_initial_pop: bits[credit_width(MAX_CREDIT)][N],
+     credit_withhold_pop: bits[credit_width(MAX_CREDIT)][N],
+     data_ram_rd_data_valid: bits[P], data_ram_rd_data: bits[W][P])
+    -> (bits[pair_count(N)][P], Output<P, N, D, W, MAX_CREDIT>) {
+    reg priority: bits[pair_count(N)][P] = all_ones!<bits[pair_count(N)][P]>();
+    let grant: bits[N][P];
+    let can_grant: bits[N][P];
+    let q = external::br_fifo_shared_pop_ctrl_credit_ext_arbiter<
+        P, N, D, W, MAX_CREDIT, REGISTER_DEALLOCATION, LATENCY, true>(
+        head_valid, head, ram_empty, pop_receiver_in_reset, pop_credit, credit_initial_pop,
+        credit_withhold_pop, data_ram_rd_data_valid, data_ram_rd_data, grant, can_grant);
+
+    // Requests depend on heads and credits only. Feed back both masks:
+    // an idle FIFO may be ready even though it cannot win the read.
+    let decisions = unroll_map! p in 0..P {
+        transfer_with_can_grant<N>(
+            priority[p], q.arb_enable_priority_update[p+:u1], q.arb_request[p])
+    };
+    can_grant = map(decisions, |d| d.0);
+    grant = map(decisions, |d| d.1);
+    priority := if pop_receiver_in_reset {
+        all_ones!<bits[pair_count(N)][P]>()
+    } else { map(decisions, |d| d.2) };
+
+    let output = Output<P, N, D, W, MAX_CREDIT> {
+        head_ready: q.head_ready, pop_sender_in_reset: q.pop_sender_in_reset,
+        pop_valid: q.pop_valid, pop_fifo_id: q.pop_fifo_id, pop_data: q.pop_data,
+        pop_empty: q.pop_empty, credit_available_pop: q.credit_available_pop,
+        credit_count_pop: q.credit_count_pop, dealloc_valid: q.dealloc_valid,
+        dealloc_entry_id: q.dealloc_entry_id, data_ram_rd_addr_valid: q.data_ram_rd_addr_valid,
+        data_ram_rd_addr: q.data_ram_rd_addr,
+    };
+    (priority, output)
+}
+
+// Each RAM read port serves its least recently served funded FIFO.
+pub block br_fifo_shared_pop_ctrl_credit
+    <P: u32 = {1}, N: u32 = {2}, D: u32 = {2}, W: u32 = {1}, MAX_CREDIT: u32 = {1},
+     REGISTER_DEALLOCATION: bool = {false}, LATENCY: u32 = {0}>
+    (clk, head_valid: bits[N], head: bits[ceillog2(D)][N], ram_empty: bits[N],
+     pop_receiver_in_reset: bool, pop_credit: bits[N],
+     credit_initial_pop: bits[credit_width(MAX_CREDIT)][N],
+     credit_withhold_pop: bits[credit_width(MAX_CREDIT)][N],
+     data_ram_rd_data_valid: bits[P], data_ram_rd_data: bits[W][P])
+    -> Output<P, N, D, W, MAX_CREDIT> {
+    let (_, output) = fifo_shared_pop_ctrl_credit_core<
+        P, N, D, W, MAX_CREDIT, REGISTER_DEALLOCATION, LATENCY>(
+        head_valid, head, ram_empty, pop_receiver_in_reset, pop_credit, credit_initial_pop,
+        credit_withhold_pop, data_ram_rd_data_valid, data_ram_rd_data);
+    output
+}

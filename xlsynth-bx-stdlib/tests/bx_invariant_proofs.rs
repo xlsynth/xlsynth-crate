@@ -810,6 +810,15 @@ fn push_credit_fifo_conserves_credits_and_preserves_the_queue() -> Result<(), Bo
 }
 
 #[test]
+fn shared_pop_credit_tracks_independent_lru_orders() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "fifo_shared_pop_ctrl_credit_invariant",
+        &["direct", "banked", "four_ports"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn shared_pop_credit_tracks_reads_and_deallocations() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "fifo_shared_pop_ctrl_credit_ext_arbiter_invariant",

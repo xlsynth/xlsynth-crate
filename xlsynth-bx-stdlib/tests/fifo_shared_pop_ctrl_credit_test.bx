@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_shared_pop_ctrl_credit_block::br_fifo_shared_pop_ctrl_credit;
+
+#[test]
+block lru_among_funded_heads() {
+    reg valid: u3;
+    reg head: u3[3];
+    reg reserve: u1;
+    reg returned: u3;
+    reg data: u8;
+    let p = br_fifo_shared_pop_ctrl_credit<1, 3, 8, 8, 1, false, 0>(
+        valid, head, !valid, false, returned, [1, 1, 1], [reserve, 0, 0], valid != 0, [data]);
+    let issue = (p.head_ready, p.data_ram_rd_addr_valid, p.data_ram_rd_addr);
+    let pop = (p.pop_valid, p.pop_fifo_id, p.pop_data);
+    valid := 0;
+    head := [4, 3, 6];
+    returned := 0;
+    reserve := 0;
+    data := 0;
+    tick!(rst: true);
+
+    // Withhold FIFO zero's credit. Serving one leaves zero ahead of two.
+    valid := 0b111;
+    reserve := 1;
+    data := 0x33;
+    assert_eq(p.credit_available_pop, [0, 1, 1]);
+    assert_eq(issue, (0b010, 1, [3]));
+    assert_eq(pop, (1, [1], [0x33]));
+    tick!();
+
+    // Round robin would choose two here.
+    head := [4, 2, 6];
+    reserve := 0;
+    data := 0x44;
+    assert_eq(issue, (0b001, 1, [4]));
+    assert_eq(pop, (1, [0], [0x44]));
+    tick!();
+
+    // Zero is funded again, but two has waited longer.
+    head := [5, 2, 6];
+    returned := 0b001;
+    data := 0x66;
+    assert_eq(p.credit_available_pop, [1, 0, 1]);
+    assert_eq(issue, (0b100, 1, [6]));
+    assert_eq(pop, (1, [2], [0x66]));
+    tick!();
+
+    // One wins on the very cycle its credit comes back.
+    head := [5, 2, 7];
+    returned := 0b010;
+    data := 0x22;
+    assert_eq((p.credit_count_pop, p.credit_available_pop), ([1, 0, 0], [1, 1, 0]));
+    assert_eq(issue, (0b010, 1, [2]));
+    assert_eq((p.dealloc_valid, p.dealloc_entry_id), (0b010, [5, 2, 7]));
+    assert_eq(pop, (1, [1], [0x22]));
+}
+
+#[test]
+block independent_bank_priorities_and_resets() {
+    reg valid: u3;
+    reg head: u4[3];
+    reg peer: bool;
+    reg response: u2;
+    reg data: u8[2];
+    let p = br_fifo_shared_pop_ctrl_credit<2, 3, 16, 8, 3, true, 1>(
+        valid, head, !valid, peer, 0, [3, 3, 3], [0, 0, 0], response, data);
+    let issue = (p.head_ready, p.data_ram_rd_addr_valid, p.data_ram_rd_addr);
+    let freed = (p.dealloc_valid, p.dealloc_entry_id);
+    valid := 0;
+    head := [2, 4, 1];
+    peer := false;
+    response := 0;
+    data := [0, 0];
+    tick!(rst: true);
+
+    // Only the even bank serves zero. The idle odd bank is ready for two.
+    valid := 0b011;
+    assert_eq(issue, (0b101, 0b01, [2, 0]));
+    tick!();
+
+    // Zero moves to the odd bank and beats two despite just winning on even.
+    valid := 0b111;
+    head := [3, 4, 1];
+    response := 0b01;
+    data := [0x22, 0];
+    assert_eq(issue, (0b011, 0b11, [4, 3]));
+    assert_eq(freed, (0b001, [2, 0, 0]));
+    assert_eq((p.pop_valid, p.pop_fifo_id[0]), (0b01, 0));
+    tick!();
+
+    // Peer reset leaves the odd order 1, 2, 0 and both returns live until
+    // the edge. The RAM discards the new read at reset.
+    head := [5, 7, 1];
+    peer := true;
+    response := 0b11;
+    data := [0x44, 0x33];
+    assert_eq(p.pop_sender_in_reset, false);
+    assert_eq(issue, (0b010, 0b10, [0, 7]));
+    assert_eq(freed, (0b011, [3, 4, 0]));
+    assert_eq((p.pop_valid, p.pop_fifo_id, p.pop_data), (0b11, [1, 0], [0x44, 0x33]));
+    tick!();
+    peer := false;
+    response := 0;
+    head := [5, 9, 1];
+    assert_eq((p.credit_count_pop, p.dealloc_valid), ([3, 3, 3], 0));
+    assert_eq(issue, (0b001, 0b10, [0, 5]));
+    tick!();
+
+    // Local reset also restores 0, 1, 2 rather than advancing to 2, 0, 1.
+    head := [11, 9, 1];
+    response := 0b10;
+    data := [0, 0x55];
+    assert_eq(issue, (0b010, 0b10, [0, 9]));
+    assert_eq((p.pop_valid, p.pop_fifo_id[1]), (0b10, 0));
+    tick!(rst: true);
+    response := 0;
+    head := [11, 13, 1];
+    assert_eq((p.credit_count_pop, p.dealloc_valid), ([3, 3, 3], 0));
+    assert_eq(issue, (0b001, 0b10, [0, 11]));
+}
