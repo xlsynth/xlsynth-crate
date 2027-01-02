@@ -32,11 +32,12 @@ use crate::infer_literal::{
     minimum_type, projected_type_compatible, unify_inferred_members,
 };
 use crate::parser::{character_or_bool_digits, explicit_width_hint};
+use crate::scoped_bindings::ScopedBindings;
 mod binding_inference;
 mod builtin_arrays;
 mod builtin_calls;
 mod builtin_types;
-pub(crate) use builtin_calls::{BUILTIN_PREFIX, is_call_builtin};
+pub(crate) use builtin_calls::BUILTIN_PREFIX;
 mod callables;
 mod counted_for;
 mod enums;
@@ -49,6 +50,7 @@ mod imported_parametrics;
 mod locals;
 mod map;
 mod match_patterns;
+mod module_bindings;
 mod module_constants;
 mod observations;
 mod scope;
@@ -83,6 +85,8 @@ use function_specializations::{
 use generic_blocks::{Bindings, BlockPortTypes, TypeArgument};
 use locals::LocalBinding;
 pub(crate) use locals::LocalBindings;
+use module_bindings::ModuleBinding;
+pub(crate) use module_bindings::is_call_builtin;
 use module_constants::ModuleDimensions;
 use observations::{AnalysisContext, BindingTypes, CheckObservations};
 
@@ -920,9 +924,8 @@ struct Declarations<'a> {
     /// A compile-time declaration, register reset, or unrolled iterable
     /// instantiated a callee whose body may have no hardware users.
     constexpr_instantiated_callee: Cell<bool>,
-    /// Clock requirements of all defined and external blocks, including
-    /// templates.
-    block_clocks: BTreeMap<&'a str, bool>,
+    /// One binding per declared name, shared by all bodies and specializations.
+    bindings: ScopedBindings<ModuleBinding>,
     zero_uses: Option<&'a BTreeMap<String, String>>,
     positions: BTreeMap<&'a str, usize>,
     /// Method targets become known after lexical declaration-order checking.
@@ -995,15 +998,6 @@ impl Declarations<'_> {
             .unwrap_or_else(|| crate::bx_import::zero_binding(owner))
     }
 
-    fn is_block(&self, name: &str) -> bool {
-        self.block_clocks.contains_key(name)
-            || self.blocks.contains_key(name)
-            || self.templates.contains_key(name)
-    }
-
-    fn declares_function(&self, name: &str) -> bool {
-        self.functions.contains_key(name) || self.value_template_callbacks.contains_key(name)
-    }
     /// Qualified imports are visible from their use binding; qualified
     /// externs are introduced by their full source name.
     fn visible(&self, name: &str, at: Option<usize>) -> bool {
@@ -1846,6 +1840,15 @@ struct TypeShape {
 }
 
 impl<'a> Declarations<'a> {
+    /// An AST without a position for this function cannot rely on a
+    /// visibility cutoff. Introduce its name with the completed signature.
+    fn publish_unpositioned_function(&mut self, name: &str) {
+        if !self.positions.contains_key(name) {
+            self.bindings
+                .insert(name.to_owned(), ModuleBinding::Function);
+        }
+    }
+
     /// Resolve and validate each function signature before checking call sites.
     fn add_function(
         &mut self,
@@ -1858,7 +1861,9 @@ impl<'a> Declarations<'a> {
         if let Some(f) = local
             && f.has_inferred_parametrics()
         {
-            return self.add_value_template(f, types.structs);
+            self.add_value_template(f, types.structs)?;
+            self.publish_unpositioned_function(name);
+            return Ok(());
         }
         let mut names = BTreeSet::new();
         let mut callback_params = Vec::new();
@@ -1886,9 +1891,6 @@ impl<'a> Declarations<'a> {
                     result: resolve(&callback.result)?,
                 });
                 declare(&mut names, &callback.name)?;
-            }
-            if !callback_params.is_empty() {
-                self.function_templates.insert(name, function);
             }
         }
         let mut dimensions = self.module_dimensions(name);
@@ -1939,6 +1941,14 @@ impl<'a> Declarations<'a> {
                 public: local.is_some_and(|f| f.public),
             },
         );
+        // Specializing a callback template requires its complete interface,
+        // even if a programmatic module omitted the declaration's position.
+        if let Some(function) = local
+            && !function.callback_params.is_empty()
+        {
+            self.function_templates.insert(name, function);
+        }
+        self.publish_unpositioned_function(name);
         Ok(())
     }
 
@@ -2669,11 +2679,11 @@ fn check_sources_impl(
     };
     let linked = imports.libraries.as_ref();
     let module = linked.map_or(root, |l| &l.module);
-    let mut names = BTreeSet::new();
+    let mut uses = BTreeSet::new();
     for (i, path) in module.uses.iter().enumerate() {
         let leaf = path.binding().ok_or("empty DSLX use path")?;
         let name = linked.map_or(leaf, |l| l.dslx_bindings[i].as_str());
-        if !names.insert(name.to_owned()) {
+        if !uses.insert(name) {
             return Err(CheckFailure::declaration(
                 name,
                 format!("duplicate use binding '{name}'"),
@@ -2682,7 +2692,7 @@ fn check_sources_impl(
     }
     for f in &module.externs {
         if let Some((qualifier, _)) = f.name.split_once("::")
-            && names.contains(qualifier)
+            && uses.contains(qualifier)
         {
             return Err(CheckFailure::declaration(
                 &f.name,
@@ -2693,8 +2703,12 @@ fn check_sources_impl(
             ));
         }
     }
+    // Reserve every spelling for duplicate checks and generated names.
+    // A non-recursive type enters the scope only after its definition.
+    let mut names: BTreeSet<_> = uses.iter().map(|&name| name.to_owned()).collect();
     let mut declare_item =
         |name: &str| declare(&mut names, name).map_err(|e| CheckFailure::declaration(name, e));
+    let mut bindings = ScopedBindings::default();
     for constant in &module.constants {
         let source_name = constant.name.as_str();
         let name = linked
@@ -2713,6 +2727,7 @@ fn check_sources_impl(
             ));
         }
         declare_item(source_name)?;
+        bindings.insert(source_name.to_owned(), ModuleBinding::Constant);
     }
     let mut session = imports.native_session;
     let Some(mut resolver) = ImportResolver::with_bindings(
@@ -2731,6 +2746,9 @@ fn check_sources_impl(
     }
     if let Some((capture, _)) = &import_check.captured_sources {
         resolver.capture_written_types(*capture);
+    }
+    for name in uses {
+        bindings.insert(name.to_owned(), ModuleBinding::import(name, &resolver)?);
     }
     let mut structs = StructTable::default();
     for alias in &module.type_aliases {
@@ -2756,6 +2774,9 @@ fn check_sources_impl(
     }
     for def in &module.structs {
         declare_item(&def.name)?;
+        if def.is_parametric() {
+            bindings.insert(def.name.clone(), ModuleBinding::Struct { parametric: true });
+        }
         if def.name.contains("::") {
             return Err(CheckFailure::declaration(
                 &def.name,
@@ -2811,17 +2832,7 @@ fn check_sources_impl(
                 .tests
                 .iter()
                 .any(|t| t.kind == crate::ast::TestKind::Function),
-        block_clocks: module
-            .blocks
-            .iter()
-            .map(|b| (b.name.as_str(), b.clock.is_some()))
-            .chain(
-                module
-                    .extern_blocks
-                    .iter()
-                    .map(|b| (b.name.as_str(), b.clock.is_some())),
-            )
-            .collect(),
+        bindings,
         zero_uses: linked.map(|l| &l.zero_uses),
         ordered_modules: linked
             .into_iter()
@@ -2856,11 +2867,27 @@ fn check_sources_impl(
                 .map(|(i, name)| (name, i + 1)),
         );
     }
+    // Source allowances inspect the entire module. Only functions with
+    // known positions can keep their forward bindings after that pass.
+    let before_functions = declarations.bindings.mark();
+    let mut declare_function = |name: &str| -> Result<(), CheckFailure> {
+        declare_item(name)?;
+        if declarations.positions.contains_key(name) {
+            declarations
+                .bindings
+                .insert(name.to_owned(), ModuleBinding::Function);
+        } else {
+            declarations
+                .bindings
+                .bind(name.to_owned(), ModuleBinding::Function);
+        }
+        Ok(())
+    };
     for f in &module.externs {
-        declare_item(&f.name)?;
+        declare_function(&f.name)?;
     }
     for f in &module.functions {
-        declare_item(&f.name)?;
+        declare_function(&f.name)?;
         if f.name.contains("::") {
             return Err(CheckFailure::declaration(
                 &f.name,
@@ -2880,6 +2907,12 @@ fn check_sources_impl(
         )
     {
         declare_item(name)?;
+        declarations.bindings.insert(
+            name.clone(),
+            ModuleBinding::Block {
+                clocked: clock.is_some(),
+            },
+        );
         if clock.is_none() && reset.is_some() {
             return Err(CheckFailure::declaration(
                 name,
@@ -2887,7 +2920,8 @@ fn check_sources_impl(
             ));
         }
     }
-    source_patterns::check_source_allowances(module, tests.is_some(), &declarations, &resolver)?;
+    source_patterns::check_source_allowances(module, tests.is_some(), &declarations)?;
+    declarations.bindings.restore(before_functions);
     let mut harness_names = Vec::new();
     let mut invariant_harnesses = Vec::new();
     if let Some(suite) = &mut tests {
@@ -4738,7 +4772,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         self.reject_type_parameter_value(target)?;
         if let Some(parent) = self.clockless_block
-            && self.decls.block_clocks.get(target) == Some(&true)
+            && matches!(
+                self.decls.bindings.get(target),
+                Some(ModuleBinding::Block { clocked: true })
+            )
         {
             return Err(self.clock_error(
                 parent,
@@ -7464,39 +7501,47 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             ));
         }
         self.reject_type_parameter_value(name)?;
-        if self.is_builtin_map(name, |target| self.has_local_name(target))? {
-            let args = match expr {
-                Expr::MapBeforeUse { builtin_args, .. } => builtin_args
-                    .as_deref()
-                    .ok_or("invalid operand syntax for the built-in map")?,
-                _ => args,
-            };
-            return self.with_dslx_value_context(|checker| checker.named_array_map(expr, args));
-        }
-        if let Some(builtin) = name.strip_prefix(BUILTIN_PREFIX)
-            && is_call_builtin(builtin)
-        {
-            return self.builtin_call(builtin, args, expected);
-        }
-        let visible = self.decls.visible(name, self.function_position);
-        if !visible {
-            if is_call_builtin(name) {
-                return self.builtin_call(name, args, expected);
+        let binding = self.module_binding(name);
+        let spelling = module_bindings::spelling(name);
+        match binding {
+            Some(ModuleBinding::Builtin("map")) => {
+                let args = match expr {
+                    Expr::MapBeforeUse { builtin_args, .. } => builtin_args
+                        .as_deref()
+                        .ok_or("invalid operand syntax for the built-in map")?,
+                    _ => args,
+                };
+                return self.with_dslx_value_context(|checker| checker.named_array_map(expr, args));
             }
-            return Err(format!("function '{name}' is declared later in the module"));
+            Some(ModuleBinding::Builtin(builtin)) => {
+                return self.builtin_call(builtin, args, expected);
+            }
+            Some(ModuleBinding::Block { .. }) => return Err(self.block_in_value_error(name)),
+            Some(ModuleBinding::Enum) => {
+                return Err(format!("enum '{name}' cannot be called as a function"));
+            }
+            Some(ModuleBinding::Alias) => {
+                return Err(format!(
+                    "type alias '{spelling}' cannot be called as a function"
+                ));
+            }
+            Some(ModuleBinding::Struct { .. }) if is_call_builtin(spelling) => {
+                return Err(format!(
+                    "struct '{spelling}' cannot be called as a function"
+                ));
+            }
+            None if self.warning_owner != Some(name)
+                && !self.decls.visible(name, self.function_position) =>
+            {
+                return Err(format!("function '{name}' is declared later in the module"));
+            }
+            _ => { /* Check the signature or diagnose a missing function below. */ }
         }
-        let visible_value = self
-            .decls
-            .visible(name, self.function_position.or(self.block_position));
-        let spelling = crate::bx_import::library_item(name).map_or(name, |(_, item)| item);
-        if visible
+        if matches!(binding, Some(ModuleBinding::Import { .. }))
             && let Some((subject, function)) =
                 lookup_use(name, self.resolver, |binding| self.has_local_name(binding))?
         {
             if is_call_builtin(spelling) && self.resolver.has_public_type(&subject, &function) {
-                if !visible_value {
-                    return self.builtin_call(spelling, args, expected);
-                }
                 let kind = if self.resolver.is_enum_type(&subject, &function) {
                     "enum"
                 } else if self.resolver.is_struct_type(&subject, &function) {
@@ -7529,28 +7574,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.structs.update_imports(self.resolver)?;
             self.structs.validate_type(&ty)?;
             return Ok((ty, K::ImportedCall { id, args }));
-        }
-        if visible && self.decls.is_block(name) {
-            return Err(self.block_in_value_error(name));
-        }
-        if visible_value && self.structs.enums.contains_key(name) {
-            return Err(format!("enum '{name}' cannot be called as a function"));
-        }
-        if visible_value && self.decls.type_aliases.contains_key(name) {
-            return Err(format!(
-                "type alias '{spelling}' cannot be called as a function"
-            ));
-        }
-        if visible_value
-            && is_call_builtin(spelling)
-            && (self.structs.indices.contains_key(name) || self.structs.template(name).is_some())
-        {
-            return Err(format!(
-                "struct '{spelling}' cannot be called as a function"
-            ));
-        }
-        if is_call_builtin(name) && !self.decls.declares_function(name) {
-            return self.builtin_call(name, args, expected);
         }
         if self.decls.value_template_callbacks.contains_key(name) {
             return self.parametric_call(expr, name, &[], args, expected);

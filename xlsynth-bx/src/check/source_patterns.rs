@@ -2,10 +2,7 @@
 
 //! Check lexical source rules before specialization and folding erase bindings.
 
-use super::{
-    BUILTIN_PREFIX, CheckFailure, Declarations, ImportResolver, MAX_ELABORATION_DEPTH,
-    MAX_TYPE_SIZE,
-};
+use super::{CheckFailure, Declarations, MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE, ModuleBinding};
 use crate::ast::SourceNode::{Annotation, Expression, Statement, TestStatement};
 use crate::ast::{
     Block, CallParametricRef, Expr, Function, MatchArm, MatchPattern, Module, Param,
@@ -140,10 +137,7 @@ pub(super) fn check_source_allowances(
     module: &Module,
     include_tests: bool,
     decls: &Declarations<'_>,
-    resolver: &ImportResolver,
 ) -> Result<(), CheckFailure> {
-    let has_array_size_fn = module.functions.iter().any(|f| f.name == "array_size")
-        || module.externs.iter().any(|f| f.name == "array_size");
     visit_declarations(module, include_tests, |owner, region, roots| {
         let (kind, name, callbacks) = match owner {
             Owner::Block(b) => ("block", b.name.as_str(), b.callback_params.as_slice()),
@@ -182,22 +176,16 @@ pub(super) fn check_source_allowances(
                 )
             }
         };
-        // Mirror function_call: a block body can see later functions, but
-        // a later type (including a linked DSLX use) leaves the builtin
-        // visible.
         let builtin = |callee: &str| {
             if shadowed {
                 return false;
             }
-            if !decls.visible(callee, at) {
-                return callee == "array_size";
-            }
-            match resolver.lookup(callee) {
-                Ok(Some((subject, member))) => {
-                    !decls.visible(callee, position) && resolver.has_public_type(&subject, &member)
-                }
-                Ok(None) => callee == "array_size" && !has_array_size_fn,
-                Err(_) => false, // Leave invalid use bindings to ordinary name resolution.
+            match decls.module_binding(callee, at, position) {
+                Some(ModuleBinding::Builtin("array_size")) => true,
+                Some(ModuleBinding::Function | ModuleBinding::Import { .. }) => false,
+                // If a non-callable declaration has this name, diagnose the
+                // call itself before considering captures of its operand.
+                _ => callee == "array_size",
             }
         };
         let mut nodes = ScopedSourceNodes::default();
@@ -240,10 +228,7 @@ fn array_size_operand(expr: &Expr, builtin_visible: impl Fn(&str) -> bool) -> Op
     let [array] = args.as_slice() else {
         return None;
     };
-    let spelling = crate::bx_import::library_item(callee).map_or(callee.as_str(), |(_, name)| name);
-    (callee.strip_prefix(BUILTIN_PREFIX) == Some("array_size")
-        || spelling == "array_size" && builtin_visible(callee))
-    .then_some(array)
+    builtin_visible(callee).then_some(array)
 }
 
 /// Source roots for checking an AST, including procedural harnesses when

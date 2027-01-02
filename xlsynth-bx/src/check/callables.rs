@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use super::generic_blocks::TypeArgument;
 use super::{
-    BUILTIN_PREFIX, Bindings, BlockSpecializations, BodyChecker, BodyKind, CallbackFormal,
-    CallbackTarget, K, MAX_ELABORATION_DEPTH, Param, TypedExpr, compatible, source_type_nodes,
+    Bindings, BlockSpecializations, BodyChecker, BodyKind, CallbackFormal, CallbackTarget, K,
+    MAX_ELABORATION_DEPTH, ModuleBinding, Param, TypedExpr, compatible, source_type_nodes,
 };
 use crate::ast::{CallParametricKind, CallbackParam, Expr, Function, Type, align_call_parametrics};
 use crate::typed::UNBOUND_CALLBACK;
@@ -692,16 +692,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         name: &str,
         is_local: impl Fn(&str) -> bool,
     ) -> Result<MapCallee<'m>, String> {
-        let qualified_builtin = name.strip_prefix(BUILTIN_PREFIX);
-        let spelling = crate::bx_import::library_item(name).map_or(name, |(_, item)| item);
-        let builtin = MAP_BUILTINS
-            .into_iter()
-            .find(|&builtin| builtin == qualified_builtin.unwrap_or(spelling));
-        if qualified_builtin.is_some()
-            && let Some(builtin) = builtin
-        {
-            return Ok(MapCallee::Builtin(builtin));
-        }
         if let Some(index) = self.callback_index(name)
             && !is_local(name)
         {
@@ -715,44 +705,19 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 .map(MapCallee::Declaration);
         }
         let head = name.split_once("::").map_or(name, |(head, _)| head);
-        if let Some(&template) = self.decls.function_templates.get(name)
-            && template.has_inferred_parametrics()
-            && !is_local(head)
-            && self.callback_index(head).is_none()
-            && self.decls.visible(name, self.function_position)
-        {
+        if !is_local(head) && self.callback_index(head).is_none() {
             self.reject_type_parameter_value(head)?;
-            return Ok(MapCallee::ValueTemplate(template));
-        }
-        if let Some(builtin) = builtin
-            && !is_local(head)
-            && self.callback_index(head).is_none()
-        {
-            self.reject_type_parameter_value(head)?;
-            let visible = self
-                .decls
-                .visible(name, self.function_position.or(self.block_position));
-            // Blocks can call forward imports of functions. An imported type
-            // shadows the builtin only after its use is visible.
-            if !visible
-                && let Some((module, member)) = self.resolver.lookup_enum_prefix(name)?
-                && self.resolver.has_public_type(&module, &member)
-            {
-                return Ok(MapCallee::Builtin(builtin));
-            }
-            let visible_type = (self.structs.indices.contains_key(name)
-                || self.structs.template(name).is_some()
-                || self.structs.enums.contains_key(name)
-                || self.decls.type_aliases.contains_key(name))
-                && visible;
-            if spelling == name
-                && (!self.decls.visible(name, self.function_position)
-                    || (!self.decls.declares_function(name)
-                        && !self.decls.is_block(name)
-                        && !visible_type
-                        && self.resolver.lookup(name)?.is_none()))
-            {
-                return Ok(MapCallee::Builtin(builtin));
+            match self.module_binding(name) {
+                Some(ModuleBinding::Function)
+                    if let Some(&template) = self.decls.function_templates.get(name)
+                        && template.has_inferred_parametrics() =>
+                {
+                    return Ok(MapCallee::ValueTemplate(template));
+                }
+                Some(ModuleBinding::Builtin(builtin)) if MAP_BUILTINS.contains(&builtin) => {
+                    return Ok(MapCallee::Builtin(builtin));
+                }
+                _ => { /* Check the named declaration or diagnose the callback below. */ }
             }
         }
         self.callback_source(name, is_local)

@@ -29,7 +29,7 @@ impl<'m> BodyChecker<'_, 'm> {
         parametrics: &[Expr],
         is_local: impl FnOnce(&str) -> bool,
     ) -> Result<(), String> {
-        if !parametrics.is_empty() && self.is_builtin_map(name, is_local)? {
+        if !parametrics.is_empty() && self.is_builtin_map(name, is_local) {
             return Err(format!(
                 "builtin 'map' expects 0 parametric arguments, got {}",
                 parametrics.len()
@@ -71,7 +71,7 @@ impl<'m> BodyChecker<'_, 'm> {
         callback: &str,
         parametrics: &[Expr],
     ) -> Result<(Type, K), String> {
-        if !self.is_builtin_map(target, |target| self.has_local_name(target))? {
+        if !self.is_builtin_map(target, |target| self.has_local_name(target)) {
             return Err("this named map requires the built-in map".into());
         }
         self.named_map(expr, callback, parametrics, |checker| {

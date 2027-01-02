@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::super::{
-    BUILTIN_PREFIX, BodyChecker, BodyKind, MAX_TYPE_SIZE, generic_blocks::Bindings,
-    is_call_builtin, scope::LocalTypeAlias, value_parametrics::dimension_type,
+    BodyChecker, BodyKind, MAX_TYPE_SIZE, ModuleBinding, generic_blocks::Bindings,
+    scope::LocalTypeAlias, value_parametrics::dimension_type,
 };
 use super::{
     BindingInference, Declarations, Refinements, Term,
@@ -119,28 +119,27 @@ impl<'m> BindingInference<'_, 'm> {
         ty
     }
 
+    /// Resolve outer names at the same definition site as the body checker.
+    pub(super) fn module_binding(&self, name: &str) -> Option<ModuleBinding> {
+        self.decls
+            .module_binding(name, self.function_position, self.block_position)
+    }
+
     /// Permit calls the ordinary checker can resolve without registering a
     /// DSLX import or instantiating a BX template. It still performs normal
     /// declaration-order and builtin resolution during evaluation.
     fn can_probe_call(&self, name: &str) -> bool {
-        if let Some(builtin) = name.strip_prefix(BUILTIN_PREFIX) {
-            return is_call_builtin(builtin);
-        }
         if self.shadows_module(name) {
             return false;
         }
-        if !self.decls.visible(name, self.function_position) {
-            return is_call_builtin(name);
-        }
-        if self.decls.function_templates.contains_key(name)
-            || self.decls.value_template_callbacks.contains_key(name)
-            || !matches!(self.resolver.lookup(name), Ok(None))
-        {
-            return false;
-        }
-        match self.decls.functions.get(name) {
-            Some(function) => function.local && self.constant_functions.is_some(),
-            None => is_call_builtin(name),
+        match self.module_binding(name) {
+            Some(ModuleBinding::Builtin(name)) => name != "map",
+            Some(ModuleBinding::Function) => {
+                self.constant_functions.is_some()
+                    && !self.decls.function_templates.contains_key(name)
+                    && self.decls.functions.get(name).is_some_and(|f| f.local)
+            }
+            _ => false,
         }
     }
 
@@ -275,10 +274,10 @@ impl<'m> BindingInference<'_, 'm> {
             // Self. Only the intrinsic zero! avoids specializing a function.
             SourceNode::Expression(Expr::Zero {
                 ty: Type::Named(_), ..
-            }) => {
-                !self.decls.declares_function(&self.zero_binding)
-                    && matches!(self.resolver.lookup(&self.zero_binding), Ok(None))
-            }
+            }) => !matches!(
+                self.module_binding(&self.zero_binding),
+                Some(ModuleBinding::Function | ModuleBinding::Import { .. })
+            ),
             SourceNode::Expression(Expr::Struct { name, .. }) => self.resolved_record(name),
             SourceNode::Expression(Expr::TypeBuiltin { name, .. }) => name != "to_bits",
             SourceNode::Annotation(Type::Named(name)) => {
