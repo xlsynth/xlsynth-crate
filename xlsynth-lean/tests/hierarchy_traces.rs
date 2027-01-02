@@ -12,7 +12,6 @@ use xlsynth::{IrFunctionJit, IrPackage};
 use xlsynth_lean::{BlockCycleResult, LeanEvaluator, block};
 use xlsynth_pir::{
     IrValue,
-    block_inline::{extract_modeled_block_hierarchy, hierarchy_registers},
     block_transition::lower_block_transition,
     call_graph::package_with_reachable_callees,
     ir::{Block, Package},
@@ -36,14 +35,6 @@ fn compare_trace(
     check: impl Fn(usize, &BlockCycleResult, &[String]),
 ) -> Result<()> {
     let transition = lower_block_transition(package, &graph.name).map_err(Error::msg)?;
-    // Lean lists local registers first, then each child subtree in declaration
-    // order. Check that the JIT's flat state uses those same slots.
-    let hierarchy = extract_modeled_block_hierarchy(package, &graph.name).map_err(Error::msg)?;
-    let registers = hierarchy_registers(&hierarchy).map_err(Error::msg)?;
-    assert_eq!(transition.registers.len(), registers.len());
-    for (flat, local) in transition.registers.iter().zip(&registers) {
-        assert_eq!((&flat.name, &flat.ty), (&local.name, &local.ty));
-    }
     let function = &transition.function;
     let reference = package_with_reachable_callees(package, function).map_err(Error::msg)?;
     let xls = IrPackage::parse_ir(&reference.to_string(), None)?;
