@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use credit_receiver::credit_width;
+use credit_sender_vc_block::br_credit_sender_vc;
+use credit_sender_vc_contract::model;
+
+// Either reset reloads every balance. Only local rst clears pending valid
+// and is reported to the receiver, directly or one cycle later.
+block check<N: u32, W: u32, M: u32, P: u32>
+    (clk, rst, eligible: bits[N], grant: bits[N], valid: bits[N], data: bits[W][N], peer: bool,
+     returned: bits[credit_width(P)][N], initial: bits[credit_width(M)][N],
+     reserve: bits[credit_width(M)][N]) -> bool {
+    let live = br_credit_sender_vc<N, W, M, P, false>(
+        eligible, grant, valid, data, peer, returned, initial, reserve);
+    let delayed = br_credit_sender_vc<N, W, M, P, true>(
+        eligible, grant, valid, data, peer, returned, initial, reserve);
+
+    // Use the registered sender's own before-state to predict an enabled
+    // data write even on the first reset edge, before the balances agree.
+    let (expected, next) = model<N, W, M, P>(
+        delayed.credit_count, eligible, grant, valid, data, returned, reserve);
+    reg count: bits[credit_width(M)][N];
+    count := if rst || peer { initial } else { next };
+    let admission = live.credit_count == count && delayed.credit_count == count &&
+                    live.credit_available == expected.credit_available &&
+                    delayed.credit_available == expected.credit_available &&
+                    live.request == expected.request && delayed.request == expected.request &&
+                    live.push_ready == expected.push_ready && delayed.push_ready == expected.push_ready &&
+                    live.enable_priority_update && delayed.enable_priority_update;
+    let direct = live.pop_sender_in_reset == rst && live.pop_valid == expected.pop_valid &&
+                 live.pop_data == expected.pop_data && live.pop_vc == expected.pop_vc;
+
+    reg previous_reset: bool = true;
+    reg pending: bool = false;
+    reg word: bits[W];
+    reg tag: bits[ceillog2(N)];
+    previous_reset := false;
+    pending := expected.pop_valid;
+    word := if expected.pop_valid { expected.pop_data } else { delayed.pop_data };
+    tag := if expected.pop_valid { expected.pop_vc } else { delayed.pop_vc };
+    admission && direct && delayed.pop_sender_in_reset == previous_reset &&
+    delayed.pop_valid == pending && delayed.pop_data == word && delayed.pop_vc == tag
+}
+
+#[invariant]
+block two_vcs(clk, rst, eligible: u2, grant: u2, valid: u2, data: u1[2], peer: bool,
+              returned: u1[2], initial: u1[2], reserve: u1[2]) -> bool {
+    let ok = check<2, 1, 1, 1>(eligible, grant, valid, data, peer, returned, initial, reserve);
+    ok
+}
+
+#[invariant]
+block three_vcs(clk, rst, eligible: u3, grant: u3, valid: u3, data: u8[3], peer: bool,
+                returned: u2[3], initial: u3[3], reserve: u3[3]) -> bool {
+    let ok = check<3, 8, 5, 3>(eligible, grant, valid, data, peer, returned, initial, reserve);
+    ok
+}
+
+#[invariant]
+block four_vcs(clk, rst, eligible: u4, grant: u4, valid: u4, data: u64[4], peer: bool,
+               returned: u3[4], initial: u5[4], reserve: u5[4]) -> bool {
+    let ok = check<4, 64, 16, 4>(eligible, grant, valid, data, peer, returned, initial, reserve);
+    ok
+}

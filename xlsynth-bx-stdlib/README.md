@@ -70,6 +70,7 @@ Component names link to source files. Section headings link to the corresponding
 
 - [`br_credit_counter`](modules/credit_counter_block.bx) — Tracks the balance and reports how many credits remain after withholding.
 - [`br_credit_sender`](modules/credit_sender_block.bx) — Admits ready/valid inputs against a shared credit balance.
+- [`br_credit_sender_vc`](modules/credit_sender_vc_block.bx) — Shares one output among independently credited virtual channels using an external arbiter.
 - [`br_credit_receiver`](modules/credit_receiver_block.bx) — Forwards incoming words and releases credits as buffer space becomes available.
 
 ### [FIFOs](BEDROCK.md#fifos)

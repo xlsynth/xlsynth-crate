@@ -641,6 +641,15 @@ fn credit_sender_admission_and_accounting_prove() {
 }
 
 #[test]
+fn credit_sender_vc_admission_and_routing_prove() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("credit_sender_vc_contract.x"),
+        &[xlsynth_bx_stdlib::modules_dir(), &tests],
+    );
+}
+
+#[test]
 fn credit_receiver_transitions_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/credit_receiver_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(&path, &[xlsynth_bx_stdlib::modules_dir()]);

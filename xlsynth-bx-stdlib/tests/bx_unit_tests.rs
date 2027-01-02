@@ -125,6 +125,11 @@ fn credit_sender_grant_and_reset_timing() -> Result<(), Box<dyn std::error::Erro
 }
 
 #[test]
+fn credit_sender_vc_drives_external_arbiters() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests("credit_sender_vc_test")
+}
+
+#[test]
 fn credit_receiver_delays_sender_outputs() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests("credit_receiver_test")
 }

@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_fixed::can_grant;
+use arb_rr::{arb_rr_init, transfer_with_can_grant};
+use credit_sender_vc_block::{Output, br_credit_sender_vc};
+
+// The sender supplies the funded requests, not the raw valid mask.
+block fixed(clk, valid: u2, returned: u1[2]) -> Output<2, 1, 1> {
+    let request: u2;
+    let eligible = can_grant(request);
+    let p = br_credit_sender_vc(
+        eligible, request & eligible, valid, [1, 0], false, returned, [1, 1], [0, 0]);
+    request = p.request;
+    p
+}
+
+#[test]
+block idle_ready_and_immediate_return() {
+    reg valid: u2;
+    reg returned: u1[2];
+    let p = fixed(valid, returned);
+    let admission = (p.request, p.push_ready, p.enable_priority_update);
+    let pop = (p.pop_valid, p.pop_vc, p.pop_data);
+    valid := 0;
+    returned := [0, 0];
+    tick!(rst: true);
+    assert_eq(admission, (0, 0b11, true));
+    assert_eq(pop, (false, 0, 0));
+    valid := 0b11;
+    assert_eq(admission, (0b11, 0b01, true));
+    assert_eq(pop, (true, 0, 1));
+    tick!();
+
+    // VC zero stays valid but cannot compete again until it has credit.
+    assert_eq(p.credit_count, [0, 1]);
+    assert_eq(admission, (0b10, 0b10, true));
+    assert_eq(pop, (true, 1, 0));
+    tick!();
+    valid := 0b01;
+    assert_eq(admission, (0, 0, true));
+    assert_eq(p.pop_valid, false);
+    returned := [1, 1];
+    assert_eq((p.credit_count, p.credit_available), ([0, 0], [1, 1]));
+    assert_eq(admission, (0b01, 0b01, true));
+    assert_eq(pop, (true, 0, 1));
+    tick!();
+    valid := 0;
+    returned := [1, 0];
+    assert_eq(p.credit_count, [0, 1]);
+    tick!();
+    returned := [0, 0];
+    assert_eq(p.credit_count, [1, 1]);
+}
+
+block round_robin(clk, valid: u3, peer: bool, returned: u2[3], initial: u3[3]) -> Output<3, 8, 5> {
+    reg last: u3 = arb_rr_init<3>();
+    let request: u3;
+    let advance: bool;
+    let (eligible, grant, next) = transfer_with_can_grant(last, advance, request);
+    let p = br_credit_sender_vc<3, 8, 5, 2, true>(
+        eligible, grant, valid, [0xa0, 0xb1, 0xc2], peer, returned, initial, [0, 1, 0]);
+    request = p.request;
+    advance = p.enable_priority_update;
+    last := next;
+    p
+}
+
+#[test]
+block registered_winner_and_reset() {
+    reg valid: u3;
+    reg peer: bool;
+    reg returned: u2[3];
+    reg initial: u3[3];
+    let p = round_robin(valid, peer, returned, initial);
+    let admission = (p.request, p.push_ready);
+    let pop = (p.pop_sender_in_reset, p.pop_valid, p.pop_vc, p.pop_data);
+    valid := 0;
+    peer := false;
+    returned := [0, 0, 0];
+    initial := [2, 1, 3];
+    tick!(rst: true);
+
+    // VC one's only credit is withheld. Two returns let it win the next turn.
+    valid := 0b111;
+    assert_eq((p.pop_sender_in_reset, p.pop_valid), (true, false));
+    assert_eq(p.credit_available, [2, 0, 3]);
+    assert_eq(admission, (0b101, 0b001));
+    tick!();
+    returned := [0, 2, 0];
+    assert_eq((p.credit_count, p.credit_available), ([1, 1, 3], [1, 2, 3]));
+    assert_eq(admission, (0b111, 0b010));
+    assert_eq(pop, (false, true, 0, 0xa0));
+    tick!();
+
+    // Peer reset reloads the balances but lets VC two through the pop stage.
+    peer := true;
+    initial := [3, 4, 1];
+    returned := [0, 0, 0];
+    assert_eq(p.credit_count, [1, 2, 3]);
+    assert_eq(admission, (0b111, 0b100));
+    assert_eq(pop, (false, true, 1, 0xb1));
+    tick!();
+    peer := false;
+    valid := 0b011;
+    assert_eq(p.credit_count, [3, 4, 1]);
+    assert_eq(admission, (0b011, 0b001));
+    assert_eq(pop, (false, true, 2, 0xc2));
+    tick!();
+
+    // Local reset clears valid, but the live winner still clocks data and tag.
+    valid := 0b010;
+    initial := [4, 5, 3];
+    assert_eq(admission, (0b010, 0b010));
+    assert_eq(pop, (false, true, 0, 0xa0));
+    tick!(rst: true);
+    valid := 0;
+    assert_eq(p.credit_count, [4, 5, 3]);
+    assert_eq(pop, (true, false, 1, 0xb1));
+    tick!();
+    assert_eq(pop, (false, false, 1, 0xb1));
+}

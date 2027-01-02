@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use credit_receiver::credit_width;
+use credit_sender_vc::transfer;
+use delay_block::br_delay_nr;
+use delay_valid_block::br_delay_valid;
+
+// Each virtual channel has a separate balance. Only the pop link is shared.
+pub struct Output<N: u32, W: u32, MAX_CREDIT: u32> {
+    request: bits[N],
+    enable_priority_update: bool,
+    push_ready: bits[N],
+    pop_sender_in_reset: bool,
+    pop_valid: bool,
+    pop_data: bits[W],
+    pop_vc: bits[ceillog2(N)],
+    credit_count: bits[credit_width(MAX_CREDIT)][N],
+    credit_available: bits[credit_width(MAX_CREDIT)][N],
+}
+
+// Either reset reloads the live initial balances at the edge without gating
+// requests or ready. Only local rst is echoed and clears registered pop_valid.
+// The optional data and VC registers capture on live valid even during reset.
+pub block br_credit_sender_vc
+    <N: u32 = {2}, W: u32 = {1}, MAX_CREDIT: u32 = {1}, POP_MAX: u32 = {1},
+     REGISTER_POP: bool = {false}>
+    (clk, rst, can_grant: bits[N], grant: bits[N], push_valid: bits[N], push_data: bits[W][N],
+     pop_receiver_in_reset: bool, pop_credit: bits[credit_width(POP_MAX)][N],
+     credit_initial: bits[credit_width(MAX_CREDIT)][N],
+     credit_withhold: bits[credit_width(MAX_CREDIT)][N]) -> Output<N, W, MAX_CREDIT> {
+    reg credit_count: bits[credit_width(MAX_CREDIT)][N];
+    let (live, next) = transfer<N, W, MAX_CREDIT, POP_MAX>(
+        credit_count, can_grant, grant, push_valid, push_data, pop_credit, credit_withhold);
+    credit_count := if rst || pop_receiver_in_reset { credit_initial } else { next };
+
+    let pop = br_delay_valid<{REGISTER_POP as u32}, {W + ceillog2(N)}>(
+        live.pop_valid, live.pop_data ++ live.pop_vc);
+    let echo = br_delay_nr<{REGISTER_POP as u32}, 1>(rst);
+    Output<N, W, MAX_CREDIT> {
+        request: live.request, enable_priority_update: live.enable_priority_update,
+        push_ready: live.push_ready, pop_sender_in_reset: echo.out, pop_valid: pop.out_valid,
+        pop_data: pop.out[ceillog2(N)+:bits[W]], pop_vc: pop.out as bits[ceillog2(N)],
+        credit_count, credit_available: live.credit_available,
+    }
+}

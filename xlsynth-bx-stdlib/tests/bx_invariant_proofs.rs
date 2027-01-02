@@ -224,6 +224,15 @@ fn credit_sender_spends_on_acceptance_and_delivers_each_word() -> Result<(), Box
 }
 
 #[test]
+fn credit_sender_vc_tracks_each_balance_and_the_shared_pop() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "credit_sender_vc_invariant",
+        &["two_vcs", "three_vcs", "four_vcs"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn credit_receiver_conserves_credits_and_forwards_all_flows() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "credit_receiver_invariant",
