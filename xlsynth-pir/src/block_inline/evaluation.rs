@@ -8,16 +8,13 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::{
-    InstanceBindings, append_instance_registers, extract_modeled_block_hierarchy, fixed_names,
-    instance_bindings, instance_dependencies, merge_inlined_reset, rewrite_register_payload,
-    uniquify_name,
+    InstanceBindings, extract_modeled_block_hierarchy, fixed_names, inline_instance_into_block,
+    instance_bindings, instance_dependencies, merge_inlined_reset, uniquify_name,
 };
 use crate::block_eval::BlockEvalField;
 use crate::block_field_projections::{materialize_selected_tuple_fields, schedule_with_helpers};
-use crate::ir::{
-    self, Block, Instantiation, Node, NodePayload, NodeRef, Package, PackageMember, Unop,
-};
-use crate::ir_utils::{get_sccs, remap_payload_with};
+use crate::ir::{self, Block, Instantiation, NodePayload, NodeRef, Package, PackageMember};
+use crate::ir_utils::get_sccs;
 
 /// A source node in an instance relative to the prepared block.
 #[derive(Clone, Debug)]
@@ -68,14 +65,7 @@ pub fn definition_paths(hierarchy: &Package) -> HashMap<&str, String> {
 
 /// Walk each definition once even when the instance tree has many replicas.
 pub(super) fn paths_from<'a>(package: &'a Package, top: &str) -> HashMap<&'a str, String> {
-    let blocks: HashMap<_, _> = package
-        .members
-        .iter()
-        .filter_map(|member| match member {
-            PackageMember::Block(block) => Some((block.name.as_str(), block)),
-            PackageMember::Function(_) => None,
-        })
-        .collect();
+    let blocks = super::index_blocks(package);
     let mut paths = HashMap::new();
     let mut pending = vec![(top, String::new())];
     while let Some((name, path)) = pending.pop() {
@@ -270,12 +260,7 @@ impl<'p> Definitions<'p> {
                     ));
                 }
                 if let Some(child_reset) = &child.reset {
-                    let index = child
-                        .block
-                        .input_ports()
-                        .position(|port| port == child_reset.port)
-                        .expect("verified or inferred reset input");
-                    let input = wires.inputs[index];
+                    let input = wires.input_for_port(child.block, child_reset.port)?;
                     let child_path = qualified(path, &site.name);
                     if let Err(reason) =
                         merge_inlined_reset(block, &mut reset, child_reset, input, &child_path)
@@ -368,7 +353,16 @@ impl<'p> Definitions<'p> {
                 result.retain(child, prepared, &mut names);
             } else {
                 let block = self.blocks[name].block;
-                let base = result.append(&child, block, &mut names, fresh_id)?;
+                let base = inline_instance_into_block(
+                    &mut result.block,
+                    block,
+                    child.bindings,
+                    child.parent_base,
+                    &child.path.replace('.', "__"),
+                    &mut names,
+                    fresh_id,
+                )?;
+                result.record_scope(block, &child.path);
                 self.enqueue_children(&mut pending, block, &child.path, base);
             }
         }
@@ -475,59 +469,6 @@ impl BlockInliningResult {
             path: child.path,
             registers: start..self.registers.len(),
         });
-    }
-
-    /// Replace one instance with a contiguous copy of its graph. The child
-    /// input and caller output are identities for observers. The other two
-    /// connection nodes keep their unit value for ordinary users.
-    fn append(
-        &mut self,
-        child: &Pending,
-        callee: &Block,
-        names: &mut HashMap<String, usize>,
-        fresh_id: &mut impl FnMut() -> usize,
-    ) -> Result<usize, String> {
-        let base = self.block.nodes.len() - 1;
-        let mapped = |node: NodeRef| NodeRef {
-            index: base + node.index,
-        };
-        let registers = append_instance_registers(
-            &mut self.block,
-            callee,
-            &child.path.replace('.', "__"),
-            names,
-        )?;
-        for node in callee.nodes.iter().skip(1) {
-            let payload = remap_payload_with(&node.payload, |(_, operand)| mapped(operand));
-            self.block.nodes.push(Node {
-                text_id: fresh_id(),
-                name: None,
-                ty: node.ty.clone(),
-                payload: rewrite_register_payload(payload, &registers),
-                pos: node.pos.clone(),
-            });
-        }
-        self.record_scope(callee, &child.path);
-        for (port, &input) in callee.input_ports().zip(&child.bindings.inputs) {
-            self.block
-                .get_node_mut(mapped(port))
-                .replace_payload(NodePayload::Unop(Unop::Identity, child.parent(input)));
-        }
-        for &node in &child.bindings.input_nodes {
-            self.block
-                .get_node_mut(child.parent(node))
-                .replace_payload(NodePayload::Tuple(Vec::new()));
-        }
-        for (port, &output) in callee.output_ports().zip(&child.bindings.outputs) {
-            let source = mapped(callee.output_value(port));
-            self.block
-                .get_node_mut(child.parent(output))
-                .replace_payload(NodePayload::Unop(Unop::Identity, source));
-            self.block
-                .get_node_mut(mapped(port))
-                .replace_payload(NodePayload::Tuple(Vec::new()));
-        }
-        Ok(base)
     }
 
     /// Project reads on apparent cycles before deciding which calls must

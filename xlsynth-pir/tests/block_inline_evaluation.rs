@@ -2,9 +2,11 @@
 
 use std::collections::HashSet;
 
+use xlsynth_pir::IrValue;
+use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit};
 use xlsynth_pir::block_inline::{
-    definition_paths, inline_all_for_evaluation, inline_for_evaluation, instance_bindings,
-    instance_dependencies,
+    definition_paths, inline_all_blocks_in_package, inline_all_for_evaluation,
+    inline_for_evaluation, instance_bindings, instance_dependencies,
 };
 use xlsynth_pir::ir::{NodePayload, PackageMember, Unop};
 use xlsynth_pir::ir_parser::Parser;
@@ -312,4 +314,79 @@ top block caller(x: bits[1], y: bits[1]) {
     let mut inputs = dependencies[right].clone();
     inputs.sort_by_key(|node| node.index);
     assert_eq!(inputs, call.inputs);
+}
+
+/// The child forwards its first output through another input. Both the
+/// internal output sink and the parent's input sink have ordinary unit users.
+#[test]
+fn forwarding_preserves_data_and_unit_users() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package forwarding
+block leaf(a: bits[1], b: bits[1], first: bits[1], pass: bits[1], tap: ((), bits[1])) {
+  a: bits[1] = input_port(name=a, id=1)
+  b: bits[1] = input_port(name=b, id=2)
+  inverted: bits[1] = not(a, id=3)
+  first: () = output_port(inverted, name=first, id=4)
+  pass: () = output_port(b, name=pass, id=5)
+  pair: ((), bits[1]) = tuple(pass, a, id=6)
+  tap: () = output_port(pair, name=tap, id=7)
+}
+top block top(x: bits[1], y: ((), ((), bits[1]), bits[1])) {
+  instantiation u(block=leaf, kind=block)
+  x: bits[1] = input_port(name=x, id=8)
+  first: bits[1] = instantiation_output(instantiation=u, port_name=first, id=9)
+  forwarded: bits[1] = instantiation_output(instantiation=u, port_name=pass, id=10)
+  tap: ((), bits[1]) = instantiation_output(instantiation=u, port_name=tap, id=11)
+  connect: () = instantiation_input(first, instantiation=u, port_name=b, id=12)
+  drive: () = instantiation_input(x, instantiation=u, port_name=a, id=13)
+  value: ((), ((), bits[1]), bits[1]) = tuple(connect, tap, forwarded, id=14)
+  y: () = output_port(value, name=y, id=15)
+}"#;
+    let original = Parser::new(ir).parse_and_verify_package()?;
+    let mut flat = original.clone();
+    inline_all_blocks_in_package(&mut flat)?;
+    verify_package(&flat)?;
+    for package in [&original, &flat] {
+        let evaluator = BlockEvaluator::prepare(package, "top")?;
+        let state = evaluator.initial_state(RegisterInit::AllZeros)?;
+        for x in [false, true] {
+            let cycle = evaluator.step(&state, &[IrValue::bool(x)])?;
+            let unit = IrValue::make_tuple(&[]);
+            let tap = IrValue::make_tuple(&[unit.clone(), IrValue::bool(x)]);
+            let expected = IrValue::make_tuple(&[unit, tap, IrValue::bool(!x)]);
+            assert_eq!(cycle.outputs, [expected]);
+        }
+    }
+    Ok(())
+}
+
+/// General flattening resolves chains of wires before propagating reset.
+/// Evaluation still checks the original wiring before it chooses any calls.
+#[test]
+fn sibling_forwarding_resolves_reset_after_flattening() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package forwarding
+block wire(x: bits[1], y: bits[1]) {
+  x: bits[1] = input_port(name=x, id=1)
+  y: () = output_port(x, name=y, id=2)
+}
+block leaf(clk: clock, clear: bits[1]) {
+  #![reset(port="clear", asynchronous=false, active_low=true)]
+  clear: bits[1] = input_port(name=clear, id=3)
+}
+top block main(clk: clock, rst_n: bits[1]) {
+  instantiation u(block=leaf, kind=block)
+  instantiation w(block=wire, kind=block)
+  rst_n: bits[1] = input_port(name=rst_n, id=4)
+  signal: bits[1] = instantiation_output(instantiation=w, port_name=y, id=5)
+  a: () = instantiation_input(rst_n, instantiation=w, port_name=x, id=6)
+  b: () = instantiation_input(signal, instantiation=u, port_name=clear, id=7)
+}"#;
+    let mut package = Parser::new(ir).parse_and_verify_package()?;
+    assert!(BlockEvaluator::prepare(&package, "main").is_err());
+    inline_all_blocks_in_package(&mut package)?;
+    verify_package(&package)?;
+    let block = package.get_top_block().ok_or("missing top")?;
+    let reset = block.reset.as_ref().ok_or("missing reset")?;
+    assert_eq!(block.port_name(reset.port), "rst_n");
+    assert!(reset.active_low);
+    Ok(())
 }

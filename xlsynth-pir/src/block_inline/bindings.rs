@@ -17,6 +17,17 @@ pub struct InstanceBindings {
     pub(super) input_nodes: Vec<NodeRef>,
 }
 
+impl InstanceBindings {
+    /// Find the parent value driving a particular child port, e.g. reset.
+    pub(super) fn input_for_port(&self, child: &Block, port: NodeRef) -> Result<NodeRef, String> {
+        child
+            .input_ports()
+            .zip(&self.inputs)
+            .find_map(|(p, &value)| (p == port).then_some(value))
+            .ok_or_else(|| format!("missing input port {} in '{}'", port.index, child.name))
+    }
+}
+
 /// Collect the connections once for each declaration in a verified block.
 /// The result is parallel to `block.instantiations`, including portless calls.
 pub fn instance_bindings<'a>(
@@ -37,11 +48,16 @@ pub fn instance_bindings<'a>(
             instantiation,
             port_name,
         } = &node.payload
+            && connections
+                .insert(
+                    (instantiation.as_str(), port_name.as_str()),
+                    NodeRef { index },
+                )
+                .is_some()
         {
-            connections.insert(
-                (instantiation.as_str(), port_name.as_str()),
-                NodeRef { index },
-            );
+            return Err(format!(
+                "duplicate connection for '{instantiation}.{port_name}'"
+            ));
         }
     }
     let mut instances = Vec::with_capacity(block.instantiations.len());
