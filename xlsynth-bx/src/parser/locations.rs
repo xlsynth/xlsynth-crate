@@ -391,6 +391,40 @@ impl<'s> Parser<'s> {
         self.record_local(id, id..self.pos, id, annotation);
     }
 
+    /// Capture parameter slots independently of bindings: a discard has a
+    /// position in the signature but does not introduce a name.
+    pub(super) fn value_parameters<T>(
+        &mut self,
+        mut parameter: impl FnMut(&mut Self) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        let mut names = Vec::new();
+        let params = self.list(")", |p| {
+            if let Some(id) = p.source_token(p.pos) {
+                names.push(id);
+            }
+            parameter(p)
+        })?;
+        if let Some(b) = &mut self.locations
+            && let Some(item) = b.current
+        {
+            b.map.value_parameters.insert(item, names);
+        }
+        Ok(params)
+    }
+
+    /// Keep only complete lists, keyed by the original file's token even
+    /// inside a re-lexed callback.
+    pub(super) fn record_call_arguments(
+        &mut self,
+        callee: usize,
+        spans: impl Iterator<Item = SourceSpan>,
+    ) {
+        if let Some(b) = &mut self.locations {
+            let id = b.token(self.tokens[callee]);
+            b.map.calls.insert(id, spans.collect());
+        }
+    }
+
     /// Only a method's receiver takes its type from the enclosing impl.
     /// A local named `self` follows the ordinary binding rules.
     pub(super) fn record_receiver(&mut self, id: usize) {

@@ -62,6 +62,12 @@ pub struct DefinitionTarget<F> {
     token: Option<usize>,
 }
 
+/// A written argument in the caller and its parameter in the defining file.
+pub struct CallArgument<F> {
+    pub span: SourceSpan,
+    pub parameter: DefinitionTarget<F>,
+}
+
 impl<F: SourceFile> DefinitionTarget<F> {
     pub fn file(&self) -> &Arc<F> {
         &self.file
@@ -261,6 +267,37 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
         self.resolve(file, name, 0)
     }
 
+    /// Pair value arguments with named parameters using the same target as
+    /// [Go to Definition](Self::definition_at). Discards consume a position
+    /// but supply no name. An unknown target, missing signature or mismatched
+    /// arity yields no answer, rather than a partial match.
+    pub fn call_arguments(
+        &mut self,
+        file: &Arc<P::File>,
+        callee: NameRef<'_>,
+    ) -> Option<Vec<CallArgument<P::File>>> {
+        let args = callee.argument_spans()?;
+        let target = self.definition_at(file, callee)?;
+        let source = target.file.bindings();
+        let params = target.name()?.value_parameters()?;
+        if args.len() != params.len() {
+            return None;
+        }
+        Some(
+            args.iter()
+                .zip(params)
+                .filter(|&(_, &id)| source.locations().word(source.text(), id) != "_")
+                .map(|(&span, &id)| CallArgument {
+                    span,
+                    parameter: DefinitionTarget {
+                        file: Arc::clone(&target.file),
+                        token: Some(id),
+                    },
+                })
+                .collect(),
+        )
+    }
+
     /// Find occurrences of the selected binding in one file and checking
     /// root, including its declaration when present in that file.
     pub fn references_in_file<'src>(
@@ -455,19 +492,36 @@ impl<'a, P: SourceProvider> SourceQueries<'a, P> {
         {
             return Some(target);
         }
-        match name.binding()? {
+        match name.lookup(/* resolve_imports= */ true)? {
             SourceBinding::DefinedHere(decl) => Some(DefinitionTarget {
                 file: Arc::clone(file),
                 token: Some(decl.name_token()),
             }),
-            SourceBinding::Imported { name, import } => {
-                let resolved = self.provider.resolve_import(file, name, import)?;
+            SourceBinding::Imported {
+                name: binding,
+                import,
+            } => {
+                let resolved = self.provider.resolve_import(file, binding, import)?;
+                let forward =
+                    !import.visible_at(name.span().start) && name.argument_spans().is_some();
+                if forward
+                    && !name
+                        .sees_forward_call(resolved.path.extension().is_some_and(|ext| ext == "bx"))
+                {
+                    return None;
+                }
                 let file = self.provider.load(&resolved.path)?;
                 let token = match resolved.member {
                     Some(member) => Some(file.bindings().global(&member)?.name_token()),
                     None => None,
                 };
-                Some(DefinitionTarget { file, token })
+                // A late import only displaces a builtin if the member is a
+                // callable visible here. Only the provider knows its dialect.
+                let target = DefinitionTarget { file, token };
+                if forward {
+                    target.name()?.value_parameters()?;
+                }
+                Some(target)
             }
             SourceBinding::MemberOf { receiver, method } => {
                 let owner = self.receiver(file, receiver, depth + 1)?;

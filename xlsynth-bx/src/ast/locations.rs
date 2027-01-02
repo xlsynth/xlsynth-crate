@@ -191,6 +191,12 @@ pub struct SourceMap {
     pub declarations: BTreeMap<usize, DeclarationSpans>,
     pub scopes: Vec<BindingScope>,
     pub names: BTreeMap<usize, NameSpans>,
+    /// Final callee token (including method selectors) to the byte spans of
+    /// written value arguments, excluding parametrics and the receiver.
+    pub calls: BTreeMap<usize, Vec<SourceSpan>>,
+    /// Callable declaration token to parameter name tokens in argument order.
+    /// Discards occupy slots; receivers, clocks and resets do not.
+    pub value_parameters: BTreeMap<usize, Vec<usize>>,
     /// Local use binding token to path components, including shared group
     /// prefixes but excluding any `as` alias.
     pub uses: BTreeMap<usize, Vec<usize>>,

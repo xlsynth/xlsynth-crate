@@ -126,6 +126,14 @@ impl<'src> DeclarationRef<'src> {
         &self.name.source.text[span.start..span.end]
     }
 
+    /// Until a callable's signature is complete the parser has recorded only
+    /// its name. A call in an unfinished return type is not in the body.
+    fn in_callable_body(self, occurrence: NameRef<'_>) -> bool {
+        self.spans.signature.end > self.name.span().end
+            && occurrence.span().start >= self.spans.signature.end
+            && self.spans.extent.contains(&occurrence.token)
+    }
+
     /// Includes ordinary adjacent comments as well as documentation.
     pub fn leading_comment(self) -> Option<&'src LeadingComment> {
         self.spans.leading_comment.as_deref()
@@ -458,6 +466,16 @@ impl SourceBindings {
             })
     }
 
+    /// Callee names with complete value argument lists, in source order.
+    /// Nested calls have their own entries.
+    pub fn calls(&self) -> impl Iterator<Item = NameRef<'_>> {
+        self.locations
+            .calls
+            .keys()
+            .filter(|&&id| !self.locations.is_unparsed(id))
+            .filter_map(|&id| self.name_for_token(id))
+    }
+
     fn word(&self, i: usize) -> &str {
         self.locations.word(&self.text, i)
     }
@@ -556,6 +574,22 @@ impl<'src> NameRef<'src> {
         self.token
     }
 
+    /// Byte ranges of the written value arguments if this is a complete call.
+    pub fn argument_spans(self) -> Option<&'src [SourceSpan]> {
+        let map = self.source.locations();
+        let args = map.calls.get(&self.token)?;
+        (!map.is_unparsed(self.token)).then_some(args)
+    }
+
+    /// Formal tokens in argument order, including any `_` slots.
+    pub(crate) fn value_parameters(self) -> Option<&'src [usize]> {
+        self.source
+            .locations
+            .value_parameters
+            .get(&self.token)
+            .map(Vec::as_slice)
+    }
+
     /// The struct or enum declaring this field, variant or method. For a
     /// method, this is the target type rather than the written impl.
     pub fn declaring_type(self) -> Option<Self> {
@@ -638,9 +672,44 @@ impl<'src> NameRef<'src> {
             .then(|| self.source.name(scope.name))
     }
 
+    /// A later function can shadow a builtin in a block body. In block and
+    /// extern signatures and struct fields only an already-linked BX member
+    /// can do so. Derive the region from the enclosing declaration, not the
+    /// call syntax: `rev(x)` and `rev<>(x)` have identical visibility.
+    pub(crate) fn sees_forward_call(self, linked_member: bool) -> bool {
+        let declarations = &self.source.locations.declarations;
+        let Some((&id, prev)) = declarations.range(..self.token).next_back() else {
+            return false;
+        };
+        // A preceding parameter, local or field points to its owning item.
+        let item = self.source.name(prev.parent.unwrap_or(id));
+        let Some(decl) = item
+            .declaration()
+            .filter(|d| d.extent().contains(&self.token))
+        else {
+            return false;
+        };
+        match decl.keyword() {
+            Some("extern") => linked_member,
+            Some("struct") => linked_member && self.span().start >= decl.spans.signature.end,
+            Some("block" | "invariant") => linked_member || decl.in_callable_body(self),
+            Some("test" | "quickcheck") => {
+                self.source.word(decl.extent().start) == "block"
+                    && (linked_member || decl.in_callable_body(self))
+            }
+            _ => false,
+        }
+    }
+
     /// Resolve this occurrence as far as the syntax of this file allows.
     /// An unknown or skipped selector must not bind to a same-spelled local.
     pub fn binding(self) -> Option<SourceBinding<'src>> {
+        self.lookup(/* resolve_imports= */ false)
+    }
+
+    /// A later import is only a candidate for a builtin call. Do not report
+    /// it as a reference unless the caller can check the imported declaration.
+    pub(crate) fn lookup(self, resolve_imports: bool) -> Option<SourceBinding<'src>> {
         let source = self.source;
         let map = &source.locations;
         let i = self.token;
@@ -701,15 +770,35 @@ impl<'src> NameRef<'src> {
             return Some(SourceBinding::DefinedHere(local));
         }
         let name = self.text();
+        let builtin_call =
+            map.calls.contains_key(&i) && (name == "map" || crate::check::is_call_builtin(name));
         if let Some(global) = source.global(name) {
+            if builtin_call {
+                let decl = global.declaration()?;
+                if i < decl.extent().end {
+                    // Only callables can enter scope before the end of the
+                    // declaration, and never inside their own signature.
+                    global.value_parameters()?;
+                    if !decl.in_callable_body(self) && !self.sees_forward_call(false) {
+                        return None;
+                    }
+                }
+            }
             return Some(SourceBinding::DefinedHere(global));
         }
         // A later import can qualify a block call even when a bare call
         // at the same position still refers to a builtin.
         let &token = source.visible.get(name)?;
+        let import = source.imports.get(&token)?;
+        // DSLX has no forward imports. Only BX can require a provider to
+        // decide if a later use shadows this call.
+        if builtin_call && i < token && !matches!(import, ImportSpec::Bx { .. }) {
+            return None;
+        }
         let qualified =
             matches!(map.names.get(&(i + 2)), Some(NameSpans::Qualified { head }) if *head == i);
-        if !qualified && !source.imports.get(&token)?.visible_at(self.span().start) {
+        if !qualified && !import.visible_at(self.span().start) && !(resolve_imports && builtin_call)
+        {
             return None;
         }
         imported(token)

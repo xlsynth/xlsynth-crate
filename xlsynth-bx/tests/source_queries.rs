@@ -36,6 +36,17 @@ struct Sources {
 }
 
 impl Sources {
+    /// Syntax alone is available for unfinished edits and DSLX outlines.
+    fn parsed(path: &Path, text: &str) -> Result<Self, String> {
+        Ok(Self {
+            root: Arc::new(File {
+                path: path.to_owned(),
+                bindings: SourceBindings::parse(path, text)?,
+            }),
+            imports: BTreeMap::new(),
+        })
+    }
+
     /// Index the checker's parses rather than reparsing the same text.
     fn checked(path: &Path, text: &str) -> Result<(Self, SemanticFacts), String> {
         let check = analyze_source(text, path, &ImportOptions::default(), &BTreeMap::new())
@@ -82,6 +93,260 @@ impl SourceProvider for Sources {
         // All inputs are fresh; BX must check parse identity itself.
         true
     }
+}
+
+#[test]
+fn call_arguments_follow_imports_and_checked_method_targets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("packets.bx");
+    std::fs::write(
+        &path,
+        r#"pub struct Packet { data: u8 }
+impl Packet { pub fn plus(self, offset: u8) -> u8 { self.data + offset } }
+pub fn mask(value: u8, keep: u8) -> u8 { value & keep }"#,
+    )?;
+    let text = r#"use packets as bus;
+fn read(xs: bus::Packet[2]) -> u8 { bus::mask(xs[0].plus(u8:2), u8:7) }"#;
+    let (mut sources, facts) = Sources::checked(&dir.path().join("root.bx"), text)?;
+    let root = Arc::clone(&sources.root);
+    let library = Arc::clone(&sources.imports[&path]);
+    let mut checked = SourceQueries::new(&mut sources, Some(&facts));
+    let args: Vec<_> = root
+        .bindings
+        .calls()
+        .flat_map(|call| checked.call_arguments(&root, call).unwrap())
+        .collect();
+    let matches: Vec<_> = args
+        .iter()
+        .map(|arg| {
+            assert!(Arc::ptr_eq(arg.parameter.file(), &library));
+            let param = arg.parameter.name().unwrap();
+            assert!(param.declaration().is_some());
+            (&text[arg.span.start..arg.span.end], param.text())
+        })
+        .collect();
+    assert_eq!(
+        matches,
+        [
+            ("xs[0].plus(u8:2)", "value"),
+            ("u8:7", "keep"),
+            ("u8:2", "offset"),
+        ]
+    );
+    let mut syntax = SourceQueries::new(&mut sources, None);
+    let method = root.bindings.calls().last().unwrap();
+    assert!(syntax.call_arguments(&root, method).is_none());
+    Ok(())
+}
+
+#[test]
+fn call_arguments_require_a_matching_signature_in_the_same_parse() -> Result<(), String> {
+    let text = r#"fn map(_: u8, selected: u8) -> u8 { selected }
+fn apply<map: fn(u8, u8) -> u8>(x: u8) -> u8 { map(x, x) }
+fn test_it(x: u8) -> u8 { map(x, u8:3) + map(x) + missing(x) }"#;
+    let path = Path::new("root.bx");
+    let mut sources = Sources::parsed(path, text)?;
+    let root = Arc::clone(&sources.root);
+    let mut queries = SourceQueries::new(&mut sources, None);
+    let calls: Vec<_> = root.bindings.calls().collect();
+    let &[shadowed, call, wrong_arity, unresolved] = calls.as_slice() else {
+        panic!("expected four calls");
+    };
+    // The callback shadows the top-level function, but names no parameters.
+    assert!(queries.call_arguments(&root, shadowed).is_none());
+    let args = queries.call_arguments(&root, call).unwrap();
+    assert_eq!(args.len(), 1);
+    assert_eq!(&text[args[0].span.start..args[0].span.end], "u8:3");
+    assert_eq!(args[0].parameter.name().unwrap().text(), "selected");
+    assert!(queries.call_arguments(&root, wrong_arity).is_none());
+    assert!(queries.call_arguments(&root, unresolved).is_none());
+    let other = SourceBindings::parse(path, text)?;
+    let foreign = other.calls().nth(1).unwrap();
+    assert!(queries.call_arguments(&root, foreign).is_none());
+    Ok(())
+}
+
+#[test]
+fn conflicting_method_specializations_do_not_supply_parameter_names() -> Result<(), String> {
+    let text = r#"struct A { x: u8 }
+impl A { fn add(self, offset: u8) -> u8 { self.x + offset } }
+struct B { x: u8 }
+impl B { fn add(self, amount: u8) -> u8 { self.x + amount } }
+fn inc<T>(t: T) -> u8 { t.add(u8:1) }
+fn both(a: A, b: B) -> u8 { inc(a) + inc(b) }"#;
+    let (mut sources, facts) = Sources::checked(Path::new("root.bx"), text)?;
+    let root = Arc::clone(&sources.root);
+    let mut queries = SourceQueries::new(&mut sources, Some(&facts));
+    let add = root.bindings.calls().next().unwrap();
+    assert_eq!(add.text(), "add");
+    assert!(queries.call_arguments(&root, add).is_none());
+    Ok(())
+}
+
+#[test]
+fn structural_calls_obey_the_same_shadowing_as_values() -> Result<(), String> {
+    // The first initializer sees the extern. The second call sees the let;
+    // a port named chip would hide the extern even in the initializer.
+    let text = r#"extern fn chip(data: u8) -> u8;
+block a(clk, x: u8) -> u8 { let chip = chip(x); chip(x) }
+block b(clk, chip: u8) -> u8 { chip(chip) }"#;
+    let path = Path::new("root.bx");
+    let mut sources = Sources::parsed(path, text)?;
+    let root = Arc::clone(&sources.root);
+    let mut queries = SourceQueries::new(&mut sources, None);
+    let calls: Vec<_> = root.bindings.calls().collect();
+    let &[initializer, rebound, port] = calls.as_slice() else {
+        panic!("expected three calls to chip");
+    };
+    let args = queries.call_arguments(&root, initializer).unwrap();
+    assert_eq!(args[0].parameter.name().unwrap().text(), "data");
+    let locals: Vec<_> = root
+        .bindings
+        .occurrences("chip")
+        .filter(|n| n.declaration().is_some())
+        .collect();
+    let &[_, binding, input] = locals.as_slice() else {
+        panic!("expected an extern, a let and an input");
+    };
+    for (call, local) in [(rebound, binding), (port, input)] {
+        assert!(queries.definition_at(&root, call).unwrap().name() == Some(local));
+        assert!(queries.call_arguments(&root, call).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn builtin_calls_do_not_borrow_a_later_signature() -> Result<(), String> {
+    let text = r#"fn before(x: u8) -> u8 { rev(x) }
+#[allow(combinational_block)]
+block b(clk, x: u8) -> u8 { rev(x) }
+fn rev(custom: uN[rev(u32:0) + u32:8]) -> u8 { custom }"#;
+    let (mut sources, facts) = Sources::checked(Path::new("root.bx"), text)?;
+    let root = Arc::clone(&sources.root);
+    let mut queries = SourceQueries::new(&mut sources, Some(&facts));
+    let calls: Vec<_> = root.bindings.calls().collect();
+    let &[before, body, signature] = calls.as_slice() else {
+        panic!("expected three rev calls");
+    };
+    for call in [before, signature] {
+        assert!(queries.definition_at(&root, call).is_none());
+        assert!(queries.call_arguments(&root, call).is_none());
+    }
+    let args = queries.call_arguments(&root, body).unwrap();
+    assert_eq!(args[0].parameter.name().unwrap().text(), "custom");
+    Ok(())
+}
+
+#[test]
+fn unfinished_signatures_and_missing_imports_do_not_supply_parameter_names() -> Result<(), String> {
+    for text in [
+        "fn rev(custom: u8) -> uN[rev(u32:0) +",
+        "block b(clk, x: u8) -> u8 { rev(x) } use missing::rev;",
+    ] {
+        let mut sources = Sources::parsed(Path::new("root.bx"), text)?;
+        let root = Arc::clone(&sources.root);
+        let mut queries = SourceQueries::new(&mut sources, None);
+        let call = root.bindings.calls().next().unwrap();
+        assert!(queries.definition_at(&root, call).is_none());
+        assert!(queries.references_in_file(&root, call).is_none());
+        assert!(queries.call_arguments(&root, call).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn dslx_outline_uses_written_functions_even_when_named_like_builtins() -> Result<(), String> {
+    let text = r#"fn fold(_: bool, operand: u8) -> u8 { operand }
+fn decode<N: u32>(bits: uN[N]) -> uN[N] { bits }
+fn f(x: u8) -> u8 { fold(true, decode<8>(x)) }"#;
+    let mut sources = Sources::parsed(Path::new("ops.x"), text)?;
+    let root = Arc::clone(&sources.root);
+    let mut queries = SourceQueries::new(&mut sources, None);
+    let mut names = Vec::new();
+    for call in root.bindings.calls() {
+        for arg in queries.call_arguments(&root, call).unwrap() {
+            names.push(arg.parameter.name().unwrap().text().to_owned());
+        }
+    }
+    assert_eq!(names, ["operand", "bits"]);
+    Ok(())
+}
+
+#[test]
+fn dslx_use_shadows_a_builtin_only_after_the_use() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("helpers.x");
+    let library = "pub fn rev(custom: u8) -> u8 { custom }";
+    std::fs::write(&path, library)?;
+    let text = r#"#![feature(use_syntax)]
+fn before(x: u8) -> u8 { rev(x) }
+use helpers::rev;
+fn after(x: u8) -> u8 { rev(x) }"#;
+    let mut sources = Sources::parsed(&dir.path().join("root.x"), text)?;
+    sources
+        .imports
+        .insert(path.clone(), Sources::parsed(&path, library)?.root);
+    let root = Arc::clone(&sources.root);
+    let mut queries = SourceQueries::new(&mut sources, None);
+    let calls: Vec<_> = root.bindings.calls().collect();
+    let &[before, after] = calls.as_slice() else {
+        panic!("expected two rev calls");
+    };
+    assert!(queries.definition_at(&root, before).is_none());
+    assert!(queries.call_arguments(&root, before).is_none());
+    let args = queries.call_arguments(&root, after).unwrap();
+    assert_eq!(args[0].parameter.name().unwrap().text(), "custom");
+    Ok(())
+}
+
+#[test]
+fn later_imports_follow_the_checkers_declaration_order() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let library = "pub fn rev(custom: u32) -> u32 { u32:7 }";
+    let native = dir.path().join("native.x");
+    std::fs::write(&native, library)?;
+    std::fs::write(dir.path().join("library.bx"), library)?;
+    for (module, value) in [("library", 7), ("native", 0)] {
+        // An unqualified BX member is already linked in a block signature
+        // or struct field. A native import only takes effect in the body.
+        let text = format!(
+            r#"struct Tag<N: u32> {{ data: u8 }}
+struct Record {{ field: Tag<{{rev(u32:0)}}> }}
+extern fn external(x: Tag<{{rev(u32:0)}}>) -> u8;
+fn before() -> u32 {{ rev(u32:0) }}
+#[allow(combinational_block)]
+block sample(clk, p: Tag<{{rev(u32:0)}}>) -> (Tag<{value}>, u32) {{ (p, rev(u32:0)) }}
+use {module}::rev;"#
+        );
+        let (mut sources, facts) = Sources::checked(&dir.path().join("root.bx"), &text)?;
+        sources.imports.insert(
+            native.clone(),
+            Arc::new(File {
+                path: native.clone(),
+                bindings: SourceBindings::parse(&native, library)?,
+            }),
+        );
+        let root = Arc::clone(&sources.root);
+        let mut queries = SourceQueries::new(&mut sources, Some(&facts));
+        let calls: Vec<_> = root.bindings.calls().collect();
+        let linked = module == "library";
+        assert_eq!(calls.len(), 5);
+        for (call, visible) in calls.into_iter().zip([linked, linked, false, linked, true]) {
+            assert_eq!(
+                queries.definition_at(&root, call).is_some(),
+                visible,
+                "{module} {:?}",
+                call.span()
+            );
+            let args = queries.call_arguments(&root, call);
+            assert_eq!(args.is_some(), visible);
+            if let Some(args) = args {
+                assert_eq!(args[0].parameter.name().unwrap().text(), "custom");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
