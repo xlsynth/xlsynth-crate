@@ -56,7 +56,7 @@ top block dut(clk: clock, i: bits[1], j: bits[1], d: bits[8], before: bits[8], m
 /// A read of first depends on second, so the middle update cannot consume
 /// first. Even the otherwise reusable prefix must leave the register intact.
 #[test]
-fn incomplete_chain_preserves_committed_state_on_failure() -> Result {
+fn incomplete_chain_preserves_committed_state_on_failed_commit() -> Result {
     let ir = r#"package fallback
 top block dut(clk: clock, i: bits[1], j: bits[1], k: bits[1], d: bits[8], ok: bits[1], out: bits[8]) {
   reg mem(bits[8][2])
@@ -99,8 +99,10 @@ top block dut(clk: clock, i: bits[1], j: bits[1], k: bits[1], d: bits[8], ok: bi
     // The first write would corrupt mem[0] even if later updates use scratch.
     inputs[3] = IrValue::make_ubits(8, 99)?;
     inputs[4] = IrValue::bool(false);
+    sim.settle(&inputs)?;
+    assert_eq!(sim.output(0)?, inputs[3]);
     assert!(matches!(
-        sim.tick(&inputs),
+        sim.commit(),
         Err(CompiledBlockError::Evaluation(BlockEvalError::Runtime(_)))
     ));
     assert_eq!(sim.snapshot()?.values(), &[expected]);

@@ -2,11 +2,10 @@
 
 use std::fmt::Write;
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvalError, BlockEvaluator, RegisterInit};
-use xlsynth_pir::ir::NodePayload;
+use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit};
 use xlsynth_pir::ir_parser::Parser;
 
-use super::{BlockCompilation, CompiledBlockError};
+use super::BlockCompilation;
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -59,17 +58,13 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], x: bits[65], y: bits[65], z
         .parse_package()
         .map_err(|e| e.to_string())?;
     let compilation = BlockCompilation::prepare(&package, "dut")?;
-    let top = compilation.plan.graph();
-    let calls: Vec<_> = top
-        .nodes
-        .iter()
-        .filter_map(|node| match &node.payload {
-            NodePayload::Invoke { to_apply, .. } => Some(to_apply),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(calls.len(), expected_calls);
-    assert!(calls.iter().all(|&target| target == calls[0]));
+    let [leaf, top] = compilation.blocks.as_slice() else {
+        panic!("expected one shared leaf and the top block");
+    };
+    assert_eq!(top.instantiations.len(), expected_calls);
+    for inst in &top.instantiations {
+        assert_eq!(inst.referenced_block(), Some(leaf.name.as_str()));
+    }
 
     let code = compilation.compile()?;
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
@@ -104,7 +99,7 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], x: bits[65], y: bits[65], z
 }
 
 #[test]
-fn repeated_instances_share_one_function_with_independent_wide_state() -> Result {
+fn repeated_instances_share_one_definition_with_independent_wide_state() -> Result {
     check_pair("x", 2)
 }
 
@@ -115,7 +110,7 @@ fn inline_only_the_instance_on_the_register_feedback_path() -> Result {
 
 /// The first narrow result feeds the second call and stays live across it.
 /// The wide input sits between two scalar inputs of different widths.
-/// Repacking the first output must preserve the scalar return projection.
+/// The first scalar result also supplies a tuple-valued output port.
 #[test]
 fn retained_scalar_result_survives_a_second_call_with_mixed_inputs() -> Result {
     let ir = r#"package mixed
@@ -155,7 +150,7 @@ top block dut(seed: bits[5], data: bits[65], key: bits[64], result: bits[10], wr
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let compilation = BlockCompilation::prepare(&package, "dut")?;
-    assert_eq!(compilation.retained.len(), 1);
+    assert_eq!(compilation.blocks.len(), 2);
     let code = compilation.compile()?;
     assert_eq!(code.compiler.scratch_byte_count(), 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
@@ -185,24 +180,26 @@ top block dut(seed: bits[5], data: bits[65], key: bits[64], result: bits[10], wr
     Ok(())
 }
 
-/// Neither level has data outputs. The last child's write conflict must
-/// invalidate the entire edge, including work done by the first group.
+/// The top and both levels of retained children have no data outputs.
+/// All 18 writes must still execute, each with its own enable.
 #[test]
-fn nested_calls_forward_unobserved_writes_and_preserve_conflict_sites() -> Result {
+fn nested_calls_without_outputs_still_update_state() -> Result {
     let mut ir = String::from(
         r#"package nested
 fn leaf(x: bits[1] id=1) -> bits[1] {
+  hit: () = cover(x, label="set", id=32)
   ret flip: bits[1] = not(x, id=2)
 }
-block leaf(clk: clock, fail: bits[1]) {
+block leaf(clk: clock, hold: bits[1]) {
   reg r(bits[1])
-  fail: bits[1] = input_port(name=fail, id=3)
+  hold: bits[1] = input_port(name=hold, id=3)
   q0: bits[1] = register_read(register=r, id=4)
-  yes: bits[1] = literal(value=1, id=5)
+  en: bits[1] = not(hold, id=5)
 "#,
     );
     // The ordinary PIR function and the modeled block intentionally have
-    // the same name. Nine calls keep each level above the small-block cutoff.
+    // the same name. Cover keeps the helper out of line. Nine calls keep
+    // each level above the small-block cutoff.
     for i in 1..=9 {
         writeln!(
             ir,
@@ -212,10 +209,9 @@ block leaf(clk: clock, fail: bits[1]) {
         )?;
     }
     ir.push_str(
-        r#"  wa: () = register_write(q9, register=r, load_enable=yes, id=15)
-  wb: () = register_write(q0, register=r, load_enable=fail, id=16)
+        r#"  w: () = register_write(q9, register=r, load_enable=en, id=15)
 }
-block group(clk: clock, fail: bits[1]) {
+block group(clk: clock, hold: bits[1]) {
 "#,
     );
     for i in 0..9 {
@@ -225,52 +221,86 @@ block group(clk: clock, fail: bits[1]) {
         )?;
     }
     ir.push_str(
-        r#"  fail: bits[1] = input_port(name=fail, id=17)
+        r#"  hold: bits[1] = input_port(name=hold, id=17)
   no: bits[1] = literal(value=0, id=18)
 "#,
     );
     for i in 0..9 {
-        let enable = if i == 8 { "fail" } else { "no" };
+        let hold = if i == 8 { "hold" } else { "no" };
         writeln!(
             ir,
-            "  i{i}: () = instantiation_input({enable}, instantiation=child{i}, port_name=fail, id={})",
+            "  i{i}: () = instantiation_input({hold}, instantiation=child{i}, port_name=hold, id={})",
             i + 19
         )?;
     }
     ir.push_str(
         r#"}
-top block dut(clk: clock, fail: bits[1]) {
+top block dut(clk: clock, hold: bits[1]) {
   instantiation a(block=group, kind=block)
   instantiation b(block=group, kind=block)
-  fail: bits[1] = input_port(name=fail, id=28)
+  hold: bits[1] = input_port(name=hold, id=28)
   no: bits[1] = literal(value=0, id=29)
-  a_in: () = instantiation_input(no, instantiation=a, port_name=fail, id=30)
-  b_in: () = instantiation_input(fail, instantiation=b, port_name=fail, id=31)
+  a_in: () = instantiation_input(no, instantiation=a, port_name=hold, id=30)
+  b_in: () = instantiation_input(hold, instantiation=b, port_name=hold, id=31)
 }"#,
     );
     let package = Parser::new(&ir)
         .parse_package()
         .map_err(|e| e.to_string())?;
     let compilation = BlockCompilation::prepare(&package, "dut")?;
-    assert_eq!(compilation.retained.len(), 2);
-    assert_eq!(compilation.package.members.len(), 1);
+    assert_eq!(compilation.blocks.len(), 3);
     let code = compilation.compile()?;
-    // All 18 conflict checks run in their respective leaf instances.
-    // No write enables need to be returned to the root.
     assert_eq!(code.compiler.result_layout().byte_count(), 0);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    let events = sim.tick(&[IrValue::bool(false)])?;
+    // Each leaf calls the same helper nine times starting with false.
+    // Its single function site sees four true inputs per instance.
+    let [hit] = events.cover_counts.as_slice() else {
+        panic!("expected one shared function site");
+    };
+    assert!(hit.site.instance.is_empty());
+    assert_eq!(hit.site.node_text_id, 32);
+    assert_eq!(hit.count, 4 * 18);
+    assert_eq!(sim.snapshot()?.values(), vec![IrValue::bool(true); 18]);
+
+    // Only b.child8 holds its value while the other 17 instances toggle.
+    sim.tick(&[IrValue::bool(true)])?;
+    let mut expected = vec![IrValue::bool(false); 18];
+    expected[17] = IrValue::bool(true);
+    assert_eq!(sim.snapshot()?.values(), expected);
     sim.tick(&[IrValue::bool(false)])?;
-    let before = sim.snapshot()?;
-    assert_eq!(before.values(), vec![IrValue::bool(true); 18]);
-    assert!(matches!(
-        sim.tick(&[IrValue::bool(true)]),
-        Err(CompiledBlockError::Evaluation(BlockEvalError::ConflictingWrites {
-            register, first: 15, second: 16,
-        })) if register == "b.child8.r"
-    ));
-    assert_eq!(before.values(), sim.snapshot()?.values());
-    sim.tick(&[IrValue::bool(false)])?;
-    assert_eq!(sim.snapshot()?.values(), vec![IrValue::bool(false); 18]);
+    expected.fill(IrValue::bool(true));
+    expected[17] = IrValue::bool(false);
+    assert_eq!(sim.snapshot()?.values(), expected);
+    Ok(())
+}
+
+/// A block can call a function with its own name. The cover keeps the
+/// function call visible to native symbol resolution.
+#[test]
+fn top_block_and_function_can_share_a_name() -> Result {
+    let ir = r#"package same_name
+fn dut(x: bits[1] id=1) -> bits[1] {
+  seen: () = cover(x, label="seen", id=2)
+  ret flip: bits[1] = not(x, id=3)
+}
+top block dut(x: bits[1], out: bits[1]) {
+  x: bits[1] = input_port(name=x, id=4)
+  y: bits[1] = invoke(x, to_apply=dut, id=5)
+  out: () = output_port(y, name=out, id=6)
+}"#;
+    let package = Parser::new(ir).parse_and_validate_package()?;
+    let code = BlockCompilation::prepare(&package, "dut")?.compile()?;
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    for x in [false, true] {
+        let events = sim.tick(&[IrValue::bool(x)])?;
+        assert_eq!(sim.output(0)?, IrValue::bool(!x));
+        let [hit] = events.cover_counts.as_slice() else {
+            panic!("expected one function site");
+        };
+        assert_eq!(hit.site.node_text_id, 2);
+        assert_eq!(hit.count, u64::from(x));
+    }
     Ok(())
 }
 
@@ -311,8 +341,8 @@ top block dut(clk: clock) {
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let compilation = BlockCompilation::prepare(&package, "dut")?;
-    assert_eq!(compilation.retained.len(), 1);
-    assert_eq!(compilation.retained[0].name, "update");
+    assert_eq!(compilation.blocks.len(), 2);
+    assert_eq!(compilation.blocks[0].name, "update");
     let code = compilation.compile()?;
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[])?;

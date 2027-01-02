@@ -9,11 +9,12 @@ use std::fmt::Write;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_cycles::eliminate_false_block_cycles;
 use xlsynth_pir::block_eval::{
-    BlockEvalError, BlockEvalPlan, BlockEvaluator, RegisterInit, test_fixtures,
+    BlockEvalError, BlockEvaluator, BlockState, BlockValueKind, RegisterInit, test_fixtures,
 };
 use xlsynth_pir::block_inline::{
     HierarchySchedule, extract_modeled_block_hierarchy, flatten_block_for_evaluation,
     flatten_block_hierarchy, inline_all_blocks_in_package, inline_all_blocks_with_scheduling,
+    inline_for_evaluation,
 };
 use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::ir::{NodePayload, NodeRef};
@@ -95,6 +96,51 @@ fn exclusive_writes_reject_overlap_only_when_reset_is_inactive() {
     }
 }
 
+/// A register can derive its reset from logic. The first two enabled
+/// writers are identified by source order and their original text IDs.
+#[test]
+fn child_conflict_observes_the_write_reset_operand() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package example
+block child(clk: clock, rst: bits[1], hold: bits[1]) {
+  #![reset(port="rst", asynchronous=false, active_low=false)]
+  reg r(bits[1], reset_value=1)
+  rst: bits[1] = input_port(name=rst, id=1)
+  hold: bits[1] = input_port(name=hold, id=2)
+  q: bits[1] = register_read(register=r, id=3)
+  clear: bits[1] = not(rst, id=4)
+  enable: bits[1] = not(hold, id=5)
+  first: () = register_write(q, register=r, load_enable=hold, reset=clear, id=6)
+  second: () = register_write(hold, register=r, load_enable=enable, reset=clear, id=8)
+  third: () = register_write(q, register=r, load_enable=rst, reset=clear, id=7)
+}
+top block parent(clk: clock, rst: bits[1], hold: bits[1]) {
+  #![reset(port="rst", asynchronous=false, active_low=false)]
+  instantiation u(block=child, kind=block)
+  rst: bits[1] = input_port(name=rst, id=9)
+  hold: bits[1] = input_port(name=hold, id=10)
+  i: () = instantiation_input(rst, instantiation=u, port_name=rst, id=11)
+  j: () = instantiation_input(hold, instantiation=u, port_name=hold, id=12)
+}"#;
+    let package = Parser::new(ir).parse_and_validate_package()?;
+    let evaluator = BlockEvaluator::prepare(&package, "parent")?;
+    let state = evaluator.initial_state(RegisterInit::AllZeros)?;
+    let reset = evaluator.step(&state, &[IrValue::bool(false), IrValue::bool(false)])?;
+    assert_eq!(reset.next_state.values(), &[IrValue::bool(true)]);
+    for (hold, first) in [(true, 6), (false, 8)] {
+        assert_eq!(
+            evaluator
+                .step(&state, &[IrValue::bool(true), IrValue::bool(hold)])
+                .unwrap_err(),
+            BlockEvalError::ConflictingWrites {
+                register: "u.r".to_string(),
+                first,
+                second: 7,
+            }
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn aggregate_state_preserves_width_shape_and_random_seed() {
     let source = test_fixtures::AGGREGATE_STATE;
@@ -162,7 +208,10 @@ fn sibling_instances_use_independent_state_and_commit_together() {
             .is_err()
     );
     let independent = BlockEvaluator::prepare(&pkg, "pair").unwrap();
-    assert!(independent.step(&supplied, &[]).is_err());
+    assert_eq!(
+        independent.step(&supplied, &[]).unwrap().outputs,
+        supplied.values()
+    );
     let seeded = eval
         .initial_state(RegisterInit::Random { seed: 42 })
         .unwrap();
@@ -206,6 +255,34 @@ fn external_block_evaluates_its_model_with_local_clock_and_reset_ports() {
         .unwrap();
     assert_eq!(released.outputs, [reset]);
     assert_eq!(released.next_state.values(), [data]);
+}
+
+/// Retain even tiny models and outputless children when requested.
+#[test]
+fn retain_calls_when_scheduling_allows() -> Result<(), Box<dyn std::error::Error>> {
+    for (ir, top, child, expected) in [
+        (
+            test_fixtures::MODELED_EXTERNAL,
+            "top",
+            "delay_model",
+            Some("delay_model"),
+        ),
+        (test_fixtures::CALLED_COVER, "pair", "leaf", Some("leaf")),
+        (test_fixtures::SIBLING_STATE, "pair", "leaf", None),
+    ] {
+        let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+        let mut blocks =
+            inline_for_evaluation(&package, top, |_| Ok(HashSet::from([child])))?.blocks;
+        assert_eq!(blocks.pop().unwrap().block.name, top);
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|result| result.block.name.as_str())
+                .collect::<Vec<_>>(),
+            expected.as_slice(),
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -290,21 +367,44 @@ top block parent(x: bits[1], out: bits[1]) {
 }
 "#;
     let package = Parser::new(ir).parse_and_verify_package().unwrap();
-    let (plan, retained) =
-        BlockEvalPlan::prepare_program(&package, "parent", |_| HashSet::from(["leaf"])).unwrap();
-    assert!(retained.is_empty());
-    let mut calls: Vec<_> = plan
-        .graph()
+    let prepared =
+        inline_for_evaluation(&package, "parent", |_| Ok(HashSet::from(["leaf"]))).unwrap();
+    let [top] = prepared.blocks.as_slice() else {
+        panic!("the child on the feedback path should have been inlined");
+    };
+    let mut calls: Vec<_> = top
+        .block
         .nodes
         .iter()
         .filter_map(|n| n.payload.callee_name())
         .collect();
     calls.sort_unstable();
     assert_eq!(calls, ["observe", "wrap"]);
+    assert_eq!(
+        prepared
+            .functions
+            .members
+            .iter()
+            .map(|m| m.graph().name.as_str())
+            .collect::<Vec<_>>(),
+        ["observe", "pair", "wrap"]
+    );
+    // Without the independent use of wrap, both wrappers have been fully
+    // expanded. Only the call to observe inside the expanded body remains.
+    let reduced = ir.replace(
+        "invoke(x, feedback, to_apply=wrap, id=19)",
+        "tuple(x, feedback, id=19)",
+    );
+    let reduced = Parser::new(&reduced).parse_and_verify_package().unwrap();
+    let inlined =
+        inline_for_evaluation(&reduced, "parent", |_| Ok(HashSet::from(["leaf"]))).unwrap();
+    assert_eq!(inlined.functions.members.len(), 1);
+    assert!(inlined.functions.get_fn("observe").is_some());
+
     // Scheduling the feedback must leave the two unrelated tuple reads
     // intact, even as successive helper bodies are exposed.
     assert_eq!(
-        plan.graph()
+        top.block
             .nodes
             .iter()
             .filter(|n| matches!(n.payload, NodePayload::TupleIndex { .. }))
@@ -348,10 +448,7 @@ top block parent(x: bits[1], out: bits[1]) {
         BlockEvaluator::prepare(&package, "parent"),
         Err(BlockEvalError::Preparation(_))
     ));
-    assert!(matches!(
-        BlockEvalPlan::prepare_program(&package, "parent", |_| HashSet::from(["leaf"])),
-        Err(BlockEvalError::Preparation(_))
-    ));
+    assert!(inline_for_evaluation(&package, "parent", |_| Ok(HashSet::from(["leaf"]))).is_err());
 }
 
 #[test]
@@ -385,11 +482,11 @@ top block parent(x: bits[1], out: bits[1]) {
 }
 "#;
     let package = Parser::new(ir).parse_and_verify_package().unwrap();
-    let plan = BlockEvalPlan::prepare(&package, "parent").unwrap();
+    let eval = BlockEvaluator::prepare(&package, "parent").unwrap();
     let flat = flatten_block_for_evaluation(&package, "parent").unwrap();
     let hierarchical = eliminate_false_block_cycles(package.clone()).unwrap();
     for nodes in [
-        &plan.function().nodes,
+        &eval.block().nodes,
         &flat.get_top_block().unwrap().nodes,
         &hierarchical.get_top_block().unwrap().nodes,
     ] {
@@ -401,7 +498,6 @@ top block parent(x: bits[1], out: bits[1]) {
         assert_eq!(calls, ["expensive", "pair"]);
     }
 
-    let eval = BlockEvaluator::prepare(&package, "parent").unwrap();
     let state = eval.initial_state(RegisterInit::AllZeros).unwrap();
     for x in [false, true] {
         let step = eval.step(&state, &[IrValue::bool(x)]).unwrap();
@@ -686,4 +782,248 @@ fn outputless_children_execute_each_cover_and_aggregate_function_calls_once() {
             ])
         );
     }
+}
+
+#[test]
+fn instance_paths_distinguish_literal_separators_and_attribute_child_failures() {
+    let ir = r#"package test
+
+block leaf(clk: clock) {
+  reg q(bits[1])
+  current: bits[1] = register_read(register=q, id=1)
+  hold: () = register_write(current, register=q, id=2)
+  start: token = after_all(id=3)
+  check: token = assert(start, current, message="q must be one", id=4)
+}
+
+block nested(clk: clock) {
+  instantiation b(block=leaf, kind=block)
+}
+
+block unrelated(clk: clock, rst: bits[1]) {
+  #![reset(port="rst", asynchronous=true, active_low=false)]
+  rst: bits[1] = input_port(name=rst, id=5)
+}
+
+top block dut(clk: clock) {
+  instantiation a(block=nested, kind=block)
+  instantiation direct(block=leaf, kind=block)
+  instantiation escaped(block=leaf, kind=block)
+}
+"#;
+    let mut pkg = Parser::new(ir).parse_and_validate_package().unwrap();
+    // Direct Rust producers can use punctuation in these names.
+    let dut = pkg.get_block_mut("dut").unwrap();
+    dut.instantiations[1].name = "a.b".to_string();
+    dut.instantiations[2].name = "a$db".to_string();
+
+    let evaluator = BlockEvaluator::prepare(&pkg, "dut").unwrap();
+    let names: Vec<_> = evaluator
+        .registers()
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect();
+    assert_eq!(names, ["a.b.q", "a$db.q", "a$$db.q"]);
+    let state = evaluator
+        .initial_state(RegisterInit::Supplied(vec![
+            IrValue::bool(true),
+            IrValue::bool(false),
+            IrValue::bool(true),
+        ]))
+        .unwrap();
+    let BlockEvalError::Runtime(failure) = evaluator.step(&state, &[]).unwrap_err() else {
+        panic!("expected an assertion failure in the second instance")
+    };
+    assert_eq!(failure.assertion_failures.len(), 1);
+    assert_eq!(failure.assertion_failures[0].label, "a$db.node 4");
+}
+
+#[test]
+fn unsupported_instances_only_fail_when_reachable_from_the_selected_top() {
+    let ir = r#"package test
+fn stub() -> bits[1] {
+  ret zero: bits[1] = literal(value=0, id=1)
+}
+block foreign() {
+  instantiation external(foreign_function=stub, kind=extern)
+}
+block clocked(clk: clock) {
+}
+block missing_clock() {
+  instantiation child(block=clocked, kind=block)
+}
+top block empty() {
+}
+"#;
+    let pkg = Parser::new(ir).parse_and_validate_package().unwrap();
+    BlockEvaluator::prepare(&pkg, "empty").unwrap();
+    for (top, expected) in [
+        (
+            "foreign",
+            "unsupported extern instance 'external' in block 'foreign'",
+        ),
+        (
+            "missing_clock",
+            "clocked instance 'child' requires a clock on parent block 'missing_clock'",
+        ),
+    ] {
+        match BlockEvaluator::prepare(&pkg, top) {
+            Err(BlockEvalError::Preparation(actual)) => assert_eq!(actual, expected),
+            _ => panic!("expected a preparation error for {top}"),
+        }
+    }
+}
+
+const RESET_FEEDBACK: &str = r#"package test
+
+block leaf(clk: clock, rst: bits[1], d: bits[1], out: bits[1]) {
+  #![reset(port="rst", asynchronous=false, active_low=false)]
+  reg q(bits[1], reset_value=1)
+  rst: bits[1] = input_port(name=rst, id=1)
+  d: bits[1] = input_port(name=d, id=2)
+  old: bits[1] = register_read(register=q, id=3)
+  w: () = register_write(d, register=q, reset=rst, id=4)
+  out: () = output_port(old, name=out, id=5)
+}
+
+top block feedback(clk: clock, rst: bits[1], out: bits[1]) {
+  #![reset(port="rst", asynchronous=false, active_low=false)]
+  reg q(bits[1], reset_value=0)
+  instantiation child(block=leaf, kind=block)
+  rst: bits[1] = input_port(name=rst, id=6)
+  q1: bits[1] = register_read(register=q, id=7)
+  q2: bits[1] = instantiation_output(instantiation=child, port_name=out, id=8)
+  invert: bits[1] = not(q2, id=9)
+  w1: () = register_write(q2, register=q, reset=rst, id=10)
+  w2: () = instantiation_input(invert, instantiation=child, port_name=d, id=11)
+  connect_reset: () = instantiation_input(rst, instantiation=child, port_name=rst, id=12)
+  out: () = output_port(q1, name=out, id=13)
+}
+"#;
+
+#[test]
+fn hierarchy_feedback_reads_old_q_and_applies_shared_reset() {
+    for active_low in [true, false] {
+        let ir = RESET_FEEDBACK.replace("active_low=false", &format!("active_low={active_low}"));
+        let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+        let evaluator = BlockEvaluator::prepare(&pkg, "feedback").unwrap();
+        let start = evaluator
+            .initial_state(RegisterInit::Supplied(vec![
+                IrValue::bool(true),
+                IrValue::bool(false),
+            ]))
+            .unwrap();
+        let reset = evaluator
+            .step(&start, &[IrValue::bool(!active_low)])
+            .unwrap();
+        assert_eq!(reset.outputs, [IrValue::bool(true)]);
+        assert_eq!(
+            reset.next_state.values(),
+            [IrValue::bool(false), IrValue::bool(true)]
+        );
+        let released = evaluator
+            .step(&reset.next_state, &[IrValue::bool(active_low)])
+            .unwrap();
+        assert_eq!(released.outputs, [IrValue::bool(false)]);
+        assert_eq!(released.next_state.values(), start.values());
+    }
+
+    // Bypassing the child's register closes a cycle through the parent
+    // inverter.
+    let ir = RESET_FEEDBACK.replace("output_port(old, name=out", "output_port(d, name=out");
+    let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+    assert!(matches!(
+        BlockEvaluator::prepare(&pkg, "feedback"),
+        Err(BlockEvalError::Preparation(error)) if error.contains("cycle detected")
+    ));
+}
+
+#[test]
+fn hierarchy_rejects_conflicting_reset_polarities() {
+    let ir = RESET_FEEDBACK.replacen("active_low=false", "active_low=true", 1);
+    let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+    let Err(BlockEvalError::Preparation(message)) = BlockEvaluator::prepare(&pkg, "feedback")
+    else {
+        panic!("opposite polarities on the same reset wire should be rejected")
+    };
+    assert!(
+        message.contains("child") && message.contains("polarity"),
+        "{message}"
+    );
+}
+
+/// Settled outputs are available even when the edge would fail.
+#[test]
+fn settled_outputs_precede_assertions_and_write_conflicts() -> Result<(), Box<dyn std::error::Error>>
+{
+    let ir = r#"package settle
+top block dut(clk: clock, d: bits[1], en: bits[1], q: bits[1]) {
+  reg r(bits[1])
+  d: bits[1] = input_port(name=d, id=1)
+  en: bits[1] = input_port(name=en, id=2)
+  old: bits[1] = register_read(register=r, id=3)
+  first: () = register_write(d, register=r, load_enable=en, id=8)
+  second: () = register_write(old, register=r, load_enable=d, id=4)
+  t: token = after_all(id=5)
+  check: token = assert(t, d, message="d must be high", label="check", id=6)
+  q: () = output_port(old, name=q, id=7)
+}"#;
+    let package = Parser::new(ir).parse_and_validate_package()?;
+    let evaluator = BlockEvaluator::prepare(&package, "dut")?;
+    let state = evaluator.initial_state(RegisterInit::Supplied(vec![IrValue::bool(true)]))?;
+    let bad = [IrValue::bool(false), IrValue::bool(true)];
+    let settled = evaluator.settle(&state, &bad)?;
+    assert_eq!(settled.outputs(), state.values());
+    assert!(matches!(
+        settled.commit(true),
+        Err(BlockEvalError::Runtime(_))
+    ));
+    let masked = evaluator.settle(&state, &bad)?.commit(false)?;
+    assert_eq!(masked.next_state.values(), &[IrValue::bool(false)]);
+    let conflict = evaluator.settle(&state, &[IrValue::bool(true), IrValue::bool(true)])?;
+    assert_eq!(conflict.outputs(), state.values());
+    assert!(matches!(
+        conflict.commit(false),
+        Err(BlockEvalError::ConflictingWrites {
+            first: 8,
+            second: 4,
+            ..
+        })
+    ));
+    assert_eq!(state.values(), &[IrValue::bool(true)]);
+    Ok(())
+}
+
+/// Counts, widths and nested aggregate shapes are checked on every step,
+/// including snapshots constructed against a different register layout.
+#[test]
+fn snapshots_must_match_the_register_layout() -> Result<(), Box<dyn std::error::Error>> {
+    let package = Parser::new(test_fixtures::AGGREGATE_STATE).parse_and_validate_package()?;
+    let evaluator = BlockEvaluator::prepare(&package, "store")?;
+    let input = evaluator.initial_state(RegisterInit::AllZeros)?;
+    let short = BlockState::new(&[], RegisterInit::AllZeros)?;
+    assert!(matches!(
+        evaluator.step(&short, input.values()),
+        Err(BlockEvalError::ValueCount {
+            kind: BlockValueKind::Register,
+            expected: 1,
+            actual: 0
+        })
+    ));
+    let mut layout = evaluator.registers().to_vec();
+    for wrong in [
+        "bits[135]:0",
+        "(bits[129]:0, [bits[2]:0, bits[2]:0], bits[0]:0)",
+    ] {
+        layout[0].ty = IrValue::parse_typed(wrong)?.type_();
+        let incompatible = BlockState::new(&layout, RegisterInit::AllZeros)?;
+        assert!(matches!(
+            evaluator.step(&incompatible, input.values()),
+            Err(BlockEvalError::ValueType {
+                kind: BlockValueKind::Register,
+                ..
+            })
+        ));
+    }
+    Ok(())
 }

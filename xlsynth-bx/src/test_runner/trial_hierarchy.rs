@@ -8,7 +8,7 @@ use xlsynth_pir::ir::{Package, Register, Type};
 use xlsynth_pir_compiler::block::CompiledBlock;
 
 use super::BxTestOptions;
-use super::backends::Concrete;
+use super::backends::BlockSimulationRunner;
 
 /// One test's reachable definitions and the code shared across its trials.
 pub(super) struct TrialHierarchy {
@@ -36,8 +36,8 @@ impl TrialHierarchy {
         })
     }
 
-    pub(super) fn circuit(&self) -> Result<Concrete<'_>, String> {
-        Concrete::new(
+    pub(super) fn circuit(&self) -> Result<BlockSimulationRunner<'_>, String> {
+        BlockSimulationRunner::new(
             &self.package,
             &self.registers,
             self.compiled.as_ref(),

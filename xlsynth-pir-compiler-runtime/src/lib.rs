@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Runtime ABI and observable-event collection for compiled PIR functions.
+//! Runtime ABI and observable-event collection for compiled PIR functions and
+//! blocks.
 
 use std::ffi::c_void;
 use std::fmt;
@@ -840,10 +841,6 @@ impl AllZeros for Token {
 pub enum EventKind {
     Assert,
     Assumption(AssumptionFailureKind),
-    /// Absolute register index in the top-level block snapshot.
-    WriteConflict {
-        register: usize,
-    },
     Cover,
     Trace,
 }
@@ -940,6 +937,9 @@ pub struct TraceTupleFieldLayout {
 /// Static information attached to one observable node in compiled code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventSiteMetadata {
+    /// Qualified block instance path, empty for top-level and function sites.
+    pub instance_path: String,
+    /// Original PIR text ID within the defining function or block.
     pub node_text_id: usize,
     pub kind: EventKind,
     pub label: Option<String>,
@@ -949,9 +949,9 @@ pub struct EventSiteMetadata {
     pub operand_layouts: Vec<TraceValueLayout>,
 }
 
-/// Runtime metadata for all observable sites in one compiled function.
+/// Runtime metadata for all observable sites in a compiled function or block.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CompiledFunctionMetadata {
+pub struct CompiledCodeMetadata {
     pub event_sites: Vec<EventSiteMetadata>,
 }
 
@@ -973,6 +973,7 @@ pub enum AssumptionFailureKind {
 /// One failed assumption observed while executing compiled code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssumptionFailure {
+    pub instance_path: String,
     pub node_text_id: usize,
     pub kind: AssumptionFailureKind,
 }
@@ -988,18 +989,10 @@ pub struct TraceMessage {
 /// Accumulated true-predicate count for an encountered compiled `cover` site.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoverCount {
+    pub instance_path: String,
     pub node_text_id: usize,
     pub label: String,
     pub count: u64,
-}
-
-/// First conflicting register in snapshot order and the original node IDs
-/// of its first two enabled writers, independent of scheduling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WriteConflict {
-    pub register: usize,
-    pub first: usize,
-    pub second: usize,
 }
 
 /// Rust-owned observable results recorded while executing compiled code.
@@ -1076,11 +1069,10 @@ const TRACE_FORMAT_SPECIFIERS: [(&str, TraceFormatPreference); 9] = [
 ];
 
 struct ContextState {
-    metadata: *const CompiledFunctionMetadata,
+    metadata: *const CompiledCodeMetadata,
     options: ExecutionOptions,
     assertion_failures: Vec<AssertionFailure>,
     assumption_failures: Vec<AssumptionFailure>,
-    write_conflict: Option<WriteConflict>,
     trace_messages: Vec<TraceMessage>,
     // None entries distinguish unexecuted sites from encountered false covers.
     event_counts: Option<Vec<Option<u64>>>,
@@ -1095,18 +1087,18 @@ struct ContextState {
 /// consume a batch of invocations through one context.
 pub struct ExecutionContext<'metadata> {
     state: Box<ContextState>,
-    marker: PhantomData<&'metadata CompiledFunctionMetadata>,
+    marker: PhantomData<&'metadata CompiledCodeMetadata>,
 }
 
 impl<'metadata> ExecutionContext<'metadata> {
-    /// Creates an empty collector for the supplied function metadata.
-    pub fn new(metadata: &'metadata CompiledFunctionMetadata) -> Self {
+    /// Creates an empty collector for the supplied compiled code.
+    pub fn new(metadata: &'metadata CompiledCodeMetadata) -> Self {
         Self::new_with_options(metadata, ExecutionOptions::default())
     }
 
     /// Creates an empty collector with explicit event collection options.
     pub fn new_with_options(
-        metadata: &'metadata CompiledFunctionMetadata,
+        metadata: &'metadata CompiledCodeMetadata,
         options: ExecutionOptions,
     ) -> Self {
         let event_counts = options
@@ -1118,7 +1110,6 @@ impl<'metadata> ExecutionContext<'metadata> {
                 options,
                 assertion_failures: Vec::new(),
                 assumption_failures: Vec::new(),
-                write_conflict: None,
                 trace_messages: Vec::new(),
                 event_counts,
                 cover_order: None,
@@ -1130,7 +1121,7 @@ impl<'metadata> ExecutionContext<'metadata> {
     /// Creates a collector that reports cover sites in first-encounter order,
     /// including covers reached through nested calls.
     pub fn new_in_execution_order(
-        metadata: &'metadata CompiledFunctionMetadata,
+        metadata: &'metadata CompiledCodeMetadata,
         options: ExecutionOptions,
     ) -> Self {
         let mut context = Self::new_with_options(metadata, options);
@@ -1146,13 +1137,12 @@ impl<'metadata> ExecutionContext<'metadata> {
         }
     }
 
-    /// Whether any events, including write conflicts, have been recorded
-    /// since the last clear. A false cover still produces a zero-count event.
+    /// Whether any events have been recorded since the last clear.
+    /// A false cover still produces a zero-count event.
     #[inline]
     pub fn has_events(&self) -> bool {
         let state = &self.state;
-        state.write_conflict.is_some()
-            || !state.assertion_failures.is_empty()
+        !state.assertion_failures.is_empty()
             || !state.assumption_failures.is_empty()
             || !state.trace_messages.is_empty()
             || match &state.cover_order {
@@ -1165,8 +1155,7 @@ impl<'metadata> ExecutionContext<'metadata> {
             }
     }
 
-    /// Resolve PIR events. Block write conflicts are reported separately by
-    /// [`Self::write_conflict`].
+    /// Resolve recorded events using their compiled site metadata.
     pub fn result(&self) -> ExecutionResult {
         let metadata = self.metadata();
         let cover_counts = self
@@ -1178,6 +1167,7 @@ impl<'metadata> ExecutionContext<'metadata> {
                     let count = event_counts[index]?;
                     let site = &metadata.event_sites[index];
                     Some(CoverCount {
+                        instance_path: site.instance_path.clone(),
                         node_text_id: site.node_text_id,
                         label: site.label.clone().unwrap_or_default(),
                         count,
@@ -1207,11 +1197,6 @@ impl<'metadata> ExecutionContext<'metadata> {
         &self.state.assumption_failures
     }
 
-    /// First conflicting block register, independent of assertion masking.
-    pub fn write_conflict(&self) -> Option<WriteConflict> {
-        self.state.write_conflict
-    }
-
     /// Clears all event records and accumulated cover counters.
     pub fn clear(&mut self) {
         self.clear_with_options(self.state.options);
@@ -1222,14 +1207,12 @@ impl<'metadata> ExecutionContext<'metadata> {
     pub fn clear_with_options(&mut self, options: ExecutionOptions) {
         self.state.assertion_failures.clear();
         self.state.assumption_failures.clear();
-        self.state.write_conflict = None;
         self.state.trace_messages.clear();
         self.state.options = options;
         if options.collect_covers {
             match &mut self.state.event_counts {
                 Some(event_counts) => {
-                    // Blocks already track encountered covers. Skip untouched
-                    // slots, including all per-instance write checks.
+                    // Blocks track encountered covers, so skip untouched slots.
                     if let Some(order) = &self.state.cover_order {
                         for &index in order {
                             event_counts[index] = None;
@@ -1251,7 +1234,7 @@ impl<'metadata> ExecutionContext<'metadata> {
         }
     }
 
-    fn metadata(&self) -> &CompiledFunctionMetadata {
+    fn metadata(&self) -> &CompiledCodeMetadata {
         // SAFETY: the context's lifetime guarantees metadata remains alive.
         unsafe { &*self.state.metadata }
     }
@@ -1280,41 +1263,6 @@ fn site(state: &ContextState, site_id: u32, kind: EventKind) -> Option<&EventSit
     (site.kind == kind).then_some(site)
 }
 
-/// Record a conflict only on the failing edge. Independent retained calls
-/// can execute in any order, so keep the earliest register in the snapshot.
-///
-/// # Safety
-/// `context` must point to an active [`ExecutionContext::raw_context`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn xlsynth_pir_record_write_conflict(
-    context: *mut RawExecutionContext,
-    site_id: u32,
-    first: usize,
-    second: usize,
-) {
-    // SAFETY: the caller supplies the context and its owner keeps metadata
-    // alive.
-    let state = unsafe { state_from_raw(context) };
-    let Some(site) = (unsafe { state.metadata.as_ref() })
-        .and_then(|metadata| metadata.event_sites.get(site_id as usize))
-    else {
-        return;
-    };
-    let EventKind::WriteConflict { register } = site.kind else {
-        return;
-    };
-    if state
-        .write_conflict
-        .is_none_or(|previous| register < previous.register)
-    {
-        state.write_conflict = Some(WriteConflict {
-            register,
-            first,
-            second,
-        });
-    }
-}
-
 /// Records a failed assertion from generated code.
 ///
 /// # Safety
@@ -1328,13 +1276,13 @@ pub unsafe extern "C" fn xlsynth_pir_record_assert(
 ) {
     // SAFETY: forwarded from the caller's ABI contract.
     let state = unsafe { state_from_raw(context) };
-    let Some(site) = site(state, site_id, EventKind::Assert).cloned() else {
+    let Some(site) = site(state, site_id, EventKind::Assert) else {
         return;
     };
     state.assertion_failures.push(AssertionFailure {
         node_text_id: site.node_text_id,
-        message: site.message.unwrap_or_default(),
-        label: site.label.unwrap_or_default(),
+        message: site.message.clone().unwrap_or_default(),
+        label: site.label.clone().unwrap_or_default(),
     });
 }
 
@@ -1361,6 +1309,7 @@ pub unsafe extern "C" fn xlsynth_pir_record_assumption_failure(
         return;
     };
     state.assumption_failures.push(AssumptionFailure {
+        instance_path: site.instance_path.clone(),
         node_text_id: site.node_text_id,
         kind,
     });
@@ -2560,10 +2509,11 @@ mod tests {
         assert_eq!(std::mem::size_of::<Token>(), 0);
     }
 
-    fn metadata() -> CompiledFunctionMetadata {
-        CompiledFunctionMetadata {
+    fn metadata() -> CompiledCodeMetadata {
+        CompiledCodeMetadata {
             event_sites: vec![
                 EventSiteMetadata {
+                    instance_path: String::new(),
                     node_text_id: 10,
                     kind: EventKind::Cover,
                     label: Some("covered".to_string()),
@@ -2573,6 +2523,7 @@ mod tests {
                     operand_layouts: Vec::new(),
                 },
                 EventSiteMetadata {
+                    instance_path: String::new(),
                     node_text_id: 11,
                     kind: EventKind::Assert,
                     label: Some("assert_label".to_string()),
@@ -2582,6 +2533,7 @@ mod tests {
                     operand_layouts: Vec::new(),
                 },
                 EventSiteMetadata {
+                    instance_path: String::new(),
                     node_text_id: 12,
                     kind: EventKind::Trace,
                     label: None,
@@ -2603,6 +2555,7 @@ mod tests {
                     ],
                 },
                 EventSiteMetadata {
+                    instance_path: String::new(),
                     node_text_id: 13,
                     kind: EventKind::Assumption(AssumptionFailureKind::ArrayIndexOutOfBounds),
                     label: None,
@@ -2653,30 +2606,38 @@ mod tests {
     }
 
     #[test]
-    fn conflict_order_follows_registers_independently_of_callback_order() {
+    fn sibling_events_keep_their_instance_paths_and_original_ids() {
         let mut metadata = metadata();
-        metadata.event_sites[0].kind = EventKind::WriteConflict { register: 7 };
-        metadata.event_sites[1].kind = EventKind::WriteConflict { register: 2 };
-        let mut context = ExecutionContext::new(&metadata);
-        for order in [[0, 1], [1, 0]] {
-            let mut raw = context.raw_context();
-            for site in order {
-                // SAFETY: the raw context is live and the two sites are valid.
-                unsafe { xlsynth_pir_record_write_conflict(&mut raw, site, site as usize, 3) };
-            }
-            assert!(context.has_events());
-            assert_eq!(
-                context.write_conflict(),
-                Some(WriteConflict {
-                    register: 2,
-                    first: 1,
-                    second: 3
-                })
-            );
-            context.clear();
-            assert_eq!(context.write_conflict(), None);
-            assert!(!context.has_events());
+        metadata.event_sites[0].instance_path = "west.cell".into();
+        metadata.event_sites[3].instance_path = "east.cell".into();
+        let mut east_cover = metadata.event_sites[0].clone();
+        east_cover.instance_path = "east.cell".into();
+        metadata.event_sites.push(east_cover);
+        let mut context =
+            ExecutionContext::new_in_execution_order(&metadata, ExecutionOptions::collect_all());
+        let mut raw = context.raw_context();
+        // SAFETY: All three sites belong to this live context.
+        unsafe {
+            xlsynth_pir_record_cover_predicate(&mut raw, 4, 0);
+            xlsynth_pir_record_cover_predicate(&mut raw, 0, 1);
+            xlsynth_pir_record_assumption_failure(&mut raw, 3);
         }
+        let result = context.result();
+        let mut counts: Vec<_> = result
+            .cover_counts
+            .iter()
+            .map(|c| (c.instance_path.as_str(), c.node_text_id, c.count))
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [("east.cell", 10, 0), ("west.cell", 10, 1)]);
+        assert_eq!(
+            result.assumption_failures,
+            [AssumptionFailure {
+                instance_path: "east.cell".into(),
+                node_text_id: 13,
+                kind: AssumptionFailureKind::ArrayIndexOutOfBounds,
+            }]
+        );
     }
 
     #[test]
@@ -2700,6 +2661,7 @@ mod tests {
         assert_eq!(
             result.assumption_failures,
             vec![AssumptionFailure {
+                instance_path: String::new(),
                 node_text_id: 13,
                 kind: AssumptionFailureKind::ArrayIndexOutOfBounds,
             }]
@@ -2733,8 +2695,9 @@ mod tests {
             bit_count: 12,
             byte_count: 2,
         };
-        let metadata = CompiledFunctionMetadata {
+        let metadata = CompiledCodeMetadata {
             event_sites: vec![EventSiteMetadata {
+                instance_path: String::new(),
                 node_text_id: 20,
                 kind: EventKind::Trace,
                 label: None,
@@ -2826,6 +2789,7 @@ mod tests {
         assert_eq!(
             context.result().cover_counts,
             vec![CoverCount {
+                instance_path: String::new(),
                 node_text_id: 10,
                 label: "covered".into(),
                 count: 0,

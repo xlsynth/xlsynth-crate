@@ -7,7 +7,7 @@ use std::{mem, ptr};
 
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
-    BlockCycleEvents, BlockEvalError, BlockState, BlockValueKind, RegisterInit,
+    BlockCycleEvents, BlockState, BlockValueKind, RegisterInit, validate_values,
 };
 
 use super::{CompiledBlock, CompiledBlockError};
@@ -16,25 +16,14 @@ use crate::{
     NativeValueStorage, read_ir_value_from_native, write_ir_value_to_native,
 };
 
-/// Binds a caller's complete input order to one compiled block's data ports.
-pub struct BlockInputBinding<'block> {
-    block: &'block CompiledBlock,
-    indices: Vec<usize>,
-}
-
-/// Identifies a single output on one compiled block, shared by its
-/// continuations.
-pub struct BlockOutputPort<'block> {
-    block: &'block CompiledBlock,
-    index: usize,
-}
-
-/// A failed destructive tick may have already modified some registers.
+/// Whether samples are readable and an edge is pending. A failed tick can
+/// overwrite both the samples and committed state, so it is terminal.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EdgeState {
     Ready,
     Settled,
-    NeedsRestore,
+    Sampled,
+    Failed,
 }
 
 /// Both operations call the same code with different writable state.
@@ -48,10 +37,10 @@ enum Evaluation {
 ///
 /// Supply every input, including reset, when ticking or settling. A tick
 /// samples the pre-edge state and advances the registers. Settling samples
-/// the current state without an edge. A failed commit leaves the committed
-/// registers intact. If a tick fails after running code that can update
-/// registers in place, restore a snapshot before using the registers again.
-/// Previously published outputs remain available on failure.
+/// the current state without an edge. A failed commit preserves the settled
+/// outputs and committed registers. A failed tick invalidates the continuation.
+/// Start a new continuation from a snapshot taken before the failure with
+/// `RegisterInit::Supplied(snapshot.values().to_vec())`.
 pub struct BlockContinuation<'block> {
     block: &'block CompiledBlock,
     // Only IrValue drives need staging buffers.
@@ -61,7 +50,6 @@ pub struct BlockContinuation<'block> {
     // Empty until the first settle. Ticks write the committed bank directly.
     working: NativeValueStorage,
     samples: NativeValueStorage,
-    last_samples: NativeValueStorage,
     fields: &'block [NativeTupleFieldLayout],
     // The JIT keeps memoized arguments and results past the temporary region.
     // Zeroed validity bytes make the first access miss, even for all-zero
@@ -69,11 +57,10 @@ pub struct BlockContinuation<'block> {
     scratch: Vec<u64>,
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,
-    has_outputs: bool,
     edge: EdgeState,
     // The caller lends us inputs for one tick. After an idle tick, keep a
     // copy so we can reuse the outputs while those inputs repeat. A state
-    // change, settle or restore invalidates the copy.
+    // change, settle or reset invalidates the copy.
     idle_inputs: Option<Vec<IrValue>>,
 }
 
@@ -93,25 +80,35 @@ impl Registers {
                 .map(NativeValueStorage::zeroed)
                 .unwrap_or_else(|| NativeValueStorage { words: Vec::new() })
         };
-        let mut in_place = if block.storage.has_in_place {
+        let in_place = if block.storage.has_in_place {
             allocate()
         } else {
             NativeValueStorage { words: Vec::new() }
         };
-        let mut current = allocate();
+        let mut registers = Self {
+            current: allocate(),
+            in_place,
+        };
+        registers.write(state, block)?;
+        Ok(registers)
+    }
+
+    /// Fill the existing register allocations from an already validated state.
+    fn write(&mut self, state: &BlockState, block: &CompiledBlock) -> Result<(), CompilerError> {
         for (i, (field, value)) in block.storage.fields.iter().zip(state.values()).enumerate() {
             let storage = if block.storage.in_place[i] {
-                &mut in_place
+                &mut self.in_place
             } else {
-                &mut current
+                &mut self.current
             };
             let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut storage.words);
             let dest = &mut bytes[field.offset..field.offset + field.layout.byte_count()];
             // SAFETY: each field's absolute offset respects its alignment
-            // within the native tuple. The state was validated by the plan.
+            // within the native tuple. The register values were validated
+            // first.
             unsafe { write_ir_value_to_native(dest.as_mut_ptr(), &field.layout, value)? };
         }
-        Ok(Self { current, in_place })
+        Ok(())
     }
 }
 
@@ -130,7 +127,7 @@ impl CompiledBlock {
         init: RegisterInit,
         options: ExecutionOptions,
     ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
-        let state = self.plan.initial_state(init)?;
+        let state = self.initial_state(init)?;
         self.continuation_from_state(&state, options)
     }
 
@@ -171,6 +168,11 @@ impl CompiledBlock {
                 CompilerError::InvalidFunction("invalid native output layout".into()).into(),
             );
         };
+        if fields.len() != self.outputs().len() {
+            return Err(
+                CompilerError::InvalidFunction("inconsistent block output count".into()).into(),
+            );
+        }
         let mut scratch = vec![0u64; compiler.scratch_byte_count().div_ceil(size_of::<u64>())];
         compiler.validate_scratch(
             scratch.as_mut_ptr().cast(),
@@ -195,75 +197,39 @@ impl CompiledBlock {
             next,
             working: NativeValueStorage { words: Vec::new() },
             samples: NativeValueStorage::zeroed(compiler.result_layout()),
-            last_samples: NativeValueStorage::zeroed(compiler.result_layout()),
             fields,
             scratch,
             pointers: vec![ptr::null(); compiler.param_layouts().len()],
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
-            has_outputs: false,
             edge: EdgeState::Ready,
             idle_inputs: None,
         })
     }
-
-    /// Binds one name per data input. Subsequent ticks take values in this
-    /// order.
-    pub fn bind_inputs(&self, names: &[&str]) -> Result<BlockInputBinding<'_>, CompiledBlockError> {
-        let inputs = self.plan.inputs();
-        let mut indices = Vec::with_capacity(names.len());
-        let mut seen = vec![false; inputs.len()];
-        for name in names {
-            let index = inputs
-                .iter()
-                .position(|port| port.name == *name)
-                .ok_or_else(|| {
-                    CompilerError::InvalidArgument(format!("unknown block input '{name}'"))
-                })?;
-            if mem::replace(&mut seen[index], true) {
-                return Err(CompilerError::InvalidArgument(format!(
-                    "duplicate block input '{name}'"
-                ))
-                .into());
-            }
-            indices.push(index);
-        }
-        if let Some(index) = seen.iter().position(|seen| !seen) {
-            return Err(CompilerError::InvalidArgument(format!(
-                "missing block input '{}'",
-                inputs[index].name
-            ))
-            .into());
-        }
-        Ok(BlockInputBinding {
-            block: self,
-            indices,
-        })
-    }
-
-    /// Binds a named output once for use with any continuation of this compiled
-    /// block.
-    pub fn bind_output(&self, name: &str) -> Result<BlockOutputPort<'_>, CompiledBlockError> {
-        let index = self
-            .plan
-            .outputs()
-            .iter()
-            .position(|port| port.name == name)
-            .ok_or_else(|| {
-                CompilerError::InvalidArgument(format!("unknown block output '{name}'"))
-            })?;
-        Ok(BlockOutputPort { block: self, index })
-    }
 }
 
 impl BlockContinuation<'_> {
+    /// Start a new trial in the same buffers, without driving reset or taking
+    /// an edge. A successful reset discards pending writes and sampled outputs.
+    /// A failed tick requires a fresh continuation.
+    pub fn reset(&mut self, init: RegisterInit) -> Result<(), CompiledBlockError> {
+        self.check_valid()?;
+        let state = self.block.initial_state(init)?;
+        self.registers.write(&state, self.block)?;
+        self.edge = EdgeState::Ready;
+        self.idle_inputs = None;
+        self.context.clear();
+        Ok(())
+    }
+
     /// Makes combinational outputs available for the supplied inputs and
     /// current registers without advancing the clock. Inputs follow declaration
     /// order. Register writes, assertions, traces and covers are only
     /// observed at clock edges.
     pub fn settle(&mut self, inputs: &[IrValue]) -> Result<(), CompiledBlockError> {
+        self.check_valid()?;
+        self.edge = EdgeState::Ready;
         self.idle_inputs = None;
-        self.evaluate(inputs, 0..self.inputs.len(), Evaluation::Settle)?;
-        self.publish_outputs();
+        self.evaluate(inputs, Evaluation::Settle)?;
         self.edge = EdgeState::Settled;
         Ok(())
     }
@@ -280,7 +246,7 @@ impl BlockContinuation<'_> {
             )
             .into());
         }
-        self.edge = EdgeState::Ready;
+        self.edge = EdgeState::Sampled;
         let events = self.edge_events(true)?;
         mem::swap(&mut self.registers.current, &mut self.next);
         mem::swap(&mut self.registers.in_place, &mut self.working);
@@ -291,72 +257,47 @@ impl BlockContinuation<'_> {
     /// Events respect token and data dependencies. Independent events may
     /// appear in any order, including multiple failures on the same edge.
     pub fn tick(&mut self, inputs: &[IrValue]) -> Result<BlockCycleEvents, CompiledBlockError> {
-        self.tick_in_order(inputs, 0..self.inputs.len(), true)
+        self.tick_with_assertion_check(inputs, true)
     }
 
     /// Advances one edge with inputs in declaration order, masking assertion
     /// failures throughout the block and its callees. Callers that mask
-    /// assertions during reset must check the reset signal themselves. Write
-    /// conflicts, traces and covers behave as in [`Self::tick`].
+    /// assertions during reset must check the reset signal themselves.
+    /// Traces and covers behave as in [`Self::tick`].
     pub fn tick_without_assertions(
         &mut self,
         inputs: &[IrValue],
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
-        self.tick_in_order(inputs, 0..self.inputs.len(), false)
+        self.tick_with_assertion_check(inputs, false)
     }
 
-    /// Advances one edge with inputs in the order established by the binding.
-    /// Events follow the same ordering rules as [`Self::tick`].
-    pub fn tick_bound(
-        &mut self,
-        binding: &BlockInputBinding<'_>,
-        inputs: &[IrValue],
-    ) -> Result<BlockCycleEvents, CompiledBlockError> {
-        if !ptr::eq(self.block, binding.block) {
-            self.check_valid()?;
-            self.edge = EdgeState::Ready;
-            return Err(CompilerError::InvalidArgument(
-                "input binding belongs to another compiled block".into(),
-            )
-            .into());
-        }
-        self.tick_in_order(inputs, binding.indices.iter().copied(), true)
-    }
-
-    /// Guard committed register reads after a destructive error.
+    /// Reject all use of a continuation after a failed tick.
     fn check_valid(&self) -> Result<(), CompiledBlockError> {
-        if self.edge == EdgeState::NeedsRestore {
-            return Err(CompiledBlockError::NeedsRestore);
+        if self.edge == EdgeState::Failed {
+            return Err(CompiledBlockError::FailedTick);
         }
         Ok(())
     }
 
-    /// Evaluates the input drives and committed registers into private samples.
-    fn evaluate(
-        &mut self,
-        inputs: &[IrValue],
-        order: impl Iterator<Item = usize>,
-        mode: Evaluation,
-    ) -> Result<(), CompiledBlockError> {
+    /// Only completed evaluations have readable output storage.
+    fn check_sampled(&self) -> Result<(), CompiledBlockError> {
         self.check_valid()?;
-        self.edge = EdgeState::Ready;
-        if inputs.len() != self.inputs.len() {
-            return Err(BlockEvalError::ValueCount {
-                kind: BlockValueKind::Input,
-                expected: self.inputs.len(),
-                actual: inputs.len(),
-            }
-            .into());
+        if self.edge == EdgeState::Ready {
+            return Err(CompilerError::InvalidArgument("no sampled outputs".into()).into());
         }
-        let compiler = &self.block.compiler;
-        for (value, index) in inputs.iter().zip(order) {
-            self.block.plan.inputs()[index].validate(BlockValueKind::Input, value)?;
+        Ok(())
+    }
+
+    /// Pack typed inputs into the staging buffers in port order.
+    fn evaluate(&mut self, inputs: &[IrValue], mode: Evaluation) -> Result<(), CompiledBlockError> {
+        validate_values(BlockValueKind::Input, self.block.inputs(), inputs)?;
+        for (index, value) in inputs.iter().enumerate() {
             // SAFETY: the storage was sized and aligned for this exact layout,
             // and the port validation checks the complete PIR type.
             unsafe {
                 write_ir_value_to_native(
                     self.pointers[index].cast_mut(),
-                    &compiler.param_layouts()[index],
+                    &self.block.compiler.param_layouts()[index],
                     value,
                 )?;
             }
@@ -372,8 +313,8 @@ impl BlockContinuation<'_> {
     /// native layout until this call returns, disjoint from all writes.
     unsafe fn evaluate_native(&mut self, mode: Evaluation) -> Result<(), CompiledBlockError> {
         let compiler = &self.block.compiler;
-        // A successful tick swaps current and next. Restore can replace
-        // both input allocations, so always refresh their base addresses.
+        // Ticks swap current and next. Settles use a separate working bank
+        // that becomes the committed in-place bank on a successful commit.
         let mut state_args = self.pointers[self.block.inputs().len()..].iter_mut();
         if self.block.storage.has_in_place {
             let bank = match mode {
@@ -412,39 +353,29 @@ impl BlockContinuation<'_> {
         Ok(())
     }
 
-    /// Checks edge events and writes before publishing registers and outputs.
-    fn tick_in_order(
+    /// A successful idle tick can be repeated with the same typed drives.
+    fn tick_with_assertion_check(
         &mut self,
         inputs: &[IrValue],
-        order: impl Iterator<Item = usize> + Clone,
         check_assertions: bool,
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
-        // Bindings can change between ticks, so compare by port. A match
-        // skips evaluate(), including its input validation. Iterator equality
-        // checks the count and IrValue equality includes the type.
-        if let Some(saved) = &self.idle_inputs
-            && order.clone().map(|i| &saved[i]).eq(inputs)
-        {
+        self.check_valid()?;
+        if self.idle_inputs.as_deref() == Some(inputs) {
             return Ok(BlockCycleEvents::default());
         }
-        self.evaluate(inputs, order.clone(), Evaluation::Tick)?;
+        // Only finish_tick can make the samples and registers readable again.
+        self.edge = EdgeState::Failed;
+        self.evaluate(inputs, Evaluation::Tick)?;
         let (events, unchanged) = self.finish_tick(check_assertions)?;
         if unchanged {
-            let saved = self
-                .idle_inputs
-                .get_or_insert_with(|| vec![IrValue::Token; inputs.len()]);
-            for (value, i) in inputs.iter().zip(order) {
-                saved[i].clone_from(value);
-            }
+            inputs.clone_into(self.idle_inputs.get_or_insert_with(Vec::new));
         } else {
             self.idle_inputs = None;
         }
-        self.publish_outputs();
         Ok(events)
     }
 
-    /// Only decode diagnostics on edges that recorded an event or write
-    /// conflict.
+    /// Only decode diagnostics on edges that recorded an event.
     #[inline]
     fn edge_events(&self, check_assertions: bool) -> Result<BlockCycleEvents, CompiledBlockError> {
         if self.block.compiler.metadata().event_sites.is_empty() || !self.context.has_events() {
@@ -459,58 +390,26 @@ impl BlockContinuation<'_> {
         &mut self,
         check_assertions: bool,
     ) -> Result<(BlockCycleEvents, bool), CompiledBlockError> {
-        let events = self.edge_events(check_assertions).inspect_err(|_| {
-            if self.block.storage.has_in_place {
-                self.edge = EdgeState::NeedsRestore;
-            }
-        })?;
-
+        let events = self.edge_events(check_assertions)?;
         // There is no old copy of in-place state to compare for idle ticks.
         let unchanged = !self.block.storage.has_in_place
-            && self.block.can_cache_idle_ticks
+            && self.block.compiler.metadata().event_sites.is_empty()
             && self.registers.current.words == self.next.words;
         mem::swap(&mut self.registers.current, &mut self.next);
+        self.edge = EdgeState::Sampled;
         Ok((events, unchanged))
     }
 
-    /// Exposes the completed samples and recycles the previous output buffer.
-    fn publish_outputs(&mut self) {
-        mem::swap(&mut self.samples, &mut self.last_samples);
-        self.has_outputs = true;
-    }
-
-    /// Reads an owned, typed output from the last successful tick or settle.
+    /// Read a sampled output by its index in [`CompiledBlock::outputs`].
     pub fn output(&self, index: usize) -> Result<IrValue, CompiledBlockError> {
-        if index >= self.block.plan.outputs().len() {
-            return Err(CompilerError::InvalidArgument(format!(
-                "invalid block output index {index}"
-            ))
-            .into());
-        }
-        if !self.has_outputs {
-            return Err(CompilerError::InvalidArgument(
-                "block outputs require a successful tick or settle".into(),
-            )
-            .into());
-        }
-        let field = &self.fields[index];
-        // SAFETY: output fields prefix the native result tuple, whose storage
-        // remains intact until outputs are published or the continuation is
-        // restored.
+        self.check_sampled()?;
+        let field = self.fields.get(index).ok_or_else(|| {
+            CompilerError::InvalidArgument(format!("invalid block output index {index}"))
+        })?;
+        // SAFETY: the output field lies within the initialized sample buffer.
         Ok(unsafe {
-            read_ir_value_from_native(self.last_samples.as_ptr().add(field.offset), &field.layout)?
+            read_ir_value_from_native(self.samples.as_ptr().add(field.offset), &field.layout)?
         })
-    }
-
-    /// Reads an owned output through a port previously bound by this block.
-    pub fn read_output(&self, port: &BlockOutputPort<'_>) -> Result<IrValue, CompiledBlockError> {
-        if !ptr::eq(self.block, port.block) {
-            return Err(CompilerError::InvalidArgument(
-                "output port belongs to another compiled block".into(),
-            )
-            .into());
-        }
-        self.output(port.index)
     }
 
     /// Takes an independent typed snapshot of the committed registers.
@@ -529,59 +428,54 @@ impl BlockContinuation<'_> {
             // field within the live register allocation.
             values.push(unsafe { read_ir_value_from_native(source.as_ptr(), &field.layout)? });
         }
-        Ok(self
-            .block
-            .plan
-            .initial_state(RegisterInit::Supplied(values))?)
-    }
-
-    /// Restores registers from this compiled block and clears sampled outputs.
-    /// Even a failed restore cancels any pending commit. Only a successful
-    /// restore recovers a continuation after a destructive tick failure.
-    pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
-        if self.edge == EdgeState::Settled {
-            self.edge = EdgeState::Ready;
-        }
-        self.block.plan.validate_state(state)?;
-        self.registers = Registers::from_block_state(state, self.block)?;
-        self.edge = EdgeState::Ready;
-        self.idle_inputs = None;
-        self.has_outputs = false;
-        Ok(())
+        self.block.initial_state(RegisterInit::Supplied(values))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xlsynth_pir::block_eval::test_fixtures;
     use xlsynth_pir::ir_parser::Parser;
 
+    /// An idle result must not survive a trial reset with different registers.
     #[test]
-    fn idle_ticks_with_write_conflict_checks_are_cached() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let package = Parser::new(test_fixtures::EXCLUSIVE_WRITES).parse_and_validate_package()?;
-        let block = CompiledBlock::compile(&package, "dual")?;
+    fn reset_reuses_buffers_and_discards_idle_samples() -> Result<(), Box<dyn std::error::Error>> {
+        let ir = r#"package delay
+top block dut(clk: clock, d: bits[8], out: bits[8]) {
+  reg q(bits[8])
+  d: bits[8] = input_port(name=d, id=1)
+  q: bits[8] = register_read(register=q, id=2)
+  w: () = register_write(d, register=q, id=3)
+  out: () = output_port(q, name=out, id=4)
+}"#;
+        let package = Parser::new(ir).parse_and_validate_package()?;
+        let block = CompiledBlock::compile(&package, "dut")?;
         let mut sim = block.new_continuation(RegisterInit::AllZeros)?;
-        let hold = [false, false, false].map(IrValue::bool);
-        sim.tick(&hold)?;
-        assert_eq!(sim.idle_inputs.as_deref(), Some(hold.as_slice()));
-        sim.tick(&hold)?;
+        let inputs = [IrValue::make_ubits(8, 0)?];
+        let samples = sim.samples.as_ptr();
+        sim.tick(&inputs)?;
+        assert_eq!(sim.idle_inputs.as_deref(), Some(inputs.as_slice()));
+        sim.tick(&inputs)?;
+        assert_eq!(sim.output(0)?, inputs[0]);
 
-        let conflict = [false, true, true].map(IrValue::bool);
-        assert!(matches!(
-            sim.tick(&conflict),
-            Err(CompiledBlockError::Evaluation(
-                BlockEvalError::ConflictingWrites {
-                    first: 7,
-                    second: 8,
-                    ..
-                }
-            ))
-        ));
-        sim.tick(&[false, true, false].map(IrValue::bool))?;
-        assert!(sim.idle_inputs.is_none());
-        assert_eq!(sim.snapshot()?.values(), &[IrValue::make_ubits(8, 1)?]);
+        let current = sim.registers.current.as_ptr();
+        let initial = IrValue::make_ubits(8, 7)?;
+        sim.reset(RegisterInit::Supplied(vec![initial.clone()]))?;
+        assert_eq!(sim.registers.current.as_ptr(), current);
+        assert!(sim.output(0).is_err());
+        sim.tick(&inputs)?;
+        assert_eq!(sim.samples.as_ptr(), samples);
+        assert_eq!(sim.output(0)?, initial);
+
+        // A rejected reset must leave this trial intact.
+        sim.settle(std::slice::from_ref(&initial))?;
+        assert!(
+            sim.reset(RegisterInit::Supplied(vec![IrValue::bool(true)]))
+                .is_err()
+        );
+        assert_eq!(sim.snapshot()?.values(), &inputs);
+        sim.commit()?;
+        assert_eq!(sim.snapshot()?.values(), &[initial]);
         Ok(())
     }
 
@@ -623,6 +517,10 @@ top block dut(clk: clock, i: bits[1]) {
         assert_eq!(sim.registers.in_place.as_ptr(), working);
         assert_eq!(sim.working.as_ptr(), committed);
         assert_ne!(sim.registers.in_place.words, sim.working.words);
+        sim.reset(RegisterInit::AllZeros)?;
+        assert_eq!(sim.registers.in_place.as_ptr(), working);
+        assert_eq!(sim.working.as_ptr(), committed);
+        assert!(sim.registers.in_place.words.iter().all(|&word| word == 0));
         Ok(())
     }
 }

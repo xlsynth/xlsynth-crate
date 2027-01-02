@@ -25,7 +25,8 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
-use xlsynth_pir::ir::{Fn, Package, PackageMember};
+use xlsynth_pir::block_eval::BlockEvalError;
+use xlsynth_pir::ir::{Fn, NodeGraph, Package, PackageMember};
 use xlsynth_pir::ir_eval::FnEvalFailure;
 use xlsynth_pir::ir_utils::is_valid_package_name;
 use xlsynth_pir::{IrBits, IrValue};
@@ -35,7 +36,7 @@ use crate::lower::{LoweredModule, lower_with_imports};
 use crate::{
     BxWarning, CheckedModule, ImportOptions, ResetBehavior, bx_import, check, set_root_path,
 };
-use simulation::{Observed, Simulation};
+use simulation::{BlockRtlSimulation, Observed};
 
 /// Concrete trials per property, reproducible from the same seed.
 #[derive(Clone, Copy, Debug)]
@@ -606,9 +607,9 @@ fn ir_assertion_diagnostic(label: &str, message: &str) -> String {
 
 /// Check the values PIR constructs in an evaluation, including intermediates
 /// in invoked functions and bodies of nonempty maps and loops.
-pub(crate) fn check_evaluation_layouts(package: &Package, function: &Fn) -> Result<(), String> {
-    fn check_nodes<'a>(function: &'a Fn, callees: &mut Vec<&'a str>) -> Result<(), String> {
-        for node in &function.nodes {
+pub(crate) fn check_evaluation_layouts(package: &Package, graph: &NodeGraph) -> Result<(), String> {
+    fn check_nodes<'a>(graph: &'a NodeGraph, callees: &mut Vec<&'a str>) -> Result<(), String> {
+        for node in &graph.nodes {
             crate::typed::check_value_materialization(&node.ty)?;
             if let Some(name) = proof_bounds::executed_callee(node) {
                 callees.push(name);
@@ -617,7 +618,7 @@ pub(crate) fn check_evaluation_layouts(package: &Package, function: &Fn) -> Resu
         Ok(())
     }
     let mut callees = Vec::new();
-    check_nodes(function, &mut callees)?;
+    check_nodes(graph, &mut callees)?;
     if callees.is_empty() {
         return Ok(());
     }
@@ -642,21 +643,21 @@ pub(crate) fn check_evaluation_layouts(package: &Package, function: &Fn) -> Resu
 }
 
 /// The live circuit sampled by a clocked test or property.
-struct Harness<'a>(&'a mut dyn ClockedHarness);
+struct Harness<'a>(&'a mut dyn BlockSimulation);
 
 /// A clocked circuit driven and sampled by the procedural test interpreter.
-trait ClockedHarness {
+trait BlockSimulation {
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String>;
     fn tick(&mut self) -> Result<(), ExecutionError>;
     fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError>;
 }
 
-impl ClockedHarness for Simulation {
+impl BlockSimulation for BlockRtlSimulation {
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
-        Simulation::drive(self, name, value)
+        BlockRtlSimulation::drive(self, name, value)
     }
     fn tick(&mut self) -> Result<(), ExecutionError> {
-        Simulation::tick(self)
+        BlockRtlSimulation::tick(self)
     }
     fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError> {
         self.output_observed(index).map_err(ExecutionError::Runtime)
@@ -692,6 +693,20 @@ enum ExecutionError {
     Runtime(String),
     Assertion(String),
     Unknown(String),
+}
+
+impl From<BlockEvalError> for ExecutionError {
+    fn from(error: BlockEvalError) -> Self {
+        if let BlockEvalError::Runtime(failure) = &error
+            && let Some(assertion) = failure.assertion_failures.first()
+        {
+            return Self::Assertion(ir_assertion_diagnostic(
+                &assertion.label,
+                &assertion.message,
+            ));
+        }
+        Self::Runtime(error.to_string())
+    }
 }
 
 impl From<String> for ExecutionError {

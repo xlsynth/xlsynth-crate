@@ -354,20 +354,19 @@ optional helper calls, load enables, resets, and scalar or aggregate values.
 The first eight input bytes seed the initial register values and 32 cycles of
 [mixed input vectors](../../FUZZ.md#shared-concrete-input-sampling). The remaining
 bytes select the topology and generate the package. The target can also
-instantiate the generated block twice with independent inputs, checking
-that shared code preserves per-instance diagnostics and register updates.
+instantiate the generated block twice with a common synchronous reset
+and independent data and enable inputs. Shared code must preserve
+per-instance diagnostics and register updates.
 
-Each package is compiled once. The PIR interpreter, `CompiledBlock::step`, and
+A register with multiple write ports must produce the JIT's specific
+unsupported-node error. Any other compilation failure fails the sample.
+For supported blocks, the PIR interpreter, `CompiledBlock::step`, and
 a persistent `BlockContinuation::tick` advance independently. The target
 compares pre-edge outputs, committed registers, traces, and coverage on every
 cycle. Independent events may occur in any order within or across instances,
 but their multiplicity must match. The target also checks that settling
 between edges produces the expected outputs without changing registers.
-Failed assertions must produce the same diagnostics and preserve the last
-published outputs. The target checks that committed registers are unchanged
-unless the failed tick may have updated registers in place. When a snapshot
-returns `NeedsRestore`, the target restores the continuation from the pre-edge
-state held by the `CompiledBlock::step` caller before comparing registers.
-Restoring the continuation clears the sampled outputs. Comparing all
-registers catches incorrect native lowering and register updates even when
-the affected register never reaches an output.
+Comparing all registers catches incorrect native lowering even when a
+register never reaches an output. At the first failed assertion, all three
+runners must agree on the diagnostics. The sequence then ends because a
+failed native tick invalidates the continuation, including sampled outputs.

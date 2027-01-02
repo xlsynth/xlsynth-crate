@@ -13,7 +13,7 @@ mod tests;
 mod verify;
 
 use crate::{NativeValueLayout, ScalarLayout};
-pub(super) use lowering::EntryBuffers;
+pub(super) use lowering::{ChildRegisterPointers, EntryBuffers};
 pub(super) use plan::CallAbiBuilder;
 
 /// A compiled function or block. Neither descriptor borrows the source graph.

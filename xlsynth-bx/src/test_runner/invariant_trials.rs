@@ -14,15 +14,15 @@ use xlsynth_pir::ir::{Package, Register, Type};
 use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 
 use super::InvariantProgram;
-use super::backends::ConcreteCircuit;
-use super::interpreted::PirCircuit;
+use super::interpreted::TransitionReplay;
 use super::invariant::BxInvariantProof;
 use super::proof::{check_block_expansion, describe_choices};
 use super::quickcheck::Stimulus;
 use super::simulation::Observed;
 use super::trial_hierarchy::TrialHierarchy;
 use super::{
-    BxTestOptions, BxTestResult, ClockedHarness, ExecutionError, FourValuedReport, QuickCheckReport,
+    BlockSimulation, BxTestOptions, BxTestResult, ExecutionError, FourValuedReport,
+    QuickCheckReport,
 };
 use crate::CheckedModule;
 use crate::ast::SourcePosition;
@@ -163,8 +163,8 @@ impl BxInvariantProof {
                 ));
             }
         }
-        let mut pir = PirCircuit::from_transition(&self.replay_hardware.package, transition)?;
-        pir.reset_trial(&trace.registers)?;
+        let mut pir =
+            TransitionReplay::new(&self.replay_hardware.package, transition, &trace.registers)?;
         match trace.execute(harness, &mut pir) {
             Err(failure) if matches!(failure.error, ExecutionError::Assertion(_)) => {
                 Ok(trace.describe(harness, &failure, false))
@@ -242,7 +242,7 @@ impl<'a> Trace<'a> {
 
     fn drive(
         harness: &TraceLayout<'_>,
-        circuit: &mut dyn ClockedHarness,
+        circuit: &mut dyn BlockSimulation,
         frame: &[IrValue],
     ) -> Result<(), String> {
         for (param, value) in harness.program.params.iter().zip(frame) {
@@ -263,7 +263,7 @@ impl<'a> Trace<'a> {
     fn execute(
         &self,
         harness: &TraceLayout<'_>,
-        circuit: &mut dyn ClockedHarness,
+        circuit: &mut dyn BlockSimulation,
     ) -> Result<(), TrialFailure> {
         let program = harness.program;
         let failure = |cycle, error| TrialFailure {
@@ -410,7 +410,7 @@ pub(super) fn run(
         four_valued: qc.cross_check_vastly.then(FourValuedReport::default),
     };
     let result = (|| -> Result<(), String> {
-        // The interpreter elaborates the instance tree into a cycle plan.
+        // Bound the hierarchy before the interpreter inlines all instances.
         check_block_expansion(hardware, &program.harness)?;
         let hierarchy = TrialHierarchy::prepare(hardware, &program.harness, options)?;
         let block = hierarchy

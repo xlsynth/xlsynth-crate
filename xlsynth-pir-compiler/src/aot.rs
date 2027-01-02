@@ -33,9 +33,8 @@ use xlsynth_pir_compiler_runtime::{
 };
 
 use crate::{
-    AotArtifact, AotEntrypointArtifact, AotPackageEntrypoint, CompilerError,
-    NativeTupleFieldLayout, NativeValueLayout, ScalarLayout, WideBitsLayout, compile_aot_package,
-    compile_package_aot,
+    AotArtifact, AotEntrypointArtifact, AotPackageEntrypoint, CompilerError, NativeValueLayout,
+    ScalarLayout, WideBitsLayout, compile_aot_package, compile_package_aot, compute_struct_layout,
 };
 
 /// Inputs required to emit one generated native AOT wrapper from PIR text.
@@ -955,11 +954,10 @@ impl<'a> ValidatedPirAotPackage<'a> {
                     element_count: *size,
                 })
             }
-            PirAotType::Tuple { elements } => self.lower_fields_to_tuple_layout(
+            PirAotType::Tuple { elements } => compute_struct_layout(
                 elements
                     .iter()
-                    .map(|element| self.lower_type_to_layout(element, active_refs))
-                    .collect::<Result<Vec<_>, _>>()?,
+                    .map(|element| self.lower_type_to_layout(element, active_refs)),
             ),
             PirAotType::TypeRef { module, name } => {
                 let key = PirAotDeclKey {
@@ -980,11 +978,10 @@ impl<'a> ValidatedPirAotPackage<'a> {
                 })?;
                 active_refs.push(key);
                 let result = match decl {
-                    PirAotDecl::Struct { fields, .. } => self.lower_fields_to_tuple_layout(
+                    PirAotDecl::Struct { fields, .. } => compute_struct_layout(
                         fields
                             .iter()
-                            .map(|field| self.lower_type_to_layout(&field.ty, active_refs))
-                            .collect::<Result<Vec<_>, _>>()?,
+                            .map(|field| self.lower_type_to_layout(&field.ty, active_refs)),
                     ),
                     PirAotDecl::Enum { bit_count, .. } => Ok(native_bits_layout(*bit_count)),
                     PirAotDecl::Alias { target, .. } => {
@@ -995,32 +992,6 @@ impl<'a> ValidatedPirAotPackage<'a> {
                 result
             }
         }
-    }
-
-    fn lower_fields_to_tuple_layout(
-        &self,
-        field_layouts: Vec<NativeValueLayout>,
-    ) -> Result<NativeValueLayout, CompilerError> {
-        let mut fields = Vec::with_capacity(field_layouts.len());
-        let mut byte_count = 0usize;
-        let mut alignment = 1usize;
-        for layout in field_layouts {
-            byte_count = align_up_local(byte_count, layout.alignment())?;
-            fields.push(NativeTupleFieldLayout {
-                layout: Box::new(layout.clone()),
-                offset: byte_count,
-            });
-            byte_count = byte_count.checked_add(layout.byte_count()).ok_or_else(|| {
-                CompilerError::UnsupportedType("PIR AOT tuple layout size overflow".into())
-            })?;
-            alignment = alignment.max(layout.alignment());
-        }
-        byte_count = align_up_local(byte_count, alignment)?;
-        Ok(NativeValueLayout::Tuple {
-            fields,
-            byte_count,
-            alignment,
-        })
     }
 }
 
@@ -1623,14 +1594,6 @@ fn validate_scalar_bit_count(
     Ok(())
 }
 
-fn align_up_local(value: usize, alignment: usize) -> Result<usize, CompilerError> {
-    debug_assert!(alignment.is_power_of_two());
-    value
-        .checked_add(alignment - 1)
-        .map(|value| value & !(alignment - 1))
-        .ok_or_else(|| CompilerError::UnsupportedType("PIR AOT layout size overflow".into()))
-}
-
 fn pir_aot_decl_name(decl: &PirAotDecl) -> &str {
     match decl {
         PirAotDecl::Struct { name, .. }
@@ -1814,7 +1777,7 @@ fn render_runner_items(
 {public_runtime_imports}use std::sync::LazyLock;
 #[allow(unused_imports)]
 use xlsynth_pir_compiler_runtime::{{
-    AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
+    AssumptionFailureKind, CompiledCodeMetadata, EventKind, EventSiteMetadata,
     ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
     xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
     xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
@@ -1833,7 +1796,7 @@ unsafe extern "C" {{
 
 const SCRATCH_BYTE_COUNT: usize = {scratch_bytes};
 const SCRATCH_ALIGNMENT: usize = {scratch_alignment};
-static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
+static FUNCTION_METADATA: LazyLock<CompiledCodeMetadata> =
     LazyLock::new(|| {metadata});
 
 {type_declarations}fn ensure_runtime_symbols_linked() {{
@@ -2007,12 +1970,13 @@ fn render_function_metadata(sites: &[EventSiteMetadata]) -> String {
         .map(render_event_site)
         .collect::<Vec<_>>()
         .join(", ");
-    format!("CompiledFunctionMetadata {{ event_sites: vec![{sites}] }}")
+    format!("CompiledCodeMetadata {{ event_sites: vec![{sites}] }}")
 }
 
 fn render_event_site(site: &EventSiteMetadata) -> String {
     format!(
-        "EventSiteMetadata {{ node_text_id: {}, kind: {}, label: {}, message: {}, format: {}, verbosity: {}, operand_layouts: vec![{}] }}",
+        "EventSiteMetadata {{ instance_path: {:?}.to_string(), node_text_id: {}, kind: {}, label: {}, message: {}, format: {}, verbosity: {}, operand_layouts: vec![{}] }}",
+        site.instance_path,
         site.node_text_id,
         render_event_kind(site.kind),
         render_optional_string(&site.label),
@@ -2030,9 +1994,6 @@ fn render_event_site(site: &EventSiteMetadata) -> String {
 fn render_event_kind(kind: EventKind) -> String {
     match kind {
         EventKind::Assert => "EventKind::Assert".into(),
-        EventKind::WriteConflict { register } => {
-            format!("EventKind::WriteConflict {{ register: {register} }}")
-        }
         EventKind::Cover => "EventKind::Cover".into(),
         EventKind::Trace => "EventKind::Trace".into(),
         EventKind::Assumption(kind) => format!(

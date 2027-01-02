@@ -9,7 +9,7 @@ use xlsynth_pir::block_invoke_inline::append_callee_body;
 use xlsynth_pir::ir::{Fn, Node, NodeGraph, NodePayload as P, NodeRef};
 use xlsynth_pir::ir_utils::{operands, remap_payload_with};
 
-use crate::{CompilerError, batch};
+use crate::batch;
 
 // Allow common aggregate accessors to expose tuple fields and avoid a
 // round trip through a call result buffer. A single use can grow further
@@ -40,8 +40,8 @@ struct Candidate<'a> {
     requires_literal: bool,
 }
 
-/// Retained block invokes must keep their packed state operands and independent
-/// next-state writes. Only ordinary functions enter the candidate table.
+/// Only ordinary functions enter the candidate table. Block instantiations
+/// have already been selected by the block inliner.
 pub(super) struct Inliner<'a> {
     uses: HashMap<String, Uses>,
     candidates: HashMap<&'a str, Candidate<'a>>,
@@ -135,7 +135,7 @@ impl<'a> Inliner<'a> {
         graph: &mut NodeGraph,
         params: &mut [NodeRef],
         results: &mut [NodeRef],
-    ) -> Result<(), CompilerError> {
+    ) -> Result<(), String> {
         // Leave graphs with no eligible calls untouched.
         if !graph.nodes.iter().any(|node| {
             matches!(&node.payload,
@@ -156,8 +156,7 @@ impl<'a> Inliner<'a> {
             {
                 append_callee_body(callee, operands, &mut nodes, &mut self.last_id, |_, _| {
                     Ok(())
-                })
-                .map_err(CompilerError::InvalidFunction)?
+                })?
             } else {
                 let result = NodeRef { index: nodes.len() };
                 nodes.push(node);

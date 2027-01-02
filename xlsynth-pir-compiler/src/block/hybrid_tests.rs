@@ -4,12 +4,12 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvalError, BlockEvalPlan, BlockEvaluator, RegisterInit};
-use xlsynth_pir::ir::NodePayload;
+use xlsynth_pir::block_eval::{BlockEvalError, BlockEvaluator, RegisterInit};
+use xlsynth_pir::ir::Type;
 use xlsynth_pir::ir_eval::AssertionFailure;
 use xlsynth_pir::ir_parser::Parser;
 
-use super::{BlockCompilation, CompiledBlockError, callees};
+use super::{BlockCompilation, CompiledBlockError};
 use crate::call_abi::{
     ArgumentId, CallAbi, InputBuffer, InputLocation, InputSource, NativeArgument,
     OutputDestination, OutputLocation, RegisterStorage,
@@ -18,7 +18,7 @@ use crate::{Body, NativeValueLayout, plan_reachable_functions};
 
 /// Both state pointers travel directly, regardless of register count.
 #[test]
-fn one_state_pointer_per_call() -> Result<(), Box<dyn std::error::Error>> {
+fn one_pointer_per_state_bank_per_call() -> Result<(), Box<dyn std::error::Error>> {
     for count in [12, 100] {
         let widths: Vec<_> = [1, 63, 9, 3].into_iter().cycle().take(count).collect();
         let mut ir = String::from("package packed\nblock leaf(clk: clock) {\n");
@@ -54,9 +54,9 @@ top block dut(clk: clock, x: bits[1]) {
             .parse_package()
             .map_err(|e| e.to_string())?;
         let compilation = BlockCompilation::prepare(&package, "dut")?;
-        assert_eq!(compilation.retained.len(), 1);
+        assert_eq!(compilation.blocks.len(), 2);
         let mut inspect = BlockCompilation::prepare(&package, "dut")?;
-        let top = inspect.lower_blocks()?.top;
+        let top = inspect.lower_blocks()?;
         let mut planned = plan_reachable_functions(Some(&inspect.package), Body::Block(&top))?;
         let entry = &planned.plans["dut"].abi;
         let CallAbi::Block(root) = entry else {
@@ -117,23 +117,18 @@ top block dut(clk: clock, x: bits[1]) {
             ]
         ));
         assert!(leaf.native.returns.is_empty());
+        // Retained instances have no data inputs or outputs. Each one
+        // maps its logical registers into a distinct slice of the parent.
+        assert_eq!(top.calls.len(), 2);
         let mut offsets = Vec::new();
-        for node in &top.graph.nodes {
-            if let NodePayload::Invoke { operands, .. } = &node.payload {
-                let [source] = operands.as_slice() else {
-                    panic!("each leaf should receive only its state pointer");
-                };
-                let index = top.graph.params.iter().position(|n| n == source).unwrap();
-                let (param, offset) = entry.source(index);
-                assert_eq!(
-                    param,
-                    InputLocation::PointerTableEntry {
-                        argument: ArgumentId(0),
-                        index: 1
-                    }
-                );
-                offsets.push(offset);
-            }
+        for (i, call) in top.calls.iter().enumerate() {
+            assert_eq!(call.callee, "leaf");
+            assert!(call.inputs.is_empty());
+            assert_eq!(call.ty, Type::Tuple(vec![]));
+            let first = 1 + i * count;
+            assert_eq!(call.registers, first..first + count);
+            assert_eq!(call.current_offset, current.fields[first].offset);
+            offsets.push(call.current_offset);
         }
         // A dropped next-state field is inconsistent even though every
         // current-state read still resolves to the right register.
@@ -157,6 +152,17 @@ top block dut(clk: clock, x: bits[1]) {
         assert_eq!(offsets, [a.offset, b.offset]);
         assert_eq!(a.layout, b.layout);
         assert_eq!(a.offset, a.layout.alignment());
+        let leaf_type = Type::Tuple(
+            widths
+                .iter()
+                .map(|&width| Box::new(Type::Bits(width)))
+                .collect(),
+        );
+        assert_eq!(*a.layout, NativeValueLayout::from_type(&leaf_type)?);
+        // The final u16 and u8 follow a u64, leaving five padding bytes
+        // before the next child's first register.
+        let last = &code.storage.fields[count];
+        assert_eq!(b.offset, last.offset + last.layout.byte_count() + 5);
         assert_eq!(b.offset, a.offset + a.layout.byte_count());
         assert_eq!(code.compiler.result_layout().byte_count(), 0);
         assert_eq!(code.compiler.scratch_byte_count(), 0);
@@ -171,7 +177,7 @@ top block dut(clk: clock, x: bits[1]) {
         let expected = oracle.step(&start, &inputs)?;
         sim.tick(&inputs)?;
         assert_eq!(sim.snapshot()?.values(), expected.next_state.values());
-        sim.restore(&saved)?;
+        sim.reset(RegisterInit::Supplied(saved.values().to_vec()))?;
         assert_eq!(sim.snapshot()?.values(), start.values());
         sim.tick(&inputs)?;
         assert_eq!(sim.snapshot()?.values(), expected.next_state.values());
@@ -213,22 +219,35 @@ top block dut(x: bits[4]) {
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     // Exercise both call boundaries regardless of the small-block threshold.
-    let (plan, retained) =
-        BlockEvalPlan::prepare_program(&package, "dut", |_| HashSet::from(["leaf", "pair"]))?;
-    assert_eq!(retained.len(), 2);
-    let code = BlockCompilation {
-        package: callees(&package, plan.graph(), &retained)?,
-        plan,
-        retained,
-    }
-    .compile()?;
-    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    let compilation = BlockCompilation::prepare_with_policy(&package, "dut", |_| {
+        HashSet::from(["leaf", "pair"])
+    })?;
+    assert_eq!(compilation.blocks.len(), 3);
+    let code = compilation.compile()?;
+    let mut sites = code
+        .compiler
+        .metadata()
+        .event_sites
+        .iter()
+        .map(|site| (site.instance_path.as_str(), site.node_text_id))
+        .collect::<Vec<_>>();
+    sites.sort_unstable();
+    assert_eq!(
+        sites,
+        [
+            ("left.a.probe", 3),
+            ("left.b.probe", 3),
+            ("right.a.probe", 3),
+            ("right.b.probe", 3),
+        ]
+    );
     for (pulses, label) in [
         (0b1110, "left.a.probe.pulse"),
         (0b1101, "left.b.probe.pulse"),
         (0b1011, "right.a.probe.pulse"),
         (0b0111, "right.b.probe.pulse"),
     ] {
+        let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
         let error = sim.tick(&[IrValue::make_ubits(4, pulses)?]).unwrap_err();
         let CompiledBlockError::Evaluation(BlockEvalError::Runtime(failure)) = error else {
             return Err(error.into());
@@ -250,15 +269,14 @@ enum Drive {
     Reset,
     Write,
     Hold,
-    Conflict,
     Settle,
 }
 
-/// Two retained levels of state share an edge with a projected RAM write.
+/// Two retained levels of state share an edge with an in-place RAM write.
 /// A disabled leaf must hold its current value even if the previous evaluation
 /// populated its next-state slot and then discarded the result.
 #[test]
-fn nested_holds_after_settle_and_ram_conflict() -> Result<(), Box<dyn std::error::Error>> {
+fn nested_holds_after_discarded_settle() -> Result<(), Box<dyn std::error::Error>> {
     // Each retained leaf inlines a monitor. The pair has no local sites,
     // so it must forward its event base to both leaves.
     let ir = r#"package mixed
@@ -319,13 +337,12 @@ block pair(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8]) {
   w: () = register_write(x8, register=sum, id=35)
   y: () = output_port(q, name=y, id=36)
 }
-top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], y: bits[8]) {
+top block dut(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8]) {
   reg mem(bits[8][2])
   instantiation left(block=pair, kind=block)
   instantiation right(block=pair, kind=block)
   rst: bits[1] = input_port(name=rst, id=37)
   en: bits[1] = input_port(name=en, id=38)
-  fail: bits[1] = input_port(name=fail, id=39)
   enabled: () = cover(en, label="enabled", id=67)
   d: bits[8] = input_port(name=d, id=40)
   old: bits[8][2] = register_read(register=mem, id=41)
@@ -340,17 +357,14 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
   b: bits[8] = instantiation_output(instantiation=right, port_name=y, id=50)
   data: bits[8] = xor(a, b, id=51)
   next: bits[8][2] = array_update(old, data, indices=[en], id=52)
-  other: bits[8][2] = array_update(old, d, indices=[rst], id=53)
-  yes: bits[1] = literal(value=1, id=54)
-  wa: () = register_write(next, register=mem, load_enable=yes, id=55)
-  wb: () = register_write(other, register=mem, load_enable=fail, id=56)
+  write: () = register_write(next, register=mem, id=55)
   y: () = output_port(prev, name=y, id=57)
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let compilation = BlockCompilation::prepare(&package, "dut")?;
-    assert_eq!(compilation.retained.len(), 2);
+    assert_eq!(compilation.blocks.len(), 3);
     let mut inspect = BlockCompilation::prepare(&package, "dut")?;
-    let top = inspect.lower_blocks()?.top;
+    let top = inspect.lower_blocks()?;
     let mut planned = plan_reachable_functions(Some(&inspect.package), Body::Block(&top))?;
     for (name, output_count) in [("leaf", 2), ("pair", 1)] {
         let CallAbi::Block(abi) = &planned.plans[name].abi else {
@@ -411,7 +425,7 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
         RegisterStorage::InPlace {
             current: InputLocation::PointerTableEntry {
                 argument: ArgumentId(0),
-                index: 4
+                index: 3
             },
             offset: 0
         }
@@ -424,10 +438,12 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
     let init = RegisterInit::Random { seed: 913 };
     let mut sim = code.new_continuation(init.clone())?;
     let mut state = oracle.initial_state(init)?;
+    assert_eq!(code.inputs(), oracle.inputs());
+    assert_eq!(code.outputs(), oracle.outputs());
+    assert_eq!(code.registers(), oracle.registers());
     let sequence = [
         Drive::Reset,
         Drive::Write,
-        Drive::Conflict,
         Drive::Hold,
         Drive::Write,
         Drive::Settle,
@@ -438,45 +454,23 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
         let inputs = [
             IrValue::bool(drive == Drive::Reset),
             IrValue::bool(!matches!(drive, Drive::Reset | Drive::Hold)),
-            IrValue::bool(drive == Drive::Conflict),
             IrValue::make_ubits(8, i as u64 * 29)?,
         ];
-        if drive == Drive::Conflict {
-            let previous = sim.output(0)?;
-            let committed = sim.snapshot()?;
-            assert!(matches!(
-                oracle.step(&state, &inputs),
-                Err(BlockEvalError::ConflictingWrites { .. })
-            ));
-            assert!(matches!(
-                sim.tick(&inputs),
-                Err(CompiledBlockError::Evaluation(BlockEvalError::ConflictingWrites {
-                    register, first: 55, second: 56,
-                })) if register == "mem"
-            ));
-            assert_eq!(sim.output(0)?, previous);
-            assert!(matches!(
-                sim.snapshot(),
-                Err(CompiledBlockError::NeedsRestore)
-            ));
-            sim.restore(&committed)?;
+        let expected = oracle.step(&state, &inputs)?;
+        if drive == Drive::Settle {
+            sim.settle(&inputs)?;
         } else {
-            let expected = oracle.step(&state, &inputs)?;
-            if drive == Drive::Settle {
-                sim.settle(&inputs)?;
-            } else {
-                let events = sim.tick(&inputs)?;
-                assert_eq!(events.cover_counts.len(), 5);
-                for hit in &expected.cover_counts {
-                    assert!(
-                        events.cover_counts.contains(hit),
-                        "missing {hit:?} at step {i}"
-                    );
-                }
-                state = expected.next_state;
+            let events = sim.tick(&inputs)?;
+            assert_eq!(events.cover_counts.len(), 5);
+            for hit in &expected.cover_counts {
+                assert!(
+                    events.cover_counts.contains(hit),
+                    "missing {hit:?} at step {i}"
+                );
             }
-            assert_eq!(sim.output(0)?, expected.outputs[0]);
+            state = expected.next_state;
         }
+        assert_eq!(sim.output(0)?, expected.outputs[0]);
         assert_eq!(sim.snapshot()?.values(), state.values(), "step {i}");
     }
     Ok(())
@@ -550,7 +544,25 @@ top block dut(clk: clock, d: bits[16], y: bits[16]) {
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let compilation = BlockCompilation::prepare(&package, "dut")?;
-    assert_eq!(compilation.retained.len(), 2);
+    assert_eq!(compilation.blocks.len(), 3);
+    let mut inspect = BlockCompilation::prepare(&package, "dut")?;
+    let lowered = inspect.lower_blocks()?;
+    assert_eq!(lowered.calls.len(), 2);
+    for (i, call) in lowered.calls.iter().enumerate() {
+        let first = 2 + i * 5;
+        assert_eq!(call.registers, first..first + 5);
+        // Each pair owns a u16 and two u8s in the current bank, and
+        // two u16[2] memories in the in-place bank.
+        assert_eq!(call.current_offset, 2 + i * 4);
+        assert_eq!(call.in_place_offset, 4 + i * 8);
+        // The pair accumulator is the first ordinary register. The first
+        // leaf's memory is the first register in the in-place bank.
+        assert_eq!(call.current_offset, lowered.storage.fields[first].offset);
+        assert_eq!(
+            call.in_place_offset,
+            lowered.storage.fields[first + 1].offset
+        );
+    }
     let code = compilation.compile()?;
     // Preorder is (saved, history), then (acc, mem, head, mem, head)
     // for each pair. The three-byte history forces padding before the leaves.
@@ -588,7 +600,7 @@ top block dut(clk: clock, d: bits[16], y: bits[16]) {
             );
         }
         sim.settle(&[IrValue::make_ubits(16, 123)?])?;
-        sim.restore(&saved)?;
+        sim.reset(RegisterInit::Supplied(saved.values().to_vec()))?;
         assert!(sim.commit().is_err());
         assert_eq!(sim.snapshot()?.values(), saved.values());
     }

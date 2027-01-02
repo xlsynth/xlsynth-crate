@@ -2,17 +2,27 @@
 
 //! Select and inline modeled block hierarchies for consumers of flat PIR.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use crate::block_cycles::eliminate_false_block_cycles;
-use crate::block_field_projections::{
-    FeedbackBudget, schedule_with_helpers, schedule_with_tuple_fields,
-};
+use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::ir::{
-    self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register,
+    self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register, Unop,
 };
-use crate::ir_utils::{allocate_node_id, get_topological, remap_payload_with};
+use crate::ir_rebase_ids::package_max_emitted_node_id;
+use crate::ir_utils::{
+    allocate_node_id, callees_in_node_order, max_node_text_id, remap_payload_with,
+};
 use crate::validity::SignalKind;
+
+mod bindings;
+mod evaluation;
+
+pub use bindings::{InstanceBindings, instance_bindings, instance_dependencies};
+pub use evaluation::{
+    BlockInliningResult, InlinedHierarchy, NodeOrigin, RetainedInstance, definition_paths,
+    inline_all_for_evaluation, inline_for_evaluation, qualified,
+};
 
 /// Blocks and functions occupy separate namespaces in a PIR package.
 fn member_key(member: &PackageMember) -> (&str, MemberType) {
@@ -22,20 +32,25 @@ fn member_key(member: &PackageMember) -> (&str, MemberType) {
     }
 }
 
-/// Rejects an opaque external instance reachable from the selected block, or
-/// from any block if no top is given. Check before behavior-dependent work.
-pub fn reject_reachable_opaque_extern_blocks(
-    package: &ir::Package,
-    top: Option<&str>,
-) -> Result<(), String> {
-    let blocks: HashMap<_, _> = package
+/// Index definitions by block name independently of the function namespace.
+fn index_blocks(package: &ir::Package) -> HashMap<&str, &Block> {
+    package
         .members
         .iter()
         .filter_map(|member| match member {
             PackageMember::Block(block) => Some((block.name.as_str(), block)),
             PackageMember::Function(_) => None,
         })
-        .collect();
+        .collect()
+}
+
+/// Rejects an opaque external instance reachable from the selected block, or
+/// from any block if no top is given. Check before behavior-dependent work.
+pub fn reject_reachable_opaque_extern_blocks(
+    package: &ir::Package,
+    top: Option<&str>,
+) -> Result<(), String> {
+    let blocks = index_blocks(package);
     let mut pending = Vec::new();
     if let Some(top) = top {
         if let Some(&block) = blocks.get(top) {
@@ -73,7 +88,7 @@ pub fn reject_reachable_opaque_extern_blocks(
                 let path = components
                     .into_iter()
                     .rev()
-                    .map(|segment| segment.replace('$', "$$").replace('.', "$d"))
+                    .map(|segment| qualified("", segment))
                     .collect::<Vec<_>>()
                     .join(".");
                 return Err(format!(
@@ -104,50 +119,13 @@ pub fn flatten_block_hierarchy(package: &ir::Package, top: &str) -> Result<ir::P
     Ok(hierarchy)
 }
 
-/// Build a flat block for a transition that will be replayed in the evaluator.
-/// Schedule after connecting each instance so individual fields can cross a
-/// tuple port. Use the evaluator's rules for retaining eager function events.
+/// Build a flat transition using the evaluator's hierarchy and scheduling
+/// rules, retaining the original function dependencies for proof callers.
 pub fn flatten_block_for_evaluation(
     package: &ir::Package,
     top: &str,
 ) -> Result<ir::Package, String> {
-    let mut hierarchy = extract_modeled_block_hierarchy(package, top)?;
-    let mut copies = HashMap::from([(top.to_owned(), 1usize)]);
-    for member in hierarchy.members.iter().rev() {
-        if let PackageMember::Block(block) = member {
-            let count = copies[&block.name];
-            for child in block
-                .instantiations
-                .iter()
-                .filter_map(|i| i.referenced_block())
-            {
-                let total = copies.entry(child.to_owned()).or_default();
-                *total = total.saturating_add(count);
-            }
-        }
-    }
-    let mut budget = FeedbackBudget::new();
-    let functions: HashMap<_, _> = package
-        .members
-        .iter()
-        .filter_map(|member| match member {
-            PackageMember::Function(f) => Some((f.name.as_str(), f)),
-            PackageMember::Block(_) => None,
-        })
-        .collect();
-    inline_and_schedule_blocks(&mut hierarchy, |block, mut last_id| {
-        budget.copies = copies[&block.name];
-        schedule_with_helpers(
-            block,
-            Block::compact_and_toposort,
-            || allocate_node_id(&mut last_id),
-            &|name| functions.get(name).copied(),
-            &mut budget,
-            |_| false,
-        )?;
-        Ok(())
-    })?;
-    Ok(hierarchy)
+    evaluation::prepare_flat_package(package, top)
 }
 
 /// Extracts one block hierarchy and its function dependencies without inlining.
@@ -188,26 +166,18 @@ pub(crate) fn collect_block_hierarchy(
         if let PackageMember::Block(block) = member {
             for instance in &block.instantiations {
                 let child = instance.referenced_block().ok_or_else(|| {
-                    format!("cannot inline external instance '{}'", instance.name)
+                    let paths = evaluation::paths_from(package, top);
+                    let path = qualified(&paths[block.name.as_str()], &instance.name);
+                    format!(
+                        "unsupported extern instance '{path}' in block '{}'",
+                        block.name
+                    )
                 })?;
                 pending.push((child, MemberType::Block));
             }
         }
-        pending.extend(
-            member
-                .graph()
-                .nodes
-                .iter()
-                .filter_map(|node| match &node.payload {
-                    NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
-                        Some((to_apply.as_str(), MemberType::Function))
-                    }
-                    NodePayload::CountedFor { body, .. } => {
-                        Some((body.as_str(), MemberType::Function))
-                    }
-                    _ => None,
-                }),
-        );
+        pending
+            .extend(callees_in_node_order(member.graph()).map(|name| (name, MemberType::Function)));
     }
     Ok(ir::Package {
         name: package.name.clone(),
@@ -253,7 +223,7 @@ pub fn inline_all_blocks_with_scheduling(
     inline_and_schedule_blocks(pkg, schedule)
 }
 
-/// Restore operand order after one instance substitution. The second
+/// Restore operand order after substituting a block's instances. The second
 /// argument is the largest text ID already in use across the package.
 type ScheduleBlock<'a> = &'a mut dyn FnMut(&mut Block, usize) -> Result<(), String>;
 
@@ -264,11 +234,12 @@ pub(crate) fn inline_and_schedule_blocks(
 ) -> Result<(), String> {
     reject_reachable_opaque_extern_blocks(pkg, pkg.get_top_block().map(|top| top.name.as_str()))?;
     if let Some(top) = pkg.get_top_block() {
-        let mut selected = std::collections::BTreeSet::new();
+        let blocks = index_blocks(pkg);
+        let mut selected = HashSet::new();
         let mut pending = vec![top.name.clone()];
         while let Some(name) = pending.pop() {
             if selected.insert(name.clone())
-                && let Some(block) = pkg.get_block(&name)
+                && let Some(block) = blocks.get(name.as_str())
             {
                 block.reject_inouts("block inlining")?;
                 pending.extend(
@@ -291,33 +262,44 @@ pub(crate) fn inline_and_schedule_blocks(
             }
         }
     }
+    // Substitution replaces the block at its original index. Keep this
+    // index valid until the final pruning step, even for repeated passes.
+    let indices: HashMap<_, _> = pkg
+        .members
+        .iter()
+        .enumerate()
+        .filter_map(|(i, member)| match member {
+            PackageMember::Block(block) => Some((block.name.clone(), i)),
+            PackageMember::Function(_) => None,
+        })
+        .collect();
+    let mut last_id = package_max_emitted_node_id(pkg);
     loop {
         let mut progress = false;
-        let mut has_instantiations = false;
-        let block_names: Vec<String> = pkg
-            .members
-            .iter()
-            .filter_map(|m| match m {
-                PackageMember::Block(block) => Some(block.name.clone()),
-                _ => None,
-            })
-            .collect();
-        for name in block_names {
-            let mut block = match pkg.get_block(&name) {
-                Some(block) => block.clone(),
-                _ => continue,
+        let mut pending = false;
+        for index in 0..pkg.members.len() {
+            let PackageMember::Block(block) = &pkg.members[index] else {
+                continue;
             };
             if block.instantiations.is_empty() {
                 continue;
             }
-            has_instantiations = true;
-            let inlined = inline_block_instantiations(pkg, &mut block, &mut schedule)?;
-            if inlined {
-                pkg.replace_block(&name, block)?;
-                progress = true;
-            }
+            // A verified package already lists callees first. Allow callers
+            // that have assembled the members in a different order as well.
+            let lookup = |name: &str| match &pkg.members[*indices.get(name)?] {
+                PackageMember::Block(b) => Some(b),
+                PackageMember::Function(_) => unreachable!("indexed block"),
+            };
+            let Some(flat) =
+                inline_block_instantiations(block, lookup, &mut last_id, &mut schedule)?
+            else {
+                pending = true;
+                continue;
+            };
+            pkg.members[index] = PackageMember::Block(flat);
+            progress = true;
         }
-        if !has_instantiations {
+        if !pending {
             break;
         }
         if !progress {
@@ -420,78 +402,148 @@ fn fixed_names(block: &Block) -> HashMap<String, usize> {
         .collect()
 }
 
-fn inline_block_instantiations(
-    pkg: &ir::Package,
-    block: &mut Block,
+/// Expand a layer of leaf instances together. Index the original wiring
+/// once and defer compaction until every connection has been replaced.
+fn inline_block_instantiations<'a>(
+    caller: &Block,
+    lookup: impl Fn(&str) -> Option<&'a Block>,
+    last_id: &mut usize,
     schedule: ScheduleBlock<'_>,
-) -> Result<bool, String> {
-    let mut inlined_any = false;
-    let mut names = fixed_names(block);
-    loop {
-        let instantiations = block.instantiations.clone();
-        let mut did_inline = false;
-        for inst in instantiations {
-            let model = inst.referenced_block().ok_or_else(|| {
-                format!(
-                    "block_inline: cannot inline foreign-function instantiation '{}' of '{}'",
-                    inst.name, inst.block
-                )
-            })?;
-            let callee = match pkg.get_block(model) {
-                Some(block) => block.clone(),
-                _ => {
-                    return Err(format!(
-                        "block_inline: instantiation '{}' references missing block '{}'",
-                        inst.name, inst.block
-                    ));
-                }
-            };
-            if !callee.instantiations.is_empty() {
-                continue;
-            }
-            let package_max_id = pkg
-                .members
-                .iter()
-                .flat_map(|member| &member.graph().nodes)
-                .map(|node| node.text_id)
-                .max()
-                .unwrap_or(0);
-            inline_single_instantiation(
-                block,
-                &inst.name,
-                &callee,
-                package_max_id,
-                &mut names,
-                schedule,
-            )?;
-            did_inline = true;
-            inlined_any = true;
-            break;
-        }
-        if !did_inline {
-            break;
+) -> Result<Option<Block>, String> {
+    for inst in &caller.instantiations {
+        let model = inst.referenced_block().ok_or_else(|| {
+            format!(
+                "block_inline: cannot inline foreign-function instantiation '{}' of '{}'",
+                inst.name, inst.block
+            )
+        })?;
+        let callee = lookup(model).ok_or_else(|| {
+            format!(
+                "block_inline: instantiation '{}' references missing block '{}'",
+                inst.name, inst.block
+            )
+        })?;
+        if !callee.instantiations.is_empty() {
+            // Process this definition once all its children are flat.
+            return Ok(None);
         }
     }
-    Ok(inlined_any)
+    let bindings = instance_bindings(caller, &lookup)?;
+    let mut block = caller.clone();
+    let mut names = fixed_names(caller);
+    let mut used_node_names: HashMap<_, _> = block
+        .nodes
+        .iter()
+        .filter_map(|n| n.name.clone().map(|name| (name, 1)))
+        .collect();
+    let mut aliases = Vec::new();
+    let mut resets = Vec::new();
+    for (inst, wires) in std::mem::take(&mut block.instantiations)
+        .into_iter()
+        .zip(bindings)
+    {
+        let callee = lookup(&inst.block).expect("checked child definition");
+        if !callee.registers.is_empty() && block.clock_port_name().is_none() {
+            return Err(format!(
+                "block_inline: instantiation '{}' has registers but the parent has no clock port",
+                inst.name
+            ));
+        }
+        if let Some(child_reset) = &callee.reset {
+            let port = wires.input_for_port(callee, child_reset.port)?;
+            resets.push((child_reset, port, inst.name.clone()));
+        }
+        let base = inline_instance_into_block(
+            &mut block,
+            callee,
+            &wires,
+            0,
+            &inst.name,
+            &mut names,
+            &mut || allocate_node_id(last_id),
+        )?;
+        // Flat PIR keeps meaningful source names, with no instance metadata.
+        for (node, original) in block.nodes[base + 1..].iter_mut().zip(&callee.nodes[1..]) {
+            if !matches!(
+                original.payload,
+                NodePayload::InputPort { .. } | NodePayload::OutputPort { .. }
+            ) {
+                reserve_debug_label(&mut node.payload, &inst.name, &mut names);
+                node.name = original
+                    .name
+                    .as_ref()
+                    .map(|n| uniquify_name(&format!("{}__{n}", inst.name), &mut used_node_names));
+            }
+        }
+        aliases.extend(callee.input_ports().map(|port| NodeRef {
+            index: base + port.index,
+        }));
+        aliases.extend(wires.outputs);
+    }
+    let sources = bypass_port_identities(&mut block, &aliases)?;
+    // One sibling can pass a top-level reset straight through to another.
+    let mut reset = block.reset.take();
+    for (child, port, name) in resets {
+        let input = sources[port.index].unwrap_or(port);
+        merge_inlined_reset(&block, &mut reset, child, input, &name)?;
+    }
+    block.reset = reset;
+    schedule(&mut block, *last_id).map_err(|e| format!("block_inline: compaction failed: {e}"))?;
+    // A custom scheduler can allocate more nodes, e.g. field projections.
+    *last_id = (*last_id).max(max_node_text_id(&block.nodes));
+    Ok(Some(block))
 }
 
-fn inline_single_instantiation(
-    caller: &mut Block,
-    inst_name: &str,
-    callee: &Block,
-    package_max_id: usize,
-    names: &mut HashMap<String, usize>,
-    schedule: ScheduleBlock<'_>,
-) -> Result<(), String> {
-    let input_map = collect_instantiation_inputs(caller, inst_name)?;
-    let output_map = collect_callee_outputs(callee)?;
-    if !callee.registers.is_empty() && caller.clock_port_name().is_none() {
-        return Err(format!(
-            "block_inline: instantiation '{inst_name}' has registers but the parent has no clock port"
-        ));
+/// Redirect only the identities introduced at instance boundaries. A
+/// pass-through port can feed another input, even on the same instance.
+/// Compress each chain before rewriting all users in one graph walk.
+fn bypass_port_identities(
+    block: &mut Block,
+    aliases: &[NodeRef],
+) -> Result<Vec<Option<NodeRef>>, String> {
+    let mut sources = vec![None; block.nodes.len()];
+    if aliases.is_empty() {
+        return Ok(sources);
     }
-    let reset = merge_inlined_reset(caller, callee, &input_map, inst_name)?;
+    for &alias in aliases {
+        let NodePayload::Unop(Unop::Identity, source) = block.get_node(alias).payload else {
+            unreachable!("inlined port identity")
+        };
+        sources[alias.index] = Some(source);
+    }
+    let mut path = Vec::new();
+    for &alias in aliases {
+        let mut node = alias;
+        while let Some(next) = sources[node.index].take() {
+            path.push(node);
+            node = next;
+        }
+        if path.contains(&node) {
+            return Err("block_inline: cycle through pass-through ports".to_string());
+        }
+        for port in path.drain(..) {
+            sources[port.index] = Some(node);
+        }
+    }
+    for (index, node) in block.nodes.iter_mut().enumerate() {
+        if sources[index].is_some() {
+            node.payload = NodePayload::Nil;
+        } else {
+            node.payload =
+                remap_payload_with(&node.payload, |(_, r)| sources[r.index].unwrap_or(r));
+        }
+    }
+    Ok(sources)
+}
 
+/// Copy a child's registers and any validity rules that still refer to
+/// observation boundaries after the child's ports disappear.
+fn append_instance_registers(
+    caller: &mut Block,
+    callee: &Block,
+    inst_name: &str,
+    names: &mut HashMap<String, usize>,
+) -> Result<HashMap<String, String>, String> {
     let mut register_name_map: HashMap<String, String> = HashMap::new();
     for reg in callee.registers.iter() {
         let scoped = instance_register(inst_name, reg, names);
@@ -513,170 +565,76 @@ fn inline_single_instantiation(
         }
         caller.validity.push(rule);
     }
+    Ok(register_name_map)
+}
 
-    let mut max_text_id = caller
-        .nodes
-        .iter()
-        .map(|n| n.text_id)
-        .max()
-        .unwrap_or(0)
-        .max(package_max_id);
-    let mut used_node_names: HashMap<String, usize> = caller
-        .nodes
-        .iter()
-        .filter_map(|n| n.name.clone())
-        .map(|name| (name, 1))
-        .collect();
-    let mut mapping: HashMap<usize, NodeRef> = HashMap::new();
-    let topo = get_topological(callee);
-    for nr in topo {
-        if nr.index == 0 {
-            continue;
-        }
-        let node = callee.get_node(nr);
-        match &node.payload {
-            NodePayload::InputPort { name, .. } => {
-                let arg = input_map.get(name).ok_or_else(|| {
-                    format!(
-                        "block_inline: instantiation '{}' missing input '{}'",
-                        inst_name, name
-                    )
-                })?;
-                mapping.insert(nr.index, *arg);
-            }
-            NodePayload::OutputPort { .. } => {
-                // Output sinks are unit-valued and may have ordinary unit
-                // users. The external output wiring still uses
-                // their data operands.
-                let new_ref = NodeRef {
-                    index: caller.nodes.len(),
-                };
-                caller.nodes.push(ir::Node {
-                    text_id: allocate_node_id(&mut max_text_id),
-                    name: None,
-                    ty: ir::Type::nil(),
-                    payload: NodePayload::Tuple(Vec::new()),
-                    pos: node.pos.clone(),
-                });
-                mapping.insert(nr.index, new_ref);
-            }
-            NodePayload::InstantiationInput { .. } | NodePayload::InstantiationOutput { .. } => {
-                return Err(format!(
-                    "block_inline: callee '{}' still has instantiation nodes",
-                    callee.name
-                ));
-            }
-            _ => {
-                let new_payload =
-                    remap_payload_with(&node.payload, |(_, dep): (usize, NodeRef)| {
-                        mapping.get(&dep.index).copied().unwrap_or_else(|| {
-                            panic!("block_inline: missing mapping for {}", dep.index)
-                        })
-                    });
-                let mut new_payload = rewrite_register_payload(new_payload, &register_name_map);
-                if let NodePayload::Assert { label, .. } | NodePayload::Cover { label, .. } =
-                    &mut new_payload
-                    && !label.is_empty()
-                {
-                    if names.contains_key(label) {
-                        *label = uniquify_name(&format!("{inst_name}__{label}"), names);
-                    } else {
-                        names.insert(label.clone(), 1);
-                    }
-                }
-                let new_node = ir::Node {
-                    text_id: allocate_node_id(&mut max_text_id),
-                    name: node.name.as_ref().map(|n| {
-                        let base = format!("{}__{}", inst_name, n);
-                        uniquify_name(&base, &mut used_node_names)
-                    }),
-                    ty: node.ty.clone(),
-                    payload: new_payload,
-                    pos: node.pos.clone(),
-                };
-                let new_ref = NodeRef {
-                    index: caller.nodes.len(),
-                };
-                caller.nodes.push(new_node);
-                mapping.insert(nr.index, new_ref);
-            }
-        }
+/// Copy an instance into the caller, returning the base for mapping its
+/// non-sentinel node references. The parent may itself be a copied instance.
+/// Data connections become identities for observers. The two unit-valued
+/// sinks keep their ordinary users. Callers decide when to schedule and
+/// whether to keep the identities.
+fn inline_instance_into_block(
+    caller: &mut Block,
+    callee: &Block,
+    wires: &InstanceBindings,
+    parent_base: usize,
+    name: &str,
+    names: &mut HashMap<String, usize>,
+    fresh_id: &mut impl FnMut() -> usize,
+) -> Result<usize, String> {
+    let base = caller.nodes.len() - 1;
+    let mapped = |n: NodeRef| NodeRef {
+        index: base + n.index,
+    };
+    let parent = |n: NodeRef| NodeRef {
+        index: parent_base + n.index,
+    };
+    let registers = append_instance_registers(caller, callee, name, names)?;
+    for node in callee.nodes.iter().skip(1) {
+        let payload = remap_payload_with(&node.payload, |(_, operand)| mapped(operand));
+        caller.nodes.push(ir::Node {
+            text_id: fresh_id(),
+            name: None,
+            ty: node.ty.clone(),
+            payload: rewrite_register_payload(payload, &registers),
+            pos: node.pos.clone(),
+        });
     }
-
-    let mut output_replacements: Vec<(NodeRef, NodeRef)> = Vec::new();
-    let mut output_aliases = Vec::new();
-    let mut input_sinks: Vec<NodeRef> = Vec::new();
-    for (idx, node) in caller.nodes.iter().enumerate() {
-        match &node.payload {
-            NodePayload::InstantiationOutput {
-                instantiation,
-                port_name,
-            } if instantiation == inst_name => {
-                let callee_out = output_map.get(port_name).ok_or_else(|| {
-                    format!(
-                        "block_inline: instantiation '{}' missing output '{}'",
-                        inst_name, port_name
-                    )
-                })?;
-                let mapped = mapping.get(&callee_out.index).copied().ok_or_else(|| {
-                    format!("block_inline: missing mapping for output '{}'", port_name)
-                })?;
-                let target = NodeRef { index: idx };
-                if let NodePayload::InstantiationOutput { instantiation, .. } =
-                    &caller.get_node(mapped).payload
-                    && instantiation == inst_name
-                {
-                    output_aliases.push((target, mapped));
-                } else {
-                    output_replacements.push((target, mapped));
-                }
-            }
-            NodePayload::InstantiationInput { instantiation, .. } if instantiation == inst_name => {
-                input_sinks.push(NodeRef { index: idx });
-            }
-            _ => {}
-        }
+    for (port, &input) in callee.input_ports().zip(&wires.inputs) {
+        caller
+            .get_node_mut(mapped(port))
+            .replace_payload(NodePayload::Unop(Unop::Identity, parent(input)));
     }
-
-    // A pass-through output can be driven by another output of the same
-    // instance. Make those aliases explicit before deleting their producers,
-    // so substitution is independent of the order of output declarations.
-    for (target, source) in output_aliases {
-        caller.nodes[target.index].replace_payload(NodePayload::Unop(ir::Unop::Identity, source));
+    for &node in &wires.input_nodes {
+        caller
+            .get_node_mut(parent(node))
+            .replace_payload(NodePayload::Tuple(Vec::new()));
     }
-    for (target, replacement) in output_replacements {
-        crate::ir_utils::replace_graph_node_with_ref(caller, target, replacement)
-            .map_err(|e| format!("block_inline: replace output failed: {e}"))?;
+    for (port, &output) in callee.output_ports().zip(&wires.outputs) {
+        let source = mapped(callee.output_value(port));
+        caller
+            .get_node_mut(parent(output))
+            .replace_payload(NodePayload::Unop(Unop::Identity, source));
+        caller
+            .get_node_mut(mapped(port))
+            .replace_payload(NodePayload::Tuple(Vec::new()));
     }
-    for target in input_sinks {
-        // The connection is gone, but ordinary users still observe its unit
-        // value.
-        caller.nodes[target.index].payload = NodePayload::Tuple(Vec::new());
-        caller.nodes[target.index].name = None;
-    }
-
-    caller.instantiations.retain(|inst| inst.name != inst_name);
-    caller.reset = reset;
-
-    schedule(caller, max_text_id).map_err(|e| format!("block_inline: compaction failed: {e}"))?;
-    Ok(())
+    Ok(base)
 }
 
 /// Carries a child's one reset domain into the parent without changing wiring.
 fn merge_inlined_reset(
     caller: &Block,
-    callee: &Block,
-    inputs: &BTreeMap<String, NodeRef>,
+    reset: &mut Option<ir::BlockReset>,
+    child_reset: &ir::BlockReset,
+    port: NodeRef,
     instance: &str,
-) -> Result<Option<ir::BlockReset>, String> {
-    let Some(child_reset) = &callee.reset else {
-        return Ok(caller.reset.clone());
-    };
-    let child_name = callee.port_name(child_reset.port);
-    let port = inputs.get(child_name).copied().ok_or_else(|| {
-        format!("block_inline: instantiation '{instance}' is missing reset input '{child_name}'")
-    })?;
-    if !caller.input_ports().any(|input| input == port) {
+) -> Result<(), String> {
+    if !caller
+        .nodes
+        .get(port.index)
+        .is_some_and(|node| matches!(node.payload, NodePayload::InputPort { .. }))
+    {
         return Err(format!(
             "block_inline: instantiation '{instance}' reset must connect directly to a parent input port"
         ));
@@ -686,53 +644,16 @@ fn merge_inlined_reset(
         asynchronous: child_reset.asynchronous,
         active_low: child_reset.active_low,
     };
-    if let Some(parent_reset) = &caller.reset {
-        if parent_reset != &mapped {
-            return Err(format!(
-                "block_inline: instantiation '{instance}' has an incompatible reset port, polarity, or timing"
-            ));
-        }
+    if reset
+        .as_ref()
+        .is_some_and(|parent_reset| parent_reset != &mapped)
+    {
+        return Err(format!(
+            "block_inline: instantiation '{instance}' has an incompatible reset port, polarity, or timing"
+        ));
     }
-    Ok(Some(mapped))
-}
-
-fn collect_instantiation_inputs(
-    caller: &Block,
-    inst_name: &str,
-) -> Result<BTreeMap<String, NodeRef>, String> {
-    let mut inputs = BTreeMap::new();
-    for node in caller.nodes.iter() {
-        if let NodePayload::InstantiationInput {
-            instantiation,
-            port_name,
-            arg,
-        } = &node.payload
-        {
-            if instantiation == inst_name {
-                if inputs.insert(port_name.clone(), *arg).is_some() {
-                    return Err(format!(
-                        "block_inline: duplicate input '{}' for instantiation '{}'",
-                        port_name, inst_name
-                    ));
-                }
-            }
-        }
-    }
-    Ok(inputs)
-}
-
-fn collect_callee_outputs(callee: &Block) -> Result<BTreeMap<String, NodeRef>, String> {
-    let mut outputs = BTreeMap::new();
-    for port in callee.output_ports() {
-        let name = callee.port_name(port).to_string();
-        if outputs
-            .insert(name.clone(), callee.output_value(port))
-            .is_some()
-        {
-            return Err(format!("block_inline: duplicate output '{name}'"));
-        }
-    }
-    Ok(outputs)
+    *reset = Some(mapped);
+    Ok(())
 }
 
 fn rewrite_register_payload(
@@ -755,6 +676,24 @@ fn rewrite_register_payload(
             reset,
         },
         _ => payload,
+    }
+}
+
+/// Preserve source labels when possible and disambiguate sibling copies
+/// in a flat package, where there is no separate instance-path metadata.
+fn reserve_debug_label(
+    payload: &mut NodePayload,
+    instance: &str,
+    names: &mut HashMap<String, usize>,
+) {
+    if let NodePayload::Assert { label, .. } | NodePayload::Cover { label, .. } = payload
+        && !label.is_empty()
+    {
+        if names.contains_key(label) {
+            *label = uniquify_name(&format!("{instance}__{label}"), names);
+        } else {
+            names.insert(label.clone(), 1);
+        }
     }
 }
 

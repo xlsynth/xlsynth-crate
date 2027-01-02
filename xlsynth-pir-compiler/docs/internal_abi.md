@@ -33,7 +33,10 @@ current state in both calling conventions. Each retained instance uses
 the same byte offset in the current and next-state buffers and an
 independent offset in the in-place bank. An instance with only in-place
 registers has zero-sized current and next buffers. The root binds committed
-in-place storage for tick or a working copy for settle.
+in-place storage for tick or a working copy for settle. A retained call
+tracks its connected data inputs separately from its range of logical
+registers. The compiler uses this range to locate each bank in the caller.
+Only data outputs occupy return values or result buffer fields.
 
 A direct function can return one scalar of 1–64 bits. A direct block can
 return one or two such output ports.
@@ -49,16 +52,15 @@ An ordinary invoke of a map body uses that same signature. Other internal
 invokes, including calls to eligible retained blocks, use direct calls.
 A direct caller of a pointer-table callee forwards both scratch and context.
 
-The execution context records assertion failures, assumption failures and
-register write conflicts. A multi-writer register has one event slot per
-instance. The slot identifies the register in snapshot order, and the
-generated check supplies the two writer node IDs on failure. Conflict
-checks require no additional call results.
-Ordinary functions have fixed event IDs shared by all
-callers. Block events use instance-specific slots. The root's base is a
-compile-time constant. For each child that needs a base, the caller passes
-`parent_base + child_offset`. A block whose only events come from ordinary
-functions needs the context alone for event reporting.
+The execution context records assertion failures, assumption failures,
+traces and cover counts. Each entry in `CompiledCodeMetadata::event_sites`
+identifies its original PIR text ID and instance path. The path is empty
+for ordinary functions and the top block. Ordinary functions use fixed
+event IDs shared by all callers. Block events use instance-specific slots.
+The root's base is a compile-time constant. For each child that needs a
+base, the caller passes `parent_base + child_offset`. A block whose only
+events come from ordinary functions needs the context alone for event
+reporting.
 
 ## Examples
 

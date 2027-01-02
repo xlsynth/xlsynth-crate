@@ -5,15 +5,16 @@
 use std::collections::BTreeMap;
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::ir::{Package, Register};
+use xlsynth_pir::block_eval::BlockEvalField;
+use xlsynth_pir::ir::{Block, Package, Register};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir_compiler::block::CompiledBlock;
 
-use super::interpreted::PirCircuit;
+use super::interpreted::BlockInterpreterSimulation;
 use super::trial_hierarchy::TrialHierarchy;
 use super::{
-    BlockBackend, BxTestOptions, ClockedHarness, Execution, ExecutionError, Failure, Harness,
-    Observed, Simulation, TestProgram, native,
+    BlockBackend, BlockRtlSimulation, BlockSimulation, BxTestOptions, Execution, ExecutionError,
+    Failure, Harness, Observed, TestProgram, native,
 };
 
 impl BxTestOptions {
@@ -64,8 +65,73 @@ impl BxTestOptions {
     }
 }
 
+/// Persistent two-state drives in the port order of the interpreter or JIT.
+pub(super) struct BlockDrives {
+    ports: BTreeMap<String, usize>,
+    reset: Option<(usize, bool)>,
+    pub(super) values: Vec<IrValue>,
+}
+
+impl BlockDrives {
+    pub(super) fn new(block: &Block, inputs: &[BlockEvalField]) -> Self {
+        let ports = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.clone(), i))
+            .collect::<BTreeMap<_, _>>();
+        let reset = block
+            .reset
+            .as_ref()
+            .map(|r| (ports[block.port_name(r.port)], r.active_low));
+        let values = inputs
+            .iter()
+            .map(|p| zero_ir_value_for_type(&p.ty))
+            .collect();
+        Self {
+            ports,
+            reset,
+            values,
+        }
+    }
+
+    /// Clear all data drives and deassert the reset pin before each trial.
+    pub(super) fn reset(&mut self, inputs: &[BlockEvalField]) {
+        for (drive, field) in self.values.iter_mut().zip(inputs) {
+            *drive = zero_ir_value_for_type(&field.ty);
+        }
+        if let Some((index, active_low)) = self.reset {
+            self.values[index] = IrValue::bool(active_low);
+        }
+    }
+
+    /// A changed drive invalidates any cached combinational sample.
+    pub(super) fn drive(&mut self, name: &str, value: &IrValue) -> Result<bool, String> {
+        let &index = self
+            .ports
+            .get(name)
+            .ok_or_else(|| format!("unknown test input '{name}'"))?;
+        let drive = &mut self.values[index];
+        if drive == value {
+            return Ok(false);
+        }
+        if drive.type_() != value.type_() {
+            return Err(format!("invalid value for test input '{name}'"));
+        }
+        drive.clone_from(value);
+        Ok(true)
+    }
+
+    /// Mask hardware assertions for the entire reset edge, including
+    /// linked callees whose PIR assertions have no reset guard.
+    pub(super) fn in_reset(&self) -> bool {
+        self.reset.is_some_and(|(index, active_low)| {
+            self.values[index].bits_equals_u64_value(u64::from(!active_low))
+        })
+    }
+}
+
 /// A simulator that can be restarted from concrete register values.
-pub(super) trait ConcreteCircuit: ClockedHarness {
+pub(super) trait BlockSimulationBackend: BlockSimulation {
     /// Return the backend name used in cross-check diagnostics.
     fn name(&self) -> &'static str;
 
@@ -82,19 +148,19 @@ pub(super) trait ConcreteCircuit: ClockedHarness {
 
     /// Borrow the Vastly simulator for a separate trial with unknown initial
     /// register values. Other backends return `None`.
-    fn rtl(&mut self) -> Option<&mut Simulation> {
+    fn rtl(&mut self) -> Option<&mut BlockRtlSimulation> {
         None
     }
 }
 
 /// Executes one simulator, optionally checking observations and edges against
 /// another. Without a peer, no state snapshots are taken.
-pub(super) struct Concrete<'a> {
-    primary: Box<dyn ConcreteCircuit + 'a>,
-    peer: Option<Box<dyn ConcreteCircuit + 'a>>,
+pub(super) struct BlockSimulationRunner<'a> {
+    primary: Box<dyn BlockSimulationBackend + 'a>,
+    peer: Option<Box<dyn BlockSimulationBackend + 'a>>,
 }
 
-impl<'a> Concrete<'a> {
+impl<'a> BlockSimulationRunner<'a> {
     pub(super) fn new(
         package: &'a Package,
         registers: &'a [Register],
@@ -104,15 +170,15 @@ impl<'a> Concrete<'a> {
         let block = package
             .get_top_block()
             .ok_or("missing clocked test block")?;
-        let make = |backend| -> Result<Box<dyn ConcreteCircuit + 'a>, String> {
+        let make = |backend| -> Result<Box<dyn BlockSimulationBackend + 'a>, String> {
             match (backend, compiled) {
                 (BlockBackend::Cranelift, Some(code)) => Ok(Box::new(
-                    native::NativeSimulation::new(code, block, registers)?,
+                    native::BlockJitSimulation::new(code, block, registers)?,
                 )),
-                (BlockBackend::Pir, _) | (BlockBackend::Cranelift, None) => {
-                    Ok(Box::new(PirCircuit::new(package, block, registers)?))
-                }
-                (BlockBackend::Vastly, _) => Ok(Box::new(Simulation::for_trials(
+                (BlockBackend::Pir, _) | (BlockBackend::Cranelift, None) => Ok(Box::new(
+                    BlockInterpreterSimulation::new(package, block, registers)?,
+                )),
+                (BlockBackend::Vastly, _) => Ok(Box::new(BlockRtlSimulation::for_trials(
                     package,
                     &block.name,
                     options.max_rtl_expansion_nodes,
@@ -135,7 +201,7 @@ impl<'a> Concrete<'a> {
     }
 
     /// Reuse the compiled RTL fixture for the separate four-state trial.
-    pub(super) fn rtl(&mut self) -> &mut Simulation {
+    pub(super) fn rtl(&mut self) -> &mut BlockRtlSimulation {
         self.primary
             .rtl()
             .or_else(|| self.peer.as_mut()?.rtl())
@@ -143,7 +209,7 @@ impl<'a> Concrete<'a> {
     }
 }
 
-impl ClockedHarness for Concrete<'_> {
+impl BlockSimulation for BlockSimulationRunner<'_> {
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
         self.primary.drive(name, value)?;
         if let Some(peer) = &mut self.peer {
@@ -228,7 +294,7 @@ pub(super) fn run_unit(
     options: BxTestOptions,
 ) -> Result<(), Failure> {
     let error = |e| program.at_declaration(e);
-    let execute = |sim: &mut dyn ClockedHarness| {
+    let execute = |sim: &mut dyn BlockSimulation| {
         Execution {
             harness: Harness(sim),
             tick: 0,
@@ -240,8 +306,8 @@ pub(super) fn run_unit(
     let top = &program.harness;
     let from_x = options.block_backend == BlockBackend::Vastly;
     if from_x && options.cross_check_backend.is_none() {
-        let mut sim =
-            Simulation::new(package, top, options.max_rtl_expansion_nodes).map_err(error)?;
+        let mut sim = BlockRtlSimulation::new(package, top, options.max_rtl_expansion_nodes)
+            .map_err(error)?;
         sim.reset_trial(None).map_err(error)?;
         return execute(&mut sim);
     }
@@ -283,13 +349,13 @@ mod tests {
             ResetBehavior::default(),
         )?;
         let block = package.get_block("sample").unwrap();
-        let mut pir = PirCircuit::new(&package, block, &block.registers)?;
-        let mut rtl = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+        let mut pir = BlockInterpreterSimulation::new(&package, block, &block.registers)?;
+        let mut rtl = BlockRtlSimulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         let zero = IrValue::make_ubits(8, 0).map_err(|e| e.to_string())?;
         let one = IrValue::make_ubits(8, 1).map_err(|e| e.to_string())?;
         pir.reset_trial(&BTreeMap::from([("q".to_owned(), zero)]))?;
         rtl.reset_trial(Some(&BTreeMap::from([("q".to_owned(), one)])))?;
-        let mut circuit = Concrete {
+        let mut circuit = BlockSimulationRunner {
             primary: Box::new(pir),
             peer: Some(Box::new(rtl)),
         };

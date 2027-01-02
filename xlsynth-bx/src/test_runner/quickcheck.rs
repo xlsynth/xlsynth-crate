@@ -14,13 +14,13 @@ use xlsynth_pir::ir::{Fn, Package, Register, Type as IrType};
 use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 use xlsynth_pir::{IrBits, IrValue};
 
-use super::backends::{Concrete, ConcreteCircuit};
-use super::interpreted::PirCircuit;
-use super::simulation::Simulation;
+use super::backends::{BlockSimulationBackend, BlockSimulationRunner};
+use super::interpreted::BlockInterpreterSimulation;
+use super::simulation::BlockRtlSimulation;
 use super::trial_hierarchy::TrialHierarchy;
 use super::unit_function::PreparedFunction;
 use super::{
-    BxTestOptions, BxTestResult, ClockedHarness, Execution, ExecutionError, Failure,
+    BlockSimulation, BxTestOptions, BxTestResult, Execution, ExecutionError, Failure,
     FourValuedReport, Harness, QuickCheckReport, TestProgram, input_name,
 };
 use crate::ast::{Param, QuickCheckCases, TestKind, Type};
@@ -232,7 +232,7 @@ impl<'a> Trial<'a> {
                 let block = hierarchy
                     .get_top_block()
                     .ok_or("missing QuickCheck block")?;
-                let mut pir = PirCircuit::new(&hierarchy, block, registers)?;
+                let mut pir = BlockInterpreterSimulation::new(&hierarchy, block, registers)?;
                 pir.reset_trial(&self.registers)?;
                 self.execute(&mut pir, Some(&mut trace))
             }
@@ -253,7 +253,7 @@ impl<'a> Trial<'a> {
 
     fn execute(
         &self,
-        circuit: &mut dyn ClockedHarness,
+        circuit: &mut dyn BlockSimulation,
         trace: Option<&mut TrialTrace>,
     ) -> Result<(), Failure> {
         Execution {
@@ -267,7 +267,7 @@ impl<'a> Trial<'a> {
 
     fn execute_concrete(
         &self,
-        circuit: &mut Concrete<'_>,
+        circuit: &mut BlockSimulationRunner<'_>,
         trace: Option<&mut TrialTrace>,
     ) -> Result<(), Failure> {
         circuit
@@ -278,7 +278,7 @@ impl<'a> Trial<'a> {
 
     fn execute_from_x(
         &self,
-        sim: &mut Simulation,
+        sim: &mut BlockRtlSimulation,
         trace: Option<&mut TrialTrace>,
     ) -> Result<(), Failure> {
         sim.reset_trial(None)
@@ -347,7 +347,7 @@ impl<'a> Trial<'a> {
     /// Accumulate the all-X outcomes independently of the concrete property.
     fn observe_from_x(
         &self,
-        sim: &mut Simulation,
+        sim: &mut BlockRtlSimulation,
         path: &Path,
         origin: (u64, usize),
         report: &mut FourValuedReport,
@@ -474,9 +474,14 @@ pub(super) fn run(
                 trial.observe_from_x(circuit.rtl(), path, (options.seed, number), four)
             });
             if let Err(failure) = concrete {
+                // A failed native tick invalidates its continuation. Reuse
+                // the compiled hierarchy with fresh state for replay.
+                drop(circuit);
                 let mut message =
                     trial.witness(path, (options.seed, number), &failure, false, |trace| {
-                        trial.execute_concrete(&mut circuit, Some(trace))
+                        let mut replay =
+                            hierarchy.circuit().map_err(|e| program.at_declaration(e))?;
+                        trial.execute_concrete(&mut replay, Some(trace))
                     });
                 if let Some(error) = x_error {
                     message.push_str(&format!("\n  four-valued execution error: {error}"));
@@ -596,7 +601,7 @@ extern block resetless(clk, good: bool) -> bool;
         for active_low in [false, true] {
             let ir = ir.replace("active_low=false", &format!("active_low={active_low}"));
             let package = parse_xls_ir_package(&ir).map_err(|e| e.to_string())?;
-            let report = run_tests_with_quickcheck(
+            let report = run_tests_with_options(
                 source,
                 Path::new("edges.bx"),
                 package,
@@ -606,20 +611,28 @@ extern block resetless(clk, good: bool) -> bool;
                 },
                 &ImportOptions::default(),
                 true,
-                QuickCheckOptions {
-                    trials: std::num::NonZeroUsize::MIN,
+                BxTestOptions {
+                    cross_check_backend: Some(BlockBackend::Pir),
+                    quickcheck: QuickCheckOptions {
+                        trials: std::num::NonZeroUsize::MIN,
+                        seed: 0,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             )?;
             assert_eq!(report.tests[0].failure, None);
             assert_eq!(report.tests[1].failure, None);
+            // A native assertion invalidates its continuation. Witness replay
+            // must still reach the failing edge and record both ticks.
             assert_eq!(
-                report.tests[2]
-                    .failure
-                    .as_deref()
-                    .and_then(|f| f.lines().next()),
+                report.tests[2].failure.as_deref(),
                 Some(
-                    "edges.bx:21:5: test 'after_reset' at tick 1: IR assertion 'bx_inst_0.value_ok' failed: bad value"
+                    r#"edges.bx:21:5: test 'after_reset' at tick 1: IR assertion 'bx_inst_0.value_ok' failed: bad value
+  seed 0, trial 1
+  inputs: []
+  concrete initial registers: []
+  stimulus trace: [tick!(rst: true), tick!()]"#
                 )
             );
         }

@@ -52,7 +52,7 @@ pub(super) enum Observed {
 
 /// Simulates the test's connected hardware, preserving both input drives and
 /// register state between statements.
-pub(super) struct Simulation {
+pub(super) struct BlockRtlSimulation {
     runner: FixtureRunner,
     inputs: BTreeMap<String, Input>,
     registers: BTreeMap<String, Register>,
@@ -63,7 +63,7 @@ pub(super) struct Simulation {
     settled: Option<BTreeMap<String, Value4>>,
 }
 
-impl Simulation {
+impl BlockRtlSimulation {
     pub(super) fn new(
         package: &Package,
         top: &str,
@@ -359,12 +359,12 @@ fn unpack_sample(kind: &str, name: &str, ty: &Type, value: &Value4) -> Result<Ob
     ir_value_from_lsb0_bits_with_layout(ty, &bits).map(Observed::Known)
 }
 
-impl super::backends::ConcreteCircuit for Simulation {
+impl super::backends::BlockSimulationBackend for BlockRtlSimulation {
     fn name(&self) -> &'static str {
         "Vastly"
     }
 
-    fn rtl(&mut self) -> Option<&mut Simulation> {
+    fn rtl(&mut self) -> Option<&mut BlockRtlSimulation> {
         Some(self)
     }
 
@@ -501,7 +501,7 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
             q
         }"#;
         let package = compile(source, empty_package("sample"), ResetBehavior::default())?;
-        let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+        let mut sim = BlockRtlSimulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         sim.drive("__bx_assert_probe_0", &IrValue::bool(false))?;
         sim.drive("good", &IrValue::bool(false))?;
         // q is X before this first edge, but the second assertion is false.
@@ -545,7 +545,8 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
                     active_low,
                 },
             )?;
-            let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+            let mut sim =
+                BlockRtlSimulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
             sim.drive("data", &first)?;
             assert_eq!(sim.output(0)?, first);
             assert_eq!(
@@ -584,7 +585,7 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
             },
         )?;
         assert_eq!(
-            Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)
+            BlockRtlSimulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)
                 .err()
                 .as_deref(),
             Some("BX test simulation does not support asynchronous reset")
@@ -601,7 +602,7 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
             IrValue::parse_typed("(bits[80]:0xabcdef12345678012345, [bits[4]:2, bits[4]:7], ())")
                 .map_err(|e| e.to_string())?;
         let state = BTreeMap::from([(register.name.clone(), value.clone())]);
-        let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+        let mut sim = BlockRtlSimulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         sim.reset_trial(Some(&state))?;
         assert_eq!(sim.output(1)?, value);
         sim.drive("data", &value)?;
@@ -666,7 +667,7 @@ top block sample(clk: clock, data: bits[8], u0__r: bits[8], parent_q: bits[8]) {
             ("u0__r__1".into(), child.clone()),
             ("unit".into(), IrValue::make_tuple(&[])),
         ]);
-        let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+        let mut sim = BlockRtlSimulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         sim.reset_trial(Some(&state))?;
         assert_eq!(sim.output(0)?, child);
         assert_eq!(sim.output(1)?, parent);
@@ -790,7 +791,7 @@ block sample(clk, words: u8[2]) -> u8 {
 }
 "#;
         let package = compile(source, empty_package("design"), ResetBehavior::default())?;
-        let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+        let mut sim = BlockRtlSimulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         let words = IrValue::parse_typed("[bits[8]:4, bits[8]:7]").map_err(|e| e.to_string())?;
         sim.drive("words", &words)?;
         sim.tick()?;
@@ -823,10 +824,12 @@ top block harness(clk: clock) {
         // The flat circuit contains four copies of the leaf. Each needs four
         // nodes for its two induction literals and two body invokes.
         assert_eq!(
-            Simulation::new(&package, "harness", 15).err().as_deref(),
+            BlockRtlSimulation::new(&package, "harness", 15)
+                .err()
+                .as_deref(),
             Some("expanding calls in block 'leaf' exceeds the budget of 3 additional IR nodes")
         );
-        Simulation::new(&package, "harness", 16)?;
+        BlockRtlSimulation::new(&package, "harness", 16)?;
         Ok(())
     }
 
@@ -846,13 +849,15 @@ block sample(clk, words: u8[2]) -> u8[2] {
         // The top-level map adds six nodes. Its copied callbacks and counted
         // loops must share that same allowance.
         assert_eq!(
-            Simulation::new(&package, "sample", 6).err().as_deref(),
+            BlockRtlSimulation::new(&package, "sample", 6)
+                .err()
+                .as_deref(),
             Some("expanding calls in block 'sample' exceeds the budget of 6 additional IR nodes")
         );
         let words = IrValue::parse_typed("[bits[8]:2, bits[8]:10]").map_err(|e| e.to_string())?;
         let expected =
             IrValue::parse_typed("[bits[8]:10, bits[8]:34]").map_err(|e| e.to_string())?;
-        let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+        let mut sim = BlockRtlSimulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         sim.reset_trial(Some(&BTreeMap::from([("q".into(), words.clone())])))?;
         assert_eq!(sim.output(0)?, words);
         sim.drive("words", &words)?;
