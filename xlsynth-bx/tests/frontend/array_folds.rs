@@ -51,6 +51,25 @@ const_assert!(sum_with_bias(DIGITS, u8:1) == u8:9);
 }
 
 #[test]
+fn fold_seed_inference_sees_enclosing_callback_and_type_parameters() -> Result<(), String> {
+    // Avoid let initializers: whole-body inference could otherwise supply
+    // the carry types before either fold probes its own free names.
+    let source = r#"
+fn widen(x: u8) -> u13 { x as u13 }
+fn widths<T, F: fn(u8) -> u13>(tag: T) -> (u32, u32) {
+    (
+        (!fold([u8:2], zero!(), |acc, v| acc + F(v))) as u32,
+        (!fold([u8:2], zero!(), |acc, v| -> T { acc })) as u32
+    )
+}
+const ANSWER = widths<widen>(u7:0);
+const_assert!(ANSWER == (u32:8189, u32:127));
+"#;
+    check_module(&parse_module(source)?)?;
+    Ok(())
+}
+
+#[test]
 fn aggregate_accumulators_combine_seed_and_callback_types() -> Result<(), Box<dyn Error>> {
     let source = r#"
 struct Box<T: type> { value: T }

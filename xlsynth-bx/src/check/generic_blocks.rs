@@ -388,7 +388,6 @@ impl<'m> BlockTemplate<'m> {
             BTreeMap::new()
         };
         let mut formal_names = BTreeMap::new();
-        let mut callback_indices = BTreeMap::new();
         let mut callback_params = Vec::with_capacity(block.callback_params.len());
         let mut preceding_types = Bindings::new(&[]);
         let mut value_names = BTreeSet::new();
@@ -404,7 +403,6 @@ impl<'m> BlockTemplate<'m> {
                 CallParametricRef::Type(name, _) => preceding_types.declare_type_parameter(name),
                 CallParametricRef::Callback(callback) => {
                     required_arguments = index + 1;
-                    callback_indices.insert(callback.name.clone(), callback_params.len());
                     callback_params.push(BlockCallbackFormal::resolve(
                         callback,
                         &formal_names,
@@ -591,7 +589,6 @@ impl<'m> BlockTemplate<'m> {
             callback_params,
             value_types,
             required_arguments,
-            callback_indices,
         })
     }
 
@@ -893,6 +890,11 @@ impl Bindings {
                 .map(|name| (name.clone(), None))
                 .collect(),
         }
+    }
+
+    /// Include unresolved slots: a missing type still hides outer declarations.
+    pub(super) fn type_names(&self) -> impl Iterator<Item = &str> {
+        self.types.keys().map(String::as_str)
     }
 
     /// Introduce a type formal for the annotations and defaults that follow it.

@@ -112,10 +112,8 @@ impl<'m> Declarations<'m> {
                 }
             }
         }
-        let mut callback_indices = BTreeMap::new();
-        for (index, callback) in f.callback_params.iter().enumerate() {
+        for callback in &f.callback_params {
             declare(&mut names, &callback.name)?;
-            callback_indices.insert(callback.name.clone(), index);
         }
         for p in &f.params {
             declare(&mut names, &p.name)?;
@@ -124,8 +122,7 @@ impl<'m> Declarations<'m> {
         if !required.is_empty() {
             self.result_context.insert(&f.name, required);
         }
-        self.value_template_callbacks
-            .insert(&f.name, callback_indices);
+        self.has_value_templates = true;
         self.function_templates.insert(&f.name, f);
         Ok(())
     }
@@ -1490,7 +1487,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 params,
                 result,
                 callback_params: callbacks,
-                callback_indices: self.decls.value_template_callbacks[f.name.as_str()].clone(),
                 local: true,
                 public: f.public,
             },

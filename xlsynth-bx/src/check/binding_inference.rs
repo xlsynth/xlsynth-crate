@@ -9,6 +9,7 @@ use super::{
 };
 use crate::ast::{Block, Expr, ForLoop, NodeLocation, SourceNode, Stmt, Type};
 use crate::constexpr::ConstantFunctions;
+use crate::scoped_bindings::ScopedBindings;
 use crate::typed::TypedExprKind;
 use lattice::Shape;
 use shape::ShapeEvidence;
@@ -264,14 +265,38 @@ struct InferredLiteral {
     needs_exact_type: bool,
 }
 
+/// The nearest binding controls both the meaning of a name and the evidence
+/// inference may use. A type slot keeps its original specialization so probes
+/// can share the cached layout, even when the type is not yet known.
+enum InferenceBinding<'a> {
+    Value(expressions::Local),
+    Alias(Term),
+    Callback(&'a CallbackParam),
+    /// A reserved name cannot supply evidence or expose a module declaration.
+    Unavailable,
+    TypeParameter(&'a Bindings),
+}
+
+impl InferenceBinding<'_> {
+    fn is_type(&self) -> bool {
+        matches!(self, Self::Alias(_) | Self::TypeParameter(_))
+    }
+
+    fn value(&self) -> Option<&expressions::Local> {
+        match self {
+            Self::Value(local) => Some(local),
+            _ => None,
+        }
+    }
+}
+
 /// Declaration-site and call-site constraints for one concrete BX body.
 struct BindingInference<'a, 'm> {
     decls: &'a Declarations<'m>,
     structs: &'a mut StructTable<'m>,
     resolver: &'a mut ImportResolver,
     functions: Option<&'a mut super::FunctionSpecializations<'m>>,
-    types: Option<&'a Bindings>,
-    callbacks: BTreeMap<&'a str, &'a CallbackParam>,
+    bindings: ScopedBindings<InferenceBinding<'a>>,
     nodes: Vec<Node>,
     /// Only the initial walk may establish a local constant's type.
     declarations: Option<&'a mut Refinements>,
@@ -303,8 +328,6 @@ struct BindingInference<'a, 'm> {
     same_width: Vec<(Term, Term)>,
     builtin_widths: Vec<dimensions::BuiltinWidthConstraint>,
     same_sign: Vec<(Term, Term)>,
-    names: BTreeMap<String, expressions::Local>,
-    aliases: BTreeMap<String, Term>,
     nominal_types: BTreeMap<String, Term>,
     /// DSLX exports and applications already reflected for this constraint
     /// graph.
@@ -340,7 +363,6 @@ struct BindingInference<'a, 'm> {
     warning_owner: Option<&'m str>,
     zero_binding: String,
     block_position: Option<usize>,
-    shadows: Vec<expressions::Shadow>,
 }
 
 impl BindingInference<'_, '_> {
@@ -544,11 +566,19 @@ impl BindingInference<'_, '_> {
                 result
             }
             Type::Named(name) => {
-                if lexical && let Some(&alias) = self.aliases.get(name) {
-                    return alias;
-                }
-                if lexical && let Some(ty) = self.types.and_then(|bindings| bindings.get(name)) {
-                    return self.canonical(ty);
+                if lexical && let Some(binding) = self.bindings.get(name) {
+                    return match *binding {
+                        InferenceBinding::Alias(term) => term,
+                        InferenceBinding::TypeParameter(types) => match types.get(name) {
+                            Some(ty) => self.canonical(ty),
+                            None => self.fresh(),
+                        },
+                        // Invalid annotations must not borrow a hidden module
+                        // type.
+                        InferenceBinding::Value(_)
+                        | InferenceBinding::Callback(_)
+                        | InferenceBinding::Unavailable => self.fresh(),
+                    };
                 }
                 if let Some(alias) = self.decls.type_aliases.get(name.as_str()) {
                     return self.canonical(&alias.ty);
@@ -613,22 +643,45 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         prior: &'s Refinements,
         lookup_names: Option<BTreeSet<&str>>,
     ) -> BindingInference<'s, 'm> {
-        let callbacks = self
-            .callback_indices()
-            .into_iter()
-            .flatten()
-            .map(|(name, &i)| (name.as_str(), self.bound_formal(i).0))
-            .collect();
+        let mut bindings = ScopedBindings::default();
+        let types = self
+            .function_type_bindings
+            .as_ref()
+            .or_else(|| self.specialization.map(|s| &s.bindings));
+        // Borrow signatures before splitting off the mutable checker state.
+        // Narrow fold/range probes visit only names used by their source.
+        if let Some(names) = &lookup_names {
+            for &name in names {
+                let binding = if let Some(index) = self.callback_index(name) {
+                    InferenceBinding::Callback(self.bound_formal(index).0)
+                } else if let Some(types) = types.filter(|types| types.declares(name)) {
+                    InferenceBinding::TypeParameter(types)
+                } else {
+                    continue;
+                };
+                bindings.insert(name.to_owned(), binding);
+            }
+        } else {
+            if let Some(types) = types {
+                for name in types.type_names() {
+                    bindings.insert(name.to_owned(), InferenceBinding::TypeParameter(types));
+                }
+            }
+            for (name, binding) in self.locals.iter() {
+                if let Some(index) = binding.callback_index() {
+                    bindings.insert(
+                        name.clone(),
+                        InferenceBinding::Callback(self.bound_formal(index).0),
+                    );
+                }
+            }
+        }
         let mut infer = BindingInference {
-            callbacks,
+            bindings,
             decls: self.decls,
             structs: self.structs,
             resolver: self.resolver,
             functions: self.function_registry.as_deref_mut(),
-            types: self
-                .function_type_bindings
-                .as_ref()
-                .or_else(|| self.specialization.map(|s| &s.bindings)),
             nodes: Vec::new(),
             declarations: None,
             remaining_constant_types: super::MAX_TYPE_SIZE,
@@ -649,8 +702,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             same_width: Vec::new(),
             builtin_widths: Vec::new(),
             same_sign: Vec::new(),
-            names: BTreeMap::new(),
-            aliases: BTreeMap::new(),
             nominal_types: BTreeMap::new(),
             reflected_imports: HashMap::new(),
             native_probes: Vec::new(),
@@ -672,17 +723,34 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             warning_owner: self.warning_owner,
             zero_binding: self.zero_binding.clone(),
             block_position: self.block_position,
-            shadows: Vec::new(),
         };
-        let mut add_value = |name: &str, ty: &Type, value: Option<&super::TypedExpr>| {
+        let mut add_local = |name: &str, binding: &super::LocalBinding| {
+            if binding.callback_index().is_some() {
+                // The signature is already installed.
+                return;
+            }
+            if let Some(alias) = binding.as_alias() {
+                let term = infer.canonical(&alias.ty);
+                infer
+                    .bindings
+                    .insert(name.to_owned(), InferenceBinding::Alias(term));
+                return;
+            }
+            let value = binding.expression();
+            let Some(ty) = value.map(|v| &v.ty).or_else(|| binding.data_type()) else {
+                infer
+                    .bindings
+                    .insert(name.to_owned(), InferenceBinding::Unavailable);
+                return;
+            };
             let term = infer.canonical(ty);
             let literal = value.and_then(|typed| match &typed.kind {
                 TypedExprKind::Literal(value) => Some((typed, value)),
                 _ => None,
             });
-            infer.names.insert(
+            infer.bindings.insert(
                 name.to_owned(),
-                expressions::Local {
+                InferenceBinding::Value(expressions::Local {
                     ty: term,
                     independent_uses: false,
                     boolean: literal.and_then(|(_, value)| value.to_bool().ok()),
@@ -698,45 +766,18 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             })
                         }),
                     probe_literal: None,
-                },
+                }),
             );
         };
         if let Some(names) = lookup_names {
-            for &name in &names {
-                if let Some(value) = self
-                    .locals
-                    .get(name)
-                    .and_then(super::LocalBinding::expression)
-                {
-                    add_value(name, &value.ty, Some(value));
-                } else if let Some(ty) = self
-                    .locals
-                    .get(name)
-                    .and_then(super::LocalBinding::data_type)
-                {
-                    add_value(name, ty, None);
-                }
-            }
             for name in names {
-                if let Some(alias) = self.locals.alias(name) {
-                    let term = infer.canonical(&alias.ty);
-                    infer.aliases.insert(name.to_owned(), term);
+                if let Some(binding) = self.locals.get(name) {
+                    add_local(name, binding);
                 }
             }
         } else {
             for (name, binding) in self.locals.iter() {
-                if let Some(value) = binding.expression() {
-                    add_value(name, &value.ty, Some(value));
-                } else if let Some(ty) = binding.data_type() {
-                    add_value(name, ty, None);
-                }
-            }
-            for (name, binding) in self.locals.iter() {
-                let Some(alias) = binding.as_alias() else {
-                    continue;
-                };
-                let term = infer.canonical(&alias.ty);
-                infer.aliases.insert(name.clone(), term);
+                add_local(name, binding);
             }
         }
         infer

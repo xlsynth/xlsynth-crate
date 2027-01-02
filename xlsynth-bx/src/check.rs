@@ -502,7 +502,6 @@ struct BlockTemplate<'m> {
     /// prefix.
     required_arguments: usize,
     callback_params: Vec<BlockCallbackFormal>,
-    callback_indices: BTreeMap<String, usize>,
 }
 
 /// The concrete interface shared by instances with identical parametric
@@ -854,9 +853,6 @@ struct FunctionInterface {
     params: Vec<Param>,
     result: Type,
     callback_params: Vec<CallbackFormal>,
-    /// Lookup in the body's lexical scope while preserving declaration order
-    /// in the specialization key.
-    callback_indices: BTreeMap<String, usize>,
     local: bool,
     public: bool,
 }
@@ -943,9 +939,8 @@ struct Declarations<'a> {
     function_type_defaults: BTreeMap<&'a str, value_parametrics::FunctionTypeDefaults<'a>>,
     /// Factories whose arguments alone cannot determine a specialization.
     result_context: BTreeMap<&'a str, Vec<usize>>,
-    /// Value-template source types are borrowed from function_templates until
-    /// instantiation. Only their callable lookup table is needed beforehand.
-    value_template_callbacks: BTreeMap<&'a str, BTreeMap<String, usize>>,
+    /// Fast path for modules without value- or type-parametric functions.
+    has_value_templates: bool,
     has_block_value_parametrics: bool,
     blocks: BTreeMap<&'a str, BlockInterface>,
     templates: BTreeMap<&'a str, BlockTemplate<'a>>,
@@ -1947,11 +1942,6 @@ impl<'a> Declarations<'a> {
                 location: local.map(|f| f.location.clone()).unwrap_or_default(),
                 params,
                 result,
-                callback_indices: callback_params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, callback)| (callback.signature.name.clone(), i))
-                    .collect(),
                 callback_params,
                 local: local.is_some(),
                 public: local.is_some_and(|f| f.public),
@@ -3869,7 +3859,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             names: &mut self.constants,
             constexpr_names: &self.constexpr_names,
             check_parametric_inputs: self.resolver.has_imports()
-                || !self.decls.value_template_callbacks.is_empty()
+                || self.decls.has_value_templates
                 || self.decls.has_block_value_parametrics,
             statements: &self.statements,
             budgets,
@@ -4319,9 +4309,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             }
         }
         self.source_template = (!interface.callback_params.is_empty()).then_some(interface);
-        for (name, &index) in &interface.callback_indices {
-            self.locals
-                .insert(name.clone(), LocalBinding::callback(Some(index)));
+        for (index, callback) in interface.callback_params.iter().enumerate() {
+            self.locals.insert(
+                callback.signature.name.clone(),
+                LocalBinding::callback(Some(index)),
+            );
         }
         if self.function_spec.is_some() {
             for ty in interface
@@ -7256,7 +7248,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             // Only a local function can override zero! in a BX block.
             BodyKind::Block => Ok(self
                 .decls
-                .value_template_callbacks
+                .function_templates
                 .contains_key(self.zero_binding.as_str())
                 || self
                     .decls
@@ -7602,7 +7594,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.structs.validate_type(&ty)?;
             return Ok((ty, K::ImportedCall { id, args }));
         }
-        if !parametrics.is_empty() || self.decls.value_template_callbacks.contains_key(name) {
+        if !parametrics.is_empty()
+            || self
+                .decls
+                .function_templates
+                .get(name)
+                .is_some_and(|f| f.has_inferred_parametrics())
+        {
             return self.parametric_call(name, parametrics, args, expected);
         }
         let (&callee, f) = self

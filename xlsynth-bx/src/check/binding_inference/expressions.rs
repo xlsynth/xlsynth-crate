@@ -3,7 +3,9 @@
 //! Collect expression constraints and bind lexical names for constexpr probes.
 
 use super::conditions::TypedConstant;
-use super::{BindingInference, InferredLiteral, LiteralSource, Member, StructUse, Term};
+use super::{
+    BindingInference, InferenceBinding, InferredLiteral, LiteralSource, Member, StructUse, Term,
+};
 use crate::ast::{
     BinaryOp, BindingName, BindingPattern, ConstDef, Expr, ForIterable, ForLoop, ForSyntax,
     Function, LetBinding, MatchPattern, ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
@@ -58,33 +60,13 @@ impl Local {
     }
 }
 
-/// Entries restored when leaving a lexical expression, loop or match arm.
-pub(super) enum Shadow {
-    Value(String, Option<Local>),
-    Alias(String, Option<Term>),
-}
-
 impl BindingInference<'_, '_> {
+    /// Restore the enclosing bindings after a lexical expression, loop or match
+    /// arm.
     fn scoped<T>(&mut self, visit: impl FnOnce(&mut Self) -> T) -> T {
-        let start = self.shadows.len();
+        let mark = self.bindings.mark();
         let value = visit(self);
-        while self.shadows.len() > start {
-            match self.shadows.pop().unwrap() {
-                Shadow::Value(name, prior) => {
-                    if let Some(prior) = prior {
-                        self.names.insert(name, prior);
-                    } else {
-                        self.names.remove(&name);
-                    }
-                }
-                Shadow::Alias(name, prior) => {
-                    self.aliases.remove(&name);
-                    if let Some(v) = prior {
-                        self.aliases.insert(name, v);
-                    }
-                }
-            }
-        }
+        self.bindings.restore(mark);
         value
     }
 
@@ -111,7 +93,9 @@ impl BindingInference<'_, '_> {
                         text: text.clone(),
                     }));
                 }
-                (Expr::Name(name), None) if let Some(alias) = self.names.get(name) => {
+                (Expr::Name(name), None)
+                    if let Some(InferenceBinding::Value(alias)) = self.bindings.get(name) =>
+                {
                     local.constant = alias.constant.clone();
                     local.probe_literal = alias.probe_literal.clone();
                 }
@@ -127,8 +111,8 @@ impl BindingInference<'_, '_> {
     }
 
     fn install_local(&mut self, name: &str, local: Local) {
-        let previous = self.names.insert(name.to_owned(), local);
-        self.shadows.push(Shadow::Value(name.to_owned(), previous));
+        self.bindings
+            .bind(name.to_owned(), InferenceBinding::Value(local));
     }
 
     pub(super) fn usize_value(&self, expr: &Expr) -> Option<usize> {
@@ -137,15 +121,17 @@ impl BindingInference<'_, '_> {
                 let (digits, radix) = crate::parser::radix_digits(text);
                 usize::from_str_radix(digits, radix).ok()
             }
-            Expr::Name(name) => self.names.get(name).and_then(|v| v.dimension).or_else(|| {
-                if self.names.contains_key(name) {
-                    return None;
+            Expr::Name(name) => match self.bindings.get(name) {
+                Some(InferenceBinding::Value(local)) => local.dimension,
+                Some(_) => None,
+                None => {
+                    let IrValue::Bits(bits) = &self.decls.constants.get(name.as_str())?.value
+                    else {
+                        return None;
+                    };
+                    ir_bits_to_usize(bits)
                 }
-                let IrValue::Bits(bits) = &self.decls.constants.get(name.as_str())?.value else {
-                    return None;
-                };
-                ir_bits_to_usize(bits)
-            }),
+            },
             _ => None,
         }
     }
@@ -160,17 +146,17 @@ impl BindingInference<'_, '_> {
             {
                 self.usize_value(expr).filter(|&v| v <= 1).map(|v| v == 1)
             }
-            Expr::Name(name) => self.names.get(name).and_then(|v| v.boolean).or_else(|| {
-                if self.names.contains_key(name) {
-                    return None;
-                }
-                self.decls
+            Expr::Name(name) => match self.bindings.get(name) {
+                Some(InferenceBinding::Value(local)) => local.boolean,
+                Some(_) => None,
+                None => self
+                    .decls
                     .constants
                     .get(name.as_str())?
                     .value
                     .to_bool()
-                    .ok()
-            }),
+                    .ok(),
+            },
             Expr::Unary {
                 op: UnaryOp::Not,
                 value,
@@ -604,7 +590,7 @@ impl BindingInference<'_, '_> {
         );
         if !self.infer_lets && binding.ty.is_none() {
             binding.pattern.visit_names(&mut |name| {
-                if let Some(local) = self.names.get_mut(name) {
+                if let Some(InferenceBinding::Value(local)) = self.bindings.get_mut(name) {
                     local.independent_uses = true;
                 }
             });
@@ -645,7 +631,7 @@ impl BindingInference<'_, '_> {
                 }
                 Stmt::Write { name, value } | Stmt::DriveWire { name, value } => {
                     let value = self.expr(value, None);
-                    if let Some(local) = self.names.get(name) {
+                    if let Some(InferenceBinding::Value(local)) = self.bindings.get(name) {
                         self.same(value, local.ty);
                     }
                 }
@@ -672,16 +658,10 @@ impl BindingInference<'_, '_> {
         let (prefix, _) = name.rsplit_once("::")?;
         let head = prefix.split("::").next()?;
         let mut remaining = crate::check::MAX_TYPE_SIZE;
-        let alias = if let Some(&term) = self.aliases.get(prefix) {
-            Some(self.known_type(term, &mut remaining)?)
-        } else {
-            if self.names.contains_key(head)
-                || self.callbacks.contains_key(head)
-                || self.types.is_some_and(|types| types.declares(head))
-            {
-                return None;
-            }
-            None
+        let alias = match self.bindings.get(prefix) {
+            Some(InferenceBinding::Alias(term)) => Some(self.known_type(*term, &mut remaining)?),
+            _ if self.bindings.contains_key(head) => return None,
+            _ => None,
         };
         let mut checker = super::BodyChecker::new(
             self.decls,
@@ -830,7 +810,10 @@ impl BindingInference<'_, '_> {
                 .map(|ty| self.canonical(&ty))
                 .unwrap_or_else(|| self.fresh()),
             Expr::Name(name) => {
-                if let Some(local) = self.names.get(name) {
+                if let Some(binding) = self.bindings.get(name) {
+                    let InferenceBinding::Value(local) = binding else {
+                        return self.fresh();
+                    };
                     let term = local.ty;
                     return if local.independent_uses {
                         self.assertion_operand(term, crate::check::MAX_ELABORATION_DEPTH)
@@ -853,8 +836,8 @@ impl BindingInference<'_, '_> {
                         ScopeStatement::Const(decl) => this.constant_binding(decl),
                         ScopeStatement::TypeAlias(alias) => {
                             let ty = this.concrete(&alias.ty);
-                            let old = this.aliases.insert(alias.name.clone(), ty);
-                            this.shadows.push(Shadow::Alias(alias.name.clone(), old));
+                            this.bindings
+                                .bind(alias.name.clone(), InferenceBinding::Alias(ty));
                         }
                         ScopeStatement::ConstAssert(assertion) => {
                             let term = this.expr(&assertion.predicate, None);

@@ -4,7 +4,6 @@
 //! template's definition scope without introducing a runtime function value.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use super::generic_blocks::TypeArgument;
@@ -270,18 +269,6 @@ impl Function {
 }
 
 impl<'a, 'm> BodyChecker<'a, 'm> {
-    /// The declaration-site lookup table is shared by all specializations.
-    pub(super) fn callback_indices(&self) -> Option<&'a BTreeMap<String, usize>> {
-        if let Some(template) = self.source_template {
-            return Some(&template.callback_indices);
-        }
-        let spec = self.specialization?;
-        if spec.callbacks.is_empty() {
-            return None;
-        }
-        Some(&self.decls.templates[spec.block.name.as_str()].callback_indices)
-    }
-
     /// Look up a callable parameter for a direct call or a named map.
     pub(super) fn callback_index(&self, name: &str) -> Option<usize> {
         self.locals.get(name)?.callback_index()

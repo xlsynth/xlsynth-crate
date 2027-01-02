@@ -11,7 +11,7 @@ use super::super::{
     scope::LocalTypeAlias, value_parametrics::dimension_type,
 };
 use super::{
-    BindingInference, Declarations, Refinements, Term,
+    BindingInference, Declarations, InferenceBinding, Refinements, Term,
     calls::{DeferredApplications, ImportedTypeLookup, RecordApplication, resolve_nominal_leaves},
     rewrite,
 };
@@ -99,11 +99,9 @@ impl<'m> TypeProbe<'m> {
 impl<'m> BindingInference<'_, 'm> {
     pub(super) fn shadows_module(&self, name: &str) -> bool {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
-        self.names.contains_key(head)
-            || self.aliases.contains_key(head)
-            || self.callbacks.contains_key(head)
-            || self.types.is_some_and(|types| types.declares(head))
+        self.bindings.contains_key(head)
     }
+
     /// Record the type used to interpret a lexical integer in this constexpr
     /// probe. The end-of-body solver can request a retry with later evidence.
     pub(super) fn probe_type(&mut self, site: *const Expr, term: Term) -> Option<Type> {
@@ -260,8 +258,10 @@ impl<'m> BindingInference<'_, 'm> {
     fn shared_scalar_node(&self, node: SourceNode<'_>) -> bool {
         match node {
             SourceNode::Expression(Expr::Name(name)) => {
-                self.names.contains_key(name)
-                    || self.decls.constants.contains_key(name.as_str())
+                if let Some(binding) = self.bindings.get(name) {
+                    return matches!(binding, InferenceBinding::Value(_));
+                }
+                self.decls.constants.contains_key(name.as_str())
                     || name.split_once("::").is_some_and(|(head, _)| {
                         !self.shadows_module(head) && self.structs.enums.contains_key(head)
                     })
@@ -281,12 +281,13 @@ impl<'m> BindingInference<'_, 'm> {
             SourceNode::Expression(Expr::Struct { name, .. }) => self.resolved_record(name),
             SourceNode::Expression(Expr::TypeBuiltin { name, .. }) => name != "to_bits",
             SourceNode::Annotation(Type::Named(name)) => {
-                self.aliases.contains_key(name)
-                    || self.types.is_some_and(|b| b.declares(name))
-                    || (!self.shadows_module(name)
-                        && (self.decls.type_aliases.contains_key(name.as_str())
-                            || self.structs.declared_records.contains_key(name.as_str())
-                            || self.structs.local_enum(name).is_some()))
+                if let Some(binding) = self.bindings.get(name) {
+                    return binding.is_type();
+                }
+                !self.shadows_module(name)
+                    && (self.decls.type_aliases.contains_key(name.as_str())
+                        || self.structs.declared_records.contains_key(name.as_str())
+                        || self.structs.local_enum(name).is_some())
             }
             SourceNode::Expression(
                 Expr::Bool(_)
@@ -336,25 +337,35 @@ impl<'m> BindingInference<'_, 'm> {
             // lexical scope as the ordinary checker. A new specialization
             // can only use bindings whose values or types are available.
             for name in source.free_lookup_names() {
-                if let Some(&term) = self.aliases.get(name) {
-                    if !aliases.contains_key(name) {
-                        aliases.insert(
-                            name.to_owned(),
-                            LocalTypeAlias {
-                                ty: self.scalar_probe_type(term, &mut remaining, &mut private)?,
-                                can_construct: false,
-                                constructor: None,
-                            },
-                        );
+                let Some(binding) = self.bindings.get(name) else {
+                    continue;
+                };
+                match binding {
+                    InferenceBinding::Alias(term) => {
+                        if !aliases.contains_key(name) {
+                            aliases.insert(
+                                name.to_owned(),
+                                LocalTypeAlias {
+                                    ty: self.scalar_probe_type(
+                                        *term,
+                                        &mut remaining,
+                                        &mut private,
+                                    )?,
+                                    can_construct: false,
+                                    constructor: None,
+                                },
+                            );
+                        }
                     }
-                } else if let Some(local) = self.names.get(name) {
-                    names.insert(name, local.ty);
-                } else if let Some(caller_types) = self.types.filter(|b| b.declares(name)) {
-                    caller_types.get(name)?;
-                    types.introduce_from(name, caller_types);
-                } else if self.callbacks.contains_key(name) {
+                    InferenceBinding::Value(local) => {
+                        names.insert(name, local.ty);
+                    }
+                    InferenceBinding::TypeParameter(caller_types) => {
+                        caller_types.get(name)?;
+                        types.introduce_from(name, caller_types);
+                    }
                     // Callback signatures alone cannot execute their targets.
-                    return None;
+                    InferenceBinding::Callback(_) | InferenceBinding::Unavailable => return None,
                 }
             }
         }
@@ -376,7 +387,7 @@ impl<'m> BindingInference<'_, 'm> {
         let mut integer_types = BTreeMap::new();
         let mut runtime_types = BTreeMap::new();
         for (name, term) in &names {
-            let local = &self.names[*name];
+            let local = self.bindings.get(name)?.value()?;
             match local.constant.as_deref() {
                 None if let Some(literal) = &local.probe_literal => {
                     integer_types.insert(*name, self.probe_type(literal.site, *term));
@@ -445,7 +456,7 @@ impl<'m> BindingInference<'_, 'm> {
                     .insert(name.to_owned(), crate::check::LocalBinding::data(ty));
                 continue;
             }
-            let local = &self.names[name];
+            let local = self.bindings.get(name)?.value()?;
             let value = match local.constant.as_deref() {
                 Some(constant) => TypedExpr {
                     ty: constant.ty.clone(),
