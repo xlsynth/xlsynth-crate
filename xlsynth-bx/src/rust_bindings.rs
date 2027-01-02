@@ -158,7 +158,7 @@ fn rust_ident(name: &str) -> Result<String, String> {
         return Err(format!("'{name}' cannot be a Rust identifier"));
     }
     // Raw identifiers preserve keyword spellings (e.g. a BX field named
-    // `match`). Ordinary names remain readable in generated source.
+    // `loop`). Ordinary names remain readable in generated source.
     const KEYWORDS: &[&str] = &[
         "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do",
         "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in",

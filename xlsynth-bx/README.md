@@ -26,6 +26,8 @@ pub block transform_pipe(clk, valid_in: bool, x: u8) -> ResultPorts {
 }
 ```
 
+Like DSLX, BX reserves `match`, `for`, and `token`. Rename any block ports, parameters, or local bindings that use these names. BX still accepts `in` and `out` as block port names. BX does not support the DSLX `token` type, even in a literal annotation that an outer annotation replaces.
+
 BX supports concrete bit types, booleans, numeric enums, tuples, named structs, and fixed-size arrays. Bit types of width 1 through 64 have shorthand names `u1` through `u64` and `s1` through `s64`. For width zero or widths above 64, use `uN[width]` or `sN[width]`, as in `uN[0]` or `sN[84]`.
 
 Bit types provide three constants of their own type. `MIN` and `MAX` are
