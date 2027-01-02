@@ -737,10 +737,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let args = self.call_arguments(
             name,
             args,
-            interface
-                .params
-                .iter()
-                .map(|p| (Some(p.name.as_str()), &p.ty)),
+            interface.params.iter().map(|p| (p.binding_name(), &p.ty)),
             true,
         )?;
         let symbol = self.intern_function(template, targets, None)?;

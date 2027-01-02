@@ -611,7 +611,8 @@ and the check's source location. Results for earlier records remain on stdout.
   argument sets. Use one form throughout the file. Named records must supply
   each BX parameter exactly once, in any order: `{b: bits[8]:2, a: bits[8]:1}`
   is equivalent to the first tuple above. A single positional argument still
-  needs parentheses, for example `(bits[8]:42)`.
+  needs parentheses, for example `(bits[8]:42)`. If any parameter is `_`, use
+  positional tuples and include the discarded arguments.
 - `--eval-mode <interp|pir-interp|jit>` defaults to `interp`, as in
   `dslx-fn-eval`. In BX, `interp` and `pir-interp` both use the native PIR
   interpreter. `jit` compiles once with Cranelift for the entire file and

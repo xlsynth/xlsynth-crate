@@ -28,6 +28,36 @@ fn prepare(source: &str, top: &str, mode: FunctionEvalMode) -> Result<FunctionEv
 }
 
 #[test]
+fn discarded_parameters_keep_their_argument_positions() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn keep<T>(_: u8, _kept: T, _: bool) -> T { _kept }
+fn run(_: u8, _discard_0: u16, _: bool) -> u16 { keep(u8:0, _discard_0, false) }
+"#;
+    for mode in MODES {
+        let evaluator = prepare(source, "run", mode)?;
+        let inputs = evaluator.parse_inputs("(bits[8]:3, bits[16]:513, bits[1]:1)")?;
+        assert_eq!(
+            evaluator.evaluate(&inputs[0])?,
+            IrValue::make_ubits(16, 513)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn discarded_parameters_require_positional_records() -> Result<(), Box<dyn Error>> {
+    for params in ["_: u8", "_: u8, _: u8"] {
+        let source = format!("fn run({params}) -> bool {{ true }}");
+        let evaluator = prepare(&source, "run", FunctionEvalMode::PirInterp)?;
+        assert_eq!(
+            evaluator.parse_inputs("{_: bits[8]:3}").unwrap_err(),
+            "use positional tuples for a function with discarded parameters"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn helper_failures_report_the_first_check_and_do_not_poison_later_calls()
 -> Result<(), Box<dyn Error>> {
     let source = r#"fn checked(x: u8) -> u8 {

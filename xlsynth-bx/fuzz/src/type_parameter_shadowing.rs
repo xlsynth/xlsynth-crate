@@ -23,9 +23,9 @@ pub fn check_type_parameter_shadowing(data: &[u8]) -> Result<(), String> {
         format!("s32:{start}")
     };
     let family = (flags >> 2) & 7;
-    // A single-name `let _` can hide a type even though it discards its value.
+    // Underscore-prefixed names still introduce ordinary bindings.
     let local = if family == 3 && flags & 128 != 0 {
-        "_"
+        "_T"
     } else {
         "T"
     };

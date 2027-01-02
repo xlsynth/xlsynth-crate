@@ -116,7 +116,9 @@ impl<'m> Declarations<'m> {
             declare(&mut names, &callback.name)?;
         }
         for p in &f.params {
-            declare(&mut names, &p.name)?;
+            if let Some(name) = p.binding_name() {
+                declare(&mut names, name)?;
+            }
         }
         let required = formals_without_input_witnesses(f);
         if !required.is_empty() {
@@ -2223,14 +2225,19 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             }
         }
         for param in earlier {
-            self.locals.reserve(&param.name);
-            if required.contains(param.name.as_str()) {
+            let Some(name) = param.binding_name() else {
+                continue;
+            };
+            self.locals.reserve(name);
+            if required.contains(name) {
                 self.probe_constructor_binding(SourceNode::Annotation(&param.ty), |checker| {
                     checker.resolve_function_data_parameter(param)
                 })?;
             }
         }
-        self.locals.reserve(&current.name);
+        if let Some(name) = current.binding_name() {
+            self.locals.reserve(name);
+        }
         Ok(())
     }
 

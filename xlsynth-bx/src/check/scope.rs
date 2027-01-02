@@ -2435,13 +2435,8 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
         Expr::Map(map) => {
             rename(&mut map.target, aliases);
             capture_iterable(&mut map.iterable, aliases);
-            // A named element is in scope even in its own annotation,
-            // but a discarded element doesn't shadow an outer `_`.
-            let hidden = if map.parameter == "_" {
-                None
-            } else {
-                aliases.remove_entry(&map.parameter)
-            };
+            // A named element is in scope even in its own annotation.
+            let hidden = aliases.remove_entry(&map.parameter);
             if let Some(ty) = &mut map.parameter_type {
                 rename_type(ty, aliases);
             }

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{Fn, Package, PackageMember, Type};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package, eval_fn_in_package_value};
-use xlsynth_pir::ir_values::parse_ir_values_with_fields_and_limits;
+use xlsynth_pir::ir_values::{IrValuesFileKind, parse_ir_values_with_fields_and_limits};
 use xlsynth_pir_compiler::{ExecutionOptions, PirFunctionCompiler};
 
 use crate::ast::SourcePosition;
@@ -201,14 +201,19 @@ impl FunctionEvaluator {
             .fold(0, usize::saturating_add)
             .saturating_mul(64)
             .max(check::MAX_TYPE_SIZE);
-        parse_ir_values_with_fields_and_limits(
+        let records = parse_ir_values_with_fields_and_limits(
             text,
             self.names.iter().map(String::as_str).zip(&self.types),
             check::MAX_ELABORATION_DEPTH + 1,
             max_bits,
         )
-        .and_then(|records| records.into_positional_values(&self.names))
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        if records.kind() == IrValuesFileKind::Named && self.names.iter().any(|name| name == "_") {
+            return Err("use positional tuples for a function with discarded parameters".into());
+        }
+        records
+            .into_positional_values(&self.names)
+            .map_err(|error| error.to_string())
     }
 
     /// Check one argument tuple against the signature and return the typed

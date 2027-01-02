@@ -413,6 +413,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             return Err(format!("enum representation must be a bit type, got {ty}"));
         }
         for member in &def.members {
+            super::require_name(&member.name)?;
             if !(crate::parser::is_use_identifier(&member.name) || member.name == "self") {
                 return Err(format!("invalid enum member name '{}'", member.name));
             }

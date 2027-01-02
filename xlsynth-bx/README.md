@@ -28,6 +28,8 @@ pub block transform_pipe(clk, valid_in: bool, x: u8) -> ResultPorts {
 
 Like DSLX, BX reserves `match`, `for`, and `token`. Rename any block ports, parameters, or local bindings that use these names. BX still accepts `in` and `out` as block port names. BX does not support the DSLX `token` type, even in a literal annotation that an outer annotation replaces.
 
+Use `_` to discard a value. For example, `let (_, data) = pair;` keeps only the second field, and `fn keep(_: u8, x: u8) -> u8 { x }` accepts two arguments but ignores the first. Each `_` is independent and introduces no name. It cannot be read, called, used as a type, or used to name a block port. Names such as `_data` are ordinary identifiers.
+
 BX supports concrete bit types, booleans, numeric enums, tuples, named structs, and fixed-size arrays. Bit types of width 1 through 64 have shorthand names `u1` through `u64` and `s1` through `s64`. For width zero or widths above 64, use `uN[width]` or `sN[width]`, as in `uN[0]` or `sN[84]`.
 
 Bit types provide three constants of their own type. `MIN` and `MAX` are
@@ -1039,6 +1041,7 @@ to call a function without a block or test harness. For example, with
 `fn add(a: u8, b: u8) -> u8 { a + b }`, the record
 `{b: bits[8]:22, a: bits[8]:20}` prints `bits[8]:42`. The input file can
 instead contain positional tuples such as `(bits[8]:20, bits[8]:22)`.
+If any parameter is `_`, use positional tuples and include the discarded arguments.
 
 The entry point must be a concrete free function in the input file. To call
 a parametric helper, define a non-parametric wrapper that supplies its

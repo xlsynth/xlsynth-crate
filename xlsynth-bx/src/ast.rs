@@ -228,12 +228,20 @@ impl Type {
     }
 }
 
-/// A typed name in a parameter list or struct declaration.
+/// A typed parameter or struct field. A function parameter can discard its
+/// argument without introducing a name.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Param {
     pub location: NodeLocation,
     pub name: String,
     pub ty: Type,
+}
+
+impl Param {
+    /// The name visible in the function body, if any.
+    pub(crate) fn binding_name(&self) -> Option<&str> {
+        (self.name != "_").then_some(&self.name)
+    }
 }
 
 /// A named aggregate, with fields in declaration order.

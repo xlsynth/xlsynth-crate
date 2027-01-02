@@ -676,12 +676,21 @@ fn local_ir_names<'a>(
             .filter(|&name| generated.contains(name))
             .collect()
     };
-    if conflicts.is_empty() && names.clone().all(is_valid_identifier) {
+    if conflicts.is_empty()
+        && names
+            .clone()
+            .all(|name| name != "_" && is_valid_identifier(name))
+    {
         return names.map(str::to_owned).collect();
     }
     let mut occupied: BTreeSet<String> = names.clone().chain(existing).map(str::to_owned).collect();
     names
-        .map(|name| {
+        .enumerate()
+        .map(|(i, name)| {
+            // Each discarded argument needs a distinct IR parameter.
+            if name == "_" {
+                return fresh_ir_name(&format!("$discard_{i}"), &mut occupied);
+            }
             if is_valid_identifier(name) && !conflicts.contains(name) {
                 return name.to_owned();
             }
@@ -1250,7 +1259,9 @@ fn lower_function(
         let value = body
             .builder
             .param(param_symbol, body.layouts.lower(&param.ty)?)?;
-        body.values.insert(param.name.clone(), value);
+        if let Some(name) = param.binding_name() {
+            body.values.insert(name.to_owned(), value);
+        }
     }
     let mut result =
         body.bound_expr(&function.bindings, &function.output, function.output_origin)?;

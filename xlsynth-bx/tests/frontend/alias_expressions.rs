@@ -276,20 +276,17 @@ fn aliases_shadow_builtin_calls_and_callbacks_in_declaration_order() -> Result<(
 }
 
 #[test]
-fn wildcard_and_self_alias_spellings_match_dslx() -> Result<(), Box<dyn Error>> {
+fn underscore_prefixed_and_self_aliases_match_dslx() -> Result<(), Box<dyn Error>> {
     for valid in [
-        "type self=u8; type _=u8; fn sample()->_ { _:42 }",
-        "struct S{x:u8} type _=S; fn sample()->S { _{x:1} }",
-        "type _=u8; fn sample()->_ { let (a,_)=(u8:1,u8:2); _:2+a }",
+        "type self=u8; type _Word=u8; fn sample()->_Word { _Word:42 }",
+        "struct S{x:u8} type _Record=S; fn sample()->S { _Record{x:1} }",
+        "type _Word=u8; fn sample()->_Word { let (a,_)=(u8:1,u8:2); _Word:2+a }",
         "enum E:u1{A=1} type self=E; fn sample()->E { self::A }",
     ] {
         check_module(&parse_module(valid)?)?;
         compile_dslx_module(valid, &[])?;
     }
     for source in [
-        "type _=u8; fn sample()->_ { _ }",
-        "type _=u8; fn sample()->_ { let _=u8:0; _:2 }",
-        "type _=u8; fn sample(x:u8)->u8 { let _=x; x as _ }",
         "type self=u8; fn sample(x:self)->u8 { x }",
         "type self=u8; fn sample()->u8 { self:1 }",
         "struct S{x:u8} type self=S; fn sample()->S { self{x:1} }",
@@ -307,6 +304,22 @@ fn wildcard_and_self_alias_spellings_match_dslx() -> Result<(), Box<dyn Error>> 
         check_source_with_options("use names; fn sample(x:names::self)->u8{x}", &options).is_err()
     );
     Ok(())
+}
+
+#[test]
+fn discards_are_not_aliases_or_values() {
+    // Some DSLX versions allow an alias named `_`. BX rejects a reference
+    // during parsing, independent of what is in scope.
+    for source in [
+        "fn sample()->_ { u8:42 }",
+        "struct S{x:u8} fn sample()->S { _{x:1} }",
+        "fn sample()->u8 { let (a,_)=(u8:1,u8:2); _:2+a }",
+        "fn sample(_:u8)->u8 { _ }",
+        "fn sample()->u8 { let _=u8:0; _:2 }",
+        "fn sample(x:u8)->u8 { let _=x; x as _ }",
+    ] {
+        assert!(parse_module(source).is_err(), "{source}");
+    }
 }
 
 #[test]

@@ -241,7 +241,9 @@ impl<'m> BodyChecker<'_, 'm> {
     ) -> Result<QuickCheckSignature, String> {
         let mut checked = Vec::with_capacity(signature.params.len());
         for param in &signature.params {
-            self.locals.declare(&param.name)?;
+            if kind == TestKind::Block || param.binding_name().is_some() {
+                self.locals.declare(&param.name)?;
+            }
             let ty = self.source_type(&param.ty)?;
             match kind {
                 TestKind::Function => self.bind_data_parameter(&param.name, &ty),

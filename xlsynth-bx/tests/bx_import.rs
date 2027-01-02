@@ -2438,7 +2438,7 @@ block circuit(clk, x: u8) -> u8 {
 }
 
 #[test]
-fn qualified_extern_calls_and_underscore_hardware_ports_keep_their_source_bindings()
+fn qualified_extern_calls_and_underscore_prefixed_ports_keep_their_source_bindings()
 -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     write_module(
@@ -2448,7 +2448,7 @@ fn qualified_extern_calls_and_underscore_hardware_ports_keep_their_source_bindin
 extern fn chip::invert(x: u8) -> u8;
 fn invert(data: u8) -> u8 { let chip = chip::invert(data); chip }
 #[allow(combinational_block)]
-pub block drive(clk, _: u8) -> u8 { invert(_) }
+pub block drive(clk, _data: u8) -> u8 { invert(_data) }
 "#,
     )?;
     let source = r#"
@@ -2909,22 +2909,46 @@ pub block sample(clk, x: u8) -> u8 {{ apply<inc>(x) }}"#
 }
 
 #[test]
-fn an_underscore_input_hides_a_named_map_callback_in_linked_functions() -> Result<(), Box<dyn Error>>
-{
+fn a_named_input_hides_a_map_callback_in_linked_functions() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let options = search_paths(&[dir.path()]);
-    for params in ["(_: u8)", "<_: u32>()", "<N: u32>(_: u8)"] {
+    for params in ["(_step: u8)", "<_step: u32>()", "<N: u32>(_step: u8)"] {
         let source = format!(
             r#"
-fn _<N: u32>(x: u8) -> u8 {{ x }}
-pub fn run{params} -> u8 {{ map([u8:0], _<1>)[0] }}"#
+fn _step<N: u32>(x: u8) -> u8 {{ x }}
+pub fn run{params} -> u8 {{ map([u8:0], _step<1>)[0] }}"#
         );
         write_module(dir.path(), "device.bx", &source)?;
         for root in [source.as_str(), "use device;"] {
             let error = check_source_with_options(root, &options).unwrap_err();
-            assert!(error.ends_with("'_' names a local value here"), "{error}");
+            assert!(
+                error.ends_with("'_step' names a local value here"),
+                "{error}"
+            );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn discarded_function_inputs_keep_their_positions_and_types_when_linked()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "device.bx",
+        "pub fn _keep<N: u32>(_: uN[N], _x: u8, _: uN[N]) -> u8 { _x }",
+    )?;
+    let options = search_paths(&[dir.path()]);
+    // Only the discarded inputs determine N, and both must agree.
+    let source = r#"use device;
+#[allow(combinational_block)]
+block sample(clk, x: u8) -> u8 { device::_keep(u4:1, x, u4:2) }"#;
+    assert_eq!(
+        run(compile_design(source, &options)?, 47)?,
+        IrValue::make_ubits(8, 47)?
+    );
+    assert!(check_source_with_options(&source.replace("u4:2", "u5:2"), &options).is_err());
     Ok(())
 }
 
@@ -2934,15 +2958,15 @@ fn linked_call_heads_keep_their_declaration_scope() -> Result<(), Box<dyn Error>
     let options = search_paths(&[dir.path()]);
     for (library, body) in [
         (
-            r#"fn _(x: u8) -> u8 { x }
+            r#"fn _id(x: u8) -> u8 { x }
 pub block lane(clk, x: u8) -> u8 {
-    unroll_for! (_, a) in u8:0..u8:0 { _<>(_(a)) }(x)
+    unroll_for! (_, a) in u8:0..u8:0 { _id<>(_id(a)) }(x)
 }"#,
             "let y = device::lane(x); y",
         ),
         (
-            r#"fn _(x: u8, y: u8) -> u8 { x + y }
-pub block lane<_: fn(u8) -> u8>(clk, x: u8) -> u8 { _(x) }"#,
+            r#"fn _op(x: u8, y: u8) -> u8 { x + y }
+pub block lane<_op: fn(u8) -> u8>(clk, x: u8) -> u8 { _op(x) }"#,
             "let y = device::lane<id>(x); y",
         ),
         (

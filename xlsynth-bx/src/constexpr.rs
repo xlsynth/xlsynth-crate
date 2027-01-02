@@ -688,7 +688,7 @@ impl CountedWork<'_> {
             .params
             .iter()
             .zip(args)
-            .map(|(p, value)| (p.name.as_str(), value.clone()))
+            .filter_map(|(p, value)| Some((p.binding_name()?, value.clone())))
             .collect();
         let outer = std::mem::replace(&mut self.inside_loop, true);
         let result = constant_iteration(

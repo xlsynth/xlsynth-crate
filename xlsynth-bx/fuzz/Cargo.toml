@@ -95,6 +95,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_bx_sink_only_wildcard"
+path = "fuzz_targets/fuzz_bx_sink_only_wildcard.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_bx_type_parameter_shadowing"
 path = "fuzz_targets/fuzz_bx_type_parameter_shadowing.rs"
 test = false

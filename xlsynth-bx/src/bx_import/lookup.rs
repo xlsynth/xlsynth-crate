@@ -43,11 +43,12 @@ pub(crate) fn validate_use_path(path: &UsePath) -> Result<(), String> {
             "DSLX use path exceeds {MAX_SYNTAX_DEPTH} components"
         ));
     }
-    if !path.components.iter().all(|name| is_use_identifier(name)) {
+    let valid = |name: &str| name != "_" && is_use_identifier(name);
+    if !path.components.iter().all(|name| valid(name)) {
         return Err(format!("invalid DSLX use path {:?}", path.components));
     }
     if let Some(alias) = &path.alias
-        && !is_use_identifier(alias)
+        && !valid(alias)
     {
         return Err(format!("invalid use alias '{alias}'"));
     }

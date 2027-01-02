@@ -669,12 +669,15 @@ fn overwritten_literal_cannot_recover_a_shadowed_type_parameter() -> Result<(), 
 }
 
 #[test]
-fn single_name_wildcard_hides_a_type_parameter_even_without_a_module_alias() -> Result<(), String> {
-    for prefix in ["", "type _ = u8;"] {
-        let source = format!("{prefix} block b<_>(clk, x: _) -> u8 {{ let _ = x; u8:(_:0) }}");
-        // A wildcard inside a tuple discards the value without binding a name.
-        parse_module(&source.replace("let _ = x;", "let (_, y) = (x, x);"))?;
-        assert!(parse_module(&source).is_err(), "{source}");
+fn wildcards_cannot_supply_a_type_even_before_specialization() -> Result<(), String> {
+    for discard in ["let _ = x;", "let (_, y) = (x, x);"] {
+        for expr in ["id<_>(x)", "x as _", "u8:(_:0)", "u8:_[1]:0"] {
+            let source = format!(
+                "fn id<T>(x:T) -> T {{ x }} block b<_T>(clk, x:_T) -> u8 {{ {discard} {expr} }}"
+            );
+            parse_module(&source.replace(expr, &expr.replace('_', "_T")))?;
+            assert!(parse_module(&source).is_err(), "{source}");
+        }
     }
     Ok(())
 }
