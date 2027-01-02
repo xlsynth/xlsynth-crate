@@ -5,15 +5,16 @@ package. The compiler schedules a PIR operation graph directly for the top
 and each retained definition. Instances share the compiled code and keep
 independent registers. Output ports, next-state writes and observable
 effects are independent scheduling roots. Aggregate results can be built
-directly in their first destination. Each call reads the current registers
-and writes a separate next-state buffer. The top commits all updates after
-checking the edge. The interpreter keeps its cycle function.
+directly in their first destination. Ordinary register updates use separate
+current and next banks. Each compiled block can update arrays and
+wide bit vectors in place after the last read of each old value. The
+interpreter keeps its cycle function.
 
 The compiler inlines blocks with up to eight operations, or up to 128 at
 a single static call site. This estimate excludes wiring, literals and
 tuple packing. When whole calls would introduce a dependency cycle, the
-compiler expands the calls in the cyclic components and retries. Paths
-needed by indexed array register updates stay inline. Blocks containing
+compiler expands the calls in the cyclic components and retries. Register
+types and output types do not affect the policy. Blocks containing
 assertions, covers or traces follow the same rules. A caller that already
 flattened the package, including the BX test runner, uses one block graph.
 
@@ -95,8 +96,8 @@ and the register state for the following edge. Clone a state to fork a run.
 A reset pin must be supplied on each clock. An active synchronous reset takes
 priority over enables for the registers wired to it. Otherwise a register
 holds its old value or takes the value of its single enabled write. Two enabled
-writes to the same register fail the clock. Assertion failures also
-leave the previous state available for retry. Traces and covers are collected
+writes to the same register fail the clock. The value-based `step` API leaves the supplied
+state available for retry on any failure. Traces and covers are collected
 by default. Use `step_with_options` or `new_continuation_with_options` to change
 optional observations. The PIR interpreter additionally supports node observers.
 
@@ -130,12 +131,23 @@ same edge, the first in snapshot order is reported. Assertion and
 assumption failures take precedence. Masking assertions leaves conflict
 checks enabled.
 
-Arrays with recognized indexed writes use a single allocation at the
-root. The JIT returns the indices, data and controls for these updates.
-After checking all events and write conflicts, a successful tick applies
-the selected RAM updates and swaps the ordinary state buffers. A failed
-tick or a call to `settle` does neither. Snapshots combine the two kinds
-of storage in register preorder.
+Register storage is assigned after scheduling each block. An update can
+reuse its source if no later operation needs the old value, including
+through a borrowed view. For a register, every link from the register
+read to its own next value must pass that test. An incomplete chain keeps
+the register in the ordinary banks. Its intermediate results can still
+reuse scratch. An array computed by a separate call and written to a
+parent register can still require a whole-array copy.
+
+Each retained instance receives a pointer to its own region of the
+mutable bank. A tick updates this bank directly. Conditional whole-value writes,
+including resets, may occur before, between or after partial updates.
+A register with only whole-value writes stays in the ordinary banks.
+
+If the edge fails after executing code with in-place state, the continuation
+requires `restore(&snapshot)` before it can run again. A rejected input
+never invalidates state. Both `BlockContinuation` and `NativeBlock` support
+`snapshot()` and `restore()`.
 
 Internal PIR functions and retained blocks eligible for direct calls take
 scalar inputs through 64 bits by value and wider or aggregate inputs by
@@ -186,6 +198,11 @@ traces and covers are unaffected.
 Call `settle(&inputs)` to sample the current registers and drives between
 edges, including immediately after a tick. It refreshes the outputs without
 updating registers, checking assertions, or reporting traces or covers.
+The first settle lazily allocates a working bank for in-place registers.
+Every settle starts with a copy of the committed bank. Both settle and
+tick use the same native entry point. Call `commit()` to check the latest
+settled edge and swap the buffers without recomputing it. Failed commits
+preserve committed state. A new tick discards a pending settle.
 A failed tick or settle preserves the last successful outputs. Restoring a
 snapshot clears them until the next tick or settle.
 
@@ -208,8 +225,8 @@ It then favors operations that free more scalar temporaries.
 Before scheduling, the compiler builds a `FusedGraph` for each body.
 Each `FusedOp` keeps the node ID of its result and describes its operands,
 including the predicate of a conditional write. The scheduler and in-place
-analysis use the operation's storage requirements, borrowed operands and
-read timing to decide when storage can be reused. The emitter matches the
+analysis use the operation's storage requirements and borrowed operands
+to decide when storage can be reused. The emitter matches the
 operation to generate code. Intermediate results remain scheduled
 if another operation still needs them. The original PIR stays unchanged.
 
@@ -221,17 +238,27 @@ store preserves the old value. A separate destination still needs a copy
 of the source. Other uses of the old data remain live, and the guard
 does not suppress effects in the computation of the replacement.
 
+A two-way select can overwrite one arm with the other when a partial
+update needs writable storage. For example, an update of
+`if clear { zeros } else { tmp }` can keep using the buffer for `tmp`
+and copy the zeros only when clearing. This requires the last use of
+the writable arm, including all independent borrowed views. Read-only
+scratch selects still choose between pointers. Function inputs and shared
+literals can supply the replacement but cannot be overwritten.
+
 Functions and blocks use the same scheduler. Independent events leave
-fusion and scratch reuse enabled. A final liveness pass checks deferred
-loads and other views against the actual schedule before allowing
-an update to overwrite a scratch allocation. For an in-place bit-slice
+fusion and scratch reuse enabled. Scalar reads load their values when
+scheduled. Wider values and aggregates can still borrow storage.
+A final liveness pass checks the actual schedule before allowing an
+update to overwrite a scratch allocation or a register. For an in-place bit-slice
 update, the JIT loads the replacement before writing any words so the
 replacement can refer to the original value. The number of words touched
 depends on the width of the replacement and its possible spill into the
 next word.
 
-If a tick leaves every register unchanged and the block and its callees
-have no event sites, the continuation saves the inputs. An identical drive on
+For a block with no in-place registers or event sites in its hierarchy,
+the continuation saves the inputs if a tick leaves every register unchanged.
+With in-place state there is no previous copy to compare against. An identical drive on
 the next tick reuses the published outputs. An active pipeline still
 advances even if the inputs stay constant. Settling or restoring a snapshot
 clears the saved inputs.

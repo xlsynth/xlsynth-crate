@@ -2176,7 +2176,9 @@ fn f(a: bits[8] id=1, b: bits[8] id=2, replacement: bits[8] id=3, index: bits[1]
 }
 "#,
     );
-    assert_eq!(preserved.scratch_byte_count(), 4);
+    // The old scalar survives the update in SSA, so the input and updated
+    // array can share the same two bytes.
+    assert_eq!(preserved.scratch_byte_count(), 2);
     assert_eq!(
         preserved
             .run_ir_values(&[bits(8, 7), bits(8, 13), bits(8, 41), bits(1, 0)])

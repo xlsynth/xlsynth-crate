@@ -33,7 +33,7 @@ impl CallAbi {
             unreachable!("only blocks have independent stores")
         };
         let (argument, offset) = match store {
-            block::Store::Result(index) => match abi.result(index) {
+            block::Store::Result(index) => match abi.output_ports[index] {
                 OutputLocation::BufferOffset { argument, offset } => (argument, offset),
                 // Direct scalar returns have no materialized destination.
                 OutputLocation::NativeReturnValue(_) => return unused,
@@ -41,7 +41,7 @@ impl CallAbi {
             },
             block::Store::Register(index) => {
                 let RegisterStorage::Separate { next, offset, .. } = abi.registers[index] else {
-                    unreachable!("the runtime commits deferred RAM writes")
+                    unreachable!("in-place writes use their operand address")
                 };
                 (next, offset)
             }
@@ -184,7 +184,7 @@ impl PlannedFunction<'_> {
                             source,
                             requirements,
                         } => (source.operand(), *requirements),
-                        InputBuffer::CurrentState(bank) | InputBuffer::DeferredRam(bank) => {
+                        InputBuffer::CurrentState(bank) | InputBuffer::InPlace(bank) => {
                             (index, bank.requirements)
                         }
                     };

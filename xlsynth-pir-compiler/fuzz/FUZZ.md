@@ -363,7 +363,11 @@ compares pre-edge outputs, committed registers, traces, and coverage on every
 cycle. Independent events may occur in any order within or across instances,
 but their multiplicity must match. The target also checks that settling
 between edges produces the expected outputs without changing registers.
-Failed assertions must produce the same diagnostics and leave the last
-outputs and register state intact. This catches
-incorrect native lowering and register updates even when the affected
-register never reaches an output.
+Failed assertions must produce the same diagnostics and preserve the last
+published outputs. The target checks that committed registers are unchanged
+unless the failed tick may have updated registers in place. When a snapshot
+returns `NeedsRestore`, the target restores the continuation from the pre-edge
+state held by the `CompiledBlock::step` caller before comparing registers.
+Restoring the continuation clears the sampled outputs. Comparing all
+registers catches incorrect native lowering and register updates even when
+the affected register never reaches an output.
