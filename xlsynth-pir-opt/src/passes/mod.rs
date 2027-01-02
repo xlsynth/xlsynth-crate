@@ -2,7 +2,7 @@
 
 //! Transformations of PIR graphs and packages.
 
-use xlsynth_pir::ir::{Node, NodeGraph, NodePayload, NodeRef, PosData, Type};
+use xlsynth_pir::ir::{Block, Node, NodeGraph, NodePayload, NodeRef, PosData, Type};
 use xlsynth_pir::ir_utils::remap_payload_with;
 
 pub mod arithmetic_narrowing;
@@ -27,6 +27,50 @@ mod priority_select_simplification;
 mod select_sinking;
 pub mod simplify;
 pub mod split_adder;
+
+/// Apply graph passes to a dependency-ordered block. Keep the actual port,
+/// register and instance operations live, including unwired reads and unused
+/// unit results. The passes also retain events and effectful calls as usual.
+///
+/// The callback must remap the supplied roots in place as nodes move. The
+/// interface follows the resulting node references in declaration order.
+pub fn transform_block_graph(
+    block: &mut Block,
+    transform: impl FnOnce(&mut NodeGraph, &mut [NodeRef]) -> Result<(), String>,
+) -> Result<(), String> {
+    let original: Vec<_> = block
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            matches!(
+                node.payload,
+                NodePayload::InputPort { .. }
+                    | NodePayload::OutputPort { .. }
+                    | NodePayload::RegisterRead { .. }
+                    | NodePayload::RegisterWrite { .. }
+                    | NodePayload::InstantiationInput { .. }
+                    | NodePayload::InstantiationOutput { .. }
+                    | NodePayload::ExtInoutPort { .. }
+                    | NodePayload::ExtInoutRead { .. }
+                    | NodePayload::ExtInoutDrive { .. }
+                    | NodePayload::ExtInstantiationInout { .. }
+            )
+            .then_some(NodeRef { index })
+        })
+        .collect();
+    let original_len = block.nodes.len();
+    let mut roots = original.clone();
+    transform(&mut block.graph, &mut roots)?;
+    if roots != original {
+        let mut mapping = vec![None; original_len];
+        for (old, new) in original.into_iter().zip(roots) {
+            mapping[old.index] = Some(new);
+        }
+        block.remap_node_refs(&mapping)?;
+    }
+    Ok(())
+}
 
 /// Rebuild a dependency-ordered graph once for a batch of insertions. The
 /// callback sees the original index and a node with already-remapped inputs.

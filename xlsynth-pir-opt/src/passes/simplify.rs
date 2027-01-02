@@ -1034,7 +1034,8 @@ pub fn optimize_graph_with_pure_callees(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xlsynth_pir::{block_eval::BlockEvalPlan, ir::Fn, ir_eval::eval_fn, ir_parser::Parser};
+    use crate::passes::transform_block_graph;
+    use xlsynth_pir::{ir::Fn, ir_eval::eval_fn, ir_parser::Parser, ir_verify::verify_package};
 
     fn optimized(s: &str, args: &[Vec<IrValue>]) -> Fn {
         let original = Parser::new(s).parse_fn().unwrap();
@@ -2164,16 +2165,19 @@ top block delay(clk: clock, x: bits[8], y: bits[8]) {
   w: () = register_write(forwarded, register=q, id=5)
   y: () = output_port(delayed, name=y, id=6)
 }"#;
-        let package = Parser::new(ir)
-            .parse_and_validate_package()
-            .map_err(|e| e.to_string())?;
-        let plan = BlockEvalPlan::prepare_graph(&package, "delay")?;
-        let mut cycle = plan.graph().clone();
-        simplify_graph(&mut cycle.graph, &mut cycle.params, &mut cycle.results);
-        let [x, q] = cycle.params[..] else {
-            panic!("expected input port and register read")
-        };
-        assert_eq!(cycle.results, [q, x]);
+        let mut package = Parser::new(ir).parse_and_verify_package()?;
+        let block = package.get_top_block_mut().ok_or("missing delay")?;
+        transform_block_graph(block, |graph, roots| {
+            simplify_graph(graph, &mut [], roots);
+            Ok(())
+        })?;
+        let x = block.get_input_port("x").ok_or("missing x")?;
+        let y = block.get_output_port("y").ok_or("missing y")?;
+        let accesses = block.register_accesses();
+        assert_eq!(block.output_value(y), accesses.read("q")?);
+        let write = accesses.unique_write("q")?;
+        assert!(matches!(block.get_node(write).payload, P::RegisterWrite { arg, .. } if arg == x));
+        verify_package(&package)?;
         Ok(())
     }
 

@@ -5,6 +5,7 @@
 use crate::passes::dce;
 use std::collections::{BTreeMap, BTreeSet};
 use xlsynth_pir::IrValue;
+use xlsynth_pir::block_inline::instance_dependencies;
 use xlsynth_pir::ir::{
     ArrayTypeData, Fn, NaryOp, Node, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember,
     Type,
@@ -12,7 +13,7 @@ use xlsynth_pir::ir::{
 use xlsynth_pir::ir_eval::evaluation_order;
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
 use xlsynth_pir::ir_utils::{
-    allocate_node_id, compact_and_toposort_in_place, is_observable_effect_root, operands,
+    allocate_node_id, compact_and_toposort_in_place, get_sccs, is_observable_effect_root, operands,
     remap_payload_with,
 };
 
@@ -43,14 +44,23 @@ fn may_have_effects(p: &P) -> bool {
 /// Schedule each node in the first wave that has all of its inputs.
 /// For a = f(x), b = f(a), c = f(y), d = f(c), run a and c together,
 /// then b and d, even though the input lists b before c.
-fn schedule<'a>(f: &'a NodeGraph, bodies: &BTreeMap<&str, UnaryBody>) -> Vec<Wave<'a>> {
+fn schedule<'a>(
+    f: &'a NodeGraph,
+    bodies: &BTreeMap<&str, UnaryBody>,
+) -> Result<Vec<Wave<'a>>, String> {
+    // A retained instance consumes all of its arguments before returning
+    // any output. These edges affect both traversal order and wave number:
+    // f(x) feeding a child and f(child.out) cannot share a map.
+    let dependencies = instance_dependencies(f);
+    let inputs = |n: NodeRef| dependencies.get(&n).into_iter().flatten().copied();
     let mut waves = vec![Wave::default()];
     let mut ready = vec![0; f.nodes.len()];
     let mut last_effect = 0;
-    for n in evaluation_order(f) {
+    let mut schedule_node = |n: NodeRef| {
         let p = &f.get_node(n).payload;
         let wave = operands(p)
-            .iter()
+            .into_iter()
+            .chain(inputs(n))
             .map(|a| ready[a.index])
             .fold(last_effect, usize::max);
         if let P::Invoke { to_apply, .. } = p
@@ -72,8 +82,20 @@ fn schedule<'a>(f: &'a NodeGraph, bodies: &BTreeMap<&str, UnaryBody>) -> Vec<Wav
             waves[wave].scalar.push(n);
             ready[n.index] = wave;
         }
+    };
+    if dependencies.is_empty() {
+        evaluation_order(f).for_each(schedule_node);
+    } else {
+        for component in get_sccs(f, inputs).map_err(|e| e.to_string())? {
+            if component.cyclic {
+                // Legal feedback may require inlining a child first. Leave
+                // such a graph intact rather than batching across a cycle.
+                return Ok(Vec::new());
+            }
+            schedule_node(component.nodes[0]);
+        }
     }
-    waves
+    Ok(waves)
 }
 
 /// Unary body and its live operands in the original function.
@@ -178,11 +200,10 @@ pub fn form_maps(
     Ok(Some(mapped))
 }
 
-/// Form maps directly in a verified block evaluation graph. Retained sibling
-/// blocks occupy the same name and ID space but are never candidates for
-/// batching. Append any new unary helpers to the package. When the graph
-/// changes, return the old-to-new node mapping for inputs, outputs and register
-/// writes.
+/// Form maps directly in a verified function or block graph. Retained blocks
+/// share the same name and ID space but are never candidates for batching.
+/// Append unary helpers to the package and return the old-to-new node mapping
+/// for the caller to remap its interface.
 pub fn form_maps_in_graph<'a>(
     package: &mut Package,
     graph: &mut NodeGraph,
@@ -223,10 +244,6 @@ fn map_calls<'a>(
             *counts.entry(to_apply.as_str()).or_insert(0usize) += 1;
         }
     }
-    let siblings: Vec<_> = siblings.into_iter().collect();
-    for sibling in &siblings {
-        counts.remove(sibling.name.as_str());
-    }
     let mut bodies = BTreeMap::new();
     for (name, count) in counts {
         if count < min {
@@ -250,7 +267,7 @@ fn map_calls<'a>(
     if bodies.is_empty() {
         return Ok(None);
     }
-    let mut waves = schedule(top, &bodies);
+    let mut waves = schedule(top, &bodies)?;
     let mut used = BTreeSet::new();
     for wave in &mut waves {
         // Calls below the threshold still run after their inputs. Their
@@ -274,12 +291,14 @@ fn map_calls<'a>(
         .iter()
         .map(|m| m.graph().name.clone())
         .collect();
-    for graph in std::iter::once(top).chain(siblings) {
+    let mut reserve = |graph: &NodeGraph| {
         taken.insert(graph.name.clone());
         for node in &graph.nodes {
             last_id = last_id.max(node.text_id);
         }
-    }
+    };
+    reserve(top);
+    siblings.into_iter().for_each(reserve);
     for (&name, unary) in &mut bodies {
         let body = &mut unary.body;
         if body.name != name {
@@ -385,8 +404,10 @@ fn map_calls<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::passes::transform_block_graph;
     use xlsynth_pir::ir_eval::eval_fn_in_package;
     use xlsynth_pir::ir_parser::Parser;
+    use xlsynth_pir::ir_verify::verify_package;
 
     #[test]
     fn remap_block_outputs_and_reserve_sibling_ids() -> Result<(), Box<dyn std::error::Error>> {
@@ -432,6 +453,56 @@ top block dut(x: bits[8], y: bits[8], a: bits[8], b: bits[8]) {
             reads.push(indices[0]);
         }
         assert_ne!(reads[0], reads[1]);
+        Ok(())
+    }
+
+    /// Emit the child output before its input to exercise both implicit
+    /// dependency ordering and the propagation of the producer's wave.
+    #[test]
+    fn map_waves_follow_instance_inputs() -> Result<(), Box<dyn std::error::Error>> {
+        let text = r#"package hierarchy
+fn flip(x: bits[8] id=1) -> bits[8] {
+  ret r: bits[8] = not(x, id=2)
+}
+block child(x: bits[8], y: bits[8]) {
+  x: bits[8] = input_port(name=x, id=3)
+  y: () = output_port(x, name=y, id=4)
+}
+top block dut(x: bits[8], y: bits[16]) {
+  instantiation u(block=child, kind=block)
+  x: bits[8] = input_port(name=x, id=5)
+  through: bits[8] = instantiation_output(instantiation=u, port_name=y, id=6)
+  after: bits[8] = invoke(through, to_apply=flip, id=7)
+  before: bits[8] = invoke(x, to_apply=flip, id=8)
+  drive: () = instantiation_input(DRIVE, instantiation=u, port_name=x, id=9)
+  joined: bits[16] = concat(before, after, id=10)
+  y: () = output_port(joined, name=y, id=11)
+}"#;
+        for (drive, expected_maps) in [("before", 0), ("x", 1)] {
+            let mut package =
+                Parser::new(&text.replace("DRIVE", drive)).parse_and_verify_package()?;
+            let Some(PackageMember::Block(mut dut)) = package.members.pop() else {
+                panic!("expected dut")
+            };
+            transform_block_graph(&mut dut, |graph, roots| {
+                if let Some(mapping) = form_maps_in_graph(&mut package, graph, [], 2, |_| true)? {
+                    for root in roots {
+                        *root = mapping[root.index];
+                    }
+                }
+                Ok(())
+            })?;
+            assert_eq!(
+                dut.nodes
+                    .iter()
+                    .filter(|n| matches!(n.payload, P::Map { .. }))
+                    .count(),
+                expected_maps,
+                "child input driven by {drive}"
+            );
+            package.members.push(PackageMember::Block(dut));
+            verify_package(&package)?;
+        }
         Ok(())
     }
 
