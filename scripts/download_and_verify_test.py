@@ -10,10 +10,12 @@ from email.utils import formatdate
 from pathlib import Path
 import re
 import struct
+import tarfile
 import urllib.error
 import zipfile
 
 import download_and_verify
+import install_ci_slang
 import pytest
 
 
@@ -380,40 +382,79 @@ def test_sha256_url_callers_remain_supported(tmp_path, monkeypatch):
     assert artifact.read_bytes() == payload
 
 
-def test_slang_callers_pin_digest_and_ci_uses_direct_download_on_cache_miss():
-    repo_root = Path(__file__).resolve().parent.parent
-    digest_text = (repo_root / "scripts/slang_rocky8.sha256").read_text()
-    assert re.fullmatch(r"[0-9a-f]{64}\n", digest_text)
+def test_slang_release_is_pinned_for_ci_and_docker():
+    root = Path(__file__).resolve().parent.parent
+    digest = install_ci_slang.DIGEST
+    assert re.fullmatch(r"[0-9a-f]{64}\n", digest.read_text())
+    assert install_ci_slang.URL == (
+        "https://github.com/MikePopoloski/slang/releases/download/v12.2/"
+        "slang-linux-x86_64.tar.gz"
+    )
+    workflow = (root / ".github/workflows/ci.yml").read_text()
+    action = (root / ".github/actions/setup-slang/action.yml").read_text()
+    installer = (root / "docker/install_tools.sh").read_text()
+    dockerfile = (root / "docker/Dockerfile").read_text()
+    # Icarus, the Ubuntu matrix, and Rocky 8 share the same installer.
+    assert workflow.count("uses: ./.github/actions/setup-slang") == 3
+    assert "hashFiles('scripts/{}')".format(digest.name) in action
+    assert "python3 scripts/install_ci_slang.py" in action
+    assert "python3 scripts/install_ci_slang.py" in installer
+    tools = dockerfile[: dockerfile.index("RUN bash docker/install_tools.sh")]
+    assert "scripts/install_ci_slang.py" in tools
+    assert "scripts/{}".format(digest.name) in tools
 
-    asset_url = (
-        "https://api.github.com/repos/xlsynth/slang-rs/releases/assets/220397578"
-    )
-    direct_url = "https://github.com/xlsynth/slang-rs/releases/download/ci/slang-rocky8"
-    workflow_text = (repo_root / ".github/workflows/ci.yml").read_text()
-    install_text = (repo_root / "docker/install_tools.sh").read_text()
-    dockerfile_text = (repo_root / "docker/Dockerfile").read_text()
 
-    ci_callers = 3  # Icarus, the Ubuntu matrix, and Rocky 8.
-    assert workflow_text.count(direct_url) == ci_callers
-    # Each caller reads the digest and uses it in the cache key.
-    assert workflow_text.count("scripts/slang_rocky8.sha256") == 2 * ci_callers
-    assert workflow_text.count('--sha256 "${slang_sha256}"') == ci_callers
-    assert workflow_text.count("--reuse-valid-existing") == ci_callers
-    assert (
-        workflow_text.count(
-            "-slang-rocky8-${{ hashFiles('scripts/slang_rocky8.sha256') }}"
-        )
-        == ci_callers
-    )
-    assert asset_url in install_text
-    assert "scripts/slang_rocky8.sha256" in install_text
-    assert '--sha256 "${slang_sha256}"' in install_text
-    assert asset_url not in workflow_text
-    assert direct_url not in install_text
-    assert "scripts/slang_rocky8.sha256 scripts/" in dockerfile_text
-    assert dockerfile_text.index("scripts/slang_rocky8.sha256") < dockerfile_text.index(
-        "RUN bash docker/install_tools.sh"
-    )
+def slang_release(payload):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        member = tarfile.TarInfo("slang")
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+    return buffer.getvalue()
+
+
+def test_slang_install_checks_the_archive_on_every_cache_hit(tmp_path, monkeypatch):
+    binary = download_and_verify.ELF_MAGIC + b"verified"
+    release = slang_release(binary)
+    digest = tmp_path / "pin.sha256"
+    digest.write_text(hashlib.sha256(release).hexdigest())
+    monkeypatch.setattr(install_ci_slang, "DIGEST", digest)
+    requests = mock_http_outcomes(monkeypatch, [release, release])
+    cached = tmp_path / install_ci_slang.ARCHIVE
+    executable = tmp_path / "slang"
+
+    # A truncated cache entry must be replaced, not installed.
+    cached.write_bytes(release[:20])
+    install_ci_slang.install(tmp_path)
+    assert executable.read_bytes() == binary
+    assert executable.stat().st_mode & 0o111 == 0o111
+    assert requests == [install_ci_slang.URL]
+
+    # A valid hit needs no network access, even if the executable is absent.
+    executable.unlink()
+    install_ci_slang.install(tmp_path)
+    assert executable.read_bytes() == binary
+    assert requests == [install_ci_slang.URL]
+
+    # Correct archive structure and ELF magic are insufficient without the pin.
+    cached.write_bytes(slang_release(download_and_verify.ELF_MAGIC + b"stale"))
+    install_ci_slang.install(tmp_path)
+    assert executable.read_bytes() == binary
+    assert requests == [install_ci_slang.URL] * 2
+
+
+def test_slang_install_rejects_non_elf_before_replacing_binary(tmp_path, monkeypatch):
+    release = slang_release(b"not an executable")
+    digest = tmp_path / "pin.sha256"
+    digest.write_text(hashlib.sha256(release).hexdigest())
+    monkeypatch.setattr(install_ci_slang, "DIGEST", digest)
+    (tmp_path / install_ci_slang.ARCHIVE).write_bytes(release)
+    executable = tmp_path / "slang"
+    executable.write_bytes(b"previous")
+
+    with pytest.raises(ValueError, match="Expected ELF"):
+        install_ci_slang.install(tmp_path)
+    assert executable.read_bytes() == b"previous"
 
 
 def test_github_asset_requests_accept_binary_redirects(monkeypatch):

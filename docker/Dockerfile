@@ -17,7 +17,8 @@ WORKDIR /workspace/xlsynth-crate
 
 # Cache tool installation separately from source changes.
 COPY docker/install_tools.sh docker/
-COPY scripts/ci_apt_retry.sh scripts/ci_install_rustup.py scripts/download_and_verify.py scripts/slang_rocky8.sha256 scripts/
+COPY scripts/ci_apt_retry.sh scripts/ci_install_rustup.py scripts/download_and_verify.py scripts/
+COPY scripts/install_ci_slang.py scripts/slang-linux-x86_64.tar.gz.sha256 scripts/
 COPY scripts/protoc-29.1-linux-x86_64.zip.sha256 scripts/
 # Allow more time for the image's larger set of system packages.
 ARG CI_APT_DOWNLOAD_TIMEOUT_SECONDS=300

@@ -332,7 +332,7 @@ def validate_tar_gz(path: Path) -> str:
         with tarfile.open(str(path), "r:gz") as archive:
             archive.getmembers()
         return ""
-    except (tarfile.TarError, OSError) as exc:
+    except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
         return str(exc)
 
 
