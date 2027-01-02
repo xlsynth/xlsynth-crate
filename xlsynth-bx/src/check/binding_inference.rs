@@ -617,7 +617,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         prior: &'s Refinements,
         lookup_names: Option<BTreeSet<&str>>,
     ) -> BindingInference<'s, 'm> {
-        let unqualified_builtin_map = self.is_builtin_map("map", |_| false).unwrap_or(false);
+        let unqualified_builtin_map = self.is_builtin_map("map", |_| false);
         let callbacks = self
             .callback_indices()
             .into_iter()

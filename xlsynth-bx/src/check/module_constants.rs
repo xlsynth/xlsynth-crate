@@ -65,7 +65,12 @@ impl<'m> Declarations<'m> {
     pub(super) fn module_dimensions<'a>(&'a self, owner: &'a str) -> ModuleDimensions<'a, 'm> {
         ModuleDimensions {
             decls: self,
-            position: self.positions.get(owner).copied(),
+            // The name of a function enters scope after its signature.
+            position: if self.declares_function(owner) {
+                self.before_declaration(owner)
+            } else {
+                self.positions.get(owner).copied()
+            },
             warning_owner: self.positions.get_key_value(owner).map(|(&name, _)| name),
             zero_binding: ZeroBinding::Owner(owner),
             method_receiver: None,

@@ -30,36 +30,6 @@ impl BuiltinWidth {
     }
 }
 
-/// Recognize a pure builtin that can be called without explicit type arguments.
-pub(crate) fn is_call_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "rev"
-            | "clz"
-            | "ctz"
-            | "and_reduce"
-            | "or_reduce"
-            | "xor_reduce"
-            | "encode"
-            | "one_hot"
-            | "one_hot_sel"
-            | "priority_sel"
-            | "gate!"
-            | "bit_slice_update"
-            | "signex"
-            | "umulp"
-            | "smulp"
-            | "ceillog2"
-            | "configured_value_or"
-            | "array_rev"
-            | "array_size"
-            | "array_slice"
-            | "zip"
-            | "update"
-            | "zero!"
-    )
-}
-
 impl BodyChecker<'_, '_> {
     /// Keep a value erased by a builtin available for DSLX assertion evaluation
     /// through a later let or helper call.

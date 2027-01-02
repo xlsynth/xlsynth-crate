@@ -1497,48 +1497,15 @@ impl BodyChecker<'_, '_> {
     }
 
     /// Preserve ordinary calls to visible declarations named `map`.
-    pub(super) fn is_builtin_map(
-        &self,
-        target: &str,
-        is_local: impl FnOnce(&str) -> bool,
-    ) -> Result<bool, String> {
-        if target == crate::bx_import::BUILTIN_MAP {
-            return Ok(true);
-        }
-        let spelling = crate::bx_import::library_item(target).map_or(target, |(_, name)| name);
-        if spelling != "map"
-            || is_local(target)
-            || self.callback_index(target).is_some()
-            || self
+    pub(super) fn is_builtin_map(&self, target: &str, is_local: impl FnOnce(&str) -> bool) -> bool {
+        matches!(
+            self.module_binding(target),
+            Some(ModuleBinding::Builtin("map"))
+        ) && !is_local(target)
+            && self.callback_index(target).is_none()
+            && !self
                 .type_bindings()
-                .is_some_and(|bindings| bindings.declares(target))
-        {
-            return Ok(false);
-        }
-        // A block can call imported functions declared later. An imported
-        // enum or type alias shadows the builtin once its use enters value
-        // scope.
-        if !self.decls.visible(target, self.block_position)
-            && let Some((subject, member)) = self.resolver.lookup_enum_prefix(target)?
-            && self.resolver.is_enum_or_alias(&subject, &member)
-        {
-            return Ok(true);
-        }
-        if target != "map" {
-            return Ok(false);
-        }
-        Ok(!self.decls.visible(target, self.function_position)
-            || !(self.decls.declares_function(target)
-                || self.decls.is_block(target)
-                || self.structs.indices.contains_key(target)
-                || (self.structs.template(target).is_some()
-                    || self.structs.enums.contains_key(target)
-                    || self.decls.type_aliases.contains_key(target))
-                    && self
-                        .decls
-                        .visible(target, self.function_position.or(self.block_position))
-                || self.module_constant(target).is_some()
-                || self.resolver.lookup(target)?.is_some()))
+                .is_some_and(|types| types.declares(target))
     }
 
     /// A local binder or an enclosing block port hides a module-level callee.
@@ -1551,7 +1518,7 @@ impl BodyChecker<'_, '_> {
         if self.lexical_callee_hidden(&map.target, locals) {
             return Err("'map' names a local value here".into());
         }
-        if !self.is_builtin_map(&map.target, |_| false)? {
+        if !self.is_builtin_map(&map.target, |_| false) {
             return Err("an inline lambda argument requires the built-in map".into());
         }
         Ok(())
@@ -2236,9 +2203,7 @@ impl BodyChecker<'_, '_> {
                 name,
                 builtin_args: Some(args),
                 ..
-            } if self
-                .is_builtin_map(name, |target| self.lexical_callee_hidden(target, locals))? =>
-            {
+            } if self.is_builtin_map(name, |target| self.lexical_callee_hidden(target, locals)) => {
                 // A skipped iteration resolves names without checking call
                 // arity.
                 for (index, arg) in args.iter().enumerate() {
@@ -2251,9 +2216,8 @@ impl BodyChecker<'_, '_> {
                 }
             }
             Expr::MapBeforeUse { name, .. }
-                if self.is_builtin_map(name, |target| {
-                    self.lexical_callee_hidden(target, locals)
-                })? =>
+                if self
+                    .is_builtin_map(name, |target| self.lexical_callee_hidden(target, locals)) =>
             {
                 return Err("invalid operand syntax for the built-in map".into());
             }
@@ -2527,8 +2491,7 @@ impl BodyChecker<'_, '_> {
                 parametrics,
                 ..
             } => {
-                if !self
-                    .is_builtin_map(target, |target| self.lexical_callee_hidden(target, locals))?
+                if !self.is_builtin_map(target, |target| self.lexical_callee_hidden(target, locals))
                 {
                     return Err("this named map requires the built-in map".into());
                 }

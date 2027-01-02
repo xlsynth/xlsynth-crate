@@ -69,7 +69,6 @@ impl<V> ScopedBindings<V> {
     }
 
     /// Undo even repeated declarations of the same name in reverse order.
-    #[cfg(test)]
     pub(crate) fn restore(&mut self, mark: ScopeMark) {
         self.restore_with(mark, |_, _| {
             // This pass keeps no aggregate facts about the visible bindings.

@@ -13,8 +13,8 @@ use super::observations::SignatureCalls;
 use super::{
     BodyChecker, BodyKind, CheckFailure, CheckedFunction, ConstantBudgets, Declarations,
     ExpansionBudget, ExpansionCost, Function, FunctionInterface, ImportResolver,
-    MAX_ELABORATION_DEPTH, MAX_SPECIALIZATIONS, StructTable, TypeResolver, TypeShape,
-    dependency_order, source_type_nodes,
+    MAX_ELABORATION_DEPTH, MAX_SPECIALIZATIONS, ModuleBinding, StructTable, TypeResolver,
+    TypeShape, dependency_order, source_type_nodes,
 };
 use crate::ast::{ConstAssert, ConstDef, EnumDef, ExternFn, Module, Type, TypeAlias};
 use crate::constexpr::AvailableFunctions;
@@ -429,6 +429,9 @@ impl<'m> FunctionSpecializations<'m> {
                     decls
                         .type_aliases
                         .insert(&alias.name, super::CheckedTypeAlias { ty, copy_work });
+                    decls
+                        .bindings
+                        .insert(alias.name.clone(), ModuleBinding::Alias);
                     continue;
                 }
                 Definition::Struct(index) => {
@@ -461,6 +464,12 @@ impl<'m> FunctionSpecializations<'m> {
                     structs
                         .index(index)
                         .map_err(|e| CheckFailure::declaration(&def.name, e))?;
+                    // A forward field dependency can delay the record's
+                    // definition. Until then it cannot hide a builtin.
+                    decls.bindings.insert(
+                        def.name.clone(),
+                        ModuleBinding::Struct { parametric: false },
+                    );
                     continue;
                 }
                 Definition::Extern(f) => {
@@ -545,6 +554,7 @@ impl<'m> FunctionSpecializations<'m> {
                         checker.body_failure(&e.name, format!("enum '{}': {err}", e.name))
                     })?;
                     structs.enums.insert(e.name.clone(), checked);
+                    decls.bindings.insert(e.name.clone(), ModuleBinding::Enum);
                     continue;
                 }
             };
