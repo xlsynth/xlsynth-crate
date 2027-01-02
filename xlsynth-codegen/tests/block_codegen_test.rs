@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Checks block codegen against expected RTL, equivalent designs and simulator
+//! results.
+
 use pretty_assertions::assert_eq;
 #[allow(dead_code)]
 #[path = "support/cases.rs"]
@@ -552,7 +555,7 @@ top block caller(value: bits[8], result: bits[8]) {
 }
 
 #[test]
-fn reserved_block_instance_names_are_rejected_clearly() {
+fn private_instance_names_avoid_keywords_and_emitted_ports() {
     let ir = r#"package public_names
 
 block child(value: bits[8], result: bits[8]) {
@@ -560,22 +563,140 @@ block child(value: bits[8], result: bits[8]) {
   result: () = output_port(value, name=result, id=2)
 }
 
-top block parent(value: bits[8], result: bits[8]) {
+top block parent(value: bits[8], output_: bits[0], result: bits[8]) {
   instantiation initial(block=child, kind=block)
   value: bits[8] = input_port(name=value, id=3)
-  connected: () = instantiation_input(value, instantiation=initial, port_name=value, id=4)
-  received: bits[8] = instantiation_output(instantiation=initial, port_name=result, id=5)
-  result: () = output_port(received, name=result, id=6)
+  output_: bits[0] = input_port(name=output_, id=4)
+  connected: () = instantiation_input(value, instantiation=initial, port_name=value, id=5)
+  received: bits[8] = instantiation_output(instantiation=initial, port_name=result, id=6)
+  result: () = output_port(received, name=result, id=7)
 }
 "#;
     assert_stock_xls_accepts(ir);
+    // A keyword needs a legal spelling, a port takes precedence, and an
+    // omitted port output_ leaves both direct and generated names available.
+    for (name, expected) in [
+        ("initial", "initial_"),
+        ("output", "output_"),
+        ("value", "value__1"),
+        ("output_", "output_"),
+    ] {
+        let design = package(&ir.replace("initial", name));
+        let legal = package(&ir.replace("initial", expected));
+        for layout in [Layout::None, Layout::Pipeline] {
+            let options = BlockCodegenOptions {
+                layout,
+                ..Default::default()
+            };
+            let production = emit_system_verilog(&design, &options).unwrap();
+            assert_eq!(production, emit_system_verilog(&legal, &options).unwrap());
+        }
+    }
+}
+
+/// The second port needs the typedef `input_` in scope after the first
+/// port has been declared. Renaming `input` to `input_` would hide it.
+#[test]
+fn child_port_alias_preserves_typedef_in_inline_struct() {
+    let ir = r#"package inline_types
+
+block child(PORT: bits[1], payload: bits[1], result: bits[1]) {
+  PORT: bits[1] = input_port(name=PORT, id=1)
+  payload: bits[1] = input_port(name=payload, sv_type="struct packed { input_ a; }", id=2)
+  both: bits[1] = and(PORT, payload, id=3)
+  result: () = output_port(both, name=result, id=4)
+}
+
+top block parent(x: bits[1], result: bits[1]) {
+  instantiation u(block=child, kind=block)
+  x: bits[1] = input_port(name=x, id=5)
+  arg: () = instantiation_input(x, instantiation=u, port_name=PORT, id=6)
+  data: () = instantiation_input(x, instantiation=u, port_name=payload, id=7)
+  received: bits[1] = instantiation_output(instantiation=u, port_name=result, id=8)
+  result: () = output_port(received, name=result, id=9)
+}
+"#;
+    let design = package(&ir.replace("PORT", "input"));
+    let legal = package(&ir.replace("PORT", "input___1"));
+    for layout in [Layout::None, Layout::Pipeline] {
+        let options = BlockCodegenOptions {
+            layout,
+            emit_sv_types: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            emit_system_verilog(&design, &options).unwrap(),
+            emit_system_verilog(&legal, &options).unwrap(),
+        );
+    }
+}
+
+/// The generated port must leave the compilation-unit constant `output_`
+/// visible in the parameter override. The label is just a string literal.
+#[test]
+fn child_port_alias_preserves_external_parameter_expression() {
+    let ir = r#"package params
+
+block child(PORT: bits[8], result: bits[8]) {
+  instantiation u(module_name=parameterized_rtl, ports={data:input bits[8], out:output bits[8]}, parameters={WIDTH:"output_", LABEL:"\"output___1\""}, kind=opaque_extern_block)
+  PORT: bits[8] = input_port(name=PORT, id=1)
+  sent: () = instantiation_input(PORT, instantiation=u, port_name=data, id=2)
+  received: bits[8] = instantiation_output(instantiation=u, port_name=out, id=3)
+  result: () = output_port(received, name=result, id=4)
+}
+top block parameterized_wrapper(x: bits[8], result: bits[8]) {
+  instantiation c(block=child, kind=block)
+  x: bits[8] = input_port(name=x, id=5)
+  sent: () = instantiation_input(x, instantiation=c, port_name=PORT, id=6)
+  received: bits[8] = instantiation_output(instantiation=c, port_name=result, id=7)
+  result: () = output_port(received, name=result, id=8)
+}
+"#;
+    let options = BlockCodegenOptions::default();
+    let design = package(&ir.replace("PORT", "output"));
+    let legal = package(&ir.replace("PORT", "output___1"));
     assert_eq!(
-        emit_system_verilog(&package(ir), &BlockCodegenOptions::default()),
-        Err(BlockCodegenError::InvalidBlock(
-            "invalid SystemVerilog instance identifier `initial`: identifier is reserved, malformed, or requires escaping"
-                .to_owned()
-        ))
+        emit_system_verilog(&design, &options).unwrap(),
+        emit_system_verilog(&legal, &options).unwrap(),
     );
+}
+
+#[test]
+fn instance_aliases_avoid_emitted_types_and_assertion_labels() {
+    let ir = r#"package aliases
+block child(arg: bits[1], result: bits[1]) {
+  arg: bits[1] = input_port(name=arg, sv_type="data__1", id=1)
+  result: () = output_port(arg, name=result, id=2)
+}
+top block parent(data: bits[1], result: bits[1]) {
+  instantiation INSTANCE(block=child, kind=block)
+  data: bits[1] = input_port(name=data, id=3)
+  connected: () = instantiation_input(data, instantiation=INSTANCE, port_name=arg, id=4)
+  received: bits[1] = instantiation_output(instantiation=INSTANCE, port_name=result, id=5)
+  tok: token = after_all(id=6)
+  check: token = assert(tok, data, message="check", label="data__2", id=7)
+  result: () = output_port(received, name=result, id=8)
+}
+"#;
+    // The port owns data, the child's input cast uses data__1, and the
+    // assertion owns data__2 only when the statement is emitted.
+    let design = package(&ir.replace("INSTANCE", "data"));
+    for (emit_sv_types, emit_asserts, expected) in [
+        (false, true, "data__1"),
+        (true, false, "data__2"),
+        (true, true, "data__3"),
+    ] {
+        let options = BlockCodegenOptions {
+            emit_sv_types,
+            emit_asserts,
+            ..Default::default()
+        };
+        let legal = package(&ir.replace("INSTANCE", expected));
+        assert_eq!(
+            emit_system_verilog(&design, &options).unwrap(),
+            emit_system_verilog(&legal, &options).unwrap(),
+        );
+    }
 }
 
 #[test]
@@ -1551,6 +1672,22 @@ fn opaque_external_module_name_cannot_shadow_generated_top() {
 }
 
 #[test]
+fn generated_port_aliases_do_not_rename_external_ports_of_the_same_model() {
+    // Only the right instance uses the generated module's renamed port.
+    let source = SHARED_INOUT.replace("observed", "output").replace(
+        "instantiation left(block=pad_cell, kind=block)",
+        "instantiation left(block=pad_cell, module_name=vendor_pad, kind=behavioral_extern_block)",
+    );
+    assert_eq!(
+        emit_system_verilog(&package(&source), &BlockCodegenOptions::default()).unwrap_err(),
+        BlockCodegenError::InvalidBlock(
+            "invalid SystemVerilog port identifier `output`: identifier is reserved, malformed, or requires escaping"
+                .to_owned()
+        )
+    );
+}
+
+#[test]
 fn default_external_module_name_cannot_shadow_generated_child() {
     let source = SHARED_INOUT.replacen(
         "instantiation left(block=pad_cell, kind=block)",
@@ -1695,6 +1832,67 @@ fn unresolved_external_template_placeholder_has_actionable_error() {
             "external instance `external_instance` leaves ffi_proto placeholder `{missing}` unresolved"
                 .to_owned()
         ))
+    );
+}
+
+#[test]
+fn private_identifiers_are_legalized_without_displacing_legal_names() {
+    // Both the parent and child contain names ending in an underscore that
+    // would collide with the first choice for the corresponding SV keyword.
+    let hierarchy = |module: &str,
+                     instance: &str,
+                     clock: &str,
+                     reset: &str,
+                     output: &str,
+                     label: &str| {
+        package(&format!(
+            r#"package simulation
+
+block {module}({clock}: clock, {reset}: bits[1], input_: bits[1], {output}: bits[1]) {{
+  #![reset(port="{reset}", asynchronous=false, active_low=false)]
+  {reset}: bits[1] = input_port(name={reset}, id=1)
+  input_: bits[1] = input_port(name=input_, id=2)
+  tok: token = after_all(id=3)
+  checked: token = assert(tok, input_, message="input check", label="{label}", id=4)
+  observed: token = trace(checked, input_, format="value={{}}", data_operands=[input_], verbosity=0, id=5)
+  covered: () = cover(input_, label="seen", id=6)
+  {output}: () = output_port(input_, name={output}, id=7)
+}}
+
+top block wire_(clk: clock, output_: bits[1], data: bits[1], result: bits[1]) {{
+  instantiation {instance}(block={module}, kind=block)
+  output_: bits[1] = input_port(name=output_, id=8)
+  data: bits[1] = input_port(name=data, id=9)
+  rst: () = instantiation_input(output_, instantiation={instance}, port_name={reset}, id=10)
+  drive: () = instantiation_input(data, instantiation={instance}, port_name=input_, id=11)
+  received: bits[1] = instantiation_output(instantiation={instance}, port_name={output}, id=12)
+  result: () = output_port(received, name=result, id=13)
+}}
+"#
+        ))
+    };
+    for label in ["bad name.", "child..check"] {
+        let invalid = hierarchy("leaf", "u", "clk", "rst", "y", label);
+        assert_eq!(
+            emit_system_verilog(&invalid, &BlockCodegenOptions::default()).unwrap_err(),
+            BlockCodegenError::InvalidBlock(format!(
+                "invalid SystemVerilog assertion label identifier `{label}`: identifier is reserved, malformed, or requires escaping"
+            ))
+        );
+    }
+    let reserved = hierarchy("wire", "output", "edge", "input", "output", "child.check");
+    let legal = hierarchy(
+        "wire___1",
+        "output___1",
+        "edge_",
+        "input___1",
+        "output_",
+        "child_check",
+    );
+    let options = BlockCodegenOptions::default();
+    assert_eq!(
+        emit_system_verilog(&reserved, &options).unwrap(),
+        emit_system_verilog(&legal, &options).unwrap(),
     );
 }
 
@@ -1922,7 +2120,7 @@ top block wrapper(clk: clock, lhs: bits[8], rhs: bits[8], result: bits[8]) {
 }
 
 #[test]
-fn fixed_names_reject_port_instance_and_debug_label_collisions() {
+fn fixed_names_reject_debug_label_collisions() {
     let base = r#"package public_fixed_names
 
 block child(value: bits[1], result: bits[1]) {
@@ -1986,13 +2184,6 @@ EVENTS
             },
         ));
     }
-    cases.push((
-        base.replace("EVENTS", "")
-            .replace("child_instance", "input_value"),
-        "input_value",
-        "port",
-        "instance",
-    ));
     for (ir, name, first, second) in cases {
         let parsed = package(&ir);
         for layout in [Layout::None, Layout::Pipeline] {
