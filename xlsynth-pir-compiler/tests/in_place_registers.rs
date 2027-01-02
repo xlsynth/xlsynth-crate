@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::mem::offset_of;
+
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{BlockEvalError, BlockEvaluator, RegisterInit};
 use xlsynth_pir::ir_parser::Parser;
-use xlsynth_pir_compiler::block::{CompiledBlock, CompiledBlockError};
+use xlsynth_pir_compiler::block::{
+    CompiledBlock, CompiledBlockError, NativeBlock, NativeField, NativeRecord, NativeType,
+};
+use xlsynth_pir_compiler_runtime::UnsignedBitsInU8;
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -79,11 +84,7 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], i: bits[2], j: bits[2], out
     Ok(())
 }
 
-/// A failed commit discards the working copy. A failed tick may already have
-/// overwritten committed memory, even if a working copy was allocated earlier.
-#[test]
-fn failed_tick_requires_restore_but_failed_commit_preserves_state() -> Result {
-    let ir = r#"package checked
+const CHECKED_MEMORY: &str = r#"package checked
 top block dut(clk: clock, d: bits[8], q: bits[8]) {
   reg mem(bits[8][2])
   d: bits[8] = input_port(name=d, id=1)
@@ -98,7 +99,12 @@ top block dut(clk: clock, d: bits[8], q: bits[8]) {
   t: token = after_all(id=10)
   check: token = assert(t, ok, message="zero write", label="check", id=11)
 }"#;
-    let package = Parser::new(ir)
+
+/// A failed commit discards the working copy. A failed tick may already have
+/// overwritten committed memory, even if a working copy was allocated earlier.
+#[test]
+fn failed_tick_requires_restore_but_failed_commit_preserves_state() -> Result {
+    let package = Parser::new(CHECKED_MEMORY)
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
@@ -153,5 +159,114 @@ top block dut(clk: clock, d: bits[8], q: bits[8]) {
     assert_eq!(sim.output(0)?, good[0]);
     sim.commit()?;
     assert_eq!(sim.snapshot()?.values(), saved.values());
+    Ok(())
+}
+
+/// Native drive for the byte-wide data input.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Inputs {
+    d: UnsignedBitsInU8<8>,
+}
+
+// SAFETY: The sole field uses the native bits[8] carrier at its C offset.
+unsafe impl NativeRecord for Inputs {
+    const FIELDS: &'static [NativeField] = &[NativeField {
+        name: "d",
+        offset: offset_of!(Self, d),
+        ty: NativeType::Bits(8),
+    }];
+}
+
+/// Native sample of the byte stored before the edge.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Outputs {
+    q: UnsignedBitsInU8<8>,
+}
+
+// SAFETY: The sole field uses the native bits[8] carrier at its C offset.
+unsafe impl NativeRecord for Outputs {
+    const FIELDS: &'static [NativeField] = &[NativeField {
+        name: "q",
+        offset: offset_of!(Self, q),
+        ty: NativeType::Bits(8),
+    }];
+}
+
+/// A destructive failure keeps the previous output available until recovery.
+#[test]
+fn native_failed_tick_requires_restore_before_reusing_inputs() -> Result {
+    let package = Parser::new(CHECKED_MEMORY)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    let mut sim = NativeBlock::<Inputs, Outputs>::new(&code, RegisterInit::AllZeros)?;
+    sim.inputs.d = UnsignedBitsInU8::new(7);
+    sim.tick()?;
+    sim.inputs.d = UnsignedBitsInU8::new(5);
+    sim.tick()?;
+    let saved = sim.snapshot()?;
+    assert_eq!(sim.outputs()?.q.to_u8(), 7);
+
+    sim.inputs.d = UnsignedBitsInU8::new(0);
+    assert!(matches!(
+        sim.tick(),
+        Err(CompiledBlockError::Evaluation(BlockEvalError::Runtime(_)))
+    ));
+    assert_eq!(sim.outputs()?.q.to_u8(), 7);
+    assert!(matches!(
+        sim.snapshot(),
+        Err(CompiledBlockError::NeedsRestore)
+    ));
+    sim.inputs.d = UnsignedBitsInU8::new(5);
+    assert!(matches!(sim.tick(), Err(CompiledBlockError::NeedsRestore)));
+    let foreign =
+        BlockEvaluator::prepare(&package, "dut")?.initial_state(RegisterInit::AllZeros)?;
+    assert!(matches!(
+        sim.restore(&foreign),
+        Err(CompiledBlockError::Evaluation(BlockEvalError::ForeignState))
+    ));
+    assert!(matches!(sim.tick(), Err(CompiledBlockError::NeedsRestore)));
+    assert_eq!(sim.outputs()?.q.to_u8(), 7);
+
+    sim.restore(&saved)?;
+    assert!(sim.outputs().is_err());
+    assert_eq!(sim.snapshot()?.values(), saved.values());
+    sim.inputs.d = UnsignedBitsInU8::new(9);
+    sim.tick()?;
+    assert_eq!(sim.outputs()?.q.to_u8(), 5);
+    sim.tick()?;
+    assert_eq!(sim.outputs()?.q.to_u8(), 9);
+    Ok(())
+}
+
+/// A scalar register can cache idle ticks. Restoring a different state must
+/// force a fresh sample even if the native drive stays the same.
+#[test]
+fn native_restore_forgets_idle_inputs() -> Result {
+    let ir = r#"package delay
+top block dut(clk: clock, d: bits[8], q: bits[8]) {
+  reg r(bits[8])
+  d: bits[8] = input_port(name=d, id=1)
+  old: bits[8] = register_read(register=r, id=2)
+  write: () = register_write(d, register=r, id=3)
+  q: () = output_port(old, name=q, id=4)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    let mut sim = NativeBlock::<Inputs, Outputs>::new(&code, RegisterInit::AllZeros)?;
+    let initial = sim.snapshot()?;
+    sim.inputs.d = UnsignedBitsInU8::new(7);
+    sim.tick()?;
+    sim.tick()?;
+    assert_eq!(sim.outputs()?.q.to_u8(), 7);
+    sim.restore(&initial)?;
+    assert!(sim.outputs().is_err());
+    sim.tick()?;
+    assert_eq!(sim.outputs()?.q.to_u8(), 0);
+    assert_eq!(sim.snapshot()?.values(), &[IrValue::make_ubits(8, 7)?]);
     Ok(())
 }
