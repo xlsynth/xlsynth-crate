@@ -2,7 +2,7 @@
 
 //! Resolve module names before BX declarations share a checking environment.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use super::{BUILTIN_MAP, Binding, Names, ReferenceKind, ZeroBinding};
 use crate::ast::{
@@ -19,6 +19,7 @@ use crate::ast::{
 };
 use crate::check::{BUILTIN_PREFIX, is_call_builtin};
 use crate::parser::MAX_SYNTAX_DEPTH;
+use crate::scoped_bindings::ScopedBindings;
 
 /// A bound data name in call position. Zero-trip bodies only require it to
 /// be in scope, while elaborating the call must report that it is a value.
@@ -377,8 +378,7 @@ struct Scope<'a> {
     value_at: Option<usize>,
     /// Source declaration whose selected references are being verified.
     source_owner: Option<&'a str>,
-    locals: BTreeMap<String, LocalBinding<'a>>,
-    introduced: Vec<(String, Option<LocalBinding<'a>>)>,
+    locals: ScopedBindings<LocalBinding<'a>>,
     in_callback: bool,
     region: DeclarationRegion,
     /// Branches retain type-qualified source names until the checker selects an
@@ -395,11 +395,10 @@ impl<'a> Scope<'a> {
             at,
             value_at: names.positions.get(owner).copied(),
             source_owner: names.order.as_ref().map(|_| owner),
-            locals: BTreeMap::new(),
+            locals: ScopedBindings::default(),
             in_callback: false,
             region: DeclarationRegion::Other,
             in_const_arm: false,
-            introduced: Vec::new(),
             expression_depth: 0,
             guard_depth: 0,
         }
@@ -416,8 +415,7 @@ impl<'a> Scope<'a> {
     fn bind_record(&mut self, name: &str, kind: Local, record: Option<&'a str>) {
         let binding = LocalBinding { kind, record };
         if (name != "_" || kind != Local::Lexical) && self.locals.get(name) != Some(&binding) {
-            let previous = self.locals.insert(name.to_owned(), binding);
-            self.introduced.push((name.to_owned(), previous));
+            self.locals.bind(name.to_owned(), binding);
         }
     }
 
@@ -455,20 +453,15 @@ impl<'a> Scope<'a> {
         pattern.visit_names(&mut |name| self.bind(name));
     }
 
+    /// Restore the enclosing bindings even if qualification fails.
     fn nested<T>(
         &mut self,
         body: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        let start = self.introduced.len();
-        let value = body(self)?;
-        for (name, previous) in self.introduced.drain(start..).rev() {
-            if let Some(previous) = previous {
-                self.locals.insert(name, previous);
-            } else {
-                self.locals.remove(&name);
-            }
-        }
-        Ok(value)
+        let mark = self.locals.mark();
+        let result = body(self);
+        self.locals.restore(mark);
+        result
     }
 
     fn reference(&self, name: &str, at: Option<usize>) -> Result<String, String> {
@@ -1762,4 +1755,27 @@ fn copy_pattern(pattern: &BindingPattern, depth: usize) -> Result<BindingPattern
                 .collect::<Result<_, _>>()?,
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Local, Module, Names, Scope};
+
+    #[test]
+    fn failed_qualification_restores_outer_bindings() -> Result<(), String> {
+        let module = Module::default();
+        let names = Names::new(&module, Some("lib"), Default::default())?;
+        let mut scope = Scope::new(&names, None, "f");
+        scope.bind_as("T", Local::TypeAlias);
+
+        let result = scope.nested(|inner| {
+            inner.bind("T");
+            inner.bind("x");
+            inner.reference("T::MAX", None)
+        });
+        assert_eq!(result.unwrap_err(), "'T' names a local value here");
+        assert_eq!(scope.reference("T::MAX", None)?, "T::MAX");
+        assert!(scope.local("x").is_none());
+        Ok(())
+    }
 }
