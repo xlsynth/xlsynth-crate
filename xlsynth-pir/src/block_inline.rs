@@ -5,14 +5,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::block_cycles::eliminate_false_block_cycles;
-use crate::block_field_projections::{
-    FeedbackBudget, schedule_with_helpers, schedule_with_tuple_fields,
-};
+use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::ir::{
     self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register,
 };
 use crate::ir_utils::{allocate_node_id, get_topological, remap_payload_with};
 use crate::validity::SignalKind;
+
+mod bindings;
+mod evaluation;
+
+pub use bindings::{InstanceBindings, instance_bindings, instance_dependencies};
+pub use evaluation::{
+    BlockInliningResult, NodeOrigin, RetainedInstance, definition_paths, inline_all_for_evaluation,
+    inline_for_evaluation, qualified,
+};
 
 /// Blocks and functions occupy separate namespaces in a PIR package.
 fn member_key(member: &PackageMember) -> (&str, MemberType) {
@@ -104,50 +111,13 @@ pub fn flatten_block_hierarchy(package: &ir::Package, top: &str) -> Result<ir::P
     Ok(hierarchy)
 }
 
-/// Build a flat block for a transition that will be replayed in the evaluator.
-/// Schedule after connecting each instance so individual fields can cross a
-/// tuple port. Use the evaluator's rules for retaining eager function events.
+/// Build a flat transition using the evaluator's hierarchy and scheduling
+/// rules, retaining the original function dependencies for proof callers.
 pub fn flatten_block_for_evaluation(
     package: &ir::Package,
     top: &str,
 ) -> Result<ir::Package, String> {
-    let mut hierarchy = extract_modeled_block_hierarchy(package, top)?;
-    let mut copies = HashMap::from([(top.to_owned(), 1usize)]);
-    for member in hierarchy.members.iter().rev() {
-        if let PackageMember::Block(block) = member {
-            let count = copies[&block.name];
-            for child in block
-                .instantiations
-                .iter()
-                .filter_map(|i| i.referenced_block())
-            {
-                let total = copies.entry(child.to_owned()).or_default();
-                *total = total.saturating_add(count);
-            }
-        }
-    }
-    let mut budget = FeedbackBudget::new();
-    let functions: HashMap<_, _> = package
-        .members
-        .iter()
-        .filter_map(|member| match member {
-            PackageMember::Function(f) => Some((f.name.as_str(), f)),
-            PackageMember::Block(_) => None,
-        })
-        .collect();
-    inline_and_schedule_blocks(&mut hierarchy, |block, mut last_id| {
-        budget.copies = copies[&block.name];
-        schedule_with_helpers(
-            block,
-            Block::compact_and_toposort,
-            || allocate_node_id(&mut last_id),
-            &|name| functions.get(name).copied(),
-            &mut budget,
-            |_| false,
-        )?;
-        Ok(())
-    })?;
-    Ok(hierarchy)
+    evaluation::prepare_flat_package(package, top)
 }
 
 /// Extracts one block hierarchy and its function dependencies without inlining.
@@ -188,7 +158,12 @@ pub(crate) fn collect_block_hierarchy(
         if let PackageMember::Block(block) = member {
             for instance in &block.instantiations {
                 let child = instance.referenced_block().ok_or_else(|| {
-                    format!("cannot inline external instance '{}'", instance.name)
+                    let paths = evaluation::paths_from(package, top);
+                    let path = qualified(&paths[block.name.as_str()], &instance.name);
+                    format!(
+                        "unsupported extern instance '{path}' in block '{}'",
+                        block.name
+                    )
                 })?;
                 pending.push((child, MemberType::Block));
             }
@@ -475,23 +450,14 @@ fn inline_block_instantiations(
     Ok(inlined_any)
 }
 
-fn inline_single_instantiation(
+/// Copy a child's registers and any validity rules that still refer to
+/// observation boundaries after the child's ports disappear.
+fn append_instance_registers(
     caller: &mut Block,
-    inst_name: &str,
     callee: &Block,
-    package_max_id: usize,
+    inst_name: &str,
     names: &mut HashMap<String, usize>,
-    schedule: ScheduleBlock<'_>,
-) -> Result<(), String> {
-    let input_map = collect_instantiation_inputs(caller, inst_name)?;
-    let output_map = collect_callee_outputs(callee)?;
-    if !callee.registers.is_empty() && caller.clock_port_name().is_none() {
-        return Err(format!(
-            "block_inline: instantiation '{inst_name}' has registers but the parent has no clock port"
-        ));
-    }
-    let reset = merge_inlined_reset(caller, callee, &input_map, inst_name)?;
-
+) -> Result<HashMap<String, String>, String> {
     let mut register_name_map: HashMap<String, String> = HashMap::new();
     for reg in callee.registers.iter() {
         let scoped = instance_register(inst_name, reg, names);
@@ -513,6 +479,36 @@ fn inline_single_instantiation(
         }
         caller.validity.push(rule);
     }
+    Ok(register_name_map)
+}
+
+fn inline_single_instantiation(
+    caller: &mut Block,
+    inst_name: &str,
+    callee: &Block,
+    package_max_id: usize,
+    names: &mut HashMap<String, usize>,
+    schedule: ScheduleBlock<'_>,
+) -> Result<(), String> {
+    let input_map = collect_instantiation_inputs(caller, inst_name)?;
+    let output_map = collect_callee_outputs(callee)?;
+    if !callee.registers.is_empty() && caller.clock_port_name().is_none() {
+        return Err(format!(
+            "block_inline: instantiation '{inst_name}' has registers but the parent has no clock port"
+        ));
+    }
+    let mut reset = caller.reset.clone();
+    if let Some(child_reset) = &callee.reset {
+        let child_name = callee.port_name(child_reset.port);
+        let port = input_map.get(child_name).copied().ok_or_else(|| {
+            format!(
+                "block_inline: instantiation '{inst_name}' is missing reset input '{child_name}'"
+            )
+        })?;
+        merge_inlined_reset(caller, &mut reset, child_reset, port, inst_name)?;
+    }
+
+    let register_name_map = append_instance_registers(caller, callee, inst_name, names)?;
 
     let mut max_text_id = caller
         .nodes
@@ -574,16 +570,7 @@ fn inline_single_instantiation(
                         })
                     });
                 let mut new_payload = rewrite_register_payload(new_payload, &register_name_map);
-                if let NodePayload::Assert { label, .. } | NodePayload::Cover { label, .. } =
-                    &mut new_payload
-                    && !label.is_empty()
-                {
-                    if names.contains_key(label) {
-                        *label = uniquify_name(&format!("{inst_name}__{label}"), names);
-                    } else {
-                        names.insert(label.clone(), 1);
-                    }
-                }
+                reserve_debug_label(&mut new_payload, inst_name, names);
                 let new_node = ir::Node {
                     text_id: allocate_node_id(&mut max_text_id),
                     name: node.name.as_ref().map(|n| {
@@ -665,18 +652,16 @@ fn inline_single_instantiation(
 /// Carries a child's one reset domain into the parent without changing wiring.
 fn merge_inlined_reset(
     caller: &Block,
-    callee: &Block,
-    inputs: &BTreeMap<String, NodeRef>,
+    reset: &mut Option<ir::BlockReset>,
+    child_reset: &ir::BlockReset,
+    port: NodeRef,
     instance: &str,
-) -> Result<Option<ir::BlockReset>, String> {
-    let Some(child_reset) = &callee.reset else {
-        return Ok(caller.reset.clone());
-    };
-    let child_name = callee.port_name(child_reset.port);
-    let port = inputs.get(child_name).copied().ok_or_else(|| {
-        format!("block_inline: instantiation '{instance}' is missing reset input '{child_name}'")
-    })?;
-    if !caller.input_ports().any(|input| input == port) {
+) -> Result<(), String> {
+    if !caller
+        .nodes
+        .get(port.index)
+        .is_some_and(|node| matches!(node.payload, NodePayload::InputPort { .. }))
+    {
         return Err(format!(
             "block_inline: instantiation '{instance}' reset must connect directly to a parent input port"
         ));
@@ -686,14 +671,16 @@ fn merge_inlined_reset(
         asynchronous: child_reset.asynchronous,
         active_low: child_reset.active_low,
     };
-    if let Some(parent_reset) = &caller.reset {
-        if parent_reset != &mapped {
-            return Err(format!(
-                "block_inline: instantiation '{instance}' has an incompatible reset port, polarity, or timing"
-            ));
-        }
+    if reset
+        .as_ref()
+        .is_some_and(|parent_reset| parent_reset != &mapped)
+    {
+        return Err(format!(
+            "block_inline: instantiation '{instance}' has an incompatible reset port, polarity, or timing"
+        ));
     }
-    Ok(Some(mapped))
+    *reset = Some(mapped);
+    Ok(())
 }
 
 fn collect_instantiation_inputs(
@@ -755,6 +742,24 @@ fn rewrite_register_payload(
             reset,
         },
         _ => payload,
+    }
+}
+
+/// Preserve source labels when possible and disambiguate sibling copies
+/// in a flat package, where there is no separate instance-path metadata.
+fn reserve_debug_label(
+    payload: &mut NodePayload,
+    instance: &str,
+    names: &mut HashMap<String, usize>,
+) {
+    if let NodePayload::Assert { label, .. } | NodePayload::Cover { label, .. } = payload
+        && !label.is_empty()
+    {
+        if names.contains_key(label) {
+            *label = uniquify_name(&format!("{instance}__{label}"), names);
+        } else {
+            names.insert(label.clone(), 1);
+        }
     }
 }
 
