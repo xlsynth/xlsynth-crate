@@ -643,16 +643,16 @@ pub(crate) fn check_evaluation_layouts(package: &Package, graph: &NodeGraph) -> 
 }
 
 /// The live circuit sampled by a clocked test or property.
-struct Harness<'a>(&'a mut dyn ClockedHarness);
+struct Harness<'a>(&'a mut dyn BlockSimulation);
 
 /// A clocked circuit driven and sampled by the procedural test interpreter.
-trait ClockedHarness {
+trait BlockSimulation {
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String>;
     fn tick(&mut self) -> Result<(), ExecutionError>;
     fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError>;
 }
 
-impl ClockedHarness for BlockRtlSimulation {
+impl BlockSimulation for BlockRtlSimulation {
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
         BlockRtlSimulation::drive(self, name, value)
     }

@@ -13,7 +13,7 @@ use xlsynth_pir_compiler::block::CompiledBlock;
 use super::interpreted::BlockInterpreterSimulation;
 use super::trial_hierarchy::TrialHierarchy;
 use super::{
-    BlockBackend, BlockRtlSimulation, BxTestOptions, ClockedHarness, Execution, ExecutionError,
+    BlockBackend, BlockRtlSimulation, BlockSimulation, BxTestOptions, Execution, ExecutionError,
     Failure, Harness, Observed, TestProgram, native,
 };
 
@@ -131,7 +131,7 @@ impl BlockDrives {
 }
 
 /// A simulator that can be restarted from concrete register values.
-pub(super) trait ConcreteCircuit: ClockedHarness {
+pub(super) trait ConcreteCircuit: BlockSimulation {
     /// Return the backend name used in cross-check diagnostics.
     fn name(&self) -> &'static str;
 
@@ -209,7 +209,7 @@ impl<'a> Concrete<'a> {
     }
 }
 
-impl ClockedHarness for Concrete<'_> {
+impl BlockSimulation for Concrete<'_> {
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
         self.primary.drive(name, value)?;
         if let Some(peer) = &mut self.peer {
@@ -294,7 +294,7 @@ pub(super) fn run_unit(
     options: BxTestOptions,
 ) -> Result<(), Failure> {
     let error = |e| program.at_declaration(e);
-    let execute = |sim: &mut dyn ClockedHarness| {
+    let execute = |sim: &mut dyn BlockSimulation| {
         Execution {
             harness: Harness(sim),
             tick: 0,

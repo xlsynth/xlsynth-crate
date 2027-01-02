@@ -13,7 +13,7 @@ use xlsynth_pir_compiler::block::{BlockContinuation, CompiledBlock, CompiledBloc
 
 use super::backends::{BlockDrives, ConcreteCircuit};
 use super::trial_hierarchy::check_layout;
-use super::{ClockedHarness, ExecutionError, Observed};
+use super::{BlockSimulation, ExecutionError, Observed};
 
 /// Compile the selected test hierarchy, leaving unsupported PIR to the
 /// interpreter. Invalid layouts, invalid programs and JIT failures remain
@@ -98,7 +98,7 @@ impl ConcreteCircuit for BlockJitSimulation<'_> {
     }
 }
 
-impl ClockedHarness for BlockJitSimulation<'_> {
+impl BlockSimulation for BlockJitSimulation<'_> {
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
         if self.drives.drive(name, value)? {
             self.settled = false;

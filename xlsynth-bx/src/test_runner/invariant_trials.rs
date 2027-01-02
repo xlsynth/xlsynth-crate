@@ -21,7 +21,8 @@ use super::quickcheck::Stimulus;
 use super::simulation::Observed;
 use super::trial_hierarchy::TrialHierarchy;
 use super::{
-    BxTestOptions, BxTestResult, ClockedHarness, ExecutionError, FourValuedReport, QuickCheckReport,
+    BlockSimulation, BxTestOptions, BxTestResult, ExecutionError, FourValuedReport,
+    QuickCheckReport,
 };
 use crate::CheckedModule;
 use crate::ast::SourcePosition;
@@ -241,7 +242,7 @@ impl<'a> Trace<'a> {
 
     fn drive(
         harness: &TraceLayout<'_>,
-        circuit: &mut dyn ClockedHarness,
+        circuit: &mut dyn BlockSimulation,
         frame: &[IrValue],
     ) -> Result<(), String> {
         for (param, value) in harness.program.params.iter().zip(frame) {
@@ -262,7 +263,7 @@ impl<'a> Trace<'a> {
     fn execute(
         &self,
         harness: &TraceLayout<'_>,
-        circuit: &mut dyn ClockedHarness,
+        circuit: &mut dyn BlockSimulation,
     ) -> Result<(), TrialFailure> {
         let program = harness.program;
         let failure = |cycle, error| TrialFailure {

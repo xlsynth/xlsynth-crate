@@ -20,7 +20,7 @@ use super::simulation::BlockRtlSimulation;
 use super::trial_hierarchy::TrialHierarchy;
 use super::unit_function::PreparedFunction;
 use super::{
-    BxTestOptions, BxTestResult, ClockedHarness, Execution, ExecutionError, Failure,
+    BlockSimulation, BxTestOptions, BxTestResult, Execution, ExecutionError, Failure,
     FourValuedReport, Harness, QuickCheckReport, TestProgram, input_name,
 };
 use crate::ast::{Param, QuickCheckCases, TestKind, Type};
@@ -253,7 +253,7 @@ impl<'a> Trial<'a> {
 
     fn execute(
         &self,
-        circuit: &mut dyn ClockedHarness,
+        circuit: &mut dyn BlockSimulation,
         trace: Option<&mut TrialTrace>,
     ) -> Result<(), Failure> {
         Execution {

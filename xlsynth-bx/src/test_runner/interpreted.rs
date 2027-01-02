@@ -15,7 +15,7 @@ use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use super::backends::{BlockDrives, ConcreteCircuit};
 use super::trial_hierarchy::check_layout;
 use super::{
-    ClockedHarness, ExecutionError, Observed, check_evaluation_layouts, check_ir_assertions,
+    BlockSimulation, ExecutionError, Observed, check_evaluation_layouts, check_ir_assertions,
 };
 
 /// Persistent drives and committed state. All observations between the last
@@ -80,7 +80,7 @@ impl ConcreteCircuit for BlockInterpreterSimulation<'_> {
     }
 }
 
-impl ClockedHarness for BlockInterpreterSimulation<'_> {
+impl BlockSimulation for BlockInterpreterSimulation<'_> {
     /// Hardware assertions apply at the active edge, even if an earlier
     /// sample saw different inputs.
     fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError> {
@@ -164,7 +164,7 @@ impl<'a> TransitionReplay<'a> {
     }
 }
 
-impl ClockedHarness for TransitionReplay<'_> {
+impl BlockSimulation for TransitionReplay<'_> {
     fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError> {
         let evaluation = self.settled.get_or_insert_with(|| {
             eval_fn_in_package(self.package, &self.transition.function, &self.args)
