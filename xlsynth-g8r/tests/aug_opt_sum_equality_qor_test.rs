@@ -2,7 +2,7 @@
 
 //! Mapped quality of equality tests on sums and differences.
 
-use xlsynth_g8r::aig::get_summary_stats::get_summary_stats;
+use xlsynth_g8r::aig::get_summary_stats::{SummaryStats, get_summary_stats};
 use xlsynth_g8r::ir_cost::GateBuilderCostEvaluator;
 use xlsynth_g8r::ir2gates::{Ir2GatesOptions, ir2gates_from_ir_text_with_aug_opt};
 use xlsynth_pir_opt::{AugOptMode, AugOptOptions, run_aug_opt_over_ir_text_with_stats};
@@ -35,7 +35,7 @@ top fn main(write_ptr: bits[12] id=1, read_ptr: bits[12] id=2) -> bits[1] {
 "#;
 
 /// Live node count and depth after mapping, checking logical equivalence.
-fn mapped_size(ir_text: &str, enable: bool) -> (usize, usize) {
+fn mapped_size(ir_text: &str, enable: bool) -> Result<SummaryStats, String> {
     let output = ir2gates_from_ir_text_with_aug_opt(
         ir_text,
         Some("main"),
@@ -48,10 +48,8 @@ fn mapped_size(ir_text: &str, enable: bool) -> (usize, usize) {
             check_equivalence: true,
             ..Ir2GatesOptions::all_opts_disabled()
         },
-    )
-    .expect("gate mapping succeeds");
-    let stats = get_summary_stats(&output.gatify_output.gate_fn);
-    (stats.live_nodes, stats.deepest_path)
+    )?;
+    Ok(get_summary_stats(&output.gatify_output.gate_fn))
 }
 
 #[test]
@@ -61,11 +59,11 @@ fn carry_free_equality_reduces_nodes_and_depth() {
         ("all ones", SUM_EQUALS_ALL_ONES),
         ("fifo full", FIFO_FULL),
     ] {
-        let (nodes_before, depth_before) = mapped_size(ir_text, false);
-        let (nodes_after, depth_after) = mapped_size(ir_text, true);
+        let before = mapped_size(ir_text, false).unwrap();
+        let after = mapped_size(ir_text, true).unwrap();
         assert!(
-            nodes_after < nodes_before && depth_after < depth_before,
-            "{name}: nodes {nodes_before} -> {nodes_after}, depth {depth_before} -> {depth_after}"
+            after.live_nodes < before.live_nodes && after.deepest_path < before.deepest_path,
+            "{name}: {before:?} -> {after:?}"
         );
     }
 }
@@ -84,9 +82,9 @@ fn repeated_sandwich_rounds_are_stable() {
                 },
                 &mut GateBuilderCostEvaluator::default(),
             )
-            .expect("optimization succeeds")
         };
-        let (once, repeated) = (optimize(1), optimize(3));
+        let once = optimize(1).unwrap();
+        let repeated = optimize(3).unwrap();
         assert_eq!(once.rewrite_stats.sum_equalities_without_carry, 1);
         assert_eq!(repeated.rewrite_stats.sum_equalities_without_carry, 1);
     }
@@ -108,11 +106,11 @@ top fn main(x: bits[32] id=1, y: bits[32] id=2, z: bits[32] id=3) -> bits[1] {{
 }}
 "#
         );
-        let (nodes_before, depth_before) = mapped_size(&ir_text, false);
-        let (nodes_after, depth_after) = mapped_size(&ir_text, true);
+        let before = mapped_size(&ir_text, false).unwrap();
+        let after = mapped_size(&ir_text, true).unwrap();
         assert!(
-            nodes_after < nodes_before && depth_after < depth_before,
-            "{comparison}: nodes {nodes_before} -> {nodes_after}, depth {depth_before} -> {depth_after}"
+            after.live_nodes < before.live_nodes && after.deepest_path < before.deepest_path,
+            "{comparison}: {before:?} -> {after:?}"
         );
     }
 }

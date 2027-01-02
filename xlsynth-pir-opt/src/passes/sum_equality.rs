@@ -3,7 +3,8 @@
 //! Compare a sum or difference for equality without propagating a carry.
 //!
 //! Computing `x + y` needs a carry to travel the width of the word, but
-//! checking a claimed answer does not. If `x + y == sum`, each bit of `sum`
+//! checking a claimed answer does not. Here `x`, `y` and `sum` are all
+//! `bits[N]` and addition is modulo `2^N`. If `x + y == sum`, each bit of `sum`
 //! reveals the carry out of its position, so every position can be checked
 //! against its neighbor independently:
 //!
@@ -18,7 +19,7 @@
 //! the whole word matches exactly when the sum is right.
 
 use crate::ir_cost::IrCost;
-use crate::ir_match::{bits_width, literal_bits};
+use crate::ir_match::{MatchCtx, any, binop, commutative_binop, literal_bits};
 use crate::passes::append_operation;
 use crate::passes::dce::get_dead_nodes;
 use crate::passes::simplify::make_zero;
@@ -80,21 +81,35 @@ impl SumEquality {
     /// Recognizes `a + b == c` and `a - b == c` with the arithmetic on the
     /// given side of the comparison. The latter is the same as `c + b == a`.
     fn at(f: &ir::Fn, compare: NodeRef, side: Side, live_uses: &[usize]) -> Option<Self> {
-        let NodePayload::Binop(op @ (Binop::Eq | Binop::Ne), lhs, rhs) =
-            f.get_node(compare).payload
-        else {
-            return None;
-        };
-        let (r, other) = match side {
-            Side::Left => (lhs, rhs),
-            Side::Right => (rhs, lhs),
-        };
-        let (arithmetic, x, y, sum) = match f.get_node(r).payload {
-            NodePayload::Binop(Binop::Add, a, b) => (Arithmetic::Add, a, b, other),
-            NodePayload::Binop(Binop::Sub, a, b) => (Arithmetic::Sub, other, b, a),
+        let ctx = MatchCtx::new(f);
+        let op = match f.get_node(compare).payload {
+            NodePayload::Binop(op @ (Binop::Eq | Binop::Ne), ..) => op,
             _ => return None,
         };
-        let width = bits_width(f.get_node_ty(r))?;
+        // A commutative pattern would return only its first match. The caller
+        // needs both, because either side may turn out to be unprofitable.
+        let compared = ctx.matches(
+            compare,
+            match side {
+                Side::Left => binop(op, any("result"), any("other")),
+                Side::Right => binop(op, any("other"), any("result")),
+            },
+        )?;
+        let (r, other) = (compared.get_node("result")?, compared.get_node("other")?);
+        let (arithmetic, x, y, sum) =
+            if let Some(add) = ctx.matches(r, commutative_binop(Binop::Add, any("x"), any("y"))) {
+                let (x, y) = (add.get_node("x")?, add.get_node("y")?);
+                (Arithmetic::Add, x, y, other)
+            } else {
+                let sub = ctx.matches(r, binop(Binop::Sub, any("sum"), any("y")))?;
+                (
+                    Arithmetic::Sub,
+                    other,
+                    sub.get_node("y")?,
+                    sub.get_node("sum")?,
+                )
+            };
+        let width = ctx.bits_width(r)?;
         // Another use would keep the adder.
         if width < MIN_WIDTH || live_uses[r.index] != 1 {
             return None;
@@ -285,19 +300,16 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
     use xlsynth_pir::IrValue;
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn};
-    use xlsynth_pir::ir_parser::Parser;
+    use xlsynth_pir::ir_parser::{ParseError, Parser};
     use xlsynth_pir::ir_verify::verify_function;
     use xlsynth_pir::random_inputs::generate_mixed_irbits_with_rng;
 
-    fn parse(source: &str) -> ir::Fn {
-        Parser::new(source).parse_fn().unwrap()
-    }
-
-    /// Prefers the second of each pair of estimates, the rewritten form.
+    /// Prefers the second of each pair of estimates, the rewritten form. An
+    /// invalid function is an estimation error, which prevents the rewrite.
     fn rewrite_all(f: &mut ir::Fn) -> usize {
         let mut calls = 0;
         rewrite_with_evaluator(f, &mut |estimated| {
-            verify_function(estimated).unwrap();
+            verify_function(estimated).map_err(|e| e.to_string())?;
             calls += 1;
             Ok(IrCost {
                 area: calls % 2,
@@ -306,34 +318,43 @@ mod tests {
         })
     }
 
-    fn eval(f: &ir::Fn, args: &[IrValue]) -> IrValue {
+    /// Returns the value of a function that must not fail an assertion.
+    fn eval(f: &ir::Fn, args: &[IrValue]) -> Result<IrValue, String> {
         match eval_fn(f, args) {
-            FnEvalResult::Success(result) => result.value,
-            FnEvalResult::Failure(failure) => panic!("unexpected failure: {failure:?}"),
+            FnEvalResult::Success(result) => Ok(result.value),
+            FnEvalResult::Failure(failure) => Err(format!("{failure:?}")),
         }
     }
 
-    /// Declares `x`, `y` and `z`, making at most one of them a literal.
-    fn operands(width: usize, literal: Option<(&str, u64)>) -> (String, String) {
+    /// Parses `compare` applied to `s = arith(x, y)` and `z`, all of `width`
+    /// bits. At most one of `x`, `y` and `z` is a literal instead of a
+    /// parameter.
+    fn comparison(
+        width: usize,
+        literal: Option<(&str, u64)>,
+        arith: &str,
+        compare: &str,
+    ) -> Result<ir::Fn, ParseError> {
         let mut params = Vec::new();
-        let mut body = String::new();
-        for (i, name) in ["x", "y", "z"].into_iter().enumerate() {
-            let id = i + 1;
+        let mut literal_node = String::new();
+        for (name, id) in [("x", 1), ("y", 2), ("z", 3)] {
             match literal {
                 Some((fixed, value)) if fixed == name => {
-                    body = format!("  {name}: bits[{width}] = literal(value={value}, id={id})\n");
+                    literal_node =
+                        format!("{name}: bits[{width}] = literal(value={value}, id={id})");
                 }
                 _ => params.push(format!("{name}: bits[{width}] id={id}")),
             }
         }
-        (params.join(", "), body)
-    }
-
-    fn comparison(width: usize, literal: Option<(&str, u64)>, arith: &str, cmp: &str) -> ir::Fn {
-        let (params, body) = operands(width, literal);
-        parse(&format!(
-            "fn f({params}) -> bits[1] {{\n{body}  s: bits[{width}] = {arith}(x, y, id=4)\n  ret out: bits[1] = {cmp}, id=5)\n}}"
+        let params = params.join(", ");
+        Parser::new(&format!(
+            r#"fn f({params}) -> bits[1] {{
+  {literal_node}
+  s: bits[{width}] = {arith}(x, y, id=4)
+  ret out: bits[1] = {compare}, id=5)
+}}"#
         ))
+        .parse_fn()
     }
 
     /// Every input, covering both spellings, predicates and operand orders.
@@ -343,7 +364,7 @@ mod tests {
             .map(|v| IrValue::make_ubits(MIN_WIDTH, v).unwrap())
             .collect();
         for (arith, cmp) in [("add", "eq(s, z"), ("sub", "ne(z, s")] {
-            let original = comparison(MIN_WIDTH, None, arith, cmp);
+            let original = comparison(MIN_WIDTH, None, arith, cmp).unwrap();
             let mut rewritten = original.clone();
             assert_eq!(rewrite_all(&mut rewritten), 1);
             let rewritten = crate::passes::dce::remove_dead_nodes(&rewritten);
@@ -353,8 +374,8 @@ mod tests {
                     for z in &all {
                         let args = [x.clone(), y.clone(), z.clone()];
                         assert_eq!(
-                            eval(&original, &args),
-                            eval(&rewritten, &args),
+                            eval(&original, &args).unwrap(),
+                            eval(&rewritten, &args).unwrap(),
                             "{arith} {cmp} {args:?}"
                         );
                     }
@@ -373,18 +394,18 @@ mod tests {
         for arith in ["add", "sub"] {
             for position in ["x", "y", "z"] {
                 for value in [0, 1, 12, 16, 30, 31] {
-                    let original = comparison(MIN_WIDTH, Some((position, value)), arith, "eq(s, z");
+                    let original =
+                        comparison(MIN_WIDTH, Some((position, value)), arith, "eq(s, z").unwrap();
                     let mut rewritten = original.clone();
-                    let zero_sum =
-                        value == 0 && matches!((arith, position), ("add", "z") | ("sub", "x"));
-                    let expected = usize::from(!(zero_sum && arith == "sub"));
-                    assert_eq!(rewrite_all(&mut rewritten), expected);
+                    // `0 - y == z` is left for XLS to solve.
+                    let kept = (arith, position, value) == ("sub", "x", 0);
+                    assert_eq!(rewrite_all(&mut rewritten), usize::from(!kept));
                     for a in &all {
                         for b in &all {
                             let args = [a.clone(), b.clone()];
                             assert_eq!(
-                                eval(&original, &args),
-                                eval(&rewritten, &args),
+                                eval(&original, &args).unwrap(),
+                                eval(&rewritten, &args).unwrap(),
                                 "{arith} {position}={value} {args:?}"
                             );
                         }
@@ -399,7 +420,7 @@ mod tests {
     #[test]
     fn rewritten_comparisons_match_across_machine_words() {
         const WIDTH: usize = 130;
-        let original = comparison(WIDTH, None, "add", "eq(s, z");
+        let original = comparison(WIDTH, None, "add", "eq(s, z").unwrap();
         let mut rewritten = original.clone();
         assert_eq!(rewrite_all(&mut rewritten), 1);
         let mut rng = StdRng::seed_from_u64(0);
@@ -411,15 +432,15 @@ mod tests {
             for (claim, correct) in [(&sum, 1), (&wrong, 0)] {
                 let args = [&inputs[0], &inputs[1], claim].map(IrValue::from_bits);
                 let expected = IrValue::make_ubits(1, correct).unwrap();
-                assert_eq!(eval(&original, &args), expected);
-                assert_eq!(eval(&rewritten, &args), expected);
+                assert_eq!(eval(&original, &args).unwrap(), expected);
+                assert_eq!(eval(&rewritten, &args).unwrap(), expected);
             }
         }
     }
 
     #[test]
     fn emits_only_bitwise_logic_and_keeps_the_root_name() {
-        let mut f = comparison(8, None, "sub", "eq(s, z");
+        let mut f = comparison(8, None, "sub", "eq(s, z").unwrap();
         assert_eq!(rewrite_all(&mut f), 1);
         ir_utils::compact_and_toposort_in_place(&mut f).unwrap();
         assert_eq!(
@@ -474,7 +495,7 @@ mod tests {
   ret out: bits[8] = not(x, id=6)
 }"#,
         ] {
-            let mut f = parse(source);
+            let mut f = Parser::new(source).parse_fn().unwrap();
             let before = f.to_string();
             assert_eq!(
                 rewrite_with_evaluator(&mut f, &mut |_| panic!("costed {source}")),
@@ -486,19 +507,21 @@ mod tests {
 
     #[test]
     fn dead_user_does_not_retain_the_sum() {
-        let mut f = parse(
+        let mut f = Parser::new(
             r#"fn f(x: bits[8] id=1, y: bits[8] id=2, z: bits[8] id=3) -> bits[1] {
   s: bits[8] = add(x, y, id=4)
   dead: bits[8] = not(s, id=5)
   ret out: bits[1] = eq(s, z, id=6)
 }"#,
-        );
+        )
+        .parse_fn()
+        .unwrap();
         assert_eq!(rewrite_all(&mut f), 1);
     }
 
     #[test]
     fn ties_tradeoffs_and_errors_preserve_the_input() {
-        let original = comparison(8, None, "add", "eq(s, z");
+        let original = comparison(8, None, "add", "eq(s, z").unwrap();
         let cost = |area, delay| Ok(IrCost { area, delay });
         for (before, after) in [
             (cost(5, 5.0), cost(5, 5.0)),
