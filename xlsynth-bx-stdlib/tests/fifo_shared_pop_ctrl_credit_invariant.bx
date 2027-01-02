@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use arb_lru::pair_count;
+use arb_lru_model::{eligible, initial, pairs, step, valid, width};
+use credit_receiver::credit_width;
+use fifo_shared_pop_ctrl_credit_block::fifo_shared_pop_ctrl_credit_core;
+use fifo_shared_pop_ctrl_credit_ext_arbiter_contract::model;
+
+// Track the order by rank, independently of the pairwise implementation.
+// A loss increases rank. Gaps in funding cannot lower it before a win or reset.
+block port<N: u32>(clk, peer: bool, priority: bits[pair_count(N)], request: bits[N])
+    -> (bits[N], bits[N], bool) {
+    reg rank: bits[width(N)][N] = initial<N>();
+    let (winner, next) = step<N>(rank, true, request);
+    rank := if peer { initial<N>() } else { next };
+    let progress = for (i, ok): (u32, bool) in 0..N {
+        let advances = if winner[i+:u1] { next[i] == 0 }
+                       else if request[i+:u1] { next[i] > rank[i] }
+                       else { next[i] >= rank[i] };
+        ok && advances
+    }(valid<N>(rank) && priority == pairs<N>(rank));
+    (winner, eligible<N>(rank, request), progress)
+}
+
+// Either reset samples the live allocation. Only local reset is echoed,
+// and neither reset suppresses this cycle's reads or RAM responses.
+block check<P: u32, N: u32, D: u32, M: u32, R: bool, L: u32>
+    (clk, rst, offered: bits[N], head: bits[ceillog2(D)][N], empty: bits[N], peer: bool,
+     returned: bits[N], allocation: bits[credit_width(M)][N], reserve: bits[credit_width(M)][N],
+     response: bits[P], data: u8[P]) -> bool {
+    let (priority, q) = fifo_shared_pop_ctrl_credit_core<P, N, D, 8, M, R, L>(
+        offered, head, empty, peer, returned, allocation, reserve, response, data);
+    reg balances: bits[credit_width(M)][N];
+    // Predict each bank's contenders from the advertised credit. The
+    // balance model below independently checks the advertised amount.
+    let ports = unroll_map! p in 0..P {
+        let request = for (i, mask): (u32, bits[N]) in 0..N {
+            let here = (head[i] as u32) % P == p;
+            bit_slice_update(mask, i, here && offered[i+:u1] && q.credit_available_pop[i] != 0)
+        }(0);
+        port<N>(peer, priority[p], request)
+    };
+    let (m, next) = model<P, N, D, M, true>(
+        balances, offered, head, returned, reserve, map(ports, |p| p.0), map(ports, |p| p.1));
+    balances := if rst || peer { allocation } else { next };
+    let reads = q.credit_count_pop == balances && q.credit_available_pop == m.credit_available_pop &&
+                q.head_ready == m.head_ready && q.data_ram_rd_addr_valid == m.data_ram_rd_addr_valid &&
+                q.data_ram_rd_addr == m.data_ram_rd_addr;
+
+    // Registered releases and returning tags must name the previous winners,
+    // not the FIFOs that win the same ports in the response cycle.
+    const_assert!(L <= 1);
+    let accepted = offered & m.head_ready;
+    reg freed: bits[N] = 0;
+    reg rows: bits[ceillog2(D)][N];
+    freed := if peer { 0 } else { accepted };
+    rows := head;
+    let released = for (i, ok): (u32, bool) in 0..N {
+        let row = if R { rows[i] } else { head[i] };
+        ok && (!q.dealloc_valid[i+:u1] || q.dealloc_entry_id[i] == row)
+    }(q.dealloc_valid == (if R { freed } else { accepted }));
+    reg pending: bits[P] = 0;
+    reg tags: bits[ceillog2(N)][P];
+    pending := if peer { 0 } else { m.data_ram_rd_addr_valid };
+    tags := m.fifo_id;
+    let service = for (p, ok): (u32, bool) in 0..P {
+        let tag = if L == 0 { q.pop_fifo_id[p] == m.fifo_id[p] }
+                  else { !pending[p+:u1] || q.pop_fifo_id[p] == tags[p] };
+        ok && ports[p].2 && tag
+    }(true);
+    reads && released && service && q.pop_sender_in_reset == rst && q.pop_empty == empty &&
+    q.pop_valid == response && q.pop_data == data
+}
+
+#[invariant]
+block direct(clk, rst, offered: u2, head: u1[2], empty: u2, peer: bool, returned: u2,
+             allocation: u1[2], reserve: u1[2], response: u1, data: u8[1]) -> bool {
+    let ok = check<1, 2, 2, 1, false, 0>(
+        offered, head, empty, peer, returned, allocation, reserve, response, data);
+    ok
+}
+
+#[invariant]
+block banked(clk, rst, offered: u4, head: u5[4], empty: u4, peer: bool, returned: u4,
+             allocation: u3[4], reserve: u3[4], response: u2, data: u8[2]) -> bool {
+    let ok = check<2, 4, 32, 4, true, 1>(
+        offered, head, empty, peer, returned, allocation, reserve, response, data);
+    ok
+}
+
+#[invariant]
+block four_ports(clk, rst, offered: u3, head: u3[3], empty: u3, peer: bool, returned: u3,
+                 allocation: u2[3], reserve: u2[3], response: u4, data: u8[4]) -> bool {
+    let ok = check<4, 3, 5, 2, false, 1>(
+        offered, head, empty, peer, returned, allocation, reserve, response, data);
+    ok
+}

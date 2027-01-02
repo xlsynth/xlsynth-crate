@@ -145,6 +145,11 @@ fn push_credit_fifo_checks_credit_and_reset_timing() -> Result<(), Box<dyn std::
 }
 
 #[test]
+fn shared_pop_credit_lru_contention_and_resets() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests("fifo_shared_pop_ctrl_credit_test")
+}
+
+#[test]
 fn shared_pop_credit_bank_contention_and_tags() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests("fifo_shared_pop_ctrl_credit_ext_arbiter_test")
 }

@@ -87,6 +87,7 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_fifo_staging_buffer`](modules/fifo_staging_buffer_block.bx) — Keeps returning RAM reads and bypassed words in FIFO order.
 - [`br_fifo_ctrl_1r1w`](modules/fifo_ctrl_1r1w_block.bx) — Controls a FIFO backed by an external RAM with one read and one write port.
 - [`br_fifo_ctrl_1r1w_push_credit`](modules/fifo_ctrl_1r1w_push_credit_block.bx) — Controls an external-RAM FIFO with credit-based pushes.
+- [`br_fifo_shared_pop_ctrl_credit`](modules/fifo_shared_pop_ctrl_credit_block.bx) — Shares RAM reads among funded FIFOs with independent [LRU arbitration per port](BEDROCK.md#shared-fifo-reads-with-pop-credits).
 - [`br_fifo_shared_pop_ctrl_credit_ext_arbiter`](modules/fifo_shared_pop_ctrl_credit_ext_arbiter_block.bx) — Issues credit-backed reads from multiple FIFOs through [externally arbitrated RAM ports](BEDROCK.md#shared-fifo-reads-with-pop-credits).
 
 ### [RAM](BEDROCK.md#ram)
