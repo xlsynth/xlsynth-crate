@@ -405,11 +405,11 @@ def test_slang_callers_pin_digest_and_ci_uses_direct_download_on_cache_miss():
         )
         == ci_callers
     )
-    assert asset_url in install_text
+    assert direct_url in install_text
     assert "scripts/slang_rocky8.sha256" in install_text
     assert '--sha256 "${slang_sha256}"' in install_text
     assert asset_url not in workflow_text
-    assert direct_url not in install_text
+    assert asset_url not in install_text
     assert "scripts/slang_rocky8.sha256 scripts/" in dockerfile_text
     assert dockerfile_text.index("scripts/slang_rocky8.sha256") < dockerfile_text.index(
         "RUN bash docker/install_tools.sh"
