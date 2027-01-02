@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_fork_lockstep;
+
+// Broadcast valid even during stalls. The caller must keep all pop_ready
+// bits equal. Bedrock uses clock and reset only for assertions.
+#[allow(combinational_block)]
+pub block br_flow_fork_lockstep<N: u32 = {1}>
+    (clk, push_valid: bool, pop_ready: bits[N]) -> flow_fork_lockstep::Output<N> {
+    flow_fork_lockstep::flow_fork_lockstep<N>(push_valid, pop_ready)
+}

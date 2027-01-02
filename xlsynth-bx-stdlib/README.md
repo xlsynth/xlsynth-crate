@@ -36,6 +36,11 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_flow_serializer`](modules/flow_serializer_block.bx) — Sends a wide word one narrow slice at a time, skipping unused final slices.
 - [`br_flow_deserializer`](modules/flow_deserializer_block.bx) — Assembles narrow slices into a wide word, completing early at packet end.
 
+### [Lockstep forks and joins](BEDROCK.md#lockstep-forks-and-joins)
+
+- [`br_flow_fork_lockstep`](modules/flow_fork_lockstep_block.bx) — Broadcasts valid to consumers that always agree on ready.
+- [`br_flow_join_lockstep`](modules/flow_join_lockstep_block.bx) — Broadcasts ready to producers that always agree on valid.
+
 ### [Flow demultiplexers](BEDROCK.md#flow-demultiplexers)
 
 - [`br_flow_demux_select_unstable`](modules/flow_demux_select_unstable_block.bx) — Broadcasts data and routes valid to the selected output without buffering.
