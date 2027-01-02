@@ -43,6 +43,32 @@ is no concrete value to evaluate. Tables of signatures, inferred types or
 hardware state can describe an already selected declaration; they must
 not compete to decide which declaration is visible.
 
+Resolve the head of a qualified call before looking up the member. For
+example, `extern fn chip::step(x: u8) -> u8;` links a function by its
+full name, but a local `chip` still hides that qualifier. Renaming an
+already shadowed declaration must not change the meaning of the path.
+
+### Calls in skipped expressions
+
+Separate what a declaration permits from what a particular value can do.
+In `fn apply<F: fn(u8) -> u8>(x: u8) -> u8`, the type of `F` is known
+before the caller supplies its identity. The declaration of `F` has no
+parametric slots of its own. Neither `F` nor a local `let F = u8:0;`
+can take `<1>`. Specialization supplies the target for a reference to
+the parameter; it does not make the parameter visible again after a
+shadowing declaration.
+
+| Check for an ordinary call | Skipped | Selected |
+| --- | --- | --- |
+| Syntax, names and qualification | Yes | Yes |
+| Declaration permits nonempty parametric arguments | Yes | Yes |
+| Value is callable | No | Yes |
+| Data argument count and types | No | Yes |
+
+For example, with `let f = u8:0;`, a zero-trip `unroll_for!` body may
+contain `f(x)` or `f<>(x)` but not `f<1>(x)`. With one trip all three
+fail. The same distinction applies to an unselected `const if` arm.
+
 ## Source locations and AST identity
 
 The parser stores each declaration's source location on the AST node.

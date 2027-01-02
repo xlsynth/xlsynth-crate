@@ -1884,7 +1884,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         functions: Option<&'a mut FunctionSpecializations<'m>>,
     ) -> Self {
         let mut checker = Self::new(dimensions.decls, resolver, structs, BodyKind::Function);
-        checker.signature_parameters = dimensions.data_parameters;
+        checker.signature_parameters = dimensions.signature;
         if let Some(record) = dimensions.method_receiver {
             checker.bind_self_type(record);
         }

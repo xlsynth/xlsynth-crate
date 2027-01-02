@@ -612,6 +612,32 @@ impl<'src> NameRef<'src> {
         self.source.name_for_token(init.value.name?)
     }
 
+    /// The nearest lexical declaration at this occurrence, including when
+    /// the name is used as a qualifier.
+    fn lexical_binding(self) -> Option<Self> {
+        let name = self.text();
+        if let Some(local) = self.source.locals.get(name).and_then(|bindings| {
+            bindings
+                .iter()
+                .filter(|b| b.extent.contains(&self.token))
+                .max_by_key(|b| b.name)
+        }) {
+            return Some(self.source.name(local.name));
+        }
+        if name != "Self" {
+            return None;
+        }
+        // A reference search visits every Self in the file. Don't scan
+        // every impl again for each occurrence.
+        let scopes = &self.source.impl_scopes;
+        let next = scopes.partition_point(|scope| scope.extent.end <= self.token);
+        let scope = scopes.get(next)?;
+        scope
+            .extent
+            .contains(&self.token)
+            .then(|| self.source.name(scope.name))
+    }
+
     /// Resolve this occurrence as far as the syntax of this file allows.
     /// An unknown or skipped selector must not bind to a same-spelled local.
     pub fn binding(self) -> Option<SourceBinding<'src>> {
@@ -644,20 +670,21 @@ impl<'src> NameRef<'src> {
                     method: false,
                 }),
                 NameSpans::Qualified { head } => {
-                    // Qualified externs bind the whole path instead of a module
-                    // member.
-                    let qualified = format!("{}::{}", source.word(*head), self.text());
+                    let receiver = source.name(*head);
+                    let qualified = format!("{}::{}", receiver.text(), self.text());
                     Some(match source.global(&qualified) {
-                        Some(name) => SourceBinding::DefinedHere(name),
-                        None => SourceBinding::MemberOf {
-                            receiver: source.name(*head),
+                        Some(name) if receiver.lexical_binding().is_none() => {
+                            SourceBinding::DefinedHere(name)
+                        }
+                        _ => SourceBinding::MemberOf {
+                            receiver,
                             method: false,
                         },
                     })
                 }
             };
         }
-        if map.is_unparsed(i) {
+        if map.is_unparsed(i) || map.wildcards.contains(&i) {
             return None;
         }
         // In `import pkg.bus as wire`, only bus and wire name the module.
@@ -670,26 +697,10 @@ impl<'src> NameRef<'src> {
             }
             return imported(binding);
         }
+        if let Some(local) = self.lexical_binding() {
+            return Some(SourceBinding::DefinedHere(local));
+        }
         let name = self.text();
-        if let Some(local) = source.locals.get(name).and_then(|bindings| {
-            bindings
-                .iter()
-                .filter(|b| b.extent.contains(&i))
-                .max_by_key(|b| b.name)
-        }) {
-            return Some(SourceBinding::DefinedHere(source.name(local.name)));
-        }
-        if name == "Self" {
-            // A struct reference search visits every Self in the file. Don't
-            // scan every impl again for each occurrence.
-            let scopes = &source.impl_scopes;
-            let next = scopes.partition_point(|scope| scope.extent.end <= i);
-            if let Some(scope) = scopes.get(next)
-                && scope.extent.contains(&i)
-            {
-                return Some(SourceBinding::DefinedHere(source.name(scope.name)));
-            }
-        }
         if let Some(global) = source.global(name) {
             return Some(SourceBinding::DefinedHere(global));
         }

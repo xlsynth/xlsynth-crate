@@ -400,7 +400,10 @@ or `#[invariant]`. Module-level bindings still require `const`.
 `const if` selects a function or block expression at compile time.
 
 - BX parses both arms. Even a skipped arm must use valid syntax and refer to
-  names visible in its lexical scope. For a known struct, BX also rejects
+  names visible in its lexical scope. A nonempty list of parametric
+  arguments requires a declaration that accepts them. For example, with
+  `let f = u8:0;`, a skipped arm can contain `f(x)` or `f<>(x)`, but not
+  `f<1>(x)`. For a known struct, BX also rejects
   unknown or duplicate field names and checks that a
   constructor without a splat supplies every field.
 - For each set of parametric bindings, BX evaluates the predicate as a
@@ -1995,6 +1998,8 @@ let block_ir = package.to_string();
 ```
 
 Declare and call a prelinked DSLX function by its module-qualified name, such as `math::transform`. The qualifier is a single module identifier. The linker looks for the corresponding DSLX symbol (`__math__transform`) in the supplied IR package, whatever the package is named. Two modules can export functions with the same name.
+
+The qualifier follows lexical scope. A parameter or `let` named `math` hides the qualifier in `math::transform`, even in an unselected `const if` arm. Use a distinct local name or give the extern an unqualified alias.
 
 For an unqualified declaration such as `extern fn transform(x: u8) -> u16;`, call `transform(x)`. The linker tries the plain IR name first and then the DSLX symbol for the package's own module. To bind a specialization or choose a local alias, supply the exact IR symbol, as in `extern fn widen(x: u8) -> u16 = "__math__transform";`.
 

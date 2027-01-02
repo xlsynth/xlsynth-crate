@@ -29,7 +29,7 @@ pub(crate) fn mark_local_callee(name: &str) -> String {
     format!("{LOCAL_CALLEE_PREFIX}{name}")
 }
 
-/// Recover the source value name when inspecting a qualified direct call.
+/// Recover the source value name when inspecting a linked call.
 pub(crate) fn local_callee_name(callee: &str) -> Option<&str> {
     callee.strip_prefix(LOCAL_CALLEE_PREFIX)
 }
@@ -143,7 +143,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         out.externs.push(ExternFn {
             location: def.location.clone(),
             name: names.declared(&def.name),
-            params: scope.params(&def.params, Local::Lexical)?,
+            params: scope.params(&def.params)?,
             result: scope.ty(&def.result)?,
             symbol: def.symbol.clone(),
         });
@@ -156,7 +156,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             name: names.declared(&def.name),
             clock: def.clock.clone(),
             reset: def.reset.clone(),
-            params: scope.params(&def.params, Local::Hardware)?,
+            params: scope.params(&def.params)?,
             result: scope.ty(&def.result)?,
         });
     }
@@ -187,7 +187,9 @@ impl<'a> Scope<'a> {
                     CallParametricRef::Type(name, decl) => {
                         declarations.push(prefix.type_parametric(name, decl)?);
                     }
-                    CallParametricRef::Value(value) => prefix.bind(&value.name),
+                    CallParametricRef::Value(value) => {
+                        prefix.bind_as(&value.name, Local::NamedValue)
+                    }
                     CallParametricRef::Callback(callback) => {
                         prefix.bind_as(&callback.name, Local::CallbackFormal);
                     }
@@ -221,7 +223,7 @@ impl<'a> Scope<'a> {
         if let Some(target) = def.receiver_type() {
             self.bind_record("Self", Local::TypeAlias, self.names.receivers.get(target));
         }
-        let params = self.params(&def.params, Local::Lexical)?;
+        let params = self.params(&def.params)?;
         let result = self.ty(&def.result)?;
         Ok(Function {
             location: def.location.clone(),
@@ -262,7 +264,7 @@ pub(super) fn qualify_tests(module: &Module, names: &Names) -> Result<Vec<TestDe
                 (None, _) => None,
                 (Some(q), Some(f)) => Some(QuickCheckSignature::for_function(f, q.cases)),
                 (Some(q), None) => Some(QuickCheckSignature {
-                    params: scope.params(&q.params, Local::Lexical)?,
+                    params: scope.params(&q.params)?,
                     result: scope.ty(&q.result)?,
                     cases: q.cases,
                 }),
@@ -334,13 +336,13 @@ impl<'m> UnlinkedBlockScope<'m> {
     }
 }
 
-/// Local values shadow module callees. Hardware bindings, unlike ordinary
-/// pattern bindings, can also introduce a readable name `_`.
+/// Local values shadow module callees. Only ordinary pattern bindings treat
+/// `_` as a discard; explicit parameters and hardware names can bear that name.
 #[derive(Clone, Copy, PartialEq)]
 enum Local {
     Lexical,
     TypeAlias,
-    Hardware,
+    NamedValue,
     TypeFormal,
     CallbackFormal,
 }
@@ -349,14 +351,6 @@ impl Local {
     fn is_formal(&self) -> bool {
         matches!(self, Self::TypeFormal | Self::CallbackFormal)
     }
-}
-
-/// Explicit parametric arguments can require resolving the template even
-/// when a loop has no iterations.
-#[derive(Clone, Copy, PartialEq)]
-enum CallSite {
-    Direct,
-    Parametric,
 }
 
 /// The block body can call later functions, while declaration types evaluate
@@ -384,9 +378,6 @@ struct Scope<'a> {
     /// Source declaration whose selected references are being verified.
     source_owner: Option<&'a str>,
     locals: BTreeMap<String, LocalBinding<'a>>,
-    /// A declaration's type and callable formals keep module callees hidden
-    /// even when a nearer data binding shadows the formal itself.
-    formals: BTreeSet<String>,
     introduced: Vec<(String, Option<LocalBinding<'a>>)>,
     in_callback: bool,
     region: DeclarationRegion,
@@ -405,7 +396,6 @@ impl<'a> Scope<'a> {
             value_at: names.positions.get(owner).copied(),
             source_owner: names.order.as_ref().map(|_| owner),
             locals: BTreeMap::new(),
-            formals: BTreeSet::new(),
             in_callback: false,
             region: DeclarationRegion::Other,
             in_const_arm: false,
@@ -424,13 +414,8 @@ impl<'a> Scope<'a> {
     }
 
     fn bind_record(&mut self, name: &str, kind: Local, record: Option<&'a str>) {
-        if kind.is_formal() {
-            self.formals.insert(name.to_owned());
-        }
         let binding = LocalBinding { kind, record };
-        if (name != "_" || matches!(kind, Local::Hardware | Local::TypeAlias))
-            && self.locals.get(name) != Some(&binding)
-        {
+        if (name != "_" || kind != Local::Lexical) && self.locals.get(name) != Some(&binding) {
             let previous = self.locals.insert(name.to_owned(), binding);
             self.introduced.push((name.to_owned(), previous));
         }
@@ -536,47 +521,31 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// Resolve a bare callee in the same lexical scope as a value reference.
-    fn callee(&self, name: &str, site: CallSite) -> Result<String, String> {
-        let head = name.split_once("::").map_or(name, |(head, _)| head);
-        if self.formals.contains(head)
-            && !self.local(head).is_some_and(Local::is_formal)
-            && self.names.definitions.contains(name)
-        {
-            // Keep the source spelling so the checker sees both the formal
-            // and the nearer value when checking a skipped or executed call.
-            return Ok(name.to_owned());
-        }
-        // A qualified extern is declared under its full name. An ordinary
-        // value called `chip` does not hide the extern `chip::step`.
-        if let Some((head, _)) = name.split_once("::")
-            && self.names.definitions.contains(name)
-            && !self.local(head).is_some_and(Local::is_formal)
-        {
-            return self.names.resolve(
-                name,
-                self.at,
-                self.source_owner,
-                ReferenceKind::Name,
-                self.in_const_arm,
-            );
-        }
+    /// Qualified externs and imports both require a visible qualifier.
+    fn callee(&self, name: &str) -> Result<String, String> {
         match self.local(name) {
-            Some(Local::Lexical | Local::Hardware | Local::TypeAlias)
-                if site == CallSite::Direct
-                    || matches!(self.names.uses.get(name), Some(Binding::Dslx(_))) =>
-            {
-                // A skipped loop resolves the local and only diagnoses
-                // calling it when an iteration is typechecked.
+            Some(Local::Lexical | Local::NamedValue | Local::TypeAlias) => {
+                // Resolve the local now, but diagnose calling a value only
+                // if the checker elaborates this iteration.
                 Ok(mark_local_callee(name))
             }
-            Some(Local::Lexical | Local::Hardware | Local::TypeAlias) => self
-                .names
-                .unresolved(name, format!("'{name}' names a local value here")),
-            None if site == CallSite::Direct && (name == "map" || is_call_builtin(name)) => {
+            None if name == "map" || is_call_builtin(name) => {
                 self.builtin_reference(name, &format!("{BUILTIN_PREFIX}{name}"))
             }
             Some(Local::TypeFormal | Local::CallbackFormal) | None => self.reference(name, self.at),
+        }
+    }
+
+    /// Only a block body can call a later function. Signature and field
+    /// types may name later types, but evaluate calls in declaration order.
+    /// Direct BX member imports already name a linked declaration.
+    fn callable_position(&self, name: &str) -> Option<usize> {
+        if self.region != DeclarationRegion::BlockBody
+            && !matches!(self.names.uses.get(name), Some(Binding::Member(_)))
+        {
+            self.value_at
+        } else {
+            self.at
         }
     }
 
@@ -591,7 +560,7 @@ impl<'a> Scope<'a> {
         let at = if enum_or_alias || is_call_builtin(name) && struct_binding {
             self.value_at
         } else {
-            self.at
+            self.callable_position(name)
         };
         // A root signature or struct field evaluates its type arguments with
         // declaration-order function visibility. Direct BX member imports
@@ -625,12 +594,9 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// Resolve qualified map callbacks like direct calls, including a qualified
-    /// extern whose prefix happens to name a local value.
+    /// Only a builtin callback needs a fallback outside the source namespace.
     fn map_callback(&self, name: &str) -> Result<String, String> {
-        if name.contains("::") {
-            self.callee(name, CallSite::Direct)
-        } else if is_call_builtin(name) {
+        if is_call_builtin(name) {
             self.map_reference(name)
         } else {
             self.reference(name, self.at)
@@ -741,7 +707,7 @@ impl<'a> Scope<'a> {
 
     /// The formal hides module names in its own annotation and default.
     fn value_parametric(&mut self, value: &ParametricBinding) -> Result<ParametricBinding, String> {
-        self.bind(&value.name);
+        self.bind_as(&value.name, Local::NamedValue);
         Ok(ParametricBinding {
             name: value.name.clone(),
             ty: self.ty(&value.ty)?,
@@ -763,11 +729,11 @@ impl<'a> Scope<'a> {
     }
 
     /// A parameter enters signature scope before its own type annotation.
-    fn params(&mut self, params: &[Param], local: Local) -> Result<Vec<Param>, String> {
+    fn params(&mut self, params: &[Param]) -> Result<Vec<Param>, String> {
         params
             .iter()
             .map(|p| {
-                self.bind_record(&p.name, local, self.record_type(&p.ty));
+                self.bind_record(&p.name, Local::NamedValue, self.record_type(&p.ty));
                 self.param(p)
             })
             .collect()
@@ -775,7 +741,7 @@ impl<'a> Scope<'a> {
 
     fn timing_ports(&mut self, clock: Option<&str>, reset: Option<&str>) {
         for name in clock.into_iter().chain(reset) {
-            self.bind_as(name, Local::Hardware);
+            self.bind_as(name, Local::NamedValue);
         }
     }
 
@@ -941,13 +907,13 @@ impl<'a> Scope<'a> {
             ));
         }
         self.timing_ports(def.clock.as_deref(), def.reset.as_deref());
-        let params = self.params(&def.params, Local::Hardware)?;
+        let params = self.params(&def.params)?;
         let result = self.ty(&def.result)?;
         self.region = DeclarationRegion::BlockBody;
         let statements = def
             .statements
             .iter()
-            .map(|stmt| self.statement(stmt, Local::Hardware))
+            .map(|stmt| self.statement(stmt, Local::NamedValue))
             .collect::<Result<_, _>>()?;
         Ok(Block {
             location: def.location.clone(),
@@ -1097,6 +1063,17 @@ impl<'a> Scope<'a> {
     /// Resolve callback and type actuals at the same visibility as their
     /// annotations.
     fn call_parametrics(&mut self, name: &str, actuals: &[Expr]) -> Result<Vec<Expr>, String> {
+        // A local, formal or builtin never inherits a hidden declaration's
+        // callback or type slots. Its arguments still need lexical lookup.
+        let head = name.split_once("::").map_or(name, |(head, _)| head);
+        if self.locals.contains_key(head)
+            || self
+                .callable_position(name)
+                .zip(self.names.positions.get(name))
+                .is_some_and(|(at, &pos)| at < pos)
+        {
+            return self.expressions(actuals);
+        }
         let kinds = self.names.parametrics(name);
         let types = actuals
             .iter()
@@ -1272,7 +1249,7 @@ impl<'a> Scope<'a> {
                     };
                     return Ok(Expr::ParametricCall {
                         site: *site,
-                        name: self.callee("zero!", CallSite::Parametric)?,
+                        name: self.callee("zero!")?,
                         parametrics: self.call_parametrics("zero!", &[actual])?,
                         args: Vec::new(),
                     });
@@ -1463,7 +1440,7 @@ impl<'a> Scope<'a> {
             | Expr::MapBeforeUse {
                 site, name, args, ..
             } => {
-                let callee = self.callee(name, CallSite::Direct)?;
+                let callee = self.callee(name)?;
                 let builtin_args = match expr {
                     Expr::MapBeforeUse { builtin_args, .. } => builtin_args.as_deref(),
                     _ => Some(args.as_slice()),
@@ -1552,14 +1529,7 @@ impl<'a> Scope<'a> {
                 args,
             } => Expr::ParametricCall {
                 site: *site,
-                name: self.callee(
-                    name,
-                    if parametrics.is_empty() {
-                        CallSite::Direct
-                    } else {
-                        CallSite::Parametric
-                    },
-                )?,
+                name: self.callee(name)?,
                 parametrics: self.call_parametrics(name, parametrics)?,
                 args: self.expressions(args)?,
             },
@@ -1667,15 +1637,15 @@ impl<'a> Scope<'a> {
         })
     }
 
-    /// The map element is visible in the result annotation and body.
+    /// The map element is visible in both annotations and the body.
     fn map(&mut self, map: &MapExpr) -> Result<MapExpr, String> {
         let target = self.map_reference(&map.target)?;
         let iterable = self.iterable(&map.iterable)?;
-        let parameter_type = self.optional_type(&map.parameter_type)?;
         let outer_callback = std::mem::replace(&mut self.in_callback, true);
-        let (result_type, body) = self.nested(|scope| {
+        let (parameter_type, result_type, body) = self.nested(|scope| {
             scope.bind(&map.parameter);
             Ok((
+                scope.optional_type(&map.parameter_type)?,
                 scope.optional_type(&map.result_type)?,
                 scope.expr(&map.body)?,
             ))

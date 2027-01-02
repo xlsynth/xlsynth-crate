@@ -441,7 +441,15 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Retain a binding's name and lexical extent, without resolving uses.
+    /// A discard is neither a declaration nor a use of an outer `_`.
+    pub(super) fn record_wildcard(&mut self, id: usize) {
+        if let Some(b) = &mut self.locations {
+            b.map.wildcards.insert(b.token(self.tokens[id]));
+        }
+    }
+
+    /// Retain a declaration's lexical extent. An explicit declaration can
+    /// be named `_`; pattern parsers identify wildcards separately.
     pub(super) fn record_local(
         &mut self,
         id: usize,
@@ -450,9 +458,6 @@ impl<'s> Parser<'s> {
         annotation: Option<usize>,
     ) {
         let Some(b) = &mut self.locations else { return };
-        if self.tokens[id].text == "_" {
-            return;
-        }
         let token = |pos: usize| b.token(self.tokens[pos]);
         let name = token(id);
         let signature = SourceSpan {

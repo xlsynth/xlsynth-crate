@@ -242,6 +242,19 @@ const ANSWERS = (with_values<1>(), with_values<1,9>(), with_type<1>());
 }
 
 #[test]
+fn map_annotation_does_not_capture_a_shadowed_type_default_dependency() -> Result<(), Box<dyn Error>>
+{
+    // The call resolves to the element, not to the outer N whose type is T.
+    let source = r#"
+fn run<N: T, T: type = uN[map([u32:8],
+    |N: uN[const if true { u32:32 } else { N() }]| N)[u32:0]]>() -> T { N }
+const GOOD = run<7>();"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(checked.constants()[0].value, IrValue::make_ubits(8, 7)?);
+    Ok(())
+}
+
+#[test]
 fn forward_type_and_value_default_cycles_require_an_independent_binding()
 -> Result<(), Box<dyn Error>> {
     let definition = "fn cyclic<N:T, T:type=uN[N as u32]>() -> T { N }";

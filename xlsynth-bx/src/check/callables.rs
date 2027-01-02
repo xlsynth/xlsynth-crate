@@ -15,6 +15,85 @@ use super::{
 use crate::ast::{CallParametricKind, CallbackParam, Expr, Function, Type, align_call_parametrics};
 use crate::typed::UNBOUND_CALLBACK;
 
+/// Lexical lookup precedes checking the call's syntax or signature. Inference
+/// holds a callback signature; elaboration holds its specialization index.
+#[derive(Clone, Copy)]
+pub(super) enum CalleeBinding<'n, C> {
+    Local(&'n str),
+    Callback(C),
+    TypeParameter(&'n str),
+    Declaration(&'n str, ModuleBinding),
+    Unbound(&'n str),
+}
+
+impl<'n, C> CalleeBinding<'n, C> {
+    /// Linked calls on locals retain a marker instead of a module key.
+    pub(super) fn from_module(name: &'n str, binding: Option<ModuleBinding>) -> Self {
+        if let Some(local) = crate::bx_import::local_callee_name(name) {
+            Self::Local(local)
+        } else if let Some(binding) = binding {
+            Self::Declaration(name, binding)
+        } else {
+            Self::Unbound(name)
+        }
+    }
+
+    /// Return a builtin only if this call actually selected the prelude.
+    pub(super) fn builtin(&self) -> Option<&'static str> {
+        match self {
+            Self::Declaration(_, ModuleBinding::Builtin(name)) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Only these declarations can contribute a module signature to inference.
+    pub(super) fn signature_name(&self) -> Option<&'n str> {
+        match self {
+            Self::Declaration(
+                name,
+                ModuleBinding::Function
+                | ModuleBinding::Block { .. }
+                | ModuleBinding::Import { .. },
+            ) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// A type supplies no call signature. Preserve the callee diagnostic
+    /// even when that leaves a constant initializer without a result type.
+    pub(super) fn type_call_error(&self) -> Option<String> {
+        let Self::Declaration(name, binding) = self else {
+            return None;
+        };
+        let spelling = super::module_bindings::spelling(name);
+        let (kind, name) = match binding {
+            ModuleBinding::Enum => ("enum", *name),
+            ModuleBinding::Alias => ("type alias", spelling),
+            ModuleBinding::Struct { .. } if super::is_call_builtin(spelling) => {
+                ("struct", spelling)
+            }
+            _ => return None,
+        };
+        Some(format!("{kind} '{name}' cannot be called as a function"))
+    }
+
+    /// The parser can retain a typed zero as its own expression. Its
+    /// type argument still cannot specialize a local binding.
+    pub(super) fn check_typed_zero(&self) -> Result<(), String> {
+        match self {
+            Self::Local(_) | Self::Callback(_) => Err(non_parametric("zero!")),
+            Self::TypeParameter(name) => Err(format!("'{name}' names a type parameter here")),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Report the source spelling, not a linked module's internal identifier.
+pub(super) fn non_parametric(name: &str) -> String {
+    let name = super::module_bindings::spelling(name);
+    format!("'{name}' does not accept parametric arguments")
+}
+
 /// A visible declaration before its DSLX specialization (if any) is known.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(super) enum CallbackSource<'m> {
@@ -193,9 +272,6 @@ impl Function {
 impl<'a, 'm> BodyChecker<'a, 'm> {
     /// The declaration-site lookup table is shared by all specializations.
     pub(super) fn callback_indices(&self) -> Option<&'a BTreeMap<String, usize>> {
-        if let Some(indices) = self.template_callbacks {
-            return Some(indices);
-        }
         if let Some(template) = self.source_template {
             return Some(&template.callback_indices);
         }
@@ -208,35 +284,72 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Look up a callable parameter for a direct call or a named map.
     pub(super) fn callback_index(&self, name: &str) -> Option<usize> {
-        self.callback_indices()?.get(name).copied()
+        self.locals.get(name)?.callback_index()
     }
 
-    /// Resolve the template itself in the caller's lexical scope.
-    pub(super) fn callable_template(
+    /// Resolve a callee in the elaborated part of the current scope.
+    pub(super) fn callee_binding<'n>(&self, name: &'n str) -> CalleeBinding<'n, usize> {
+        let head = name.split_once("::").map_or(name, |(head, _)| head);
+        if let Some(binding) = self.locals.get(head) {
+            if head == name
+                && let Some(index) = binding.callback_index()
+            {
+                return CalleeBinding::Callback(index);
+            }
+            return CalleeBinding::Local(name);
+        }
+        self.outer_callee(name, head)
+    }
+
+    /// Resolve the path outside the current lexical walk or elaborated body.
+    pub(super) fn outer_callee<'n, C>(&self, name: &'n str, head: &'n str) -> CalleeBinding<'n, C> {
+        if self
+            .enclosing_type_locals
+            .is_some_and(|contains| contains(head))
+        {
+            CalleeBinding::Local(name)
+        } else if self
+            .type_bindings()
+            .is_some_and(|types| types.declares(head))
+        {
+            CalleeBinding::TypeParameter(head)
+        } else {
+            CalleeBinding::from_module(name, self.module_binding(name))
+        }
+    }
+
+    /// Check specialization restrictions that apply even in skipped bodies.
+    /// The argument list cannot expose a declaration hidden by the binding.
+    pub(super) fn check_call_parametrics<C>(
         &self,
         name: &str,
-        hidden: bool,
-        type_actuals: &[bool],
-    ) -> Result<(&'m Function, Vec<Option<usize>>), String> {
-        if hidden {
-            let name = super::scope::source_binding_name(name, &self.scope_alias_names);
-            return Err(format!("'{name}' names a local value here"));
+        binding: CalleeBinding<'_, C>,
+        parametrics: &[Expr],
+    ) -> Result<(), String> {
+        if parametrics.is_empty() {
+            return Ok(());
         }
-        if self.callback_index(name).is_some() {
-            return Err(format!(
-                "callable parameter '{name}' requires a direct call"
-            ));
+        // A parameter with a function type is callable but does not
+        // itself declare any parametric slots, just like any other local.
+        match binding {
+            CalleeBinding::Local(local) if !local.contains("::") => Err(non_parametric(
+                super::scope::source_binding_name(local, &self.scope_alias_names),
+            )),
+            CalleeBinding::Callback(_) => Err(non_parametric(name)),
+            CalleeBinding::Declaration(_, ModuleBinding::Builtin("map")) => Err(format!(
+                "builtin 'map' expects 0 parametric arguments, got {}",
+                parametrics.len()
+            )),
+            CalleeBinding::Declaration(_, ModuleBinding::Builtin(builtin)) => {
+                Err(non_parametric(builtin))
+            }
+            CalleeBinding::Declaration(name, ModuleBinding::Function)
+                if !self.decls.function_templates.contains_key(name) =>
+            {
+                Err(non_parametric(name))
+            }
+            _ => Ok(()),
         }
-        self.reject_type_parameter_value(name)?;
-        if !self.decls.visible(name, self.function_position) {
-            return Err(format!("function '{name}' is declared later in the module"));
-        }
-        let &template = self
-            .decls
-            .function_templates
-            .get(name)
-            .ok_or_else(|| format!("'{name}' is not a function with callable parameters"))?;
-        Ok((template, template.actual_positions(type_actuals)?))
     }
 
     /// Resolve a local or external declaration or a public DSLX function in
@@ -426,7 +539,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             target,
         } = self.check_dependent_callback_inputs(callback, source)?;
         let result_bindings = self.bind_callback_result_type(callback, &result)?;
-        self.locals.reserve(&callback.name);
+        self.locals.reserve_callback(&callback.name);
         Ok(Rc::new(BoundCallback {
             signature: CallbackParam {
                 name: callback.name.clone(),
@@ -589,29 +702,21 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// arguments become operands of the call to the generated function.
     pub(super) fn parametric_call(
         &mut self,
-        expr: &Expr,
         name: &str,
         parametrics: &[Expr],
         args: &[Expr],
         expected: Option<&Type>,
     ) -> Result<(Type, K), String> {
-        if parametrics.is_empty() && !self.decls.function_templates.contains_key(name) {
-            return self.function_call(expr, name, args, expected);
-        }
-        if !self.decls.function_templates.contains_key(name)
-            && self.resolver.lookup(name)?.is_some()
-            && let CallbackSource::Imported { module, member } =
-                self.callback_source(name, |head| self.has_local_name(head))?
-        {
-            let value = self.contextual_import_call(&module, &member, parametrics, args)?;
-            return Ok((value.ty, value.kind));
-        }
+        let &template = self
+            .decls
+            .function_templates
+            .get(name)
+            .ok_or_else(|| format!("'{name}' is not a function with callable parameters"))?;
         let kinds = parametrics
             .iter()
             .map(|arg| self.is_type_actual(arg))
             .collect::<Vec<_>>();
-        let (template, positions) =
-            self.callable_template(name, self.has_local_name(name), &kinds)?;
+        let positions = template.actual_positions(&kinds)?;
         if self.function_registry.is_none() {
             return Err(format!(
                 "cannot specialize function '{name}' in this type annotation"
@@ -697,13 +802,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         {
             return Ok(MapCallee::Formal(index));
         }
-        // An extern declaration binds its full qualified name. A value
-        // sharing its qualifier can still shadow an imported module.
-        if let Some(callee) = self.qualified_extern(name) {
-            return self
-                .callback_source(callee, |_| false)
-                .map(MapCallee::Declaration);
-        }
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         if !is_local(head) && self.callback_index(head).is_none() {
             self.reject_type_parameter_value(head)?;
@@ -724,20 +822,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .map(MapCallee::Declaration)
     }
 
-    /// Recover a qualified extern's declaration name if scope preparation
-    /// substituted an alias for an unrelated value sharing its qualifier.
-    pub(super) fn qualified_extern(&self, name: &str) -> Option<&'m str> {
-        let (head, member) = name.split_once("::")?;
-        let source = super::scope::source_binding_name(head, &self.scope_alias_names);
-        let qualified = if source == head {
-            Cow::Borrowed(name)
-        } else {
-            Cow::Owned(format!("{source}::{member}"))
-        };
-        let (&callee, f) = self.decls.functions.get_key_value(qualified.as_ref())?;
-        (!f.local).then_some(callee)
-    }
-
     /// Apply a unary callback to an already materialized array element.
     pub(super) fn map_element_call(
         &mut self,
@@ -755,16 +839,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 return self.value_map_call_with_actuals(template, parametrics, element);
             }
             MapCallee::Declaration(CallbackSource::Imported { module, member })
-                if !parametrics.is_empty() =>
+                if !parametrics.is_empty()
+                    && self.resolver.function_has_parametrics(&module, &member) =>
             {
                 let arguments = self.imported_parametrics(&module, &member, parametrics)?;
                 return self.apply_explicit_import(&module, &member, arguments, vec![element]);
             }
-            _ if !parametrics.is_empty() => {
-                return Err(format!(
-                    "map callback '{name}' requires a parametric function for explicit arguments"
-                ));
-            }
+            _ if !parametrics.is_empty() => return Err(non_parametric(name)),
             MapCallee::Formal(index) => {
                 let (formal, target) = self.bound_formal(index);
                 let [input] = formal.params.as_slice() else {

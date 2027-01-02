@@ -18,7 +18,7 @@ use crate::ast::{
     TypeParametricDeclaration, align_call_parametrics, all_parametric_bindings,
 };
 use crate::check::{
-    BUILTIN_PREFIX, BlockTemplate,
+    BlockTemplate, CalleeBinding, ModuleBinding,
     builtin_calls::BuiltinWidth,
     generic_blocks::Bindings,
     struct_parametrics::{BoundStructArgument, StructArguments},
@@ -503,7 +503,7 @@ impl DimensionValue {
     }
 }
 
-impl<'m> BindingInference<'_, 'm> {
+impl<'a, 'm> BindingInference<'a, 'm> {
     /// A constant can be the first use of a native record. Reflect its layout
     /// in the same private resolver as other imported result types.
     pub(super) fn imported_constant_type(&mut self, name: &str) -> Option<Term> {
@@ -604,30 +604,50 @@ impl<'m> BindingInference<'_, 'm> {
         self.partial_bits.push((term, sign, width));
     }
 
+    /// Resolve the name before collecting constraints from the operands.
+    pub(super) fn callee_binding<'n>(&self, name: &'n str) -> CalleeBinding<'n, &'a CallbackParam> {
+        let head = name.split_once("::").map_or(name, |(head, _)| head);
+        if self.names.contains_key(head) || self.aliases.contains_key(head) {
+            return CalleeBinding::Local(name);
+        }
+        if let Some(&callback) = self.callbacks.get(head) {
+            return if head == name {
+                CalleeBinding::Callback(callback)
+            } else {
+                CalleeBinding::Local(name)
+            };
+        }
+        if self.types.is_some_and(|types| types.declares(head)) {
+            return CalleeBinding::TypeParameter(head);
+        }
+        CalleeBinding::from_module(name, self.module_binding(name))
+    }
+
     /// A call links its operands within this invocation, across each occurrence
     /// of a template parameter. Separate invocations have separate variables.
     pub(super) fn call(
         &mut self,
-        name: &str,
+        binding: CalleeBinding<'_, &CallbackParam>,
         parametrics: &[Expr],
         args: &[Term],
         sources: Option<(&Expr, &[Expr])>,
         out: Term,
     ) {
-        // A shadowed declaration cannot supply argument or result types.
-        // The checker diagnoses calling a value if it elaborates this call.
-        if self.names.contains_key(name) || self.aliases.contains_key(name) {
+        let Some(name) = binding.signature_name() else {
+            match binding {
+                CalleeBinding::Callback(callback) => self.fixed_signature(
+                    callback.params.iter().map(Some),
+                    Some(&callback.result),
+                    args,
+                    out,
+                ),
+                CalleeBinding::Declaration(_, ModuleBinding::Builtin(builtin)) => {
+                    self.builtin_signature(builtin, args, out);
+                }
+                _ => { /* A hidden or invalid callee cannot constrain a literal. */ }
+            }
             return;
-        }
-        if let Some(&callback) = self.callbacks.get(name) {
-            self.fixed_signature(
-                callback.params.iter().map(Some),
-                Some(&callback.result),
-                args,
-                out,
-            );
-            return;
-        }
+        };
         let decls = self.decls;
         let signature = if let Some(template) = decls.function_templates.get(name) {
             Some(TemplateSignature {
@@ -950,8 +970,6 @@ impl<'m> BindingInference<'_, 'm> {
                     out,
                 );
             }
-        } else {
-            self.builtin_signature(name.strip_prefix(BUILTIN_PREFIX).unwrap_or(name), args, out);
         }
     }
 
@@ -1305,23 +1323,17 @@ impl<'m> BindingInference<'_, 'm> {
         }
     }
 
-    /// Resolve the common unqualified builtin or its preserved library name.
-    pub(super) fn visible_map(&self, name: &str) -> bool {
-        name == crate::bx_import::BUILTIN_MAP
-            || (name == "map"
-                && self.unqualified_builtin_map
-                && !self.names.contains_key(name)
-                && !self.aliases.contains_key(name))
-    }
-
     /// Each mapped element is checked against the same callback signature.
     pub(super) fn named_map(&mut self, callback: &str, parametrics: &[Expr], array: Term) -> Term {
         let result = self.fresh();
         let element = self.member(array, Member::Element);
-        let head = callback.split_once("::").map_or(callback, |(name, _)| name);
-        if !self.names.contains_key(head) && !self.aliases.contains_key(head) {
-            self.call(callback, parametrics, &[element], None, result);
-        }
+        self.call(
+            self.callee_binding(callback),
+            parametrics,
+            &[element],
+            None,
+            result,
+        );
         self.mapped_array(array, result)
     }
 

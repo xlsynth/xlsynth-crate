@@ -895,6 +895,7 @@ impl<'a> Graph<'a> {
         bindings: &BTreeMap<String, Binding>,
     ) -> Result<parser::ImportGrammar, String> {
         let mut names = BTreeMap::new();
+        let mut bx_member_templates = BTreeSet::new();
         let mut type_structs = BTreeMap::new();
         let mut unresolved = BTreeSet::new();
         if source.contains('<')
@@ -906,6 +907,7 @@ impl<'a> Graph<'a> {
                 match &bindings[head] {
                     Binding::Member(e) => {
                         if !e.parametrics.is_empty() {
+                            bx_member_templates.insert(head.to_owned());
                             names.insert(head.to_owned(), e.call_grammar());
                         }
                         if e.is_struct || e.can_qualify_member {
@@ -940,6 +942,7 @@ impl<'a> Graph<'a> {
         }
         Ok(parser::ImportGrammar {
             templates: names,
+            bx_member_templates,
             type_structs,
             unresolved,
             native_map_import: matches!(bindings.get("map"), Some(Binding::Dslx(_))),

@@ -15,7 +15,7 @@ use crate::ast::{
 use crate::parser::{is_identifier, is_use_identifier};
 use crate::typed::BoundParametricValue;
 
-use super::module_constants::BlockDimensionFormals;
+use super::module_constants::{BlockDimensionFormals, SignatureBinding};
 use super::struct_parametrics::BoundStructArgument;
 use super::value_parametrics::{ExplicitScope, InferredBindings};
 use super::{
@@ -224,7 +224,7 @@ impl BlockCallbackFormal {
     /// dimensions that need the earlier block bindings at the call site.
     fn resolve<'m>(
         callback: &CallbackParam,
-        formal_names: &BTreeSet<&str>,
+        formal_names: &BTreeMap<&str, SignatureBinding>,
         bindings: &Bindings,
         dimensions: ModuleDimensions<'_, 'm>,
         types: &mut TypeResolver<'_, 'm>,
@@ -232,9 +232,9 @@ impl BlockCallbackFormal {
         let mut resolve = |ty: &Type| {
             resolve_type(
                 ty,
-                &|name| formal_names.contains(name),
+                &|name| formal_names.contains_key(name),
                 Some(bindings),
-                dimensions,
+                dimensions.with_signature(&[], formal_names),
                 types,
                 MAX_ELABORATION_DEPTH,
             )
@@ -337,7 +337,7 @@ impl<'m> BlockTemplate<'m> {
                 definition.locals.reserve(name);
             }
             for param in &block.callback_params {
-                definition.locals.reserve(&param.name);
+                definition.locals.reserve_callback(&param.name);
             }
             for (formal, value) in block.value_parametrics.iter().zip(values) {
                 definition.bind_parametric_value(&formal.name, value);
@@ -387,7 +387,7 @@ impl<'m> BlockTemplate<'m> {
         } else {
             BTreeMap::new()
         };
-        let mut formal_names = BTreeSet::new();
+        let mut formal_names = BTreeMap::new();
         let mut callback_indices = BTreeMap::new();
         let mut callback_params = Vec::with_capacity(block.callback_params.len());
         let mut preceding_types = Bindings::new(&[]);
@@ -412,22 +412,22 @@ impl<'m> BlockTemplate<'m> {
                         formal_dimensions,
                         types,
                     )?);
-                    formal_names.insert(callback.name.as_str());
+                    formal_names.insert(callback.name.as_str(), SignatureBinding::Function);
                 }
                 CallParametricRef::Value(value) => {
                     // The current name hides module declarations in its own
                     // annotation. Only preceding values can determine its type.
-                    formal_names.insert(value.name.as_str());
+                    formal_names.insert(value.name.as_str(), SignatureBinding::Constant);
                     let dependent = preceding_types.has_unbound_variable(&value.ty)
                         || formal_dimensions.has_dependent_port_operand(&value.ty);
                     let ty = resolve_type(
                         &value.ty,
                         &|name| {
-                            formal_names.contains(name)
+                            formal_names.contains_key(name)
                                 || (!dependent && preceding_types.declares(name))
                         },
                         dependent.then_some(&preceding_types),
-                        formal_dimensions,
+                        formal_dimensions.with_signature(&[], &formal_names),
                         types,
                         MAX_ELABORATION_DEPTH,
                     )?;
@@ -500,12 +500,6 @@ impl<'m> BlockTemplate<'m> {
                 })
                 .map(|p| super::ResultContext::ExplicitValues(p.index + 1))
         };
-        let reserved_ports = block
-            .clock
-            .iter()
-            .chain(&block.reset)
-            .chain(block.callback_params.iter().map(|p| &p.name))
-            .chain(block.value_parametrics.iter().map(|p| &p.name));
         let formals = BlockDimensionFormals {
             values: &value_names,
             types: bindings,
@@ -515,7 +509,8 @@ impl<'m> BlockTemplate<'m> {
         let (params, result) = resolve_signature(
             &block.params,
             &block.result,
-            reserved_ports,
+            block.clock.iter().chain(&block.reset),
+            formal_names,
             Some(bindings),
             port_dimensions,
             types,
@@ -730,7 +725,7 @@ impl<'m> BlockTemplate<'m> {
                     for name in &formal.result_type_params {
                         types.introduce_from(name, scope.types.as_ref().expect("block type scope"));
                     }
-                    scope.locals.reserve(&callback.name);
+                    scope.locals.reserve_callback(&callback.name);
                     callbacks.push(bound);
                 }
             }
@@ -788,7 +783,7 @@ impl<'m> BlockTemplate<'m> {
                             .introduce_from(name, types);
                     }
                     CallParametricRef::Callback(p) => {
-                        def.locals.reserve(&p.name);
+                        def.locals.reserve_callback(&p.name);
                     }
                     CallParametricRef::Value(p) => {
                         let supplied = supplied.next().expect("one slot per value formal");

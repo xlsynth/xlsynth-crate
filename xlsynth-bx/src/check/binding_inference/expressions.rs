@@ -8,6 +8,7 @@ use crate::ast::{
     BinaryOp, BindingName, BindingPattern, ConstDef, Expr, ForIterable, ForLoop, ForSyntax,
     Function, LetBinding, MatchPattern, ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
 };
+use crate::check::{CalleeBinding, ModuleBinding};
 use crate::infer_literal::{can_forward_literal, decimal_literal, has_common_bit_type};
 use crate::typed::bits;
 use std::collections::BTreeMap;
@@ -994,47 +995,56 @@ impl BindingInference<'_, '_> {
                 let result = self.fresh();
                 if let Some(Type::Named(record)) = self.nodes[root.0].shape.nominal() {
                     let callee = Function::method_name(record, &method.name);
-                    self.call(&callee, &[], &terms, Some((expr, args)), result);
+                    self.call(
+                        CalleeBinding::Declaration(&callee, ModuleBinding::Function),
+                        &[],
+                        &terms,
+                        Some((expr, args)),
+                        result,
+                    );
                 }
                 result
-            }
-            Expr::Call { name, args, .. } | Expr::MapBeforeUse { name, args, .. }
-                if self.visible_map(name) =>
-            {
-                let args = match expr {
-                    Expr::MapBeforeUse { builtin_args, .. } => {
-                        builtin_args.as_deref().unwrap_or(&[])
-                    }
-                    _ => args,
-                };
-                let [array, Expr::Name(callback)] = args else {
-                    return self.fresh();
-                };
-                let array = self.array_operand(array, None);
-                self.named_map(callback, &[], array)
             }
             Expr::Call { name, args, .. }
             | Expr::ParametricCall { name, args, .. }
             | Expr::MapBeforeUse { name, args, .. } => {
-                self.initializer_needs_result |= binding.is_some()
-                    && (self.decls.contextual_binding_call(expr)
-                        || self
-                            .prior_probe_types
-                            .contains_key(&std::ptr::from_ref(expr)));
-                let params = if let Expr::ParametricCall { parametrics, .. } = expr {
-                    parametrics.as_slice()
-                } else {
-                    &[]
+                let callee = self.callee_binding(name);
+                let params = match expr {
+                    Expr::ParametricCall { parametrics, .. } => parametrics.as_slice(),
+                    _ => &[],
                 };
-                let generic_binding = binding.filter(|_| {
+                let builtin = callee.builtin();
+                if params.is_empty() && builtin == Some("map") {
+                    let args = match expr {
+                        Expr::MapBeforeUse { builtin_args, .. } => {
+                            builtin_args.as_deref().unwrap_or(&[])
+                        }
+                        _ => args,
+                    };
+                    let [array, Expr::Name(callback)] = args else {
+                        return self.fresh();
+                    };
+                    let array = self.array_operand(array, None);
+                    return self.named_map(callback, &[], array);
+                }
+                let module_binding = binding.filter(|_| callee.signature_name().is_some());
+                self.initializer_needs_result |= match builtin {
+                    Some("zero!") => binding.is_some(),
+                    _ => {
+                        module_binding.is_some()
+                            && (self.decls.contextual_binding_call(expr)
+                                || self
+                                    .prior_probe_types
+                                    .contains_key(&std::ptr::from_ref(expr)))
+                    }
+                };
+                let generic_binding = module_binding.filter(|_| {
                     self.decls.templates.contains_key(name.as_str())
                         || self.decls.function_templates.contains_key(name.as_str())
                 });
                 let before = self.initializer_literals.len();
                 let terms = if let [array] = args.as_slice()
-                    && super::array_transform(expr)
-                    && !self.shadows_module(name)
-                    && !self.decls.positions.contains_key(name.as_str())
+                    && builtin == Some("array_rev")
                 {
                     vec![self.array_operand(array, None)]
                 } else {
@@ -1046,7 +1056,7 @@ impl BindingInference<'_, '_> {
                     literal.needs_exact_type = true;
                 }
                 let result = self.fresh();
-                self.call(name, params, &terms, Some((expr, args)), result);
+                self.call(callee, params, &terms, Some((expr, args)), result);
                 result
             }
             Expr::NamedMap {
@@ -1055,7 +1065,7 @@ impl BindingInference<'_, '_> {
                 callback,
                 parametrics,
                 ..
-            } if self.visible_map(target) => {
+            } if self.callee_binding(target).builtin() == Some("map") => {
                 let array = self.map_input(iterable);
                 self.named_map(callback, parametrics, array)
             }
@@ -1131,10 +1141,12 @@ impl BindingInference<'_, '_> {
                 let array = self.map_input(&map.iterable);
                 let element = self.member(array, Member::Element);
                 let result = self.scoped(|this| {
+                    if map.parameter != "_" {
+                        this.bind(&map.parameter, element, None);
+                    }
                     if let Some(ty) = &map.parameter_type {
                         this.require(element, ty);
                     }
-                    this.bind(&map.parameter, element, None);
                     let value = this.expr(&map.body, None);
                     if let Some(ty) = &map.result_type {
                         this.require(value, ty);

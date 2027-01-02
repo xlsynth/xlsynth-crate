@@ -22,22 +22,6 @@ enum MapCallback<'e, 'm> {
 }
 
 impl<'m> BodyChecker<'_, 'm> {
-    /// Only the callback can be specialized explicitly on the builtin map.
-    pub(super) fn check_map_parametrics(
-        &self,
-        name: &str,
-        parametrics: &[Expr],
-        is_local: impl FnOnce(&str) -> bool,
-    ) -> Result<(), String> {
-        if !parametrics.is_empty() && self.is_builtin_map(name, is_local) {
-            return Err(format!(
-                "builtin 'map' expects 0 parametric arguments, got {}",
-                parametrics.len()
-            ));
-        }
-        Ok(())
-    }
-
     /// Check the array in its caller's scope and the body as a function
     /// of one element. The result array keeps the input length.
     pub(super) fn map_lambda(&mut self, map: &MapExpr) -> Result<(Type, K), String> {
@@ -71,7 +55,7 @@ impl<'m> BodyChecker<'_, 'm> {
         callback: &str,
         parametrics: &[Expr],
     ) -> Result<(Type, K), String> {
-        if !self.is_builtin_map(target, |target| self.has_local_name(target)) {
+        if self.callee_binding(target).builtin() != Some("map") {
             return Err("this named map requires the built-in map".into());
         }
         self.named_map(expr, callback, parametrics, |checker| {
@@ -196,15 +180,6 @@ impl<'m> BodyChecker<'_, 'm> {
         parameter: &Param,
         id: usize,
     ) -> Result<TypedExpr, String> {
-        if let Some(ty) = &map.parameter_type {
-            let ty = self.source_type(ty)?;
-            if !compatible(&ty, &parameter.ty) {
-                return Err(format!(
-                    "map lambda parameter expects {ty}, got {}",
-                    parameter.ty
-                ));
-            }
-        }
         // Lambda-local bindings have function-local inference even when the
         // callback captures a loop element or accumulator.
         let outer_kind = std::mem::replace(&mut self.kind, BodyKind::Function);
@@ -223,6 +198,15 @@ impl<'m> BodyChecker<'_, 'm> {
             None,
         );
         let output = (|| {
+            if let Some(ty) = &map.parameter_type {
+                let ty = self.source_type(ty)?;
+                if !compatible(&ty, &parameter.ty) {
+                    return Err(format!(
+                        "map lambda parameter expects {ty}, got {}",
+                        parameter.ty
+                    ));
+                }
+            }
             let result = map
                 .result_type
                 .as_ref()

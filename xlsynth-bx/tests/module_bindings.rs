@@ -115,3 +115,20 @@ fn f<F: fn() -> u32>(x: uN[f<width>()]) -> u32 { F() }
     );
     Ok(())
 }
+
+#[test]
+fn a_type_hiding_a_builtin_is_not_an_untyped_constant() -> Result<(), String> {
+    let source = r#"
+type array_size = u32;
+fn f() -> u32 {
+    let xs = [u8:1];
+    const N = array_size(xs);
+    N
+}
+"#;
+    assert_eq!(
+        check_module(&parse_module(source)?).unwrap_err(),
+        "fn 'f': result: const 'N': type alias 'array_size' cannot be called as a function"
+    );
+    Ok(())
+}

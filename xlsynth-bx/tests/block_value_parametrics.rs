@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Exercise block specialization, value arguments, and dependent signatures.
+
 mod support;
 
 use std::error::Error;
@@ -1744,21 +1746,33 @@ pub block pipeline(clk, {port}: u32) -> u32 {{
 "#
         )
     };
-    for callee in ["configured", "configured<>"] {
-        // A skipped iteration resolves the port but does not call it.
-        check_module(&parse_module(&source("configured", callee, 0))?)?;
-        let executed = source("configured", callee, 1);
-        let error = check_module(&parse_module(&executed)?).unwrap_err();
-        assert!(
-            error.contains("'configured' names a local value here"),
-            "{error}"
-        );
+    for (callee, count) in [
+        ("configured", 0),
+        ("configured<>", 0),
+        ("configured<1, 2>", 2),
+    ] {
+        // A port cannot take parametrics, even when not invoked.
+        for trips in [0, 1] {
+            let checked = check_module(&parse_module(&source("configured", callee, trips))?);
+            let expected = match (count, trips) {
+                (0, 0) => {
+                    checked?;
+                    continue;
+                }
+                (0, _) => "'configured' names a local value here",
+                _ => "'configured' does not accept parametric arguments",
+            };
+            let error = checked.unwrap_err();
+            assert!(error.ends_with(expected), "{error}");
+        }
 
         // Without the shadowing port, even a skipped loop checks the child.
         let unshadowed = source("data", callee, 0);
         let error = check_module(&parse_module(&unshadowed)?).unwrap_err();
         assert!(
-            error.contains("expects 1 explicit parametric arguments, got 0"),
+            error.contains(&format!(
+                "expects 1 explicit parametric arguments, got {count}"
+            )),
             "{error}"
         );
     }
@@ -1766,16 +1780,9 @@ pub block pipeline(clk, {port}: u32) -> u32 {{
 }
 
 #[test]
-fn imported_block_value_formals_preserve_qualified_extern_calls() -> Result<(), Box<dyn Error>> {
+fn imported_block_value_formals_hide_qualified_externs() -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;
-    fs::write(
-        directory.path().join("stages.bx"),
-        r#"
-extern fn chip::step(x: u8) -> u8;
-#[allow(combinational_block)]
-pub block stage<chip: u32>(clk, x: u8) -> u8 { chip::step(x) + (chip as u8) }
-"#,
-    )?;
+    let options = search_paths(&[directory.path()]);
     let module = parse_module(
         r#"
 use stages::stage;
@@ -1785,7 +1792,26 @@ pub block pipeline(clk, x: u8) -> u8 {
 }
 "#,
     )?;
-    check_module_with_options(&module, &search_paths(&[directory.path()]))?;
+    for formal in ["offset", "chip"] {
+        fs::write(
+            directory.path().join("stages.bx"),
+            format!(
+                r#"extern fn chip::step(x: u8) -> u8;
+#[allow(combinational_block)]
+pub block stage<{formal}: u32>(clk, x: u8) -> u8 {{ chip::step(x) + ({formal} as u8) }}"#
+            ),
+        )?;
+        let result = check_module_with_options(&module, &options);
+        if formal == "chip" {
+            let error = result.unwrap_err();
+            assert!(
+                error.ends_with("'chip' names a local value here"),
+                "{error}"
+            );
+        } else {
+            result?;
+        }
+    }
     Ok(())
 }
 
@@ -2367,7 +2393,7 @@ fn apply<F: fn(u32) -> u32>(x: u32) -> u32 { F(x) }
         (
             "apply",
             "apply<bump>(N)",
-            "'apply' names a local value here",
+            "'apply' does not accept parametric arguments",
         ),
         ("bump", "apply<bump>(N)", "'bump' names a local value here"),
         (

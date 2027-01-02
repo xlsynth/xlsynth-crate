@@ -573,6 +573,11 @@ impl BodyChecker<'_, '_> {
                     .site()
                     .is_some_and(|site| checker.open_constant_types.contains_key(&site))
             {
+                if let Expr::Call { name, .. } | Expr::MapBeforeUse { name, .. } = &decl.value
+                    && let Some(error) = checker.callee_binding(name).type_call_error()
+                {
+                    return Err(error);
+                }
                 return Err(super::module_constants::OPEN_CONSTANT_TYPE.into());
             }
             let mut init = checker.annotated_binding_initializer(
@@ -2430,10 +2435,16 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
         Expr::Map(map) => {
             rename(&mut map.target, aliases);
             capture_iterable(&mut map.iterable, aliases);
+            // A named element is in scope even in its own annotation,
+            // but a discarded element doesn't shadow an outer `_`.
+            let hidden = if map.parameter == "_" {
+                None
+            } else {
+                aliases.remove_entry(&map.parameter)
+            };
             if let Some(ty) = &mut map.parameter_type {
                 rename_type(ty, aliases);
             }
-            let hidden = aliases.remove_entry(&map.parameter);
             if let Some(ty) = &mut map.result_type {
                 rename_type(ty, aliases);
             }

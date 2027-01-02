@@ -4,7 +4,7 @@
 //! written syntax by token, including syntax that has no surviving AST node.
 
 use super::SourceSpan;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -185,6 +185,8 @@ pub struct SourceMap {
     /// Unparsed token ranges in source order, including skipped DSLX syntax
     /// and the suffix of an incomplete file.
     pub(crate) unparsed: Vec<Range<usize>>,
+    /// Discard patterns are not references to declarations spelled `_`.
+    pub(crate) wildcards: BTreeSet<usize>,
     /// Keyed by the name token, or the keyword for an impl.
     pub declarations: BTreeMap<usize, DeclarationSpans>,
     pub scopes: Vec<BindingScope>,
