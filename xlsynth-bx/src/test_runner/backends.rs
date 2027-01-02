@@ -10,11 +10,11 @@ use xlsynth_pir::ir::{Block, Package, Register};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir_compiler::block::CompiledBlock;
 
-use super::interpreted::InterpretedSimulation;
+use super::interpreted::BlockInterpreterSimulation;
 use super::trial_hierarchy::TrialHierarchy;
 use super::{
-    BlockBackend, BxTestOptions, ClockedHarness, Execution, ExecutionError, Failure, Harness,
-    Observed, Simulation, TestProgram, native,
+    BlockBackend, BlockRtlSimulation, BxTestOptions, ClockedHarness, Execution, ExecutionError,
+    Failure, Harness, Observed, TestProgram, native,
 };
 
 impl BxTestOptions {
@@ -148,7 +148,7 @@ pub(super) trait ConcreteCircuit: ClockedHarness {
 
     /// Borrow the Vastly simulator for a separate trial with unknown initial
     /// register values. Other backends return `None`.
-    fn rtl(&mut self) -> Option<&mut Simulation> {
+    fn rtl(&mut self) -> Option<&mut BlockRtlSimulation> {
         None
     }
 }
@@ -173,12 +173,12 @@ impl<'a> Concrete<'a> {
         let make = |backend| -> Result<Box<dyn ConcreteCircuit + 'a>, String> {
             match (backend, compiled) {
                 (BlockBackend::Cranelift, Some(code)) => Ok(Box::new(
-                    native::NativeSimulation::new(code, block, registers)?,
+                    native::BlockJitSimulation::new(code, block, registers)?,
                 )),
                 (BlockBackend::Pir, _) | (BlockBackend::Cranelift, None) => Ok(Box::new(
-                    InterpretedSimulation::new(package, block, registers)?,
+                    BlockInterpreterSimulation::new(package, block, registers)?,
                 )),
-                (BlockBackend::Vastly, _) => Ok(Box::new(Simulation::for_trials(
+                (BlockBackend::Vastly, _) => Ok(Box::new(BlockRtlSimulation::for_trials(
                     package,
                     &block.name,
                     options.max_rtl_expansion_nodes,
@@ -201,7 +201,7 @@ impl<'a> Concrete<'a> {
     }
 
     /// Reuse the compiled RTL fixture for the separate four-state trial.
-    pub(super) fn rtl(&mut self) -> &mut Simulation {
+    pub(super) fn rtl(&mut self) -> &mut BlockRtlSimulation {
         self.primary
             .rtl()
             .or_else(|| self.peer.as_mut()?.rtl())
@@ -306,8 +306,8 @@ pub(super) fn run_unit(
     let top = &program.harness;
     let from_x = options.block_backend == BlockBackend::Vastly;
     if from_x && options.cross_check_backend.is_none() {
-        let mut sim =
-            Simulation::new(package, top, options.max_rtl_expansion_nodes).map_err(error)?;
+        let mut sim = BlockRtlSimulation::new(package, top, options.max_rtl_expansion_nodes)
+            .map_err(error)?;
         sim.reset_trial(None).map_err(error)?;
         return execute(&mut sim);
     }
@@ -349,8 +349,8 @@ mod tests {
             ResetBehavior::default(),
         )?;
         let block = package.get_block("sample").unwrap();
-        let mut pir = InterpretedSimulation::new(&package, block, &block.registers)?;
-        let mut rtl = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
+        let mut pir = BlockInterpreterSimulation::new(&package, block, &block.registers)?;
+        let mut rtl = BlockRtlSimulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         let zero = IrValue::make_ubits(8, 0).map_err(|e| e.to_string())?;
         let one = IrValue::make_ubits(8, 1).map_err(|e| e.to_string())?;
         pir.reset_trial(&BTreeMap::from([("q".to_owned(), zero)]))?;

@@ -36,7 +36,7 @@ use crate::lower::{LoweredModule, lower_with_imports};
 use crate::{
     BxWarning, CheckedModule, ImportOptions, ResetBehavior, bx_import, check, set_root_path,
 };
-use simulation::{Observed, Simulation};
+use simulation::{BlockRtlSimulation, Observed};
 
 /// Concrete trials per property, reproducible from the same seed.
 #[derive(Clone, Copy, Debug)]
@@ -652,12 +652,12 @@ trait ClockedHarness {
     fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError>;
 }
 
-impl ClockedHarness for Simulation {
+impl ClockedHarness for BlockRtlSimulation {
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
-        Simulation::drive(self, name, value)
+        BlockRtlSimulation::drive(self, name, value)
     }
     fn tick(&mut self) -> Result<(), ExecutionError> {
-        Simulation::tick(self)
+        BlockRtlSimulation::tick(self)
     }
     fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError> {
         self.output_observed(index).map_err(ExecutionError::Runtime)

@@ -15,8 +15,8 @@ use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 use xlsynth_pir::{IrBits, IrValue};
 
 use super::backends::{Concrete, ConcreteCircuit};
-use super::interpreted::InterpretedSimulation;
-use super::simulation::Simulation;
+use super::interpreted::BlockInterpreterSimulation;
+use super::simulation::BlockRtlSimulation;
 use super::trial_hierarchy::TrialHierarchy;
 use super::unit_function::PreparedFunction;
 use super::{
@@ -232,7 +232,7 @@ impl<'a> Trial<'a> {
                 let block = hierarchy
                     .get_top_block()
                     .ok_or("missing QuickCheck block")?;
-                let mut pir = InterpretedSimulation::new(&hierarchy, block, registers)?;
+                let mut pir = BlockInterpreterSimulation::new(&hierarchy, block, registers)?;
                 pir.reset_trial(&self.registers)?;
                 self.execute(&mut pir, Some(&mut trace))
             }
@@ -278,7 +278,7 @@ impl<'a> Trial<'a> {
 
     fn execute_from_x(
         &self,
-        sim: &mut Simulation,
+        sim: &mut BlockRtlSimulation,
         trace: Option<&mut TrialTrace>,
     ) -> Result<(), Failure> {
         sim.reset_trial(None)
@@ -347,7 +347,7 @@ impl<'a> Trial<'a> {
     /// Accumulate the all-X outcomes independently of the concrete property.
     fn observe_from_x(
         &self,
-        sim: &mut Simulation,
+        sim: &mut BlockRtlSimulation,
         path: &Path,
         origin: (u64, usize),
         report: &mut FourValuedReport,

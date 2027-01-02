@@ -39,7 +39,7 @@ pub(super) fn compile(
 
 /// Test inputs persist across statements. A sample after a drive or edge
 /// must settle the current circuit, since tick returns pre-edge outputs.
-pub(super) struct NativeSimulation<'a> {
+pub(super) struct BlockJitSimulation<'a> {
     compiled: &'a CompiledBlock,
     continuation: BlockContinuation<'a>,
     drives: BlockDrives,
@@ -47,7 +47,7 @@ pub(super) struct NativeSimulation<'a> {
     settled: bool,
 }
 
-impl<'a> NativeSimulation<'a> {
+impl<'a> BlockJitSimulation<'a> {
     pub(super) fn new(
         compiled: &'a CompiledBlock,
         block: &Block,
@@ -67,7 +67,7 @@ impl<'a> NativeSimulation<'a> {
     }
 }
 
-impl ConcreteCircuit for NativeSimulation<'_> {
+impl ConcreteCircuit for BlockJitSimulation<'_> {
     /// Reuse the JIT and native buffers, replacing every register and drive.
     fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String> {
         let values = self
@@ -98,7 +98,7 @@ impl ConcreteCircuit for NativeSimulation<'_> {
     }
 }
 
-impl ClockedHarness for NativeSimulation<'_> {
+impl ClockedHarness for BlockJitSimulation<'_> {
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
         if self.drives.drive(name, value)? {
             self.settled = false;
