@@ -11,7 +11,10 @@ use super::conditions::TypedConstant;
 use super::dimensions::BuiltinWidthConstraint;
 use super::expressions::Local;
 use super::lattice::Shape;
-use super::{BindingInference, BodyChecker, ImportResolver, Member, StructTable, StructUse, Term};
+use super::{
+    BindingInference, BodyChecker, ImportResolver, InferenceBinding, Member, StructTable,
+    StructUse, Term,
+};
 use crate::ast::{
     CallParametricRef, CallbackParam, Expr, Param, ParametricBinding, SourceNode,
     StructArgumentRef, StructDef, StructLiteralArgs, StructParametricRef, Type,
@@ -28,44 +31,56 @@ use crate::check::{
     },
 };
 use crate::dslx_import::{NativeParametricFormal, TypeWitness};
+use crate::scoped_bindings::ScopedBindings;
 use crate::typed::{BoundParametricArgument, BoundParametricValue};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 
-/// Type variables and dimension values belonging to one callee specialization.
+/// A formal shadows the module even when its operand is not available for
+/// constexpr inference (for example a callback or data parameter).
+#[derive(Clone)]
+enum FormalBinding {
+    Type(Term),
+    Value(DimensionValue),
+    Unavailable,
+}
+
+/// The declaration scope of one callee specialization. Captured defaults
+/// retain a subset of these formals, not the caller's lexical scope.
 #[derive(Default)]
 struct CallBindings<'s> {
-    types: BTreeMap<&'s str, Term>,
-    values: BTreeMap<&'s str, DimensionValue>,
-    unavailable: BTreeSet<&'s str>,
+    formals: BTreeMap<&'s str, FormalBinding>,
     position: Option<usize>,
     zero_binding: String,
 }
 
 impl<'s> CallBindings<'s> {
+    fn value(&self, name: &str) -> Option<&DimensionValue> {
+        match self.formals.get(name)? {
+            FormalBinding::Value(value) => Some(value),
+            _ => None,
+        }
+    }
+
     /// Limit a forward-evaluated annotation or default to its declaration
     /// scope.
     fn captured(&self, refs: &FunctionDefaultReferences<'s>, values: &[CallValue<'s, '_>]) -> Self {
+        let mut formals = BTreeMap::new();
+        for &name in &refs.types {
+            formals.insert(name, self.formals[name].clone());
+        }
+        for &(name, slot) in &refs.values {
+            let dimension = values[slot]
+                .dimension
+                .clone()
+                .expect("resolved dimension dependency");
+            formals.insert(name, FormalBinding::Value(dimension));
+        }
+        for &name in &refs.callbacks {
+            formals.insert(name, FormalBinding::Unavailable);
+        }
         Self {
-            types: refs
-                .types
-                .iter()
-                .map(|&name| (name, self.types[name]))
-                .collect(),
-            values: refs
-                .values
-                .iter()
-                .map(|&(name, slot)| {
-                    (
-                        name,
-                        values[slot]
-                            .dimension
-                            .clone()
-                            .expect("resolved dimension dependency"),
-                    )
-                })
-                .collect(),
-            unavailable: refs.callbacks.iter().copied().collect(),
+            formals,
             position: self.position,
             zero_binding: self.zero_binding.clone(),
         }
@@ -607,18 +622,14 @@ impl<'a, 'm> BindingInference<'a, 'm> {
     /// Resolve the name before collecting constraints from the operands.
     pub(super) fn callee_binding<'n>(&self, name: &'n str) -> CalleeBinding<'n, &'a CallbackParam> {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
-        if self.names.contains_key(head) || self.aliases.contains_key(head) {
-            return CalleeBinding::Local(name);
-        }
-        if let Some(&callback) = self.callbacks.get(head) {
-            return if head == name {
-                CalleeBinding::Callback(callback)
-            } else {
-                CalleeBinding::Local(name)
+        if let Some(binding) = self.bindings.get(head) {
+            return match *binding {
+                InferenceBinding::Callback(callback) if head == name => {
+                    CalleeBinding::Callback(callback)
+                }
+                InferenceBinding::TypeParameter(_) => CalleeBinding::TypeParameter(head),
+                _ => CalleeBinding::Local(name),
             };
-        }
-        if self.types.is_some_and(|types| types.declares(head)) {
-            return CalleeBinding::TypeParameter(head);
         }
         CalleeBinding::from_module(name, self.module_binding(name))
     }
@@ -696,15 +707,13 @@ impl<'a, 'm> BindingInference<'a, 'm> {
                 .map(|actual| {
                     self.decls.is_type_actual(
                         actual,
-                        self.types,
+                        None,
                         self.structs,
                         self.resolver,
                         |name, head| {
-                            if self.aliases.contains_key(name) {
-                                Some(true)
-                            } else {
-                                self.names.contains_key(head).then_some(false)
-                            }
+                            self.bindings
+                                .get(head)
+                                .map(|binding| name == head && binding.is_type())
                         },
                     )
                 })
@@ -791,7 +800,7 @@ impl<'a, 'm> BindingInference<'a, 'm> {
                         let inferred = known_types.get(name).filter(|_| decl.default.is_none());
                         let term =
                             self.call_type_term(actual.map(Expr::parametric_operand), inferred);
-                        bindings.types.insert(name, term);
+                        bindings.formals.insert(name, FormalBinding::Type(term));
                         if actual.is_none() && decl.default.is_some() {
                             pending.insert(name);
                         }
@@ -824,7 +833,7 @@ impl<'a, 'm> BindingInference<'a, 'm> {
                                 .get(name)
                                 .filter(|_| declaration.default.is_none());
                             let term = self.call_type_term(actual, fixed.or(inferred));
-                            bindings.types.insert(name, term);
+                            bindings.formals.insert(name, FormalBinding::Type(term));
                             if actual.is_none()
                                 && fixed.is_none()
                                 && let Some(default) = &declaration.default
@@ -867,7 +876,9 @@ impl<'a, 'm> BindingInference<'a, 'm> {
                         let dimension = value.dimension.get_or_insert_with(|| {
                             self.call_value_dimension(parameter, actual, &mut bindings)
                         });
-                        bindings.values.insert(&parameter.name, dimension.clone());
+                        bindings
+                            .formals
+                            .insert(&parameter.name, FormalBinding::Value(dimension.clone()));
                         value_index += 1;
                     }
                     CallParametricRef::Callback(formal) => {
@@ -889,12 +900,14 @@ impl<'a, 'm> BindingInference<'a, 'm> {
                             }
                             self.constrain_callback(formal, actual, site, &bindings);
                         }
-                        bindings.unavailable.insert(&formal.name);
+                        bindings
+                            .formals
+                            .insert(&formal.name, FormalBinding::Unavailable);
                     }
                 }
             }
             for (Param { name, ty, .. }, &arg) in params.iter().zip(args) {
-                bindings.unavailable.insert(name);
+                bindings.formals.insert(name, FormalBinding::Unavailable);
                 let formal = self.formal(ty, &bindings);
                 self.same(arg, formal);
             }
@@ -1256,7 +1269,9 @@ impl<'a, 'm> BindingInference<'a, 'm> {
                     let default = defaults.get(name).expect("pending type default");
                     let scope = bindings.captured(&default.references, values);
                     let term = self.formal(default.annotation, &scope);
-                    self.same(bindings.types[name], term);
+                    if let FormalBinding::Type(slot) = bindings.formals[name] {
+                        self.same(slot, term);
+                    }
                     pending.remove(name);
                 }
                 FunctionDefaultDependency::Value(slot) => {
@@ -1290,7 +1305,9 @@ impl<'a, 'm> BindingInference<'a, 'm> {
             self.same(actual_type, formal);
             self.dimension(Some(actual), formal, None)
         } else {
-            scope.unavailable.insert(&parameter.name);
+            scope
+                .formals
+                .insert(&parameter.name, FormalBinding::Unavailable);
             self.dimension(parameter.default.as_ref(), formal, Some(scope))
         }
     }
@@ -1405,7 +1422,7 @@ impl<'a, 'm> BindingInference<'a, 'm> {
         let mut remaining = crate::check::MAX_TYPE_SIZE;
         let ty = self.known_type(formal, &mut remaining);
         if let (Some(scope), Some(Expr::Name(name))) = (scope, expr)
-            && let Some(value) = scope.values.get(name.as_str())
+            && let Some(value) = scope.value(name)
             && ty
                 .as_ref()
                 .zip(value.operand.as_deref())
@@ -1448,15 +1465,13 @@ impl<'a, 'm> BindingInference<'a, 'm> {
         expected: &Type,
         scope: &CallBindings,
     ) -> Option<IrValue> {
-        let mut names = BTreeMap::new();
-        let mut aliases = BTreeMap::new();
+        let mut bindings = ScopedBindings::default();
         for name in SourceNode::Expression(expr).free_lookup_names() {
-            if let Some(dimension) = scope.values.get(name) {
-                let operand = dimension.operand.as_deref()?;
-                let ty = self.canonical(&operand.ty);
-                names.insert(
-                    name.to_owned(),
-                    Local {
+            let binding = match scope.formals.get(name) {
+                Some(FormalBinding::Value(dimension)) => {
+                    let operand = dimension.operand.as_deref()?;
+                    let ty = self.canonical(&operand.ty);
+                    InferenceBinding::Value(Local {
                         ty,
                         independent_uses: false,
                         constant: Some(Box::new(TypedConstant {
@@ -1466,18 +1481,15 @@ impl<'a, 'm> BindingInference<'a, 'm> {
                         probe_literal: None,
                         boolean: dimension.boolean,
                         dimension: dimension.integer,
-                    },
-                );
-            } else if let Some(&term) = scope.types.get(name) {
-                aliases.insert(name.to_owned(), term);
-            } else if scope.unavailable.contains(name) {
-                return None;
-            }
+                    })
+                }
+                Some(FormalBinding::Type(term)) => InferenceBinding::Alias(*term),
+                Some(FormalBinding::Unavailable) => return None,
+                None => continue,
+            };
+            bindings.insert(name.to_owned(), binding);
         }
-        let caller_names = std::mem::replace(&mut self.names, names);
-        let caller_aliases = std::mem::replace(&mut self.aliases, aliases);
-        let caller_types = self.types.take();
-        let caller_callbacks = std::mem::take(&mut self.callbacks);
+        let caller_bindings = std::mem::replace(&mut self.bindings, bindings);
         let caller_position = std::mem::replace(&mut self.function_position, scope.position);
         let caller_zero = std::mem::replace(&mut self.zero_binding, scope.zero_binding.clone());
         let block_position = self.block_position.take();
@@ -1485,10 +1497,7 @@ impl<'a, 'm> BindingInference<'a, 'm> {
         self.block_position = block_position;
         self.function_position = caller_position;
         self.zero_binding = caller_zero;
-        self.callbacks = caller_callbacks;
-        self.types = caller_types;
-        self.names = caller_names;
-        self.aliases = caller_aliases;
+        self.bindings = caller_bindings;
         value
     }
 
@@ -1499,7 +1508,7 @@ impl<'a, 'm> BindingInference<'a, 'm> {
         args: StructLiteralArgs<'_>,
         usage: StructUse,
     ) -> Option<Term> {
-        if self.aliases.contains_key(name) || self.types.is_some_and(|types| types.declares(name)) {
+        if self.shadows_module(name) {
             return None;
         }
         self.applied_struct(name, args, None, usage)
@@ -1587,7 +1596,7 @@ impl<'a, 'm> BindingInference<'a, 'm> {
         let Some(declaration) = self.structs.template(name) else {
             return self.imported_record(name, args, outer, usage == StructUse::Annotation);
         };
-        let mut formals = CallBindings {
+        let mut scope = CallBindings {
             zero_binding: self.decls.zero_binding(name),
             position: self
                 .decls
@@ -1607,11 +1616,11 @@ impl<'a, 'm> BindingInference<'a, 'm> {
                         (Some(StructArgumentRef::Type(ty)), None) => self.concrete(ty),
                         _ => self.fresh(),
                     };
-                    formals.types.insert(name, term);
+                    scope.formals.insert(name, FormalBinding::Type(term));
                     term
                 }
                 StructParametricRef::Value(parameter) => {
-                    let formal = self.formal(&parameter.ty, &formals);
+                    let formal = self.formal(&parameter.ty, &scope);
                     let dimension = match arg {
                         Some(StructArgumentRef::Integer(v)) => self.dimension(
                             Some(&Expr::Literal {
@@ -1629,9 +1638,9 @@ impl<'a, 'm> BindingInference<'a, 'm> {
                             self.dimension(Some(expr), formal, outer)
                         }
                         None if usage == StructUse::Pattern => {
-                            self.dimension(None, formal, Some(&formals))
+                            self.dimension(None, formal, Some(&scope))
                         }
-                        _ => self.dimension(parameter.default.as_ref(), formal, Some(&formals)),
+                        _ => self.dimension(parameter.default.as_ref(), formal, Some(&scope)),
                     };
                     self.partial_bits.push((
                         dimension.witness,
@@ -1639,7 +1648,9 @@ impl<'a, 'm> BindingInference<'a, 'm> {
                         dimension.integer,
                     ));
                     let witness = dimension.witness;
-                    formals.values.insert(&parameter.name, dimension);
+                    scope
+                        .formals
+                        .insert(&parameter.name, FormalBinding::Value(dimension));
                     witness
                 }
             };
@@ -1654,14 +1665,15 @@ impl<'a, 'm> BindingInference<'a, 'm> {
             let arguments = declaration
                 .parametric_bindings()
                 .map_while(|parameter| match parameter {
-                    StructParametricRef::Type(name) => self
-                        .record_argument_type(
-                            formals.types[name],
-                            &mut remaining,
-                            &mut dependencies,
-                        )
-                        .map(BoundStructArgument::Type),
-                    StructParametricRef::Value(value) => formals.values[value.name.as_str()]
+                    StructParametricRef::Type(name) => {
+                        let FormalBinding::Type(term) = scope.formals[name] else {
+                            return None;
+                        };
+                        self.record_argument_type(term, &mut remaining, &mut dependencies)
+                            .map(BoundStructArgument::Type)
+                    }
+                    StructParametricRef::Value(value) => scope
+                        .value(&value.name)?
                         .operand
                         .as_deref()
                         .cloned()
@@ -1688,7 +1700,7 @@ impl<'a, 'm> BindingInference<'a, 'm> {
                     }),
                 );
             }
-            let bindings = Rc::new(formals);
+            let bindings = Rc::new(scope);
             let fields = self.record_fields.entry(record.0).or_default();
             for field in &declaration.fields {
                 fields.insert(
@@ -1785,7 +1797,7 @@ impl<'a, 'm> BindingInference<'a, 'm> {
 
     fn formal_size(&mut self, size: &Expr, bindings: &CallBindings) -> Option<usize> {
         if let Expr::Name(name) = size
-            && let Some(value) = bindings.values.get(name.as_str())
+            && let Some(value) = bindings.value(name)
         {
             return value.integer;
         }
@@ -1796,7 +1808,7 @@ impl<'a, 'm> BindingInference<'a, 'm> {
     /// The same integer parametric may occur in a bit width or an array length.
     fn link_size(&mut self, term: Term, size: &Expr, bindings: &CallBindings) {
         if let Expr::Name(name) = size
-            && let Some(value) = bindings.values.get(name.as_str())
+            && let Some(value) = bindings.value(name)
         {
             self.same_width.push((term, value.witness));
         }
@@ -1804,15 +1816,24 @@ impl<'a, 'm> BindingInference<'a, 'm> {
 
     /// Build the type shape of a formal in the callee's own parametric scope.
     fn formal(&mut self, ty: &Type, bindings: &CallBindings) -> Term {
+        if let Some(name) = ty.constructor_head() {
+            let head = name.split_once("::").map_or(name, |(head, _)| head);
+            if let Some(binding) = bindings.formals.get(head) {
+                return match binding {
+                    FormalBinding::Type(term) if name == head && matches!(ty, Type::Named(_)) => {
+                        *term
+                    }
+                    // A formal cannot qualify a path or name a struct template.
+                    _ => self.fresh(),
+                };
+            }
+        }
         if let Some((name, args)) = ty.struct_application() {
             return self
                 .applied_struct(name, args, Some(bindings), StructUse::Annotation)
                 .unwrap_or_else(|| self.fresh());
         }
         match ty {
-            Type::Named(name) if bindings.types.contains_key(name.as_str()) => {
-                bindings.types[name.as_str()]
-            }
             Type::Named(name)
                 if let Some(term) = self.imported_type_at(name, bindings.position) =>
             {
@@ -1842,9 +1863,7 @@ impl<'a, 'm> BindingInference<'a, 'm> {
             Type::ParametricBits { signed, width } => {
                 let sign = match signed.as_ref() {
                     Expr::Bool(value) => Some(*value),
-                    Expr::Name(name) if bindings.values.contains_key(name.as_str()) => {
-                        bindings.values[name.as_str()].boolean
-                    }
+                    Expr::Name(name) if let Some(value) = bindings.value(name) => value.boolean,
                     _ => self
                         .definition_operand(signed, &Type::Bool, bindings)
                         .and_then(|v| v.to_bool().ok()),
@@ -1861,7 +1880,7 @@ impl<'a, 'm> BindingInference<'a, 'm> {
                     self.require_bits(term, sign, size);
                 }
                 if let Expr::Name(n) = signed.as_ref()
-                    && let Some(value) = bindings.values.get(n.as_str())
+                    && let Some(value) = bindings.value(n)
                 {
                     self.same_sign.push((term, value.witness));
                 }

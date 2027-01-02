@@ -59,6 +59,32 @@ const ANSWER = probe();
 }
 
 #[test]
+fn a_value_shadowing_an_alias_occupies_the_value_slot() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn take<T, N: u32 = {u32:9}>(tag: T, x: uN[N]) -> uN[N] { x }
+fn probe() -> (u32, u32) {
+    type W = u11;
+    let inner = {
+        const W = u32:5;
+        let x = 1;
+        let before = (!x) as u32;
+        let _ = take<W>(u11:0, x);
+        before
+    };
+    (inner, bit_count<W>())
+}
+const ANSWER = probe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    // The later call infers T from the tag and N from W, not its default.
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[32]:30, bits[32]:11)")?
+    );
+    Ok(())
+}
+
+#[test]
 fn transitive_type_and_value_defaults_constrain_earlier_local_uses() -> Result<(), Box<dyn Error>> {
     let source = r#"
 fn keep<V:T, M:u32={u32:7}, N:u32={M+u32:1}, T:type=uN[N], U:type=uN[(V as u32)+u32:1]>(x:U)->U { x }
@@ -84,6 +110,31 @@ const OBSERVED = probe();
     assert_eq!(
         checked.constants()[0].value,
         IrValue::parse_typed("(bits[32]:254, bits[32]:65534, bits[32]:14, bits[32]:62)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn dependent_defaults_use_the_callee_scope_for_inference() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+const STEP = u32:2;
+fn wide(x: u8) -> u7 { x as u7 }
+fn keep<A, F: fn(u8) -> A, N: u32 = {bit_count<A>() + STEP}, U: type = uN[N]>(x: U) -> U { x }
+fn probe() -> u32 {
+    type A = u3;
+    const STEP = u32:5;
+    let x = 1;
+    let before = (!x) as u32;
+    let _ = keep<wide>(x);
+    before
+}
+const ANSWER = probe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    // The callback result supplies A and the module supplies STEP.
+    assert_eq!(
+        checked.constants().last().unwrap().value,
+        IrValue::make_ubits(32, 510)?
     );
     Ok(())
 }
