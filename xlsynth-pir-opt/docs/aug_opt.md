@@ -219,6 +219,34 @@ width-matched literal one. Only the comparison is replaced, preserving
 any numeric consumers of the addition. This rewrite also runs in PIR-only
 mode and does not require downstream AIG optimization.
 
+### Sums compared for equality
+
+Computing `x + y` propagates a carry across the word, but checking a claimed
+sum does not. [Sum equality](../src/passes/sum_equality.rs) derives the carry out
+of each bit position from the claimed result and compares it with the carry
+that the next position needs:
+
+```text
+carry_out = (x & y) | ((x | y) & !sum)
+x + y == sum  ->  (x ^ y ^ sum) == (carry_out << 1)
+a - b == c    ->  the same test for c + b == a
+```
+
+Each bit depends on two adjacent positions, leaving only the final
+reduction's logarithmic depth. No carry can affect the result when `sum` is all
+ones, or when `x` or `y` is only the sign bit. These cases become
+`x ^ y == sum`. The full test of a FIFO with `2^(N-1)` entries,
+`write_ptr - read_ptr == 2^(N-1)`, is one example.
+
+The rewrite handles `eq` and `ne` of at least five bits when the comparison is
+the only live use of the sum or difference. It skips comparisons with two
+literal operands, which constant folding solves, and keeps the
+`y == 0 - x` form described below. Each site is estimated as a function of its
+own and must improve area or delay without worsening either. If both sides are
+sums, the first one that qualifies is replaced.
+`sum_equalities_without_carry` counts applications. These estimates precede cut
+rewriting, so small words can still see a tradeoff in the final mapping.
+
 ### Other arithmetic rewrites
 
 - **Sum equal to zero:** `x + y == 0` becomes `y == 0 - x`, exposing a modular

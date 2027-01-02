@@ -65,6 +65,7 @@ pub trait RegionCostEvaluator {
 /// Constant-shift choices compare isolated regions. Priority-result fusion
 /// and low-bit nonzero simplification compare complete functions so their
 /// costs include sharing and fanout outside the rewritten expression.
+/// Sum equality estimates a small function holding only the comparison.
 pub trait AugOptCostEvaluator: RegionCostEvaluator {
     fn estimate_function(&mut self, f: &ir::Fn) -> Result<IrCost, String>;
 }

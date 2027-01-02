@@ -78,6 +78,8 @@ pub struct AugOptRewriteStats {
     pub ne_add_all_ones_to_ne_not: usize,
     /// Signed modular increments compared strictly greater than zero.
     pub signed_increment_positive: usize,
+    /// Equality tests of sums or differences that no longer propagate a carry.
+    pub sum_equalities_without_carry: usize,
     pub ne_shrl_slice_known_one_shift_nonzero: usize,
     pub predicate_hoist_across_select: usize,
     pub umod_distribute_across_select: usize,
@@ -100,6 +102,7 @@ impl AugOptRewriteStats {
             .saturating_add(self.eq_add_zero_to_eq_rhs_sub)
             .saturating_add(self.ne_add_all_ones_to_ne_not)
             .saturating_add(self.signed_increment_positive)
+            .saturating_add(self.sum_equalities_without_carry)
             .saturating_add(self.ne_shrl_slice_known_one_shift_nonzero)
             .saturating_add(self.predicate_hoist_across_select)
             .saturating_add(self.umod_distribute_across_select)
@@ -145,6 +148,9 @@ impl AugOptRewriteStats {
         self.signed_increment_positive = self
             .signed_increment_positive
             .saturating_add(other.signed_increment_positive);
+        self.sum_equalities_without_carry = self
+            .sum_equalities_without_carry
+            .saturating_add(other.sum_equalities_without_carry);
         self.ne_shrl_slice_known_one_shift_nonzero = self
             .ne_shrl_slice_known_one_shift_nonzero
             .saturating_add(other.ne_shrl_slice_known_one_shift_nonzero);
@@ -498,6 +504,12 @@ fn apply_basis_rewrites_to_fn(
     if options.recover_split_adders {
         stats.split_adders_recovered = rewrite_split_adders(&mut cloned);
     }
+    // Recovered additions and the equality normalizations above can expose
+    // more sites, so this follows them.
+    stats.sum_equalities_without_carry =
+        crate::passes::sum_equality::rewrite_with_evaluator(&mut cloned, &mut |function| {
+            evaluator.estimate_function(function)
+        });
     // Candidate construction compacts the graph; run it after all consumers of
     // the original range facts. The next round rebuilds its analysis.
     stats.constant_shift_choices = rewrite_constant_shift_choices_with_evaluator(
