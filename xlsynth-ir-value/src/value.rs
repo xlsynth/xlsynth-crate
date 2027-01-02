@@ -723,7 +723,7 @@ impl IrValue {
     pub fn make_array_typed(element_type: Type, elements: &[IrValue]) -> Result<Self, ValueError> {
         if elements
             .iter()
-            .any(|element| element.type_() != element_type)
+            .any(|element| !element.matches_type(&element_type))
         {
             return Err(ValueError(format!(
                 "array element does not match expected type {element_type}"
@@ -750,7 +750,7 @@ impl IrValue {
             target = &mut Arc::make_mut(&mut array.elements)[index];
         }
         let expected = target.type_();
-        if value.type_() != expected {
+        if !value.matches_type(&expected) {
             return Err(ValueError(format!(
                 "array update value does not match expected type {expected}"
             )));
@@ -889,6 +889,29 @@ impl IrValue {
 
     pub fn signed_min_bits(bit_count: usize) -> Self {
         Self::Bits(IrBits::signed_min_value(bit_count))
+    }
+
+    /// Check the exact structural type without constructing a temporary type
+    /// tree.
+    pub fn matches_type(&self, ty: &Type) -> bool {
+        match (self, ty) {
+            (Self::Token, Type::Token) => true,
+            (Self::Bits(bits), Type::Bits(width)) => bits.bit_count == *width,
+            (Self::Tuple(elements), Type::Tuple(fields)) => {
+                elements.len() == fields.len()
+                    && elements
+                        .iter()
+                        .zip(fields)
+                        .all(|(value, field)| value.matches_type(field))
+            }
+            (Self::Array(array), Type::Array(expected)) => {
+                // IrArray enforces a common element type, even for empty
+                // arrays.
+                array.elements.len() == expected.element_count
+                    && array.element_type == *expected.element_type
+            }
+            _ => false,
+        }
     }
 
     pub fn type_(&self) -> Type {
@@ -1300,6 +1323,32 @@ mod tests {
                 assert!(unsigned_overflow.to_u64().is_err());
             }
         }
+    }
+
+    #[test]
+    fn matches_type_agrees_with_structural_equality() -> Result<(), ValueError> {
+        let empty = IrValue::make_array_typed(Type::Bits(8), &[])?;
+        let values = [
+            IrValue::make_token(),
+            IrValue::make_tuple(&[]),
+            IrValue::make_tuple(&[IrValue::make_token(), empty.clone()]),
+            IrValue::make_tuple(&[IrValue::make_token()]),
+            IrValue::make_ubits(0, 0)?,
+            IrValue::all_ones_bits(129),
+            IrValue::make_array(&[IrValue::make_ubits(8, 0)?])?,
+            IrValue::make_array_typed(Type::Bits(16), &[])?,
+            empty,
+        ];
+        for value in &values {
+            for ty in values.iter().map(IrValue::type_) {
+                assert_eq!(
+                    value.matches_type(&ty),
+                    value.type_() == ty,
+                    "{value:?} vs {ty}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

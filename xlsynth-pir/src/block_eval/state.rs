@@ -122,7 +122,7 @@ impl BlockEvalField {
     /// Validate one port or register without allocating its type on
     /// success.
     pub fn validate(&self, kind: BlockValueKind, value: &IrValue) -> Result<(), BlockEvalError> {
-        if value_matches_type(value, &self.ty) {
+        if value.matches_type(&self.ty) {
             Ok(())
         } else {
             Err(BlockEvalError::ValueType {
@@ -132,28 +132,6 @@ impl BlockEvalField {
                 actual: value.type_(),
             })
         }
-    }
-}
-
-/// Compare the structural type without allocating a temporary type tree.
-fn value_matches_type(value: &IrValue, ty: &Type) -> bool {
-    match (value, ty) {
-        (IrValue::Bits(bits), Type::Bits(width)) => bits.get_bit_count() == *width,
-        (IrValue::Tuple(values), Type::Tuple(fields)) => {
-            values.len() == fields.len()
-                && values
-                    .iter()
-                    .zip(fields)
-                    .all(|(v, ty)| value_matches_type(v, ty))
-        }
-        (IrValue::Array(values), Type::Array(array)) => {
-            // IrArray enforces this element type at construction, including for
-            // empty arrays.
-            values.elements().len() == array.element_count
-                && values.element_type() == array.element_type.as_ref()
-        }
-        (IrValue::Token, Type::Token) => true,
-        _ => false,
     }
 }
 

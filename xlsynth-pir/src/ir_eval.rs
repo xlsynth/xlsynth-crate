@@ -1232,7 +1232,7 @@ pub fn fold_literal_node(graph: &ir::NodeGraph, node: &ir::Node) -> Option<IrVal
         })
         .collect::<Option<OperandValues<'_>>>()?;
     let value = coerce_result(node, eval_pure_if_supported(node, &values)?);
-    (value.type_() == node.ty).then_some(value)
+    value.matches_type(&node.ty).then_some(value)
 }
 
 pub(crate) fn eval_pure_if_supported(n: &ir::Node, operand_values: &[&IrValue]) -> Option<IrValue> {
@@ -1250,102 +1250,6 @@ pub(crate) fn eval_pure_if_supported(n: &ir::Node, operand_values: &[&IrValue]) 
         | ir::NodePayload::AfterAll(_) => None,
         ref payload if is_observable_effect_root(payload) => None,
         _ => Some(eval_pure(n, operand_values)),
-    }
-}
-
-fn observed_type_string_for_expected(expected: &ir::Type, value: &IrValue) -> String {
-    match expected {
-        ir::Type::Bits(_) => match value.as_bits() {
-            Ok(bits) => format!("bits[{}]", bits.get_bit_count()),
-            Err(_) => "<non-bits>".to_string(),
-        },
-        ir::Type::Tuple(member_types) => match value.as_elements() {
-            Ok(elements) => {
-                let mut parts: Vec<String> = Vec::with_capacity(elements.len());
-                for (i, elem) in elements.iter().enumerate() {
-                    // If we have fewer expected entries than elements, just
-                    // reuse last expected kind.
-                    let ety = member_types
-                        .get(i)
-                        .unwrap_or_else(|| member_types.last().unwrap());
-                    parts.push(observed_type_string_for_expected(ety, elem));
-                }
-                format!("({})", parts.join(", "))
-            }
-            Err(_) => "(<non-composite>)".to_string(),
-        },
-        ir::Type::Array(arr) => match value.as_elements() {
-            Ok(elements) => {
-                let count = elements.len();
-                if count == 0 {
-                    format!(
-                        "{}[0]",
-                        observed_type_string_for_expected(&arr.element_type, value)
-                    )
-                } else {
-                    let elem_ty =
-                        observed_type_string_for_expected(&arr.element_type, &elements[0]);
-                    format!("{}[{}]", elem_ty, count)
-                }
-            }
-            Err(_) => format!(
-                "{}[?]",
-                observed_type_string_for_expected(&arr.element_type, value)
-            ),
-        },
-        ir::Type::Token => "token".to_string(),
-    }
-}
-
-fn assert_value_conforms_to_type(expected: &ir::Type, value: &IrValue, node: &ir::Node) {
-    match expected {
-        ir::Type::Bits(width) => {
-            let bits = value
-                .as_bits()
-                .expect("expected bits value to conform to bits type");
-            let got_w = bits.get_bit_count();
-            assert!(
-                got_w == *width,
-                "type mismatch at node id={}: expected={}, observed={}",
-                node.text_id,
-                expected,
-                format!("bits[{}]", got_w)
-            );
-        }
-        ir::Type::Tuple(member_types) => {
-            let elements = value
-                .as_elements()
-                .expect("expected tuple value to have elements");
-            assert!(
-                elements.len() == member_types.len(),
-                "type mismatch at node id={}: expected={}, observed={}",
-                node.text_id,
-                expected,
-                observed_type_string_for_expected(expected, value)
-            );
-            for (mt, elem) in member_types.iter().zip(elements) {
-                assert_value_conforms_to_type(mt, elem, node);
-            }
-        }
-        ir::Type::Array(arr) => {
-            let elements = value
-                .as_elements()
-                .expect("expected array value to have elements");
-            assert!(
-                elements.len() == arr.element_count,
-                "type mismatch at node id={}: expected={}, observed={}",
-                node.text_id,
-                expected,
-                observed_type_string_for_expected(expected, value)
-            );
-            for elem in elements {
-                assert_value_conforms_to_type(&arr.element_type, elem, node);
-            }
-        }
-        ir::Type::Token => {
-            // We construct tokens explicitly in this interpreter; no runtime
-            // tag to check here.
-        }
     }
 }
 
@@ -2546,9 +2450,13 @@ fn eval_graph<'a, 'ir>(
             }
         };
         let coerced = coerce_result(node, value);
-        // Verify the computed value conforms to the node's annotated type,
-        // include node context.
-        assert_value_conforms_to_type(&node.ty, &coerced, node);
+        assert!(
+            coerced.matches_type(&node.ty),
+            "type mismatch at node id={}: expected={}, observed={}",
+            node.text_id,
+            node.ty,
+            coerced.type_()
+        );
         if let Some(observer) = observer.as_deref_mut() {
             let is_param = matches!(node.payload, ir::NodePayload::Param);
             let is_nil = matches!(node.payload, ir::NodePayload::Nil);
@@ -2756,6 +2664,20 @@ fn f(x: bits[{width}] id=1, y: bits[{width}] id=2) -> bits[{width}] {{
 }}
 "#
         )
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "type mismatch at node id=37: expected=bits[8][1], observed=(bits[8])"
+    )]
+    fn eval_rejects_tuple_for_array_with_the_same_elements() {
+        let source = r#"package test
+fn f(x: bits[8][1] id=37) -> bits[8][1] {
+  ret y: bits[8][1] = identity(x, id=38)
+}"#;
+        let pkg = Parser::new(source).parse_and_validate_package().unwrap();
+        let arg = IrValue::make_tuple(&[IrValue::make_ubits(8, 0).unwrap()]);
+        let _ = eval_fn(pkg.get_fn("f").unwrap(), &[arg]);
     }
 
     #[test]
