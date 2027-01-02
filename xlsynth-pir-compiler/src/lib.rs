@@ -28,7 +28,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ptr;
 
 use call_abi::{
-    BufferRequirements, CallAbi, CallAbiBuilder, EntryBuffers, NativeCallAbi, OutputDestination,
+    BufferRequirements, CallAbi, CallAbiBuilder, ChildRegisterPointers, EntryBuffers,
+    NativeCallAbi, OutputDestination,
 };
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -2695,18 +2696,16 @@ fn lower_function(
         let op = function.op(*node_ref);
         if let Some(call) = Call::for_op(op) {
             let callee = &planned.plans[call.target];
-            let mut banks = Vec::new();
-            let mut child_next = None;
+            let mut registers = ChildRegisterPointers::default();
             let mut child_base = None;
             if let Some(instance) = call.instance {
-                if !instance.registers.is_empty() {
-                    banks = plan.abi.child_banks(builder, entry, instance, pointer_type);
-                    child_next = Some(pointer_at_offset(
-                        builder,
-                        next_state.expect("stateful parent"),
-                        instance.current_offset,
-                    ));
-                }
+                registers = plan.abi.emit_child_register_pointers(
+                    builder,
+                    entry,
+                    instance,
+                    next_state,
+                    pointer_type,
+                );
                 if callee.abi.native().takes_event_base() {
                     let caller = function.block().expect("retained instance");
                     let offset = caller.events.child_offset(instance.instance);
@@ -2724,11 +2723,10 @@ fn lower_function(
                     function,
                     *node_ref,
                     &call,
-                    &banks,
+                    registers,
                     maps.get(node_ref),
                     &values,
                     &NativeValueLayout::from_type(op.ty())?,
-                    child_next,
                     child_base,
                     scratch_pointer,
                     execution_context,
@@ -2741,11 +2739,10 @@ fn lower_function(
                     builder,
                     function_targets[call.target],
                     call.inputs,
-                    &banks,
+                    registers,
                     &mut values,
                     scratch_plan.call_sites.get(node_ref),
                     scratch_pointer,
-                    child_next,
                     execution_context,
                     child_base,
                     config,
@@ -3957,11 +3954,10 @@ fn lower_call(
     function: &FusedGraph<'_>,
     node_ref: NodeRef,
     call: &Call<'_>,
-    banks: &[Value],
+    registers: ChildRegisterPointers,
     kernel: Option<&batch::Kernel>,
     values: &[Option<ComputedValue>],
     result_layout: &NativeValueLayout,
-    next_state: Option<Value>,
     event_base: Option<Value>,
     scratch_pointer: Value,
     execution_context: Value,
@@ -4014,7 +4010,7 @@ fn lower_call(
                 (index * std::mem::size_of::<*const u8>()) as i32,
             );
         }
-        for (i, &pointer) in banks.iter().enumerate() {
+        for (i, pointer) in registers.inputs().enumerate() {
             builder.ins().store(
                 MemFlags::new(),
                 pointer,
@@ -4031,7 +4027,7 @@ fn lower_call(
                     output_pointer,
                     scratch_pointer,
                     execution_context,
-                    next_state,
+                    next_state: registers.next_state,
                     event_base,
                 },
             )

@@ -19,6 +19,21 @@ use crate::{
     scalar_value_for, zero_sized_computed_value,
 };
 
+/// Register pointers for one child call. Stateless calls need none.
+#[derive(Default)]
+pub(crate) struct ChildRegisterPointers {
+    in_place: Option<Value>,
+    current: Option<Value>,
+    pub next_state: Option<Value>,
+}
+
+impl ChildRegisterPointers {
+    /// State inputs follow the ports. Next state is a hidden argument.
+    pub fn inputs(&self) -> impl Iterator<Item = Value> {
+        self.in_place.into_iter().chain(self.current)
+    }
+}
+
 impl CallAbi {
     /// Resolve a block result or register write to its destination. Direct
     /// returns use the same unused address as other unbuffered scalars.
@@ -96,15 +111,18 @@ impl CallAbi {
         }
     }
 
-    /// Pass the child's subregions in ABI order. An all-in-place child
-    /// still has an empty current bank in the stateful calling convention.
-    pub(crate) fn child_banks(
+    /// Address the child's register storage within the parent's buffers.
+    pub(crate) fn emit_child_register_pointers(
         &self,
         builder: &mut FunctionBuilder<'_>,
         entry: Block,
         call: &block::BlockCall,
+        next_state: Option<Value>,
         pointer_type: Type,
-    ) -> Vec<Value> {
+    ) -> ChildRegisterPointers {
+        if call.registers.is_empty() {
+            return ChildRegisterPointers::default();
+        }
         let CallAbi::Block(abi) = self else {
             unreachable!("retained child outside a block")
         };
@@ -116,18 +134,27 @@ impl CallAbi {
                 RegisterStorage::InPlace { current, .. } => in_place = Some(current),
             }
         }
-        let mut banks = Vec::with_capacity(2);
-        if let Some(source) = in_place {
+        let in_place = in_place.map(|source| {
             let base = Self::input_pointer(builder, entry, source, pointer_type);
-            banks.push(pointer_at_offset(builder, base, call.in_place_offset));
-        }
-        banks.push(if let Some(source) = ordinary {
+            pointer_at_offset(builder, base, call.in_place_offset)
+        });
+        // An all-in-place child still takes empty current and next buffers.
+        let current = if let Some(source) = ordinary {
             let base = Self::input_pointer(builder, entry, source, pointer_type);
             pointer_at_offset(builder, base, call.current_offset)
         } else {
             builder.ins().iconst(pointer_type, 0)
-        });
-        banks
+        };
+        let next = pointer_at_offset(
+            builder,
+            next_state.expect("stateful parent"),
+            call.current_offset,
+        );
+        ChildRegisterPointers {
+            in_place,
+            current: Some(current),
+            next_state: Some(next),
+        }
     }
 }
 
@@ -199,11 +226,10 @@ impl PlannedFunction<'_> {
         builder: &mut FunctionBuilder<'_>,
         target: FuncRef,
         operands: &[NodeRef],
-        banks: &[Value],
+        registers: ChildRegisterPointers,
         values: &mut [Option<ComputedValue>],
         site: Option<&CallScratchPlan>,
         scratch: Value,
-        next_state: Option<Value>,
         execution_context: Value,
         event_base: Option<Value>,
         config: TargetFrontendConfig,
@@ -211,7 +237,7 @@ impl PlannedFunction<'_> {
         let native = self.abi.native();
         debug_assert!(!native.uses_pointer_table());
         let layouts = &self.param_layouts;
-        if operands.len() + banks.len() != layouts.len() {
+        if operands.len() + registers.inputs().count() != layouts.len() {
             return Err(CompilerError::InvalidFunction(
                 "internal call argument count mismatch".into(),
             ));
@@ -243,7 +269,7 @@ impl PlannedFunction<'_> {
             };
             args.push(value);
         }
-        args.extend_from_slice(banks);
+        args.extend(registers.inputs());
         let output = if self.abi.uses_result_buffer() {
             let pointer = match site.and_then(|s| s.output_offset) {
                 Some(offset) => pointer_at_offset(builder, scratch, offset),
@@ -268,7 +294,7 @@ impl PlannedFunction<'_> {
                 output_pointer: output.unwrap_or(scratch),
                 scratch_pointer: scratch,
                 execution_context,
-                next_state,
+                next_state: registers.next_state,
                 event_base,
             },
         );
