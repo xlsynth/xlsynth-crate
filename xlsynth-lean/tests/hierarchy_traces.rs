@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Compare the hierarchical Lean models with the libxls JIT executing PIR's
-//! independently flattened cycle function. PIR applies the sampled reset and
-//! write controls. The explicit trace below also checks those decisions.
+//! flattened block transition. An explicit trace also checks the sampled
+//! outputs, reset and write controls independently of both implementations.
 #![cfg(feature = "lean-tests")]
 
 use std::{collections::BTreeMap, fs, time::Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result};
 use xlsynth::{IrFunctionJit, IrPackage};
 use xlsynth_lean::{BlockCycleResult, LeanEvaluator, block};
 use xlsynth_pir::{
     IrValue,
-    block_eval::{BlockEvalPlan, RegisterInit},
+    block_inline::{extract_modeled_block_hierarchy, hierarchy_registers},
+    block_transition::lower_block_transition,
+    call_graph::package_with_reachable_callees,
     ir::{Block, Package},
     ir_parser::Parser,
     libxls_bridge::{value_from_libxls, value_to_libxls},
@@ -33,42 +35,40 @@ fn compare_trace(
     inputs: &[Vec<IrValue>],
     check: impl Fn(usize, &BlockCycleResult, &[String]),
 ) -> Result<()> {
-    let plan = BlockEvalPlan::prepare(package, &graph.name)?;
-    let mut state = plan.initial_state(RegisterInit::Supplied(initial.to_vec()))?;
-    let xls = IrPackage::parse_ir(&format!("package projected\n\n{}", plan.function()), None)?;
-    let jit = IrFunctionJit::new(&xls.get_function(&plan.function().name)?)?;
+    let transition = lower_block_transition(package, &graph.name).map_err(Error::msg)?;
+    // Lean lists local registers first, then each child subtree in declaration
+    // order. Check that the JIT's flat state uses those same slots.
+    let hierarchy = extract_modeled_block_hierarchy(package, &graph.name).map_err(Error::msg)?;
+    let registers = hierarchy_registers(&hierarchy).map_err(Error::msg)?;
+    assert_eq!(transition.registers.len(), registers.len());
+    for (flat, local) in transition.registers.iter().zip(&registers) {
+        assert_eq!((&flat.name, &flat.ty), (&local.name, &local.ty));
+    }
+    let function = &transition.function;
+    let reference = package_with_reachable_callees(package, function).map_err(Error::msg)?;
+    let xls = IrPackage::parse_ir(&reference.to_string(), None)?;
+    let jit = IrFunctionJit::new(&xls.get_function(&function.name)?)?;
+    let mut state = initial.to_vec();
     let trace = evaluator.eval_block_trace(package, graph, initial, inputs)?;
     assert_eq!(trace.len(), inputs.len());
     for (edge, (input, got)) in inputs.iter().zip(&trace).enumerate() {
         let args = input
             .iter()
-            .chain(state.values())
+            .chain(&state)
             .map(value_to_libxls)
             .collect::<Result<Vec<_>, _>>()?;
         let mut run = jit.run(&args)?;
-        let samples = value_from_libxls(&run.value, &plan.function().ret_ty)?;
-        let cycle = plan.resolve_cycle_result(&state, samples, Default::default())?;
-        for (layout, actual, expected) in [
-            (
-                plan.outputs(),
-                got.outputs.as_slice(),
-                cycle.outputs.as_slice(),
-            ),
-            (
-                plan.registers(),
-                got.next_state.as_slice(),
-                cycle.next_state.values(),
-            ),
-        ] {
-            assert_eq!(layout.len(), actual.len());
-            assert_eq!(layout.len(), expected.len());
-            for ((field, a), b) in layout.iter().zip(actual).zip(expected) {
-                assert_eq!(a, b, "{} edge {edge}, {}", graph.name, field.name);
-            }
-        }
+        let result = value_from_libxls(&run.value, &function.ret_ty)?;
+        let (outputs, next_state) = result.as_elements()?.split_at(transition.outputs.len());
+        assert_eq!(got.outputs, outputs, "{} edge {edge} outputs", graph.name);
+        assert_eq!(
+            got.next_state, next_state,
+            "{} edge {edge} registers",
+            graph.name
+        );
         run.assert_messages.sort();
         check(edge, got, &run.assert_messages);
-        state = cycle.next_state;
+        state.clone_from_slice(next_state);
     }
     Ok(())
 }
@@ -87,28 +87,32 @@ fn reset_enable_and_unused_descendants_follow_their_own_wires() -> Result<()> {
     let graph = package.get_top_block().unwrap();
     let word = |n| IrValue::make_ubits(4, n).unwrap();
     let initial = [15, 4, 7, 9].map(word);
-    // west_n, east_n, west_en, east_en, count
+    // rst_n, west_en, east_en, count
     let inputs = [
-        [1, 1, 1, 1, 0], // Swap.
-        [0, 1, 1, 0, 1], // West resets despite enable, east holds.
-        [1, 0, 1, 0, 0], // East resets while disabled, west gets old east.
-        [1, 1, 1, 0, 1], // West increments and wraps to zero.
-        [1, 1, 1, 1, 1],
-        [1, 1, 1, 1, 0],
-        [1, 1, 1, 0, 1],
-        [1, 1, 0, 0, 0],
+        [1, 1, 1, 0], // Swap.
+        [1, 1, 0, 0], // East holds while west copies it.
+        [1, 1, 0, 1], // West increments and wraps to zero.
+        [1, 1, 1, 1], // East captures zero.
+        [1, 1, 1, 0], // Swap zero back to west.
+        [1, 1, 0, 1],
+        [1, 1, 0, 1],
+        [1, 1, 0, 1],
+        [0, 1, 0, 1], // Reset overrides both a write and a hold.
+        [1, 0, 0, 0], // Observe the reset values and unreset monitors.
     ]
     .map(|pins| pins.map(|x| IrValue::bool(x != 0)).to_vec());
     // Old west/east outputs and new west, west.monitor, east, east.monitor.
     let expected = [
         ([15, 7], [7, 15, 15, 7]),
-        ([7, 15], [2, 7, 15, 15]),
-        ([2, 15], [15, 2, 2, 15]),
-        ([15, 2], [0, 15, 2, 2]),
-        ([0, 2], [1, 0, 0, 2]),
+        ([7, 15], [15, 7, 15, 15]),
+        ([15, 15], [0, 15, 15, 15]),
+        ([0, 15], [1, 0, 0, 15]),
         ([1, 0], [0, 1, 1, 0]),
         ([0, 1], [1, 0, 1, 1]),
-        ([1, 1], [1, 1, 1, 1]),
+        ([1, 1], [2, 1, 1, 1]),
+        ([2, 1], [3, 2, 1, 1]),
+        ([3, 1], [2, 3, 2, 1]),
+        ([2, 2], [2, 2, 2, 2]),
     ];
     assert_eq!(inputs.len(), expected.len());
     compare_trace(
@@ -122,22 +126,23 @@ fn reset_enable_and_unused_descendants_follow_their_own_wires() -> Result<()> {
             assert_eq!(got.outputs, old.map(word), "edge {edge}");
             assert_eq!(got.next_state, new.map(word), "edge {edge}");
             let checks = BTreeMap::from([
-                (vec!["check".into()], edge != 7),
+                (vec!["check".into()], !matches!(edge, 2 | 6 | 9)),
                 (
                     vec!["west".into(), "monitor".into(), "assert.6".into()],
-                    !matches!(edge, 5 | 7),
+                    !matches!(edge, 4 | 6),
                 ),
                 (
                     vec!["east".into(), "monitor".into(), "assert.6".into()],
-                    edge != 6,
+                    edge != 5,
                 ),
             ]);
             assert_eq!(got.assertions, checks, "edge {edge}");
             // XLS identifies failures by message. The exact Lean sites above
             // also distinguish the two instances of the same monitor.
             let expected_messages: &[&str] = match edge {
-                5 | 6 => &["zero sample"],
-                7 => &["equal cells", "zero sample"],
+                2 | 9 => &["equal cells"],
+                4 | 5 => &["zero sample"],
+                6 => &["equal cells", "zero sample"],
                 _ => &[],
             };
             assert_eq!(messages, expected_messages, "edge {edge}");
@@ -220,7 +225,7 @@ fn wired_inverters_swap_and_counter_match_the_xls_jit() -> Result<()> {
 }
 
 // An unused grandchild alone can fail the parent's aggregate condition.
-// Forcing the declared parent reset changes only the west reset input.
+// The parent reset reaches both cells for any combination of enables.
 #[test]
 fn repeated_cells_share_models_and_retain_every_assertion() -> Result<()> {
     let package = Parser::new(PAIR).parse_and_validate_package()?;
@@ -250,7 +255,7 @@ open XlsRaw.Pair
 def state (prev : BitVec 4) : State :=
   { west := { q := 1, monitor := { prev } },
     east := { q := 0, monitor := { prev := 2 } } }
-def pins : Input := { west_n := 1, east_n := 1, west_en := 1, east_en := 1, count := 0 }
+def pins : Input := { rst_n := 1, west_en := 1, east_en := 1, count := 0 }
 
 example : assertionsHold (state 3) pins := by
   unfold assertionsHold checksHold XlsRaw.Cell.checksHold XlsRaw.Monitor.checksHold
@@ -265,8 +270,10 @@ example : ¬ assertionsHold { state 3 with east := { q := 0, monitor := { prev :
 example : ¬ assertionsHold { state 3 with east := { q := 1, monitor := { prev := 2 } } } pins := by
   unfold assertionsHold checksHold XlsRaw.Cell.checksHold XlsRaw.Monitor.checksHold
   decide
-example : (reset (state 3) pins).next.west.q = 2 ∧
-    (reset (state 3) pins).next.east.q = 1 := ⟨rfl, rfl⟩
+example (q : State) (x : Input) :
+    (reset q x).next.west.q = 2 ∧ (reset q x).next.east.q = 2 ∧
+    (reset q x).next.west.monitor.prev = q.west.q ∧
+    (reset q x).next.east.monitor.prev = q.east.q := ⟨rfl, rfl, rfl, rfl⟩
 "#,
     )?;
     block_project::compile_project(root.path(), [client])

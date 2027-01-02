@@ -29,13 +29,12 @@ block Cell(clk: clock, rst_n: bits[1], en: bits[1], d: bits[4], out: bits[4]) {
   out: () = output_port(old, name=out, id=15)
 }
 
-top block Pair(clk: clock, west_n: bits[1], east_n: bits[1], west_en: bits[1], east_en: bits[1],
+top block Pair(clk: clock, rst_n: bits[1], west_en: bits[1], east_en: bits[1],
                count: bits[1], left: bits[4], right: bits[4]) {
-  #![reset(port="west_n", asynchronous=false, active_low=true)]
+  #![reset(port="rst_n", asynchronous=false, active_low=true)]
   instantiation west(block=Cell, kind=block)
   instantiation east(block=Cell, kind=block)
-  west_n: bits[1] = input_port(name=west_n, id=16)
-  east_n: bits[1] = input_port(name=east_n, id=17)
+  rst_n: bits[1] = input_port(name=rst_n, id=16)
   west_en: bits[1] = input_port(name=west_en, id=18)
   east_en: bits[1] = input_port(name=east_en, id=19)
   count: bits[1] = input_port(name=count, id=20)
@@ -44,10 +43,10 @@ top block Pair(clk: clock, west_n: bits[1], east_n: bits[1], west_en: bits[1], e
   one: bits[4] = literal(value=1, id=23)
   inc: bits[4] = add(a, one, id=24)
   d: bits[4] = sel(count, cases=[b, inc], id=25)
-  wr: () = instantiation_input(west_n, instantiation=west, port_name=rst_n, id=26)
+  wr: () = instantiation_input(rst_n, instantiation=west, port_name=rst_n, id=26)
   we: () = instantiation_input(west_en, instantiation=west, port_name=en, id=27)
   wd: () = instantiation_input(d, instantiation=west, port_name=d, id=28)
-  er: () = instantiation_input(east_n, instantiation=east, port_name=rst_n, id=29)
+  er: () = instantiation_input(rst_n, instantiation=east, port_name=rst_n, id=29)
   ee: () = instantiation_input(east_en, instantiation=east, port_name=en, id=30)
   ed: () = instantiation_input(a, instantiation=east, port_name=d, id=31)
   distinct: bits[1] = ne(a, b, id=32)
