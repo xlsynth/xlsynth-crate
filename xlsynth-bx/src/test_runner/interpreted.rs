@@ -12,7 +12,7 @@ use xlsynth_pir::ir::{Block, Package, Register};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 
-use super::backends::{BlockDrives, ConcreteCircuit};
+use super::backends::{BlockDrives, BlockSimulationBackend};
 use super::trial_hierarchy::check_layout;
 use super::{
     BlockSimulation, ExecutionError, Observed, check_evaluation_layouts, check_ir_assertions,
@@ -50,7 +50,7 @@ impl<'a> BlockInterpreterSimulation<'a> {
     }
 }
 
-impl ConcreteCircuit for BlockInterpreterSimulation<'_> {
+impl BlockSimulationBackend for BlockInterpreterSimulation<'_> {
     fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String> {
         let values = self
             .registers

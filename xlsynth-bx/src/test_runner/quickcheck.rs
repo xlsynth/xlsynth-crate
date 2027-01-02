@@ -14,7 +14,7 @@ use xlsynth_pir::ir::{Fn, Package, Register, Type as IrType};
 use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 use xlsynth_pir::{IrBits, IrValue};
 
-use super::backends::{Concrete, ConcreteCircuit};
+use super::backends::{BlockSimulationBackend, BlockSimulationRunner};
 use super::interpreted::BlockInterpreterSimulation;
 use super::simulation::BlockRtlSimulation;
 use super::trial_hierarchy::TrialHierarchy;
@@ -267,7 +267,7 @@ impl<'a> Trial<'a> {
 
     fn execute_concrete(
         &self,
-        circuit: &mut Concrete<'_>,
+        circuit: &mut BlockSimulationRunner<'_>,
         trace: Option<&mut TrialTrace>,
     ) -> Result<(), Failure> {
         circuit

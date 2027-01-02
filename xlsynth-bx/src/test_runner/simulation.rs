@@ -359,7 +359,7 @@ fn unpack_sample(kind: &str, name: &str, ty: &Type, value: &Value4) -> Result<Ob
     ir_value_from_lsb0_bits_with_layout(ty, &bits).map(Observed::Known)
 }
 
-impl super::backends::ConcreteCircuit for BlockRtlSimulation {
+impl super::backends::BlockSimulationBackend for BlockRtlSimulation {
     fn name(&self) -> &'static str {
         "Vastly"
     }

@@ -11,7 +11,7 @@ use xlsynth_pir::ir::{Block, Package, Register};
 use xlsynth_pir_compiler::ExecutionOptions;
 use xlsynth_pir_compiler::block::{BlockContinuation, CompiledBlock, CompiledBlockError};
 
-use super::backends::{BlockDrives, ConcreteCircuit};
+use super::backends::{BlockDrives, BlockSimulationBackend};
 use super::trial_hierarchy::check_layout;
 use super::{BlockSimulation, ExecutionError, Observed};
 
@@ -67,7 +67,7 @@ impl<'a> BlockJitSimulation<'a> {
     }
 }
 
-impl ConcreteCircuit for BlockJitSimulation<'_> {
+impl BlockSimulationBackend for BlockJitSimulation<'_> {
     /// Reuse the JIT and native buffers, replacing every register and drive.
     fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String> {
         let values = self

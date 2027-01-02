@@ -131,7 +131,7 @@ impl BlockDrives {
 }
 
 /// A simulator that can be restarted from concrete register values.
-pub(super) trait ConcreteCircuit: BlockSimulation {
+pub(super) trait BlockSimulationBackend: BlockSimulation {
     /// Return the backend name used in cross-check diagnostics.
     fn name(&self) -> &'static str;
 
@@ -155,12 +155,12 @@ pub(super) trait ConcreteCircuit: BlockSimulation {
 
 /// Executes one simulator, optionally checking observations and edges against
 /// another. Without a peer, no state snapshots are taken.
-pub(super) struct Concrete<'a> {
-    primary: Box<dyn ConcreteCircuit + 'a>,
-    peer: Option<Box<dyn ConcreteCircuit + 'a>>,
+pub(super) struct BlockSimulationRunner<'a> {
+    primary: Box<dyn BlockSimulationBackend + 'a>,
+    peer: Option<Box<dyn BlockSimulationBackend + 'a>>,
 }
 
-impl<'a> Concrete<'a> {
+impl<'a> BlockSimulationRunner<'a> {
     pub(super) fn new(
         package: &'a Package,
         registers: &'a [Register],
@@ -170,7 +170,7 @@ impl<'a> Concrete<'a> {
         let block = package
             .get_top_block()
             .ok_or("missing clocked test block")?;
-        let make = |backend| -> Result<Box<dyn ConcreteCircuit + 'a>, String> {
+        let make = |backend| -> Result<Box<dyn BlockSimulationBackend + 'a>, String> {
             match (backend, compiled) {
                 (BlockBackend::Cranelift, Some(code)) => Ok(Box::new(
                     native::BlockJitSimulation::new(code, block, registers)?,
@@ -209,7 +209,7 @@ impl<'a> Concrete<'a> {
     }
 }
 
-impl BlockSimulation for Concrete<'_> {
+impl BlockSimulation for BlockSimulationRunner<'_> {
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
         self.primary.drive(name, value)?;
         if let Some(peer) = &mut self.peer {
@@ -355,7 +355,7 @@ mod tests {
         let one = IrValue::make_ubits(8, 1).map_err(|e| e.to_string())?;
         pir.reset_trial(&BTreeMap::from([("q".to_owned(), zero)]))?;
         rtl.reset_trial(Some(&BTreeMap::from([("q".to_owned(), one)])))?;
-        let mut circuit = Concrete {
+        let mut circuit = BlockSimulationRunner {
             primary: Box::new(pir),
             peer: Some(Box::new(rtl)),
         };
