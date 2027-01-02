@@ -210,6 +210,49 @@ top block dut(clk: clock, row: bits[1], full: bits[1], value: bits[8][2], y: bit
     Ok(())
 }
 
+/// The only consumer of the borrowed row is a register write. Capture it
+/// before updating the same row, regardless of the order in the PIR.
+#[test]
+fn capture_wide_row_before_in_place_update() -> Result<(), Box<dyn std::error::Error>> {
+    let read = "row: bits[129] = array_index(old, indices=[i], id=5)";
+    let update = "next: bits[129][2] = array_update(old, d, indices=[i], id=6)";
+    for (first, second) in [(update, read), (read, update)] {
+        let ir = format!(
+            r#"package capture
+top block dut(clk: clock, i: bits[1], d: bits[129], out: bits[129]) {{
+  reg mem(bits[129][2])
+  reg captured(bits[129])
+  i: bits[1] = input_port(name=i, id=1)
+  d: bits[129] = input_port(name=d, id=2)
+  old: bits[129][2] = register_read(register=mem, id=3)
+  prior: bits[129] = register_read(register=captured, id=4)
+  {first}
+  {second}
+  write: () = register_write(next, register=mem, id=7)
+  save: () = register_write(row, register=captured, id=8)
+  out: () = output_port(prior, name=out, id=9)
+}}"#
+        );
+        let package = Parser::new(&ir).parse_and_validate_package()?;
+        let code = CompiledBlock::compile(&package, "dut")?;
+        assert_eq!(code.storage.in_place, [true, false], "{first}");
+        assert_eq!(code.compiler.scratch_byte_count(), 0);
+        let oracle = BlockEvaluator::prepare(&package, "dut")?;
+        let init = RegisterInit::Random { seed: 29 };
+        let mut state = oracle.initial_state(init.clone())?;
+        let mut sim = code.new_continuation(init)?;
+        for (i, d) in [(true, 17), (true, 23), (false, 39)] {
+            let inputs = [IrValue::bool(i), IrValue::make_ubits(129, d)?];
+            let expected = oracle.step(&state, &inputs)?;
+            sim.tick(&inputs)?;
+            assert_eq!(sim.output(0)?, expected.outputs[0]);
+            state = expected.next_state;
+            assert_eq!(sim.snapshot()?.values(), state.values());
+        }
+    }
+    Ok(())
+}
+
 /// A disabled second writer must not force a scratch copy of the old array.
 #[test]
 fn explicit_hold_port_uses_no_array_scratch() -> Result<(), Box<dyn std::error::Error>> {
@@ -370,6 +413,55 @@ top block dut(clk: clock, clear: bits[1], enable: bits[1], index: bits[2], data:
         assert_eq!(sim.output(1)?, expected.outputs[1]);
         state = expected.next_state;
         assert_eq!(sim.snapshot()?.values(), state.values());
+    }
+    Ok(())
+}
+
+/// Both arms die at the select. Only a's next value includes a partial
+/// write, even when b also captures the intermediate select.
+#[test]
+fn select_reuses_the_destination_register() -> Result<(), Box<dyn std::error::Error>> {
+    for (arms, other) in [
+        ("a, b", "fresh"),
+        ("b, a", "fresh"),
+        ("a, b", "base"),
+        ("b, a", "base"),
+    ] {
+        let ir = format!(
+            r#"package selected
+top block dut(clk: clock, p: bits[1], i: bits[2], d: bits[8], fresh: bits[8][4]) {{
+  reg ra(bits[8][4])
+  reg rb(bits[8][4])
+  p: bits[1] = input_port(name=p, id=1)
+  i: bits[2] = input_port(name=i, id=2)
+  d: bits[8] = input_port(name=d, id=3)
+  fresh: bits[8][4] = input_port(name=fresh, id=4)
+  a: bits[8][4] = register_read(register=ra, id=5)
+  b: bits[8][4] = register_read(register=rb, id=6)
+  base: bits[8][4] = sel(p, cases=[{arms}], id=7)
+  next: bits[8][4] = array_update(base, d, indices=[i], id=8)
+  wa: () = register_write(next, register=ra, id=9)
+  wb: () = register_write({other}, register=rb, id=10)
+}}"#
+        );
+        let package = Parser::new(&ir).parse_and_validate_package()?;
+        let code = CompiledBlock::compile(&package, "dut")?;
+        assert_eq!(code.storage.in_place, [true, false], "{arms}, rb={other}");
+        let oracle = BlockEvaluator::prepare(&package, "dut")?;
+        let init = RegisterInit::Random { seed: 17 };
+        let mut state = oracle.initial_state(init.clone())?;
+        let mut sim = code.new_continuation(init)?;
+        for p in [false, true, false] {
+            let inputs = [
+                IrValue::bool(p),
+                IrValue::make_ubits(2, 2)?,
+                IrValue::make_ubits(8, 42)?,
+                IrValue::parse_typed("[bits[8]:1, bits[8]:2, bits[8]:3, bits[8]:4]")?,
+            ];
+            state = oracle.step(&state, &inputs)?.next_state;
+            sim.tick(&inputs)?;
+            assert_eq!(sim.snapshot()?.values(), state.values());
+        }
     }
     Ok(())
 }

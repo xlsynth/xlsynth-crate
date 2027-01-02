@@ -113,7 +113,28 @@ struct RegisterVersion {
 pub(super) struct RegisterChains(Vec<Option<RegisterVersion>>);
 
 impl RegisterChains {
+    /// For `a = update(sel(p, a, b), ...)`, prefer a even if both arms die
+    /// at the select. This is a preference only. Bind checks the entire chain.
     pub fn find(graph: &FusedGraph<'_>, order: &[NodeRef], live: &Liveness) -> Self {
+        // Follow last uses backwards from each register result. A later
+        // update takes precedence over a store of the intermediate select.
+        let mut destination = vec![None; graph.len()];
+        for &result in graph.register_candidates.values() {
+            destination[result.index] = Some((result, false));
+        }
+        for (pos, &n) in order.iter().enumerate().rev() {
+            let Some((result, partial)) = destination[n.index] else {
+                continue;
+            };
+            let op = graph.op(n);
+            if let Some(source) = dying_source(op, pos, &live.last, Some) {
+                destination[source.index] = Some((result, true));
+            }
+            for source in live.overwrite_sources(op, pos) {
+                destination[source.index] = Some((result, partial));
+            }
+        }
+
         let mut versions = vec![None; graph.len()];
         for (pos, &n) in order.iter().enumerate() {
             let op = graph.op(n);
@@ -138,7 +159,14 @@ impl RegisterChains {
                             ..v
                         })
                     })
-                    .max_by_key(|v| v.has_partial_write)
+                    .max_by_key(|v| {
+                        let completes_chain =
+                            destination[n.index].is_some_and(|(result, partial)| {
+                                (partial || v.has_partial_write)
+                                    && graph.register_candidates[&v.origin] == result
+                            });
+                        (completes_chain, v.has_partial_write)
+                    })
             };
         }
         Self(versions)

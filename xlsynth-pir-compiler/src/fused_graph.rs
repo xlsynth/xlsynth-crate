@@ -4,7 +4,7 @@
 //! fused operation occupies the node ID of its result. Its inputs are
 //! ancestors of that result, so PIR order is still a valid initial order.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use xlsynth_pir::ir::{self, Binop, Node, NodePayload, NodeRef, Type, Unop};
 use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
@@ -187,7 +187,8 @@ pub(super) struct FusedGraph<'a> {
     body: Body<'a>,
     // No per-node storage is needed until the first fusion.
     writes: Arc<[Option<Box<ConditionalUpdate>>]>,
-    pub candidates: HashSet<NodeRef>,
+    /// Map each register eligible for reuse to its logical next value.
+    pub register_candidates: HashMap<NodeRef, NodeRef>,
 }
 
 impl<'a> FusedGraph<'a> {
@@ -241,7 +242,7 @@ impl<'a> FusedGraph<'a> {
         let graph = Self {
             body,
             writes: writes.into(),
-            candidates: HashSet::new(),
+            register_candidates: HashMap::new(),
         };
         // Only drop absorbed intermediate values if every use disappeared.
         if graph.has_fusions() {
@@ -273,12 +274,12 @@ impl<'a> FusedGraph<'a> {
         Self {
             body: Body::Block(block),
             writes: schedule.writes.clone(),
-            candidates: HashSet::new(),
+            register_candidates: HashMap::new(),
         }
     }
 
     pub fn is_register_candidate(&self, n: NodeRef) -> bool {
-        self.candidates.contains(&n)
+        self.register_candidates.contains_key(&n)
     }
 
     pub fn len(&self) -> usize {

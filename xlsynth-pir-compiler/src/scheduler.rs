@@ -51,6 +51,7 @@ struct Node {
     scalar_gain: isize,
     scalar_operands: usize,
     reads: Vec<usize>,
+    register_result: bool,
     scheduled: bool,
 }
 
@@ -109,7 +110,7 @@ fn track_storage(
             if graph.return_node() == Some(n) {
                 // A function reads its result after the last instruction.
                 uses[owner].holds += 1;
-            } else if graph.has_destination(n) {
+            } else if graph.has_destination(n) || dag[pos].register_result {
                 // A block copies the view to its destination immediately.
                 uses[owner].add_reader(pos);
                 dag[pos].reads.push(owner);
@@ -214,6 +215,12 @@ pub(super) fn schedule(
     for (pos, &n) in order.iter().enumerate() {
         positions[n.index] = pos;
         uses[pos].scalar = matches!(graph.op(n).ty(), Type::Bits(0..=64));
+    }
+    // Candidate register stores are assigned only after scheduling. Count
+    // their borrowed views as reads now, while still letting an update
+    // compete for in-place storage.
+    for &result in graph.register_candidates.values() {
+        dag[positions[result.index]].register_result = true;
     }
 
     let mut seen_storage = vec![usize::MAX; order.len()];

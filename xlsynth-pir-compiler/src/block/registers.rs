@@ -3,7 +3,7 @@
 //! Plan native register addresses and the stores that drive them. RAMs
 //! with indexed writes share a separate, mutable state bank.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use xlsynth_pir::block_eval::{BlockEvalGraph, BlockEventLayout, RegisterUpdate};
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Type};
 
@@ -369,14 +369,14 @@ fn plan_updates(
     storage: &mut Storage,
     local: &[RegisterValue],
 ) -> Result<(), CompilerError> {
-    let mut candidates = HashSet::new();
+    let mut candidates = HashMap::new();
     for w in local {
         let ty = block.graph.get_node_ty(w.old);
         if matches!(ty, Type::Array(_) | Type::Bits(65..))
             && w.old != w.result
             && NativeValueLayout::from_type(ty)?.byte_count() != 0
         {
-            candidates.insert(w.old);
+            candidates.insert(w.old, w.result);
         } else {
             block
                 .stores
@@ -389,7 +389,7 @@ fn plan_updates(
         return Ok(());
     }
     let (mut graph, initial) = FusedGraph::build(Body::Block(block))?;
-    graph.candidates = candidates;
+    graph.register_candidates = candidates;
     let order = scheduler::schedule(&graph, initial)?;
     let live = in_place_analysis::analyze_liveness(&graph, &order);
     let chains = in_place_analysis::RegisterChains::find(&graph, &order, &live);
