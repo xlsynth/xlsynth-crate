@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_lru::pair_count;
+use flow_arb_lru::{Output, transfer_with_grant};
+
+// Expose the pairwise before-state for induction and the live grant for
+// payload selection. Synchronous reset restores lower-index priority
+// without gating the current handshake.
+pub block flow_arb_lru_core<N: u32>(clk, push_valid: bits[N], pop_ready: bool)
+    -> (bits[pair_count(N)], Output<N>, bits[N]) {
+    reg priority: bits[pair_count(N)] = !(0 as bits[pair_count(N)]);
+    let (output, grant, next) = transfer_with_grant<N>(priority, push_valid, pop_ready);
+    priority := next;
+    (priority, output, grant)
+}
+
+pub block br_flow_arb_lru<N: u32 = {1}>(clk, push_valid: bits[N], pop_ready: bool) -> Output<N> {
+    let (_, output, _) = flow_arb_lru_core<N>(push_valid, pop_ready);
+    output
+}

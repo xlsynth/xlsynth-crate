@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use arb_lru::pair_count;
-use flow_mux_lru::{Output, transfer};
+use flow_arb_lru_block::flow_arb_lru_core;
+use flow_mux_lru::{Output, with_data};
 
 // Expose the before-state for induction. Synchronous reset restores
 // lower-index priority while the handshake and payload remain live.
 pub block flow_mux_lru_core<N: u32, W: u32>
     (clk, push_valid: bits[N], push_data: bits[W][N], pop_ready: bool)
     -> (bits[pair_count(N)], Output<N, W>) {
-    reg priority: bits[pair_count(N)] = !(0 as bits[pair_count(N)]);
-    let (output, next) = transfer<N, W>(priority, push_valid, push_data, pop_ready);
-    priority := next;
-    (priority, output)
+    let (priority, ports, grant) = flow_arb_lru_core<N>(push_valid, pop_ready);
+    (priority, with_data<N, W>(ports, grant, push_data))
 }
 
 // Only the LRU order is stored. A single lane has no priority bits and
