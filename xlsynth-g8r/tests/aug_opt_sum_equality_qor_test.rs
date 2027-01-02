@@ -91,3 +91,28 @@ fn repeated_sandwich_rounds_are_stable() {
         assert_eq!(repeated.rewrite_stats.sum_equalities_without_carry, 1);
     }
 }
+
+/// Adding zero is free, so only the other sum is worth replacing. Operand order
+/// must not decide whether the optimizer considers it.
+#[test]
+fn either_side_of_the_comparison_can_be_the_profitable_sum() {
+    for comparison in ["eq(unchanged, sum", "eq(sum, unchanged"] {
+        let ir_text = format!(
+            r#"package sum_equality
+
+top fn main(x: bits[32] id=1, y: bits[32] id=2, z: bits[32] id=3) -> bits[1] {{
+  zero: bits[32] = literal(value=0, id=4)
+  unchanged: bits[32] = add(x, zero, id=5)
+  sum: bits[32] = add(y, z, id=6)
+  ret result: bits[1] = {comparison}, id=7)
+}}
+"#
+        );
+        let (nodes_before, depth_before) = mapped_size(&ir_text, false);
+        let (nodes_after, depth_after) = mapped_size(&ir_text, true);
+        assert!(
+            nodes_after < nodes_before && depth_after < depth_before,
+            "{comparison}: nodes {nodes_before} -> {nodes_after}, depth {depth_before} -> {depth_after}"
+        );
+    }
+}

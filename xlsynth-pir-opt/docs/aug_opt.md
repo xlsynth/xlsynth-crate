@@ -242,7 +242,8 @@ The rewrite handles `eq` and `ne` of at least five bits when the comparison is
 the only live use of the sum or difference. It skips comparisons with two
 literal operands, which constant folding solves, and keeps the
 `y == 0 - x` form described below. Each site is estimated as a function of its
-own and must improve area or delay without worsening either.
+own and must improve area or delay without worsening either. If both sides are
+sums, the first one that qualifies is replaced.
 `sum_equalities_without_carry` counts applications. These estimates precede cut
 rewriting, so small words can still see a tradeoff in the final mapping.
 

@@ -38,6 +38,13 @@ enum Arithmetic {
     Sub,
 }
 
+/// The operand of a comparison that holds the sum or difference.
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+}
+
 /// Whether `x + y == sum` is the same test as `x ^ y == sum`.
 ///
 /// A sum of all ones cannot have carries: the lowest would leave a zero bit
@@ -70,46 +77,47 @@ struct SumEquality {
 }
 
 impl SumEquality {
-    /// Recognizes either operand order of `a + b == c` and `a - b == c`. The
-    /// latter is the same as `c + b == a`.
-    fn at(f: &ir::Fn, compare: NodeRef, live_uses: &[usize]) -> Option<Self> {
+    /// Recognizes `a + b == c` and `a - b == c` with the arithmetic on the
+    /// given side of the comparison. The latter is the same as `c + b == a`.
+    fn at(f: &ir::Fn, compare: NodeRef, side: Side, live_uses: &[usize]) -> Option<Self> {
         let NodePayload::Binop(op @ (Binop::Eq | Binop::Ne), lhs, rhs) =
             f.get_node(compare).payload
         else {
             return None;
         };
-        [(lhs, rhs), (rhs, lhs)].into_iter().find_map(|(r, other)| {
-            let (arithmetic, x, y, sum) = match f.get_node(r).payload {
-                NodePayload::Binop(Binop::Add, a, b) => (Arithmetic::Add, a, b, other),
-                NodePayload::Binop(Binop::Sub, a, b) => (Arithmetic::Sub, other, b, a),
-                _ => return None,
-            };
-            let width = bits_width(f.get_node_ty(r))?;
-            // Another use would keep the adder.
-            if width < MIN_WIDTH || live_uses[r.index] != 1 {
-                return None;
-            }
-            let literals = [x, y, sum].map(|r| literal_bits(f, r));
-            // With two constants, folding gives a comparison with a literal.
-            if literals.iter().flatten().count() > 1 {
-                return None;
-            }
-            // `a + b == 0` is canonicalized to `b == 0 - a` so that XLS can
-            // solve it when `a` has few values. Keep that form visible.
-            if arithmetic == Arithmetic::Sub
-                && literals[2].as_ref().is_some_and(|bits| bits.is_zero())
-            {
-                return None;
-            }
-            Some(Self {
-                compare,
-                op,
-                arithmetic,
-                x,
-                y,
-                sum,
-                width,
-            })
+        let (r, other) = match side {
+            Side::Left => (lhs, rhs),
+            Side::Right => (rhs, lhs),
+        };
+        let (arithmetic, x, y, sum) = match f.get_node(r).payload {
+            NodePayload::Binop(Binop::Add, a, b) => (Arithmetic::Add, a, b, other),
+            NodePayload::Binop(Binop::Sub, a, b) => (Arithmetic::Sub, other, b, a),
+            _ => return None,
+        };
+        let width = bits_width(f.get_node_ty(r))?;
+        // Another use would keep the adder.
+        if width < MIN_WIDTH || live_uses[r.index] != 1 {
+            return None;
+        }
+        let literals = [x, y, sum].map(|r| literal_bits(f, r));
+        // With two constants, folding gives a comparison with a literal.
+        if literals.iter().flatten().count() > 1 {
+            return None;
+        }
+        // `a + b == 0` is canonicalized to `b == 0 - a` so that XLS can
+        // solve it when `a` has few values. Keep that form visible.
+        if arithmetic == Arithmetic::Sub && literals[2].as_ref().is_some_and(|bits| bits.is_zero())
+        {
+            return None;
+        }
+        Some(Self {
+            compare,
+            op,
+            arithmetic,
+            x,
+            y,
+            sum,
+            width,
         })
     }
 
@@ -252,12 +260,14 @@ pub fn rewrite_with_evaluator(
     let mut last_id = ir_utils::max_node_text_id(&f.nodes);
     let mut rewrites = 0;
     for index in (0..original_len).filter(|&i| live[i]) {
-        let Some(site) = SumEquality::at(f, NodeRef { index }, &live_uses) else {
+        // Both sides can be sums. One may be too cheap to replace while the
+        // other is worthwhile, so operand order must not limit the search.
+        let Some(site) = [Side::Left, Side::Right].into_iter().find_map(|side| {
+            SumEquality::at(f, NodeRef { index }, side, &live_uses)
+                .filter(|site| site.is_profitable(f, evaluator))
+        }) else {
             continue;
         };
-        if !site.is_profitable(f, evaluator) {
-            continue;
-        }
         let replacement = site.emit(f, &mut last_id);
         // Move the new comparison into the original node, which keeps its ID
         // and any user-supplied name.
