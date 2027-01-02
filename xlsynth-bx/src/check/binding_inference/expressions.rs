@@ -691,13 +691,13 @@ impl BindingInference<'_, '_> {
         checker.function_position = self.function_position;
         checker.block_position = self.block_position;
         if let Some(ty) = alias {
-            checker.local_type_aliases.insert(
+            checker.locals.insert(
                 prefix.to_owned(),
-                crate::check::scope::LocalTypeAlias {
+                crate::check::LocalBinding::alias(crate::check::scope::LocalTypeAlias {
                     ty,
                     can_construct: false,
                     constructor: None,
-                },
+                }),
             );
         }
         let (ty, _) = checker.type_member(name).ok()??;

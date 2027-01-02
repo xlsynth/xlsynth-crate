@@ -114,6 +114,20 @@ const_assert!(RESULT == (S { x: u8:5 }, u32:8, u32:16));
 }
 
 #[test]
+fn self_is_a_visible_constructor_even_in_a_skipped_arm() -> Result<(), String> {
+    let source = r#"
+struct S { x: u8 }
+impl S {
+    fn keep(self) -> Self {
+        const if true { self } else { Self { x: u8:0 } }
+    }
+}
+"#;
+    check_module(&parse_module(source)?)?;
+    Ok(())
+}
+
+#[test]
 fn field_dimensions_wait_for_method_definitions() -> Result<(), String> {
     let source = r#"
 struct S { x: u32 }

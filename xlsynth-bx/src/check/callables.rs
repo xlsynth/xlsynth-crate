@@ -426,7 +426,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             target,
         } = self.check_dependent_callback_inputs(callback, source)?;
         let result_bindings = self.bind_callback_result_type(callback, &result)?;
-        self.names.insert(callback.name.clone());
+        self.locals.reserve(&callback.name);
         Ok(Rc::new(BoundCallback {
             signature: CallbackParam {
                 name: callback.name.clone(),
@@ -821,11 +821,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 (Some(target), ty.into_owned())
             }
             MapCallee::Builtin(builtin) => {
-                let mut saved = Vec::new();
-                self.bind_scoped_value(&parameter.name, element, None, &mut saved);
+                let saved = self.locals.mark();
+                self.bind_scoped_value(&parameter.name, element, None);
                 let result =
                     self.builtin_call(builtin, &[Expr::Name(parameter.name.clone())], None);
-                self.leave_scope(saved);
+                self.locals.restore(saved);
                 return result.map(|(ty, kind)| TypedExpr { ty, kind });
             }
         };

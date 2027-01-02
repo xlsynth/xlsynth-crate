@@ -118,14 +118,14 @@ impl BodyChecker<'_, '_> {
             (Some(ty), Some(name), Some(carry)) => {
                 // Only the parameter's type is known. Its value changes with
                 // each iteration.
-                let mut saved = Vec::new();
+                let saved = self.locals.mark();
                 let value = TypedExpr {
                     ty: carry.clone(),
                     kind: K::Name(format!("$for_carry_{}", self.next_counted_loop)),
                 };
-                self.bind_scoped_value(name, value, None, &mut saved);
+                self.bind_scoped_value(name, value, None);
                 let ty = self.source_type(ty);
-                self.leave_scope(saved);
+                self.locals.restore(saved);
                 Some(ty?)
             }
             (Some(ty), None, _) => Some(self.source_type(ty)?),
@@ -295,7 +295,7 @@ impl BodyChecker<'_, '_> {
                 return Err(format!("{keyword} element expects {hint}, got {element}"));
             }
             let widths = if hint.is_none() {
-                binding_widths(expr, &value.ty, &checker.inferred_bindings)?
+                binding_widths(expr, &value.ty, &checker.locals)?
                     .and_then(BindingWidths::array_element)
             } else {
                 None
@@ -387,14 +387,14 @@ impl BodyChecker<'_, '_> {
     ) -> Result<(Vec<CheckedBinding>, TypedExpr), String> {
         let start = self.statements.len();
         let outer_counted_body = std::mem::replace(&mut self.in_counted_body, true);
-        let mut saved = Vec::new();
+        let saved = self.locals.mark();
         let name = |param: &Param| TypedExpr {
             ty: param.ty.clone(),
             kind: K::Name(param.name.clone()),
         };
         let output = (|| {
             if let Some(ty) = dependent_element {
-                self.bind_pattern(&fold.accumulator, name(accumulator), None, &mut saved)?;
+                self.bind_pattern(&fold.accumulator, name(accumulator), None)?;
                 let declared = self.source_type(ty)?;
                 if !compatible(&declared, &element.ty) {
                     return Err(format!(
@@ -403,9 +403,9 @@ impl BodyChecker<'_, '_> {
                     ));
                 }
             }
-            self.bind_pattern(&fold.element, name(element), element_widths, &mut saved)?;
+            self.bind_pattern(&fold.element, name(element), element_widths)?;
             if dependent_element.is_none() {
-                self.bind_pattern(&fold.accumulator, name(accumulator), None, &mut saved)?;
+                self.bind_pattern(&fold.accumulator, name(accumulator), None)?;
             }
             if let Some(ty) = fold.callback().and_then(|c| c.result_type.as_ref()) {
                 let result = self.source_type(ty)?;
@@ -418,7 +418,7 @@ impl BodyChecker<'_, '_> {
             }
             self.scoped_result(&fold.body, Some(&accumulator.ty), false)
         })();
-        self.leave_scope(saved);
+        self.locals.restore(saved);
         self.in_counted_body = outer_counted_body;
         let bindings = self.take_pure_bindings(start);
         Ok((bindings, output?))

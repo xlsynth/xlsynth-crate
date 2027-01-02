@@ -8,6 +8,7 @@ use std::rc::Rc;
 use num_bigint::BigUint;
 
 use crate::ast::{BinaryOp, Expr, MatchArm, MatchPattern, Type};
+use crate::check::LocalBindings;
 use crate::check::TuplePatternLayout;
 use crate::dslx_import::NativeDataArg;
 use crate::parser::radix_digits;
@@ -188,8 +189,6 @@ impl BindingWidths {
     }
 }
 
-pub(crate) type InferredBindings = BTreeMap<String, BindingWidths>;
-
 /// Identify the type member selected by a chain of projections.
 fn reference_path(mut expr: &Expr) -> Option<(&str, Vec<Member>)> {
     let mut path = Vec::new();
@@ -219,45 +218,45 @@ fn reference_path(mut expr: &Expr) -> Option<(&str, Vec<Member>)> {
 pub(crate) enum WidthLookup<'a> {
     /// Enclosing BX operands have concrete types. Only a nested selected
     /// match arm may consult the DSLX literal constraints of these bindings.
-    SelectedArmOnly(&'a InferredBindings),
+    SelectedArmOnly(&'a LocalBindings),
     Bindings {
-        widths: &'a InferredBindings,
-        locals: Option<&'a BTreeMap<String, crate::typed::TypedExpr>>,
+        widths: &'a LocalBindings,
+        scoped_only: bool,
     },
     /// Local DSLX expressions retain the radix of an unsized projected or
     /// bound literal when assigning signedness at its existing hardware width.
-    DslxLiterals(Option<&'a InferredBindings>),
+    DslxLiterals(Option<&'a LocalBindings>),
 }
 
 impl<'a> WidthLookup<'a> {
-    pub(crate) fn scoped_locals(
-        widths: &'a InferredBindings,
-        loops: &'a BTreeMap<String, crate::typed::TypedExpr>,
-    ) -> Self {
+    pub(crate) fn scoped_locals(widths: &'a LocalBindings) -> Self {
         Self::Bindings {
             widths,
-            locals: Some(loops),
+            scoped_only: true,
         }
     }
 
-    fn all(widths: &'a InferredBindings) -> Self {
+    fn all(widths: &'a LocalBindings) -> Self {
         Self::Bindings {
             widths,
-            locals: None,
+            scoped_only: false,
         }
     }
 
     fn member(&self, name: &str, path: &[Member]) -> Option<&'a Minimum> {
         match self {
             Self::SelectedArmOnly(_) => None,
-            Self::Bindings { widths, locals } => {
-                let width = widths.get(name)?.members.get(path)?;
-                if locals.is_some_and(|loops| !loops.contains_key(name)) && !width.infer_at_use {
+            Self::Bindings {
+                widths,
+                scoped_only,
+            } => {
+                let width = widths.widths(name)?.members.get(path)?;
+                if *scoped_only && !widths.is_loop_value(name) && !width.infer_at_use {
                     return None;
                 }
                 Some(width)
             }
-            Self::DslxLiterals(widths) => widths.and_then(|w| w.get(name))?.members.get(path),
+            Self::DslxLiterals(widths) => widths.and_then(|w| w.widths(name))?.members.get(path),
         }
     }
 
@@ -438,7 +437,7 @@ pub(crate) fn can_forward_literal(expr: &Expr) -> bool {
 }
 
 /// After scope preparation an endpoint may name a temporary literal.
-pub(crate) fn decimal_bound(expr: &Expr, bindings: &InferredBindings) -> Result<bool, String> {
+pub(crate) fn decimal_bound(expr: &Expr, bindings: &LocalBindings) -> Result<bool, String> {
     let mut minimum = None;
     let widths = Some(WidthLookup::DslxLiterals(Some(bindings)));
     Ok(collect_projected(expr, &[], widths, &mut minimum)?
@@ -1034,7 +1033,7 @@ fn visit_bit_members(
 pub(crate) fn inline_projection_infers_at_use(
     expr: &Expr,
     ty: &Type,
-    bindings: &InferredBindings,
+    bindings: &LocalBindings,
 ) -> Result<bool, String> {
     let lookup = Some(WidthLookup::DslxLiterals(Some(bindings)));
     let mut inferred = false;
@@ -1054,7 +1053,7 @@ pub(crate) fn inline_projection_infers_at_use(
 pub(crate) fn unify_inferred_members(
     ty: &mut Type,
     operands: &[&Expr],
-    bindings: &InferredBindings,
+    bindings: &LocalBindings,
 ) -> Result<(), String> {
     fn visit(
         ty: &mut Type,
@@ -1111,7 +1110,7 @@ pub(crate) fn unify_inferred_members(
 pub(crate) fn binding_widths(
     expr: &Expr,
     ty: &Type,
-    bindings: &InferredBindings,
+    bindings: &LocalBindings,
 ) -> Result<Option<BindingWidths>, String> {
     binding_widths_using(expr, ty, WidthLookup::all(bindings))
 }
@@ -1153,7 +1152,7 @@ pub(crate) enum ContextOperands {
 /// first explicit operand, following DSLX's source-order unification.
 pub(crate) fn context_operands(
     expr: &Expr,
-    bindings: &InferredBindings,
+    bindings: &LocalBindings,
     width: usize,
 ) -> Result<ContextOperands, String> {
     let mut minimum = None;
@@ -1298,7 +1297,7 @@ fn check_signed_minimum(minimum: Option<Minimum>, ty: &Type, width: usize) -> Re
 pub(crate) fn check_argument_widths(
     expr: &Expr,
     ty: &Type,
-    bindings: Option<&InferredBindings>,
+    bindings: Option<&LocalBindings>,
     zero_is_call: Option<&dyn Fn() -> Result<bool, String>>,
 ) -> Result<(), String> {
     visit_bit_members(ty, &mut Vec::new(), &mut |path, ty| {
@@ -1316,7 +1315,7 @@ fn check_projected_argument(
     path: &[Member],
     ty: &Type,
     width: usize,
-    bindings: Option<&InferredBindings>,
+    bindings: Option<&LocalBindings>,
     zero_is_call: Option<&dyn Fn() -> Result<bool, String>>,
 ) -> Result<(), String> {
     match (expr, path.split_first()) {
@@ -1392,7 +1391,7 @@ pub(crate) fn projected_type_compatible(
     expr: &Expr,
     actual: &Type,
     expected: &Type,
-    bindings: Option<&InferredBindings>,
+    bindings: Option<&LocalBindings>,
     widen_in_scope: Option<usize>,
 ) -> Result<bool, String> {
     fn member_matches(
@@ -1400,7 +1399,7 @@ pub(crate) fn projected_type_compatible(
         path: &mut Vec<Member>,
         actual: &Type,
         expected: &Type,
-        bindings: Option<&InferredBindings>,
+        bindings: Option<&LocalBindings>,
         widen_in_scope: Option<usize>,
     ) -> Result<bool, String> {
         if actual == expected {

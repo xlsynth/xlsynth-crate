@@ -433,12 +433,17 @@ impl<'m> BindingInference<'_, 'm> {
         checker.warning_owner = self.warning_owner;
         checker.zero_binding.clone_from(&self.zero_binding);
         checker.block_position = self.block_position;
-        checker.local_type_aliases = aliases;
+        for (name, alias) in aliases {
+            checker
+                .locals
+                .insert(name, crate::check::LocalBinding::alias(alias));
+        }
         checker.function_type_bindings = Some(types);
-        checker.values = runtime_types;
         for name in names.keys().copied() {
-            checker.names.insert(name.to_owned());
-            if checker.values.contains_key(name) {
+            if let Some(ty) = runtime_types.remove(name) {
+                checker
+                    .locals
+                    .insert(name.to_owned(), crate::check::LocalBinding::data(ty));
                 continue;
             }
             let local = &self.names[name];
@@ -454,10 +459,10 @@ impl<'m> BindingInference<'_, 'm> {
                     TypedExpr { ty, kind }
                 }
             };
-            checker.values.insert(name.to_owned(), value.ty.clone());
             checker.constexpr_names.insert(name.to_owned());
-            checker.constant_pattern_names.insert(name.to_owned());
-            checker.function_values.insert(name.to_owned(), value);
+            checker
+                .locals
+                .insert(name.to_owned(), crate::check::LocalBinding::constant(value));
         }
         if private {
             checker.enable_constant_functions();

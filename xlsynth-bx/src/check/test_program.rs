@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 
 use super::function_assertions::{SiteOrder, assertion_key, site_order};
-use super::unroll::Shadowed;
 use super::{
     BodyChecker, CheckedBlock, CheckedFunction, CheckedStmt, CheckedStmtKind, K, TypedExpr,
     TypedIterable,
@@ -242,13 +241,14 @@ impl<'m> BodyChecker<'_, 'm> {
     ) -> Result<QuickCheckSignature, String> {
         let mut checked = Vec::with_capacity(signature.params.len());
         for param in &signature.params {
-            super::declare(&mut self.names, &param.name)?;
+            self.locals.declare(&param.name)?;
             let ty = self.source_type(&param.ty)?;
             match kind {
                 TestKind::Function => self.bind_data_parameter(&param.name, &ty),
                 TestKind::Block => {
                     let (_, input) = ports.input(ty.clone());
-                    self.function_values.insert(param.name.clone(), input);
+                    self.locals
+                        .insert(param.name.clone(), super::LocalBinding::value(input, false));
                 }
             }
             checked.push(Param {
@@ -280,7 +280,7 @@ impl<'m> BodyChecker<'_, 'm> {
         ports: &mut TestPorts,
         mut setup: bool,
     ) -> Result<Vec<TestStep>, String> {
-        let mut saved = Vec::new();
+        let saved = self.locals.mark();
         let mut steps = Vec::new();
         for stmt in statements {
             let at_stmt = |message: String| {
@@ -313,11 +313,11 @@ impl<'m> BodyChecker<'_, 'm> {
                     };
                     sample(self, ports);
                     let (port, element) = ports.input(iteration.ty);
-                    let mut loop_scope = Vec::new();
-                    self.bind_pattern(pattern, element, iteration.widths, &mut loop_scope)
+                    let loop_scope = self.locals.mark();
+                    self.bind_pattern(pattern, element, iteration.widths)
                         .map_err(at_stmt)?;
                     let body = self.test_steps(test, body, ports, false)?;
-                    self.leave_scope(loop_scope);
+                    self.locals.restore(loop_scope);
                     TestAction::For {
                         port,
                         iterable,
@@ -340,9 +340,7 @@ impl<'m> BodyChecker<'_, 'm> {
                     }
                 }
                 kind => {
-                    let action = self
-                        .test_action(kind, ports, setup, &mut saved)
-                        .map_err(at_stmt)?;
+                    let action = self.test_action(kind, ports, setup).map_err(at_stmt)?;
                     // Initial lets are circuit wiring. Everything else,
                     // including a discarded helper result, is a sample.
                     if !matches!(kind, TestStmtKind::Let(_) if setup) {
@@ -359,7 +357,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 action,
             });
         }
-        self.leave_scope(saved);
+        self.locals.restore(saved);
         Ok(steps)
     }
 
@@ -368,7 +366,6 @@ impl<'m> BodyChecker<'_, 'm> {
         stmt: &TestStmtKind,
         ports: &mut TestPorts,
         setup: bool,
-        saved: &mut Vec<Shadowed>,
     ) -> Result<Option<TestAction>, String> {
         Ok(Some(match stmt {
             TestStmtKind::Call(call) => {
@@ -385,7 +382,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 if !setup {
                     return Err("declare stimulus registers in the initial block test setup".into());
                 }
-                if name == "_" || self.names.contains(name) {
+                if name == "_" || self.locals.contains_key(name) {
                     return Err(format!("invalid or duplicate stimulus register '{name}'"));
                 }
                 let ty = self.source_type(ty)?;
@@ -399,7 +396,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 let value = ports.output(initial);
                 let (port, input) = ports.input(ty);
                 ports.drivers.insert(name.clone(), port);
-                self.bind_scoped_value(name, input, None, saved);
+                self.bind_scoped_value(name, input, None);
                 TestAction::Drive { port, value }
             }
             TestStmtKind::Assign { name, value } => {
@@ -417,7 +414,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 ports.check_pattern(&binding.pattern)?;
                 let mut init = self.pattern_initializer(binding, setup)?;
                 if setup {
-                    self.bind_pattern(&binding.pattern, init.value, init.widths, saved)?;
+                    self.bind_pattern(&binding.pattern, init.value, init.widths)?;
                     return Ok(None);
                 }
                 if init.value.has_constant_inputs(&self.constexpr_names) {
@@ -431,7 +428,7 @@ impl<'m> BodyChecker<'_, 'm> {
                         self.share_scoped_value(init.value)
                     };
                     let output = ports.output(value.clone());
-                    self.bind_pattern(&binding.pattern, value, init.widths, saved)?;
+                    self.bind_pattern(&binding.pattern, value, init.widths)?;
                     return Ok(Some(TestAction::Evaluate(output)));
                 }
                 let (port, input) = ports.input(init.value.ty.clone());
@@ -440,7 +437,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 } else {
                     input
                 };
-                self.bind_pattern(&binding.pattern, value, init.widths, saved)?;
+                self.bind_pattern(&binding.pattern, value, init.widths)?;
                 TestAction::Drive {
                     port,
                     value: ports.output(init.value),

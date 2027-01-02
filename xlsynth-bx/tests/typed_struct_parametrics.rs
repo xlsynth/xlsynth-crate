@@ -252,6 +252,24 @@ const C = zero!<Outer>();
 }
 
 #[test]
+fn a_loop_local_constant_is_not_a_struct_dimension_formal() -> Result<(), String> {
+    let source = r#"
+struct S<N: u32> {
+    x: uN[unroll_for! (_, acc) in u32:0..N {
+        const match u8:4 { w => bit_count<uN[w]>() }
+    }(u32:0)]
+}
+fn read(s: S<1>) -> u4 { s.x }
+"#;
+    assert_eq!(
+        check_module(&parse_module(source)?).unwrap_err(),
+        "fn 'read': unroll_for! iteration 0: expected u32, got u8"
+    );
+    check_module(&parse_module(&source.replace("u8:4", "u32:4"))?)?;
+    Ok(())
+}
+
+#[test]
 fn tuple_array_lengths_constrain_the_type_of_inferred_bit_widths() -> Result<(), String> {
     for value in ["(a, b)", "pair"] {
         let source = format!(

@@ -24,6 +24,7 @@ pub mod lower;
 pub mod parser;
 mod reference_contexts;
 mod rust_bindings;
+mod scoped_bindings;
 mod session;
 mod source_bindings;
 mod source_diagnostic;

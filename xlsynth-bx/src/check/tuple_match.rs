@@ -283,11 +283,8 @@ impl BodyChecker<'_, '_> {
         ty: &Type,
         arms: &[MatchArm],
     ) -> Result<Option<BindingWidths>, String> {
-        let mut widths = binding_widths_using(
-            subject,
-            ty,
-            WidthLookup::DslxLiterals(Some(&self.inferred_bindings)),
-        )?;
+        let mut widths =
+            binding_widths_using(subject, ty, WidthLookup::DslxLiterals(Some(&self.locals)))?;
         if let Some(widths) = &mut widths {
             widths.constrain_match_fields(arms, ty)?;
             widths.enable_use_site_inference();
@@ -349,15 +346,19 @@ impl BodyChecker<'_, '_> {
         // introduces names. Bind from the evaluated subject, including tuple
         // fields used as type dimensions in the selected expression.
         let bindings = take_match_bindings(&mut arm.patterns[0].clone());
-        let mut saved = Vec::new();
+        let saved = self.locals.mark();
         let result = self
-            .bind_pattern(&bindings, init.value, init.widths, &mut saved)
+            .bind_pattern(&bindings, init.value, init.widths)
             .map(|()| {
-                self.constant_pattern_names
-                    .extend(arm.binding_names().map(str::to_owned));
-                Cow::Owned(self.capture_iteration_result(&saved, &arm.value))
+                for name in arm.binding_names() {
+                    self.locals
+                        .get_mut(name)
+                        .expect("bound match constant")
+                        .constant_pattern = true;
+                }
+                Cow::Owned(self.capture_iteration_result(saved, &arm.value))
             });
-        self.leave_scope(saved);
+        self.locals.restore(saved);
         result
     }
 

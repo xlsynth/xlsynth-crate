@@ -213,7 +213,7 @@ impl<'m> BodyChecker<'_, 'm> {
             outer_iterations: self.iteration_path.len(),
         });
         let outer_counted = std::mem::take(&mut self.in_counted_body);
-        let mut saved = Vec::new();
+        let saved = self.locals.mark();
         self.bind_scoped_value(
             &map.parameter,
             TypedExpr {
@@ -221,7 +221,6 @@ impl<'m> BodyChecker<'_, 'm> {
                 kind: K::Name(parameter.name.clone()),
             },
             None,
-            &mut saved,
         );
         let output = (|| {
             let result = map
@@ -231,7 +230,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 .transpose()?;
             self.scoped_result(&map.body, result.as_ref(), false)
         })();
-        self.leave_scope(saved);
+        self.locals.restore(saved);
         self.in_counted_body = outer_counted;
         self.map_scope = outer_map;
         self.kind = outer_kind;

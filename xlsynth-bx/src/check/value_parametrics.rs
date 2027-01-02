@@ -189,13 +189,11 @@ impl<'m> FunctionDefaultReferences<'m> {
         }
         let mut scope = ExplicitScope {
             types: Some(visible),
-            names: self
-                .callbacks
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect(),
             ..Default::default()
         };
+        for name in &self.callbacks {
+            scope.locals.reserve(name);
+        }
         for &(name, slot) in &self.values {
             scope.bind_value(
                 checker,
@@ -961,11 +959,8 @@ fn required_bindings<'n>(
 #[derive(Default)]
 pub(super) struct ExplicitScope {
     pub(super) types: Option<Bindings>,
-    pub(super) names: BTreeSet<String>,
-    values: BTreeMap<String, Type>,
-    literals: BTreeMap<String, TypedExpr>,
+    pub(super) locals: super::LocalBindings,
     constexpr_names: BTreeSet<String>,
-    constant_pattern_names: BTreeSet<String>,
 }
 
 impl ExplicitScope {
@@ -973,14 +968,8 @@ impl ExplicitScope {
     /// types or literals of every preceding formal at each step.
     pub(super) fn exchange(&mut self, checker: &mut BodyChecker<'_, '_>) {
         std::mem::swap(&mut self.types, &mut checker.function_type_bindings);
-        std::mem::swap(&mut self.names, &mut checker.names);
-        std::mem::swap(&mut self.values, &mut checker.values);
-        std::mem::swap(&mut self.literals, &mut checker.function_values);
+        std::mem::swap(&mut self.locals, &mut checker.locals);
         std::mem::swap(&mut self.constexpr_names, &mut checker.constexpr_names);
-        std::mem::swap(
-            &mut self.constant_pattern_names,
-            &mut checker.constant_pattern_names,
-        );
     }
 
     /// Make a value available to later defaults and annotations in this scope.
@@ -1034,17 +1023,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     }
 
     pub(super) fn bind_parametric_value(&mut self, name: &str, bound: &BoundParametricValue) {
-        self.names.insert(name.to_owned());
-        self.constant_pattern_names.insert(name.to_owned());
-        self.values.insert(name.to_owned(), bound.ty.clone());
+        let value = TypedExpr {
+            ty: bound.ty.clone(),
+            kind: K::Literal(bound.value.clone()),
+        };
         self.constexpr_names.insert(name.to_owned());
-        self.function_values.insert(
-            name.to_owned(),
-            TypedExpr {
-                ty: bound.ty.clone(),
-                kind: K::Literal(bound.value.clone()),
-            },
-        );
+        self.locals
+            .insert(name.to_owned(), super::LocalBinding::constant(value));
     }
 
     /// Evaluate in the active lexical scope with the binding's declared type.
@@ -1108,7 +1093,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     pub(super) fn constructor_binding_pending(&self, source: SourceNode<'_>) -> bool {
         self.probing_constructor_types
             && source.free_names().any(|name| {
-                (self.names.contains(name) && !self.constexpr_names.contains(name))
+                (self.locals.contains_key(name) && !self.constexpr_names.contains(name))
                     || self
                         .type_bindings()
                         .is_some_and(|types| types.declares(name) && types.get(name).is_none())
@@ -1164,8 +1149,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 .ok_or_else(|| "dimension does not fit usize".to_owned())
         };
         match ty {
-            Type::Named(name) if self.local_type_aliases.contains_key(name) => {
-                let alias = &self.local_type_aliases[name].ty;
+            Type::Named(name) if self.locals.alias(name).is_some() => {
+                let alias = &self.locals.alias(name).expect("checked alias").ty;
                 self.charge_reference_copy(super::source_type_nodes(alias))?;
                 Ok(alias.clone())
             }
@@ -1267,7 +1252,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 let resolved = resolve_type(
                     ty,
                     &|name| {
-                        self.names.contains(name)
+                        self.locals.contains_key(name)
                             || self
                                 .enclosing_type_locals
                                 .is_some_and(|contains| contains(name))
@@ -1396,7 +1381,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         ty: Type,
         supplied: Option<&BoundParametricValue>,
     ) -> Result<BoundParametricValue, String> {
-        self.names.insert(formal.name.clone());
+        self.locals.reserve(&formal.name);
         Ok(match (supplied, &formal.default) {
             (Some(bound), default) => {
                 if !compatible(&ty, &bound.ty) {
@@ -1479,7 +1464,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     // Callback targets are selected after this signature has
                     // been resolved. The formal still hides
                     // the outer declaration.
-                    self.names.insert(formal.name.clone());
+                    self.locals.reserve(&formal.name);
                     continue;
                 }
             };
@@ -1537,7 +1522,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         &mut self,
         formal: &ParametricBinding,
     ) -> Result<Type, String> {
-        self.names.insert(formal.name.clone());
+        self.locals.reserve(&formal.name);
         let ty = self.source_type(&formal.ty)?;
         self.retain_value_binding_type(Cow::Owned(ty))
     }
@@ -2213,12 +2198,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     continue;
                 }
                 CallParametricRef::Callback(callback) => {
-                    self.names.insert(callback.name.clone());
+                    self.locals.reserve(&callback.name);
                     continue;
                 }
                 CallParametricRef::Value(formal) => formal,
             };
-            self.names.insert(formal.name.clone());
+            self.locals.reserve(&formal.name);
             if let Some(bound) = values.next().expect("one slot per value formal") {
                 self.bind_parametric_value(&formal.name, bound);
                 continue;
@@ -2238,22 +2223,24 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     self.bind_parametric_value(&formal.name, &bound);
                     continue;
                 }
-                self.values.insert(formal.name.clone(), ty);
+                self.locals
+                    .insert(formal.name.clone(), super::LocalBinding::data(ty));
             }
         }
         if let Some(block) = block {
-            self.names
-                .extend(block.clock.iter().chain(&block.reset).cloned());
+            for name in block.clock.iter().chain(&block.reset) {
+                self.locals.reserve(name);
+            }
         }
         for param in earlier {
-            self.names.insert(param.name.clone());
+            self.locals.reserve(&param.name);
             if required.contains(param.name.as_str()) {
                 self.probe_constructor_binding(SourceNode::Annotation(&param.ty), |checker| {
                     checker.resolve_function_data_parameter(param)
                 })?;
             }
         }
-        self.names.insert(current.name.clone());
+        self.locals.reserve(&current.name);
         Ok(())
     }
 
@@ -2923,7 +2910,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 bound
             }
         };
-        self.names.insert(callback.name.clone());
+        self.locals.reserve(&callback.name);
         Ok(bound.target)
     }
 
@@ -2967,7 +2954,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             types.push(definition.value_binding_type(value)?);
                         }
                         FunctionParametricRef::Callback(callback) => {
-                            definition.names.insert(callback.name.clone());
+                            definition.locals.reserve(&callback.name);
                         }
                     }
                 }
