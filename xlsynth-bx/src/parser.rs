@@ -31,6 +31,7 @@ use crate::ast::{
 use crate::ast::{
     ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, MAP_BITS_ELEMENT_NAME, ScopeStatement,
 };
+use crate::scoped_bindings::ScopedBindings;
 
 /// Bound recursive syntax, including DSLX use trees generated from a BX AST.
 pub(crate) const MAX_SYNTAX_DEPTH: usize = 64;
@@ -767,15 +768,14 @@ struct Parser<'s> {
     expression_grammar: ExpressionGrammar,
     /// A colon after a value in a subscript may introduce a slice limit.
     in_subscript: bool,
-    /// Tracks module and lexical bindings that hide the builtin map in a block.
-    block_map_shadowed: bool,
+    /// Module declarations known to require ordinary map operand syntax in
+    /// blocks. Some declarations (e.g. functions) are visible before use.
+    module_shadows_block_map: bool,
     /// Until its use is reached, an imported map may be a callable or an enum.
     forward_map_import: bool,
     /// A native map function becomes visible in a declaration's types at its
     /// use. A BX member can already be linked from its dependency module.
     native_map_import: bool,
-    /// Type parameters that can annotate literals in this function or block.
-    type_params: BTreeSet<&'s str>,
     /// Later function type parameters are visible in value and callback
     /// annotations. A type default uses only the prefix introduced at its
     /// declaration.
@@ -796,16 +796,12 @@ struct Parser<'s> {
     literal_type_heads: BTreeSet<String>,
     /// Module names in discarded literal types of the current item.
     overwritten_literal_types: BTreeSet<String>,
-    /// Entries hidden by currently active data or callable bindings.
-    hidden_templates: Vec<(String, TemplateBinding)>,
-    /// Names in source scope, including imports. An overwritten literal type
-    /// needs lexical resolution while its syntax is still available.
-    visible_names: HashMap<String, NameKind>,
+    /// Lexical bindings control which module grammar hints are visible.
+    /// Keeping the hints intact lets one scope exit restore every shadow.
+    visible_names: ScopedBindings<NameKind>,
     /// Module declarations that a match pattern can reference before their
     /// definition.
     match_module_names: BTreeSet<&'s str>,
-    /// Previous bindings hidden by currently active lexical declarations.
-    local_names: Vec<(String, Option<NameKind>)>,
     literal_type_context: LiteralTypeContext,
     /// The checker cannot see slices in discarded literal annotations.
     allow_static_slices: bool,
@@ -815,11 +811,16 @@ struct Parser<'s> {
 /// literal and whether a discarded annotation needs module lookup.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NameKind {
-    LocalValue,
+    /// A loop binder is visible in its annotation without changing how
+    /// the enclosing block parses map operands.
+    LoopAnnotationValue,
+    LocalValue {
+        shadows_type_parameter: bool,
+    },
     ModuleValue,
     ModuleType,
     LocalType,
-    FunctionTypeParameter,
+    TypeParameter,
 }
 
 /// Which parts of a nested literal annotation still require name resolution.
@@ -1296,10 +1297,9 @@ impl<'s> Parser<'s> {
             test_function: None,
             expression_grammar: ExpressionGrammar::Block,
             in_subscript: false,
-            block_map_shadowed: false,
+            module_shadows_block_map: false,
             forward_map_import: false,
             native_map_import: false,
-            type_params: BTreeSet::new(),
             forward_function_types: BTreeSet::new(),
             dependent_types: false,
             callable_templates,
@@ -1307,10 +1307,8 @@ impl<'s> Parser<'s> {
             qualified_heads: BTreeMap::new(),
             literal_type_heads,
             overwritten_literal_types: BTreeSet::new(),
-            hidden_templates: Vec::new(),
-            visible_names: HashMap::new(),
+            visible_names: ScopedBindings::default(),
             match_module_names: BTreeSet::new(),
-            local_names: Vec::new(),
             literal_type_context: LiteralTypeContext::Live,
             allow_static_slices: false,
         }
@@ -1492,9 +1490,9 @@ impl<'s> Parser<'s> {
     /// Whether the current scope has a binding for the builtin map name.
     fn map_shadowed(&self) -> bool {
         if self.forward_callables {
-            self.block_map_shadowed
+            self.module_shadows_block_map || self.has_body_binding("map")
         } else {
-            self.visible_name("map").is_some() || self.has_type_parameter("map")
+            self.visible_name("map").is_some()
         }
     }
 
@@ -1502,39 +1500,44 @@ impl<'s> Parser<'s> {
     /// bodies use the bindings visible at their declaration.
     fn fold_shadowed(&self, name: &str) -> bool {
         self.visible_name(name).is_some()
-            || self.has_type_parameter(name)
             || (self.forward_callables
                 && (self.match_module_names.contains(name)
                     || self.callable_templates.contains_key(name)))
     }
 
-    /// Restore callable names used to disambiguate syntax when leaving this
-    /// scope.
+    /// Close source extents and restore lexical bindings even on a failed
+    /// parse.
     fn with_name_scope<T>(
         &mut self,
         parse: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        let first = self.hidden_templates.len();
-        let first_name = self.local_names.len();
-        let map_shadowed = self.block_map_shadowed;
+        let names = self.visible_names.mark();
         let scope = self.scope_mark();
         let result = parse(self);
         self.close_scope(scope);
-        self.block_map_shadowed = map_shadowed;
-        self.callable_templates
-            .extend(self.hidden_templates.drain(first..));
-        for (name, previous) in self.local_names.drain(first_name..).rev() {
-            if let Some(kind) = previous {
-                self.visible_names.insert(name, kind);
-            } else {
-                self.visible_names.remove(&name);
-            }
-        }
+        self.visible_names.restore(names);
         result
     }
 
-    fn bind_local_name(&mut self, name: &str) {
-        self.bind_local(name, NameKind::LocalValue);
+    /// Preserve any existing body binding's effect on block map syntax.
+    fn bind_loop_annotation_value(&mut self, name: &str) {
+        if self.has_body_binding(name) {
+            self.bind_local_value(name);
+        } else {
+            self.bind_local(name, NameKind::LoopAnnotationValue);
+        }
+    }
+
+    fn bind_local_value(&mut self, name: &str) {
+        // Don't capture a forward declaration: type defaults temporarily
+        // disable lookahead and only see the preceding formals.
+        let shadows_type_parameter = self.has_declared_type_parameter(name);
+        self.bind_local(
+            name,
+            NameKind::LocalValue {
+                shadows_type_parameter,
+            },
+        );
     }
 
     /// Look up a name with the current function header's forward type scope.
@@ -1545,7 +1548,7 @@ impl<'s> Parser<'s> {
             None | Some(NameKind::ModuleValue | NameKind::ModuleType)
         ) && self.forward_function_types.contains(name)
         {
-            Some(NameKind::FunctionTypeParameter)
+            Some(NameKind::TypeParameter)
         } else {
             kind
         }
@@ -1555,9 +1558,18 @@ impl<'s> Parser<'s> {
     /// members of a shadowed import.
     fn has_local_binding(&self, name: &str) -> bool {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
-        matches!(
+        !matches!(
             self.visible_name(head),
-            Some(NameKind::LocalValue | NameKind::LocalType | NameKind::FunctionTypeParameter)
+            None | Some(NameKind::ModuleValue | NameKind::ModuleType)
+        )
+    }
+
+    /// In a loop annotation the binders are visible as values, but the
+    /// surrounding block still determines the operand grammar for map.
+    fn has_body_binding(&self, name: &str) -> bool {
+        matches!(
+            self.visible_name(name),
+            Some(NameKind::LocalValue { .. } | NameKind::LocalType | NameKind::TypeParameter)
         )
     }
 
@@ -1581,7 +1593,9 @@ impl<'s> Parser<'s> {
     fn is_visible_value(&self, name: &str) -> bool {
         matches!(
             self.visible_name(name),
-            Some(NameKind::LocalValue | NameKind::ModuleValue)
+            Some(
+                NameKind::LoopAnnotationValue | NameKind::LocalValue { .. } | NameKind::ModuleValue
+            )
         )
     }
 
@@ -1590,11 +1604,27 @@ impl<'s> Parser<'s> {
             && self.literal_type_context == LiteralTypeContext::DiscardedExpression
     }
 
-    fn has_type_parameter(&self, name: &str) -> bool {
+    /// Whether this item has already declared a type parameter of this name.
+    fn has_declared_type_parameter(&self, name: &str) -> bool {
+        matches!(
+            self.visible_names.get(name),
+            Some(
+                NameKind::TypeParameter
+                    | NameKind::LocalValue {
+                        shadows_type_parameter: true
+                    }
+            )
+        )
+    }
+
+    /// Outside function bodies, keep parsing e.g. `T:0` as a typed pattern
+    /// after `let T = x;`. The sole binding is the value; the checker diagnoses
+    /// its use as a type.
+    fn has_type_parameter_syntax(&self, name: &str) -> bool {
         if self.in_function_body {
-            self.visible_name(name) == Some(NameKind::FunctionTypeParameter)
+            self.visible_name(name) == Some(NameKind::TypeParameter)
         } else {
-            self.type_params.contains(name) || self.forward_function_types.contains(name)
+            self.has_declared_type_parameter(name) || self.forward_function_types.contains(name)
         }
     }
 
@@ -1605,28 +1635,15 @@ impl<'s> Parser<'s> {
 
     fn bind_local(&mut self, name: &str, kind: NameKind) {
         if self.visible_names.get(name) != Some(&kind) {
-            let previous = self.visible_names.insert(name.to_owned(), kind);
-            self.local_names.push((name.to_owned(), previous));
-        }
-    }
-
-    fn shadow_callable(&mut self, name: &str) {
-        self.bind_local_name(name);
-        self.hide_callable(name);
-    }
-
-    fn hide_callable(&mut self, name: &str) {
-        self.block_map_shadowed |= name == "map";
-        if let Some(entry) = self.callable_templates.remove_entry(name) {
-            self.hidden_templates.push(entry);
+            self.visible_names.bind(name.to_owned(), kind);
         }
     }
 
     /// A wildcard in a loop or lambda discards its value without binding a
     /// name.
-    fn hide_pattern_name(&mut self, name: &str) {
+    fn bind_pattern_name(&mut self, name: &str) {
         if name != "_" {
-            self.shadow_callable(name);
+            self.bind_local_value(name);
         }
     }
 
@@ -1723,7 +1740,7 @@ impl<'s> Parser<'s> {
                             ("fn" | "block", "(" | "<") | ("struct", "{")
                         )
                     {
-                        self.block_map_shadowed = true;
+                        self.module_shadows_block_map = true;
                     }
                 }
                 // A use can start the file or follow a declaration or module
@@ -1898,6 +1915,7 @@ impl<'s> Parser<'s> {
                 return Err(self.error("#[derive(...)] requires a struct declaration"));
             }
             let declares_type = matches!(self.peek(0), "enum" | "struct" | "type");
+            let is_use = self.peek(0) == "use";
             let is_const_assert = self.peek(0) == "const_assert!";
             if self.eat("block") {
                 self.begin_item(start, self.pos, public);
@@ -1935,7 +1953,6 @@ impl<'s> Parser<'s> {
                 self.value_context = ValueContext::DslxItem;
                 let (def, _) = self.with_name_scope(|p| p.type_alias(public))?;
                 self.value_context = ValueContext::Block;
-                self.block_map_shadowed |= def.name == "map";
                 module.declaration_order.push(def.name.clone());
                 module.type_aliases.push(def);
             } else if self.eat("struct") {
@@ -1945,9 +1962,6 @@ impl<'s> Parser<'s> {
                 if !def.is_parametric() {
                     concrete_structs.insert(name);
                 }
-                // A parametric struct shadows the map builtin from its
-                // declaration.
-                self.block_map_shadowed |= def.name == "map";
                 module.declaration_order.push(def.name.clone());
                 module.structs.push(def);
             } else if self.eat("enum") {
@@ -1955,7 +1969,6 @@ impl<'s> Parser<'s> {
                 self.value_context = ValueContext::DslxItem;
                 let def = self.with_name_scope(|p| p.enum_def(public))?;
                 self.value_context = ValueContext::Block;
-                self.block_map_shadowed |= def.name == "map";
                 module.declaration_order.push(def.name.clone());
                 module.enums.push(def);
             } else if public {
@@ -2013,14 +2026,11 @@ impl<'s> Parser<'s> {
                 let label = format!("const_assert! at {}:{}", position.line, position.column);
                 module.declaration_order.push(label.clone());
                 module.const_asserts.insert(label, assertion);
-            } else if self.peek(0) == "use" && !allowed_warnings.is_empty() {
+            } else if is_use && !allowed_warnings.is_empty() {
                 return Err(self.error("a use declaration cannot have a warning allowance"));
             } else if self.eat("use") {
                 let start = module.uses.len();
                 self.use_tree(&mut module.uses, Some(&mut use_bindings))?;
-                self.block_map_shadowed |= module.uses[start..]
-                    .iter()
-                    .any(|path| path.binding() == Some("map"));
                 module.declaration_order.extend(
                     module.uses[start..]
                         .iter()
@@ -2071,11 +2081,12 @@ impl<'s> Parser<'s> {
             } else {
                 NameKind::ModuleValue
             };
-            self.visible_names.extend(
-                module.declaration_order[first_declaration..]
-                    .iter()
-                    .map(|name| (name.clone(), kind)),
-            );
+            for name in &module.declaration_order[first_declaration..] {
+                // Unlike forward callables, a parametric struct or import
+                // shadows the map builtin only from its declaration.
+                self.module_shadows_block_map |= (declares_type || is_use) && name == "map";
+                self.visible_names.insert(name.clone(), kind);
+            }
         }
         // Attach rules to the block so imports and specializations carry them
         // without introducing a new module binding.
@@ -2455,7 +2466,7 @@ impl<'s> Parser<'s> {
 
     /// Each function parameter is visible from its own annotation onwards.
     fn function_param(&mut self) -> Result<Param, String> {
-        self.bind_local_name(self.peek(0));
+        self.bind_local_value(self.peek(0));
         self.local_param()
     }
 
@@ -2537,7 +2548,6 @@ impl<'s> Parser<'s> {
             self.list("}", Self::struct_field)?
         };
         self.dependent_types = false;
-        self.type_params.clear();
         Ok(StructDef {
             location: self.item_location(),
             name,
@@ -2784,7 +2794,7 @@ impl<'s> Parser<'s> {
                     type_params.push(name);
                 } else if p.peek(2) == "fn" {
                     let param = p.callback_param()?;
-                    p.shadow_callable(&param.name);
+                    p.bind_local_value(&param.name);
                     callback_params.push(param);
                 } else {
                     value_parametrics
@@ -2798,7 +2808,7 @@ impl<'s> Parser<'s> {
         let params = if let Some(target) = target {
             self.expect("self")?;
             self.record_receiver(self.pos - 1);
-            self.bind_local_name("self");
+            self.bind_local_value("self");
             self.bind_local("Self", NameKind::LocalType);
             let mut params = vec![Param {
                 location: self.node_location(self.pos - 1, self.pos - 1),
@@ -2824,9 +2834,6 @@ impl<'s> Parser<'s> {
         // Test names are not callable, even inside their own bodies.
         if self.test_function.is_none() && !self.has_local_binding(&name) {
             self.bind_local(&name, NameKind::ModuleValue);
-        }
-        for param in &params {
-            self.shadow_callable(&param.name);
         }
         self.in_function_body = true;
         self.assertion_labels.clear();
@@ -2856,7 +2863,6 @@ impl<'s> Parser<'s> {
         if let (Some(spans), Some(body_spans)) = (&mut self.diagnostic_body_spans, &body_spans) {
             spans.insert(name.clone(), body_spans.clone());
         }
-        self.type_params.clear();
         self.dependent_types = false;
         Ok(Function {
             location: self.item_location(),
@@ -2891,7 +2897,7 @@ impl<'s> Parser<'s> {
         // parameter named `self` requires an impl method.
         let name = self.ident()?;
         self.expect(":")?;
-        self.bind_local_name(&name);
+        self.bind_local_value(&name);
         let ty = self.annotation()?;
         let default = if self.eat("=") {
             self.expect("{")?;
@@ -2902,7 +2908,6 @@ impl<'s> Parser<'s> {
             None
         };
         self.record_parameter(id, ty.name_token);
-        self.shadow_callable(&name);
         Ok(ParametricBinding {
             name,
             ty: ty.value,
@@ -2938,10 +2943,8 @@ impl<'s> Parser<'s> {
         Ok((name, TypeParametricDeclaration { index, default }))
     }
 
-    fn bind_type_parameter(&mut self, formal: &'s str) {
-        self.type_params.insert(formal);
-        self.bind_local(formal, NameKind::FunctionTypeParameter);
-        self.hide_callable(formal);
+    fn bind_type_parameter(&mut self, formal: &str) {
+        self.bind_local(formal, NameKind::TypeParameter);
     }
 
     /// Parse a named callable in a function or block's compile-time parameter
@@ -3008,13 +3011,12 @@ impl<'s> Parser<'s> {
                     return Err(self.error("a local constant requires a name"));
                 }
                 let (def, depth) = self.const_def(false)?;
-                self.shadow_callable(&def.name);
+                self.bind_local_value(&def.name);
                 height = height.max(depth);
                 statements.push(ScopeStatement::Const(def));
             } else if self.in_function_body && self.eat("type") {
                 let (alias, depth) = self.type_alias(false)?;
                 self.bind_local(&alias.name, NameKind::LocalType);
-                self.hide_callable(&alias.name);
                 height = height.max(depth);
                 statements.push(ScopeStatement::TypeAlias(alias));
             } else if self.eat("const_assert!") {
@@ -3272,13 +3274,13 @@ impl<'s> Parser<'s> {
             }
         }
         for name in clock.iter().chain(&reset) {
-            self.bind_local_name(name);
+            self.bind_local_value(name);
         }
         let params = self.list(")", |parser| {
             if matches!(parser.peek(0), "clk" | "rst") {
                 return Err(parser.error("clock and reset roles cannot be data ports"));
             }
-            parser.bind_local_name(parser.peek(0));
+            parser.bind_local_value(parser.peek(0));
             let id = parser.pos;
             let param = data_param(parser)?;
             parser.record_parameter(id, param.ty.name_token);
@@ -3368,7 +3370,7 @@ impl<'s> Parser<'s> {
             match annotation {
                 Some("fn") => {
                     let callback = p.callback_param()?;
-                    p.shadow_callable(&callback.name);
+                    p.bind_local_value(&callback.name);
                     params.callback_params.push(callback);
                 }
                 None | Some("type") => {
@@ -3442,18 +3444,6 @@ impl<'s> Parser<'s> {
             // Only a design block introduces a callable hardware name.
             self.bind_local(&signature.name, NameKind::ModuleValue);
         }
-        for formal in &params.callback_params {
-            self.shadow_callable(&formal.name);
-        }
-        for formal in &params.value_parametrics {
-            self.shadow_callable(&formal.name);
-        }
-        for name in signature.clock.iter().chain(&signature.reset) {
-            self.shadow_callable(name);
-        }
-        for port in &signature.params {
-            self.shadow_callable(&port.name);
-        }
         self.dependent_types = !params.value_parametrics.is_empty();
         self.forward_callables = true;
         self.instance_names = lemmas.is_none().then(HashSet::new);
@@ -3463,7 +3453,6 @@ impl<'s> Parser<'s> {
         self.instance_names = None;
         self.forward_callables = false;
         self.dependent_types = false;
-        self.type_params.clear();
         let (output, output_span) = body
             .output
             .ok_or_else(|| self.error("block requires an output expression"))?;
@@ -3647,7 +3636,7 @@ impl<'s> Parser<'s> {
             ) || crate::check::is_dslx_builtin_type(head));
         if type_visible
             || self.is_visible_value(head)
-            || self.has_type_parameter(head)
+            || self.has_type_parameter_syntax(head)
             || self.is_visible_value(name)
             || crate::check::is_dslx_builtin_value(head)
             || (matches!(name, "fold" | "rfold") && self.ordinary_call_ahead())
@@ -3936,13 +3925,13 @@ impl<'s> Parser<'s> {
         } else {
             if spelling == "self"
                 && self.literal_type_head(spelling)
-                && !self.has_type_parameter(spelling)
+                && !self.has_type_parameter_syntax(spelling)
             {
                 return Err(self.error("the keyword 'self' cannot refer to a type alias"));
             }
             if spelling == "_"
                 && (self.literal_type_head(spelling) || self.is_visible_value(spelling))
-                && !self.has_type_parameter(spelling)
+                && !self.has_type_parameter_syntax(spelling)
                 && !self.visible_literal_type(spelling, false)
             {
                 return Err(self.error("'_' does not name a type in this scope"));
@@ -4048,7 +4037,7 @@ impl<'s> Parser<'s> {
                 // Unlike a let initializer, the reset is checked with the
                 // register name already in scope.
                 let visible = self.pos;
-                self.shadow_callable(&param.name);
+                self.bind_local_value(&param.name);
                 let reset = if self.eat("=") {
                     Some(self.expr()?.value)
                 } else {
@@ -4291,7 +4280,7 @@ impl<'s> Parser<'s> {
             };
             self.record_value_binding(head.start + 1, ty.name_token);
             binding.location = self.node_location(head.start, head.start + 1);
-            self.shadow_callable(&binding.name);
+            self.bind_local_value(&binding.name);
             self.needs_body_source = true;
             return Ok(Some(ParsedBindingStatement {
                 statement: Stmt::Wire {
@@ -4426,7 +4415,7 @@ impl<'s> Parser<'s> {
         if self.literal_type_head("_")
             && matches!(&head.pattern, BindingPattern::Name(binding) if binding.is_wildcard())
         {
-            self.shadow_callable("_");
+            self.bind_local_value("_");
         }
         if self.locations.is_some() {
             self.locate_let_pattern(&mut head.pattern, head.start, &head.names);
@@ -4440,7 +4429,7 @@ impl<'s> Parser<'s> {
                 equals,
                 value.name_token,
             );
-            self.shadow_callable(&name);
+            self.bind_local_value(&name);
         }
         Ok((
             LetBinding {
@@ -4541,13 +4530,13 @@ impl<'s> Parser<'s> {
         let mut spellings = MatchPatternSpellings::default();
         let arms = self.list("}", |parser| {
             parser.with_name_scope(|parser| {
-                let first_binding = parser.local_names.len();
+                let first_binding = parser.visible_names.mark();
                 let mut patterns = vec![parser.match_arm_pattern(&mut spellings)?];
                 while parser.eat("|") {
                     patterns.push(parser.match_arm_pattern(&mut spellings)?);
                 }
                 if patterns.len() > 1
-                    && let Some((name, _)) = parser.local_names.get(first_binding)
+                    && let Some(name) = parser.visible_names.names_since(first_binding).next()
                 {
                     return Err(parser.error(&format!(
                         "cannot bind '{name}' in a match arm with multiple patterns"
@@ -4641,12 +4630,11 @@ impl<'s> Parser<'s> {
             }
             if end == 1
                 && self.visible_name(token).is_none()
-                && !self.has_type_parameter(token)
                 && !self.match_module_names.contains(token)
                 && !self.literal_type_heads.contains(token)
                 && is_match_binding_name(token)
             {
-                self.shadow_callable(token);
+                self.bind_local_value(token);
                 spellings.current.push_str(token);
                 spellings.bindings.insert(token.to_owned());
                 self.pos += 1;
@@ -4659,7 +4647,7 @@ impl<'s> Parser<'s> {
                 && !crate::check::is_dslx_builtin_value(self.peek(0))
             {
                 // An unbound bare pattern introduces a name for this arm.
-                self.bind_local_name(self.peek(0));
+                self.bind_local_value(self.peek(0));
             }
             // The checker resolves a scalar constant, value parametric, or enum
             // member. DSLX requires numeric literals on both sides of a range.
@@ -4670,7 +4658,7 @@ impl<'s> Parser<'s> {
                 .extend(self.tokens[first..self.pos].iter().map(|token| token.text));
             return Ok(MatchPattern::Literal(value));
         }
-        if self.named_literal_type_at(0) && !self.has_type_parameter(self.peek(0)) {
+        if self.named_literal_type_at(0) && !self.has_type_parameter_syntax(self.peek(0)) {
             return Err(self.error("a match pattern cannot start with an alias-annotated literal"));
         }
         let start = self.pattern_literal()?;
@@ -4833,7 +4821,7 @@ impl<'s> Parser<'s> {
         self.with_name_scope(|p| {
             for (name, &id) in binders {
                 p.record_local(id, id..id + 1, p.pos, None);
-                p.bind_local_name(name);
+                p.bind_loop_annotation_value(name);
             }
             p.expect("(")?;
             let element = p.ty()?;
@@ -4849,7 +4837,7 @@ impl<'s> Parser<'s> {
     fn bind_loop_names(&mut self, names: BTreeMap<String, usize>) {
         for (name, id) in names {
             self.record_local(id, id..id + 1, self.pos, None);
-            self.shadow_callable(&name);
+            self.bind_local_value(&name);
         }
     }
 
@@ -5879,7 +5867,7 @@ impl<'s> Parser<'s> {
                 .map_or(name.as_str(), |(root, _)| root);
             let local_type = matches!(
                 self.visible_name(name.as_str()),
-                Some(NameKind::FunctionTypeParameter | NameKind::LocalType | NameKind::ModuleType)
+                Some(NameKind::TypeParameter | NameKind::LocalType | NameKind::ModuleType)
             );
             let module_type = (!self.is_visible_value(root)
                 || self.visible_template(root).is_some())
@@ -6104,7 +6092,7 @@ impl<'s> Parser<'s> {
             }
             [.., cast]
                 if cast.text == "as"
-                    && !bare_name.is_some_and(|name| self.has_type_parameter(name))
+                    && !bare_name.is_some_and(|name| self.has_type_parameter_syntax(name))
                     && (matches!(
                         next,
                         "." | "[" | "as" | "," | ")" | "]" | "}" | ";" | "{" | ".." | "..="
@@ -6246,7 +6234,7 @@ impl<'s> Parser<'s> {
         }
         let position_start = self.position_cursor;
         let ordinary = self.with_name_scope(|p| {
-            p.shadow_callable("map");
+            p.bind_local_value("map");
             p.list(")", Self::expr)
         });
         let ordinary_end = self.pos;
@@ -6485,10 +6473,10 @@ impl<'s> Parser<'s> {
             // A local type owns its conversions. A local value cannot
             // borrow conversion syntax from a hidden module declaration.
             match self.visible_name(head) {
-                Some(NameKind::LocalType | NameKind::FunctionTypeParameter) => {
+                Some(NameKind::LocalType | NameKind::TypeParameter) => {
                     return Some(self.pos + offset);
                 }
-                Some(NameKind::LocalValue) => return None,
+                Some(NameKind::LocalValue { .. } | NameKind::LoopAnnotationValue) => return None,
                 _ => {} // Consult the module only after a local miss.
             }
             let method = self.peek(offset + 1);
@@ -6503,8 +6491,7 @@ impl<'s> Parser<'s> {
                     || self
                         .visible_names
                         .contains_key(&format!("{head}::{method}")));
-            let associated = !visible_extern && (bindings.is_type || self.has_type_parameter(head));
-            return associated.then_some(self.pos + offset);
+            return (!visible_extern && bindings.is_type).then_some(self.pos + offset);
         }
         let mut offset = self.qualified_tail_offset(start);
         if self.peek(offset) == "<" {
@@ -6711,13 +6698,13 @@ impl<'s> Parser<'s> {
         let (accumulator, element, result_type, body) = if self.eat("|") {
             self.with_name_scope(|p| {
                 let accumulator = p.lambda_parameter(/* visible_in_annotation= */ false)?;
-                p.hide_pattern_name(&accumulator.name);
+                p.bind_pattern_name(&accumulator.name);
                 p.expect(",")?;
                 let element = p.lambda_parameter(/* visible_in_annotation= */ false)?;
                 if element.name != "_" && element.name == accumulator.name {
                     return Err(p.error(&format!("duplicate lambda parameter '{}'", element.name)));
                 }
-                p.hide_pattern_name(&element.name);
+                p.bind_pattern_name(&element.name);
                 let (result_type, body) = p.lambda_body()?;
                 Ok((accumulator, element, result_type, body))
             })?
@@ -6778,7 +6765,7 @@ impl<'s> Parser<'s> {
         self.expect("|")?;
         let (parameter, result_type, body) = self.with_name_scope(|p| {
             // DSLX's map parameter is visible in its own annotation.
-            p.hide_pattern_name(p.peek(0));
+            p.bind_pattern_name(p.peek(0));
             let parameter = p.lambda_parameter(/* visible_in_annotation= */ true)?;
             let (result_type, body) = p.lambda_body()?;
             Ok((parameter, result_type, body))
@@ -6843,7 +6830,7 @@ impl<'s> Parser<'s> {
     fn named_literal_type_at(&self, offset: usize) -> bool {
         let head = self.peek(offset);
         let bare = self.peek(offset + 1) == ":";
-        if bare && self.has_type_parameter(head) {
+        if bare && self.has_type_parameter_syntax(head) {
             return true;
         }
         let qualified = self.peek(offset + 1) == "::" && self.peek(offset + 3) == ":";
@@ -6900,7 +6887,7 @@ impl<'s> Parser<'s> {
         let (head, qualified) = name
             .split_once("::")
             .map_or((name, false), |(h, _)| (h, true));
-        if self.has_type_parameter(head)
+        if self.has_type_parameter_syntax(head)
             || self.visible_name(head) == Some(NameKind::LocalType)
             || crate::check::is_dslx_builtin_type(head)
         {
@@ -8215,6 +8202,13 @@ fn widths<F: fn(T) -> T, N: u32, T: type = uN[N], U: type = uN[bit_count<T>()], 
         assert!(matches!(width.as_ref(), Expr::TypeBuiltin { name, .. } if name == "bit_count"));
         assert_eq!(declarations[2].default, Some(Type::Named("U".into())));
         assert!(parse_module("fn rejected<T = u8>(x:T) -> T { x }").is_err());
+        // Even in a malformed header with two T's, the later type must not
+        // make the earlier value look like a literal type in U's default.
+        assert_eq!(
+            parse_module("fn f<T: u32, U: type = uN[T:1], T: type = u32>() -> () { () }")
+                .unwrap_err(),
+            "1:28: expected ']', found ':'"
+        );
         Ok(())
     }
 
@@ -8831,7 +8825,7 @@ block stage<T>(clk, x: T) -> (FlowOut<Pair<T[2], (bool, u8)>>, Pair::<T, u8>) {
             .rposition(|token| token.text == "<")
             .unwrap();
         assert!(parser.type_struct_before(angle));
-        parser.shadow_callable("Wrap");
+        parser.bind_local_value("Wrap");
         assert!(!parser.type_struct_before(angle));
         Ok(())
     }
@@ -9224,6 +9218,32 @@ fn shadow(apply:u8, a:u8, b:u8, x:u8) -> (bool,bool) { (apply < a, b > (x)) }
         let provisional = parse_module("block top(clk, x:u8) -> u8 { lib::f<a,b>(x) } use lib;")?;
         assert!(
             matches!(&provisional.blocks[0].output, Expr::ParametricCall { name, .. } if name == "lib::f")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_template_hints_return_after_a_local_shadow() -> Result<(), String> {
+        let source = r#"
+use lib;
+fn run(x: u8, a: u8, b: u8) -> u8 {
+    let _ = { let lib = x; (lib::compose<a,b>(x)) };
+    (lib::compose<a,b>(x))
+}
+"#;
+        let templates = BTreeMap::from([("lib::compose".to_string(), CallArgumentGrammar::Values)]);
+        let module = parse_with_imports(source, &templates, &BTreeMap::new(), false)?;
+        let Expr::Scope { statements, result } = &module.functions[0].body else {
+            panic!("expected a let followed by a call");
+        };
+        let ScopeStatement::Let(binding) = &statements[0] else {
+            panic!("expected a let");
+        };
+        // With the import hidden, the angles delimit two comparisons.
+        assert!(matches!(&binding.value, Expr::Scope { result, .. }
+            if matches!(result.as_ref(), Expr::Tuple(pair) if pair.len() == 2)));
+        assert!(
+            matches!(result.as_ref(), Expr::ParametricCall { name, .. } if name == "lib::compose")
         );
         Ok(())
     }
@@ -10749,6 +10769,38 @@ block wrapper(clk, x: u8, y: u8) -> u8 { map(x, (x | y)) }
     }
 
     #[test]
+    fn block_map_grammar_distinguishes_loop_and_lambda_annotations() -> Result<(), String> {
+        let source = r#"
+fn id(x: u32) -> u32 { x }
+block sample(clk, x: u8) -> u8 {
+    unroll_for! (map, a): (uN[map({[u32:8]}, id)[u32:0]], u8) in u8:0..u8:1 { a }(x)
+}
+"#;
+        parse_module(source)?;
+        // An existing local still requires ordinary (unbraced) arguments.
+        assert!(parse_module(&source.replace("unroll_for!", "let map = x; unroll_for!")).is_err());
+
+        // In contrast, a map lambda parameter shadows the builtin immediately.
+        let module = parse_module(
+            r#"
+fn id(x: u32) -> u32 { x }
+block sample(clk, x: u8) -> u8[1] {
+    map([x], |map: uN[map(u32:8..u32:9, id)[u32:0]]| map)
+}
+"#,
+        )?;
+        let Expr::Map(mapped) = &module.blocks[0].output else {
+            panic!("expected an inline map");
+        };
+        let Some(Type::ParametricBits { width, .. }) = &mapped.parameter_type else {
+            panic!("expected a computed parameter width");
+        };
+        assert!(matches!(width.as_ref(), Expr::Index { value, .. }
+            if matches!(value.as_ref(), Expr::Call { name, .. } if name == "map")));
+        Ok(())
+    }
+
+    #[test]
     fn block_map_grammar_follows_imports_externs_and_callback_formals() -> Result<(), String> {
         for (formals, declaration) in [
             ("", "extern fn map(a:u8, b:u8) -> u8;"),
@@ -10761,8 +10813,23 @@ block wrapper(clk, x: u8, y: u8) -> u8 { map(x, (x | y)) }
             assert!(parse_module(&source).is_err(), "{source}");
             parse_module(&source.replace("{ u8:0 }", "u8:0"))?;
         }
-        let later_use = "block apply(clk,x:u8)->u8 { map({ u8:0 }, x) } use ops::{other, map};";
+        // Both ordinary-call probes fail at the braced operand. The first
+        // probe must restore the map binding before the second call.
+        let later_use = r#"
+block apply(clk, x: u8) -> u8[1] {
+    let a = map({[x]}, step);
+    map({a}, step)
+}
+use ops::{other, map};
+"#;
         let parsed = parse_module(later_use)?;
+        assert!(matches!(
+            &parsed.blocks[0].statements[0],
+            Stmt::Let {
+                value: Expr::NamedMap { .. },
+                ..
+            }
+        ));
         assert!(matches!(parsed.blocks[0].output, Expr::NamedMap { .. }));
         parse_module(
             "extern fn map::step(x:u8) -> u8; block apply(clk,x:u8) -> u8[1] { map({[x]}, map::step) }",

@@ -124,7 +124,7 @@ impl Parser<'_> {
         let signature = if let Some(cases) = quickcheck {
             let params = self.list(")", Self::local_param)?;
             for param in &params {
-                self.shadow_callable(&param.name);
+                self.bind_local_value(&param.name);
             }
             let result = self.quickcheck_result(kind)?.value;
             Some(QuickCheckSignature {
@@ -319,7 +319,7 @@ impl Parser<'_> {
                 None
             };
             self.record_value_binding(id, param.ty.name_token);
-            self.shadow_callable(&param.name);
+            self.bind_local_value(&param.name);
             return Ok(TestStmtKind::Reg {
                 name: param.name,
                 ty: param.ty.value,
