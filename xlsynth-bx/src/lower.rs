@@ -976,7 +976,7 @@ struct Register {
 struct BlockResources {
     guards: Vec<ir::Pos>,
     registers: BTreeMap<String, Register>,
-    instances: BTreeMap<String, BInstantiation>,
+    instances: Vec<BInstantiation>,
     cycle_sources: CycleSources,
 }
 
@@ -1337,13 +1337,14 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
             {
                 self.set_source(statement.origin)?;
                 let instance = self.add_instance(
+                    resources.instances.len(),
                     name,
                     source_name.as_deref(),
                     source_replica_index.clone(),
                     symbols.ir_name(target),
                     reset,
                 )?;
-                resources.instances.insert(name.clone(), instance);
+                resources.instances.push(instance);
             }
         }
         self.wire_statements(
@@ -1555,7 +1556,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                 } => {
                     let value = self.expr(value)?;
                     let sink = self.builder.instantiation_input(
-                        resources.instances[instance],
+                        resources.instances[*instance],
                         port,
                         value,
                     )?;
@@ -1573,6 +1574,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
     /// including unused ports.
     fn add_instance(
         &mut self,
+        ordinal: usize,
         name: &str,
         source_name: Option<&str>,
         source_replica_index: Option<Vec<usize>>,
@@ -1604,7 +1606,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
             let port_name = child.port_name(port);
             let value = self.builder.instantiation_output(instance, port_name)?;
             // Ordinary BX identifiers cannot contain a dot.
-            self.values.insert(format!("{name}.{port_name}"), value);
+            self.values.insert(format!("{ordinal}.{port_name}"), value);
         }
         Ok(instance)
     }

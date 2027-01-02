@@ -175,11 +175,17 @@ fn invariant_must_declare_reset_for_initializers_and_resetful_children() {
         ),
         (
             "let q = child(); q",
-            "instance 'q' of 'child' requires a parent reset",
+            "instance 'child' of 'child' requires a parent reset",
+        ),
+        // A local binding cannot displace the private predicate port out_0.
+        (
+            "let out_0 = out_0(); out_0",
+            "instance 'out_0__0' of 'out_0' requires a parent reset",
         ),
     ] {
         let source = format!(
             r#"block child(clk) -> bool {{ reg q: bool = true; q := true; q }}
+block out_0(clk) -> bool {{ reg q: bool = true; q := true; q }}
 #[invariant] block prop(clk) -> bool {{ {body} }}"#
         );
         let error = run_tests_with_quickcheck(

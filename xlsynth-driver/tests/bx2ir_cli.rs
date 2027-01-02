@@ -902,7 +902,10 @@ fn bx2ir_emits_rtl_for_chained_forward_registers_with_step_outputs() -> Result<(
             .iter()
             .map(|i| (i.name.as_str(), i.block.as_str()))
             .collect::<Vec<_>>(),
-        [("first", "br_flow_reg_fwd"), ("second", "br_flow_reg_fwd")]
+        [
+            ("br_flow_reg_fwd__0", "br_flow_reg_fwd"),
+            ("br_flow_reg_fwd__1", "br_flow_reg_fwd"),
+        ]
     );
     BlockEvaluator::prepare(&package, &pipeline.name)?;
     fs::write(root.join("chain.ir"), ir)?;
@@ -2543,7 +2546,7 @@ fn unused(x: bits[1] id=1) -> bits[1] {
 
         let wire = signals
             .iter()
-            .find(|s| s.module == "controller" && s.expression.as_deref() == Some("q_out"))
+            .find(|s| s.module == "controller" && s.expression.as_deref() == Some("latch_out"))
             .unwrap();
         assert_eq!(ranges(wire)[0].expression, "latch(en, x, y)");
     }

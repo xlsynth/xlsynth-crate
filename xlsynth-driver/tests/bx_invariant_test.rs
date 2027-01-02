@@ -915,7 +915,7 @@ pub block wrapper(clk, x: bool) -> bool {
             false,
         )?;
         assert!(
-            trace.contains("IR assertion 'b__selected' failed"),
+            trace.contains("IR assertion 'child__1__selected' failed"),
             "{trace}"
         );
     }

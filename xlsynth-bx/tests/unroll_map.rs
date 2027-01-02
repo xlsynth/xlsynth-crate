@@ -240,8 +240,13 @@ pub block lanes(clk, xs: u8[4]) -> u8[4] {
         ResetBehavior::default(),
     )?;
     let children = &pkg.get_block("lanes").unwrap().instantiations;
-    assert_eq!(children.len(), 2);
-    assert!(children.iter().all(|child| child.block == "delay"));
+    assert_eq!(
+        children
+            .iter()
+            .map(|child| (child.name.as_str(), child.block.as_str()))
+            .collect::<Vec<_>>(),
+        [("delay__0", "delay"), ("delay__1", "delay")]
+    );
     Ok(())
 }
 

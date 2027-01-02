@@ -19,7 +19,7 @@ use crate::ast::{
     SourceSpan, StatementOrigin, Stmt, StructArgument, StructDef, StructLiteralArgs, StructSplat,
     Type, UnaryOp, WidthSliceType,
 };
-use crate::bx_import::library_subject;
+use crate::bx_import::{library_item, library_subject};
 use crate::constexpr::{
     ConstantBinding, ConstantCallees, ConstantFailure, ConstantFunctions, ConstantUse,
 };
@@ -3125,7 +3125,7 @@ fn check_sources_impl(
                 params,
                 Type::Tuple(fields),
                 &structs,
-                Some(&block_binding_names(block)),
+                Some(&invariant_reserved_names(block)),
             )?;
             let mut body = BodyChecker::check_block(
                 &declarations,
@@ -3300,6 +3300,48 @@ fn check_sources_impl(
     Ok(Some(checked))
 }
 
+/// Allocate names after elaboration so skipped calls do not count. Only
+/// physical declarations compete for names, never local value bindings.
+fn name_generated_hardware(
+    statements: &mut [CheckedStmt],
+    output_ports: &[Param],
+    occupied: &mut BTreeSet<String>,
+) {
+    let outputs: BTreeSet<_> = output_ports.iter().map(|p| p.name.as_str()).collect();
+    let mut groups = BTreeMap::<String, Vec<&mut String>>::new();
+    for stmt in statements {
+        match &mut stmt.kind {
+            CheckedStmtKind::Reg { name, ir_name, .. } if outputs.contains(name.as_str()) => {
+                // An output keeps its public name when it shares a spelling
+                // with a register. Register suffixes have always started at 1.
+                *ir_name = Some(numbered_hardware_name(name, &mut 1, occupied));
+            }
+            CheckedStmtKind::Inst {
+                name,
+                source_name: None,
+                ..
+            } => {
+                groups.entry(name.clone()).or_default().push(name);
+            }
+            _ => { /* Other hardware names are already reserved. */ }
+        }
+    }
+    // Reserve unsuffixed singletons before a different callee can claim
+    // their name as a numbered instance (e.g. delay and delay__0).
+    groups.retain(|base, names| {
+        names.len() > 1
+            || !xlsynth_pir::ir_builder::is_valid_identifier(base)
+            || !xlsynth_vast::is_system_verilog_simple_identifier(base)
+            || !occupied.insert(base.clone())
+    });
+    for (base, names) in groups {
+        let mut suffix = 0;
+        for name in names {
+            *name = numbered_hardware_name(&base, &mut suffix, occupied);
+        }
+    }
+}
+
 /// Check labels against the elaborated hardware and propagate reset demand
 /// in child-first order, allocating each inferred port a free name.
 fn check_block_names_and_infer_resets(
@@ -3370,6 +3412,11 @@ fn check_block_names_and_infer_resets(
                 ),
             ));
         }
+        let mut occupied = fixed_hardware_names(block)
+            .map(|(name, _)| name.to_owned())
+            .chain(labels.into_keys().map(str::to_owned))
+            .collect();
+        name_generated_hardware(&mut block.statements, &block.output_ports, &mut occupied);
         if block.reset.is_none() {
             for stmt in &block.statements {
                 match &stmt.kind {
@@ -3405,10 +3452,7 @@ fn check_block_names_and_infer_resets(
                     // demand.
                     _ => continue,
                 }
-                let names = fixed_hardware_names(block)
-                    .map(|(name, _)| name)
-                    .chain(labels.keys().copied());
-                block.reset = Some(inferred_reset_port(names));
+                block.reset = Some(inferred_reset_port(&occupied));
                 break;
             }
         }
@@ -3440,11 +3484,9 @@ fn collect_assertion_labels<'a>(
     Ok(())
 }
 
-/// Port, register and instance names reserved in the block's hardware
-/// namespace.
-fn fixed_hardware_names(
-    block: &CheckedBlock,
-) -> impl Iterator<Item = (&str, &'static str)> + Clone {
+/// Ports, registers and explicitly named children take precedence over
+/// generated instance names and inferred reset ports.
+fn fixed_hardware_names(block: &CheckedBlock) -> impl Iterator<Item = (&str, &'static str)> {
     block
         .clock
         .as_deref()
@@ -3459,20 +3501,36 @@ fn fixed_hardware_names(
         )
         .map(|name| (name, "port"))
         .chain(block.statements.iter().filter_map(|s| match &s.kind {
-            CheckedStmtKind::Reg { name, ir_name, .. } => {
-                Some((ir_name.as_deref().unwrap_or(name), "register"))
-            }
-            CheckedStmtKind::Inst { name, .. } => Some((name.as_str(), "block instance")),
+            CheckedStmtKind::Reg { name, .. } => Some((name.as_str(), "register")),
+            CheckedStmtKind::Inst {
+                name,
+                source_name: Some(_),
+                ..
+            } => Some((name.as_str(), "block instance")),
             _ => None,
         }))
 }
 
+/// Reserve the next free suffix, resuming after earlier siblings.
+fn numbered_hardware_name(
+    base: &str,
+    suffix: &mut usize,
+    occupied: &mut BTreeSet<String>,
+) -> String {
+    loop {
+        let name = format!("{base}__{suffix}");
+        *suffix += 1;
+        if occupied.insert(name.clone()) {
+            return name;
+        }
+    }
+}
+
 /// Keep all fixed hardware names when adding an inferred reset port.
-fn inferred_reset_port<'a>(names: impl Iterator<Item = &'a str> + Clone) -> String {
-    if !names.clone().any(|name| name == "rst") {
+fn inferred_reset_port(occupied: &BTreeSet<String>) -> String {
+    if !occupied.contains("rst") {
         return "rst".into();
     }
-    let occupied: BTreeSet<_> = names.collect();
     let mut suffix = 1;
     loop {
         let candidate = format!("rst_{suffix}");
@@ -3483,8 +3541,8 @@ fn inferred_reset_port<'a>(names: impl Iterator<Item = &'a str> + Clone) -> Stri
     }
 }
 
-/// Reserve bindings and assertion labels before naming hardware.
-fn block_binding_names(block: &Block) -> BTreeSet<String> {
+/// Keep private invariant outputs clear of source hardware declarations.
+fn invariant_reserved_names(block: &Block) -> BTreeSet<String> {
     let mut names: BTreeSet<_> = block
         .clock
         .iter()
@@ -3497,20 +3555,15 @@ fn block_binding_names(block: &Block) -> BTreeSet<String> {
         match statement {
             Stmt::Reg { name, .. }
             | Stmt::Let {
-                name: BindingName { name, .. },
+                instance_name: Some(name),
                 ..
             }
-            | Stmt::Wire {
-                name: BindingName { name, .. },
+            | Stmt::LetPattern(LetBinding {
+                instance_name: Some(name),
                 ..
-            }
+            })
             | Stmt::Assert { label: name, .. } => {
                 names.insert(name.clone());
-            }
-            Stmt::LetPattern(binding) => {
-                binding.pattern.visit_names(&mut |name| {
-                    names.insert(name.to_owned());
-                });
             }
             Stmt::If { body, .. } => pending.extend(body),
             _ => { /* Other statements introduce no names to reserve. */ }
@@ -3669,9 +3722,8 @@ struct BodyChecker<'a, 'm> {
     /// A constructor is supplying a witness before its formal signature is
     /// complete.
     probing_constructor_types: bool,
-    /// Physical output names take precedence over internal hardware names.
-    outputs: BTreeSet<String>,
-    reserved_hardware_names: BTreeSet<String>,
+    /// DUT calls in a procedural harness have synthetic replay paths.
+    test_harness: bool,
     values: BTreeMap<String, Type>,
     constants: BTreeMap<String, ConstantBinding>,
     /// Earlier local functions available to a module constant initializer.
@@ -3699,6 +3751,8 @@ struct BodyChecker<'a, 'm> {
     /// expression checker adds its own diagnostic context.
     specialization_error: Option<Box<CheckFailure>>,
     statements: Vec<CheckedStmt>,
+    /// Child connections use declaration order until hardware names are final.
+    next_instance: usize,
     /// Source names bound by currently active loop iterations.
     loop_values: BTreeMap<String, TypedExpr>,
     /// Function locals resolve to an IR value that stays valid after their
@@ -4121,8 +4175,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             local_type_aliases: BTreeMap::new(),
             in_struct_definition: false,
             probing_constructor_types: false,
-            outputs: BTreeSet::new(),
-            reserved_hardware_names: BTreeSet::new(),
+            test_harness: false,
             values: BTreeMap::new(),
             constants: BTreeMap::new(),
             constant_functions: None,
@@ -4138,6 +4191,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             function_origins: None,
             specialization_error: None,
             statements: Vec::new(),
+            next_instance: 0,
             loop_values: BTreeMap::new(),
             function_values: BTreeMap::new(),
             scope_alias_names: Vec::new(),
@@ -4321,8 +4375,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         })
     }
 
-    /// Reserve interface and instance names before checking dataflow
-    /// expressions.
+    /// Check dataflow and elaborate the hardware in one block body.
     fn check_block(
         decls: &'a Declarations<'m>,
         definition: BlockDefinition<'a, 'm>,
@@ -4343,16 +4396,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         } else {
             decls.module_dimensions(&block.name).block_stages(block)?
         };
-        let outputs = interface
-            .outputs
-            .iter()
-            .map(|p| p.name.clone())
-            .collect::<BTreeSet<_>>();
         if let Some(OutputCycles::ByPort(expected)) = &stages.output {
             let mut remaining = if invariant.is_some() {
                 BTreeSet::from(["out".to_owned()])
             } else {
-                outputs.clone()
+                interface.outputs.iter().map(|p| p.name.clone()).collect()
             };
             for port in expected.keys() {
                 if !remaining.remove(port) {
@@ -4363,17 +4411,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 return Err(format!("missing cycle annotation for output port '{port}'").into());
             }
         }
-        let mut reserved_hardware_names = block_binding_names(block);
-        reserved_hardware_names.extend(outputs.iter().cloned());
         let mut c = Self::new(decls, resolver, structs, BodyKind::Block);
         c.zero_binding = decls.zero_binding(&block.name);
         c.warning_owner = Some(&block.name);
-        c.outputs = outputs;
         c.block_position = decls.positions.get(block.name.as_str()).copied();
         c.specializations = Some(specializations);
         c.specialization = specialization;
         c.function_registry = Some(function_registry);
-        c.reserved_hardware_names = reserved_hardware_names;
         if let Some(spec) = specialization
             && !spec.parametric_values.is_empty()
         {
@@ -4579,56 +4623,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         resolve(&mut types, dimensions, bindings)
     }
 
-    /// Reserve the first free numbered name, skipping even later declarations.
-    fn suffixed_hardware_name(&mut self, base: &str, separator: &str) -> String {
-        let mut suffix = 1usize;
-        loop {
-            let name = format!("{base}{separator}{suffix}");
-            if self.reserved_hardware_names.insert(name.clone()) {
-                return name;
-            }
-            suffix += 1;
-        }
-    }
-
-    /// Explicit names are fixed. Check collisions on the completed block so
-    /// declaration order cannot cause an automatic name to mask a conflict.
-    fn resolve_instance_name(&mut self, name: Option<&str>, explicit: Option<&str>) -> String {
-        let mut binding = match explicit.or(name) {
-            Some(base) => {
-                let mut binding = base.to_owned();
-                for ordinal in &self.iteration_path {
-                    binding.push_str(&format!("_{ordinal}"));
-                }
-                binding
-            }
-            None => format!("bx_inst_{}", self.statements.len()),
-        };
-        if explicit.is_some() {
-            return binding;
-        }
-        if (name.is_none() || !self.iteration_path.is_empty())
-            && !self.reserved_hardware_names.insert(binding.clone())
-        {
-            binding = self.suffixed_hardware_name(&binding, "_");
-        }
-        if !self.outputs.contains(&binding)
-            && xlsynth_pir::ir_builder::is_valid_identifier(&binding)
-        {
-            return binding;
-        }
-        let base = format!("{binding}_inst");
-        if self.reserved_hardware_names.insert(base.clone()) {
-            return base;
-        }
-        self.suffixed_hardware_name(&base, "_")
-    }
-
     /// Elaborate a call to static hardware, then assemble its outputs into a BX
     /// value.
     fn block_call(
         &mut self,
-        binding: Option<&str>,
         source_name: Option<&str>,
         target: &str,
         parametrics: &[Expr],
@@ -4643,7 +4641,22 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 .collect::<Vec<_>>(),
             /* hidden= */ false,
         )?;
-        let instance = self.resolve_instance_name(binding, source_name);
+        let name = if let Some(explicit) = source_name {
+            let mut name = explicit.to_owned();
+            for ordinal in &self.iteration_path {
+                name.push_str(&format!("_{ordinal}"));
+            }
+            name
+        } else if self.test_harness {
+            // Generic input checking can emit lets, so take the call's
+            // original statement index before checking its arguments.
+            format!("bx_inst_{}", self.statements.len())
+        } else {
+            // Use the local declaration name before specialization or linking.
+            library_item(target)
+                .map_or(target, |(_, member)| member)
+                .to_owned()
+        };
         let mut prepared = None;
         let spec;
         let template = self.decls.templates.get(target);
@@ -4674,8 +4687,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 args.len()
             ));
         }
+        let instance = self.next_instance;
+        self.next_instance += 1;
         self.push_statement(CheckedStmtKind::Inst {
-            name: instance.clone(),
+            name,
             source_name: source_name.map(str::to_owned),
             source_replica_index: (source_name.is_some() && !self.iteration_path.is_empty())
                 .then(|| self.iteration_path.clone()),
@@ -4696,7 +4711,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
             };
             self.push_statement(CheckedStmtKind::Connect {
-                instance: instance.clone(),
+                instance,
                 port: param.name.clone(),
                 value,
                 span: self.statement_span,
@@ -4705,7 +4720,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let mut outputs = child.outputs.iter().map(|port| TypedExpr {
             ty: port.ty.clone(),
             kind: K::InstanceOutput {
-                instance: instance.clone(),
+                instance,
                 port: port.name.clone(),
             },
         });
@@ -4903,15 +4918,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     };
                     self.regs.insert(name.clone(), ty.clone());
                     self.values.insert(name.clone(), ty.clone());
-                    // XLS emits registers before output ports. Give the
-                    // register a suffix so the port keeps its public name.
-                    let ir_name = self
-                        .outputs
-                        .contains(name)
-                        .then(|| self.suffixed_hardware_name(name, "__"));
                     CheckedStmtKind::Reg {
                         name: name.clone(),
-                        ir_name,
+                        ir_name: None,
                         ty: ty.clone(),
                         reset,
                     }
@@ -4953,11 +4962,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         if self.is_fixed_block_name(block, name) {
                             return Err(format!("duplicate name '{name}'"));
                         }
-                        // The previous producer keeps its checked name. A
-                        // direct child call also needs its own instance name.
                         let init = self
                             .block_initializer(
-                                None,
                                 ty.as_ref(),
                                 initializer,
                                 !conditional,
@@ -5073,13 +5079,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Result<CheckedStmtKind, String> {
         let name = binding.name.as_str();
         let scope::BindingInitializer { value, widths } = self
-            .block_initializer(
-                Some(name),
-                annotation,
-                initializer,
-                structural,
-                instance_name,
-            )
+            .block_initializer(annotation, initializer, structural, instance_name)
             .map_err(|e| format!("let '{name}': {e}"))?;
         let constexpr = value.has_constant_inputs(&self.constexpr_names);
         let constant = self.fold_constant(&value, constexpr);
@@ -5116,7 +5116,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 structural,
                 None,
                 |checker, expr, ty, structural| {
-                    checker.let_value(None, expr, ty, structural, binding.instance_name.as_deref())
+                    checker.let_value(expr, ty, structural, binding.instance_name.as_deref())
                 },
             )
         })
@@ -5125,7 +5125,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Check a block or unrolled let before entering its source names.
     fn block_initializer(
         &mut self,
-        name: Option<&str>,
         annotation: Option<&Type>,
         initializer: &Expr,
         structural: bool,
@@ -5133,7 +5132,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Result<scope::BindingInitializer, String> {
         self.with_let_initializer(initializer, structural, |checker, expr, structural| {
             checker.annotated_binding_initializer(expr, annotation, |checker, expr, ty| {
-                checker.let_value(name, expr, ty, structural, instance_name)
+                checker.let_value(expr, ty, structural, instance_name)
             })
         })
     }
@@ -8099,7 +8098,7 @@ block stage<T, C: T>(x: T) -> bool { true }
             ("u", "block instance"),
         ] {
             let check = format!(r#"if x {{ assert!(x, "{label}"); }}"#);
-            let hardware = "reg q: bool; q := x; let u = child(q);";
+            let hardware = r#"reg q: bool; q := x; #[instance_name("u")] let u = child(q);"#;
             for (body, line) in [
                 (format!("{check}\n{hardware}"), 4),
                 (format!("{hardware}\n{check}"), 5),
@@ -8123,14 +8122,14 @@ block top(clk, x: bool) -> bool {
     assert!(same, "same");
     if same { assert!(q, "rst"); }
     let out = child(x);
-    assert!(out, "out_inst");
+    assert!(out, "child");
     out
 }"#;
         let checked = check_bx(source)?;
         let top = checked.blocks().iter().find(|b| b.name == "top").unwrap();
         assert_eq!(top.reset.as_deref(), Some("rst_1"));
         assert!(top.statements.iter().any(
-            |stmt| matches!(&stmt.kind, CheckedStmtKind::Inst { name, .. } if name == "out_inst_1")
+            |stmt| matches!(&stmt.kind, CheckedStmtKind::Inst { name, .. } if name == "child__0")
         ));
         Ok(())
     }
@@ -8837,7 +8836,7 @@ block parent(clk, x: u8 @4, r: u8 @5) -> u8 @5 {
         check_timing(source)?;
         assert_eq!(
             check_timing(&source.replace("r: u8 @5", "r: u8 @4")).unwrap_err(),
-            "block 'parent': instance 'joined' input 'r': expected parent cycle 5, got 4"
+            "block 'parent': instance 'child' input 'r': expected parent cycle 5, got 4"
         );
         check_timing(&source.replace("child(x, r)", "child(u8:7, r)"))?;
         assert_eq!(
@@ -8884,7 +8883,10 @@ block parent(clk, x: u8) -> Ports @(live: 0, saved: 1) {
             );
             let error = check_timing(&source).unwrap_err();
             if argument == "x" {
-                assert_eq!(error, "block 'parent': instance 'y' has no timing contract");
+                assert_eq!(
+                    error,
+                    "block 'parent': instance 'child' has no timing contract"
+                );
             } else {
                 assert_eq!(
                     error,
@@ -8908,7 +8910,7 @@ block parent(clk, x: u8 @18446744073709551615) -> u8 @18446744073709551615 {
 "#;
         assert_eq!(
             check_timing(source).unwrap_err(),
-            "block 'parent': instance 'lane.saved': translated cycle 18446744073709551616 is out of range"
+            "block 'parent': instance 'tap.saved': translated cycle 18446744073709551616 is out of range"
         );
     }
 
@@ -9245,20 +9247,20 @@ block nominal(clk, x: B) -> A {{ {expression} }}"#
     #[test]
     fn call_instance_names_avoid_parent_output_and_future_register_names() {
         let source = r#"
-extern block leaf(clk) -> u8;
+extern block out(clk) -> u8;
 block wrap(clk) -> u8 {
-    let out = leaf();
-    reg out_inst: u8;
-    out_inst := out;
-    out_inst
+    let value = out();
+    reg out__0: u8;
+    out__0 := value;
+    out__0
 }"#;
         let checked = check_module(&parse_module(source).unwrap()).unwrap();
-        assert_eq!(checked.extern_blocks()[0].name, "leaf");
+        assert_eq!(checked.extern_blocks()[0].name, "out");
         let CheckedStmtKind::Inst { name, block, .. } = &checked.blocks()[0].statements[0].kind
         else {
             panic!("the call must declare an instance");
         };
-        assert_eq!((name.as_str(), block.as_str()), ("out_inst_1", "leaf"));
+        assert_eq!((name.as_str(), block.as_str()), ("out__1", "out"));
     }
 
     #[test]

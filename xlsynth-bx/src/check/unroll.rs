@@ -222,7 +222,6 @@ impl BodyChecker<'_, '_> {
     /// Check an ordinary binding or elaborate its child instance.
     pub(super) fn let_value(
         &mut self,
-        name: Option<&str>,
         expr: &Expr,
         expected: Option<&Type>,
         structural: bool,
@@ -232,7 +231,7 @@ impl BodyChecker<'_, '_> {
             if self.kind == BodyKind::Function || !structural {
                 return Err(self.block_in_value_error(target));
             }
-            return self.block_call(name, instance_name, target, parametrics, args, expected);
+            return self.block_call(instance_name, target, parametrics, args, expected);
         }
         if let Some(label) = instance_name {
             return Err(format!(
@@ -914,7 +913,7 @@ impl BodyChecker<'_, '_> {
             let hint = expected_element.or_else(|| values.first().map(|first| &first.ty));
             let value = if let Some(result) = first_result.take() {
                 self.iteration_path.push(ordinal);
-                let value = self.let_value(None, &result, hint, false, None);
+                let value = self.let_value(&result, hint, false, None);
                 self.iteration_path.pop();
                 value.map_err(|e| format!("unroll_map! iteration {ordinal}: {e}"))?
             } else {
@@ -932,7 +931,7 @@ impl BodyChecker<'_, '_> {
                             &map.result,
                             structural,
                             |checker, result, structural| {
-                                checker.let_value(None, result, hint, structural, None)
+                                checker.let_value(result, hint, structural, None)
                             },
                         )
                         .map_err(|e| format!("unroll_map! iteration {ordinal}: {e}"))
@@ -1153,7 +1152,6 @@ impl BodyChecker<'_, '_> {
                 .with_let_initializer(expr, structural, |checker, selected, structural| {
                     checker.with_prepared_value(selected, |checker, expr| {
                         let value = checker.let_value(
-                            Some(name),
                             expr,
                             ty.as_ref(),
                             structural,

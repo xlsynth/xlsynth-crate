@@ -1556,16 +1556,16 @@ fn clocked_backends_replay_the_same_seeded_quickcheck_trial() -> Result<(), Stri
 fn seeded_quickcheck_replays_distinct_child_state_across_backends() -> Result<(), String> {
     let source = r#"block delay(clk, x: u8) -> u8 {
     reg q: u8;
-    assert!(true, "right__q__1");
+    assert!(true, "delay__1__q__1");
     q := x;
     q
 }
 block pipeline(clk, x: u8) -> (u8, u8, u8) {
-    reg right__q: u8;
+    reg delay__1__q: u8;
     let left = delay(x);
     let right = delay(left);
-    right__q := right;
-    (left, right, right__q)
+    delay__1__q := right;
+    (left, right, delay__1__q)
 }
 #[quickcheck] block shift(x: u8) -> bool {
     reg data: u8;
@@ -1580,7 +1580,7 @@ block pipeline(clk, x: u8) -> (u8, u8, u8) {
     let expected = r#"shift.bx:21:17: test 'shift' at tick 1: assert_eq failed: actual (bits[8]:122, bits[8]:92, bits[8]:83), expected (bits[8]:0, bits[8]:0, bits[8]:0)
   seed 0, trial 2
   inputs: [x=bits[8]:0]
-  concrete initial registers: [bx_inst_0__left__q=bits[8]:122, bx_inst_0__right__q=bits[8]:83, bx_inst_0__right__q__1=bits[8]:92]
+  concrete initial registers: [bx_inst_0__delay__0__q=bits[8]:122, bx_inst_0__delay__1__q=bits[8]:83, bx_inst_0__delay__1__q__1=bits[8]:92]
   stimulus trace: [data := bits[8]:0, data := bits[8]:0, tick!()]"#;
     let backends = [
         BlockBackend::Cranelift,

@@ -558,7 +558,7 @@ block observe(clk) -> bool {
                 .as_deref()
                 .and_then(|message| message.lines().next()),
             Some(
-                "contract.bx:6:7: invariant 'observe' at cycle 0: IR assertion 'ok.child_contract' failed: assertion failed at contract.bx:2:5"
+                "contract.bx:6:7: invariant 'observe' at cycle 0: IR assertion 'monitored.child_contract' failed: assertion failed at contract.bx:2:5"
             )
         );
         let suite = prepare_invariant_proofs(

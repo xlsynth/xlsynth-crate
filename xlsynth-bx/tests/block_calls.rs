@@ -134,7 +134,7 @@ block delay(clk, x: u8, en: bool) -> u8 {
             .iter()
             .map(|i| (i.name.as_str(), i.block.as_str()))
             .collect::<Vec<_>>(),
-        [("a", "delay"), ("b", "delay")]
+        [("delay__0", "delay"), ("delay__1", "delay")]
     );
     xlsynth::IrPackage::parse_ir(&package.to_string(), None).unwrap();
     emit_system_verilog(&package, &BlockCodegenOptions::default()).unwrap();
@@ -210,7 +210,7 @@ block delay(clk, data: u8, enable: bool) -> u8 {
             .iter()
             .map(|inst| inst.name.as_str())
             .collect::<Vec<_>>(),
-        ["element_0", "element_1", "element_2", "element_3"]
+        ["delay__0", "delay__1", "delay__2", "delay__3"]
     );
     let [unrolled, explicit] = ["delay_array", "explicit_array"].map(|top| {
         // Vastly simulates one sequential module, so inline the clocked
@@ -263,20 +263,20 @@ block delay(clk, data: u8, enable: bool) -> u8 {
 }
 
 #[test]
-fn nested_unroll_instance_names_avoid_outer_bindings_and_skip_empty_ranges() {
+fn nested_unroll_instance_names_skip_ports_and_empty_ranges_but_allow_local_bindings() {
     let source = r#"
-pub block parent(clk, element_1_0: u8) -> u8 {
+pub block parent(clk, echo__2: u8) -> u8 {
     let result = unroll_for! (_, a) in u32:2..u32:4 {
         unroll_for! (_, b) in u32:5..u32:7 {
             let element = echo(b);
             element
         }(a)
-    }(element_1_0);
-    let element_0_0 = echo(result);
+    }(echo__2);
+    let echo__0 = echo(result);
     unroll_for! (_, a) in u32:3..u32:3 {
         let skipped = echo(a);
         skipped
-    }(element_0_0)
+    }(echo__0)
 }
 #[allow(combinational_block)]
 block echo(clk, x: u8) -> u8 { x }
@@ -289,13 +289,7 @@ block echo(clk, x: u8) -> u8 { x }
             .iter()
             .map(|inst| inst.name.as_str())
             .collect::<Vec<_>>(),
-        [
-            "element_0_0_1",
-            "element_0_1",
-            "element_1_0_1",
-            "element_1_1",
-            "element_0_0"
-        ]
+        ["echo__0", "echo__1", "echo__3", "echo__4", "echo__5"]
     );
     xlsynth::IrPackage::parse_ir(&package.to_string(), None).unwrap();
 }
@@ -346,8 +340,8 @@ pub block parent(clk, x:u8) -> u8 {
         let (_, tail) = split(right);
         left + tail
     }(x);
-    let bx_inst_0 = split(result);
-    bx_inst_0.0
+    let split__0 = split(result);
+    split__0.0
 }
 #[allow(combinational_block)]
 block split(clk, x:u8) -> (u8, u8) { (x, x + u8:1) }
@@ -361,7 +355,7 @@ block split(clk, x:u8) -> (u8, u8) { (x, x + u8:1) }
             .iter()
             .all(|instance| instance.block == "split")
     );
-    assert_eq!(parent.instantiations.last().unwrap().name, "bx_inst_0");
+    assert_eq!(parent.instantiations.last().unwrap().name, "split__4");
     xlsynth::IrPackage::parse_ir(&package.to_string(), None).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -389,7 +383,7 @@ pub block grid(clk, x: u32) -> u32 {{
         let children = &package.get_block("grid").unwrap().instantiations;
         assert_eq!(children.len(), rows * columns);
         for (ordinal, child) in children.iter().enumerate() {
-            assert_eq!(child.name, format!("lane_{ordinal}"));
+            assert_eq!(child.name, format!("cell__{ordinal}"));
         }
     }
     Ok(())
@@ -480,9 +474,9 @@ fn imported_block_checks_by_name_and_wires_real_clock_and_reset_ports() {
         assert_eq!(
             connections,
             [
-                ("outputs", "clear", "rst"),
-                ("outputs", "din", "x"),
-                ("outputs", "en", "valid")
+                ("history", "clear", "rst"),
+                ("history", "din", "x"),
+                ("history", "en", "valid")
             ]
         );
         xlsynth::IrPackage::parse_ir(&pkg.to_string(), None).unwrap();
@@ -568,7 +562,7 @@ fn inferred_reset_wires_by_role_when_a_child_has_an_output_named_rst() -> Result
         assert!(parent.nodes.iter().any(|node| matches!(
             &node.payload,
             NodePayload::InstantiationInput { instantiation, port_name, arg }
-                if instantiation == "sample" && port_name == child_reset && *arg == parent_reset
+                if instantiation == "child" && port_name == child_reset && *arg == parent_reset
         )));
         xlsynth::IrPackage::parse_ir(&package.to_string(), None).map_err(|e| e.to_string())?;
     }

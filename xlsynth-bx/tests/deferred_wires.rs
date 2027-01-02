@@ -293,11 +293,11 @@ pub block cycle(clk) -> u8 {
  --> feedback.bx:6:5
   |
 5 |     let forwarded = pass_through(feedback);
-  |     --------------------------------------- `forwarded.out` depends on `forwarded.data`
+  |     --------------------------------------- `pass_through.out` depends on `pass_through.data`
 6 |     feedback = forwarded;
   |     ^^^^^^^^^^^^^^^^^^^^^ driver of `feedback`
   |
-  = note: dependency cycle: forwarded.out -> forwarded.data -> feedback -> forwarded.out"#;
+  = note: dependency cycle: pass_through.out -> pass_through.data -> feedback -> pass_through.out"#;
     assert_eq!(error, expected);
 }
 
@@ -319,11 +319,11 @@ pub block cycle(clk) -> u8[2] {
  --> <bx>:7:9
   |
 6 |         let forwarded = pass_through(feedback);
-  |         --------------------------------------- `forwarded_0.out` depends on `forwarded_0.data`
+  |         --------------------------------------- `pass_through__0.out` depends on `pass_through__0.data`
 7 |         feedback = forwarded;
   |         ^^^^^^^^^^^^^^^^^^^^^ driver of `feedback`
   |
-  = note: dependency cycle: forwarded_0.out -> forwarded_0.data -> feedback -> forwarded_0.out"#;
+  = note: dependency cycle: pass_through__0.out -> pass_through__0.data -> feedback -> pass_through__0.out"#;
     assert_eq!(error, expected);
 }
 
@@ -360,11 +360,11 @@ pub block wrapper(clk, input: u8) -> u8 {
  --> <stage>:8:5
   |
 7 |     let result = pass(wire); // keep $bx$foo$bar
-  |     ------------------------ `result.out` depends on `result.value`
+  |     ------------------------ `pass.out` depends on `pass.value`
 8 |     wire = result;
   |     ^^^^^^^^^^^^^^ driver of `wire`
   |
-  = note: dependency cycle: result.out -> result.value -> wire -> result.out"#
+  = note: dependency cycle: pass.out -> pass.value -> wire -> pass.out"#
         .replace("<stage>", &stage.display().to_string());
     assert_eq!(error, expected);
     Ok(())

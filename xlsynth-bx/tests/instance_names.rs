@@ -1,13 +1,120 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Check how BX block calls acquire hardware names and source metadata in IR.
+
 use std::error::Error;
 use std::fs;
 use std::path::Path;
 
 use xlsynth_bx::{
-    ImportOptions, ResetBehavior, SourceTracking, check_source_with_options, compile_source_file,
-    empty_package, parse_module,
+    ImportOptions, ResetBehavior, SourceTracking, check_source_with_options, compile,
+    compile_source_file, empty_package, parse_module,
 };
+use xlsynth_codegen::{BlockCodegenOptions, emit_system_verilog};
+use xlsynth_pir::ir::Package;
+use xlsynth_vastly::compile_pipeline_module_with_top;
+
+fn compile_design(source: &str) -> Result<Package, String> {
+    compile(source, empty_package("test"), ResetBehavior::default())
+}
+
+#[test]
+fn implicit_names_follow_the_callee_across_binding_renames() -> Result<(), Box<dyn Error>> {
+    let repeated = ["delay__0", "delay__1"];
+    for (body, expected) in [
+        ("let output = delay(x); output", &["delay"][..]),
+        ("let a = delay(x); let b = delay(a); b", &repeated),
+        (
+            "let delay__1 = delay(x); let delay__0 = delay(delay__1); delay__0",
+            &repeated,
+        ),
+        (
+            "let a = delay(x); let b = delay(a); let c = delay__0(b); c",
+            &["delay__1", "delay__2", "delay__0"],
+        ),
+        (
+            r#"let tap = delay(x); #[instance_name("tap")] let b = delay(tap); b"#,
+            &["delay", "tap"],
+        ),
+        (
+            r#"#[instance_name("tap")] let a = delay(x); let tap = delay(a); tap"#,
+            &["tap", "delay"],
+        ),
+    ] {
+        let source = format!(
+            r#"block delay(clk, x: u8) -> u8 {{ reg q: u8; q := x; q }}
+block delay__0(clk, x: u8) -> u8 {{ reg q: u8; q := x; q }}
+pub block parent(clk, x: u8) -> u8 {{ {body} }}"#
+        );
+        let package = compile_design(&source)?;
+        // Check that `delay delay (...)` elaborates even when the result
+        // is named `output` or another instantiation follows it.
+        let rtl = emit_system_verilog(&package, &BlockCodegenOptions::default())?;
+        compile_pipeline_module_with_top(&rtl.system_verilog, "parent")
+            .map_err(|e| format!("{e:?}"))?;
+        let parent = package.get_top_block().unwrap();
+        assert_eq!(
+            parent
+                .instantiations
+                .iter()
+                .map(|inst| inst.name.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "{body}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn renaming_a_binding_cannot_displace_a_register_or_child() -> Result<(), String> {
+    let source = r#"
+struct Output { delay: bool }
+block delay(clk, x: bool) -> bool { reg q: bool; q := x; q }
+pub block parent(clk, x: bool) -> Output {
+    let first = delay(x);
+    let second = delay(first);
+    reg delay: bool;
+    delay := second;
+    Output { delay }
+}
+"#;
+    let original = compile_design(source)?;
+    let renamed = compile_design(&source.replace("first", "delay__1"))?;
+    assert_eq!(original.to_string(), renamed.to_string());
+    let parent = original.get_top_block().unwrap();
+    assert_eq!(parent.registers[0].name, "delay__1");
+    assert_eq!(parent.instantiations[0].name, "delay__0");
+    assert_eq!(parent.instantiations[1].name, "delay__2");
+    Ok(())
+}
+
+#[test]
+fn implicit_names_skip_ports_and_later_hardware_declarations() -> Result<(), String> {
+    let source = r#"
+struct Output { delay: bool }
+block delay(clk, x: bool) -> bool { reg q: bool; q := x; q }
+pub block parent(clk, x: bool) -> Output {
+    let first = delay(x);
+    reg delay__0: bool;
+    delay__0 := first;
+    if x { assert!(delay__0, "delay__1"); }
+    #[instance_name("delay__2")] let last = delay(delay__0);
+    Output { delay: last }
+}
+"#;
+    let package = compile_design(source)?;
+    let parent = package.get_top_block().unwrap();
+    assert_eq!(
+        parent
+            .instantiations
+            .iter()
+            .map(|inst| (inst.name.as_str(), inst.source_name.as_deref()))
+            .collect::<Vec<_>>(),
+        [("delay__3", None), ("delay__2", Some("delay__2"))]
+    );
+    Ok(())
+}
 
 #[test]
 fn instance_source_names_survive_specialization_and_nested_unrolling() -> Result<(), Box<dyn Error>>
@@ -67,8 +174,8 @@ pub block design(clk, x: u7[3], y: u12[3]) -> (u7[3], u7[3], u12[3]) {
         assert_eq!(a.block, b.block);
         assert_ne!(a.block, c.block);
         assert_eq!(a.name, "preprocess");
-        assert_eq!(b.name, "b");
-        assert_eq!(c.name, "c");
+        assert_eq!(b.name, "delay_lines__0");
+        assert_eq!(c.name, "delay_lines__1");
         assert_eq!(a.source_name.as_deref(), Some("preprocess"));
         assert_eq!(b.source_name, None);
         assert_eq!(c.source_name, None);
@@ -113,19 +220,21 @@ pub block tail(clk, x: u8) -> u8 {
     }(x)
 }
 "#;
-    let compile =
-        |src: &str| xlsynth_bx::compile(src, empty_package("test"), ResetBehavior::default());
-    let package = compile(source)?;
+    let package = compile_design(source)?;
     let [first, tap] = package.get_top_block().unwrap().instantiations.as_slice() else {
         panic!("expected two delay instantiations")
     };
+    assert_eq!(first.name, "delay");
+    assert_eq!(first.source_name, None);
     assert!(first.source_replica_index.is_none());
+    assert_eq!(tap.name, "tap_0_0");
+    assert_eq!(tap.source_name.as_deref(), Some("tap"));
     assert_eq!(tap.source_replica_index, Some(vec![0, 0]));
 
     // The extra outer iteration has no inner iterations, leaving [0, 0]
     // missing.
     let sparse = source.replace("u32:1..u32:2", "u32:0..u32:2");
-    let err = compile(&sparse).unwrap_err();
+    let err = compile_design(&sparse).unwrap_err();
     assert!(err.contains("incomplete replicas of 'tap'"), "{err}");
     Ok(())
 }
@@ -141,11 +250,9 @@ pub block pair(x: u8) -> u8 {
     a + b
 }
 "#;
-    let compile =
-        |src: &str| xlsynth_bx::compile(src, empty_package("test"), ResetBehavior::default());
     let renamed = source.replace("out", "first");
     for src in [source, &renamed] {
-        let compiled = compile(src)?;
+        let compiled = compile_design(src)?;
         let pair = compiled.get_top_block().unwrap();
         assert_eq!(pair.instantiations.len(), 2);
         for (inst, name) in pair.instantiations.iter().zip(["first", "second"]) {
@@ -153,17 +260,18 @@ pub block pair(x: u8) -> u8 {
             assert_eq!(inst.source_name.as_deref(), Some(name));
         }
     }
-    let plain = compile(
+    let plain = compile_design(
         &source
             .replace(r#"#[instance_name("first")]"#, "")
             .replace(r#"#[instance_name("second")]"#, ""),
     )?;
     let pair = plain.get_top_block().unwrap();
-    assert_eq!(pair.instantiations[0].name, "out_inst");
-    assert!(
+    assert_eq!(
         pair.instantiations
             .iter()
-            .all(|inst| inst.source_name.is_none())
+            .map(|inst| (inst.name.as_str(), inst.source_name.as_deref()))
+            .collect::<Vec<_>>(),
+        [("leaf__0", None), ("leaf__1", None)]
     );
     Ok(())
 }
@@ -234,14 +342,6 @@ fn instance_name_collisions_are_errors() {
         (
             "q",
             r#"#[instance_name("q")] let a = leaf(x); reg q: u8; q := a; q"#,
-        ),
-        (
-            "tap",
-            r#"let tap = leaf(x); #[instance_name("tap")] let a = leaf(tap); a"#,
-        ),
-        (
-            "tap",
-            r#"#[instance_name("tap")] let a = leaf(x); let tap = leaf(a); tap"#,
         ),
         (
             "tap_0",
