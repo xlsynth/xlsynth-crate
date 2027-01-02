@@ -20,8 +20,8 @@ mod evaluation;
 
 pub use bindings::{InstanceBindings, instance_bindings, instance_dependencies};
 pub use evaluation::{
-    BlockInliningResult, NodeOrigin, RetainedInstance, definition_paths, inline_all_for_evaluation,
-    inline_for_evaluation, qualified,
+    BlockInliningResult, InlinedHierarchy, NodeOrigin, RetainedInstance, definition_paths,
+    inline_all_for_evaluation, inline_for_evaluation, qualified,
 };
 
 /// Blocks and functions occupy separate namespaces in a PIR package.

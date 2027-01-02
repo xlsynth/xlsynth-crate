@@ -332,7 +332,9 @@ native arrays. Zero-width bits and empty tuples are supported.
   `BlockEvalPlan::prepare_graph`, use `BlockEvaluator::prepare` and its
   `block()` accessor. For a custom inlining policy, replace
   `BlockEvalPlan::prepare_program` with
-  `xlsynth_pir::block_inline::inline_for_evaluation`.
+  `xlsynth_pir::block_inline::inline_for_evaluation`. Its `blocks` field holds
+  the retained hierarchy, and `functions` holds the remaining helpers in
+  dependency order.
 - For consumers of the old `function()` accessor that need a combinational
   transition, use `xlsynth_pir::block_transition::lower_block_transition`
   and its `function` field. Its result contains sampled outputs followed

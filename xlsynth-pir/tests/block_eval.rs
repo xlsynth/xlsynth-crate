@@ -271,7 +271,8 @@ fn retain_calls_when_scheduling_allows() -> Result<(), Box<dyn std::error::Error
         (test_fixtures::SIBLING_STATE, "pair", "leaf", None),
     ] {
         let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
-        let mut blocks = inline_for_evaluation(&package, top, |_| Ok(HashSet::from([child])))?;
+        let mut blocks =
+            inline_for_evaluation(&package, top, |_| Ok(HashSet::from([child])))?.blocks;
         assert_eq!(blocks.pop().unwrap().block.name, top);
         assert_eq!(
             blocks
@@ -368,7 +369,7 @@ top block parent(x: bits[1], out: bits[1]) {
     let package = Parser::new(ir).parse_and_verify_package().unwrap();
     let prepared =
         inline_for_evaluation(&package, "parent", |_| Ok(HashSet::from(["leaf"]))).unwrap();
-    let [top] = prepared.as_slice() else {
+    let [top] = prepared.blocks.as_slice() else {
         panic!("the child on the feedback path should have been inlined");
     };
     let mut calls: Vec<_> = top
@@ -379,6 +380,27 @@ top block parent(x: bits[1], out: bits[1]) {
         .collect();
     calls.sort_unstable();
     assert_eq!(calls, ["observe", "wrap"]);
+    assert_eq!(
+        prepared
+            .functions
+            .members
+            .iter()
+            .map(|m| m.graph().name.as_str())
+            .collect::<Vec<_>>(),
+        ["observe", "pair", "wrap"]
+    );
+    // Without the independent use of wrap, both wrappers have been fully
+    // expanded. Only the call to observe inside the expanded body remains.
+    let reduced = ir.replace(
+        "invoke(x, feedback, to_apply=wrap, id=19)",
+        "tuple(x, feedback, id=19)",
+    );
+    let reduced = Parser::new(&reduced).parse_and_verify_package().unwrap();
+    let inlined =
+        inline_for_evaluation(&reduced, "parent", |_| Ok(HashSet::from(["leaf"]))).unwrap();
+    assert_eq!(inlined.functions.members.len(), 1);
+    assert!(inlined.functions.get_fn("observe").is_some());
+
     // Scheduling the feedback must leave the two unrelated tuple reads
     // intact, even as successive helper bodies are exposed.
     assert_eq!(

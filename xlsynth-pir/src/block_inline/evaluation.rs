@@ -13,8 +13,9 @@ use super::{
 };
 use crate::block_eval::BlockEvalField;
 use crate::block_field_projections::{materialize_selected_tuple_fields, schedule_with_helpers};
+use crate::call_graph::visit_functions;
 use crate::ir::{self, Block, Instantiation, NodePayload, NodeRef, Package, PackageMember};
-use crate::ir_utils::get_sccs;
+use crate::ir_utils::{direct_function_references, get_sccs};
 
 /// A source node in an instance relative to the prepared block.
 #[derive(Clone, Debug)]
@@ -29,6 +30,16 @@ pub struct NodeOrigin {
 pub struct RetainedInstance {
     pub path: String,
     pub registers: Range<usize>,
+}
+
+/// The retained blocks and their reachable function dependencies after
+/// expansion.
+#[derive(Debug)]
+pub struct InlinedHierarchy {
+    /// Callees precede callers, with the selected block last.
+    pub blocks: Vec<BlockInliningResult>,
+    /// A functions-only package in dependency order, with no designated top.
+    pub functions: Package,
 }
 
 /// A scheduled PIR block together with its original hierarchy coordinates.
@@ -87,7 +98,7 @@ pub(super) fn paths_from<'a>(package: &'a Package, top: &str) -> HashMap<&'a str
 
 /// Allocate new IDs disjoint from the original functions, even when the
 /// source package already uses the largest representable ID.
-fn fresh_ids(package: &Package) -> impl FnMut() -> usize {
+fn fresh_ids(package: &Package) -> impl FnMut() -> usize + use<> {
     let used: HashSet<_> = package
         .members
         .iter()
@@ -102,9 +113,11 @@ pub fn inline_all_for_evaluation(
     package: &Package,
     top: &str,
 ) -> Result<BlockInliningResult, String> {
-    inline_for_evaluation(package, top, |_| Ok(HashSet::new()))?
-        .pop()
-        .ok_or_else(|| format!("block '{top}' not found"))
+    let hierarchy = extract_modeled_block_hierarchy(package, top)?;
+    let definitions = Definitions::new(&hierarchy)?;
+    definitions
+        .inline(definitions.blocks[top].block, &mut fresh_ids(&hierarchy))
+        .map_err(|e| format!("cannot schedule block '{top}': {e}"))
 }
 
 /// Return retained definitions in dependency order, with the selected top
@@ -114,7 +127,7 @@ pub fn inline_for_evaluation(
     package: &Package,
     top: &str,
     retain: impl FnOnce(&Package) -> Result<HashSet<&str>, String>,
-) -> Result<Vec<BlockInliningResult>, String> {
+) -> Result<InlinedHierarchy, String> {
     let hierarchy = extract_modeled_block_hierarchy(package, top)?;
     let mut definitions = Definitions::new(&hierarchy)?;
     let retained = retain(&hierarchy)?;
@@ -152,7 +165,41 @@ pub fn inline_for_evaluation(
         }
     }
     program.reverse();
-    Ok(program)
+
+    // Resolving feedback can remove the last call to a helper. Follow the
+    // surviving calls using the same function index as the scheduler.
+    let roots: Vec<_> = program
+        .iter()
+        .flat_map(|def| direct_function_references(&def.block.graph))
+        .collect();
+    let ranks: HashMap<_, _> = visit_functions(
+        &roots,
+        |name| {
+            definitions
+                .functions
+                .get(name)
+                .copied()
+                .ok_or_else(|| format!("missing function '{name}'"))
+        },
+        |f| direct_function_references(f).into_iter(),
+    )?
+    .into_iter()
+    .enumerate()
+    .map(|(i, f)| (f.name.clone(), i))
+    .collect();
+    // Move the extracted bodies into dependency order. Blocks and uncalled
+    // functions sort past the last reachable function and get discarded.
+    let mut functions = hierarchy;
+    functions.members.sort_by_cached_key(|member| match member {
+        PackageMember::Function(f) => ranks.get(&f.name).copied().unwrap_or(usize::MAX),
+        PackageMember::Block(_) => usize::MAX,
+    });
+    functions.members.truncate(ranks.len());
+    functions.top = None;
+    Ok(InlinedHierarchy {
+        blocks: program,
+        functions,
+    })
 }
 
 /// Keep proof transitions on exactly the same feedback expansion path.

@@ -34,11 +34,9 @@ use xlsynth_pir::block_eval::{
     BlockCycleResult, BlockEvalError, BlockEvalField, BlockState, RegisterInit,
 };
 use xlsynth_pir::block_inline::{
-    definition_paths, inline_for_evaluation, instance_bindings, qualified,
+    InlinedHierarchy, definition_paths, inline_for_evaluation, instance_bindings, qualified,
 };
-use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{self, Block, NodeRef, Package, Type};
-use xlsynth_pir::ir_utils::direct_function_references;
 
 use crate::optimize::optimize_block_graphs_for_jit;
 use crate::{Body, CompilerError, ExecutionOptions, NativeValueLayout, PirFunctionCompiler};
@@ -183,25 +181,6 @@ impl LoweredBlock {
     }
 }
 
-/// Retain the ordinary PIR functions needed by the block hierarchy.
-fn callees(package: &Package, blocks: &[Block]) -> Result<Package, CompilerError> {
-    let names = blocks
-        .iter()
-        .flat_map(|g| direct_function_references(&g.graph))
-        .collect::<Vec<_>>();
-    let functions = reachable_functions_in_dependency_order(package, &names)
-        .map_err(CompilerError::InvalidFunction)?;
-    Ok(Package {
-        name: package.name.clone(),
-        file_table: package.file_table.clone(),
-        members: functions
-            .into_iter()
-            .map(|f| ir::PackageMember::Function(f.clone()))
-            .collect(),
-        top: None,
-    })
-}
-
 /// Lowered block hierarchy and its runtime register layout.
 struct LoweredBlockProgram {
     top: LoweredBlock,
@@ -227,7 +206,10 @@ impl BlockCompilation {
         top: &str,
         retain: impl FnOnce(&Package) -> HashSet<&str>,
     ) -> Result<Self, CompiledBlockError> {
-        let mut definitions = inline_for_evaluation(package, top, |hierarchy| {
+        let InlinedHierarchy {
+            blocks: mut definitions,
+            functions: package,
+        } = inline_for_evaluation(package, top, |hierarchy| {
             for member in &hierarchy.members {
                 let ir::PackageMember::Block(b) = member else {
                     continue;
@@ -264,7 +246,6 @@ impl BlockCompilation {
                 )
             })
             .unzip();
-        let package = callees(package, &blocks)?;
         Ok(Self {
             blocks,
             package,

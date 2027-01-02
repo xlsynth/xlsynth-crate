@@ -61,7 +61,8 @@ fn lifts_both_retained_grandchildren_with_distinct_state_and_wiring() {
         assert_eq!(definition_paths(hierarchy)["stage"], "pipe.left");
         Ok(HashSet::from(["stage"]))
     })
-    .unwrap();
+    .unwrap()
+    .blocks;
     let [stage, top] = program.as_slice() else {
         panic!("expected stage and top")
     };
@@ -158,7 +159,9 @@ fn full_inlining_keeps_original_observer_coordinates_and_labels() {
 fn feedback_expands_only_the_implicated_call_and_rejects_a_real_loop() {
     let source = PIPELINE.replace("instantiation_input(x,", "instantiation_input(a,");
     let package = Parser::new(&source).parse_and_verify_package().unwrap();
-    let program = inline_for_evaluation(&package, "top", |_| Ok(HashSet::from(["stage"]))).unwrap();
+    let program = inline_for_evaluation(&package, "top", |_| Ok(HashSet::from(["stage"])))
+        .unwrap()
+        .blocks;
     let top = program.last().unwrap();
     assert_eq!(top.register_indices, [0, 1, 3]);
     assert_eq!(top.instances.len(), 1);
@@ -181,7 +184,9 @@ fn tuple_feedback_is_resolved_before_expanding_a_retained_call() {
   drive_a: () = instantiation_input(data,"#,
     );
     let package = Parser::new(&source).parse_and_verify_package().unwrap();
-    let program = inline_for_evaluation(&package, "top", |_| Ok(HashSet::from(["stage"]))).unwrap();
+    let program = inline_for_evaluation(&package, "top", |_| Ok(HashSet::from(["stage"])))
+        .unwrap()
+        .blocks;
     let top = program.last().unwrap();
     assert_eq!(top.instances.len(), 2);
     let dependencies = instance_dependencies(&top.block);
@@ -218,7 +223,9 @@ top block dut(clk: clock, reset_n: bits[1], other: bits[1]) {
 fn inferred_reset_propagates_through_retained_outputless_instances() {
     let package = Parser::new(RESET_TREE).parse_and_verify_package().unwrap();
     let program =
-        inline_for_evaluation(&package, "dut", |_| Ok(HashSet::from(["wrapper", "leaf"]))).unwrap();
+        inline_for_evaluation(&package, "dut", |_| Ok(HashSet::from(["wrapper", "leaf"])))
+            .unwrap()
+            .blocks;
     assert_eq!(program.len(), 3);
     for (result, expected) in program.iter().zip(["clear", "rst", "reset_n"]) {
         let reset = result.block.reset.as_ref().unwrap();
@@ -262,8 +269,9 @@ fn expanding_one_replica_keeps_the_remaining_block_valid() {
         site.source_name = Some("cell".to_owned());
         site.source_replica_index = Some(vec![index]);
     }
-    let program =
-        inline_for_evaluation(&package, "wrapper", |_| Ok(HashSet::from(["stage"]))).unwrap();
+    let program = inline_for_evaluation(&package, "wrapper", |_| Ok(HashSet::from(["stage"])))
+        .unwrap()
+        .blocks;
     assert_eq!(program.last().unwrap().instances[0].path, "right");
     package.members = program
         .into_iter()
