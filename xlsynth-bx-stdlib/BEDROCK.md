@@ -414,6 +414,18 @@ Either reset suppresses new pushes and credit releases. At the reset edge the FI
 
 The [DSLX contract](tests/fifo_ctrl_1r1w_push_credit_contract.x) proves that clearing FIFO control makes unrelated FIFO states agree on all live words and controls. The [BX invariant](tests/fifo_ctrl_1r1w_push_credit_invariant.bx) checks the credit reload and reset indication. With common inputs, every subsequent output agrees, including during later resets, except `pop_data` when `pop_valid` is low. For a multi-lane bypass buffer, a RAM response outside reset must correspond to a read issued `LATENCY` cycles earlier with no intervening reset. Otherwise a stale lane pointer can determine where the response is stored.
 
+### Shared FIFO reads with pop credits
+
+[`br_fifo_shared_pop_ctrl_credit_ext_arbiter<P, N, D, W, MAX_CREDIT, REGISTER_DEALLOCATION, LATENCY, ALWAYS_GRANTS>`](modules/fifo_shared_pop_ctrl_credit_ext_arbiter_block.bx) shares `P` RAM read ports among `N` logical FIFOs. The caller manages the heads and the RAM. Use at least two FIFOs and two rows, a positive word width and credit limit, and a power-of-two port count no larger than depth `D`. Hold each valid head and its in-range address until accepted. An empty FIFO must not present a valid head.
+
+Each funded head requests port `head % P`. A [credit return](#credit-accounting) can fund a read immediately. For each FIFO the replenished balance must fit `MAX_CREDIT` before the debit. Initial credit and withholding must also fit this limit. Increasing withholding can withdraw a request even while the head stays valid.
+
+**Supply one arbiter per port.** On each port, `arb_grant` must equal `arb_request & arb_can_grant` and select at most one FIFO. With `ALWAYS_GRANTS` (the default), a port with requests must grant one that cycle. Otherwise the arbiter may defer service by making no requester eligible. Priority updates are always enabled. An eligible, funded FIFO can see ready even when idle. [Issue logic](modules/fifo_shared_pop_ctrl_credit_ext_arbiter.x) · [Credit and arbitration contract](tests/fifo_shared_pop_ctrl_credit_ext_arbiter_contract.x)
+
+**A head pops when its read issues, not when the data returns.** Each accepted head spends one credit and releases its row, either immediately or one cycle later with `REGISTER_DEALLOCATION`. The RAM must sample every issued address and return exactly one response on the same port `LATENCY` cycles later. The block delays the winning FIFO ID, but passes through RAM response valid and data. In the [two-port example](tests/fifo_shared_pop_ctrl_credit_ext_arbiter_test.bx), rows 4 and 6 compete for port zero while row 3 uses port one. Row 6 issues a cycle later. All FIFOs can already report empty when the first two words arrive because `pop_empty` follows `ram_empty`.
+
+Neither reset masks current reads or responses. At the edge, either reset reloads `credit_initial_pop`, clears registered deallocations and flushes tag pipeline validity. Tag payloads still capture on their normal enables. Discard outstanding reads across reset, including reads issued on the reset edge. Only local reset drives `pop_sender_in_reset`. The [clocked invariants](tests/fifo_shared_pop_ctrl_credit_ext_arbiter_invariant.bx) check zero-, one- and two-cycle RAM latency, including independent resets.
+
 ## RAM
 
 ### Address decoding and read responses
