@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use multi_xfer_distributor_rr_block::br_multi_xfer_distributor_rr;
+use multi_xfer_reg_fwd_block::br_multi_xfer_reg_fwd;
+
+#[test]
+block default_priority_and_reset() {
+    reg offered: u2;
+    let out = br_multi_xfer_distributor_rr(offered, [1, 0], 0b11);
+    let ports = (out.push_receivable, out.pop_valid, out.pop_data);
+    tick!(rst: true);
+    offered := 1;
+    assert_eq(ports, (1, 0b01, [1, 0]));
+    tick!();
+
+    // Both flows win, but flow one gets the first symbol until reset.
+    offered := 2;
+    assert_eq(ports, (2, 0b11, [0, 1]));
+    tick!(rst: true);
+    assert_eq(ports, (2, 0b11, [1, 0]));
+    tick!();
+    offered := 0;
+    assert_eq(ports, (0, 0, [0, 0]));
+}
+
+// The sender shifts out exactly the prefix accepted by the distributor.
+block buffered(clk, offered: u2, words: u4[3], ready: u5) -> (u2, u5, u4[5]) {
+    let taken: u2;
+    let q = br_multi_xfer_reg_fwd<3, 4>(offered, words, taken);
+    let out = br_multi_xfer_distributor_rr<5, 3, 4>(q.pop_sendable, q.pop_data, ready);
+    taken = out.push_receivable;
+    (taken, out.pop_valid, out.pop_data)
+}
+
+#[test]
+block partial_refill_and_wrap() {
+    reg offered: u2;
+    reg words: u4[3];
+    reg ready: u5;
+    let ports = buffered(offered, words, ready);
+    tick!(rst: true);
+    offered := 3;
+    words := [1, 2, 3];
+    ready := 0b11111;
+    assert_eq(ports, (0, 0, [0, 0, 0, 0, 0]));
+    tick!();
+
+    // Flows one and three take 1 and 2. The sender appends 4 and 5 after 3.
+    offered := 2;
+    words := [4, 5, 15];
+    ready := 0b01010;
+    assert_eq(ports, (2, 0b01010, [0, 1, 0, 2, 0]));
+    tick!();
+
+    // A stall preserves both the batch and the priority order 4, 0, 1.
+    offered := 0;
+    ready := 0;
+    assert_eq(ports, (0, 0, [0, 0, 0, 0, 0]));
+    tick!();
+    ready := 0b11111;
+    assert_eq(ports, (3, 0b10011, [4, 5, 0, 0, 3]));
+    tick!();
+
+    // An empty cycle leaves flow two next despite all five being ready.
+    offered := 1;
+    words := [6, 15, 15];
+    assert_eq(ports, (0, 0, [0, 0, 0, 0, 0]));
+    tick!();
+    offered := 0;
+    assert_eq(ports, (1, 0b00100, [0, 0, 6, 0, 0]));
+    tick!();
+    assert_eq(ports, (0, 0, [0, 0, 0, 0, 0]));
+}

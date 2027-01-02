@@ -111,6 +111,12 @@ In `br_flow_reg_none`, ready and valid both propagate in the current cycle. When
 
 The [transition](modules/multi_xfer_reg_fwd.x) preserves unconsumed symbols in order, even when more symbols arrive during a stall. A reset edge clears the count and every lane. The [DSLX contract](tests/multi_xfer_reg_fwd_contract.x) and [BX invariant](tests/multi_xfer_reg_fwd_invariant.bx) compare all outputs with an independent queue for `(N, W) = (2, 1), (3, 8), (4, 3)`. Unused output lanes stay zero. Input lanes outside the accepted prefix cannot affect the stored queue. These binary proofs allow arbitrary input data on each cycle, including changes to rejected offers.
 
+[`br_multi_xfer_distributor_rr<N, K, W>`](modules/multi_xfer_distributor_rr_block.bx) routes up to `K` symbols of `W` bits to `N` flows per cycle. The defaults are `(2, 2, 1)`, with `2 <= K <= N` and `W >= 1`. Set `push_sendable` to the number of offered symbols (`0..=K`) and put the first in slot zero. **Consumers must not wait for valid before asserting ready.** Each ready flow requests service from the [multi-grant arbiter](#multiple-grants). Only winners see valid, and all other lanes see zero data.
+
+`push_receivable` is the number transferred, not spare capacity. The [distributor](modules/multi_xfer_distributor_rr.x) stores no symbols. The sender must shift any unaccepted suffix down to slot zero for the next offer. In the [clocked example](tests/multi_xfer_distributor_rr_test.bx), flows 1 and 3 take the first two symbols of `[1, 2, 3]`. The forward register retains `3` and appends `4` and `5`. After a stall, all flows are ready. The next three winners are 4, 0 and 1, so the output lanes carry `[4, 5, 0, 0, 3]`.
+
+The search resumes after the last winner. An empty offer or no ready flows leaves priority unchanged. A synchronous reset edge puts flow zero first without gating the current outputs. The [DSLX contract](tests/multi_xfer_distributor_rr_contract.x) and [BX invariants](tests/multi_xfer_distributor_rr_invariant.bx) compare each symbol with a circular scan. Between resets, a continuously ready flow can be passed by at most `N - 1` competing grants before service.
+
 ### Selecting a buffer by depth and timing
 
 [`br_flow_buffer<D, W, REGISTER_PUSH, REGISTER_POP>`](modules/flow_buffer_block.bx) selects among the flow registers and the bypass FIFO. The defaults are `D = 1`, `W = 1`, `REGISTER_PUSH = (D > 1)` and `REGISTER_POP = true`. Width must be positive. Bedrock’s assertion and coverage switches are omitted.

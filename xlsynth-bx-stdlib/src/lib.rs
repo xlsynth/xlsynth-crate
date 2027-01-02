@@ -213,6 +213,10 @@ library_sources! {
     "flow_xbar_rr_block.bx" => FLOW_XBAR_RR_BLOCK_BX, flow_xbar_rr_block_path;
     "mul_seq_variants.x" => MUL_SEQ_VARIANTS_DSLX, mul_seq_variants_path;
     "mul_variants.x" => MUL_VARIANTS_DSLX, mul_variants_path;
+    "multi_xfer_distributor_rr.x" =>
+        MULTI_XFER_DISTRIBUTOR_RR_DSLX, multi_xfer_distributor_rr_path;
+    "multi_xfer_distributor_rr_block.bx" =>
+        MULTI_XFER_DISTRIBUTOR_RR_BLOCK_BX, multi_xfer_distributor_rr_block_path;
     "multi_xfer_reg_fwd.x" => MULTI_XFER_REG_FWD_DSLX, multi_xfer_reg_fwd_path;
     "multi_xfer_reg_fwd_block.bx" => MULTI_XFER_REG_FWD_BLOCK_BX, multi_xfer_reg_fwd_block_path;
     "mux_bin.x" => MUX_BIN_DSLX, mux_bin_path;

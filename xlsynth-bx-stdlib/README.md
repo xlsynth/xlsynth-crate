@@ -28,6 +28,7 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_flow_reg_both`](modules/flow_reg_both_block.bx) — Registers both directions and holds up to two words.
 - [`flow_reg_none<T>`, `flow_reg_fwd<T>`, `flow_reg_rev<T>`, `flow_reg_both<T>`](modules/flow_reg.bx) — The same four stages for [native BX payloads](BEDROCK.md#native-bx-payloads).
 - [`br_multi_xfer_reg_fwd`](modules/multi_xfer_reg_fwd_block.bx) — Buffers several symbols and transfers a variable count each cycle.
+- [`br_multi_xfer_distributor_rr`](modules/multi_xfer_distributor_rr_block.bx) — Sends successive symbols to ready flows in round-robin order.
 - [`br_flow_buffer`](modules/flow_buffer_block.bx) — Selects wires, flow registers or a FIFO by depth and timing requirements.
 
 ### [Flow width conversion](BEDROCK.md#flow-width-conversion)

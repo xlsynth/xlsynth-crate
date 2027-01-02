@@ -59,6 +59,11 @@ fn tracker_linked_list_ctrl_preserves_append_order() -> Result<(), Box<dyn std::
 }
 
 #[test]
+fn multi_xfer_distributor_rr_routes_partial_batches() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests("multi_xfer_distributor_rr_test")
+}
+
+#[test]
 fn multi_xfer_reg_fwd_preserves_partial_batches() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests("multi_xfer_reg_fwd_test")
 }
