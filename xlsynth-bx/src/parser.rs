@@ -196,14 +196,9 @@ pub(crate) fn is_match_binding_name(name: &str) -> bool {
     name != "_" && is_use_identifier(name) && !crate::check::is_dslx_builtin_value(name)
 }
 
-/// DSLX permits `self` only at the head of a value path and `_` only after
-/// a qualifier. Both spellings are valid in declarations.
+/// DSLX permits `self` only at the head of a value path.
 pub(crate) fn validate_dslx_value_path(name: &str) -> Result<(), String> {
-    let mut components = name.split("::");
-    if components.next() == Some("_") {
-        return Err("wildcard pattern '_' cannot be used as a reference".into());
-    }
-    if components.any(|member| member == "self") {
+    if name.split("::").skip(1).any(|member| member == "self") {
         return Err("expected an identifier after '::', got 'self'".into());
     }
     Ok(())
@@ -683,6 +678,7 @@ pub(crate) fn parse_written_concrete_type(source: &str) -> Option<Type> {
     const TYPED_DIMENSION_DEPTH: usize = 5;
 
     let mut parser = Parser::new(source, false).ok()?;
+    parser.dialect = Dialect::Dslx;
     let original = std::mem::take(&mut parser.tokens);
     let mut tuple_depth = 0usize;
     let mut i = 0;
@@ -1639,8 +1635,29 @@ impl<'s> Parser<'s> {
         self.take_identifier(self.identifier_predicate())
     }
 
+    /// A wildcard has a source position, but never introduces a name.
+    fn eat_wildcard(&mut self) -> bool {
+        if !self.eat("_") {
+            return false;
+        }
+        self.record_wildcard(self.pos - 1);
+        true
+    }
+
+    /// Only binding patterns and positional parameters can discard a value.
+    fn take_binding_name(&mut self, valid: fn(&str) -> bool) -> Result<String, String> {
+        if self.eat_wildcard() {
+            Ok("_".into())
+        } else {
+            self.take_identifier(valid)
+        }
+    }
+
     fn take_identifier(&mut self, valid: fn(&str) -> bool) -> Result<String, String> {
         let text = self.peek(0);
+        if text == "_" && self.dialect == Dialect::Bx {
+            return Err(self.error("wildcard pattern '_' can only discard a value"));
+        }
         if valid(text) && (!self.dslx_value_grammar() || is_function_identifier(text)) {
             self.pos += 1;
             Ok(text.to_owned())
@@ -2432,8 +2449,17 @@ impl<'s> Parser<'s> {
         Ok(items)
     }
 
-    /// Each function parameter is visible from its own annotation onwards.
+    /// Named parameters are visible from their own annotation onwards.
+    /// Discards still contribute an argument type and position.
     fn function_param(&mut self) -> Result<Param, String> {
+        if self.eat_wildcard() {
+            self.expect(":")?;
+            return Ok(Param {
+                location: NodeLocation::default(),
+                name: "_".into(),
+                ty: self.annotation()?.value,
+            });
+        }
         self.bind_local_value(self.peek(0));
         self.local_param()
     }
@@ -2975,9 +3001,6 @@ impl<'s> Parser<'s> {
                 && !matches!(self.peek(1), "if" | "match")
                 && self.eat("const")
             {
-                if self.peek(0) == "_" {
-                    return Err(self.error("a local constant requires a name"));
-                }
                 let (def, depth) = self.const_def(false)?;
                 self.bind_local_value(&def.name);
                 height = height.max(depth);
@@ -3150,10 +3173,8 @@ impl<'s> Parser<'s> {
             });
         }
         let offset = self.tokens[self.pos].start;
-        let name = self.take_identifier(valid_name)?;
-        if name == "_" {
-            self.record_wildcard(self.pos - 1);
-        } else if names.insert(name.clone(), self.pos - 1).is_some() {
+        let name = self.take_binding_name(valid_name)?;
+        if name != "_" && names.insert(name.clone(), self.pos - 1).is_some() {
             return Err(match site {
                 PatternSite::UnrolledLoop => {
                     self.error_at(offset, &format!("duplicate loop binding '{name}'"))
@@ -3195,13 +3216,11 @@ impl<'s> Parser<'s> {
             }
             let name = if self.eat(":") {
                 self.record_field_label(self.pos - 2, ty.name_token);
-                self.take_identifier(is_function_identifier)?
+                self.take_binding_name(is_function_identifier)?
             } else {
                 field.clone()
             };
-            if name == "_" {
-                self.record_wildcard(self.pos - 1);
-            } else if names.insert(name.clone(), self.pos - 1).is_some() {
+            if name != "_" && names.insert(name.clone(), self.pos - 1).is_some() {
                 return Err(self.error(&format!("duplicate name '{name}' in binding pattern")));
             }
             fields.push((field, name.into()));
@@ -3897,13 +3916,6 @@ impl<'s> Parser<'s> {
             {
                 return Err(self.error("the keyword 'self' cannot refer to a type alias"));
             }
-            if spelling == "_"
-                && (self.literal_type_head(spelling) || self.is_visible_value(spelling))
-                && !self.is_type_parameter(spelling)
-                && !self.visible_literal_type(spelling, false)
-            {
-                return Err(self.error("'_' does not name a type in this scope"));
-            }
             // A cast can be followed immediately by a less-than comparison.
             // Type parameters can name scalar cast targets, including
             // in a tuple of comparisons such as (x as T < 1, 2 > (y)).
@@ -4377,13 +4389,6 @@ impl<'s> Parser<'s> {
         let equals = self.pos;
         self.expect("=")?;
         let value = self.expr()?;
-        // DSLX's single-name let hides a type named '_'. A wildcard inside a
-        // destructuring pattern discards the value without hiding the type.
-        if matches!(&head.pattern, BindingPattern::Name(binding) if binding.is_wildcard())
-            && (self.is_type_parameter("_") || self.literal_type_head("_"))
-        {
-            self.bind_local_value("_");
-        }
         if self.locations.is_some() {
             self.locate_let_pattern(&mut head.pattern, head.start, &head.names);
         }
@@ -4553,8 +4558,7 @@ impl<'s> Parser<'s> {
         &mut self,
         spellings: &mut MatchPatternSpellings,
     ) -> Result<MatchPattern, String> {
-        if self.eat("_") {
-            self.record_wildcard(self.pos - 1);
+        if self.eat_wildcard() {
             spellings.current.push('_');
             return Ok(MatchPattern::Wildcard);
         }
@@ -5273,12 +5277,6 @@ impl<'s> Parser<'s> {
             && (self.starts_bit_literal()? || self.starts_array_literal_type())
         {
             return self.parse_annotated_literal();
-        }
-        if self.dslx_value_grammar()
-            && text == "_"
-            && !(self.peek(1) == "{" && self.visible_literal_type(text, false))
-        {
-            return Err(self.error("wildcard pattern '_' cannot be used as a reference"));
         }
         if self.eat("(") {
             let mut expr = self.parenthesized(Self::expr, |parser, fields| {
@@ -6682,11 +6680,9 @@ impl<'s> Parser<'s> {
     /// Read a lambda parameter's name and annotation in the supplied scope.
     fn lambda_parameter(&mut self, visible_in_annotation: bool) -> Result<LambdaParameter, String> {
         let id = self.pos;
-        let name = self.take_identifier(is_use_identifier)?;
+        let name = self.take_binding_name(is_use_identifier)?;
         let ty = self.eat(":").then(|| self.annotation()).transpose()?;
-        if name == "_" {
-            self.record_wildcard(id);
-        } else {
+        if name != "_" {
             let visible = if visible_in_annotation { id } else { self.pos };
             self.record_local(
                 id,
@@ -8311,12 +8307,13 @@ block wires(clk, xs: (sN[sizes::WIDTH], bool)[WORDS]) -> (sN[sizes::WIDTH], bool
             "xN[sizes::SIGNED][8]",
             "xN[true][WORDS]",
             "uN[self]",
-            "u8[sizes::_]",
+            "u8[sizes::_width]",
         ] {
             parse_module(&format!("fn pass(x:{ty})->{ty} {{ x }}"))?;
         }
         for (ty, message) in [
             ("u8[_]", "wildcard pattern"),
+            ("u8[sizes::_]", "wildcard pattern"),
             ("uN[sizes::self]", "expected an identifier after '::'"),
         ] {
             for source in [
@@ -9673,6 +9670,38 @@ use device::{math::{mac, Header'}, constants::BIAS, timing as clock};"#;
         }
         let deep = format!("use {}leaf;", "a::".repeat(64));
         assert!(parse_module(&deep).unwrap_err().contains("syntax nesting"));
+    }
+
+    #[test]
+    fn wildcard_is_not_a_declaration_or_reference() -> Result<(), String> {
+        for template in [
+            "fn NAME(x: u8) -> u8 { x }",
+            "block NAME(clk, x: u8) -> u8 { x }",
+            "block b(clk, NAME: u8) -> u8 { u8:0 }",
+            "block b(clk) -> u8 { reg NAME: u8; u8:0 }",
+            "type NAME = u8;",
+            "const NAME = u8:0;",
+            "struct Data { NAME: u8 }",
+            "enum E: u8 { NAME = 0 }",
+            "fn f<NAME>(x: u8) -> u8 { x }",
+            "fn f<NAME: u32>(x: u8) -> u8 { x }",
+            "block b<NAME: fn(u8) -> u8>(clk, x: u8) -> u8 { x }",
+            "use lib::NAME;",
+            "use lib::item as NAME;",
+            "extern fn hw::NAME(x: u8) -> u8;",
+            "fn f(x: u8) -> u8 { let _ = x; NAME }",
+            "block b(clk, x: u8) -> u8 { let _ = x; NAME(x) }",
+            "block b(clk, x: u8) -> u8 { NAME::f(x) }",
+            "block b(clk, x: u8) -> u8 { lib::NAME(x) }",
+            "fn f(s: S) -> u8 { s.NAME }",
+            "fn f(s: S) -> u8 { let S { NAME: v } = s; v }",
+            "fn f(s: S) -> S { S { NAME: u8:0 } }",
+        ] {
+            parse_module(&template.replace("NAME", "_kept"))?;
+            let invalid = template.replace("NAME", "_");
+            assert!(parse_module(&invalid).is_err(), "{invalid}");
+        }
+        Ok(())
     }
 
     #[test]

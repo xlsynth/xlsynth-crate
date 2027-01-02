@@ -315,7 +315,8 @@ impl<'s> Parser<'s> {
     /// the following function or block keyword.
     pub(super) fn begin_item_at(&mut self, start: usize, id: usize, public: bool, keyword: usize) {
         let Some(b) = &mut self.locations else { return };
-        if !is_dslx_member_name(self.tokens[id].text) {
+        let name = self.tokens[id].text;
+        if !is_dslx_member_name(name) || (self.dialect == Dialect::Bx && name == "_") {
             return;
         }
         b.map.declarations.insert(
@@ -441,15 +442,14 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// A discard is neither a declaration nor a use of an outer `_`.
+    /// A discard is neither a declaration nor a reference.
     pub(super) fn record_wildcard(&mut self, id: usize) {
         if let Some(b) = &mut self.locations {
             b.map.wildcards.insert(b.token(self.tokens[id]));
         }
     }
 
-    /// Retain a declaration's lexical extent. An explicit declaration can
-    /// be named `_`; pattern parsers identify wildcards separately.
+    /// Retain a declaration's lexical extent.
     pub(super) fn record_local(
         &mut self,
         id: usize,

@@ -608,12 +608,12 @@ fn discarded_map_element_preserves_the_captured_type_alias() -> Result<(), Strin
     // Capturing the argument must not expose the outer u16 alias in the
     // lambda's annotations or body. The wildcard introduces no binding.
     let source = r#"
-type _ = u16;
+type _Word = u16;
 fn first(xs: u8[1]) -> u8 { xs[0] }
 fn run(x: u8) -> u8 {
     first({
-        type _ = u8;
-        map([x], |_: _| -> _ { _:42 })
+        type _Word = u8;
+        map([x], |_: _Word| -> _Word { _Word:42 })
     })
 }
 const_assert!(run(u8:7) == u8:42);

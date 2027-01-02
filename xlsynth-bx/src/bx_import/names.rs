@@ -188,9 +188,7 @@ impl<'a> Scope<'a> {
                     CallParametricRef::Type(name, decl) => {
                         declarations.push(prefix.type_parametric(name, decl)?);
                     }
-                    CallParametricRef::Value(value) => {
-                        prefix.bind_as(&value.name, Local::NamedValue)
-                    }
+                    CallParametricRef::Value(value) => prefix.bind(&value.name),
                     CallParametricRef::Callback(callback) => {
                         prefix.bind_as(&callback.name, Local::CallbackFormal);
                     }
@@ -337,13 +335,11 @@ impl<'m> UnlinkedBlockScope<'m> {
     }
 }
 
-/// Local values shadow module callees. Only ordinary pattern bindings treat
-/// `_` as a discard; explicit parameters and hardware names can bear that name.
+/// The nearest local binding determines whether a module name is visible.
 #[derive(Clone, Copy, PartialEq)]
 enum Local {
-    Lexical,
+    Value,
     TypeAlias,
-    NamedValue,
     TypeFormal,
     CallbackFormal,
 }
@@ -414,7 +410,7 @@ impl<'a> Scope<'a> {
 
     fn bind_record(&mut self, name: &str, kind: Local, record: Option<&'a str>) {
         let binding = LocalBinding { kind, record };
-        if (name != "_" || kind != Local::Lexical) && self.locals.get(name) != Some(&binding) {
+        if name != "_" && self.locals.get(name) != Some(&binding) {
             self.locals.bind(name.to_owned(), binding);
         }
     }
@@ -446,7 +442,7 @@ impl<'a> Scope<'a> {
     }
 
     fn bind(&mut self, name: &str) {
-        self.bind_as(name, Local::Lexical);
+        self.bind_as(name, Local::Value);
     }
 
     fn bind_pattern(&mut self, pattern: &BindingPattern) {
@@ -478,7 +474,7 @@ impl<'a> Scope<'a> {
         if matches!(
             name,
             FOLD_ACCUMULATOR_NAME | FOLD_ELEMENT_NAME | MAP_BITS_ELEMENT_NAME
-        ) && self.local(name) == Some(&Local::Lexical)
+        ) && self.local(name) == Some(&Local::Value)
         {
             return Ok(name.to_owned());
         }
@@ -517,7 +513,7 @@ impl<'a> Scope<'a> {
     /// Qualified externs and imports both require a visible qualifier.
     fn callee(&self, name: &str) -> Result<String, String> {
         match self.local(name) {
-            Some(Local::Lexical | Local::NamedValue | Local::TypeAlias) => {
+            Some(Local::Value | Local::TypeAlias) => {
                 // Resolve the local now, but diagnose calling a value only
                 // if the checker elaborates this iteration.
                 Ok(mark_local_callee(name))
@@ -700,7 +696,7 @@ impl<'a> Scope<'a> {
 
     /// The formal hides module names in its own annotation and default.
     fn value_parametric(&mut self, value: &ParametricBinding) -> Result<ParametricBinding, String> {
-        self.bind_as(&value.name, Local::NamedValue);
+        self.bind(&value.name);
         Ok(ParametricBinding {
             name: value.name.clone(),
             ty: self.ty(&value.ty)?,
@@ -726,7 +722,7 @@ impl<'a> Scope<'a> {
         params
             .iter()
             .map(|p| {
-                self.bind_record(&p.name, Local::NamedValue, self.record_type(&p.ty));
+                self.bind_record(&p.name, Local::Value, self.record_type(&p.ty));
                 self.param(p)
             })
             .collect()
@@ -734,7 +730,7 @@ impl<'a> Scope<'a> {
 
     fn timing_ports(&mut self, clock: Option<&str>, reset: Option<&str>) {
         for name in clock.into_iter().chain(reset) {
-            self.bind_as(name, Local::NamedValue);
+            self.bind(name);
         }
     }
 
@@ -769,7 +765,7 @@ impl<'a> Scope<'a> {
         };
         if let BindingPattern::Name(local) = &result.pattern {
             let record = self.binding_record(binding.ty.as_ref(), &binding.value);
-            self.bind_record(&local.name, Local::Lexical, record);
+            self.bind_record(&local.name, Local::Value, record);
         } else {
             self.bind_pattern(&result.pattern);
         }
@@ -799,7 +795,7 @@ impl<'a> Scope<'a> {
                         let record = self.record_type(ty);
                         let ty = self.ty(ty)?;
                         let init = init.as_ref().map(|e| self.expr(e)).transpose()?;
-                        self.bind_record(name, Local::Lexical, record);
+                        self.bind_record(name, Local::Value, record);
                         TestStmtKind::Reg {
                             name: name.clone(),
                             ty,
@@ -906,7 +902,7 @@ impl<'a> Scope<'a> {
         let statements = def
             .statements
             .iter()
-            .map(|stmt| self.statement(stmt, Local::NamedValue))
+            .map(|stmt| self.statement(stmt))
             .collect::<Result<_, _>>()?;
         Ok(Block {
             location: def.location.clone(),
@@ -931,7 +927,7 @@ impl<'a> Scope<'a> {
         })
     }
 
-    fn statement(&mut self, stmt: &Stmt, local: Local) -> Result<Stmt, String> {
+    fn statement(&mut self, stmt: &Stmt) -> Result<Stmt, String> {
         Ok(match stmt {
             Stmt::ConstAssert(assertion) => Stmt::ConstAssert(self.const_assert(assertion)?),
             Stmt::Assert {
@@ -946,7 +942,7 @@ impl<'a> Scope<'a> {
             Stmt::Reg { name, ty, reset } => {
                 let record = self.record_type(ty);
                 let ty = self.ty(ty)?;
-                self.bind_record(name, local, record);
+                self.bind_record(name, Local::Value, record);
                 Stmt::Reg {
                     name: name.clone(),
                     ty,
@@ -962,7 +958,7 @@ impl<'a> Scope<'a> {
                 let record = self.binding_record(ty.as_ref(), value);
                 let ty = self.optional_type(ty)?;
                 let value = self.expr(value)?;
-                self.bind_record(&binding.name, local, record);
+                self.bind_record(&binding.name, Local::Value, record);
                 Stmt::Let {
                     instance_name: instance_name.clone(),
                     name: binding.clone(),
@@ -974,7 +970,7 @@ impl<'a> Scope<'a> {
             Stmt::Wire { name: binding, ty } => {
                 let record = self.record_type(ty);
                 let ty = self.ty(ty)?;
-                self.bind_record(&binding.name, local, record);
+                self.bind_record(&binding.name, Local::Value, record);
                 Stmt::Wire {
                     name: binding.clone(),
                     ty,
@@ -994,11 +990,8 @@ impl<'a> Scope<'a> {
                 }
                 self.guard_depth += 1;
                 let condition = self.expr(condition)?;
-                let body = self.nested(|scope| {
-                    body.iter()
-                        .map(|stmt| scope.statement(stmt, local))
-                        .collect()
-                })?;
+                let body =
+                    self.nested(|scope| body.iter().map(|stmt| scope.statement(stmt)).collect())?;
                 self.guard_depth -= 1;
                 Stmt::If { condition, body }
             }
@@ -1165,7 +1158,7 @@ impl<'a> Scope<'a> {
                                 let ty = scope.optional_type(&def.ty)?;
                                 let value = scope.expr(&def.value)?;
                                 let record = scope.binding_record(def.ty.as_ref(), &def.value);
-                                scope.bind_record(&def.name, Local::Lexical, record);
+                                scope.bind_record(&def.name, Local::Value, record);
                                 Ok(ScopeStatement::Const(ConstDef {
                                     location: def.location.clone(),
                                     name: def.name.clone(),
@@ -1211,8 +1204,8 @@ impl<'a> Scope<'a> {
                 let reference =
                     self.reference_in_scope(name, self.value_at, ReferenceKind::Value)?;
                 if reference.contains("::") && !self.names.verification_only {
-                    // Qualification can remove the distinction between `_::A`
-                    // and `module::_::A`. Check the original value path first.
+                    // Check the position of `self` before rewriting the
+                    // qualifier.
                     crate::parser::validate_dslx_value_path(name)?;
                 }
                 Expr::Name(reference)
@@ -1729,7 +1722,7 @@ impl<'a> Scope<'a> {
     fn unrolled_body(&mut self, body: &[Stmt], result: &Expr) -> Result<(Vec<Stmt>, Expr), String> {
         let statements = body
             .iter()
-            .map(|stmt| self.statement(stmt, Local::Lexical))
+            .map(|stmt| self.statement(stmt))
             .collect::<Result<_, _>>()?;
         Ok((statements, self.expr(result)?))
     }

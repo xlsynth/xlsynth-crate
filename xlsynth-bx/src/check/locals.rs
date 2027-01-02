@@ -172,6 +172,7 @@ impl LocalBindings {
 
     /// Require a new declaration, rather than a lexical rebinding.
     pub(super) fn declare(&mut self, name: &str) -> Result<(), String> {
+        super::require_name(name)?;
         // A register or wire in the block may shadow a callback formal.
         if self.get(name).is_some_and(|b| !b.is_callback()) {
             return Err(format!("duplicate name '{name}'"));

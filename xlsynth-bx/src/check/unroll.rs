@@ -1268,7 +1268,7 @@ impl<'a> LexicalScope<'a> {
         self.visited.set(self.visited.get().saturating_add(nodes));
     }
 
-    /// An unrolled binding or lambda parameter can discard its value with `_`.
+    /// A pattern or positional parameter can discard its value with `_`.
     fn bind_pattern_name(&mut self, name: &str) {
         if name != "_" {
             self.bind(name, LexicalKind::Value);
@@ -1478,7 +1478,7 @@ impl BodyChecker<'_, '_> {
             }
         }
         for param in &f.params {
-            locals.bind(&param.name, LexicalKind::Value);
+            locals.bind_pattern_name(&param.name);
             self.check_template_annotation(&param.ty, &locals, NominalUse::Annotation)?;
         }
         self.check_template_annotation(&f.result, &locals, NominalUse::Annotation)?;
@@ -1946,9 +1946,6 @@ impl BodyChecker<'_, '_> {
         callee: bool,
     ) -> Result<(), String> {
         let name = crate::bx_import::local_callee_name(name).unwrap_or(name);
-        if name == "_" && !callee {
-            return Err("cannot read the wildcard binding '_'".into());
-        }
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         let qualifier = name.rsplit_once("::").map(|(prefix, _)| prefix);
         let local = self.lexical_kind(locals, head);
@@ -2122,8 +2119,7 @@ impl BodyChecker<'_, '_> {
             CalleeBinding::Declaration(name, _) => {
                 if let Some(&f) = self.decls.function_templates.get(name) {
                     // The template itself is the visible declaration, not
-                    // a value read (in particular, a function can be named
-                    // `_`).
+                    // a value read.
                     if !parametrics.is_empty() && !f.has_inferred_parametrics() {
                         f.actual_positions(&type_actuals)?;
                     }
@@ -3117,7 +3113,9 @@ pub const VALUE = u8:0;
                 "{native}"
             );
             assert_eq!(
-                check_module_with_options(&parse_module(&bx)?, &options).is_ok(),
+                parse_module(&bx)
+                    .and_then(|module| check_module_with_options(&module, &options))
+                    .is_ok(),
                 accepted,
                 "{bx}"
             );

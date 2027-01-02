@@ -449,15 +449,16 @@ fn unroll_wildcards_leave_named_callbacks_visible() -> Result<(), Box<dyn Error>
     for trips in [0, 1] {
         let bx = format!(
             r#"
-fn _<F:fn(u8)->u8, G:fn(u8)->u8>(x:u8)->u8 {{ F(G(x)) }}
+fn _compose<F:fn(u8)->u8, G:fn(u8)->u8>(x:u8)->u8 {{ F(G(x)) }}
 fn inc(x:u8)->u8 {{ x + u8:1 }}
 block sample(clk, x:u8)->u8 {{
     unroll_for! (_, _) in u32:0..u32:{trips} {{
         let _ = x;
-        _<inc,inc>(x)
+        _compose<inc,inc>(x)
     }}(x)
 }}"#
         );
+        assert!(parse_module(&bx.replace("_compose<inc,inc>", "_<inc,inc>")).is_err());
         let checked = check_module(&parse_module(&bx)?)?;
         let evaluator = BlockEvaluator::lower(&checked, &bx)?;
         assert_eq!(
@@ -471,22 +472,24 @@ block sample(clk, x:u8)->u8 {{
 #[test]
 fn discarded_map_element_leaves_a_specialized_callback_visible() -> Result<(), String> {
     let bx = r#"
-fn _<A: u32, B: u32>(x: u8) -> u8 { x }
+fn _helper<A: u32, B: u32>(x: u8) -> u8 { x }
 block sample(clk, xs: u8[1]) -> u8[1] {
-    map(xs, |_| map(xs, _<1, 2>)[u32:0])
+    map(xs, |_| map(xs, _helper<1, 2>)[u32:0])
 }"#;
     check_module(&parse_module(bx)?)?;
+    assert!(parse_module(&bx.replace("_helper<1, 2>", "_<1, 2>")).is_err());
     Ok(())
 }
 
 #[test]
 fn map_and_counted_wildcards_leave_named_callback_actuals_visible() -> Result<(), Box<dyn Error>> {
     let bx = r#"
-fn _(x:u8)->u8 { x + u8:1 }
+fn _inc(x:u8)->u8 { x + u8:1 }
 fn apply<F:fn(u8)->u8>(x:u8)->u8 { F(x) }
 block sample(clk, xs:u8[2])->u8[2] {
-    map(xs, |_| for ((_, _), _) in [(u8:1, u8:2)] { apply<_>(u8:1) }(u8:0))
+    map(xs, |_| for ((_, _), _) in [(u8:1, u8:2)] { apply<_inc>(u8:1) }(u8:0))
 }"#;
+    assert!(parse_module(&bx.replace("apply<_inc>", "apply<_>")).is_err());
     let checked = check_module(&parse_module(bx)?)?;
     let evaluator = BlockEvaluator::lower(&checked, bx)?;
     assert_eq!(

@@ -1561,7 +1561,9 @@ fn resolve_signature<'a, 'm>(
     for p in params {
         // The owning function or block diagnoses duplicate declarations
         // with its own source context after resolving the signature.
-        scope.insert(p.name.as_str(), SignatureBinding::Data(resolved.len()));
+        if let Some(name) = p.binding_name() {
+            scope.insert(name, SignatureBinding::Data(resolved.len()));
+        }
         let ty = resolve_type(
             &p.ty,
             &|name| scope.contains_key(name),
@@ -1624,7 +1626,17 @@ impl ImportedValueShapes {
     }
 }
 
+/// Caller-built ASTs can bypass the parser, including on qualified extern
+/// names (`chip::f`) and methods (`S.f`).
+fn require_name(name: &str) -> Result<(), String> {
+    if name.split([':', '.']).any(|part| part == "_") {
+        return Err("'_' cannot be used as a name".into());
+    }
+    Ok(())
+}
+
 fn declare(names: &mut BTreeSet<String>, name: &str) -> Result<(), String> {
+    require_name(name)?;
     if names.insert(name.to_owned()) {
         Ok(())
     } else {
@@ -1864,6 +1876,7 @@ impl<'a> Declarations<'a> {
         if let Some(function) = local {
             let dimensions = self.module_dimensions(name);
             for callback in &function.callback_params {
+                require_name(&callback.name)?;
                 let mut resolve = |ty: &Type| {
                     self.check_type_visibility(ty, dimensions.position, |_| false)?;
                     resolve_type(
@@ -1921,7 +1934,9 @@ impl<'a> Declarations<'a> {
             .map(|callback| callback.signature.name.clone())
             .collect();
         for p in &params {
-            declare(&mut names, &p.name)?;
+            if let Some(name) = p.binding_name() {
+                declare(&mut names, name)?;
+            }
             structs
                 .validate_type(&p.ty)
                 .map_err(|e| format!("parameter '{}': {e}", p.name))?;
@@ -2065,6 +2080,10 @@ impl BlockPortLayout {
     }
 
     fn check_output_name(&mut self, name: &str) -> Result<(), String> {
+        // A native DSLX struct can contain a field spelled `_`.
+        if name == "_" {
+            return Err("'_' cannot name an output port".into());
+        }
         if !xlsynth_pir::ir_builder::is_valid_identifier(name) {
             return Err(format!(
                 "output port '{name}' is not a valid XLS IR identifier"
@@ -2471,7 +2490,7 @@ pub fn check_module_with_options(
     module: &Module,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    source_patterns::validate_source_match_patterns(module)?;
+    source_patterns::validate_source_ast(module)?;
     let imports = crate::bx_import::link(module, options)?;
     check_sources(module, imports, options).map_err(crate::bx_import::diagnostic)
 }
@@ -4243,8 +4262,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Signature checking uses the input's type even when the argument is a
     /// literal.
     fn bind_data_parameter(&mut self, name: &str, ty: &Type) {
-        self.locals
-            .insert(name.to_owned(), LocalBinding::data(ty.clone()));
+        if name != "_" {
+            self.locals
+                .insert(name.to_owned(), LocalBinding::data(ty.clone()));
+        }
     }
 
     /// Resolve a data parameter in a specialized signature. The name shadows
@@ -4254,10 +4275,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         formal: &Param,
         resolve: impl FnOnce(&mut Self, &Type) -> Result<Type, String>,
     ) -> Result<Param, String> {
-        self.locals.reserve(&formal.name);
+        if let Some(name) = formal.binding_name() {
+            self.locals.reserve(name);
+        }
         let ty = resolve(self, &formal.ty)?;
-        self.locals
-            .insert(formal.name.clone(), LocalBinding::data(ty.clone()));
+        self.bind_data_parameter(&formal.name, &ty);
         Ok(Param {
             location: formal.location.clone(),
             name: formal.name.clone(),
@@ -5484,9 +5506,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     }
 
     fn named_value(&mut self, name: &str) -> Result<(Type, K), String> {
-        if name == "_" && (self.kind == BodyKind::Function || self.in_loop_scope()) {
-            return Err("cannot read the wildcard binding '_'".into());
-        }
         if self.locals.alias(name).is_some() {
             return Err(format!("'{name}' names a local type, expected a value"));
         }
@@ -7632,7 +7651,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let mut args = self.call_arguments(
             callee,
             args,
-            params.iter().map(|p| (Some(p.name.as_str()), &p.ty)),
+            params.iter().map(|p| (p.binding_name(), &p.ty)),
             dslx_arguments,
         )?;
         if let Some(receiver) = receiver {
@@ -7980,7 +7999,7 @@ mod tests {
         Declarations, ImportOptions, ImportResolver, MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE,
         StructTable, TypeResolver, check_module,
     };
-    use crate::ast::{BindingPattern, Expr, ScopeStatement, Type};
+    use crate::ast::{BindingPattern, Expr, ScopeStatement, Stmt, Type};
     use crate::layout::Layouts;
     use crate::parser::parse_module;
     use crate::typed::{constant_work, value_layout_work};
@@ -9003,6 +9022,103 @@ block parent(clk, x: u8) -> u8 @1 { let y = child(x); y }
         );
         module.uses[1].components.clear();
         assert_eq!(check_module(&module).unwrap_err(), "empty DSLX use path");
+    }
+
+    #[test]
+    fn programmatic_declarations_cannot_make_a_wildcard_readable() -> Result<(), String> {
+        let mut module = parse_module("const K = u8:7; fn f() -> u8 { K }")?;
+        module.constants[0].name = "_".into();
+        module.declaration_order[0] = "_".into();
+        module.functions[0].body = Expr::Name("_".into());
+        assert_eq!(
+            check_module(&module).unwrap_err(),
+            "'_' cannot be used as a name"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn programmatic_block_inputs_must_have_names() -> Result<(), String> {
+        let mut module = parse_module("block b(clk, x: u8) -> u8 { u8:0 }")?;
+        module.blocks[0].params[0].name = "_".into();
+        assert_eq!(
+            check_module(&module).unwrap_err(),
+            "block 'b': '_' cannot be used as a name"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn programmatic_wires_cannot_discard_their_name() -> Result<(), String> {
+        let mut module = parse_module("block b(clk) -> u8 { let w: u8; w = u8:1; u8:0 }")?;
+        let [
+            Stmt::Wire { name, .. },
+            Stmt::DriveWire { name: driver, .. },
+        ] = &mut module.blocks[0].statements[..]
+        else {
+            panic!("expected a wire and its driver");
+        };
+        name.name = "_".into();
+        *driver = "_".into();
+        assert_eq!(
+            check_module(&module).unwrap_err(),
+            "'_' cannot be used as a name"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn programmatic_unused_templates_require_register_names() -> Result<(), String> {
+        let mut module = parse_module("block b<T>(clk, x: T) -> T { reg r: T; r := x; x }")?;
+        let [Stmt::Reg { name, .. }, Stmt::Write { name: target, .. }] =
+            &mut module.blocks[0].statements[..]
+        else {
+            panic!("expected a register and its update");
+        };
+        *name = "_".into();
+        *target = "_".into();
+        assert_eq!(
+            check_module(&module).unwrap_err(),
+            "'_' cannot be used as a name"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn programmatic_method_names_cannot_end_in_a_wildcard() -> Result<(), String> {
+        let mut module =
+            parse_module("struct S { x: u8 } impl S { fn get(self) -> u8 { self.x } }")?;
+        module.functions[0].name = "S._".into();
+        module.declaration_order[1] = "S._".into();
+        assert_eq!(
+            check_module(&module).unwrap_err(),
+            "'_' cannot be used as a name"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn programmatic_callbacks_require_names_with_or_without_inference() -> Result<(), String> {
+        for formals in ["F: fn(u8) -> u8", "N: u32, F: fn(u8) -> u8"] {
+            let mut module = parse_module(&format!("fn apply<{formals}>(x: u8) -> u8 {{ x }}"))?;
+            module.functions[0].callback_params[0].name = "_".into();
+            assert_eq!(
+                check_module(&module).unwrap_err(),
+                "fn 'apply': '_' cannot be used as a name"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn programmatic_enum_members_cannot_be_wildcards() -> Result<(), String> {
+        let mut module = parse_module("enum E: u8 { A = 1 }")?;
+        module.enums[0].members[0].name = "_".into();
+        assert_eq!(
+            check_module(&module).unwrap_err(),
+            "enum 'E': '_' cannot be used as a name"
+        );
+        Ok(())
     }
 
     #[test]

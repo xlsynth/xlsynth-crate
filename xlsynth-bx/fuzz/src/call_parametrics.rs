@@ -230,7 +230,7 @@ fn run<{formal}: fn({ty}) -> {ty}>(x: {ty}) -> {result} {{ {body} }}"#
 }
 
 /// A named element shadows a formal inside its annotation. A discarded
-/// element leaves even an underscore-named helper or type alias visible.
+/// element leaves an underscore-prefixed helper or type alias visible.
 fn check_map_element(flags: u8, ty: &str) -> Result<(), String> {
     let imported = flags & 8 != 0;
     if flags & 1 == 0 {
@@ -246,14 +246,14 @@ const GOOD = run<7>();"#
     } else {
         let separator = if flags & 2 == 0 { "" } else { "::" };
         if flags & 4 != 0 {
-            // A function input is a declaration, unlike a lambda wildcard.
+            // A named function input shadows the helper.
             let params = if flags & 16 == 0 {
-                format!("(_: {ty})")
+                format!("(_f: {ty})")
             } else {
-                "<_: u32>()".into()
+                "<_f: u32>()".into()
             };
-            let body = format!("fn run{params} -> {ty} {{ map([{ty}:0], _{separator}<1>)[0] }}");
-            let hidden = format!("fn _<A: u32>(x: {ty}) -> {ty} {{ x }}\n{body}");
+            let body = format!("fn run{params} -> {ty} {{ map([{ty}:0], _f{separator}<1>)[0] }}");
+            let hidden = format!("fn _f<A: u32>(x: {ty}) -> {ty} {{ x }}\n{body}");
             return check_hidden_binding(&body, &hidden, imported, false);
         }
         if flags & 16 != 0 {
@@ -263,7 +263,7 @@ const GOOD = run<7>();"#
                 format!(
                     r#"fn first(xs: {ty}[1]) -> {ty} {{ xs[0] }}
 fn run(x: {ty}) -> {ty} {{
-    first({{ type _ = {ty}; map([x], |{element}: _| -> _ {{ x }}) }})
+    first({{ type _T = {ty}; map([x], |{element}: _T| -> _T {{ x }}) }})
 }}"#
                 )
             };
@@ -271,9 +271,9 @@ fn run(x: {ty}) -> {ty} {{
         }
         let source = |element: &str| {
             format!(
-                r#"fn _<A: u32, B: u32>(x: {ty}) -> {ty} {{ x }}
+                r#"fn _f<A: u32, B: u32>(x: {ty}) -> {ty} {{ x }}
 block run(clk, xs: {ty}[1]) -> {ty}[1] {{
-    map(xs, |{element}| map([{ty}:0], _{separator}<1, 2>)[u32:0])
+    map(xs, |{element}| map([{ty}:0], _f{separator}<1, 2>)[u32:0])
 }}"#
             )
         };

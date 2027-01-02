@@ -2,23 +2,118 @@
 
 //! Check lexical source rules before specialization and folding erase bindings.
 
-use super::{CheckFailure, Declarations, MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE, ModuleBinding};
+use super::{
+    CheckFailure, Declarations, MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE, ModuleBinding, require_name,
+};
 use crate::ast::SourceNode::{Annotation, Expression, Statement, TestStatement};
 use crate::ast::{
-    Block, CallParametricRef, Expr, Function, MatchArm, MatchPattern, Module, Param,
-    ParametricBinding, ScopeStatement, ScopedSourceNodes, SourceNode, Stmt, TestDecl, TestKind,
-    Type,
+    BindingPattern, Block, CallParametricRef, Expr, Function, MatchArm, MatchPattern, Module,
+    OutputCycles, Param, ParametricBinding, ScopeStatement, ScopedSourceNodes, SourceNode,
+    StageAnnotation, Stmt, TestDecl, TestKind, Type,
 };
 use crate::warnings::BxWarningKind;
 use std::collections::HashSet;
 
-/// Bound match patterns throughout a supplied AST before any recursive clones.
-pub(super) fn validate_source_match_patterns(module: &Module) -> Result<(), String> {
+/// Check paths that are stored outside the expression and annotation trees.
+fn validate_block_paths(block: &Block) -> Result<(), String> {
+    for rule in &block.validity {
+        for path in [&rule.data, &rule.guard] {
+            require_name(&path.root)?;
+            for field in &path.fields {
+                require_name(field)?;
+            }
+        }
+    }
+    let stage = |annotation: &StageAnnotation| match annotation {
+        StageAnnotation::Constant(name) => require_name(name),
+        StageAnnotation::Literal(_) => Ok(()),
+    };
+    for (port, annotation) in &block.input_cycles {
+        require_name(port)?;
+        stage(annotation)?;
+    }
+    match &block.output_cycles {
+        Some(OutputCycles::Uniform(annotation)) => stage(annotation)?,
+        Some(OutputCycles::ByPort(ports)) => {
+            for (port, annotation) in ports {
+                require_name(port)?;
+                stage(annotation)?;
+            }
+        }
+        None => { /* No output stages to check. */ }
+    }
+    Ok(())
+}
+
+/// In `S { field: _ }` only the destination may be a discard.
+fn validate_pattern_fields(pattern: &BindingPattern) -> Result<(), String> {
+    if let BindingPattern::Struct { fields, .. } = pattern {
+        for (field, _) in fields {
+            require_name(field)?;
+        }
+    }
+    Ok(())
+}
+
+/// Check the syntax invariants needed by the checker before linking an AST
+/// supplied without the parser. The checker may never specialize a template.
+pub(super) fn validate_source_ast(module: &Module) -> Result<(), String> {
+    for name in module.overwritten_literal_types.values().flatten() {
+        require_name(name)?;
+    }
+    for block in &module.blocks {
+        validate_block_paths(block)?;
+    }
     let mut pending = module_nodes(module, false);
     while let Some(node) = pending.pop() {
-        if let Expression(Expr::Match { arms, .. } | Expr::ConstMatch { arms, .. }) = node {
-            validate_match_pattern_size(arms)?;
-            validate_tuple_pattern_bindings(arms)?;
+        match node {
+            Statement(
+                Stmt::Reg { name, .. } | Stmt::DriveWire { name, .. } | Stmt::Write { name, .. },
+            ) => require_name(name)?,
+            Statement(Stmt::Let { name, .. } | Stmt::Wire { name, .. }) => {
+                require_name(&name.name)?
+            }
+            Statement(Stmt::LetPattern(binding)) => validate_pattern_fields(&binding.pattern)?,
+            Expression(Expr::Scope { statements, .. }) => {
+                for statement in statements {
+                    match statement {
+                        ScopeStatement::Const(def) => require_name(&def.name)?,
+                        ScopeStatement::TypeAlias(def) => require_name(&def.name)?,
+                        ScopeStatement::Let(binding) => validate_pattern_fields(&binding.pattern)?,
+                        _ => { /* Assertions and expressions introduce no names. */ }
+                    }
+                }
+            }
+            Expression(Expr::Match { arms, .. } | Expr::ConstMatch { arms, .. }) => {
+                validate_match_pattern_size(arms)?;
+                validate_tuple_pattern_bindings(arms)?;
+            }
+            Expression(
+                Expr::Name(name)
+                | Expr::TypeBuiltin { name, .. }
+                | Expr::Call { name, .. }
+                | Expr::ParametricCall { name, .. }
+                | Expr::MapBeforeUse { name, .. },
+            ) => require_name(name)?,
+            Expression(Expr::Field { name, .. } | Expr::MethodCall { name, .. }) => {
+                require_name(&name.name)?;
+            }
+            Expression(Expr::NamedMap {
+                target, callback, ..
+            }) => {
+                require_name(target)?;
+                require_name(callback)?;
+            }
+            Expression(Expr::Map(map)) => require_name(&map.target)?,
+            Expression(expr) if let Some(literal) = expr.struct_literal() => {
+                require_name(literal.name)?;
+                for (field, _) in literal.fields {
+                    require_name(field)?;
+                }
+            }
+            Annotation(Type::Enum { name, .. }) => require_name(name)?,
+            Annotation(ty) if let Some(name) = ty.constructor_head() => require_name(name)?,
+            _ => { /* Other references are in child nodes. */ }
         }
         node.push_children(&mut pending);
     }
@@ -409,9 +504,7 @@ pub(super) fn validate_match_pattern_size(arms: &[MatchArm]) -> Result<(), Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        needs_constexpr_operands, validate_source_match_patterns, validate_tuple_pattern_bindings,
-    };
+    use super::{needs_constexpr_operands, validate_source_ast, validate_tuple_pattern_bindings};
     use crate::ast::{Expr, MatchArm, MatchPattern, Type};
     use crate::{check_module, parse_module};
 
@@ -451,7 +544,7 @@ KIND stage<FLAG: bool, T: type = uN[const match FLAG { true => u32:8, false => u
         for kind in ["block", "fn"] {
             let mut module = parse_module(&declaration.replace("KIND", kind))?;
             assert!(needs_constexpr_operands(&module, false));
-            validate_source_match_patterns(&module)?;
+            validate_source_ast(&module)?;
             let params = if kind == "block" {
                 &mut module.blocks[0].type_parametric_declarations
             } else {
@@ -465,7 +558,7 @@ KIND stage<FLAG: bool, T: type = uN[const match FLAG { true => u32:8, false => u
             };
             arms[0].patterns[0] = MatchPattern::Rest;
             assert_eq!(
-                validate_source_match_patterns(&module),
+                validate_source_ast(&module),
                 Err("rest marker requires a tuple pattern".into())
             );
         }

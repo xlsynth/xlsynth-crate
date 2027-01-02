@@ -535,6 +535,30 @@ fn a_local_named_self_is_not_a_method_receiver() -> Result<(), String> {
 }
 
 #[test]
+fn discards_have_no_binding_even_during_recovery() -> Result<(), String> {
+    let prefix = r#"struct S { x: u8 }
+fn f(_: u8, _: bool, s: S) -> u8 {
+    let S { x: _ } = s;
+    let (_, x) = (u8:1, u8:2);
+    let _ = unroll_for! (_, a) in u8:0..1 { a }(x);
+    map([x], |_| match x { _ => x })[0]
+}"#;
+    for (suffix, count) in [("", 8), (" fn _() {}", 9), (" type _ = u8;", 9)] {
+        let source = format!("{prefix}{suffix}");
+        let parsed = parse_module_with_locations(&source);
+        assert_eq!(parsed.is_ok(), suffix.is_empty(), "{source}");
+        let names = SourceBindings::from_bx(source, &parsed)?;
+        assert!(names.global("_").is_none());
+        assert_eq!(names.occurrences("_").count(), count);
+        for occurrence in names.occurrences("_") {
+            assert!(occurrence.declaration().is_none());
+            assert!(occurrence.binding().is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn scoped_names_do_not_capture_unrelated_occurrences() -> Result<(), String> {
     for (source, name, expected) in [
         // A let shadows the callee after its initializer, a register before
@@ -627,37 +651,21 @@ block other(clk, x: u8) -> u8 { Self::load(x) }"#,
             "load",
             vec![Some(0), None, Some(0)],
         ),
-        // An explicit function parameter named `_` is not a wildcard.
+        // Underscore-prefixed names still shadow earlier declarations.
         (
-            "fn _(x: u8, y: u8) -> u8 { x + y } block lane<_: fn(u8) -> u8>(clk, x: u8) -> u8 { _(x) }",
-            "_",
+            "fn _op(x: u8, y: u8) -> u8 { x + y } block lane<_op: fn(u8) -> u8>(clk, x: u8) -> u8 { _op(x) }",
+            "_op",
             vec![Some(0), Some(1), Some(1)],
         ),
         (
-            "fn _<N: u32>(x: u8) -> u8 { x } fn run(_: u8) -> u8 { map([u8:0], _<1>)[0] }",
-            "_",
+            "fn _step<N: u32>(x: u8) -> u8 { x } fn run(_step: u8) -> u8 { map([u8:0], _step<1>)[0] }",
+            "_step",
             vec![Some(0), Some(1), Some(1)],
         ),
-        // A discard is neither a declaration nor a use of the parameter.
         (
-            "fn f(_: u8) -> u8 { let (_, x) = (u8:1, u8:2); map([x], |_| match x { _ => x })[0] }",
-            "_",
-            vec![Some(0), None, None, None],
-        ),
-        (
-            "fn f(_: u8) -> u8 { unroll_for! (_, a) in u8:0..u8:1 { let _ = a; a }(u8:0) }",
-            "_",
-            vec![Some(0), None, None],
-        ),
-        (
-            "struct S { x: u8 } fn f(_: u8, s: S) -> u8 { let S { x: _ } = s; u8:0 }",
-            "_",
-            vec![Some(0), None],
-        ),
-        (
-            "type _ = u16; fn f(x: u8) -> u8[1] { type _ = u8; map([x], |_: _| -> _ { _:42 }) }",
-            "_",
-            vec![Some(0), Some(1), None, Some(1), Some(1), Some(1)],
+            "type _Word = u16; fn f(x: u8) -> u8[1] { type _Word = u8; map([x], |_: _Word| -> _Word { _Word:42 }) }",
+            "_Word",
+            vec![Some(0), Some(1), Some(1), Some(1), Some(1)],
         ),
     ] {
         let names = complete(source)?;

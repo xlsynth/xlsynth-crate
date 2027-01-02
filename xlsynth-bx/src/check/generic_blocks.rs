@@ -36,6 +36,7 @@ pub(super) fn callback_argument_name(expr: &Expr) -> Result<&str, String> {
 pub(super) fn validate_declaration(block: &Block) -> Result<(), String> {
     let mut type_params = BTreeSet::new();
     for name in &block.type_params {
+        super::require_name(name)?;
         if !is_identifier(name) {
             return Err(format!("invalid type parameter name '{name}'"));
         }
@@ -46,6 +47,7 @@ pub(super) fn validate_declaration(block: &Block) -> Result<(), String> {
     let mut callback_names = BTreeSet::new();
     for callback in &block.callback_params {
         let name = &callback.name;
+        super::require_name(name)?;
         if !is_use_identifier(name) {
             return Err(format!("invalid callable parameter name '{name}'"));
         }
@@ -58,6 +60,7 @@ pub(super) fn validate_declaration(block: &Block) -> Result<(), String> {
     let mut previous_index = None;
     for parametric in &block.value_parametrics {
         let name = parametric.name.as_str();
+        super::require_name(name)?;
         if !is_identifier(name) {
             return Err(format!("invalid value parametric name '{name}'"));
         }

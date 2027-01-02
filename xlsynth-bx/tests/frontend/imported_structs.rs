@@ -4,6 +4,7 @@ use super::support::search_paths;
 use std::{error::Error, fs, io, path::Path};
 
 use tempfile::{TempDir, tempdir};
+use xlsynth_bx::ast::Expr;
 use xlsynth_bx::check::CheckedStmtKind;
 use xlsynth_bx::{
     CompilationSession, ImportOptions, ResetBehavior, check_module_with_options,
@@ -222,26 +223,35 @@ fn sample(x:u8, y:u8)->(bool, s8) {
 }
 
 #[test]
-fn enum_value_paths_follow_dslx_identifier_rules() -> Result<(), Box<dyn Error>> {
+fn enum_value_paths_distinguish_discards_from_identifiers() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let declarations =
-        "pub enum self:u2 { A=0 } pub enum _:u2 { A=1 } pub enum E:u2 { self=1, _=2 }";
+        "pub enum self:u2 { A=0 } pub enum _Mode:u2 { A=1 } pub enum E:u2 { self=1, _Member=2 }";
     fs::write(dir.path().join("protocol.bx"), declarations)?;
     let options = search_paths(&[dir.path()]);
     for (uses, path, valid) in [
-        ("", "_::A", false),
+        ("", "_Mode::A", true),
         ("", "E::self", false),
         ("", "self::A", true),
-        ("", "E::_", true),
+        ("", "E::_Member", true),
         ("use protocol;", "protocol::self::A", false),
         ("use protocol;", "protocol::E::self", false),
-        ("use protocol;", "protocol::_::A", true),
-        ("use protocol;", "protocol::E::_", true),
-        ("use protocol;", "_::A", false),
+        ("use protocol;", "protocol::_Mode::A", true),
+        ("use protocol;", "protocol::E::_Member", true),
     ] {
         let source = format!("{uses} {declarations} block sample(clk)->u2 {{ {path} as u2 }}");
         let result = check_module_with_options(&parse_module(&source)?, &options);
         assert_eq!(result.is_ok(), valid, "{source}: {result:?}");
+    }
+    for (uses, path) in [
+        ("", "_::A"),
+        ("", "E::_"),
+        ("use protocol;", "protocol::_::A"),
+        ("use protocol;", "protocol::E::_"),
+        ("use protocol;", "_::A"),
+    ] {
+        let source = format!("{uses} {declarations} block sample(clk)->u2 {{ {path} as u2 }}");
+        assert!(parse_module(&source).is_err(), "{source}");
     }
     Ok(())
 }
@@ -940,6 +950,45 @@ fn a_dslx_field_can_use_a_bx_keyword() -> Result<(), Box<dyn Error>> {
         check_module_with_options(&parse_module(&bx)?, &options).unwrap_err(),
         "block 'sample': output port 'reg' is not a valid XLS IR identifier"
     );
+    Ok(())
+}
+
+#[test]
+fn an_imported_underscore_field_cannot_be_selected_or_exposed_as_a_port()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    fs::write(
+        root.path().join("words.x"),
+        "pub struct S { _: u8 } pub struct Word<N: u32> { _: uN[N] }",
+    )?;
+    let options = search_paths(&[root.path()]);
+    // Aggregate inputs and nested results do not expose individual fields.
+    let nested = "use words; block wrap(clk, x: words::S) -> (words::S, bool) { (x, true) }";
+    check_module_with_options(&parse_module(nested)?, &options)?;
+    let mut module = parse_module("use words; fn get(x: words::S) -> u8 { x.field }")?;
+    let Expr::Field { name, .. } = &mut module.functions[0].body else {
+        panic!("expected a field projection");
+    };
+    name.name = "_".into();
+    assert_eq!(
+        check_module_with_options(&module, &options).unwrap_err(),
+        "'_' cannot be used as a name"
+    );
+    let mut validity = parse_module(
+        "use words; block b(clk, x: words::S, v: bool) -> bool { v } prove_validity!(b, { x.field when v });",
+    )?;
+    validity.blocks[0].validity[0].data.fields[0] = "_".into();
+    assert_eq!(
+        check_module_with_options(&validity, &options).unwrap_err(),
+        "'_' cannot be used as a name"
+    );
+    for (formals, ty) in [("", "words::S"), ("<N: u32>", "words::Word<N>")] {
+        let source = format!("use words; block wrap{formals}(clk, x: {ty}) -> {ty} {{ x }}");
+        assert_eq!(
+            check_module_with_options(&parse_module(&source)?, &options).unwrap_err(),
+            "block 'wrap': '_' cannot name an output port",
+        );
+    }
     Ok(())
 }
 

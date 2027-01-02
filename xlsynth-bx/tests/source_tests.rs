@@ -108,6 +108,13 @@ a: {0}:3:30: test 'a' at tick 1: assertion failed: last"#,
 }
 
 #[test]
+fn quickcheck_keeps_unnamed_function_arguments_positional() -> Result<(), String> {
+    let report = run("#[quickcheck] fn p(_: u8, x: bool, _: u16) -> bool { x || !x }")?;
+    assert_eq!(report.tests[0].failure, None);
+    Ok(())
+}
+
+#[test]
 fn quickcheck_signature_precedes_shadowing_body_lets() -> Result<(), String> {
     let report = run(r#"
 const N = u32:4;
