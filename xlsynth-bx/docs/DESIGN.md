@@ -331,6 +331,20 @@ missing answer on a checked selection denotes disagreement, not permission
 to guess from the syntax. Without a checked selection, the server can
 still use written types for incomplete edits and imported DSLX records.
 
+### Matching call arguments to parameters
+
+`SourceBindings::calls()` visits callee names in source order. For
+`p.add(f(x))`, the argument to `add` spans `f(x)` and the argument to `f`
+spans `x`. The parser keeps these byte ranges and the ordered parameter
+tokens in the source map, so neither query needs the function bodies.
+
+`SourceQueries::call_arguments` uses `definition_at` to select the callee,
+then pairs the written arguments with that declaration's data parameters.
+Parametrics, method receivers, clocks and resets don't take slots. In
+`fn keep(_: u8, data: u8)`, the discard takes the first slot but only
+the second argument has a parameter name to return. Missing signatures,
+ambiguous targets and mismatched argument counts yield no matches.
+
 ### Find References across checking roots
 
 `DefinitionTarget::reference_scope()` tells a caller where to look. Ordinary

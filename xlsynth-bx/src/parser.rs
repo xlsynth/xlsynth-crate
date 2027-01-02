@@ -1062,25 +1062,6 @@ struct ParsedArgument {
     span: SourceSpan,
 }
 
-/// A parsed call before the caller decides whether it is a value expression
-/// or an assertion statement.
-struct ParsedCall {
-    name: String,
-    args: Vec<ParsedArgument>,
-}
-
-impl ParsedCall {
-    fn into_expr(self, parser: &Parser<'_>, site: CallSite) -> Result<ParsedExpr, String> {
-        parser.aggregate(self.args.into_iter().map(|arg| arg.expr), |args| {
-            Expr::Call {
-                site,
-                name: self.name,
-                args,
-            }
-        })
-    }
-}
-
 /// A lambda's value binder and optional type written at its declaration.
 struct LambdaParameter {
     name: String,
@@ -2561,7 +2542,7 @@ impl<'s> Parser<'s> {
         let name = self.name_or_qualified_member()?;
         self.begin_item(start, self.pos - 1, false);
         self.expect("(")?;
-        let params = self.list(")", Self::function_param)?;
+        let params = self.value_parameters(Self::function_param)?;
         self.expect("->")?;
         let result = self.annotation()?;
         let symbol = if self.eat("=") {
@@ -2809,13 +2790,13 @@ impl<'s> Parser<'s> {
                 name: "self".into(),
                 ty: Type::Named(target.to_owned()),
             }];
-            if !self.eat(")") {
+            if self.peek(0) != ")" {
                 self.expect(",")?;
-                params.extend(self.list(")", Self::function_param)?);
             }
+            params.extend(self.value_parameters(Self::function_param)?);
             params
         } else {
-            self.list(")", Self::function_param)?
+            self.value_parameters(Self::function_param)?
         };
         let is_property = self.test_function == Some(TestFunction::QuickCheck);
         let result = if is_property {
@@ -3117,8 +3098,8 @@ impl<'s> Parser<'s> {
     /// Hardware labels also occupy the block's SystemVerilog namespace.
     fn assert_arguments(&mut self, hardware: bool) -> Result<(ParsedExpr, String), String> {
         self.expect("(")?;
-        let call = self.ordinary_call("assert!".to_owned(), /* assertion_label= */ true)?;
-        let [predicate, arg] = call.args.try_into().map_err(|_| {
+        let args = self.parsed_arguments(/* assertion_label= */ true)?;
+        let [predicate, arg] = args.try_into().map_err(|_| {
             self.error_at(
                 self.tokens[self.pos - 1].start,
                 "assert! requires a predicate and a label",
@@ -3263,7 +3244,7 @@ impl<'s> Parser<'s> {
         for name in clock.iter().chain(&reset) {
             self.bind_local_value(name);
         }
-        let params = self.list(")", |parser| {
+        let params = self.value_parameters(|parser| {
             if matches!(parser.peek(0), "clk" | "rst") {
                 return Err(parser.error("clock and reset roles cannot be data ports"));
             }
@@ -3706,8 +3687,7 @@ impl<'s> Parser<'s> {
             return Err(self.error("expected a method name after '.'"));
         }
         let site = self.call_site(id);
-        let mut args = vec![receiver];
-        args.extend(self.list(")", Self::expr)?);
+        let args = std::iter::once(receiver).chain(self.call_arguments(id)?);
         let name = LocatedName {
             location: self.node_location(start, id),
             name,
@@ -5410,7 +5390,7 @@ impl<'s> Parser<'s> {
             let mut height = 0;
             let parametrics = self.parametric_arguments(&name, &mut height)?;
             if !parametrics.is_empty() {
-                return self.parametric_call(site, name, parametrics, height);
+                return self.parametric_call(name_token, site, name, parametrics, height);
             }
             self.expect("(")?;
             if matches!(name.as_str(), "fold" | "rfold") && !self.fold_shadowed(&name) {
@@ -5424,18 +5404,23 @@ impl<'s> Parser<'s> {
                     } else {
                         MapOperandSyntax::SpecializeRange
                     };
-                    return self.map_call(site, name, lambda, syntax);
+                    return self.map_call(name_token, site, name, lambda, syntax);
                 }
                 if !self.map_shadowed() {
                     if self.forward_map_import {
-                        return self.map_before_use(site, name);
+                        return self.map_before_use(name_token, site, name);
                     }
-                    return self.map_call(site, name, false, MapOperandSyntax::SpecializeRange);
+                    return self.map_call(
+                        name_token,
+                        site,
+                        name,
+                        false,
+                        MapOperandSyntax::SpecializeRange,
+                    );
                 }
             }
-            return self
-                .ordinary_call(name, /* assertion_label= */ false)?
-                .into_expr(self, site);
+            let args = self.call_arguments(name_token)?;
+            return self.aggregate(args, |args| Expr::Call { site, name, args });
         }
         let struct_args = if turbofish && type_struct {
             let args = self.struct_arguments(&name)?;
@@ -5596,14 +5581,24 @@ impl<'s> Parser<'s> {
         Ok(StructMembers { fields, base: None })
     }
 
+    /// Save the written arguments before adding a receiver or discarding spans.
+    fn call_arguments(
+        &mut self,
+        callee: usize,
+    ) -> Result<impl Iterator<Item = ParsedExpr> + use<>, String> {
+        let args = self.parsed_arguments(/* assertion_label= */ false)?;
+        self.record_call_arguments(callee, args.iter().map(|arg| arg.span));
+        Ok(args.into_iter().map(|arg| arg.expr))
+    }
+
     /// Parse the ordinary call syntax after its opening parenthesis.
     ///
     /// Assertions use this same call parser. The second operand of a standalone
     /// assert! is a literal diagnostic label rather than a DSLX value; retain
     /// argument locations for subsequent assertion-specific validation.
-    fn ordinary_call(&mut self, name: String, assertion_label: bool) -> Result<ParsedCall, String> {
+    fn parsed_arguments(&mut self, assertion_label: bool) -> Result<Vec<ParsedArgument>, String> {
         let mut arg_index = 0;
-        let args = self.list(")", |p| {
+        self.list(")", |p| {
             arg_index += 1;
             if assertion_label && arg_index == 2 {
                 return p.grouped_operand(|p| {
@@ -5624,24 +5619,26 @@ impl<'s> Parser<'s> {
                 expr: p.expr()?,
                 span: p.span_since(start),
             })
-        })?;
-        Ok(ParsedCall { name, args })
+        })
     }
 
     /// Parse the runtime arguments of a call with explicit value arguments.
     fn parametric_call(
         &mut self,
+        callee: usize,
         site: CallSite,
         name: String,
         parametrics: Vec<Expr>,
         mut height: usize,
     ) -> Result<ParsedExpr, String> {
         self.expect("(")?;
-        let args = self.list(")", |p| {
-            let arg = p.expr()?;
-            height = height.max(arg.height);
-            Ok(arg.value)
-        })?;
+        let args = self
+            .call_arguments(callee)?
+            .map(|arg| {
+                height = height.max(arg.height);
+                arg.value
+            })
+            .collect();
         self.compose(
             height,
             Expr::ParametricCall {
@@ -6109,7 +6106,12 @@ impl<'s> Parser<'s> {
     /// imported later leaves the builtin's pure operand and range syntax
     /// available. Try each interpretation once for the whole call, including
     /// nested calls in its arguments, then let the checker resolve the use.
-    fn map_before_use(&mut self, site: CallSite, target: String) -> Result<ParsedExpr, String> {
+    fn map_before_use(
+        &mut self,
+        callee: usize,
+        site: CallSite,
+        target: String,
+    ) -> Result<ParsedExpr, String> {
         let start = self.pos;
         // A type argument can consume the first character of >> or >= in
         // place. Save just those tokens inside this argument list so both
@@ -6128,7 +6130,7 @@ impl<'s> Parser<'s> {
         let position_start = self.position_cursor;
         let ordinary = self.with_name_scope(|p| {
             p.bind_local_value("map");
-            p.list(")", Self::expr)
+            p.parsed_arguments(/* assertion_label= */ false)
         });
         let ordinary_end = self.pos;
         let ordinary_position = self.position_cursor;
@@ -6143,7 +6145,7 @@ impl<'s> Parser<'s> {
         } else {
             MapOperandSyntax::OrdinaryArguments
         };
-        let builtin = self.map_call(site, target.clone(), false, syntax);
+        let builtin = self.map_call(callee, site, target.clone(), false, syntax);
         self.forward_map_import = true;
         match ordinary {
             Ok(args) => {
@@ -6152,8 +6154,9 @@ impl<'s> Parser<'s> {
                 for (index, token) in split_candidates {
                     self.tokens[index] = token;
                 }
-                let height = args.iter().map(|arg| arg.height).max().unwrap_or(0);
-                let args: Vec<_> = args.into_iter().map(|arg| arg.value).collect();
+                self.record_call_arguments(callee, args.iter().map(|arg| arg.span));
+                let height = args.iter().map(|arg| arg.expr.height).max().unwrap_or(0);
+                let args: Vec<_> = args.into_iter().map(|arg| arg.expr.value).collect();
                 let (builtin_args, builtin_height) = match builtin {
                     Ok(ParsedExpr {
                         value: Expr::Call { args: pure, .. },
@@ -6222,36 +6225,40 @@ impl<'s> Parser<'s> {
     /// when the call resolves to the builtin.
     fn map_call(
         &mut self,
+        callee: usize,
         site: CallSite,
         target: String,
         lambda: bool,
         syntax: MapOperandSyntax,
     ) -> Result<ParsedExpr, String> {
+        let start = self.tokens[self.pos].start;
         let iterable = self.with_value_grammar(|p| p.for_iterable(Braces::Struct))?;
         let callback = self.map_callback_syntax();
         if !lambda
             && syntax != MapOperandSyntax::BuiltinOnly
             && matches!(callback, MapCallbackSyntax::Ordinary)
         {
+            let first = self.span_since(start);
             let rest = if self.eat(")") {
                 Vec::new()
             } else {
                 self.expect(",")?;
-                self.list(")", Self::expr)?
+                self.parsed_arguments(/* assertion_label= */ false)?
             };
             if syntax == MapOperandSyntax::SpecializeRange
                 && matches!(iterable.value, Expr::Range { .. })
-                && let [
-                    ParsedExpr {
-                        value: Expr::Name(callback),
-                        ..
-                    },
-                ] = rest.as_slice()
+                && let [arg] = rest.as_slice()
+                && let Expr::Name(callback) = &arg.expr.value
             {
                 return self.named_map(site, target, iterable, callback.clone());
             }
-            let mut args = vec![iterable];
-            args.extend(rest);
+            // An ordinary call to a user-defined map includes the first
+            // operand parsed with the builtin's iterable grammar.
+            self.record_call_arguments(
+                callee,
+                std::iter::once(first).chain(rest.iter().map(|arg| arg.span)),
+            );
+            let args = std::iter::once(iterable).chain(rest.into_iter().map(|arg| arg.expr));
             return self.aggregate(args, |args| Expr::Call {
                 site,
                 name: target,

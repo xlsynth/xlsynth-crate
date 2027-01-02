@@ -5,8 +5,30 @@
 
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
-use xlsynth_bx::ast::{BindingPattern, Expr, NameSpans, ScopeStatement, Stmt};
-use xlsynth_bx::{parse_module, parse_module_with_locations};
+use xlsynth_bx::ast::{BindingPattern, Expr, NameSpans, ScopeStatement, SourceMap, Stmt};
+use xlsynth_bx::{parse_dslx_outline_with_locations, parse_module, parse_module_with_locations};
+
+/// Read argument spans in callee token order, including nested calls.
+fn written_calls<'s>(source: &'s str, map: &SourceMap) -> Vec<(&'s str, Vec<&'s str>)> {
+    map.calls
+        .iter()
+        .map(|(&id, args)| {
+            let args = args.iter().map(|s| &source[s.start..s.end]).collect();
+            (map.word(source, id), args)
+        })
+        .collect()
+}
+
+/// Read the written formal names without looking up any bindings.
+fn written_parameters<'s>(source: &'s str, map: &SourceMap) -> Vec<(&'s str, Vec<&'s str>)> {
+    map.value_parameters
+        .iter()
+        .map(|(&id, names)| {
+            let names = names.iter().map(|&i| map.word(source, i)).collect();
+            (map.word(source, id), names)
+        })
+        .collect()
+}
 
 #[test]
 fn signature_and_result_type_use_original_byte_offsets() -> Result<(), String> {
@@ -40,6 +62,145 @@ pub fn pass(p: Packet) -> Packet { p }"#;
     assert_eq!(
         &source[extent.start..extent.end],
         "pub fn pass(p: Packet) -> Packet { p }"
+    );
+    Ok(())
+}
+
+#[test]
+fn calls_keep_written_arguments_and_only_explicit_data_parameters() -> Result<(), String> {
+    let source = r#"struct Packet { data: u8 }
+impl Packet { fn add(self, offset: u8) -> u8 { self.data + offset } }
+fn id<N: u32>(_: bool, value: uN[N]) -> uN[N] { value }
+fn ready() -> bool { true }
+extern fn hw::send(data: u8, valid: bool) -> u8;
+block forward(clk, rst, p: Packet, x: u8) -> u8 {
+    // 🦀 Preserve byte offsets through nested calls and grouping.
+    hw::send(p.add(id<8>(true, (x + x))), ready::<>(),)
+}"#;
+    let parsed = parse_module_with_locations(source)?;
+    assert_eq!(parsed.value, parse_module(source)?);
+    assert_eq!(
+        written_parameters(source, &parsed.locations),
+        [
+            ("add", vec!["offset"]),
+            ("id", vec!["_", "value"]),
+            ("ready", vec![]),
+            ("send", vec!["data", "valid"]),
+            ("forward", vec!["p", "x"]),
+        ]
+    );
+    assert_eq!(
+        written_calls(source, &parsed.locations),
+        [
+            ("send", vec!["p.add(id<8>(true, (x + x)))", "ready::<>()"]),
+            ("add", vec!["id<8>(true, (x + x))"]),
+            ("id", vec!["true", "(x + x)"]),
+            ("ready", vec![]),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn ordinary_map_arguments_survive_a_forward_import() -> Result<(), String> {
+    let source = r#"block before(clk, x: u8) -> u8 { map(x, (x + x)) }
+use helpers::map;
+fn after(x: u8) -> u8 { map((x), x) }"#;
+    let parsed = parse_module_with_locations(source)?;
+    assert_eq!(parsed.value, parse_module(source)?);
+    assert_eq!(
+        written_calls(source, &parsed.locations),
+        [("map", vec!["x", "(x + x)"]), ("map", vec!["(x)", "x"])]
+    );
+    Ok(())
+}
+
+#[test]
+fn dslx_use_leaves_shadow_builtin_call_syntax() -> Result<(), String> {
+    let source = "use helpers::{decode, fold}; fn f(x: u8) -> u8 { fold(true, decode<8>(x)) }";
+    let parsed = parse_dslx_outline_with_locations(source)?;
+    assert_eq!(
+        written_calls(source, &parsed.locations),
+        [
+            ("fold", vec!["true", "decode<8>(x)"]),
+            ("decode", vec!["x"])
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn dslx_imports_do_not_turn_slice_bounds_into_literal_types() -> Result<(), String> {
+    let source = r#"#![feature(use_syntax)]
+use bounds::START;
+const LIMIT = s32:4;
+fn keep(v: u4) -> u4 { v }
+fn f(x: u8) -> u4 { keep(x[START:LIMIT]) }"#;
+    let parsed = parse_dslx_outline_with_locations(source)?;
+    assert_eq!(
+        written_calls(source, &parsed.locations),
+        [("keep", vec!["x[START:LIMIT]"])]
+    );
+    Ok(())
+}
+
+#[test]
+fn nested_dslx_parametric_calls_own_their_commas() -> Result<(), String> {
+    let source = r#"import lib;
+use helpers::wrap;
+fn both<N: u32, M: u32>(x: u8) -> u8 { x }
+fn id(x: u8) -> u8 { x }
+fn f(x: u8) -> u8 { id(both<1, 2>(wrap<3, 4>(lib::inner<5, 6>(x)))) }"#;
+    let parsed = parse_dslx_outline_with_locations(source)?;
+    assert_eq!(
+        written_calls(source, &parsed.locations),
+        [
+            ("id", vec!["both<1, 2>(wrap<3, 4>(lib::inner<5, 6>(x)))"]),
+            ("both", vec!["wrap<3, 4>(lib::inner<5, 6>(x))"]),
+            ("wrap", vec!["lib::inner<5, 6>(x)"]),
+            ("inner", vec!["x"]),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn dslx_parameters_hide_template_syntax_only_inside_their_body() -> Result<(), String> {
+    let source = r#"fn both<N: u32, M: u32>(x: u8) -> u8 { x }
+fn pair(left: bool, right: bool) -> bool { left && right }
+fn data(both: u8, b: u8, c: u8, d: u8) -> bool { pair(both < b, c > (d)) }
+fn param<both: u8>(b: u8, c: u8, d: u8) -> bool { pair(both < b, c > (d)) }
+fn after(x: u8) -> bool { pair(both<1, 2>(x) == x, true) }"#;
+    let parsed = parse_dslx_outline_with_locations(source)?;
+    assert_eq!(
+        written_calls(source, &parsed.locations),
+        [
+            ("pair", vec!["both < b", "c > (d)"]),
+            ("pair", vec!["both < b", "c > (d)"]),
+            ("pair", vec!["both<1, 2>(x) == x", "true"]),
+            ("both", vec!["x"]),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn dslx_outline_keeps_call_syntax_across_skipped_bodies() -> Result<(), String> {
+    let source = r#"pub fn keep<N: u32>(_: bool, data: uN[N]) -> uN[N] { data }
+fn native(x: u8) -> u8 { let y = keep<8>(true, x); let s = `opaque`; y }
+pub fn wrapper(x: u8) -> u8 { native(x) }"#;
+    let parsed = parse_dslx_outline_with_locations(source)?;
+    assert_eq!(
+        written_parameters(source, &parsed.locations),
+        [
+            ("keep", vec!["_", "data"]),
+            ("native", vec!["x"]),
+            ("wrapper", vec!["x"]),
+        ]
+    );
+    assert_eq!(
+        written_calls(source, &parsed.locations),
+        [("keep", vec!["true", "x"]), ("native", vec!["x"])]
     );
     Ok(())
 }
@@ -205,8 +366,8 @@ fn source_locations_do_not_leak_into_dimension_display() -> Result<(), String> {
 }
 
 #[test]
-fn callback_let_uses_file_token_indices_after_relexing() -> Result<(), String> {
-    let source = "block b(clk, xs: u8[2]) -> u8[2] { map(xs, |x| { let a!=x; a! }) }";
+fn callback_let_and_call_use_file_token_indices_after_relexing() -> Result<(), String> {
+    let source = "block b(clk, xs: u8[2]) -> u8[2] { map(xs, |x| { let a!=x; inc(a!) }) }";
     let parsed = parse_module_with_locations(source)?;
     let Expr::Map(map) = &parsed.value.blocks[0].output else {
         panic!("expected a map");
@@ -224,6 +385,10 @@ fn callback_let_uses_file_token_indices_after_relexing() -> Result<(), String> {
     assert_eq!(site.name.start, source.find("a!=").unwrap());
     assert_eq!(parsed.locations.word(source, site.name_token), "a!");
     assert!(parsed.locations.declarations.contains_key(&site.name_token));
+    assert_eq!(
+        written_calls(source, &parsed.locations),
+        [("inc", vec!["a!"])]
+    );
     Ok(())
 }
 
@@ -287,6 +452,7 @@ impl Word {
         .iter()
         .map(|f| {
             let id = f.location.as_ref().expect("method").name_token;
+            assert!(map.value_parameters[&id].is_empty());
             let parent = map.declarations[&id].parent.expect("enclosing impl");
             assert_eq!(map.word(source, parent), "impl");
             let span = map.span(map.declarations[&parent].extent.clone());
@@ -557,9 +723,11 @@ type Fourth = u64;"#;
 
 #[test]
 fn unfinished_declaration_retains_its_documentation() {
-    let source = "/// Read the packet.\nfn read(p: Packet) -> u8 {";
+    let source = "/// Read the packet.\nfn read(p: Packet) -> u8 { outer(inner(p),";
     let error = parse_module_with_locations(source).unwrap_err();
     let map = error.locations.expect("parsed prefix");
+    assert_eq!(written_parameters(source, &map), [("read", vec!["p"])]);
+    assert_eq!(written_calls(source, &map), [("inner", vec!["p"])]);
     let function = map
         .declarations
         .iter()

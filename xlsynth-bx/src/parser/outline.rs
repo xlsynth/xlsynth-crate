@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Dialect, ExpressionGrammar, MAX_SYNTAX_DEPTH, NameKind, Parser, Token, ValueContext,
-    fixed_width, is_dslx_member_name, is_use_identifier, lex, parse_written_concrete_type,
+    CallArgumentGrammar, Dialect, ExpressionGrammar, MAX_SYNTAX_DEPTH, NameKind, Parser,
+    TemplateBinding, Token, ValueContext, fixed_width, is_dslx_member_name, is_use_identifier, lex,
+    parse_written_concrete_type,
 };
 use crate::ast::{Located, LocationError, Param, SourcePosition, Type};
 
@@ -527,6 +528,7 @@ fn parse_outline_with_functions<'s>(
                     .expect(";")
                     .inspect_err(|_| parser.record_unparsed_since(path_start))?;
                 parser.record_import(binding_start, path_start, path_end);
+                parser.outline_import_grammar(&binding, start);
                 let subject = parts.join(".");
                 if let Some(imported) = &mut imported {
                     imported.needs_native_items |= !is_use_identifier(&binding)
@@ -545,8 +547,12 @@ fn parse_outline_with_functions<'s>(
             }
             "use" => {
                 parser.pos += 1;
+                let first = uses.len();
                 parser.use_tree(&mut uses, None)?;
                 parser.expect(";")?;
+                for name in uses[first..].iter().filter_map(|path| path.binding()) {
+                    parser.outline_import_grammar(name, start);
+                }
             }
             "type" | "struct" | "enum" | "proc" | "fn" => {
                 let keyword = parser.peek(0);
@@ -653,10 +659,26 @@ fn parse_outline_with_functions<'s>(
                         parser.record_signature(
                             result.as_ref().and_then(|annotation| annotation.name),
                         );
-                        let body = parser.outline_function_body();
+                        let body = parser.outline_function_body(&bindings, params.as_deref());
                         parser.close_scope(scope);
                         body?;
                         parser.finish_item();
+                        if parser.locations.is_some() {
+                            // Later calls to a written `fold` or `decode` use
+                            // ordinary argument syntax, not a builtin form.
+                            parser
+                                .visible_names
+                                .insert(name.clone(), NameKind::ModuleValue);
+                            if !bindings.is_empty() {
+                                parser.callable_templates.insert(
+                                    name.clone(),
+                                    TemplateBinding::local(
+                                        parser.tokens[id].start,
+                                        CallArgumentGrammar::Mixed,
+                                    ),
+                                );
+                            }
+                        }
                         if let Some(imported) = &mut imported
                             && capture
                         {
@@ -826,6 +848,25 @@ fn fuzz_domain_name(token: &str) -> Option<String> {
 }
 
 impl Parser<'_> {
+    /// A located body can call an import without knowing its signature.
+    /// Allow commas in nested calls such as `f(g<N, M>(x))`.
+    fn outline_import_grammar(&mut self, name: &str, start: usize) {
+        if self.locations.is_some() {
+            self.visible_names
+                .insert(name.to_owned(), NameKind::ModuleValue);
+            // An unknown signature permits template syntax, but isn't
+            // evidence that a slice bound in x[START:LIMIT] names a type.
+            self.callable_templates.insert(
+                name.to_owned(),
+                TemplateBinding {
+                    direct: Some((self.tokens[start].start, CallArgumentGrammar::Mixed)),
+                    members: None,
+                    may_be_bx_member: false,
+                },
+            );
+        }
+    }
+
     fn outline_identifier(&mut self) -> Result<String, String> {
         self.take_identifier(is_dslx_member_name)
     }
@@ -938,7 +979,7 @@ impl Parser<'_> {
     ) -> Result<Option<Vec<(String, OutlineType)>>, String> {
         let start = self.pos;
         if (capture || self.locations.is_some()) && self.eat("(") {
-            if let Ok(params) = self.list(")", |p| {
+            if let Ok(params) = self.value_parameters(|p| {
                 let id = p.pos;
                 let name = p.outline_identifier()?;
                 p.expect(":")?;
@@ -1113,7 +1154,11 @@ impl Parser<'_> {
 
     /// Reuse the BX function grammar for lexical scopes and selectors. Fall
     /// back to the balanced outline for DSLX-only constructs.
-    fn outline_function_body(&mut self) -> Result<(), String> {
+    fn outline_function_body(
+        &mut self,
+        bindings: &BTreeSet<String>,
+        params: Option<&[(String, OutlineType)]>,
+    ) -> Result<(), String> {
         if self.locations.is_none() {
             return self.outline_group("{");
         }
@@ -1122,7 +1167,17 @@ impl Parser<'_> {
         self.value_context = ValueContext::DslxItem;
         self.in_function_body = true;
         self.assertion_labels.clear();
-        let body = self.value_scope();
+        let body = self.with_name_scope(|p| {
+            // A parameter hides a module template: in `pair(x < b, c > (d))`
+            // the comma belongs to pair when x is a parameter.
+            for name in bindings {
+                p.bind_pattern_name(name);
+            }
+            for (name, _) in params.into_iter().flatten() {
+                p.bind_pattern_name(name);
+            }
+            p.value_scope_contents(super::ValueScopeKind::Nested, None)
+        });
         self.in_function_body = false;
         self.value_context = ValueContext::Block;
         if body.is_err() {
