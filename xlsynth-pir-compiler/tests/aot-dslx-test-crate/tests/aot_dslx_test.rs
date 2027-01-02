@@ -262,6 +262,12 @@ fn typed_dslx_event_runner_collects_trace_assert_and_cover()
     )?;
     assert_eq!(successful_output.to_u8(), 0xe1);
     assert!(successful.assertion_failures.is_empty());
+    assert!(
+        successful
+            .cover_counts
+            .iter()
+            .all(|c| c.instance_path.is_empty())
+    );
     assert_eq!(cover_count(&successful, "covered"), 1);
     assert_eq!(cover_count(&successful, "accepted"), 1);
     assert_eq!(

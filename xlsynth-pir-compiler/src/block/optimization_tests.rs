@@ -2,14 +2,16 @@
 
 use std::fmt::Write;
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvalPlan, BlockEvaluator, RegisterInit};
-use xlsynth_pir::call_graph::package_with_reachable_callees;
-use xlsynth_pir::ir::{Binop, NodePayload};
+use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit};
+use xlsynth_pir::block2fn::combinational_block_to_fn_package;
+use xlsynth_pir::ir::{Binop, NodePayload, PackageMember};
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir::ir_verify::verify_package;
 use xlsynth_pir_opt::passes::ir_form_maps::is_map_candidate;
 
 use super::CompiledBlock;
 use crate::PirFunctionCompiler;
+use crate::optimize::optimize_block_graphs_for_jit;
 
 /// Emit both calls for lane 0, then both for lane 1, etc. Only the chain
 /// carries a dependency from one lane to the next.
@@ -249,10 +251,10 @@ fn wave_boundaries_partial_vectors_and_scalar_fallback() {
 fn form_maps_in_the_selected_function_even_when_it_is_not_top() {
     let ir = repeated_calls(13, 13, "sub", 64, 5, false).unwrap();
     let package = Parser::new(&ir).parse_and_validate_package().unwrap();
-    let plan = BlockEvalPlan::prepare(&package, "dut").unwrap();
-    let mut package = package_with_reachable_callees(&package, plan.function()).unwrap();
+    let mut package =
+        combinational_block_to_fn_package(&package, package.get_top_block().unwrap()).unwrap();
     package.set_top_fn("mix").unwrap();
-    let entry = plan.function();
+    let entry = package.get_fn("dut").unwrap();
     let compiler = PirFunctionCompiler::compile_package_function(&package, &entry.name).unwrap();
     if crate::batch::SUPPORTED {
         assert_eq!(compiler.batched_sites, 128);
@@ -281,13 +283,112 @@ fn simplify_callees_before_forming_block_and_function_maps()
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let block = CompiledBlock::compile(&package, "dut")?;
-    let plan = BlockEvalPlan::prepare(&package, "dut")?;
-    let functions = package_with_reachable_callees(&package, plan.function())?;
+    let functions =
+        combinational_block_to_fn_package(&package, package.get_top_block().ok_or("missing dut")?)?;
     let compiler = PirFunctionCompiler::compile_package(&functions)?;
     if crate::batch::SUPPORTED {
         assert_eq!(block.compiler.batched_sites, 128);
         assert_eq!(compiler.batched_sites, 128);
     }
+    Ok(())
+}
+
+/// Map formation inserts nodes before the cover. Compaction and inlining
+/// can move it again, but the event table still uses its original text ID.
+#[test]
+fn preserve_event_ids_when_forming_block_maps() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = repeated_calls(13, 13, "sub", 64, 5, false)?.replace(
+        "  all_results:",
+        r#"  bit: bits[1] = bit_slice(b0, start=0, width=1, id=5000)
+  hit: () = cover(bit, label="hit", id=5001)
+  all_results:"#,
+    );
+    let mut package = Parser::new(&ir).parse_and_verify_package()?;
+    let Some(PackageMember::Block(mut dut)) = package.members.pop() else {
+        panic!("expected dut")
+    };
+    optimize_block_graphs_for_jit(&mut package, &mut dut, &mut [])?;
+    if crate::batch::SUPPORTED {
+        assert_eq!(
+            dut.nodes
+                .iter()
+                .filter(|n| matches!(n.payload, NodePayload::Map { .. }))
+                .count(),
+            2
+        );
+    }
+    let events: Vec<_> = dut
+        .nodes
+        .iter()
+        .filter(|n| n.payload.is_side_effecting())
+        .map(|n| n.text_id)
+        .collect();
+    assert_eq!(events, [5001]);
+    package.members.push(PackageMember::Block(dut));
+    verify_package(&package)?;
+    Ok(())
+}
+
+/// Keep unused reads and instance outputs, and preserve unit-valued uses
+/// of sinks as well as reset and port references through each rebuild.
+#[test]
+fn remap_block_interfaces_after_unrolling_and_inlining() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package ports
+fn step(i: bits[8] id=1, acc: bits[8] id=2) -> bits[8] {
+  ret next: bits[8] = add(acc, i, id=3)
+}
+block child(x: bits[8], y: bits[8]) {
+  x: bits[8] = input_port(name=x, id=4)
+  tmp: bits[8] = identity(x, id=5)
+  y: () = output_port(tmp, name=y, id=6)
+}
+top block dut(clk: clock, rst: bits[1], x: bits[8], unused: bits[1], y: ((), ())) {
+  #![reset(port="rst", asynchronous=false, active_low=false)]
+  reg r(bits[8], reset_value=1)
+  instantiation u(block=child, kind=block)
+  x: bits[8] = input_port(name=x, id=7)
+  tmp: bits[8] = identity(x, id=8)
+  rst: bits[1] = input_port(name=rst, id=9)
+  q: bits[8] = register_read(register=r, id=10)
+  next: bits[8] = counted_for(tmp, trip_count=2, stride=1, body=step, id=11)
+  w: () = register_write(next, register=r, reset=rst, id=12)
+  drive: () = instantiation_input(next, instantiation=u, port_name=x, id=13)
+  through: bits[8] = instantiation_output(instantiation=u, port_name=y, id=14)
+  unused: bits[1] = input_port(name=unused, id=15)
+  pair: ((), ()) = tuple(w, drive, id=16)
+  y: () = output_port(pair, name=y, id=17)
+}"#;
+    let mut package = Parser::new(ir).parse_and_verify_package()?;
+    let Some(PackageMember::Block(mut dut)) = package.members.pop() else {
+        panic!("expected dut")
+    };
+    let Some(PackageMember::Block(mut child)) = package.members.pop() else {
+        panic!("expected child")
+    };
+    optimize_block_graphs_for_jit(&mut package, &mut dut, std::slice::from_mut(&mut child))?;
+    assert!(!child.nodes.iter().any(|n| n.text_id == 5));
+    assert_eq!(
+        dut.reset.as_ref().map(|r| r.port),
+        dut.get_input_port("rst")
+    );
+    assert!(dut.get_input_port("unused").is_some());
+    assert!(dut.register_accesses().read("r").is_ok());
+    assert!(dut.nodes.iter().any(|n| n.text_id == 14));
+    assert!(!dut.nodes.iter().any(|n| n.payload.callee_name().is_some()));
+    let y = dut.output_value(dut.get_output_port("y").ok_or("missing y")?);
+    let NodePayload::Tuple(args) = &dut.get_node(y).payload else {
+        panic!("expected tuple of unit results")
+    };
+    assert_eq!(
+        args.iter()
+            .map(|&n| dut.get_node(n).text_id)
+            .collect::<Vec<_>>(),
+        [12, 13]
+    );
+    package
+        .members
+        .extend([PackageMember::Block(child), PackageMember::Block(dut)]);
+    verify_package(&package)?;
     Ok(())
 }
 

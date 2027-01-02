@@ -1814,7 +1814,7 @@ fn render_runner_items(
 {public_runtime_imports}use std::sync::LazyLock;
 #[allow(unused_imports)]
 use xlsynth_pir_compiler_runtime::{{
-    AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
+    AssumptionFailureKind, CompiledCodeMetadata, EventKind, EventSiteMetadata,
     ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
     xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
     xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
@@ -1833,7 +1833,7 @@ unsafe extern "C" {{
 
 const SCRATCH_BYTE_COUNT: usize = {scratch_bytes};
 const SCRATCH_ALIGNMENT: usize = {scratch_alignment};
-static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
+static FUNCTION_METADATA: LazyLock<CompiledCodeMetadata> =
     LazyLock::new(|| {metadata});
 
 {type_declarations}fn ensure_runtime_symbols_linked() {{
@@ -2007,12 +2007,13 @@ fn render_function_metadata(sites: &[EventSiteMetadata]) -> String {
         .map(render_event_site)
         .collect::<Vec<_>>()
         .join(", ");
-    format!("CompiledFunctionMetadata {{ event_sites: vec![{sites}] }}")
+    format!("CompiledCodeMetadata {{ event_sites: vec![{sites}] }}")
 }
 
 fn render_event_site(site: &EventSiteMetadata) -> String {
     format!(
-        "EventSiteMetadata {{ node_text_id: {}, kind: {}, label: {}, message: {}, format: {}, verbosity: {}, operand_layouts: vec![{}] }}",
+        "EventSiteMetadata {{ instance_path: {:?}.to_string(), node_text_id: {}, kind: {}, label: {}, message: {}, format: {}, verbosity: {}, operand_layouts: vec![{}] }}",
+        site.instance_path,
         site.node_text_id,
         render_event_kind(site.kind),
         render_optional_string(&site.label),
@@ -2030,9 +2031,6 @@ fn render_event_site(site: &EventSiteMetadata) -> String {
 fn render_event_kind(kind: EventKind) -> String {
     match kind {
         EventKind::Assert => "EventKind::Assert".into(),
-        EventKind::WriteConflict { register } => {
-            format!("EventKind::WriteConflict {{ register: {register} }}")
-        }
         EventKind::Cover => "EventKind::Cover".into(),
         EventKind::Trace => "EventKind::Trace".into(),
         EventKind::Assumption(kind) => format!(

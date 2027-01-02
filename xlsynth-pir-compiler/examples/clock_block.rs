@@ -27,9 +27,13 @@ top block delay(clk: clock, x: bits[8], y: bits[8]) {
     assert_eq!(cycle.next_state.values(), &input);
 
     let mut continuation = block.new_continuation(RegisterInit::AllZeros)?;
-    continuation.restore(&cycle.next_state)?;
-    let y = block.bind_output("y")?;
-    continuation.tick(&[IrValue::make_ubits(8, 42)?])?;
-    println!("sampled y = {}", continuation.read_output(&y)?);
+    continuation.tick(&input)?;
+    let saved = continuation.snapshot()?;
+    let mut resumed = block.new_continuation(RegisterInit::Supplied(saved.values().to_vec()))?;
+    resumed.tick(&[IrValue::make_ubits(8, 42)?])?;
+    println!("sampled y = {}", resumed.output(0)?);
+    resumed.reset(RegisterInit::AllZeros)?;
+    resumed.tick(&input)?;
+    assert_eq!(resumed.output(0)?, IrValue::make_ubits(8, 0)?);
     Ok(())
 }

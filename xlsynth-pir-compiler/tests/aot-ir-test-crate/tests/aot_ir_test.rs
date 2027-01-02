@@ -245,6 +245,12 @@ fn generated_runner_collects_events() -> Result<(), Box<dyn std::error::Error>> 
     )?;
     assert_eq!(successful_output.to_u8(), 0xe1);
     assert!(successful.assertion_failures.is_empty());
+    assert!(
+        successful
+            .cover_counts
+            .iter()
+            .all(|c| c.instance_path.is_empty())
+    );
     assert_eq!(cover_count(&successful, "covered"), 1);
     assert_eq!(cover_count(&successful, "accepted"), 1);
     assert_eq!(

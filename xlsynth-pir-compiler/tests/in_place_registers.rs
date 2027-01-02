@@ -103,7 +103,7 @@ top block dut(clk: clock, d: bits[8], q: bits[8]) {
 /// A failed commit discards the working copy. A failed tick may already have
 /// overwritten committed memory, even if a working copy was allocated earlier.
 #[test]
-fn failed_tick_requires_restore_but_failed_commit_preserves_state() -> Result {
+fn failed_tick_is_terminal_but_failed_commit_preserves_state() -> Result {
     let package = Parser::new(CHECKED_MEMORY)
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
@@ -113,18 +113,6 @@ fn failed_tick_requires_restore_but_failed_commit_preserves_state() -> Result {
     let bad = [IrValue::make_ubits(8, 0)?];
     sim.tick(&good)?;
     let saved = sim.snapshot()?;
-    let foreign =
-        BlockEvaluator::prepare(&package, "dut")?.initial_state(RegisterInit::AllZeros)?;
-    // A rejected restore cancels a pending edge but leaves the committed state
-    // intact.
-    sim.settle(&[IrValue::make_ubits(8, 5)?])?;
-    assert!(matches!(
-        sim.restore(&foreign),
-        Err(CompiledBlockError::Evaluation(BlockEvalError::ForeignState))
-    ));
-    assert!(sim.commit().is_err());
-    assert_eq!(sim.snapshot()?.values(), saved.values());
-    assert_eq!(sim.output(0)?, good[0]);
     sim.settle(&bad)?;
     assert!(matches!(
         sim.commit(),
@@ -132,9 +120,7 @@ fn failed_tick_requires_restore_but_failed_commit_preserves_state() -> Result {
     ));
     assert!(sim.commit().is_err());
     assert_eq!(sim.snapshot()?.values(), saved.values());
-    // Invalid drives fail before executing native code.
-    assert!(sim.tick(&[]).is_err());
-    assert_eq!(sim.snapshot()?.values(), saved.values());
+    assert_eq!(sim.output(0)?, good[0]);
     sim.tick(&[IrValue::make_ubits(8, 5)?])?;
     assert_eq!(sim.output(0)?, good[0]);
 
@@ -142,19 +128,26 @@ fn failed_tick_requires_restore_but_failed_commit_preserves_state() -> Result {
         sim.tick(&bad),
         Err(CompiledBlockError::Evaluation(BlockEvalError::Runtime(_)))
     ));
-    // The rejected tick must not publish the newly read 5.
-    assert_eq!(sim.output(0)?, good[0]);
-    assert!(sim.snapshot().is_err());
-    assert!(sim.commit().is_err());
-    assert!(sim.tick(&good).is_err());
-    assert!(sim.settle(&good).is_err());
-    // Only a successful restore can recover a failed in-place tick.
-    assert!(sim.restore(&foreign).is_err());
+    assert!(matches!(sim.output(0), Err(CompiledBlockError::FailedTick)));
     assert!(matches!(
         sim.snapshot(),
-        Err(CompiledBlockError::NeedsRestore)
+        Err(CompiledBlockError::FailedTick)
     ));
-    sim.restore(&saved)?;
+    assert!(matches!(sim.commit(), Err(CompiledBlockError::FailedTick)));
+    assert!(matches!(
+        sim.tick(&good),
+        Err(CompiledBlockError::FailedTick)
+    ));
+    assert!(matches!(
+        sim.settle(&good),
+        Err(CompiledBlockError::FailedTick)
+    ));
+    assert!(matches!(
+        sim.reset(RegisterInit::AllZeros),
+        Err(CompiledBlockError::FailedTick)
+    ));
+
+    let mut sim = code.new_continuation(RegisterInit::Supplied(saved.values().to_vec()))?;
     sim.settle(&good)?;
     assert_eq!(sim.output(0)?, good[0]);
     sim.commit()?;
@@ -194,14 +187,15 @@ unsafe impl NativeRecord for Outputs {
     }];
 }
 
-/// A destructive failure keeps the previous output available until recovery.
+/// A failed native tick invalidates the continuation and all its samples.
 #[test]
-fn native_failed_tick_requires_restore_before_reusing_inputs() -> Result {
+fn native_failed_tick_requires_a_new_continuation() -> Result {
     let package = Parser::new(CHECKED_MEMORY)
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
     let mut sim = NativeBlock::<Inputs, Outputs>::new(&code, RegisterInit::AllZeros)?;
+    assert!(sim.outputs().is_err());
     sim.inputs.d = UnsignedBitsInU8::new(7);
     sim.tick()?;
     sim.inputs.d = UnsignedBitsInU8::new(5);
@@ -214,23 +208,22 @@ fn native_failed_tick_requires_restore_before_reusing_inputs() -> Result {
         sim.tick(),
         Err(CompiledBlockError::Evaluation(BlockEvalError::Runtime(_)))
     ));
-    assert_eq!(sim.outputs()?.q.to_u8(), 7);
+    assert!(matches!(sim.outputs(), Err(CompiledBlockError::FailedTick)));
     assert!(matches!(
         sim.snapshot(),
-        Err(CompiledBlockError::NeedsRestore)
+        Err(CompiledBlockError::FailedTick)
     ));
     sim.inputs.d = UnsignedBitsInU8::new(5);
-    assert!(matches!(sim.tick(), Err(CompiledBlockError::NeedsRestore)));
-    let foreign =
-        BlockEvaluator::prepare(&package, "dut")?.initial_state(RegisterInit::AllZeros)?;
+    assert!(matches!(sim.tick(), Err(CompiledBlockError::FailedTick)));
     assert!(matches!(
-        sim.restore(&foreign),
-        Err(CompiledBlockError::Evaluation(BlockEvalError::ForeignState))
+        sim.reset(RegisterInit::AllZeros),
+        Err(CompiledBlockError::FailedTick)
     ));
-    assert!(matches!(sim.tick(), Err(CompiledBlockError::NeedsRestore)));
-    assert_eq!(sim.outputs()?.q.to_u8(), 7);
 
-    sim.restore(&saved)?;
+    let mut sim = NativeBlock::<Inputs, Outputs>::new(
+        &code,
+        RegisterInit::Supplied(saved.values().to_vec()),
+    )?;
     assert!(sim.outputs().is_err());
     assert_eq!(sim.snapshot()?.values(), saved.values());
     sim.inputs.d = UnsignedBitsInU8::new(9);
@@ -241,10 +234,10 @@ fn native_failed_tick_requires_restore_before_reusing_inputs() -> Result {
     Ok(())
 }
 
-/// A scalar register can cache idle ticks. Restoring a different state must
+/// A scalar register can cache idle ticks. A trial reset must
 /// force a fresh sample even if the native drive stays the same.
 #[test]
-fn native_restore_forgets_idle_inputs() -> Result {
+fn native_trial_reset_forgets_idle_inputs() -> Result {
     let ir = r#"package delay
 top block dut(clk: clock, d: bits[8], q: bits[8]) {
   reg r(bits[8])
@@ -258,12 +251,11 @@ top block dut(clk: clock, d: bits[8], q: bits[8]) {
         .map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
     let mut sim = NativeBlock::<Inputs, Outputs>::new(&code, RegisterInit::AllZeros)?;
-    let initial = sim.snapshot()?;
     sim.inputs.d = UnsignedBitsInU8::new(7);
     sim.tick()?;
     sim.tick()?;
     assert_eq!(sim.outputs()?.q.to_u8(), 7);
-    sim.restore(&initial)?;
+    sim.reset(RegisterInit::AllZeros)?;
     assert!(sim.outputs().is_err());
     sim.tick()?;
     assert_eq!(sim.outputs()?.q.to_u8(), 0);

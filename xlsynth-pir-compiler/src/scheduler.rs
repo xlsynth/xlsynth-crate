@@ -18,6 +18,7 @@ struct Priority {
     // Ordinary nodes outrank writes with outstanding readers. If every
     // candidate must copy, choose the smallest copy to break the tie.
     copy_cost: Reverse<usize>,
+    capture: bool,
     released_bytes: usize,
     new_buffer: Reverse<usize>,
     scalar_gain: isize,
@@ -46,12 +47,13 @@ struct Node {
     borrowed: Vec<usize>,
     update_of: Option<usize>,
     copy_bytes: usize,
+    capture: bool,
+    feeds_sink: bool,
     new_buffer: usize,
     released_bytes: usize,
     scalar_gain: isize,
     scalar_operands: usize,
     reads: Vec<usize>,
-    register_result: bool,
     scheduled: bool,
 }
 
@@ -61,6 +63,7 @@ impl Node {
         if self.predecessors == 0 && !self.scheduled {
             ready.push(Priority {
                 copy_cost: Reverse(self.copy_bytes),
+                capture: self.capture,
                 released_bytes: self.released_bytes,
                 new_buffer: Reverse(self.new_buffer),
                 scalar_gain: self.scalar_gain,
@@ -106,15 +109,12 @@ fn track_storage(
             }
             storage[n.index] = Some(pos);
         }
-        if let Some(owner) = storage[n.index] {
-            if graph.return_node() == Some(n) {
-                // A function reads its result after the last instruction.
-                uses[owner].holds += 1;
-            } else if graph.has_destination(n) || dag[pos].register_result {
-                // A block copies the view to its destination immediately.
-                uses[owner].add_reader(pos);
-                dag[pos].reads.push(owner);
-            }
+        if let Some(owner) = storage[n.index]
+            && graph.return_node() == Some(n)
+        {
+            // Function results are read after the last instruction. Blocks
+            // have explicit output and register sinks to consume their views.
+            uses[owner].holds += 1;
         }
     } else if (op.needs_destination_buffer()
         || (op.callee_name().is_some()
@@ -216,12 +216,6 @@ pub(super) fn schedule(
         positions[n.index] = pos;
         uses[pos].scalar = matches!(graph.op(n).ty(), Type::Bits(0..=64));
     }
-    // Candidate register stores are assigned only after scheduling. Count
-    // their borrowed views as reads now, while still letting an update
-    // compete for in-place storage.
-    for &result in graph.register_candidates.values() {
-        dag[positions[result.index]].register_result = true;
-    }
 
     let mut seen_storage = vec![usize::MAX; order.len()];
     for (pos, &n) in order.iter().enumerate() {
@@ -243,6 +237,12 @@ pub(super) fn schedule(
             }
             seen[arg.index] = pos;
             let source = positions[arg.index];
+            if op.is_block_sink() {
+                // A ready sink can capture an updated array or vector before
+                // a later select (such as reset) overwrites that version.
+                dag[source].feeds_sink = true;
+                dag[pos].capture = graph.op(arg).in_place_update_operand().is_some();
+            }
             dag[source].successors.push(pos);
             dag[pos].predecessors += 1;
             if uses[source].scalar {
@@ -270,7 +270,7 @@ pub(super) fn schedule(
         if let Some(user) = usage.credit_last_use(pos, &mut dag)
             && usage.bytes != 0
             && graph.op(order[pos]).in_place_update_operand().is_some()
-            && graph.has_destination(order[user])
+            && (dag[user].feeds_sink || graph.return_node() == Some(order[user]))
             && graph.op(order[user]).is_aggregate_constructor()
         {
             dag[pos].new_buffer = usage.bytes;

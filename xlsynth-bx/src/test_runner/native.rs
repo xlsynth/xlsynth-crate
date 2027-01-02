@@ -3,19 +3,17 @@
 //! Clock and sample a procedural BX test using a persistent Cranelift
 //! continuation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvalError, RegisterInit};
+use xlsynth_pir::block_eval::RegisterInit;
 use xlsynth_pir::ir::{Block, Package, Register};
-use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir_compiler::ExecutionOptions;
 use xlsynth_pir_compiler::block::{BlockContinuation, CompiledBlock, CompiledBlockError};
 
-use super::backends::ConcreteCircuit;
+use super::backends::{BlockDrives, ConcreteCircuit};
 use super::trial_hierarchy::check_layout;
-use super::{ClockedHarness, Observed};
-use super::{ExecutionError, ir_assertion_diagnostic};
+use super::{ClockedHarness, ExecutionError, Observed};
 
 /// Compile the selected test hierarchy, leaving unsupported PIR to the
 /// interpreter. Invalid layouts, invalid programs and JIT failures remain
@@ -44,9 +42,7 @@ pub(super) fn compile(
 pub(super) struct NativeSimulation<'a> {
     compiled: &'a CompiledBlock,
     continuation: BlockContinuation<'a>,
-    ports: HashMap<&'a str, usize>,
-    inputs: Vec<IrValue>,
-    block: &'a Block,
+    drives: BlockDrives,
     registers: &'a [Register],
     settled: bool,
 }
@@ -54,7 +50,7 @@ pub(super) struct NativeSimulation<'a> {
 impl<'a> NativeSimulation<'a> {
     pub(super) fn new(
         compiled: &'a CompiledBlock,
-        block: &'a Block,
+        block: &Block,
         registers: &'a [Register],
     ) -> Result<Self, String> {
         check_layout(registers, compiled.registers().iter().map(|r| &r.ty))?;
@@ -64,18 +60,7 @@ impl<'a> NativeSimulation<'a> {
         Ok(Self {
             compiled,
             continuation,
-            ports: compiled
-                .inputs()
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (p.name.as_str(), i))
-                .collect(),
-            inputs: compiled
-                .inputs()
-                .iter()
-                .map(|p| zero_ir_value_for_type(&p.ty))
-                .collect(),
-            block,
+            drives: BlockDrives::new(block, compiled.inputs()),
             registers,
             settled: false,
         })
@@ -90,23 +75,11 @@ impl ConcreteCircuit for NativeSimulation<'_> {
             .iter()
             .map(|reg| state[&reg.name].clone())
             .collect();
-        let state = self
-            .compiled
-            .initial_state(RegisterInit::Supplied(values))
-            .map_err(|e| e.to_string())?;
         self.continuation
-            .restore(&state)
+            .reset(RegisterInit::Supplied(values))
             .map_err(|e| e.to_string())?;
+        self.drives.reset(self.compiled.inputs());
         self.settled = false;
-        for (drive, field) in self.inputs.iter_mut().zip(self.compiled.inputs()) {
-            *drive = zero_ir_value_for_type(&field.ty);
-        }
-        if let Some(reset) = &self.block.reset {
-            self.drive(
-                self.block.port_name(reset.port),
-                &IrValue::bool(reset.active_low),
-            )?;
-        }
         Ok(())
     }
 
@@ -127,15 +100,7 @@ impl ConcreteCircuit for NativeSimulation<'_> {
 
 impl ClockedHarness for NativeSimulation<'_> {
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
-        let &i = self
-            .ports
-            .get(name)
-            .ok_or_else(|| format!("unknown test input '{name}'"))?;
-        if value.type_() != self.compiled.inputs()[i].ty {
-            return Err(format!("invalid value for test input '{name}'"));
-        }
-        if self.inputs[i] != *value {
-            self.inputs[i] = value.clone();
+        if self.drives.drive(name, value)? {
             self.settled = false;
         }
         Ok(())
@@ -143,28 +108,15 @@ impl ClockedHarness for NativeSimulation<'_> {
 
     fn tick(&mut self) -> Result<(), ExecutionError> {
         self.settled = false;
-        let in_reset = self.block.reset.as_ref().is_some_and(|r| {
-            self.inputs[self.ports[self.block.port_name(r.port)]]
-                .bits_equals_u64_value(u64::from(!r.active_low))
-        });
-        // BX masks hardware assertions for the entire reset edge, including
-        // linked callees whose PIR assertions have no reset guard.
-        let edge = if in_reset {
-            self.continuation.tick_without_assertions(&self.inputs)
+        let edge = if self.drives.in_reset() {
+            self.continuation
+                .tick_without_assertions(&self.drives.values)
         } else {
-            self.continuation.tick(&self.inputs)
+            self.continuation.tick(&self.drives.values)
         };
         match edge {
             Ok(_) => Ok(()),
-            Err(CompiledBlockError::Evaluation(BlockEvalError::Runtime(failure)))
-                if !failure.assertion_failures.is_empty() =>
-            {
-                let assertion = &failure.assertion_failures[0];
-                Err(ExecutionError::Assertion(ir_assertion_diagnostic(
-                    &assertion.label,
-                    &assertion.message,
-                )))
-            }
+            Err(CompiledBlockError::Evaluation(error)) => Err(error.into()),
             Err(e) => Err(e.to_string().into()),
         }
     }
@@ -172,7 +124,7 @@ impl ClockedHarness for NativeSimulation<'_> {
     fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError> {
         if !self.settled {
             self.continuation
-                .settle(&self.inputs)
+                .settle(&self.drives.values)
                 .map_err(|e| e.to_string())?;
             self.settled = true;
         }

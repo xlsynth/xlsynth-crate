@@ -21,76 +21,67 @@
 //! are reported, but either can appear first.
 
 mod block_inlining;
+pub(crate) mod events;
 mod prepared;
 mod registers;
-pub use prepared::{
-    BlockContinuation, BlockInputBinding, BlockOutputPort, NativeBlock, NativeField, NativeRecord,
-    NativeType,
-};
+pub use prepared::{BlockContinuation, NativeBlock, NativeField, NativeRecord, NativeType};
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use thiserror::Error;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
-    BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockEvalGraph,
-    BlockEvalPlan, BlockEventLayout, BlockState, RegisterInit,
+    BlockCycleResult, BlockEvalError, BlockEvalField, BlockState, RegisterInit,
+};
+use xlsynth_pir::block_inline::{
+    definition_paths, inline_for_evaluation, instance_bindings, qualified,
 };
 use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
-use xlsynth_pir::ir::{self, NodeRef, Package};
-use xlsynth_pir::ir_eval;
+use xlsynth_pir::ir::{self, Block, NodeRef, Package, Type};
 use xlsynth_pir::ir_utils::direct_function_references;
 
 use crate::optimize::optimize_block_graphs_for_jit;
-use crate::{
-    AssumptionFailureKind, Body, CompilerError, EventKind, ExecutionContext, ExecutionOptions,
-    NativeValueLayout, PirFunctionCompiler,
-};
+use crate::{Body, CompilerError, ExecutionOptions, NativeValueLayout, PirFunctionCompiler};
 
-/// An error preparing or evaluating a block, or compiling or calling native
-/// code.
+/// An error preparing, compiling or executing a native block.
 #[derive(Debug, Error)]
 pub enum CompiledBlockError {
-    #[error("block state invalid after failed tick, restore a snapshot before continuing")]
-    NeedsRestore,
+    #[error("continuation invalid after a failed tick, start a new continuation")]
+    FailedTick,
     #[error(transparent)]
     Evaluation(#[from] BlockEvalError),
     #[error(transparent)]
     Compiler(#[from] CompilerError),
 }
 
-/// One block graph with native input locations and output and next-state
-/// stores.
+/// A retained instance consumes input values and produces one set of ports.
+/// Its register banks are subregions of the caller's banks, never PIR values.
+pub(super) struct BlockCall {
+    pub instance: usize,
+    pub callee: String,
+    pub inputs: Vec<NodeRef>,
+    pub ty: Type,
+    pub registers: Range<usize>,
+    pub current_offset: usize,
+    pub in_place_offset: usize,
+}
+
+/// Native bindings and scheduling decisions for an optimized PIR block.
 pub(super) struct LoweredBlock {
     /// Only the entry owns the set of shared definitions.
-    pub(super) children: HashMap<String, LoweredBlock>,
-    pub(super) input_count: usize,
+    pub children: HashMap<String, LoweredBlock>,
+    pub input_count: usize,
+    pub parameters: HashMap<NodeRef, usize>,
+    pub sinks: Vec<(NodeRef, Store)>,
+    pub calls: Vec<BlockCall>,
+    pub projections: HashMap<NodeRef, (usize, usize)>,
     /// Each register decision is tied to this exact operation order.
-    pub(super) schedule: Option<crate::fused_graph::BlockSchedule>,
-    pub(super) param_layouts: Vec<NativeValueLayout>,
-    pub(super) registers: Vec<PackedRegister>,
-    pub(super) next: Vec<NodeRef>,
-    pub(super) write_checks: Vec<WriteCheck>,
-    pub(super) graph: BlockEvalGraph,
-    pub(super) events: BlockEventLayout,
-    pub(super) result_layout: NativeValueLayout,
-    pub(super) stores: HashMap<NodeRef, Vec<Store>>,
-}
-
-/// Local conflict operands in event order. Each enable carries the writer's
-/// original text ID so generated code can report the conflicting pair.
-pub(super) struct WriteCheck {
-    pub(super) enables: Vec<(NodeRef, usize)>,
-    pub(super) reset: Option<(NodeRef, bool)>,
-}
-
-impl WriteCheck {
-    /// Keep the check live even if its associated data or register is constant.
-    pub(super) fn operands(&self) -> impl Iterator<Item = NodeRef> + '_ {
-        self.enables
-            .iter()
-            .map(|&(node, _)| node)
-            .chain(self.reset.map(|(node, _)| node))
-    }
+    pub schedule: Option<crate::fused_graph::BlockSchedule>,
+    pub param_layouts: Vec<NativeValueLayout>,
+    pub registers: Vec<PackedRegister>,
+    pub graph: Block,
+    pub events: events::EventLayout,
+    pub result_layout: NativeValueLayout,
 }
 
 /// Offset in the ordinary or in-place register bank, before ABI assignment.
@@ -106,17 +97,97 @@ pub(super) enum Store {
     Register(usize),
 }
 
-/// Retain the ordinary PIR functions needed by this graph in dependency order.
-fn callees(
-    package: &Package,
-    graph: &BlockEvalGraph,
-    retained: &[BlockEvalGraph],
-) -> Result<Package, CompilerError> {
-    let blocks: HashSet<_> = retained.iter().map(|g| g.name.as_str()).collect();
-    let names = std::iter::once(graph)
-        .chain(retained)
+/// Information that survives node renumbering during PIR optimization.
+struct BlockBindings {
+    register_indices: Vec<usize>,
+    instances: Vec<Range<usize>>,
+    events: events::EventLayout,
+}
+
+impl LoweredBlock {
+    /// Bind ports and retained instances after the final PIR optimization.
+    fn new(
+        graph: Block,
+        bindings: BlockBindings,
+        children: &HashMap<String, Self>,
+        states: &HashMap<String, registers::State>,
+    ) -> Result<(Self, registers::State), CompilerError> {
+        let parameters: HashMap<_, _> = graph
+            .input_ports()
+            .enumerate()
+            .map(|(i, r)| (r, i))
+            .collect();
+        let param_layouts = graph
+            .input_ports()
+            .map(|n| NativeValueLayout::from_type(graph.port_type(n)))
+            .collect::<Result<_, _>>()?;
+
+        let result_layout = NativeValueLayout::from_type(&Type::Tuple(
+            graph
+                .output_ports()
+                .map(|n| Box::new(graph.port_type(n).clone()))
+                .collect(),
+        ))?;
+        let sinks = graph
+            .output_ports()
+            .enumerate()
+            .map(|(i, n)| (n, Store::Result(i)))
+            .collect();
+        let wiring = instance_bindings(&graph, |name| children.get(name).map(|b| &b.graph))
+            .map_err(CompilerError::InvalidFunction)?;
+        let mut projections = HashMap::new();
+        let calls = wiring
+            .into_iter()
+            .zip(bindings.instances)
+            .enumerate()
+            .map(|(instance, (ports, registers))| {
+                let callee = graph.instantiations[instance].block.clone();
+                let ty = Type::Tuple(
+                    ports
+                        .outputs
+                        .iter()
+                        .map(|&n| Box::new(graph.get_node_ty(n).clone()))
+                        .collect(),
+                );
+                for (index, output) in ports.outputs.into_iter().enumerate() {
+                    projections.insert(output, (instance, index));
+                }
+                BlockCall {
+                    instance,
+                    callee,
+                    ty,
+                    inputs: ports.inputs,
+                    registers,
+                    current_offset: 0,
+                    in_place_offset: 0,
+                }
+            })
+            .collect();
+        let mut block = Self {
+            children: HashMap::new(),
+            input_count: parameters.len(),
+            parameters,
+            sinks,
+            calls,
+            projections,
+            schedule: None,
+            param_layouts,
+            registers: Vec::new(),
+            graph,
+            events: bindings.events,
+            result_layout,
+        };
+        let state =
+            registers::plan_register_storage(&mut block, &bindings.register_indices, states)?;
+        Ok((block, state))
+    }
+}
+
+/// Retain the ordinary PIR functions needed by the block hierarchy.
+fn callees(package: &Package, blocks: &[Block]) -> Result<Package, CompilerError> {
+    let names = blocks
+        .iter()
         .flat_map(|g| direct_function_references(&g.graph))
-        .filter(|name| !blocks.contains(name))
         .collect::<Vec<_>>();
     let functions = reachable_functions_in_dependency_order(package, &names)
         .map_err(CompilerError::InvalidFunction)?;
@@ -137,94 +208,118 @@ struct LoweredBlockProgram {
     storage: registers::Storage,
 }
 
-/// A validated cycle plan and its reachable functions, ready for JIT
-/// compilation.
+/// Verified PIR definitions in dependency order, ready for JIT compilation.
 pub struct BlockCompilation {
-    plan: BlockEvalPlan<BlockEvalGraph>,
     package: Package,
-    retained: Vec<BlockEvalGraph>,
+    blocks: Vec<Block>,
+    bindings: Vec<BlockBindings>,
+    registers: Vec<BlockEvalField>,
 }
 
 impl BlockCompilation {
     /// Resolve hierarchy wiring while preserving independent block sinks.
     pub fn prepare(package: &Package, top: &str) -> Result<Self, CompiledBlockError> {
-        let (plan, retained) =
-            BlockEvalPlan::prepare_program(package, top, block_inlining::plan_block_inlining)?;
-        let package = callees(package, plan.graph(), &retained)?;
+        Self::prepare_with_policy(package, top, block_inlining::plan_block_inlining)
+    }
+
+    fn prepare_with_policy(
+        package: &Package,
+        top: &str,
+        retain: impl FnOnce(&Package) -> HashSet<&str>,
+    ) -> Result<Self, CompiledBlockError> {
+        let mut definitions = inline_for_evaluation(package, top, |hierarchy| {
+            for member in &hierarchy.members {
+                let ir::PackageMember::Block(b) = member else {
+                    continue;
+                };
+                let accesses = b.register_accesses();
+                for reg in &b.registers {
+                    if accesses.unique_write(&reg.name).is_err() {
+                        let paths = definition_paths(hierarchy);
+                        let name = qualified(&paths[b.name.as_str()], &reg.name);
+                        return Err(format!(
+                            "multiple register writes to '{name}' are unsupported by the JIT"
+                        ));
+                    }
+                }
+            }
+            Ok(retain(hierarchy))
+        })
+        .map_err(CompilerError::UnsupportedNode)?;
+        let events = events::plan(&definitions)?;
+        let registers = std::mem::take(&mut definitions.last_mut().expect("top block").registers);
+        // Discard node origins here. Event sites use stable text IDs through
+        // subsequent rewrites and compaction.
+        let (blocks, bindings): (Vec<_>, Vec<_>) = definitions
+            .into_iter()
+            .zip(events)
+            .map(|(def, events)| {
+                (
+                    def.block,
+                    BlockBindings {
+                        register_indices: def.register_indices,
+                        instances: def.instances.into_iter().map(|i| i.registers).collect(),
+                        events,
+                    },
+                )
+            })
+            .unzip();
+        let package = callees(package, &blocks)?;
         Ok(Self {
-            plan,
+            blocks,
             package,
-            retained,
+            bindings,
+            registers,
         })
     }
 
-    /// Generates executable code for the previously prepared block and its
-    /// callees.
+    /// Generate executable code and retain only the public logical fields,
+    /// native layouts and runtime event metadata.
     pub fn compile(mut self) -> Result<CompiledBlock, CompiledBlockError> {
         let LoweredBlockProgram { top, storage } = self.lower_blocks()?;
         let compiler = PirFunctionCompiler::compile_body(Some(&self.package), Body::Block(&top))?;
-        // A successful idle tick can't have a write conflict on identical
-        // inputs and state. Other sites may need to report events every tick.
-        let can_cache_idle_ticks = compiler
-            .metadata()
-            .event_sites
-            .iter()
-            .all(|site| matches!(site.kind, EventKind::WriteConflict { .. }));
+        let field = |n| BlockEvalField::port(&top.graph, n);
         Ok(CompiledBlock {
-            can_cache_idle_ticks,
+            inputs: top.graph.input_ports().map(field).collect(),
+            outputs: top.graph.output_ports().map(field).collect(),
+            registers: self.registers,
             storage,
-            plan: self.plan,
             compiler,
         })
     }
 
     /// Bind child layouts before scheduling the caller that owns their state.
     fn lower_blocks(&mut self) -> Result<LoweredBlockProgram, CompilerError> {
-        let mut graph = self.plan.graph().clone();
-        optimize_block_graphs_for_jit(&mut self.package, &mut graph, &mut self.retained)?;
-        let mut ids = (1..=usize::MAX).filter({
-            let used: HashSet<_> = std::iter::once(&graph)
-                .chain(&self.retained)
-                .flat_map(|g| &g.nodes)
-                .map(|n| n.text_id)
-                .chain(
-                    self.package
-                        .members
-                        .iter()
-                        .flat_map(|m| m.graph().nodes.iter().map(|n| n.text_id)),
-                )
-                .collect();
-            move |id| !used.contains(id)
-        });
-        let mut id = || ids.next().expect("IR node ID overflow");
-        let mut children = HashMap::new();
-        let mut states = HashMap::new();
-        for child in self.retained.drain(..) {
-            let updates = self
-                .plan
-                .callee_register_updates(&child.name)
-                .expect("retained definition");
-            let name = child.name.clone();
-            let (lowered, state) = registers::plan_register_storage(
-                child,
-                self.plan.event_layout(&name),
-                updates,
-                &mut id,
-                &states,
-            )?;
-            children.insert(name.clone(), lowered);
-            if !updates.is_empty() {
-                states.insert(name, state);
+        let (top, retained) = self.blocks.split_last_mut().expect("top block");
+        optimize_block_graphs_for_jit(&mut self.package, top, retained)?;
+        // PIR functions and blocks have distinct namespaces. Native code
+        // uses a single symbol table for both, including generated helpers.
+        let functions: HashSet<_> = self
+            .package
+            .members
+            .iter()
+            .map(|m| m.graph().name.as_str())
+            .collect();
+        for block in &mut self.blocks {
+            for name in std::iter::once(&mut block.graph.name)
+                .chain(block.instantiations.iter_mut().map(|i| &mut i.block))
+            {
+                if functions.contains(name.as_str()) {
+                    name.insert_str(0, "block:");
+                }
             }
         }
-        let events = self.plan.event_layout(&graph.name);
-        let (mut top, state) = registers::plan_register_storage(
-            graph,
-            events,
-            self.plan.register_updates(),
-            &mut id,
-            &states,
-        )?;
+        let mut children = HashMap::new();
+        let mut states = HashMap::new();
+        let mut definitions = self.blocks.drain(..).zip(self.bindings.drain(..));
+        let (graph, bindings) = definitions.next_back().expect("top block");
+        for (child, bindings) in definitions {
+            let (lowered, state) = LoweredBlock::new(child, bindings, &children, &states)?;
+            let name = lowered.graph.name.clone();
+            children.insert(name.clone(), lowered);
+            states.insert(name, state);
+        }
+        let (mut top, state) = LoweredBlock::new(graph, bindings, &children, &states)?;
         top.children = children;
         Ok(LoweredBlockProgram {
             top,
@@ -235,8 +330,9 @@ impl BlockCompilation {
 
 /// Native code and interface shared by independent simulations of one block.
 pub struct CompiledBlock {
-    can_cache_idle_ticks: bool,
-    plan: BlockEvalPlan<BlockEvalGraph>,
+    inputs: Vec<BlockEvalField>,
+    outputs: Vec<BlockEvalField>,
+    registers: Vec<BlockEvalField>,
     compiler: PirFunctionCompiler,
     storage: registers::Storage,
 }
@@ -265,22 +361,22 @@ impl CompiledBlock {
     /// Data inputs in port order, including wired reset pins. The clock is
     /// implicit.
     pub fn inputs(&self) -> &[BlockEvalField] {
-        self.plan.inputs()
+        &self.inputs
     }
 
     /// Sampled outputs in port order.
     pub fn outputs(&self) -> &[BlockEvalField] {
-        self.plan.outputs()
+        &self.outputs
     }
 
     /// Registers in declaration order, followed by child instances in preorder.
     pub fn registers(&self) -> &[BlockEvalField] {
-        self.plan.registers()
+        &self.registers
     }
 
     /// Sets the register values before the first clock, independently of reset.
     pub fn initial_state(&self, init: RegisterInit) -> Result<BlockState, CompiledBlockError> {
-        Ok(self.plan.initial_state(init)?)
+        Ok(BlockState::new(&self.registers, init)?)
     }
 
     /// Executes one edge, collecting all traces and covers. Events respect
@@ -295,15 +391,14 @@ impl CompiledBlock {
     }
 
     /// Executes one edge with configurable observations and the event
-    /// ordering of [`Self::step`]. Assertion failures are always checked
-    /// before register writes are resolved.
+    /// ordering of [`Self::step`].
     pub fn step_with_options(
         &self,
         state: &BlockState,
         inputs: &[IrValue],
         options: ExecutionOptions,
     ) -> Result<BlockCycleResult, CompiledBlockError> {
-        self.plan.validate_state(state)?;
+        state.validate(&self.registers)?;
         let mut continuation = self.continuation_from_state(state, options)?;
         let events = continuation.tick(inputs)?;
         Ok(BlockCycleResult {
@@ -314,72 +409,6 @@ impl CompiledBlock {
             trace_messages: events.trace_messages,
             cover_counts: events.cover_counts,
         })
-    }
-
-    /// Translates native diagnostics into the shared PIR block result.
-    fn decode_events(
-        &self,
-        context: &ExecutionContext<'_>,
-        check_assertions: bool,
-    ) -> Result<BlockCycleEvents, CompiledBlockError> {
-        let mut events = context.result();
-        if !check_assertions {
-            events.assertion_failures.clear();
-        }
-        let assertions = events
-            .assertion_failures
-            .into_iter()
-            .map(|a| ir_eval::AssertionFailure {
-                message: a.message,
-                label: a.label,
-            })
-            .collect();
-        let assumptions = events
-            .assumption_failures
-            .into_iter()
-            .map(|a| ir_eval::AssumptionFailure {
-                node_text_id: a.node_text_id,
-                kind: match a.kind {
-                    AssumptionFailureKind::ArrayIndexOutOfBounds => {
-                        ir_eval::AssumptionFailureKind::ArrayIndexOutOfBounds
-                    }
-                    AssumptionFailureKind::ArrayUpdateOutOfBounds => {
-                        ir_eval::AssumptionFailureKind::ArrayUpdateOutOfBounds
-                    }
-                },
-            })
-            .collect();
-        let traces = events
-            .trace_messages
-            .into_iter()
-            .map(|t| ir_eval::TraceMessage {
-                message: t.message,
-                verbosity: t.verbosity,
-            })
-            .collect();
-        let covers = events
-            .cover_counts
-            .into_iter()
-            .map(|c| ir_eval::CoverCount {
-                node_text_id: c.node_text_id,
-                label: c.label,
-                count: c.count,
-            })
-            .collect();
-        // Assertion and assumption failures precede conflicting writes, even
-        // if the generated code observed the conflict first.
-        let result = self
-            .plan
-            .check_events(assertions, assumptions, traces, covers)?;
-        if let Some(conflict) = context.write_conflict() {
-            return Err(BlockEvalError::ConflictingWrites {
-                register: self.registers()[conflict.register].name.clone(),
-                first: conflict.first,
-                second: conflict.second,
-            }
-            .into());
-        }
-        Ok(result)
     }
 }
 

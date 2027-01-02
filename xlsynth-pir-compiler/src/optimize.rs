@@ -5,10 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use xlsynth_pir::block_eval::BlockEvalGraph;
 use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{
-    FileTable, Fn, MemberType, NodeGraph, NodePayload, NodeRef, Package, PackageMember,
+    Block, FileTable, Fn, MemberType, NodeGraph, NodePayload, NodeRef, Package, PackageMember,
 };
 use xlsynth_pir_opt::passes::arithmetic_narrowing::narrow_arithmetic;
 use xlsynth_pir_opt::passes::ir_form_maps::{form_maps_in_graph, is_map_candidate};
@@ -16,6 +15,7 @@ use xlsynth_pir_opt::passes::loop_unrolling::unroll_counted_loops;
 use xlsynth_pir_opt::passes::simplify::{
     optimize_graph_with_pure_callees, simplify_callee_for_map, simplify_graph,
 };
+use xlsynth_pir_opt::passes::transform_block_graph;
 
 use crate::{CompilerError, batch, function_inlining::Inliner};
 
@@ -55,13 +55,14 @@ pub(super) fn optimize_package_for_jit(
             &mut entry.params,
             entry.ret_node_ref.as_mut_slice(),
             &[],
-        )?;
+        )
+        .map_err(CompilerError::InvalidFunction)?;
     prepared.members.push(PackageMember::Function(entry));
     if mapped {
         xlsynth_pir::ir_verify::verify_package(&prepared)
             .map_err(|e| CompilerError::InvalidFunction(e.to_string()))?;
     }
-    optimize_program(&mut prepared, &mut [], None)?;
+    optimize_program(&mut prepared, &mut [], None).map_err(CompilerError::InvalidFunction)?;
     Ok(prepared)
 }
 
@@ -79,8 +80,8 @@ fn simplify_and_form_maps(
     entry: &mut NodeGraph,
     params: &mut [NodeRef],
     results: &mut [NodeRef],
-    retained: &[BlockEvalGraph],
-) -> Result<bool, CompilerError> {
+    retained: &[Block],
+) -> Result<bool, String> {
     // The package, entry, and retained blocks share one node ID space.
     let mut last_id = 0;
     let existing_maps: HashSet<_> = package
@@ -114,8 +115,7 @@ fn simplify_and_form_maps(
             retained.iter().map(|child| &child.graph),
             batch::LANES,
             batch::is_batch_eligible,
-        )
-        .map_err(CompilerError::InvalidFunction)?
+        )?
     {
         for r in params.iter_mut().chain(results) {
             *r = mapping[r.index];
@@ -128,20 +128,22 @@ fn simplify_and_form_maps(
 /// Form maps only in the top graph, before inlining obscures repeated calls.
 pub(super) fn optimize_block_graphs_for_jit(
     package: &mut Package,
-    top: &mut BlockEvalGraph,
-    retained: &mut [BlockEvalGraph],
+    top: &mut Block,
+    retained: &mut [Block],
 ) -> Result<(), CompilerError> {
-    simplify_and_form_maps(
-        package,
-        &mut top.graph,
-        &mut top.params,
-        &mut top.results,
-        retained,
-    )?;
+    transform_block_graph(top, |graph, roots| {
+        simplify_and_form_maps(package, graph, &mut [], roots, retained)?;
+        Ok(())
+    })
+    .map_err(CompilerError::InvalidFunction)?;
     for child in retained.iter_mut() {
-        simplify_graph(&mut child.graph, &mut child.params, &mut child.results);
+        transform_block_graph(child, |graph, roots| {
+            simplify_graph(graph, &mut [], roots);
+            Ok(())
+        })
+        .map_err(CompilerError::InvalidFunction)?;
     }
-    optimize_program(package, retained, Some(top))
+    optimize_program(package, retained, Some(top)).map_err(CompilerError::InvalidFunction)
 }
 
 const MAX_UNROLL_TRIP_COUNT: usize = 65_536;
@@ -166,9 +168,9 @@ fn optimize_local_graph(
 /// can still produce an event, including in a map or loop body.
 fn optimize_program(
     package: &mut Package,
-    retained: &mut [BlockEvalGraph],
-    mut top: Option<&mut BlockEvalGraph>,
-) -> Result<(), CompilerError> {
+    retained: &mut [Block],
+    mut top: Option<&mut Block>,
+) -> Result<(), String> {
     let mut last_id = package
         .members
         .iter()
@@ -197,22 +199,22 @@ fn optimize_program(
             &mut last_id,
             MAX_UNROLL_TRIP_COUNT,
             |name| pure.get(name).copied(),
-        )
-        .map_err(CompilerError::InvalidFunction)?;
+        )?;
         if can_copy {
             pure.insert(&f.name, f);
         }
     }
     for block in retained.iter_mut().chain(top.as_deref_mut()) {
-        unroll_counted_loops(
-            &mut block.graph,
-            &mut block.params,
-            &mut block.results,
-            &mut last_id,
-            MAX_UNROLL_TRIP_COUNT,
-            |name| pure.get(name).copied(),
-        )
-        .map_err(CompilerError::InvalidFunction)?;
+        transform_block_graph(block, |graph, roots| {
+            unroll_counted_loops(
+                graph,
+                &mut [],
+                roots,
+                &mut last_id,
+                MAX_UNROLL_TRIP_COUNT,
+                |name| pure.get(name).copied(),
+            )
+        })?;
     }
     let pure: HashSet<String> = pure.into_keys().map(str::to_owned).collect();
     let graphs = package
@@ -248,16 +250,12 @@ fn optimize_program(
             inliner.consider_callee(f);
         }
     }
-    // Every output and register-write operand is an independent result slot.
     for block in retained.iter_mut().chain(top) {
-        inliner.inline_calls(&mut block.graph, &mut block.params, &mut block.results)?;
-        optimize_local_graph(
-            &mut block.graph,
-            &mut block.params,
-            &mut block.results,
-            &mut inliner.last_id,
-            &pure,
-        );
+        transform_block_graph(block, |graph, roots| {
+            inliner.inline_calls(graph, &mut [], roots)?;
+            optimize_local_graph(graph, &mut [], roots, &mut inliner.last_id, &pure);
+            Ok(())
+        })?;
     }
     Ok(())
 }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Concrete evaluation of PIR functions. Out-of-range array reads clamp to
-//! the last element of each affected dimension and updates leave the array
-//! unchanged, regardless of `assumed_in_bounds`.
+//! Concrete evaluation of PIR functions and blocks. Out-of-range array reads
+//! clamp to the last element of each affected dimension and updates leave the
+//! array unchanged, regardless of `assumed_in_bounds`.
 
 use crate::corners::bucket_xor_popcount;
 use crate::corners::{
@@ -22,15 +22,25 @@ use num_bigint::{BigInt, BigUint, Sign};
 use smallvec::SmallVec;
 use std::collections::{HashMap, VecDeque};
 
+/// Node values during one evaluation, including any bound sources.
 struct DenseEvalEnv {
     values: Vec<Option<IrValue>>,
 }
 
 impl DenseEvalEnv {
-    fn new(node_count: usize) -> Self {
-        Self {
-            values: vec![None; node_count],
+    /// Bind function parameters or block inputs and registers before
+    /// evaluation.
+    fn bind<'v>(
+        graph: &ir::NodeGraph,
+        bindings: impl Iterator<Item = (ir::NodeRef, &'v IrValue)>,
+    ) -> Self {
+        let mut env = Self {
+            values: vec![None; graph.nodes.len()],
+        };
+        for (node, value) in bindings {
+            env.insert(node, value.clone());
         }
+        env
     }
 
     fn insert(&mut self, nr: ir::NodeRef, value: IrValue) {
@@ -1596,7 +1606,7 @@ fn grouped_digits(digits: &str) -> String {
 fn format_trace_message(
     format: &str,
     operands: &[ir::NodeRef],
-    f: &ir::Fn,
+    f: &ir::NodeGraph,
     env: &DenseEvalEnv,
 ) -> String {
     let mut output = String::new();
@@ -1676,7 +1686,7 @@ pub trait EvalObserver {
 }
 
 fn observe_corner_like_node(
-    f: &ir::Fn,
+    f: &ir::NodeGraph,
     nr: ir::NodeRef,
     node: &ir::Node,
     env: &DenseEvalEnv,
@@ -1716,7 +1726,7 @@ fn observe_corner_like_node(
             });
         }
         ir::NodePayload::Binop(ir::Binop::Add, lhs, rhs) => {
-            fn is_literal_operand(f: &ir::Fn, r: ir::NodeRef) -> bool {
+            fn is_literal_operand(f: &ir::NodeGraph, r: ir::NodeRef) -> bool {
                 matches!(f.get_node(r).payload, ir::NodePayload::Literal(_))
             }
             fn is_zero_value(v: &IrValue) -> bool {
@@ -1757,7 +1767,7 @@ fn observe_corner_like_node(
             }
         }
         ir::NodePayload::Unop(ir::Unop::Neg, operand) => {
-            fn is_literal_operand(f: &ir::Fn, r: ir::NodeRef) -> bool {
+            fn is_literal_operand(f: &ir::NodeGraph, r: ir::NodeRef) -> bool {
                 matches!(f.get_node(r).payload, ir::NodePayload::Literal(_))
             }
 
@@ -2008,7 +2018,6 @@ pub fn eval_fn_with_observer(
     args: &[IrValue],
     observer: Option<&mut dyn EvalObserver>,
 ) -> FnEvalResult {
-    let observer = observer.map(|o| o as *mut (dyn EvalObserver + '_));
     eval_fn_impl(None, f, args, observer, EvalOrderPolicy::Checked, None)
 }
 
@@ -2038,7 +2047,6 @@ pub fn eval_fn_in_package_with_observer(
     args: &[IrValue],
     observer: Option<&mut dyn EvalObserver>,
 ) -> FnEvalResult {
-    let observer = observer.map(|o| o as *mut (dyn EvalObserver + '_));
     eval_fn_impl(Some(pkg), f, args, observer, EvalOrderPolicy::Checked, None)
 }
 
@@ -2102,7 +2110,7 @@ fn eval_fn_impl<'a, 'ir>(
     pkg: Option<&'ir ir::Package>,
     f: &'ir ir::Fn,
     args: &[IrValue],
-    observer: Option<*mut (dyn EvalObserver + 'a)>,
+    observer: Option<&mut (dyn EvalObserver + 'a)>,
     order_policy: EvalOrderPolicy,
     mut call_values: Option<&mut CallValues<'ir>>,
 ) -> FnEvalResult {
@@ -2127,16 +2135,94 @@ fn eval_fn_impl<'a, 'ir>(
         "argument count must match params"
     );
 
-    // Argument positions are defined by the signature, never by textual IDs.
-    let param_index_by_node: HashMap<ir::NodeRef, usize> = f
-        .params
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(index, node)| (node, index))
-        .collect();
+    // Bind by signature order, independently of node and text ID order.
+    let env = DenseEvalEnv::bind(f, f.params.iter().copied().zip(args));
+    let GraphEvaluation {
+        env,
+        trace_messages,
+        assertion_failures,
+        cover_counts,
+    } = eval_graph(
+        pkg,
+        f,
+        env,
+        observer,
+        order_policy,
+        call_values.as_deref_mut(),
+    );
+    let ret_ref = f
+        .ret_node_ref
+        .expect("function must have a designated return node");
+    let ret_value = env
+        .get(&ret_ref)
+        .expect("return value must have been computed")
+        .clone();
 
-    let mut env = DenseEvalEnv::new(f.nodes.len());
+    if let Some(calls) = call_values {
+        calls.insert(&f.name, args.to_vec(), ret_value.clone());
+    }
+    if assertion_failures.is_empty() {
+        FnEvalResult::Success(FnEvalSuccess {
+            value: ret_value,
+            trace_messages,
+            cover_counts,
+        })
+    } else {
+        FnEvalResult::Failure(FnEvalFailure {
+            value: ret_value,
+            assertion_failures,
+            assumption_failures: Vec::new(),
+            trace_messages,
+            cover_counts,
+        })
+    }
+}
+
+/// Values and events produced by evaluating one graph, before reading its
+/// sinks.
+pub(crate) struct GraphEvaluation {
+    env: DenseEvalEnv,
+    pub(crate) trace_messages: Vec<TraceMessage>,
+    pub(crate) assertion_failures: Vec<AssertionFailure>,
+    pub(crate) cover_counts: Vec<CoverCount>,
+}
+
+impl GraphEvaluation {
+    pub(crate) fn value(&self, node: ir::NodeRef) -> &IrValue {
+        self.env.get(&node).expect("evaluated node")
+    }
+}
+
+/// Evaluate a flat block with its input ports and old register reads bound.
+pub(crate) fn eval_block_graph<'v>(
+    pkg: &ir::Package,
+    block: &ir::Block,
+    bindings: impl Iterator<Item = (ir::NodeRef, &'v IrValue)>,
+    observer: Option<&mut dyn EvalObserver>,
+) -> GraphEvaluation {
+    // The inliner has already scheduled this block. Nested package
+    // functions still choose their own evaluation order.
+    let env = DenseEvalEnv::bind(block, bindings);
+    eval_graph(
+        Some(pkg),
+        block,
+        env,
+        observer,
+        EvalOrderPolicy::AssumeNodeIndexTopological,
+        None,
+    )
+}
+
+/// Execute all operations in dependency order. Function calls keep their
+/// own bindings and merge their events into the enclosing evaluation.
+fn eval_graph<'a, 'ir>(
+    pkg: Option<&'ir ir::Package>,
+    f: &'ir ir::NodeGraph,
+    mut env: DenseEvalEnv,
+    mut observer: Option<&mut (dyn EvalObserver + 'a)>,
+    order_policy: EvalOrderPolicy,
+    mut call_values: Option<&mut CallValues<'ir>>,
+) -> GraphEvaluation {
     let mut trace_messages: Vec<TraceMessage> = Vec::new();
     let mut assertion_failures: Vec<AssertionFailure> = Vec::new();
     let mut cover_counts: Vec<CoverCount> = Vec::new();
@@ -2148,11 +2234,14 @@ fn eval_fn_impl<'a, 'ir>(
                 // Reserved zero node: produce the unit tuple value.
                 IrValue::make_tuple(&[])
             }
-            P::Param => {
-                // Must exist by construction.
-                let arg_index = *param_index_by_node.get(&nr).expect("param not found");
-                args[arg_index].clone()
+            P::Param | P::InputPort { .. } | P::RegisterRead { .. } => {
+                // Apply the same value checks and observer callbacks to
+                // sources.
+                env.values[nr.index].take().expect("unbound graph input")
             }
+            // The block evaluator samples data and write controls from the
+            // operands. A user of the sink itself observes the unit value.
+            P::OutputPort { .. } | P::RegisterWrite { .. } => IrValue::make_tuple(&[]),
             // These operations contribute only their zero-sized result when
             // evaluating data. Runtime events belong to the eventful APIs.
             P::Assert { .. } | P::Trace { .. } if call_values.is_some() => IrValue::make_token(),
@@ -2170,15 +2259,13 @@ fn eval_fn_impl<'a, 'ir>(
                     .to_bool()
                     .expect("activate must be bits[1]");
                 if !condition {
-                    if let Some(observer) = observer {
-                        unsafe {
-                            (&mut *observer).on_failure_event(FailureEvent {
-                                node_ref: nr,
-                                node_text_id: node.text_id,
-                                kind: FailureKind::AssertTriggered,
-                                tag: 0,
-                            });
-                        }
+                    if let Some(observer) = observer.as_deref_mut() {
+                        observer.on_failure_event(FailureEvent {
+                            node_ref: nr,
+                            node_text_id: node.text_id,
+                            kind: FailureKind::AssertTriggered,
+                            tag: 0,
+                        });
                     }
                     assertion_failures.push(AssertionFailure {
                         message: message.clone(),
@@ -2252,8 +2339,8 @@ fn eval_fn_impl<'a, 'ir>(
                                 Some(pkg),
                                 callee,
                                 std::slice::from_ref(element),
-                                observer,
-                                order_policy,
+                                observer.as_deref_mut(),
+                                EvalOrderPolicy::Checked,
                                 call_values.as_deref_mut(),
                             ),
                             &mut assertion_failures,
@@ -2288,8 +2375,8 @@ fn eval_fn_impl<'a, 'ir>(
                         Some(pkg),
                         callee,
                         &callee_args,
-                        observer,
-                        order_policy,
+                        observer.as_deref_mut(),
+                        EvalOrderPolicy::Checked,
                         call_values.as_deref_mut(),
                     ),
                     &mut assertion_failures,
@@ -2346,8 +2433,8 @@ fn eval_fn_impl<'a, 'ir>(
                             Some(pkg),
                             body_fn,
                             &body_args,
-                            observer,
-                            order_policy,
+                            observer.as_deref_mut(),
+                            EvalOrderPolicy::Checked,
                             call_values.as_deref_mut(),
                         ),
                         &mut assertion_failures,
@@ -2373,27 +2460,19 @@ fn eval_fn_impl<'a, 'ir>(
                     .to_bits()
                     .unwrap();
                 let start_u = ir_bits_to_usize(&start_bits);
-                let bit_count = arg_bits.get_bit_count();
-                if checked_end_index(start_u, *width, bit_count).is_none() {
-                    if let Some(observer) = observer {
-                        unsafe {
-                            (&mut *observer).on_corner_event(CornerEvent {
-                                node_ref: nr,
-                                node_text_id: node.text_id,
-                                kind: CornerKind::DynamicBitSlice,
-                                tag: DynamicBitSliceCornerTag::OutOfBounds.into(),
-                            });
-                        }
-                    }
-                } else if let Some(observer) = observer {
-                    unsafe {
-                        (&mut *observer).on_corner_event(CornerEvent {
-                            node_ref: nr,
-                            node_text_id: node.text_id,
-                            kind: CornerKind::DynamicBitSlice,
-                            tag: DynamicBitSliceCornerTag::InBounds.into(),
-                        });
-                    }
+                if let Some(observer) = observer.as_deref_mut() {
+                    let in_bounds =
+                        checked_end_index(start_u, *width, arg_bits.get_bit_count()).is_some();
+                    observer.on_corner_event(CornerEvent {
+                        node_ref: nr,
+                        node_text_id: node.text_id,
+                        kind: CornerKind::DynamicBitSlice,
+                        tag: if in_bounds {
+                            DynamicBitSliceCornerTag::InBounds.into()
+                        } else {
+                            DynamicBitSliceCornerTag::OutOfBounds.into()
+                        },
+                    });
                 }
                 IrValue::from_bits(&eval_zero_filled_bit_slice(&arg_bits, start_u, *width))
             }
@@ -2444,28 +2523,24 @@ fn eval_fn_impl<'a, 'ir>(
                         value = &elements[count - 1];
                     }
                 }
-                if let Some(observer) = observer {
-                    unsafe {
-                        (&mut *observer).on_corner_event(CornerEvent {
-                            node_ref: nr,
-                            node_text_id: node.text_id,
-                            kind: CornerKind::ArrayIndex,
-                            tag: if clamped_any {
-                                ArrayIndexCornerTag::Clamped.into()
-                            } else {
-                                ArrayIndexCornerTag::InBounds.into()
-                            },
-                        });
-                    }
+                if let Some(observer) = observer.as_deref_mut() {
+                    observer.on_corner_event(CornerEvent {
+                        node_ref: nr,
+                        node_text_id: node.text_id,
+                        kind: CornerKind::ArrayIndex,
+                        tag: if clamped_any {
+                            ArrayIndexCornerTag::Clamped.into()
+                        } else {
+                            ArrayIndexCornerTag::InBounds.into()
+                        },
+                    });
                 }
                 value.clone()
             }
             _ => {
-                if let Some(observer) = observer {
-                    unsafe {
-                        observe_select_like_node(nr, node, &env, &mut *observer);
-                        observe_corner_like_node(f, nr, node, &env, &mut *observer);
-                    }
+                if let Some(observer) = observer.as_deref_mut() {
+                    observe_select_like_node(nr, node, &env, observer);
+                    observe_corner_like_node(f, nr, node, &env, observer);
                 }
                 eval_pure_from_env(node, &env)
             }
@@ -2474,8 +2549,7 @@ fn eval_fn_impl<'a, 'ir>(
         // Verify the computed value conforms to the node's annotated type,
         // include node context.
         assert_value_conforms_to_type(&node.ty, &coerced, node);
-        if let Some(observer) = observer {
-            let observer = unsafe { &mut *observer };
+        if let Some(observer) = observer.as_deref_mut() {
             let is_param = matches!(node.payload, ir::NodePayload::Param);
             let is_nil = matches!(node.payload, ir::NodePayload::Nil);
             if !is_param && !is_nil {
@@ -2495,31 +2569,11 @@ fn eval_fn_impl<'a, 'ir>(
         env.insert(nr, coerced);
     }
 
-    let ret_ref = f
-        .ret_node_ref
-        .expect("function must have a designated return node");
-    let ret_value = env
-        .get(&ret_ref)
-        .expect("return value must have been computed")
-        .clone();
-
-    if let Some(calls) = call_values {
-        calls.insert(&f.name, args.to_vec(), ret_value.clone());
-    }
-    if assertion_failures.is_empty() {
-        FnEvalResult::Success(FnEvalSuccess {
-            value: ret_value,
-            trace_messages,
-            cover_counts,
-        })
-    } else {
-        FnEvalResult::Failure(FnEvalFailure {
-            value: ret_value,
-            assertion_failures,
-            assumption_failures: Vec::new(),
-            trace_messages,
-            cover_counts,
-        })
+    GraphEvaluation {
+        env,
+        trace_messages,
+        assertion_failures,
+        cover_counts,
     }
 }
 

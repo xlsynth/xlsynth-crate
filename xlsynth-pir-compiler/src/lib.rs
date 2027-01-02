@@ -46,21 +46,19 @@ use literals::LiteralPool;
 use optimize::optimize_package_for_jit;
 use target_lexicon::{OperatingSystem, Triple, Vendor};
 use thiserror::Error;
-use xlsynth_pir::block_eval::BlockEvent;
 use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
 #[cfg(test)]
 use xlsynth_pir::ir_utils::operands;
 use xlsynth_pir::{IrBits, IrValue};
 pub use xlsynth_pir_compiler_runtime::{
-    AssertionFailure, AssumptionFailure, AssumptionFailureKind, CompiledEntrypoint,
-    CompiledFunctionMetadata, CoverCount, EventKind, EventSiteMetadata, ExecutionContext,
+    AssertionFailure, AssumptionFailure, AssumptionFailureKind, CompiledCodeMetadata,
+    CompiledEntrypoint, CoverCount, EventKind, EventSiteMetadata, ExecutionContext,
     ExecutionOptions, ExecutionResult, RawExecutionContext, TraceMessage, TraceTupleFieldLayout,
-    TraceValueLayout, WideBinaryOp, WideUnaryOp, WriteConflict,
+    TraceValueLayout, WideBinaryOp, WideUnaryOp,
 };
 use xlsynth_pir_compiler_runtime::{
     native_ranges_overlap, xlsynth_pir_record_assert, xlsynth_pir_record_cover_predicate,
-    xlsynth_pir_record_trace, xlsynth_pir_record_write_conflict, xlsynth_pir_runtime_wide_binop,
-    xlsynth_pir_runtime_wide_mulp,
+    xlsynth_pir_record_trace, xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
 };
 
 /// Internal cycle functions receive an additional writable state pointer.
@@ -370,7 +368,7 @@ pub struct PirFunctionCompiler {
     entrypoint: NativeEntrypoint,
     param_layouts: Vec<NativeValueLayout>,
     result_layout: NativeValueLayout,
-    metadata: CompiledFunctionMetadata,
+    metadata: CompiledCodeMetadata,
     scratch_byte_count: usize,
     scratch_alignment: usize,
 }
@@ -413,36 +411,10 @@ impl<'a> Body<'a> {
         self.as_function().and_then(|f| f.ret_node_ref)
     }
 
-    /// Keep the declared result order even when a producer feeds several ports.
-    fn roots(self) -> impl Iterator<Item = NodeRef> + 'a {
-        let fields: &[NodeRef] = match self {
-            Self::Function(_) => &[],
-            Self::Block(c) => &c.graph.results,
-        };
-        let next: &[NodeRef] = match self {
-            Self::Block(c) => &c.next,
-            Self::Function(_) => &[],
-        };
-        self.return_node()
-            .into_iter()
-            .chain(fields.iter().chain(next).copied())
-            .chain(self.write_controls())
-    }
-
-    /// Write controls are evaluated for diagnostics even if no result uses
-    /// them.
-    fn write_controls(self) -> impl Iterator<Item = NodeRef> + 'a {
-        let checks: &[block::WriteCheck] = match self {
-            Self::Function(_) => &[],
-            Self::Block(c) => &c.write_checks,
-        };
-        checks.iter().flat_map(block::WriteCheck::operands)
-    }
-
     fn params(self) -> &'a [NodeRef] {
         match self {
             Self::Function(f) => &f.params,
-            Self::Block(c) => &c.graph.params,
+            Self::Block(_) => &[],
         }
     }
 
@@ -479,7 +451,7 @@ struct PlannedFunction<'a> {
 struct PlannedFunctions<'a> {
     function_names: Vec<String>,
     plans: HashMap<String, PlannedFunction<'a>>,
-    metadata: CompiledFunctionMetadata,
+    metadata: CompiledCodeMetadata,
     scratch_byte_count: usize,
     scratch_alignment: usize,
 }
@@ -497,7 +469,7 @@ pub struct AotArtifact {
     /// Native result layout written by the entrypoint.
     pub result_layout: NativeValueLayout,
     /// Static event-site metadata consumed by the execution context.
-    pub metadata: CompiledFunctionMetadata,
+    pub metadata: CompiledCodeMetadata,
     /// Bytes required for caller-owned temporary storage.
     pub scratch_byte_count: usize,
     /// Alignment required for caller-owned temporary storage.
@@ -514,7 +486,7 @@ pub struct AotEntrypointArtifact {
     /// Native result layout written by the entrypoint.
     pub result_layout: NativeValueLayout,
     /// Static event-site metadata consumed by the execution context.
-    pub metadata: CompiledFunctionMetadata,
+    pub metadata: CompiledCodeMetadata,
     /// Bytes required for caller-owned temporary storage.
     pub scratch_byte_count: usize,
     /// Alignment required for caller-owned temporary storage.
@@ -600,10 +572,6 @@ impl PirFunctionCompiler {
         builder.symbol(
             "xlsynth_pir_record_assert",
             xlsynth_pir_record_assert as *const u8,
-        );
-        builder.symbol(
-            "xlsynth_pir_record_write_conflict",
-            xlsynth_pir_record_write_conflict as *const u8,
         );
         builder.symbol(
             "xlsynth_pir_record_cover_predicate",
@@ -716,7 +684,7 @@ impl PirFunctionCompiler {
     }
 
     /// Returns static metadata for observable event sites in this function.
-    pub fn metadata(&self) -> &CompiledFunctionMetadata {
+    pub fn metadata(&self) -> &CompiledCodeMetadata {
         &self.metadata
     }
 
@@ -1150,6 +1118,11 @@ fn reachable_call_graph(
             )));
         }
         let function = resolve_function(package, top, function_name)?;
+        if let Body::Block(block) = function {
+            for call in &block.calls {
+                visit(package, top, &call.callee, active, visited, graph)?;
+            }
+        }
         for node in &function.nodes {
             let callee = match &node.payload {
                 NodePayload::Invoke { to_apply, .. } => to_apply,
@@ -1196,13 +1169,14 @@ fn plan_reachable_functions<'a>(
     let mut scratch_byte_count = 0usize;
     let mut scratch_alignment = 1usize;
     let mut plans = HashMap::new();
-    let mut metadata = CompiledFunctionMetadata::default();
+    let mut metadata = CompiledCodeMetadata::default();
     let mut block_sites = HashMap::new();
     for function_name in &function_names {
         let function = resolve_function(package, top, function_name)?;
         let param_layouts = function.param_layouts()?;
         let result_layout = function.result_layout()?;
-        let (order, graph) = reachable_scheduled_order(function)?;
+        let (order, mut graph) = reachable_scheduled_order(function)?;
+        graph.plan_block_stores();
         for node_ref in &order {
             NativeValueLayout::from_type(graph.op(*node_ref).ty())?;
         }
@@ -1234,8 +1208,7 @@ fn plan_reachable_functions<'a>(
                 &plans,
                 pointer_table_targets.contains(function_name),
                 scratch_plan.byte_count != 0,
-                !event_sites.is_empty()
-                    || matches!(function, Body::Block(b) if !b.write_checks.is_empty()),
+                !event_sites.is_empty(),
             )
         };
         abi.verify().map_err(|reason| {
@@ -1255,51 +1228,8 @@ fn plan_reachable_functions<'a>(
     // Function sites have absolute IDs shared across all calls. Block slots
     // follow them, with one copy of the metadata per elaborated instance.
     if let Body::Block(root) = top {
-        metadata
-            .event_sites
-            .len()
-            .checked_add(root.events.sites.len())
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| CompilerError::UnsupportedType("too many event sites".into()))?;
-        for event in root.events.sites.iter() {
-            let site = match event {
-                BlockEvent::Node {
-                    node_id,
-                    result_id,
-                    prefix,
-                } => {
-                    let mut site = block_sites
-                        .get(node_id)
-                        .ok_or_else(|| {
-                            CompilerError::InvalidFunction(format!("missing block event {node_id}"))
-                        })?
-                        .clone();
-                    site.node_text_id = *result_id;
-                    if site.kind == EventKind::Assert
-                        && !prefix.is_empty()
-                        && let Some(label) = site.label.as_mut()
-                    {
-                        *label = format!("{prefix}.{label}");
-                    }
-                    site
-                }
-                BlockEvent::WriteConflict {
-                    register,
-                    first_write,
-                } => EventSiteMetadata {
-                    node_text_id: *first_write,
-                    kind: EventKind::WriteConflict {
-                        register: *register,
-                    },
-                    label: None,
-                    message: None,
-                    format: None,
-                    verbosity: 0,
-                    operand_layouts: Vec::new(),
-                },
-            };
-            metadata.event_sites.push(site);
-        }
+        root.events
+            .append_sites(&block_sites, &mut metadata.event_sites)?;
     }
     Ok(PlannedFunctions {
         function_names,
@@ -2131,26 +2061,18 @@ impl ScratchPlan {
         // intermediates below. Memo entries live outside all temporaries.
         let arg_base = byte_count;
         for node_ref in order {
-            let FusedOp::Pir { node, .. } = graph.op(*node_ref) else {
+            let Some(call) = Call::for_op(graph.op(*node_ref)) else {
                 continue;
             };
-            let operands = match &node.payload {
-                NodePayload::Invoke { operands, to_apply } => {
-                    let abi = &callees[to_apply].abi;
-                    if !abi.native().uses_pointer_table() {
-                        if !abi.uses_result_buffer() {
-                            // Direct arguments and results occupy no call-site
-                            // scratch.
-                            continue;
-                        }
-                        // Only the result needs storage for this call.
-                        &[][..]
-                    } else {
-                        operands.as_slice()
-                    }
-                }
-                NodePayload::Map { array, .. } => std::slice::from_ref(array),
-                _ => continue,
+            let callee = &callees[call.target];
+            let (operands, pointer_count) = if callee.abi.native().uses_pointer_table() {
+                // A retained block has one pointer per input port followed
+                // by its register banks. A map passes one element at a time.
+                (call.inputs, callee.param_layouts.len())
+            } else if callee.abi.uses_result_buffer() {
+                (&[][..], 0)
+            } else {
+                continue;
             };
             let mut arg_end = arg_base;
             let mut scalar_operand_offsets = Vec::with_capacity(operands.len());
@@ -2170,11 +2092,10 @@ impl ScratchPlan {
                     };
                 scalar_operand_offsets.push(offset);
             }
-            let pointer_array_offset = if operands.is_empty() {
+            let pointer_array_offset = if pointer_count == 0 {
                 None
             } else {
-                let pointer_array_byte_count = operands
-                    .len()
+                let pointer_array_byte_count = pointer_count
                     .checked_mul(std::mem::size_of::<*const u8>())
                     .ok_or_else(|| {
                         CompilerError::UnsupportedType(
@@ -2432,7 +2353,7 @@ fn align_up(value: usize, alignment: usize) -> Result<usize, CompilerError> {
 
 #[derive(Clone)]
 enum ComputedValue {
-    /// The block builder only consumes these via tuple_index projections.
+    /// Scalar results of a retained call, read by its individual block outputs.
     BlockResults(cranelift_codegen::ir::Inst),
     /// Bits above the PIR width in the CLIF integer are always zero.
     Scalar(Value),
@@ -2452,7 +2373,6 @@ fn zero_sized_computed_value(layout: &NativeValueLayout) -> ComputedValue {
 #[derive(Clone, Copy)]
 struct RuntimeCallbacks {
     record_assert: FuncRef,
-    record_write_conflict: FuncRef,
     record_cover: FuncRef,
     record_trace: FuncRef,
     wide_binop: FuncRef,
@@ -2534,7 +2454,7 @@ fn bits_node_is_statically_less_than(
 fn append_event_metadata(
     function: &FusedGraph<'_>,
     order: &[NodeRef],
-    metadata: &mut CompiledFunctionMetadata,
+    metadata: &mut CompiledCodeMetadata,
     block_sites: &mut HashMap<usize, EventSiteMetadata>,
 ) -> Result<HashMap<NodeRef, u32>, CompilerError> {
     let mut site_ids = HashMap::new();
@@ -2544,6 +2464,7 @@ fn append_event_metadata(
         };
         let site = match &node.payload {
             NodePayload::Cover { label, .. } => Some(EventSiteMetadata {
+                instance_path: String::new(),
                 node_text_id: node.text_id,
                 kind: EventKind::Cover,
                 label: Some(label.clone()),
@@ -2553,6 +2474,7 @@ fn append_event_metadata(
                 operand_layouts: Vec::new(),
             }),
             NodePayload::Assert { message, label, .. } => Some(EventSiteMetadata {
+                instance_path: String::new(),
                 node_text_id: node.text_id,
                 kind: EventKind::Assert,
                 label: Some(label.clone()),
@@ -2567,6 +2489,7 @@ fn append_event_metadata(
                 operands,
                 ..
             } => Some(EventSiteMetadata {
+                instance_path: String::new(),
                 node_text_id: node.text_id,
                 kind: EventKind::Trace,
                 label: None,
@@ -2584,11 +2507,8 @@ fn append_event_metadata(
             _ => None,
         };
         if let Some(site) = site {
-            if let Some(block) = function.block()
-                && block.events.needs_event_base()
-            {
-                site_ids.insert(*node_ref, block.events.offsets[&node.text_id]);
-                block_sites.insert(node.text_id, site);
+            if let Some(block) = function.block() {
+                site_ids.insert(*node_ref, block.events.bind_site(site, block_sites)?);
                 continue;
             }
             let site_id = u32::try_from(metadata.event_sites.len())
@@ -2644,17 +2564,6 @@ fn declare_runtime_callbacks<M: Module>(
             "xlsynth_pir_record_assert",
             Linkage::Import,
             &site_signature,
-        )
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    let mut conflict_signature = site_signature.clone();
-    conflict_signature
-        .params
-        .extend([AbiParam::new(pointer_type); 2]);
-    let conflict_id = module
-        .declare_function(
-            "xlsynth_pir_record_write_conflict",
-            Linkage::Import,
-            &conflict_signature,
         )
         .map_err(|error| CompilerError::Backend(error.to_string()))?;
     let mut cover_signature = site_signature.clone();
@@ -2715,7 +2624,6 @@ fn declare_runtime_callbacks<M: Module>(
         .map_err(|error| CompilerError::Backend(error.to_string()))?;
     Ok(RuntimeCallbacks {
         record_assert: module.declare_func_in_func(assert_id, function),
-        record_write_conflict: module.declare_func_in_func(conflict_id, function),
         record_cover: module.declare_func_in_func(cover_id, function),
         record_trace: module.declare_func_in_func(trace_id, function),
         wide_binop: module.declare_func_in_func(wide_binop_id, function),
@@ -2752,8 +2660,8 @@ fn lower_function(
         event_base,
     } = EntryBuffers::bind(builder, entry, plan.abi.native(), pointer_type);
     let event_base = match function.block() {
-        Some(b) if !b.events.sites.is_empty() => {
-            let first = planned.metadata.event_sites.len() - b.events.sites.len();
+        Some(b) if b.events.entry_site_count() != 0 => {
+            let first = planned.metadata.event_sites.len() - b.events.entry_site_count();
             Some(builder.ins().iconst(types::I32, first as i64))
         }
         _ => event_base,
@@ -2773,14 +2681,96 @@ fn lower_function(
         .enumerate()
         .map(|(index, parameter)| (parameter, index))
         .collect::<HashMap<_, _>>();
+    let parameter_indices = function
+        .block()
+        .map_or(&parameter_indices, |b| &b.parameters);
     let mut values = vec![None; function.len()];
 
     for node_ref in order {
-        // Both write forms use the ordinary array or bit-slice emitter.
-        // Only the memory update is conditional.
-        let (node, guard) = match function.op(*node_ref) {
+        let op = function.op(*node_ref);
+        if let Some(call) = Call::for_op(op) {
+            let callee = &planned.plans[call.target];
+            let mut banks = Vec::new();
+            let mut child_next = None;
+            let mut child_base = None;
+            if let Some(instance) = call.instance {
+                if !instance.registers.is_empty() {
+                    banks = plan.abi.child_banks(builder, entry, instance, pointer_type);
+                    child_next = Some(pointer_at_offset(
+                        builder,
+                        next_state.expect("stateful parent"),
+                        instance.current_offset,
+                    ));
+                }
+                if callee.abi.native().takes_event_base() {
+                    let caller = function.block().expect("retained instance");
+                    let offset = caller.events.child_offset(instance.instance);
+                    child_base = Some(
+                        builder
+                            .ins()
+                            .iadd_imm(event_base.expect("parent block events"), i64::from(offset)),
+                    );
+                }
+            }
+            let value = if callee.abi.native().uses_pointer_table() {
+                lower_call(
+                    callee.abi.native(),
+                    builder,
+                    function,
+                    *node_ref,
+                    &call,
+                    &banks,
+                    maps.get(node_ref),
+                    &values,
+                    &NativeValueLayout::from_type(op.ty())?,
+                    child_next,
+                    child_base,
+                    scratch_pointer,
+                    execution_context,
+                    scratch_plan,
+                    function_targets,
+                    config,
+                )?
+            } else {
+                callee.emit_direct_call(
+                    builder,
+                    function_targets[call.target],
+                    call.inputs,
+                    &banks,
+                    &mut values,
+                    scratch_plan.call_sites.get(node_ref),
+                    scratch_pointer,
+                    child_next,
+                    execution_context,
+                    child_base,
+                    config,
+                )?
+            };
+            values[node_ref.index] = Some(value);
+            continue;
+        }
+        let (node, guard) = match op {
+            FusedOp::BlockCall(_) => unreachable!("handled above"),
+            FusedOp::BlockOutput { node, call, index } => {
+                let FusedOp::BlockCall(instance) = function.op(call) else {
+                    unreachable!("retained call result")
+                };
+                values[node_ref.index] = Some(lower_tuple_index(
+                    builder,
+                    call,
+                    index,
+                    &values,
+                    &NativeValueLayout::from_type(&node.ty)?,
+                    &planned.plans[&instance.callee].result_layout,
+                    node,
+                )?);
+                continue;
+            }
             FusedOp::Pir { node, .. } => (node, None),
             FusedOp::ConditionalUpdate(write) => {
+                // Only the store is conditional. The ordinary array or
+                // bit-slice emitter reads the operands computed earlier in the
+                // schedule.
                 let predicate = scalar_value_for(builder, &mut values, write.predicate)?;
                 let enabled = if write.when_true {
                     predicate
@@ -2791,17 +2781,29 @@ fn lower_function(
             }
         };
         let layout = NativeValueLayout::from_type(&node.ty)?;
-        // Give materializing operations their first destination directly.
-        // A block may have several stores for this node. A function's only
-        // destination is its ordinary return value.
-        let stores = function.stores(*node_ref);
-        let result_base = output_pointer;
-        let destination = |builder: &mut FunctionBuilder<'_>, store: block::Store| {
-            plan.abi.store_address(builder, entry, store, result_base)
-        };
-        let output_pointer = stores
-            .first()
-            .map_or(result_base, |&store| destination(builder, store));
+        let destination = function.destination(*node_ref);
+        let output_pointer = destination.map_or(output_pointer, |store| {
+            plan.abi
+                .store_address(builder, entry, store, output_pointer)
+        });
+        if let NodePayload::OutputPort { arg, .. } | NodePayload::RegisterWrite { arg, .. } =
+            node.payload
+        {
+            if let Some(store) = destination
+                && !(direct_results && matches!(store, block::Store::Result(_)))
+            {
+                let source = computed_value_for(&values, arg)?;
+                let source_layout = NativeValueLayout::from_type(function.op(arg).ty())?;
+                store_nonoverlapping_value_to_storage(
+                    builder,
+                    output_pointer,
+                    source,
+                    &source_layout,
+                )?;
+            }
+            values[node_ref.index] = Some(ComputedValue::ZeroSized);
+            continue;
+        }
         let return_node = function.has_destination(*node_ref).then_some(*node_ref);
         let node_destination = |builder: &mut FunctionBuilder<'_>| {
             materialized_destination(
@@ -2814,6 +2816,7 @@ fn lower_function(
             )
         };
         let value = match &node.payload {
+            NodePayload::InstantiationInput { .. } => ComputedValue::ZeroSized,
             NodePayload::Param
             | NodePayload::InputPort { .. }
             | NodePayload::RegisterRead { .. } => {
@@ -2901,96 +2904,6 @@ fn lower_function(
                     operand_pointers,
                 );
                 ComputedValue::ZeroSized
-            }
-            NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
-                let callee = &planned.plans[to_apply];
-                let child_next = match callee.abi.native().next_state() {
-                    None => None,
-                    // An all-in-place child has no ordinary parent field.
-                    Some(bank) if bank.requirements.byte_count == 0 => {
-                        Some(builder.ins().iconst(pointer_type, 0))
-                    }
-                    Some(_) => {
-                        if function.block().is_none() {
-                            return Err(CompilerError::InvalidFunction(
-                                "only blocks can call stateful blocks".into(),
-                            ));
-                        }
-                        let NodePayload::Invoke { operands, .. } = &node.payload else {
-                            return Err(CompilerError::InvalidFunction(
-                                "cannot map a stateful block".into(),
-                            ));
-                        };
-                        // The last operand is a direct view into the current
-                        // buffer. Both buffers have exactly the same hierarchy
-                        // layout.
-                        let src = operands
-                            .last()
-                            .and_then(|r| parameter_indices.get(r))
-                            .ok_or_else(|| {
-                                CompilerError::InvalidFunction("missing child state".into())
-                            })?;
-                        let (_, offset) = plan.abi.source(*src);
-                        Some(pointer_at_offset(
-                            builder,
-                            next_state.expect("stateful caller"),
-                            offset,
-                        ))
-                    }
-                };
-                let child_base = if callee.abi.native().takes_event_base() {
-                    let Some(caller) = function.block() else {
-                        return Err(CompilerError::InvalidFunction(
-                            "only blocks may call blocks".into(),
-                        ));
-                    };
-                    let offset = caller.events.offsets[&node.text_id];
-                    Some(
-                        builder
-                            .ins()
-                            .iadd_imm(event_base.expect("parent block events"), i64::from(offset)),
-                    )
-                } else {
-                    None
-                };
-                if !callee.abi.native().uses_pointer_table() {
-                    let NodePayload::Invoke { operands, .. } = &node.payload else {
-                        return Err(CompilerError::InvalidFunction(
-                            "map requires a pointer-table callee".into(),
-                        ));
-                    };
-                    callee.emit_direct_call(
-                        builder,
-                        function_targets[to_apply],
-                        operands,
-                        &mut values,
-                        scratch_plan.call_sites.get(node_ref),
-                        scratch_pointer,
-                        child_next,
-                        execution_context,
-                        child_base,
-                        config,
-                    )?
-                } else {
-                    lower_call(
-                        callee.abi.native(),
-                        builder,
-                        function,
-                        *node_ref,
-                        node,
-                        to_apply,
-                        maps.get(node_ref),
-                        &values,
-                        &layout,
-                        child_next,
-                        child_base,
-                        scratch_pointer,
-                        execution_context,
-                        scratch_plan,
-                        function_targets,
-                        config,
-                    )?
-                }
             }
             NodePayload::CountedFor {
                 init,
@@ -3956,53 +3869,16 @@ fn lower_function(
             }
             _ => return Err(unsupported_node(node)),
         };
-        // Store before releasing the producer or its backing storage. For
-        // direct aggregate producers the first field is already populated.
-        for (i, &store) in stores.iter().enumerate() {
-            if direct_results && matches!(store, block::Store::Result(_)) {
-                // Direct scalar results are already SSA values.
-                continue;
-            }
-            let dest = if i == 0 {
-                output_pointer
-            } else {
-                destination(builder, store)
-            };
-            if !matches!(value, ComputedValue::Address(src) if src == dest) {
-                store_nonoverlapping_value_to_storage(builder, dest, value.clone(), &layout)?;
-            }
+        // A coalesced sink uses the producer's destination. Some producers
+        // return an existing address instead, e.g. a conditional update.
+        if destination.is_some()
+            && !matches!(value, ComputedValue::Address(src) if src == output_pointer)
+        {
+            store_nonoverlapping_value_to_storage(builder, output_pointer, value.clone(), &layout)?;
         }
         values[node_ref.index] = Some(value);
     }
 
-    if let Some(block) = function.block() {
-        for (offset, check) in block.write_checks.iter().enumerate() {
-            let enables = check
-                .enables
-                .iter()
-                .map(|&(node, id)| {
-                    scalar_value_for(builder, &mut values, node).map(|value| (value, id))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let reset = if let Some((node, low)) = check.reset {
-                Some((scalar_value_for(builder, &mut values, node)?, low))
-            } else {
-                None
-            };
-            let site = builder.ins().iadd_imm(
-                event_base.expect("write conflict event base"),
-                offset as i64,
-            );
-            emit_write_conflict_check(
-                builder,
-                &enables,
-                reset,
-                runtime_callbacks.record_write_conflict,
-                execution_context,
-                site,
-            );
-        }
-    }
     if let Some(ret) = function.return_node()
         && !direct_results
         && plan.result_layout.byte_count() != 0
@@ -4019,13 +3895,53 @@ fn lower_function(
             (None, OutputDestination::FunctionResult) => {
                 function.return_node().expect("function with scalar return")
             }
-            (Some(b), OutputDestination::OutputPort(i)) => b.graph.results[i],
+            (Some(b), OutputDestination::OutputPort(i)) => b
+                .graph
+                .output_value(b.graph.output_ports().nth(i).expect("scalar return port")),
             _ => unreachable!("native return must belong to its body"),
         };
         results.push(scalar_value_for(builder, &mut values, source)?);
     }
     builder.ins().return_(&results);
     Ok(())
+}
+
+/// Port operands are explicit graph dependencies. State banks follow them
+/// in the ABI and are resolved separately for retained instances.
+struct Call<'a> {
+    target: &'a str,
+    inputs: &'a [NodeRef],
+    instance: Option<&'a block::BlockCall>,
+    is_map: bool,
+}
+
+impl<'a> Call<'a> {
+    fn for_op(op: FusedOp<'a>) -> Option<Self> {
+        match op {
+            FusedOp::BlockCall(instance) => Some(Self {
+                target: &instance.callee,
+                inputs: &instance.inputs,
+                instance: Some(instance),
+                is_map: false,
+            }),
+            FusedOp::Pir { node, .. } => match &node.payload {
+                NodePayload::Invoke { to_apply, operands } => Some(Self {
+                    target: to_apply,
+                    inputs: operands,
+                    instance: None,
+                    is_map: false,
+                }),
+                NodePayload::Map { to_apply, array } => Some(Self {
+                    target: to_apply,
+                    inputs: std::slice::from_ref(array),
+                    instance: None,
+                    is_map: true,
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 /// Calls a compiled callee once per invocation or per array element.
@@ -4035,8 +3951,8 @@ fn lower_call(
     builder: &mut FunctionBuilder<'_>,
     function: &FusedGraph<'_>,
     node_ref: NodeRef,
-    node: &ir::Node,
-    to_apply: &str,
+    call: &Call<'_>,
+    banks: &[Value],
     kernel: Option<&batch::Kernel>,
     values: &[Option<ComputedValue>],
     result_layout: &NativeValueLayout,
@@ -4051,7 +3967,7 @@ fn lower_call(
     let plan = scratch_plan.call_sites.get(&node_ref).ok_or_else(|| {
         CompilerError::InvalidFunction(format!(
             "call node {} has no scratch assignment",
-            node.text_id
+            node_ref.index
         ))
     })?;
     let pointer_type = config.pointer_type();
@@ -4066,149 +3982,156 @@ fn lower_call(
         .output_offset
         .map(|offset| pointer_at_offset(builder, scratch_pointer, offset))
         .unwrap_or_else(|| builder.ins().iconst(pointer_type, 0));
+    let to_apply = call.target;
     let target = function_targets.get(to_apply).copied().ok_or_else(|| {
         CompilerError::InvalidFunction(format!("missing lowered function target '{to_apply}'"))
     })?;
-    match &node.payload {
-        NodePayload::Invoke { operands, .. } => {
-            let mut args = Vec::new();
-            for (index, operand) in operands.iter().enumerate() {
-                let layout = NativeValueLayout::from_type(function.op(*operand).ty())?;
-                let pointer = invoke_operand_pointer(
-                    builder,
-                    computed_value_for(values, *operand)?,
-                    &layout,
-                    plan.scalar_operand_offsets[index],
-                    scratch_pointer,
-                    pointer_type,
-                )?;
-                if memo.is_some() {
-                    args.push(memo::Input::Buffer(pointer, layout.byte_count()));
-                }
-                builder.ins().store(
-                    MemFlags::new(),
-                    pointer,
-                    inputs_pointer,
-                    (index * std::mem::size_of::<*const u8>()) as i32,
-                );
-            }
-            let invoke = |b: &mut FunctionBuilder<'_>| {
-                abi.emit_pointer_table_call(
-                    b,
-                    target,
-                    inputs_pointer,
-                    EntryBuffers {
-                        output_pointer,
-                        scratch_pointer,
-                        execution_context,
-                        next_state,
-                        event_base,
-                    },
-                )
-            };
-            if let Some(mut entry) = memo {
-                entry.emit(
-                    builder,
-                    scratch_pointer,
-                    &args,
-                    memo::Output::Buffer(output_pointer, result_layout.byte_count()),
-                    |b| {
-                        invoke(b);
-                        None
-                    },
-                )?;
-            } else {
-                invoke(builder);
-            }
-        }
-        NodePayload::Map { array, .. } => {
-            let input_layout = NativeValueLayout::from_type(function.op(*array).ty())?;
-            let (
-                NativeValueLayout::Array {
-                    element,
-                    element_count,
-                },
-                NativeValueLayout::Array {
-                    element: result_element,
-                    ..
-                },
-            ) = (&input_layout, result_layout)
-            else {
-                return Err(CompilerError::InvalidFunction(
-                    "map requires array input and output".into(),
-                ));
-            };
-            let array_pointer = invoke_operand_pointer(
+    if !call.is_map {
+        let operands = call.inputs;
+        let mut args = Vec::new();
+        for (index, operand) in operands.iter().enumerate() {
+            let layout = NativeValueLayout::from_type(function.op(*operand).ty())?;
+            let pointer = invoke_operand_pointer(
                 builder,
-                computed_value_for(values, *array)?,
-                &input_layout,
-                None,
+                computed_value_for(values, *operand)?,
+                &layout,
+                plan.scalar_operand_offsets[index],
                 scratch_pointer,
                 pointer_type,
             )?;
-            if let Some(kernel) = kernel {
-                // The kernel writes the same contiguous array as the loop
-                // below. Consumers still use the ordinary map result layout.
-                kernel.emit(
-                    builder,
-                    array_pointer,
-                    output_pointer,
-                    scratch_pointer,
-                    memo,
-                )?;
-                return Ok(ComputedValue::Address(output_pointer));
+            if memo.is_some() {
+                args.push(memo::Input::Buffer(pointer, layout.byte_count()));
             }
-            // Keep a single native call site regardless of array length. The
-            // callee still runs for every zero-sized element to preserve
-            // events.
-            let header = builder.create_block();
-            let body = builder.create_block();
-            let done = builder.create_block();
-            let index = builder.append_block_param(header, pointer_type);
-            let zero = builder.ins().iconst(pointer_type, 0);
-            builder.ins().jump(header, &[zero.into()]);
-            builder.switch_to_block(header);
-            let in_bounds =
-                builder
-                    .ins()
-                    .icmp_imm(IntCC::UnsignedLessThan, index, *element_count as i64);
-            builder.ins().brif(in_bounds, body, &[], done, &[]);
-            builder.switch_to_block(body);
-            builder.seal_block(body);
-            let input_element = array_element_pointer_from_address_index(
-                builder,
-                array_pointer,
-                index,
-                element.byte_count(),
+            builder.ins().store(
+                MemFlags::new(),
+                pointer,
+                inputs_pointer,
+                (index * std::mem::size_of::<*const u8>()) as i32,
             );
-            let output_element = array_element_pointer_from_address_index(
-                builder,
-                output_pointer,
-                index,
-                result_element.byte_count(),
+        }
+        for (i, &pointer) in banks.iter().enumerate() {
+            builder.ins().store(
+                MemFlags::new(),
+                pointer,
+                inputs_pointer,
+                ((operands.len() + i) * std::mem::size_of::<*const u8>()) as i32,
             );
-            builder
-                .ins()
-                .store(MemFlags::new(), input_element, inputs_pointer, 0);
+        }
+        let invoke = |b: &mut FunctionBuilder<'_>| {
             abi.emit_pointer_table_call(
-                builder,
+                b,
                 target,
                 inputs_pointer,
                 EntryBuffers {
-                    output_pointer: output_element,
+                    output_pointer,
                     scratch_pointer,
                     execution_context,
-                    next_state: None,
-                    event_base: None,
+                    next_state,
+                    event_base,
                 },
-            );
-            let next = builder.ins().iadd_imm(index, 1);
-            builder.ins().jump(header, &[next.into()]);
-            builder.seal_block(header);
-            builder.switch_to_block(done);
-            builder.seal_block(done);
+            )
+        };
+        if let Some(mut entry) = memo {
+            entry.emit(
+                builder,
+                scratch_pointer,
+                &args,
+                memo::Output::Buffer(output_pointer, result_layout.byte_count()),
+                |b| {
+                    invoke(b);
+                    None
+                },
+            )?;
+        } else {
+            invoke(builder);
         }
-        _ => unreachable!("expected invoke or map in call lowering"),
+    } else {
+        let array = &call.inputs[0];
+        let input_layout = NativeValueLayout::from_type(function.op(*array).ty())?;
+        let (
+            NativeValueLayout::Array {
+                element,
+                element_count,
+            },
+            NativeValueLayout::Array {
+                element: result_element,
+                ..
+            },
+        ) = (&input_layout, result_layout)
+        else {
+            return Err(CompilerError::InvalidFunction(
+                "map requires array input and output".into(),
+            ));
+        };
+        let array_pointer = invoke_operand_pointer(
+            builder,
+            computed_value_for(values, *array)?,
+            &input_layout,
+            None,
+            scratch_pointer,
+            pointer_type,
+        )?;
+        if let Some(kernel) = kernel {
+            // The kernel writes the same contiguous array as the loop
+            // below. Consumers still use the ordinary map result layout.
+            kernel.emit(
+                builder,
+                array_pointer,
+                output_pointer,
+                scratch_pointer,
+                memo,
+            )?;
+            return Ok(ComputedValue::Address(output_pointer));
+        }
+        // Keep a single native call site regardless of array length. The
+        // callee still runs for every zero-sized element to preserve
+        // events.
+        let header = builder.create_block();
+        let body = builder.create_block();
+        let done = builder.create_block();
+        let index = builder.append_block_param(header, pointer_type);
+        let zero = builder.ins().iconst(pointer_type, 0);
+        builder.ins().jump(header, &[zero.into()]);
+        builder.switch_to_block(header);
+        let in_bounds =
+            builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThan, index, *element_count as i64);
+        builder.ins().brif(in_bounds, body, &[], done, &[]);
+        builder.switch_to_block(body);
+        builder.seal_block(body);
+        let input_element = array_element_pointer_from_address_index(
+            builder,
+            array_pointer,
+            index,
+            element.byte_count(),
+        );
+        let output_element = array_element_pointer_from_address_index(
+            builder,
+            output_pointer,
+            index,
+            result_element.byte_count(),
+        );
+        builder
+            .ins()
+            .store(MemFlags::new(), input_element, inputs_pointer, 0);
+        abi.emit_pointer_table_call(
+            builder,
+            target,
+            inputs_pointer,
+            EntryBuffers {
+                output_pointer: output_element,
+                scratch_pointer,
+                execution_context,
+                next_state: None,
+                event_base: None,
+            },
+        );
+        let next = builder.ins().iadd_imm(index, 1);
+        builder.ins().jump(header, &[next.into()]);
+        builder.seal_block(header);
+        builder.switch_to_block(done);
+        builder.seal_block(done);
     }
     Ok(load_value_from_storage(
         builder,
@@ -4395,56 +4318,6 @@ fn event_site_id(
         Some(base) => builder.ins().iadd_imm(base, i64::from(offset)),
         None => builder.ins().iconst(types::I32, i64::from(offset)),
     })
-}
-
-/// A conflict occurs when a second writer is enabled outside reset. Only the
-/// cold path needs to identify the first two enabled writes in source order.
-fn emit_write_conflict_check(
-    builder: &mut FunctionBuilder<'_>,
-    enables: &[(Value, usize)],
-    reset: Option<(Value, bool)>,
-    callback: FuncRef,
-    context: Value,
-    site: Value,
-) {
-    debug_assert!(enables.len() >= 2);
-    let mut seen = enables[0].0;
-    let mut conflict = builder.ins().iconst(types::I8, 0);
-    for &(enable, _) in &enables[1..] {
-        let overlap = builder.ins().band(seen, enable);
-        conflict = builder.ins().bor(conflict, overlap);
-        seen = builder.ins().bor(seen, enable);
-    }
-    if let Some((signal, active_low)) = reset {
-        let inactive = builder
-            .ins()
-            .icmp_imm(IntCC::Equal, signal, i64::from(active_low));
-        conflict = builder.ins().band(conflict, inactive);
-    }
-
-    let report = builder.create_block();
-    let after = builder.create_block();
-    builder.set_cold_block(report);
-    builder.ins().brif(conflict, report, &[], after, &[]);
-    builder.switch_to_block(report);
-    builder.seal_block(report);
-    let index_type = builder.func.dfg.value_type(context);
-    let mut first = builder.ins().iconst(index_type, enables[0].1 as i64);
-    let mut second = builder.ins().iconst(index_type, enables[1].1 as i64);
-    if enables.len() > 2 {
-        // Scanning backwards puts the earliest enabled pair at the front.
-        for &(enable, id) in enables.iter().rev() {
-            let writer = builder.ins().iconst(index_type, id as i64);
-            second = builder.ins().select(enable, first, second);
-            first = builder.ins().select(enable, writer, first);
-        }
-    }
-    builder
-        .ins()
-        .call(callback, &[context, site, first, second]);
-    builder.ins().jump(after, &[]);
-    builder.switch_to_block(after);
-    builder.seal_block(after);
 }
 
 fn emit_conditional_site_call(

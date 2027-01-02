@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Select operations for native code generation without changing PIR. A
-//! fused operation occupies the node ID of its result. Its inputs are
-//! ancestors of that result, so PIR order is still a valid initial order.
+//! Select operations for native code generation without changing PIR.
+//! A fused update occupies its result's node ID. Retained block calls use
+//! IDs after the PIR nodes, one per instance in declaration order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
 use xlsynth_pir::ir::{self, Binop, Node, NodePayload, NodeRef, Type, Unop};
 use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
@@ -12,69 +12,86 @@ use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
 use crate::conditional_updates::{ConditionalUpdate, update_operands};
 use crate::{Body, CompilerError, block, in_place_analysis::Liveness};
 
-/// A borrowed operation at a PIR result ID. Only a fused write changes the
-/// original operands. All operations preserve the result type at that ID.
+/// A scheduled operation and its data dependencies. An instantiation output
+/// reads its port from the result of the instance's single call.
 #[derive(Clone, Copy)]
 pub(super) enum FusedOp<'a> {
-    Pir { node: &'a Node },
+    Pir {
+        node: &'a Node,
+    },
     ConditionalUpdate(&'a ConditionalUpdate),
+    BlockCall(&'a block::BlockCall),
+    BlockOutput {
+        node: &'a Node,
+        call: NodeRef,
+        index: usize,
+    },
 }
 
 impl<'a> FusedOp<'a> {
-    /// The effective write has the same storage behavior as its unguarded
-    /// counterpart. Keep it private so consumers cannot lose its predicate.
-    fn node(&self) -> &'a Node {
-        match self {
-            Self::Pir { node, .. } => node,
-            Self::ConditionalUpdate(write) => &write.node,
-        }
-    }
-
     pub fn ty(&self) -> &'a Type {
-        &self.node().ty
+        match *self {
+            Self::Pir { node } | Self::BlockOutput { node, .. } => &node.ty,
+            Self::ConditionalUpdate(write) => &write.node.ty,
+            Self::BlockCall(call) => &call.ty,
+        }
     }
 
-    /// Include the predicate and preserve repeated uses of the same value.
+    /// Include all data and control dependencies, preserving repeated uses.
     pub fn operands(&self) -> Vec<NodeRef> {
-        let mut args = operands(&self.node().payload);
-        if let Self::ConditionalUpdate(write) = self {
-            args.push(write.predicate);
+        match *self {
+            Self::Pir { node } => operands(&node.payload),
+            Self::ConditionalUpdate(write) => {
+                let mut args = operands(&write.node.payload);
+                args.push(write.predicate);
+                args
+            }
+            Self::BlockCall(call) => call.inputs.clone(),
+            Self::BlockOutput { call, .. } => vec![call],
         }
-        args
     }
 
     /// Calls are conservatively effectful until their callee is analyzed.
     pub fn is_side_effecting(&self) -> bool {
-        is_observable_effect_root(&self.node().payload)
+        match *self {
+            Self::Pir { node } => is_observable_effect_root(&node.payload),
+            Self::BlockCall(_) => true,
+            Self::BlockOutput { .. } | Self::ConditionalUpdate(_) => false,
+        }
     }
 
     pub fn callee_name(&self) -> Option<&'a str> {
-        self.node().payload.callee_name()
+        match *self {
+            Self::Pir { node } => node.payload.callee_name(),
+            Self::BlockCall(call) => Some(&call.callee),
+            Self::BlockOutput { .. } | Self::ConditionalUpdate(_) => None,
+        }
     }
 
-    /// Inputs and constants have storage supplied outside the scratch pool.
-    pub fn is_input_or_literal(&self) -> bool {
-        matches!(
-            self.node().payload,
-            NodePayload::Param
-                | NodePayload::InputPort { .. }
-                | NodePayload::RegisterRead { .. }
-                | NodePayload::Literal(_)
-        )
+    /// An explicit sink captures its operand now, ending that read.
+    pub fn is_block_sink(self) -> bool {
+        matches!(self, Self::Pir {node} if matches!(node.payload, NodePayload::OutputPort{..} | NodePayload::RegisterWrite{..}))
     }
 
     pub fn is_aggregate_constructor(&self) -> bool {
-        matches!(
-            self.node().payload,
-            NodePayload::Tuple(_) | NodePayload::Array(_)
-        )
+        let Self::Pir { node } = self else {
+            return false;
+        };
+        matches!(node.payload, NodePayload::Tuple(_) | NodePayload::Array(_))
     }
 
     /// Operands whose storage must remain live for as long as the result.
     pub fn borrowed_operands(&self) -> Vec<NodeRef> {
-        match &self.node().payload {
-            // Scalar projections are loaded into SSA at their scheduled node.
-            _ if matches!(self.ty(), Type::Bits(0..=64)) => Vec::new(),
+        // Scalar projections are loaded into SSA at their scheduled node.
+        if matches!(self.ty(), Type::Bits(0..=64)) {
+            return Vec::new();
+        }
+        let node = match *self {
+            Self::Pir { node } => node,
+            Self::BlockOutput { call, .. } => return vec![call],
+            Self::BlockCall(_) | Self::ConditionalUpdate(_) => return Vec::new(),
+        };
+        match &node.payload {
             NodePayload::ArrayIndex { array, .. } => vec![*array],
             NodePayload::TupleIndex { tuple, .. } => vec![*tuple],
             NodePayload::CountedFor {
@@ -98,23 +115,31 @@ impl<'a> FusedOp<'a> {
     /// The possible backing allocations of a view. An empty set means
     /// the result cannot be traced to writable operands alone.
     pub fn storage_sources(&self) -> Vec<NodeRef> {
-        match &self.node().payload {
-            // A disabled gate may also point to shared zero storage.
-            NodePayload::Binop(Binop::Gate, _, _) => Vec::new(),
-            _ => self.borrowed_operands(),
+        // A disabled gate may also point to shared zero storage.
+        if let Self::Pir { node } = self
+            && matches!(node.payload, NodePayload::Binop(Binop::Gate, _, _))
+        {
+            Vec::new()
+        } else {
+            self.borrowed_operands()
         }
     }
 
     /// The operand this write can consume if liveness and ownership permit.
     pub fn in_place_update_operand(&self) -> Option<NodeRef> {
-        update_operands(self.node()).map(|(source, _)| source)
+        let node = match *self {
+            Self::Pir { node } => node,
+            Self::ConditionalUpdate(write) => &write.node,
+            Self::BlockCall(_) | Self::BlockOutput { .. } => return None,
+        };
+        update_operands(node).map(|(source, _)| source)
     }
 
     /// Either arm of a two-way buffer select could hold the selected value.
     /// The planner decides whether to overwrite one or just select a pointer.
     pub fn overwrite_choices(&self) -> &'a [NodeRef] {
-        let node = self.node();
-        if matches!(node.ty, Type::Array(_) | Type::Bits(65..))
+        if let Self::Pir { node } = *self
+            && matches!(node.ty, Type::Array(_) | Type::Bits(65..))
             && let NodePayload::Sel {
                 cases,
                 default: None,
@@ -132,12 +157,20 @@ impl<'a> FusedOp<'a> {
     /// The ABI decides storage for calls, and the planner chooses between
     /// scratch, an output buffer and an in-place update.
     pub fn needs_destination_buffer(&self) -> bool {
-        let payload = &self.node().payload;
+        let payload = match *self {
+            Self::Pir { node } => &node.payload,
+            Self::ConditionalUpdate(_) => return true,
+            Self::BlockCall(_) | Self::BlockOutput { .. } => return false,
+        };
         match self.ty() {
             Type::Bits(0..=64) | Type::Token => false,
-            Type::Bits(_) if self.is_input_or_literal() => false,
             Type::Bits(_) => match payload {
-                NodePayload::Unop(Unop::Identity, _)
+                NodePayload::Param
+                | NodePayload::InputPort { .. }
+                | NodePayload::InstantiationOutput { .. }
+                | NodePayload::RegisterRead { .. }
+                | NodePayload::Literal(_)
+                | NodePayload::Unop(Unop::Identity, _)
                 | NodePayload::ArrayIndex { .. }
                 | NodePayload::TupleIndex { .. }
                 | NodePayload::Binop(Binop::Gate, _, _)
@@ -185,6 +218,7 @@ pub(super) struct BlockSchedule {
 /// original body still supplies the signature, result stores and effects.
 pub(super) struct FusedGraph<'a> {
     body: Body<'a>,
+    stores: HashMap<NodeRef, block::Store>,
     // No per-node storage is needed until the first fusion.
     writes: Arc<[Option<Box<ConditionalUpdate>>]>,
     /// Map each register eligible for reuse to its logical next value.
@@ -201,8 +235,22 @@ impl<'a> FusedGraph<'a> {
                 body.name
             )));
         }
+        // Trace the unfused operations first. The use counts must include
+        // retained calls, even if none of their outputs are consumed.
+        let mut graph = Self {
+            body,
+            writes: Arc::default(),
+            stores: HashMap::new(),
+            register_candidates: HashMap::new(),
+        };
         let pir = &*body;
-        let mut roots: Vec<_> = body.roots().collect();
+        let mut roots: Vec<_> = body.return_node().into_iter().collect();
+        if let Body::Block(b) = body {
+            roots.extend(b.sinks.iter().map(|&(n, _)| n));
+            // Even a child without output ports may update state or emit
+            // events.
+            roots.extend((pir.nodes.len()..graph.len()).map(|index| NodeRef { index }));
+        }
         roots.extend(
             pir.nodes
                 .iter()
@@ -211,10 +259,10 @@ impl<'a> FusedGraph<'a> {
                 .map(|(index, _)| NodeRef { index }),
         );
         let mut stack = roots.clone();
-        let mut reachable = vec![false; pir.nodes.len()];
-        let mut shared = vec![false; pir.nodes.len()];
+        let mut reachable = vec![false; graph.len()];
+        let mut shared = vec![false; graph.len()];
         while let Some(n) = stack.pop() {
-            if n.index >= pir.nodes.len() {
+            if n.index >= graph.len() {
                 return Err(CompilerError::InvalidFunction(format!(
                     "node reference {} is out of bounds",
                     n.index
@@ -224,7 +272,7 @@ impl<'a> FusedGraph<'a> {
                 shared[n.index] = true;
             } else {
                 reachable[n.index] = true;
-                stack.extend(operands(&pir.get_node(n).payload));
+                stack.extend(graph.op(n).operands());
             }
         }
 
@@ -239,13 +287,9 @@ impl<'a> FusedGraph<'a> {
                 writes[i] = Some(Box::new(write));
             }
         }
-        let graph = Self {
-            body,
-            writes: writes.into(),
-            register_candidates: HashMap::new(),
-        };
         // Only drop absorbed intermediate values if every use disappeared.
-        if graph.has_fusions() {
+        if !writes.is_empty() {
+            graph.writes = writes.into();
             reachable.fill(false);
             while let Some(n) = roots.pop() {
                 if !reachable[n.index] {
@@ -254,10 +298,52 @@ impl<'a> FusedGraph<'a> {
                 }
             }
         }
-        let order = xlsynth_pir::ir_eval::evaluation_order(pir)
-            .filter(|n| reachable[n.index])
-            .collect();
+        let order = match body {
+            Body::Function(_) => xlsynth_pir::ir_eval::evaluation_order(pir)
+                .filter(|n| reachable[n.index])
+                .collect(),
+            Body::Block(_) => graph.block_order(reachable)?,
+        };
         Ok((graph, order))
+    }
+
+    /// Visit a block in PIR order where possible, inserting each retained
+    /// call after its inputs and before its first projection. The storage
+    /// scheduler needs a topological order to trace borrowed operands.
+    fn block_order(&self, mut pending: Vec<bool>) -> Result<Vec<NodeRef>, CompilerError> {
+        let mut order = Vec::with_capacity(self.len());
+        let mut started = vec![false; self.len()];
+        let mut stack = Vec::new();
+        for index in 0..self.len() {
+            if !pending[index] {
+                continue;
+            }
+            stack.push((NodeRef { index }, false));
+            while let Some((n, finish)) = stack.pop() {
+                if !pending[n.index] {
+                    continue;
+                }
+                if finish {
+                    pending[n.index] = false;
+                    order.push(n);
+                } else if started[n.index] {
+                    return Err(CompilerError::InvalidFunction(format!(
+                        "block '{}' contains a dependency cycle at node {}",
+                        self.name(),
+                        n.index
+                    )));
+                } else {
+                    started[n.index] = true;
+                    stack.push((n, true));
+                    for arg in self.op(n).operands().into_iter().rev() {
+                        if pending[arg.index] {
+                            stack.push((arg, false));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(order)
     }
 
     /// Save the graph selection without retaining references to the block.
@@ -274,6 +360,7 @@ impl<'a> FusedGraph<'a> {
         Self {
             body: Body::Block(block),
             writes: schedule.writes.clone(),
+            stores: HashMap::new(),
             register_candidates: HashMap::new(),
         }
     }
@@ -283,7 +370,7 @@ impl<'a> FusedGraph<'a> {
     }
 
     pub fn len(&self) -> usize {
-        self.body.nodes.len()
+        self.body.nodes.len() + self.block().map_or(0, |b| b.calls.len())
     }
 
     pub fn has_fusions(&self) -> bool {
@@ -325,28 +412,67 @@ impl<'a> FusedGraph<'a> {
         }
     }
 
-    /// A result producer may supply several ports and register writes.
-    pub fn stores(&self, n: NodeRef) -> &[block::Store] {
-        self.block()
-            .and_then(|b| b.stores.get(&n))
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+    /// After scheduling, give materializing producers one separate sink
+    /// directly. Borrowed values are read at the sink, and in-place updates
+    /// already write their destination through the register address.
+    pub fn plan_block_stores(&mut self) {
+        let Some(b) = self.block() else { return };
+        for &(sink, store) in &b.sinks {
+            if let block::Store::Register(i) = store
+                && b.registers[i].in_place
+            {
+                continue;
+            }
+            let (NodePayload::RegisterWrite { arg, .. } | NodePayload::OutputPort { arg, .. }) =
+                b.graph.get_node(sink).payload
+            else {
+                unreachable!("block sink")
+            };
+            let op = self.op(arg);
+            if op.callee_name().is_none()
+                && op.needs_destination_buffer()
+                && !b
+                    .schedule
+                    .as_ref()
+                    .is_some_and(|s| s.reuse.contains_key(&arg))
+                && let Entry::Vacant(entry) = self.stores.entry(arg)
+            {
+                entry.insert(store);
+            } else {
+                self.stores.insert(sink, store);
+            }
+        }
+    }
+
+    /// A producer may construct its value directly in one coalesced sink.
+    pub fn destination(&self, n: NodeRef) -> Option<block::Store> {
+        self.stores.get(&n).copied()
     }
 
     pub fn has_destination(&self, n: NodeRef) -> bool {
-        match self.body {
-            Body::Function(f) => f.ret_node_ref == Some(n),
-            Body::Block(b) => b.stores.contains_key(&n),
-        }
+        self.return_node() == Some(n) || self.destination(n).is_some()
     }
 
     /// Borrow one operation without cloning a node or its operand list.
     pub fn op(&self, n: NodeRef) -> FusedOp<'_> {
-        match self.writes.get(n.index) {
-            Some(Some(write)) => FusedOp::ConditionalUpdate(write),
-            _ => FusedOp::Pir {
-                node: self.body.get_node(n),
-            },
+        if let Some(Some(write)) = self.writes.get(n.index) {
+            return FusedOp::ConditionalUpdate(write);
         }
+        if let Body::Block(block) = self.body
+            && let Some(instance) = n.index.checked_sub(self.body.nodes.len())
+        {
+            return FusedOp::BlockCall(&block.calls[instance]);
+        }
+        let node = self.body.get_node(n);
+        if let Body::Block(block) = self.body
+            && matches!(node.payload, NodePayload::InstantiationOutput { .. })
+        {
+            let (instance, index) = block.projections[&n];
+            let call = NodeRef {
+                index: block.graph.nodes.len() + instance,
+            };
+            return FusedOp::BlockOutput { node, call, index };
+        }
+        FusedOp::Pir { node }
     }
 }

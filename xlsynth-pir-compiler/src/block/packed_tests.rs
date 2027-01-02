@@ -4,10 +4,10 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvalPlan, BlockEvaluator, RegisterInit};
+use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit};
 use xlsynth_pir::ir_parser::Parser;
 
-use super::{BlockCompilation, CompiledBlock, callees};
+use super::{BlockCompilation, CompiledBlock};
 use crate::{Body, NativeValueLayout, plan_reachable_functions};
 
 /// A single packed input holds both registers. Only the port occupies the
@@ -80,7 +80,7 @@ top block dut(clk: clock, rst: bits[1], d: bits[32][3], out: bits[32][3]) {
 #[test]
 fn reset_and_update_a_ram_between_scalars() -> Result<(), Box<dyn std::error::Error>> {
     let ir = r#"package packed
-top block dut(clk: clock, rst: bits[1], x: bits[1]) {
+top block dut(clk: clock, rst: bits[1], x: bits[1], updated: bits[8][2]) {
   #![reset(port="rst", asynchronous=false, active_low=false)]
   reg flag(bits[1])
   reg mem(bits[8][2], reset_value=[3, 7])
@@ -96,6 +96,7 @@ top block dut(clk: clock, rst: bits[1], x: bits[1]) {
   a: () = register_write(x, register=flag, id=9)
   b: () = register_write(next, register=mem, reset=rst, id=10)
   c: () = register_write(last, register=held, load_enable=no, id=11)
+  updated: () = output_port(next, name=updated, id=12)
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
@@ -120,6 +121,14 @@ top block dut(clk: clock, rst: bits[1], x: bits[1]) {
         (false, true, "[bits[8]:42, bits[8]:42]"),
     ] {
         sim.tick(&[IrValue::bool(reset), IrValue::bool(x)])?;
+        // The output consumes the updated image before reset may overwrite
+        // it, even though the output port follows the register write in PIR.
+        let image = if reset {
+            "[bits[8]:0, bits[8]:42]"
+        } else {
+            expected
+        };
+        assert_eq!(sim.output(0)?, IrValue::parse_typed(image)?);
         assert_eq!(
             sim.snapshot()?.values(),
             &[
@@ -166,8 +175,8 @@ top block dut(clk: clock, i: bits[2]) {{
     Ok(())
 }
 
-/// A whole-array port shares the projected RAM's allocation. A second
-/// array written only as a whole belongs in ordinary double-buffered state.
+/// A single register write can select either the updated row or a complete
+/// replacement. A second array captures the old memory on the same edge.
 #[test]
 fn whole_and_indexed_writes_share_one_ram() -> Result<(), Box<dyn std::error::Error>> {
     let ir = r#"package ports
@@ -180,8 +189,9 @@ top block dut(clk: clock, row: bits[1], full: bits[1], value: bits[8][2], y: bit
   old: bits[8][2] = register_read(register=mem, id=4)
   data: bits[8] = literal(value=42, id=5)
   next: bits[8][2] = array_update(old, data, indices=[row], id=6)
-  a: () = register_write(next, register=mem, load_enable=row, id=7)
-  b: () = register_write(value, register=mem, load_enable=full, id=8)
+  held: bits[8][2] = sel(row, cases=[old, next], id=7)
+  selected: bits[8][2] = sel(full, cases=[held, value], id=8)
+  write: () = register_write(selected, register=mem, id=12)
   last: bits[8][2] = register_read(register=captured, id=9)
   c: () = register_write(old, register=captured, id=10)
   y: () = output_port(last, name=y, id=11)
@@ -193,7 +203,7 @@ top block dut(clk: clock, row: bits[1], full: bits[1], value: bits[8][2], y: bit
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let mut state = oracle.initial_state(RegisterInit::AllZeros)?;
     let saved = sim.snapshot()?;
-    for (row, full) in [(false, true), (true, false), (false, false), (false, false)] {
+    for (row, full) in [(false, true), (true, false), (false, false), (true, true)] {
         let inputs = [
             IrValue::bool(row),
             IrValue::bool(full),
@@ -205,21 +215,34 @@ top block dut(clk: clock, row: bits[1], full: bits[1], value: bits[8][2], y: bit
         state = expected.next_state;
         assert_eq!(sim.snapshot()?.values(), state.values());
     }
-    sim.restore(&saved)?;
+    sim.reset(RegisterInit::Supplied(saved.values().to_vec()))?;
     assert_eq!(sim.snapshot()?.values(), saved.values());
     Ok(())
 }
 
-/// The only consumer of the borrowed row is a register write. Capture it
-/// before updating the same row, regardless of the order in the PIR.
+/// The register write must capture the borrowed row before its in-place
+/// update. Exercise both source orders, with and without output fanout.
 #[test]
 fn capture_wide_row_before_in_place_update() -> Result<(), Box<dyn std::error::Error>> {
     let read = "row: bits[129] = array_index(old, indices=[i], id=5)";
     let update = "next: bits[129][2] = array_update(old, d, indices=[i], id=6)";
-    for (first, second) in [(update, read), (read, update)] {
+    for (first, second, fanout) in [
+        (update, read, false),
+        (read, update, false),
+        (update, read, true),
+        (read, update, true),
+    ] {
+        let (port, sink) = if fanout {
+            (
+                ", old_row: bits[129]",
+                "  old_row: () = output_port(row, name=old_row, id=10)",
+            )
+        } else {
+            ("", "")
+        };
         let ir = format!(
             r#"package capture
-top block dut(clk: clock, i: bits[1], d: bits[129], out: bits[129]) {{
+top block dut(clk: clock, i: bits[1], d: bits[129], out: bits[129]{port}) {{
   reg mem(bits[129][2])
   reg captured(bits[129])
   i: bits[1] = input_port(name=i, id=1)
@@ -231,11 +254,16 @@ top block dut(clk: clock, i: bits[1], d: bits[129], out: bits[129]) {{
   write: () = register_write(next, register=mem, id=7)
   save: () = register_write(row, register=captured, id=8)
   out: () = output_port(prior, name=out, id=9)
+{sink}
 }}"#
         );
         let package = Parser::new(&ir).parse_and_validate_package()?;
         let code = CompiledBlock::compile(&package, "dut")?;
-        assert_eq!(code.storage.in_place, [true, false], "{first}");
+        assert_eq!(
+            code.storage.in_place,
+            [true, false],
+            "{first}, fanout={fanout}"
+        );
         assert_eq!(code.compiler.scratch_byte_count(), 0);
         let oracle = BlockEvaluator::prepare(&package, "dut")?;
         let init = RegisterInit::Random { seed: 29 };
@@ -246,6 +274,9 @@ top block dut(clk: clock, i: bits[1], d: bits[129], out: bits[129]) {{
             let expected = oracle.step(&state, &inputs)?;
             sim.tick(&inputs)?;
             assert_eq!(sim.output(0)?, expected.outputs[0]);
+            if fanout {
+                assert_eq!(sim.output(1)?, expected.outputs[1]);
+            }
             state = expected.next_state;
             assert_eq!(sim.snapshot()?.values(), state.values());
         }
@@ -253,19 +284,17 @@ top block dut(clk: clock, i: bits[1], d: bits[129], out: bits[129]) {{
     Ok(())
 }
 
-/// A disabled second writer must not force a scratch copy of the old array.
+/// A disabled register write holds the old array without a scratch copy.
 #[test]
-fn explicit_hold_port_uses_no_array_scratch() -> Result<(), Box<dyn std::error::Error>> {
+fn disabled_write_uses_no_array_scratch() -> Result<(), Box<dyn std::error::Error>> {
     let ir = r#"package hold
 top block dut(clk: clock, enable: bits[1]) {
   reg mem(bits[32][1024])
   enable: bits[1] = input_port(name=enable, id=1)
-  hold: bits[1] = not(enable, id=2)
   old: bits[32][1024] = register_read(register=mem, id=3)
   data: bits[32] = literal(value=42, id=4)
   next: bits[32][1024] = array_update(old, data, indices=[enable], id=5)
-  a: () = register_write(next, register=mem, load_enable=enable, id=6)
-  b: () = register_write(old, register=mem, load_enable=hold, id=7)
+  write: () = register_write(next, register=mem, load_enable=enable, id=6)
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
@@ -326,17 +355,15 @@ top block dut(clk: clock, addr: bits[1], data: bits[8], out: bits[8], previous: 
             operands.join(", ")
         )?;
         let package = Parser::new(&ir).parse_and_validate_package()?;
-        let prepare = || -> Result<_, Box<dyn std::error::Error>> {
-            let (plan, retained) =
-                BlockEvalPlan::prepare_program(&package, "dut", |_| HashSet::from(["leaf"]))?;
-            Ok(BlockCompilation {
-                package: callees(&package, plan.graph(), &retained)?,
-                plan,
-                retained,
-            })
-        };
+        let prepare =
+            || BlockCompilation::prepare_with_policy(&package, "dut", |_| HashSet::from(["leaf"]));
         let mut inspect = prepare()?;
         let top = inspect.lower_blocks()?.top;
+        let [call] = top.calls.as_slice() else {
+            panic!("expected one retained memory");
+        };
+        assert_eq!(call.inputs.len(), count + 1);
+        assert_eq!(call.registers, 0..1);
         let planned = plan_reachable_functions(Some(&inspect.package), Body::Block(&top))?;
         let leaf = &planned.plans["leaf"].abi;
         assert_eq!(leaf.native().uses_pointer_table(), count == 64);
@@ -640,5 +667,35 @@ top block dut(clk: clock, clear: bits[1], i: bits[1], d: bits[8], out: bits[8]) 
         sim.snapshot()?.values(),
         &[IrValue::parse_typed("[bits[8]:0, bits[8]:0]")?]
     );
+    Ok(())
+}
+
+/// Coalesce the fused operation even when its original PIR node was a select.
+#[test]
+fn conditional_patch_writes_the_output_buffer() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package conditional
+top block dut(x: bits[129], p: bits[1], i: bits[8], y: bits[129]) {
+  x: bits[129] = input_port(name=x, id=1)
+  p: bits[1] = input_port(name=p, id=2)
+  i: bits[8] = input_port(name=i, id=3)
+  d: bits[8] = literal(value=255, id=4)
+  update: bits[129] = bit_slice_update(x, i, d, id=5)
+  selected: bits[129] = sel(p, cases=[x, update], id=6)
+  y: () = output_port(selected, name=y, id=7)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    assert_eq!(code.compiler.scratch_byte_count(), 0);
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    for (enabled, expected) in [(true, 0xff1), (false, 1)] {
+        sim.tick(&[
+            IrValue::make_ubits(129, 1)?,
+            IrValue::bool(enabled),
+            IrValue::make_ubits(8, 4)?,
+        ])?;
+        assert_eq!(sim.output(0)?, IrValue::make_ubits(129, expected)?);
+    }
     Ok(())
 }

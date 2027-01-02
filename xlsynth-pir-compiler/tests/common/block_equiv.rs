@@ -14,6 +14,7 @@ use xlsynth_pir::ir_random::{
 };
 use xlsynth_pir::random_inputs::generate_mixed_values_with_rng;
 use xlsynth_pir::{BlockBuilder, IrValue};
+use xlsynth_pir_compiler::CompilerError;
 use xlsynth_pir_compiler::block::{BlockContinuation, CompiledBlock, CompiledBlockError};
 
 /// The JIT may reorder independent events even within a single block.
@@ -41,6 +42,16 @@ pub fn check_error(
     actual: &CompiledBlockError,
     context: impl std::fmt::Display,
 ) {
+    if let (
+        BlockEvalError::Preparation(expected),
+        CompiledBlockError::Compiler(CompilerError::UnsupportedNode(actual)),
+    ) = (expected, actual)
+    {
+        // The same hierarchy validation is reported at different API
+        // boundaries.
+        assert_eq!(expected, actual, "{context}");
+        return;
+    }
     let CompiledBlockError::Evaluation(actual) = actual else {
         panic!("expected an evaluation failure: {actual:?}\n{context}");
     };
@@ -92,7 +103,7 @@ pub fn compare_block(
     let mut oracle_state = interpreter.initial_state(init.clone()).unwrap();
     let mut compiled_state = compiled.initial_state(init.clone()).unwrap();
     let mut instance = compiled.new_continuation(init.clone()).unwrap();
-    let mut last_outputs = None;
+    check_outputs(&instance, compiled.outputs(), None, package);
     assert_eq!(compiled_state.values(), oracle_state.values(), "{package}");
     assert_eq!(
         instance.snapshot().unwrap().values(),
@@ -124,45 +135,42 @@ pub fn compare_block(
         }
         let typed = compiled.step(&compiled_state, inputs);
         let prepared = instance.tick(inputs);
-        let failed = prepared.is_err();
+
         match (oracle, typed, prepared) {
-            (Ok(mut expected), Ok(mut typed), Ok(events)) => {
+            (Ok(mut expected), Ok(mut typed), Ok(mut events)) => {
                 assert_eq!(typed.outputs, expected.outputs, "{context}");
-                assert_eq!(events.trace_messages, typed.trace_messages, "{context}");
-                assert_eq!(events.cover_counts, typed.cover_counts, "{context}");
                 sort_events(&mut expected.trace_messages, &mut expected.cover_counts);
                 sort_events(&mut typed.trace_messages, &mut typed.cover_counts);
+                sort_events(&mut events.trace_messages, &mut events.cover_counts);
+                assert_eq!(events.trace_messages, expected.trace_messages, "{context}");
+                assert_eq!(events.cover_counts, expected.cover_counts, "{context}");
                 assert_eq!(typed.trace_messages, expected.trace_messages, "{context}");
                 assert_eq!(typed.cover_counts, expected.cover_counts, "{context}");
-                last_outputs = Some(expected.outputs);
+                check_outputs(
+                    &instance,
+                    compiled.outputs(),
+                    Some(&expected.outputs),
+                    format_args!("tick: {context}"),
+                );
                 compiled_state = typed.next_state;
                 oracle_state = expected.next_state;
             }
             (Err(error), Err(typed), Err(prepared)) if expected_error(&error) => {
                 check_error(&error, &typed, context);
                 check_error(&error, &prepared, context);
+                // A failed direct tick is terminal. Its buffers can already
+                // contain writes from the failed edge.
+                break;
             }
             (oracle, typed, prepared) => panic!(
                 "unexpected cycle result: interpreter={oracle:?}, step={typed:?}, tick={prepared:?}\n{context}"
             ),
         }
-        // A failed tick leaves the previously published outputs intact.
-        check_outputs(
-            &instance,
-            compiled.outputs(),
-            last_outputs.as_deref(),
-            format_args!("tick: {context}"),
-        );
         assert_eq!(
             compiled_state.values(),
             oracle_state.values(),
             "step: {context}"
         );
-        if failed && matches!(instance.snapshot(), Err(CompiledBlockError::NeedsRestore)) {
-            // Destructive ticks may need explicit recovery after a failed edge.
-            instance.restore(&compiled_state).unwrap();
-            last_outputs = None;
-        }
         assert_eq!(
             instance.snapshot().unwrap().values(),
             oracle_state.values(),
@@ -172,18 +180,41 @@ pub fn compare_block(
     compiled
 }
 
-/// Exercise shared code for a generated child with independently driven ports.
+/// Require a specific compilation failure even when the enables cannot
+/// conflict.
+pub fn check_multiple_writers(package: &Package, top: &str, register: &str) {
+    let error = CompiledBlock::compile(package, top).err();
+    let Some(CompiledBlockError::Compiler(CompilerError::UnsupportedNode(message))) = error else {
+        panic!("expected rejection of multiple writes to {register}, got {error:?}\n{package}");
+    };
+    assert_eq!(
+        message,
+        format!("multiple register writes to '{register}' are unsupported by the JIT"),
+        "{package}"
+    );
+}
+
+/// Exercise shared code for a generated child with independent data and
+/// enables.
 pub fn replicate_block(package: &mut Package) -> Result<(), Box<dyn std::error::Error>> {
     let child = package.get_top_block().expect("generated top block");
     let mut parent = BlockBuilder::new("parent");
     parent.clock_port("clk")?;
+    let mut shared_reset = None;
     for name in ["left", "right"] {
         let inst = parent.instantiate(name, child)?;
         for port in child.input_ports() {
             let input = child.port_name(port);
             let value =
                 parent.input_port(&format!("{name}_{input}"), child.port_type(port).clone())?;
-            parent.instantiation_input(inst, input, value)?;
+            // Keep both sets of drives so the seed produces identical vectors.
+            // The replicas must share the same synchronous reset domain.
+            let drive = if child.reset.as_ref().is_some_and(|r| r.port == port) {
+                *shared_reset.get_or_insert(value)
+            } else {
+                value
+            };
+            parent.instantiation_input(inst, input, drive)?;
         }
         for port in child.output_ports() {
             let output = child.port_name(port);
@@ -232,10 +263,25 @@ pub fn compare_random_block(data: &[u8]) {
     )
     .expect("valid options should generate a block package")
     .package;
+    let child = package.get_top_block().expect("generated top block");
+    let accesses = child.register_accesses();
+    let multiple = child
+        .registers
+        .iter()
+        .find(|reg| accesses.writes(&reg.name).expect("declared register").len() > 1)
+        .map(|reg| reg.name.clone());
     if topology & 2 != 0 {
         replicate_block(&mut package).expect("generated block can be instantiated");
     }
     let block = package.get_top_block().expect("generated top block");
+    if let Some(register) = multiple {
+        // A multi-writer register is valid PIR but outside the JIT contract.
+        // Any other compilation error still fails the sample.
+        let path = if topology & 2 != 0 { "left" } else { "" };
+        let name = xlsynth_pir::block_inline::qualified(path, &register);
+        check_multiple_writers(&package, &block.name, &name);
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(seed);
     let clocks: Vec<_> = (0..32)
         .map(|_| {

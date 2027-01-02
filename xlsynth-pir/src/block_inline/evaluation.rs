@@ -320,15 +320,9 @@ impl<'p> Definitions<'p> {
             if result.expand_feedback(&mut expand, fresh_id)? {
                 continue;
             }
-            let mapping = schedule_with_helpers(
-                &mut result.block,
-                |block| crate::ir_utils::compact_graph_and_toposort_with_mapping_in_place(block),
-                fresh_id,
-                &|name| self.functions.get(name).copied(),
-                &mut crate::block_field_projections::FeedbackBudget::new(),
-                |_| false,
-            )?
-            .expect("retained blocks on feedback paths were already expanded");
+            let mapping = schedule_with_helpers(&mut result.block, fresh_id, &|name| {
+                self.functions.get(name).copied()
+            })?;
             result.block.remap_node_refs(&mapping)?;
             let mut origins = vec![None; result.block.nodes.len()];
             for (origin, destination) in result.node_origins.into_iter().zip(mapping) {

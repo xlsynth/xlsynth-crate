@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Plan native register addresses and the stores that drive them. RAMs
-//! with indexed writes share a separate, mutable state bank.
+//! Plan explicit register writes and pack the ordinary and in-place state
+//! banks. Each retained instance occupies a contiguous range in each bank.
 
 use std::collections::HashMap;
-use xlsynth_pir::block_eval::{BlockEvalGraph, BlockEventLayout, RegisterUpdate};
-use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Type};
+use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Register, Type};
+use xlsynth_pir::ir_utils::{allocate_node_id, max_node_text_id};
 
-use super::{LoweredBlock, PackedRegister, Store, WriteCheck};
-use crate::conditional_updates::update_operands;
+use super::{LoweredBlock, PackedRegister, Store};
 use crate::fused_graph::FusedGraph;
 use crate::{
     Body, CompilerError, NativeTupleFieldLayout, NativeValueLayout, in_place_analysis, scheduler,
@@ -22,44 +21,11 @@ pub(super) struct Storage {
     pub has_in_place: bool,
 }
 
-/// Capture local conflict operands before removing register samples from
-/// the results. Retained callees check their own registers.
-fn build_write_checks(
-    events: &BlockEventLayout,
-    updates: &[RegisterUpdate],
-    results: &[NodeRef],
-) -> Vec<WriteCheck> {
-    events
-        .write_conflicts
-        .iter()
-        .map(|&index| {
-            let update = &updates[index];
-            let enables = update
-                .writes
-                .iter()
-                .map(|write| {
-                    let slot = write
-                        .enable
-                        .expect("verified multi-writer register requires enables");
-                    (results[slot], write.node_id)
-                })
-                .collect();
-            let reset = update
-                .reset
-                .as_ref()
-                .map(|&(slot, low, _)| (results[slot], low));
-            WriteCheck { enables, reset }
-        })
-        .collect()
-}
-
-/// Layout and result numbering needed when binding retained child calls.
+/// A retained definition supplies its bank types and offsets to every caller.
 pub(super) struct State {
     current: Type,
     in_place: Option<Type>,
-    result: Type,
     storage: Storage,
-    output_count: usize,
 }
 
 impl State {
@@ -71,268 +37,295 @@ impl State {
     fn has_current_registers(&self) -> bool {
         matches!(&self.current, Type::Tuple(fields) if !fields.is_empty())
     }
+}
 
-    /// Reuse the first register read of each bank as the base pointer for
-    /// this instance. The parent has no other uses of the child's registers.
-    fn bank_operands(
-        &self,
-        graph: &mut NodeGraph,
-        registers: &[NodeRef],
-        empty: &mut Option<NodeRef>,
-        id: &mut impl FnMut() -> usize,
-    ) -> [Option<NodeRef>; 2] {
-        let mut view = |in_place: bool, ty: &Type| {
-            let index = self.storage.in_place.iter().position(|&b| b == in_place)?;
-            debug_assert_eq!(self.storage.fields[index].offset, 0);
-            let source = registers[index];
-            graph.get_node_mut(source).ty = ty.clone();
-            Some(source)
+/// A local register's graph nodes and its index in the expanded snapshot.
+struct RegisterWrite {
+    index: usize,
+    old: NodeRef,
+    sink: NodeRef,
+}
+
+/// Resolve the controls on the sole write, preserving the unit-valued sink
+/// and its users. The reset select takes precedence over enable and hold.
+fn resolve_write(
+    graph: &mut NodeGraph,
+    register: &Register,
+    write: &RegisterWrite,
+    active_low: Option<bool>,
+    last_id: &mut usize,
+) -> Result<NodeRef, CompilerError> {
+    let P::RegisterWrite {
+        arg,
+        load_enable,
+        reset,
+        ..
+    } = graph.get_node(write.sink).payload
+    else {
+        unreachable!("indexed register write")
+    };
+    if load_enable.is_none() && reset.is_none() {
+        return Ok(arg);
+    }
+    let mut append = |payload| {
+        let n = NodeRef {
+            index: graph.nodes.len(),
         };
-        let in_place = self
-            .in_place
-            .as_ref()
-            .map(|ty| view(true, ty).expect("in-place register"));
-        let current = view(false, &self.current).unwrap_or_else(|| {
-            // Every stateful call has a current-state argument. Share one
-            // empty tuple across all calls with exclusively in-place state.
-            *empty.get_or_insert_with(|| {
-                let source = NodeRef {
-                    index: graph.nodes.len(),
-                };
-                graph.nodes.push(Node {
-                    name: None,
-                    pos: None,
-                    text_id: id(),
-                    ty: Type::Tuple(vec![]),
-                    payload: P::Tuple(vec![]),
-                });
-                source
-            })
+        graph.nodes.push(Node {
+            text_id: allocate_node_id(last_id),
+            ty: register.ty.clone(),
+            payload,
+            name: None,
+            pos: None,
         });
-        [in_place, Some(current)]
+        n
+    };
+    let mut value = arg;
+    if let Some(selector) = load_enable
+        && value != write.old
+    {
+        value = append(P::Sel {
+            selector,
+            cases: vec![write.old, value],
+            default: None,
+        });
     }
-}
-
-/// Replace each child's register arguments with its packed bank pointers.
-/// Only output ports still need projections in the parent.
-fn group_registers_by_instance<'a>(
-    f: &mut NodeGraph,
-    registers: &[NodeRef],
-    states: &'a HashMap<String, State>,
-    id: &mut impl FnMut() -> usize,
-) -> Result<Vec<Option<&'a State>>, CompilerError> {
-    let mut children = vec![None; registers.len()];
-    if states.is_empty() {
-        return Ok(children);
-    }
-    let positions: HashMap<_, _> = registers.iter().enumerate().map(|(i, &r)| (r, i)).collect();
-    let mut calls = HashMap::new();
-    let mut empty = None;
-    for i in 0..f.nodes.len() {
-        let node = &f.nodes[i];
-        let P::Invoke { to_apply, operands } = &node.payload else {
-            continue;
-        };
-        let Some(child) = states.get(to_apply) else {
-            continue;
-        };
-        let first = operands
-            .len()
-            .checked_sub(child.storage.fields.len())
-            .ok_or_else(|| {
-                CompilerError::InvalidFunction(format!("missing register arguments for {to_apply}"))
-            })?;
-        let args = &operands[first..];
-        let Some(&base) = positions.get(&args[0]) else {
+    if let Some(selector) = reset {
+        let (Some(low), Some(image)) = (active_low, &register.reset_value) else {
             return Err(CompilerError::InvalidFunction(format!(
-                "missing state for {to_apply}"
+                "register '{}' requires reset metadata and a reset value",
+                register.name
             )));
         };
-        if registers.get(base..base + args.len()) != Some(args) || children[base].is_some() {
-            return Err(CompilerError::InvalidFunction(format!(
-                "invalid register range for {to_apply}"
-            )));
-        }
-        children[base] = Some(child);
-        let banks = child.bank_operands(f, &registers[base..base + args.len()], &mut empty, id);
-        let node = &mut f.nodes[i];
-        let P::Invoke { operands, .. } = &mut node.payload else {
-            unreachable!()
-        };
-        operands.truncate(first);
-        operands.extend(banks.into_iter().flatten());
-        node.ty = child.result.clone();
-        calls.insert(i, child.output_count);
+        let literal = append(P::Literal(image.clone()));
+        value = append(P::Sel {
+            selector,
+            cases: if low {
+                vec![literal, value]
+            } else {
+                vec![value, literal]
+            },
+            default: None,
+        });
     }
-    for node in &mut f.nodes {
-        if let P::TupleIndex { tuple, index } = &mut node.payload
-            && let Some(&count) = calls.get(&tuple.index)
-            && *index >= count
-        {
-            // The child now writes the register directly. Only public ports
-            // retain a corresponding tuple element in the call result.
-            node.payload = P::Nil;
-        }
-    }
-    Ok(children)
+    graph.get_node_mut(write.sink).payload = P::RegisterWrite {
+        register: register.name.clone(),
+        arg: value,
+        load_enable: None,
+        reset: None,
+    };
+    Ok(value)
 }
 
-/// Use one base address for each storage class. Register reads bind directly
-/// to a field of the corresponding native argument.
+/// Resolve local writes and schedule all sinks before assigning physical
+/// offsets. Retained callees have already planned their own registers.
 pub(super) fn plan_register_storage(
-    mut graph: BlockEvalGraph,
-    events: BlockEventLayout,
-    updates: &[RegisterUpdate],
-    id: &mut impl FnMut() -> usize,
+    block: &mut LoweredBlock,
+    register_indices: &[usize],
     children: &HashMap<String, State>,
-) -> Result<(LoweredBlock, State), CompilerError> {
-    let input_count = graph.params.len() - updates.len();
+) -> Result<State, CompilerError> {
+    debug_assert_eq!(block.graph.registers.len(), register_indices.len());
+    let count =
+        register_indices.len() + block.calls.iter().map(|c| c.registers.len()).sum::<usize>();
     let mut storage = Storage {
-        fields: Vec::new(),
-        in_place: vec![false; updates.len()],
+        fields: Vec::with_capacity(count),
+        in_place: vec![false; count],
         has_in_place: false,
     };
-    let param_layouts = graph.params[..input_count]
-        .iter()
-        .map(|&n| NativeValueLayout::from_type(graph.get_node_ty(n)))
-        .collect::<Result<Vec<_>, _>>()?;
-    // Register operands follow the public output ports.
-    let output_count = updates
-        .iter()
-        .flat_map(|u| {
-            u.reset.iter().map(|r| r.0).chain(
-                u.writes
-                    .iter()
-                    .flat_map(|w| std::iter::once(w.data).chain(w.enable)),
-            )
-        })
-        .min()
-        .unwrap_or(graph.results.len());
-    // Resolve logical register writes before choosing native addresses. Child
-    // instances already made their decisions, including which banks they use.
-    let registers = &graph.params[input_count..];
-    let grouped = group_registers_by_instance(&mut graph.graph, registers, children, id)?;
-    let mut groups = Vec::new();
-    let mut local = Vec::new();
-    let mut i = 0;
-    while i < registers.len() {
-        let child = grouped[i];
-        groups.push((i, child));
-        if let Some(child) = child {
-            i += child.storage.fields.len();
-        } else {
-            local.push(next_value(
-                &mut graph.graph,
-                i,
-                registers[i],
-                &updates[i],
-                &graph.results,
-                id,
-            ));
-            i += 1;
+    let mut local = Vec::with_capacity(register_indices.len());
+    if !register_indices.is_empty() {
+        // Resolve all references before appending control nodes to the graph.
+        let accesses = block.graph.register_accesses();
+        for (reg, &index) in block.graph.registers.iter().zip(register_indices) {
+            let old = accesses
+                .read(&reg.name)
+                .map_err(CompilerError::InvalidFunction)?;
+            let sink = accesses
+                .unique_write(&reg.name)
+                .map_err(CompilerError::InvalidFunction)?;
+            local.push(RegisterWrite { index, old, sink });
         }
     }
-    let write_checks = build_write_checks(&events, updates, &graph.results);
-    graph.results.truncate(output_count);
-    let types = graph
-        .results
-        .iter()
-        .map(|&r| Box::new(graph.get_node_ty(r).clone()))
-        .collect();
-    let result = Type::Tuple(types);
-    let result_layout = NativeValueLayout::from_type(&result)?;
-    let mut stores = HashMap::<_, Vec<_>>::new();
-    for (slot, &source) in graph.results.iter().enumerate() {
-        stores.entry(source).or_default().push(Store::Result(slot));
+    let mut candidates = HashMap::new();
+    if !local.is_empty() {
+        let active_low = block.graph.reset.as_ref().map(|reset| reset.active_low);
+        let mut last_id = max_node_text_id(&block.graph.nodes);
+        for (reg, write) in block.graph.registers.iter().zip(&local) {
+            block
+                .parameters
+                .insert(write.old, block.input_count + write.index);
+            block.sinks.push((write.sink, Store::Register(write.index)));
+            let value =
+                resolve_write(&mut block.graph.graph, reg, write, active_low, &mut last_id)?;
+            if matches!(reg.ty, Type::Array(_) | Type::Bits(65..))
+                && value != write.old
+                && NativeValueLayout::from_type(&reg.ty)?.byte_count() != 0
+            {
+                candidates.insert(write.old, value);
+            }
+        }
     }
-    let mut block = LoweredBlock {
-        children: HashMap::new(),
-        input_count,
-        schedule: None,
-        registers: Vec::new(),
-        next: local.iter().map(|w| w.result).collect(),
-        write_checks,
-        param_layouts,
-        events,
-        graph,
-        result_layout,
-        stores,
-    };
-    plan_updates(&mut block, &mut storage, &local)?;
+    if !candidates.is_empty() {
+        plan_updates(block, &mut storage, &local, candidates)?;
+    }
+    pack_banks(block, register_indices, children, storage)
+}
 
-    // Only now are bank membership and offsets known.
+/// Only eliminate the store if the complete chain consumes this register.
+/// The write remains a scheduled use of the data and produces its unit value.
+fn plan_updates(
+    block: &mut LoweredBlock,
+    storage: &mut Storage,
+    local: &[RegisterWrite],
+    candidates: HashMap<NodeRef, NodeRef>,
+) -> Result<(), CompilerError> {
+    let (mut graph, initial) = FusedGraph::build(Body::Block(block))?;
+    graph.register_candidates = candidates;
+    let order = scheduler::schedule(&graph, initial)?;
+    let live = in_place_analysis::analyze_liveness(&graph, &order);
+    let chains = in_place_analysis::RegisterChains::find(&graph, &order, &live);
+    let mut reuse = HashMap::new();
+    for write in local {
+        if let Some(&value) = graph.register_candidates.get(&write.old)
+            && chains.bind(write.old, value, &mut reuse)
+        {
+            storage.in_place[write.index] = true;
+        }
+    }
+    let mut schedule = graph.finish_schedule(order, live);
+    schedule.reuse = reuse;
+    block.schedule = Some(schedule);
+    Ok(())
+}
+
+/// One field per local register or per retained instance that uses a bank.
+#[derive(Clone, Copy)]
+enum Group<'a> {
+    Local(&'a Type),
+    Child { call: usize, state: &'a State },
+}
+
+/// Each physical bank is a native tuple of local registers and child banks.
+fn bank_fields(layout: &NativeValueLayout) -> &[NativeTupleFieldLayout] {
+    let NativeValueLayout::Tuple { fields, .. } = layout else {
+        unreachable!("constructed tuple layout")
+    };
+    fields
+}
+
+/// Preserve snapshot order even when inlining puts a local register after a
+/// retained instance. Each child bank is one nested tuple, including padding.
+fn pack_banks(
+    block: &mut LoweredBlock,
+    register_indices: &[usize],
+    children: &HashMap<String, State>,
+    mut storage: Storage,
+) -> Result<State, CompilerError> {
+    let mut groups = vec![None; storage.in_place.len()];
+    for (reg, &index) in block.graph.registers.iter().zip(register_indices) {
+        groups[index] = Some(Group::Local(&reg.ty));
+    }
+    for (call, instance) in block.calls.iter().enumerate() {
+        if instance.registers.is_empty() {
+            continue;
+        }
+        let state = children.get(&instance.callee).ok_or_else(|| {
+            CompilerError::InvalidFunction(format!("missing state for {}", instance.callee))
+        })?;
+        let range = instance.registers.clone();
+        if range.len() != state.storage.fields.len() || range.end > groups.len() {
+            return Err(CompilerError::InvalidFunction(format!(
+                "invalid register range for {}",
+                instance.callee
+            )));
+        }
+        groups[range.start] = Some(Group::Child { call, state });
+        storage.in_place[range].copy_from_slice(&state.storage.in_place);
+    }
+
     let mut current = Vec::new();
     let mut in_place = Vec::new();
-    for &(i, child) in &groups {
-        if let Some(child) = child {
-            let end = i + child.storage.fields.len();
-            storage.in_place[i..end].copy_from_slice(&child.storage.in_place);
-            if child.has_current_registers() {
-                current.push(Box::new(child.current.clone()));
+    for (i, group) in groups.iter().enumerate() {
+        match group {
+            Some(Group::Local(ty)) => {
+                let bank = if storage.in_place[i] {
+                    &mut in_place
+                } else {
+                    &mut current
+                };
+                bank.push(Box::new((*ty).clone()));
             }
-            if let Some(ty) = &child.in_place {
-                in_place.push(Box::new(ty.clone()));
+            Some(Group::Child { state, .. }) => {
+                if state.has_current_registers() {
+                    current.push(Box::new(state.current.clone()));
+                }
+                if let Some(ty) = &state.in_place {
+                    in_place.push(Box::new(ty.clone()));
+                }
             }
-        } else {
-            let fields = if storage.in_place[i] {
-                &mut in_place
-            } else {
-                &mut current
-            };
-            let reg = block.graph.params[input_count + i];
-            fields.push(Box::new(block.graph.get_node_ty(reg).clone()));
+            None => {
+                // Interior of a child range, already included in its tuple.
+            }
         }
     }
     storage.has_in_place = !in_place.is_empty();
     let current = Type::Tuple(current);
     let in_place = storage.has_in_place.then_some(Type::Tuple(in_place));
     if !groups.is_empty() {
-        let mut add_bank = |ty: &Type| -> Result<_, CompilerError> {
-            let layout = NativeValueLayout::from_type(ty)?;
-            let NativeValueLayout::Tuple { fields, .. } = &layout else {
-                unreachable!("constructed tuple layout")
-            };
-            let fields = fields.clone().into_iter();
-            block.param_layouts.push(layout);
-            Ok(fields)
-        };
-        let mut in_place_fields = in_place
+        // Even a wholly in-place block takes an empty current bank.
+        let current_layout = NativeValueLayout::from_type(&current)?;
+        let in_place_layout = in_place
             .as_ref()
-            .map(&mut add_bank)
-            .transpose()?
-            .unwrap_or_default();
-        let mut current_fields = add_bank(&current)?;
-        for (i, child) in groups {
-            if let Some(child) = child {
-                // Keep snapshot order while rebasing each class independently.
-                // The child writes its own next state and in-place registers.
-                let current_base = child
-                    .has_current_registers()
-                    .then(|| current_fields.next().expect("child state").offset);
-                let in_place_base = child
-                    .in_place
-                    .as_ref()
-                    .map(|_| in_place_fields.next().expect("child in-place state").offset);
-                for (reg, &mutable) in child.storage.fields.iter().zip(&child.storage.in_place) {
-                    let base = if mutable {
-                        in_place_base.expect("in-place bank")
+            .map(NativeValueLayout::from_type)
+            .transpose()?;
+        let mut current_fields = bank_fields(&current_layout).iter();
+        let mut in_place_fields = in_place_layout
+            .as_ref()
+            .map(bank_fields)
+            .unwrap_or_default()
+            .iter();
+        for group in groups.into_iter().flatten() {
+            match group {
+                Group::Local(_) => {
+                    let index = storage.fields.len();
+                    let bank = if storage.in_place[index] {
+                        &mut in_place_fields
                     } else {
-                        current_base.expect("ordinary bank")
+                        &mut current_fields
                     };
-                    storage.fields.push(NativeTupleFieldLayout {
-                        layout: reg.layout.clone(),
-                        offset: base + reg.offset,
-                    });
+                    storage
+                        .fields
+                        .push(bank.next().expect("local register field").clone());
                 }
-                continue;
+                Group::Child { call, state } => {
+                    let instance = &mut block.calls[call];
+                    debug_assert_eq!(storage.fields.len(), instance.registers.start);
+                    if state.has_current_registers() {
+                        instance.current_offset =
+                            current_fields.next().expect("child state").offset;
+                    }
+                    if state.in_place.is_some() {
+                        instance.in_place_offset =
+                            in_place_fields.next().expect("child in-place state").offset;
+                    }
+                    for (reg, &mutable) in state.storage.fields.iter().zip(&state.storage.in_place)
+                    {
+                        let base = if mutable {
+                            instance.in_place_offset
+                        } else {
+                            instance.current_offset
+                        };
+                        storage.fields.push(NativeTupleFieldLayout {
+                            layout: reg.layout.clone(),
+                            offset: base + reg.offset,
+                        });
+                    }
+                }
             }
-            let field = if storage.in_place[i] {
-                in_place_fields.next().expect("RAM field")
-            } else {
-                current_fields.next().expect("ordinary field")
-            };
-            storage.fields.push(field);
         }
+        debug_assert_eq!(storage.fields.len(), storage.in_place.len());
+        block.param_layouts.extend(in_place_layout);
+        block.param_layouts.push(current_layout);
     }
     block.registers = storage
         .fields
@@ -343,167 +336,9 @@ pub(super) fn plan_register_storage(
             in_place,
         })
         .collect();
-    Ok((
-        block,
-        State {
-            current,
-            in_place,
-            result,
-            storage,
-            output_count,
-        },
-    ))
-}
-
-/// A local register's committed value and logical next value.
-struct RegisterValue {
-    index: usize,
-    old: NodeRef,
-    result: NodeRef,
-}
-
-/// Find complete update chains in the scheduled graph. Until a chain is
-/// accepted, its register read is immutable and the write needs a destination.
-fn plan_updates(
-    block: &mut LoweredBlock,
-    storage: &mut Storage,
-    local: &[RegisterValue],
-) -> Result<(), CompilerError> {
-    let mut candidates = HashMap::new();
-    for w in local {
-        let ty = block.graph.get_node_ty(w.old);
-        if matches!(ty, Type::Array(_) | Type::Bits(65..))
-            && w.old != w.result
-            && NativeValueLayout::from_type(ty)?.byte_count() != 0
-        {
-            candidates.insert(w.old, w.result);
-        } else {
-            block
-                .stores
-                .entry(w.result)
-                .or_default()
-                .push(Store::Register(w.index));
-        }
-    }
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    let (mut graph, initial) = FusedGraph::build(Body::Block(block))?;
-    graph.register_candidates = candidates;
-    let order = scheduler::schedule(&graph, initial)?;
-    let live = in_place_analysis::analyze_liveness(&graph, &order);
-    let chains = in_place_analysis::RegisterChains::find(&graph, &order, &live);
-    let mut reuse = HashMap::new();
-    let mut fallback = Vec::new();
-    for w in local {
-        if !graph.is_register_candidate(w.old) {
-            continue;
-        }
-        if chains.bind(w.old, w.result, &mut reuse) {
-            storage.in_place[w.index] = true;
-        } else {
-            fallback.push((w.result, w.index));
-        }
-    }
-    let mut schedule = graph.finish_schedule(order, live);
-    schedule.reuse = reuse;
-    block.schedule = Some(schedule);
-    for (n, index) in fallback {
-        block
-            .stores
-            .entry(n)
-            .or_default()
-            .push(Store::Register(index));
-    }
-    Ok(())
-}
-
-/// Resolve the register's logical next value. Concurrently enabled ports
-/// fail the edge, so enabled partial ports may be applied in sequence.
-fn next_value(
-    f: &mut NodeGraph,
-    index: usize,
-    old: NodeRef,
-    update: &RegisterUpdate,
-    samples: &[NodeRef],
-    id: &mut impl FnMut() -> usize,
-) -> RegisterValue {
-    let ty = f.get_node_ty(old).clone();
-    let mut push = |f: &mut NodeGraph, payload| -> NodeRef {
-        let n = NodeRef {
-            index: f.nodes.len(),
-        };
-        f.nodes.push(Node {
-            name: None,
-            pos: None,
-            ty: ty.clone(),
-            text_id: id(),
-            payload,
-        });
-        n
-    };
-    let select = |enable: usize, held, written| P::Sel {
-        selector: samples[enable],
-        cases: vec![held, written],
-        default: None,
-    };
-    let mut value = old;
-    let mut whole = Vec::new();
-    for w in &update.writes {
-        let mut data = samples[w.data];
-        if data == old {
-            // The enable still participates in the separate conflict check.
-            continue;
-        }
-        if update.writes.len() > 1 {
-            let node = f.get_node(data);
-            if !update_operands(node).is_some_and(|(base, _)| base == old) {
-                whole.push(w);
-                continue;
-            }
-            if value != old {
-                let mut payload = node.payload.clone();
-                match &mut payload {
-                    P::ArrayUpdate { array, .. } => *array = value,
-                    P::BitSliceUpdate { arg, .. } => *arg = value,
-                    _ => unreachable!("matched partial write"),
-                }
-                data = push(f, payload);
-            }
-        }
-        value = if let Some(enable) = w.enable {
-            push(f, select(enable, value, data))
-        } else {
-            data
-        };
-    }
-    for w in whole {
-        let data = samples[w.data];
-        value = if let Some(enable) = w.enable {
-            push(f, select(enable, value, data))
-        } else {
-            data
-        };
-    }
-    if let Some((reset, low, literal)) = &update.reset {
-        let reset_value = push(f, P::Literal(literal.clone()));
-        let cases = if *low {
-            vec![reset_value, value]
-        } else {
-            vec![value, reset_value]
-        };
-        value = push(
-            f,
-            P::Sel {
-                selector: samples[*reset],
-                cases,
-                default: None,
-            },
-        );
-    }
-    RegisterValue {
-        index,
-        old,
-        result: value,
-    }
+    Ok(State {
+        current,
+        in_place,
+        storage,
+    })
 }

@@ -9,7 +9,10 @@ use crate::block_cycles::cycle_invokes::{CycleInvokes, inline_call_sites};
 use crate::block_cycles::field_dependencies::{FunctionDependencies, has_call_cycle};
 use crate::block_invoke_inline::append_callee_body_with_ids;
 use crate::ir::{self, Node, NodeGraph, NodePayload, NodeRef, Type, Unop};
-use crate::ir_utils::{CYCLE_ERROR_PREFIX, get_sccs, remap_payload_with};
+use crate::ir_utils::{
+    CYCLE_ERROR_PREFIX, compact_graph_and_toposort_with_mapping_in_place, get_sccs,
+    remap_payload_with,
+};
 
 /// Allocates one graph node per demanded (producer, field path). A reference is
 /// available before following its operands, including on real feedback paths.
@@ -53,55 +56,27 @@ pub(crate) fn schedule_with_tuple_fields<G: DerefMut<Target = NodeGraph>, T>(
     })
 }
 
-/// Bound the tree of copies a small DAG of helpers can produce on feedback
-/// paths. A flat transition can reuse the same expanded definition many
-/// times, so account for each instance that the interpreter will elaborate.
-pub(crate) struct FeedbackBudget {
-    remaining: usize,
-    pub(crate) copies: usize,
-}
-
-impl FeedbackBudget {
-    const LIMIT: usize = 100_000;
-
-    pub(crate) fn new() -> Self {
-        Self {
-            remaining: Self::LIMIT,
-            copies: 1,
-        }
-    }
-
-    fn charge_node(&mut self) -> Result<(), String> {
-        self.remaining = self.remaining.checked_sub(self.copies).ok_or_else(|| {
-            format!(
-                "feedback helper expansion exceeds {} additional nodes",
-                Self::LIMIT
-            )
-        })?;
-        Ok(())
-    }
-}
-
-/// Schedule the connected graph used by evaluation and proof transitions.
-/// Retained block calls on feedback paths need re-elaboration by the caller
-/// (`None`). Expose ordinary helper bodies only on remaining cycles.
-pub(crate) fn schedule_with_helpers<'p, G: DerefMut<Target = NodeGraph>, T>(
-    graph: &mut G,
-    schedule: impl Fn(&mut G) -> Result<T, String>,
+/// Resolve feedback through ordinary function calls after connecting block
+/// instances. Only the selected calls are expanded. Keep the old-to-new node
+/// mapping for the block interface and source origins.
+pub(crate) fn schedule_with_helpers<'p>(
+    graph: &mut NodeGraph,
     mut fresh_id: impl FnMut() -> usize,
     get_fn: &dyn Fn(&str) -> Option<&'p ir::Fn>,
-    budget: &mut FeedbackBudget,
-    expand_blocks: impl FnOnce(&BTreeSet<usize>) -> bool,
-) -> Result<Option<T>, String> {
-    let mut expand_blocks = Some(expand_blocks);
+) -> Result<Vec<Option<NodeRef>>, String> {
+    // A small DAG of helpers can expand into an exponential tree. Count all
+    // copies in the connected block, including repeated inlined instances.
+    const LIMIT: usize = 100_000;
+    let mut remaining = LIMIT;
+    let mut check_call_cycle = true;
     let mut project_fields = true;
     // Only the caller changes across rounds. Reuse callee summaries and
     // eligibility checks even when a nested call exposes many more sites.
     let mut functions = FunctionDependencies::new(get_fn);
     let mut eligible = HashMap::new();
     loop {
-        let error = match schedule(graph) {
-            Ok(mapping) => return Ok(Some(mapping)),
+        let error = match compact_graph_and_toposort_with_mapping_in_place(graph) {
+            Ok(mapping) => return Ok(mapping),
             Err(error) if error.starts_with(CYCLE_ERROR_PREFIX) => error,
             Err(error) => return Err(error),
         };
@@ -133,10 +108,8 @@ pub(crate) fn schedule_with_helpers<'p, G: DerefMut<Target = NodeGraph>, T>(
         if calls.is_empty() {
             return Err(error);
         }
-        if let Some(expand) = expand_blocks.take() {
-            if expand(&calls) {
-                return Ok(None);
-            }
+        if check_call_cycle {
+            check_call_cycle = false;
             // Reject actual feedback before expanding a potentially large
             // call tree. Replacing invokes can only remove dependencies
             // between existing nodes, so one check suffices.
@@ -171,7 +144,10 @@ pub(crate) fn schedule_with_helpers<'p, G: DerefMut<Target = NodeGraph>, T>(
             // Copy the whole body so eager nested calls still run even if
             // their results are discarded.
             append_callee_body_with_ids(callee, operands, nodes, &mut fresh_id, |_, _| {
-                budget.charge_node()
+                remaining = remaining.checked_sub(1).ok_or_else(|| {
+                    format!("feedback helper expansion exceeds {LIMIT} additional nodes")
+                })?;
+                Ok(())
             })
         })?;
         project_fields = true;

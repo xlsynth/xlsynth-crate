@@ -79,7 +79,7 @@ pub mod bar {
             use std::sync::LazyLock;
             #[allow(unused_imports)]
             use xlsynth_pir_compiler_runtime::{
-                AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
+                AssumptionFailureKind, CompiledCodeMetadata, EventKind, EventSiteMetadata,
                 ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
                 xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
                 xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
@@ -98,8 +98,8 @@ pub mod bar {
 
             const SCRATCH_BYTE_COUNT: usize = 2;
             const SCRATCH_ALIGNMENT: usize = 1;
-            static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
-                LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
+            static FUNCTION_METADATA: LazyLock<CompiledCodeMetadata> =
+                LazyLock::new(|| CompiledCodeMetadata { event_sites: vec![] });
 
             fn ensure_runtime_symbols_linked() {
                 std::hint::black_box([
@@ -237,7 +237,7 @@ pub mod events {
         use std::sync::LazyLock;
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
-            AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
+            AssumptionFailureKind, CompiledCodeMetadata, EventKind, EventSiteMetadata,
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
@@ -256,8 +256,8 @@ pub mod events {
 
         const SCRATCH_BYTE_COUNT: usize = 41;
         const SCRATCH_ALIGNMENT: usize = 8;
-        static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
-            LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![EventSiteMetadata { node_text_id: 88, kind: EventKind::Trace, label: None, message: None, format: Some("accepted x={}".to_string()), verbosity: 0, operand_layouts: vec![TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }] }, EventSiteMetadata { node_text_id: 94, kind: EventKind::Cover, label: Some("accepted".to_string()), message: None, format: None, verbosity: 0, operand_layouts: vec![] }, EventSiteMetadata { node_text_id: 92, kind: EventKind::Assert, label: Some("bad_condition".to_string()), message: Some("Assertion failure via assert! @ src/events.x:6:12-6:33".to_string()), format: None, verbosity: 0, operand_layouts: vec![] }, EventSiteMetadata { node_text_id: 87, kind: EventKind::Trace, label: None, message: None, format: Some("x={} y={:x}".to_string()), verbosity: 0, operand_layouts: vec![TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }, TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }] }, EventSiteMetadata { node_text_id: 93, kind: EventKind::Cover, label: Some("covered".to_string()), message: None, format: None, verbosity: 0, operand_layouts: vec![] }] });
+        static FUNCTION_METADATA: LazyLock<CompiledCodeMetadata> =
+            LazyLock::new(|| CompiledCodeMetadata { event_sites: vec![EventSiteMetadata { instance_path: "".to_string(), node_text_id: 88, kind: EventKind::Trace, label: None, message: None, format: Some("accepted x={}".to_string()), verbosity: 0, operand_layouts: vec![TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }] }, EventSiteMetadata { instance_path: "".to_string(), node_text_id: 94, kind: EventKind::Cover, label: Some("accepted".to_string()), message: None, format: None, verbosity: 0, operand_layouts: vec![] }, EventSiteMetadata { instance_path: "".to_string(), node_text_id: 92, kind: EventKind::Assert, label: Some("bad_condition".to_string()), message: Some("Assertion failure via assert! @ src/events.x:6:12-6:33".to_string()), format: None, verbosity: 0, operand_layouts: vec![] }, EventSiteMetadata { instance_path: "".to_string(), node_text_id: 87, kind: EventKind::Trace, label: None, message: None, format: Some("x={} y={:x}".to_string()), verbosity: 0, operand_layouts: vec![TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }, TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }] }, EventSiteMetadata { instance_path: "".to_string(), node_text_id: 93, kind: EventKind::Cover, label: Some("covered".to_string()), message: None, format: None, verbosity: 0, operand_layouts: vec![] }] });
 
         fn ensure_runtime_symbols_linked() {
             std::hint::black_box([
@@ -395,7 +395,7 @@ pub mod foo {
             use std::sync::LazyLock;
             #[allow(unused_imports)]
             use xlsynth_pir_compiler_runtime::{
-                AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
+                AssumptionFailureKind, CompiledCodeMetadata, EventKind, EventSiteMetadata,
                 ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
                 xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
                 xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
@@ -414,8 +414,8 @@ pub mod foo {
 
             const SCRATCH_BYTE_COUNT: usize = 1;
             const SCRATCH_ALIGNMENT: usize = 1;
-            static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
-                LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
+            static FUNCTION_METADATA: LazyLock<CompiledCodeMetadata> =
+                LazyLock::new(|| CompiledCodeMetadata { event_sites: vec![] });
 
             fn ensure_runtime_symbols_linked() {
                 std::hint::black_box([
@@ -578,7 +578,7 @@ pub mod frobber {
         use std::sync::LazyLock;
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
-            AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
+            AssumptionFailureKind, CompiledCodeMetadata, EventKind, EventSiteMetadata,
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
@@ -597,8 +597,8 @@ pub mod frobber {
 
         const SCRATCH_BYTE_COUNT: usize = 2;
         const SCRATCH_ALIGNMENT: usize = 1;
-        static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
-            LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
+        static FUNCTION_METADATA: LazyLock<CompiledCodeMetadata> =
+            LazyLock::new(|| CompiledCodeMetadata { event_sites: vec![] });
 
         fn ensure_runtime_symbols_linked() {
             std::hint::black_box([
@@ -856,7 +856,7 @@ pub mod gizmo_types {
         use std::sync::LazyLock;
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
-            AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
+            AssumptionFailureKind, CompiledCodeMetadata, EventKind, EventSiteMetadata,
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
@@ -875,8 +875,8 @@ pub mod gizmo_types {
 
         const SCRATCH_BYTE_COUNT: usize = 10;
         const SCRATCH_ALIGNMENT: usize = 1;
-        static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
-            LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
+        static FUNCTION_METADATA: LazyLock<CompiledCodeMetadata> =
+            LazyLock::new(|| CompiledCodeMetadata { event_sites: vec![] });
 
         fn ensure_runtime_symbols_linked() {
             std::hint::black_box([
@@ -1013,7 +1013,7 @@ pub mod invokes_and_loop {
         use std::sync::LazyLock;
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
-            AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
+            AssumptionFailureKind, CompiledCodeMetadata, EventKind, EventSiteMetadata,
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
@@ -1032,8 +1032,8 @@ pub mod invokes_and_loop {
 
         const SCRATCH_BYTE_COUNT: usize = 1;
         const SCRATCH_ALIGNMENT: usize = 1;
-        static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
-            LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
+        static FUNCTION_METADATA: LazyLock<CompiledCodeMetadata> =
+            LazyLock::new(|| CompiledCodeMetadata { event_sites: vec![] });
 
         fn ensure_runtime_symbols_linked() {
             std::hint::black_box([
@@ -1375,7 +1375,7 @@ pub mod parametric_forms {
         use std::sync::LazyLock;
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
-            AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
+            AssumptionFailureKind, CompiledCodeMetadata, EventKind, EventSiteMetadata,
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
@@ -1394,8 +1394,8 @@ pub mod parametric_forms {
 
         const SCRATCH_BYTE_COUNT: usize = 112;
         const SCRATCH_ALIGNMENT: usize = 8;
-        static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
-            LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
+        static FUNCTION_METADATA: LazyLock<CompiledCodeMetadata> =
+            LazyLock::new(|| CompiledCodeMetadata { event_sites: vec![] });
 
         fn ensure_runtime_symbols_linked() {
             std::hint::black_box([
@@ -1555,7 +1555,7 @@ pub mod parametric_imports {
         use std::sync::LazyLock;
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
-            AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
+            AssumptionFailureKind, CompiledCodeMetadata, EventKind, EventSiteMetadata,
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
@@ -1574,8 +1574,8 @@ pub mod parametric_imports {
 
         const SCRATCH_BYTE_COUNT: usize = 24;
         const SCRATCH_ALIGNMENT: usize = 4;
-        static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
-            LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
+        static FUNCTION_METADATA: LazyLock<CompiledCodeMetadata> =
+            LazyLock::new(|| CompiledCodeMetadata { event_sites: vec![] });
 
         fn ensure_runtime_symbols_linked() {
             std::hint::black_box([
@@ -1777,7 +1777,7 @@ pub mod tuple_shapes {
         use std::sync::LazyLock;
         #[allow(unused_imports)]
         use xlsynth_pir_compiler_runtime::{
-            AssumptionFailureKind, CompiledFunctionMetadata, EventKind, EventSiteMetadata,
+            AssumptionFailureKind, CompiledCodeMetadata, EventKind, EventSiteMetadata,
             ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
@@ -1796,8 +1796,8 @@ pub mod tuple_shapes {
 
         const SCRATCH_BYTE_COUNT: usize = 8;
         const SCRATCH_ALIGNMENT: usize = 2;
-        static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
-            LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
+        static FUNCTION_METADATA: LazyLock<CompiledCodeMetadata> =
+            LazyLock::new(|| CompiledCodeMetadata { event_sites: vec![] });
 
         fn ensure_runtime_symbols_linked() {
             std::hint::black_box([

@@ -5,13 +5,12 @@ use std::fmt::Write;
 use xlsynth_pir::block_eval::{BlockEvalError, BlockValueKind, RegisterInit, test_fixtures};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::{IrBits, IrValue};
-use xlsynth_pir_compiler::CompilerError;
 use xlsynth_pir_compiler::block::{CompiledBlock, CompiledBlockError};
 
-// Writing q succeeds even on an edge where writes to r conflict. The runtime
-// must discard both staged registers and the newly sampled outputs on failure.
+// Port declaration order differs from node order. An assertion guards
+// the caller's choice of source for the second register.
 const TWO_REGISTERS: &str = r#"package design
-top block dut(clk: clock, data: bits[8], x: bits[1], y: bits[1], out: bits[8]) {
+top block dut(clk: clock, y: bits[1], data: bits[8], x: bits[1], out: bits[8]) {
   reg q(bits[8])
   reg r(bits[8])
   data: bits[8] = input_port(name=data, id=1)
@@ -21,137 +20,119 @@ top block dut(clk: clock, data: bits[8], x: bits[1], y: bits[1], out: bits[8]) {
   old_r: bits[8] = register_read(register=r, id=9)
   out: () = output_port(old_q, name=out, id=5)
   wq: () = register_write(data, register=q, id=6)
-  wx: () = register_write(data, register=r, load_enable=x, id=7)
-  wy: () = register_write(old_q, register=r, load_enable=y, id=8)
+  selected: bits[8] = sel(y, cases=[data, old_q], id=7)
+  enabled: bits[1] = or(x, y, id=8)
+  wr: () = register_write(selected, register=r, load_enable=enabled, id=10)
+  ok: bits[1] = nand(x, y, id=11)
+  t: token = after_all(id=12)
+  check: token = assert(t, ok, message="both sources enabled", label="single", id=13)
 }"#;
 
 #[test]
-fn port_bindings_check_names_owners_and_value_shapes() {
-    let package = Parser::new(TWO_REGISTERS)
-        .parse_and_validate_package()
-        .unwrap();
-    let code = CompiledBlock::compile(&package, "dut").unwrap();
-    for (names, expected) in [
-        (vec!["oops"], "unknown block input 'oops'"),
-        (vec!["data", "data", "y"], "duplicate block input 'data'"),
-        (vec!["data", "x"], "missing block input 'y'"),
-    ] {
-        assert!(
-            matches!(code.bind_inputs(&names), Err(CompiledBlockError::Compiler(
-            CompilerError::InvalidArgument(message))) if message == expected)
-        );
-    }
-    assert!(
-        matches!(code.bind_output("unknown"), Err(CompiledBlockError::Compiler(
-        CompilerError::InvalidArgument(message))) if message == "unknown block output 'unknown'")
+fn declaration_order_inputs_and_indexed_outputs() -> Result<(), Box<dyn std::error::Error>> {
+    let package = Parser::new(TWO_REGISTERS).parse_and_validate_package()?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    assert_eq!(
+        code.inputs()
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["y", "data", "x"]
     );
-
-    let other = CompiledBlock::compile(&package, "dut").unwrap();
-    let other_binding = other.bind_inputs(&["y", "data", "x"]).unwrap();
-    let other_port = other.bind_output("out").unwrap();
-    let port = code.bind_output("out").unwrap();
-    let binding = code.bind_inputs(&["y", "data", "x"]).unwrap();
-    let mut instance = code.new_continuation(RegisterInit::AllZeros).unwrap();
+    assert_eq!(code.outputs()[0].name, "out");
     let values = [
         IrValue::bool(false),
-        IrValue::make_ubits(8, 42).unwrap(),
+        IrValue::make_ubits(8, 42)?,
         IrValue::bool(true),
     ];
-    let mut peer = code
-        .new_continuation(RegisterInit::Supplied(vec![values[1].clone(); 2]))
-        .unwrap();
-    assert!(instance.read_output(&port).is_err());
-    assert!(instance.tick_bound(&other_binding, &values).is_err());
+    let mut bad_count = code.new_continuation(RegisterInit::AllZeros)?;
     assert!(matches!(
-        instance.tick_bound(&binding, &values[..2]),
+        bad_count.tick(&values[..2]),
         Err(CompiledBlockError::Evaluation(BlockEvalError::ValueCount {
             kind: BlockValueKind::Input,
             expected: 3,
             actual: 2
         }))
     ));
-    let wrong = [
-        values[0].clone(),
-        IrValue::make_tuple(&[values[1].clone()]),
-        values[2].clone(),
-    ];
-    assert!(
-        matches!(instance.tick_bound(&binding, &wrong), Err(CompiledBlockError::Evaluation(
-        BlockEvalError::ValueType { name, .. })) if name == "data")
-    );
+    assert!(matches!(
+        bad_count.tick(&values),
+        Err(CompiledBlockError::FailedTick)
+    ));
+    let mut bad_type = code.new_continuation(RegisterInit::AllZeros)?;
+    let mut wrong = values.clone();
+    wrong[1] = IrValue::make_tuple(&[values[1].clone()]);
+    assert!(matches!(
+        bad_type.tick(&wrong),
+        Err(CompiledBlockError::Evaluation(BlockEvalError::ValueType {
+            kind: BlockValueKind::Input, name, ..
+        })) if name == "data"
+    ));
 
-    instance.tick_bound(&binding, &values).unwrap();
-    peer.tick_bound(&binding, &values).unwrap();
-    assert!(instance.read_output(&other_port).is_err());
+    let mut instance = code.new_continuation(RegisterInit::AllZeros)?;
+    let mut peer = code.new_continuation(RegisterInit::Supplied(vec![values[1].clone(); 2]))?;
+    assert!(instance.output(0).is_err());
+    instance.tick(&values)?;
+    peer.tick(&values)?;
+    assert!(instance.output(1).is_err());
+    assert_eq!(instance.output(0)?, IrValue::make_ubits(8, 0)?);
+    assert_eq!(peer.output(0)?, values[1]);
     assert_eq!(
-        instance.read_output(&port).unwrap(),
-        IrValue::make_ubits(8, 0).unwrap()
-    );
-    assert_eq!(peer.read_output(&port).unwrap(), values[1]);
-    assert_eq!(
-        instance.snapshot().unwrap().values(),
+        instance.snapshot()?.values(),
         [values[1].clone(), values[1].clone()]
     );
+    Ok(())
 }
 
 #[test]
-fn output_and_register_commit_is_atomic_and_restore_discards_old_outputs() {
-    let package = Parser::new(TWO_REGISTERS)
-        .parse_and_validate_package()
-        .unwrap();
-    let code = CompiledBlock::compile(&package, "dut").unwrap();
-    let other = CompiledBlock::compile(&package, "dut").unwrap();
-    let foreign = other.initial_state(RegisterInit::AllZeros).unwrap();
-    let mut instance = code.new_continuation(RegisterInit::AllZeros).unwrap();
-    let zero = IrValue::make_ubits(8, 0).unwrap();
-    let a = IrValue::make_ubits(8, 13).unwrap();
-    let b = IrValue::make_ubits(8, 24).unwrap();
-    instance
-        .tick(&[a.clone(), IrValue::bool(true), IrValue::bool(false)])
-        .unwrap();
-    let saved = instance.snapshot().unwrap();
+fn failed_scalar_tick_invalidates_samples_and_state() -> Result<(), Box<dyn std::error::Error>> {
+    let package = Parser::new(TWO_REGISTERS).parse_and_validate_package()?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    let mut instance = code.new_continuation(RegisterInit::AllZeros)?;
+    let a = IrValue::make_ubits(8, 13)?;
+    let b = IrValue::make_ubits(8, 24)?;
+    instance.tick(&[IrValue::bool(false), a.clone(), IrValue::bool(true)])?;
+    let saved = instance.snapshot()?;
     assert_eq!(saved.values(), [a.clone(), a.clone()]);
-    assert!(matches!(
-        instance.tick(&[b.clone(), IrValue::bool(true), IrValue::bool(true)]),
-        Err(CompiledBlockError::Evaluation(BlockEvalError::ConflictingWrites {
-            register, first: 7, second: 8
-        })) if register == "r"
+    assert_eq!(instance.output(0)?, IrValue::make_ubits(8, 0)?);
+    let invalid = [IrValue::bool(true), b.clone(), IrValue::bool(true)];
+    assert!(matches!(instance.tick(&invalid),
+        Err(CompiledBlockError::Evaluation(BlockEvalError::Runtime(failure)))
+            if matches!(&failure.assertion_failures[..], [a] if a.label == "single")
     ));
     assert!(matches!(
-        instance.tick_without_assertions(&[b.clone(), IrValue::bool(true), IrValue::bool(true)]),
-        Err(CompiledBlockError::Evaluation(
-            BlockEvalError::ConflictingWrites { .. }
-        ))
+        instance.tick_without_assertions(&invalid),
+        Err(CompiledBlockError::FailedTick)
     ));
     assert!(matches!(
-        instance.restore(&foreign),
-        Err(CompiledBlockError::Evaluation(BlockEvalError::ForeignState))
+        instance.snapshot(),
+        Err(CompiledBlockError::FailedTick)
     ));
-    assert_eq!(instance.output(0).unwrap(), zero);
-    assert_eq!(instance.snapshot().unwrap().values(), saved.values());
+    assert!(matches!(
+        instance.output(0),
+        Err(CompiledBlockError::FailedTick)
+    ));
+    assert!(matches!(
+        instance.reset(RegisterInit::AllZeros),
+        Err(CompiledBlockError::FailedTick)
+    ));
 
-    let valid = [b.clone(), IrValue::bool(false), IrValue::bool(true)];
-    instance.tick(&valid).unwrap();
-    let owned_output = instance.output(0).unwrap();
+    let mut fresh = code.new_continuation(RegisterInit::Supplied(saved.values().to_vec()))?;
+    let valid = [IrValue::bool(true), b.clone(), IrValue::bool(false)];
+    fresh.tick(&valid)?;
+    let owned_output = fresh.output(0)?;
+    assert_eq!(fresh.snapshot()?.values(), [b, a.clone()]);
+    fresh.reset(RegisterInit::Supplied(saved.values().to_vec()))?;
+    assert!(fresh.output(0).is_err());
     assert_eq!(owned_output, a);
-    assert_eq!(
-        instance.snapshot().unwrap().values(),
-        [b.clone(), a.clone()]
-    );
-    instance.restore(&saved).unwrap();
-    assert!(instance.output(0).is_err());
-    assert_eq!(owned_output, a);
-    instance.tick(&valid).unwrap();
-    let expected = code.step(&saved, &valid).unwrap();
-    assert_eq!(instance.output(0).unwrap(), expected.outputs[0]);
-    assert_eq!(
-        instance.snapshot().unwrap().values(),
-        expected.next_state.values()
-    );
+    fresh.tick(&valid)?;
+    let expected = code.step(&saved, &valid)?;
+    assert_eq!(fresh.output(0)?, expected.outputs[0]);
+    assert_eq!(fresh.snapshot()?.values(), expected.next_state.values());
+    Ok(())
 }
 
 #[test]
-fn idle_ticks_follow_port_bindings_and_resample_after_settle_and_restore() {
+fn idle_ticks_resample_after_settle_and_trial_reset() {
     let source = r#"package design
 top block dut(clk: clock, d: bits[1], en: bits[1], out: bits[1]) {
   reg q(bits[1])
@@ -164,17 +145,15 @@ top block dut(clk: clock, d: bits[1], en: bits[1], out: bits[1]) {
 }"#;
     let package = Parser::new(source).parse_and_validate_package().unwrap();
     let code = CompiledBlock::compile(&package, "dut").unwrap();
-    let reversed = code.bind_inputs(&["en", "d"]).unwrap();
     let mut instance = code.new_continuation(RegisterInit::AllZeros).unwrap();
-    let zero = instance.snapshot().unwrap();
 
-    // The same caller values drive different ports after rebinding.
     let hold = [IrValue::bool(true), IrValue::bool(false)];
     instance.tick(&hold).unwrap();
     assert_eq!(instance.output(0).unwrap(), IrValue::bool(true));
-    instance.tick_bound(&reversed, &hold).unwrap();
+    instance
+        .tick(&[IrValue::bool(false), IrValue::bool(true)])
+        .unwrap();
     assert_eq!(instance.output(0).unwrap(), IrValue::bool(false));
-    assert!(instance.tick_bound(&reversed, &hold[..1]).is_err());
 
     // Identical inputs must still advance q before the output can repeat.
     let load = [IrValue::bool(true), IrValue::bool(true)];
@@ -189,9 +168,14 @@ top block dut(clk: clock, d: bits[1], en: bits[1], out: bits[1]) {
     assert_eq!(instance.output(0).unwrap(), IrValue::bool(true));
     instance.tick(&load).unwrap();
     assert_eq!(instance.output(0).unwrap(), IrValue::bool(false));
-    instance.restore(&zero).unwrap();
-    instance.tick(&load).unwrap();
-    assert_eq!(instance.output(0).unwrap(), IrValue::bool(true));
+    for _ in 0..2 {
+        instance.reset(RegisterInit::AllZeros).unwrap();
+        assert!(instance.output(0).is_err());
+        for expected in [true, false, false] {
+            instance.tick(&load).unwrap();
+            assert_eq!(instance.output(0).unwrap(), IrValue::bool(expected));
+        }
+    }
 }
 
 #[test]
@@ -219,11 +203,12 @@ top block dut(clk: clock, d: bits[1], out: bits[1]) {
     instance.settle(&high).unwrap();
     assert_eq!(instance.output(0).unwrap(), high[0]);
     assert!(instance.settle(&[]).is_err());
+    instance.settle(&low).unwrap();
     assert!(matches!(
-        instance.tick(&low),
+        instance.commit(),
         Err(CompiledBlockError::Evaluation(BlockEvalError::Runtime(_)))
     ));
-    assert_eq!(instance.output(0).unwrap(), high[0]);
+    assert_eq!(instance.output(0).unwrap(), low[0]);
     assert_eq!(instance.snapshot().unwrap().values(), low);
 
     let edge = instance.tick(&high).unwrap();
@@ -294,8 +279,14 @@ top block dut(clk: clock, i: bits[2], out: bits[8]) {
         Err(CompiledBlockError::Evaluation(BlockEvalError::Runtime(failure)))
             if matches!(&failure.assertion_failures[..], [a] if a.label == "called")
     ));
-    assert_eq!(instance.snapshot().unwrap().values(), saved.values());
-    assert_eq!(instance.output(0).unwrap(), saved.values()[0]);
+    assert!(matches!(
+        instance.snapshot(),
+        Err(CompiledBlockError::FailedTick)
+    ));
+    assert!(matches!(
+        instance.output(0),
+        Err(CompiledBlockError::FailedTick)
+    ));
 }
 
 #[test]

@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::ir::{Package, Register};
+use xlsynth_pir::block_eval::BlockEvalField;
+use xlsynth_pir::ir::{Block, Package, Register};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir_compiler::block::CompiledBlock;
 
@@ -61,6 +62,71 @@ impl BxTestOptions {
             return Ok(None);
         }
         native::compile(package, top, self.cross_check_backend.is_none())
+    }
+}
+
+/// Persistent two-state drives in the port order of the interpreter or JIT.
+pub(super) struct BlockDrives {
+    ports: BTreeMap<String, usize>,
+    reset: Option<(usize, bool)>,
+    pub(super) values: Vec<IrValue>,
+}
+
+impl BlockDrives {
+    pub(super) fn new(block: &Block, inputs: &[BlockEvalField]) -> Self {
+        let ports = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.clone(), i))
+            .collect::<BTreeMap<_, _>>();
+        let reset = block
+            .reset
+            .as_ref()
+            .map(|r| (ports[block.port_name(r.port)], r.active_low));
+        let values = inputs
+            .iter()
+            .map(|p| zero_ir_value_for_type(&p.ty))
+            .collect();
+        Self {
+            ports,
+            reset,
+            values,
+        }
+    }
+
+    /// Clear all data drives and deassert the reset pin before each trial.
+    pub(super) fn reset(&mut self, inputs: &[BlockEvalField]) {
+        for (drive, field) in self.values.iter_mut().zip(inputs) {
+            *drive = zero_ir_value_for_type(&field.ty);
+        }
+        if let Some((index, active_low)) = self.reset {
+            self.values[index] = IrValue::bool(active_low);
+        }
+    }
+
+    /// A changed drive invalidates any cached combinational sample.
+    pub(super) fn drive(&mut self, name: &str, value: &IrValue) -> Result<bool, String> {
+        let &index = self
+            .ports
+            .get(name)
+            .ok_or_else(|| format!("unknown test input '{name}'"))?;
+        let drive = &mut self.values[index];
+        if drive == value {
+            return Ok(false);
+        }
+        if drive.type_() != value.type_() {
+            return Err(format!("invalid value for test input '{name}'"));
+        }
+        drive.clone_from(value);
+        Ok(true)
+    }
+
+    /// Mask hardware assertions for the entire reset edge, including
+    /// linked callees whose PIR assertions have no reset guard.
+    pub(super) fn in_reset(&self) -> bool {
+        self.reset.is_some_and(|(index, active_low)| {
+            self.values[index].bits_equals_u64_value(u64::from(!active_low))
+        })
     }
 }
 

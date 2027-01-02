@@ -884,8 +884,10 @@ sim.inputs.bus.valid.clear(1);
 
 The clock is implicit. Inputs, including any reset pin, start at zero and
 hold until changed. A tick samples outputs before advancing the registers.
-Borrow the last successful sample with `outputs()?` or copy a field to
-keep it across ticks.
+Borrow the sample with `outputs()?` or copy a field to keep it across
+ticks. Call `sim.reset(RegisterInit::AllZeros)?` to start another trial with
+the same drives. Reset clears the sample. If a tick fails, create a fresh
+simulation from the same compiled block before continuing.
 
 The generator preserves named structs, fixed-size arrays, booleans, and
 nonzero-width signed and unsigned bit vectors. A packed bit vector stays
